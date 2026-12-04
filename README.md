@@ -576,6 +576,7 @@ The hub lists two official hives and their public contribution guide.
 | [reef.tunaos.org](https://reef.tunaos.org) | Reef — applications and distribution |
 
 `hive.tunaos.org` is an alias for School, not a third hive.
+[Deployment roles](docs/tuna-os-deployment-topology.md) tells what each host does.
 Hive dashboards need authentication; the contribution guide is public.
 
 - Website: [tunaos.org](https://tunaos.org)
