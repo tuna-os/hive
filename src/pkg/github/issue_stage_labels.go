@@ -928,6 +928,12 @@ func handleMergedPRIssueStage(ctx context.Context, client *Client, in IssueStage
 	if mergedPRIssueStageHeldForOpenChildren(client, in, logger) {
 		return false, false
 	}
+	// A reopen after the merge overrides the claim: the reporter is saying the
+	// fix did not take. Never close the issue again for this PR, and write no
+	// "Fixed by" note either (tuna-os/hive#183).
+	if mergedPRIssueReopenedAfterMerge(ctx, client, in, logger) {
+		return false, false
+	}
 	marker := mergedPRClosedStageMarkerFor(in.Claim.PRNumber)
 	// Close-on-merge's own "Fixed by #N" (CloseOnMergeMarker) counts as the
 	// closing comment too: one per issue, never both (hivecommons/hive#15727
@@ -960,6 +966,35 @@ func handleMergedPRIssueStage(ctx context.Context, client *Client, in IssueStage
 		return false, commented
 	}
 	return true, commented
+}
+
+// mergedPRIssueReopenedAfterMerge reports whether the issue has a reopened
+// event, by anyone but the hive itself, later than the claiming PR's merge.
+// The claim ledger voids a merged claim on a reopen it has seen, but the sweep
+// can run before the ledger notices, so the close re-reads the timeline. A
+// failed read holds the close: a retry next pass costs nothing, a wrong close
+// removes the issue from every open-work view.
+func mergedPRIssueReopenedAfterMerge(ctx context.Context, client *Client, in IssueStageInput, logger *slog.Logger) bool {
+	if !in.Claim.ReopenedAt.IsZero() {
+		return true
+	}
+	if in.Claim.MergedAt.IsZero() {
+		return false
+	}
+	events, err := client.IssueTimelineSince(WithRESTCaller(ctx, "hive:issue_stage_merged_close"), in.Repo, in.Number, in.Claim.MergedAt)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("issue stage labels: could not read issue timeline before merged-PR close; holding the close", "repo", in.Repo, "issue", in.Number, "pr", in.Claim.PRNumber, "error", err)
+		}
+		return true
+	}
+	if !closeOnMergeReopenedAfter(events, client.getHiveIdentity()) {
+		return false
+	}
+	if logger != nil {
+		logger.Info("issue stage labels: issue was reopened after the merged PR; not closing it again", "repo", in.Repo, "issue", in.Number, "pr", in.Claim.PRNumber)
+	}
+	return true
 }
 
 func ensureIssueStagePRLink(ctx context.Context, client *Client, in IssueStageInput, store *stagelabels.Store, key string, logger *slog.Logger) (edited, commented, rateLimited bool) {
