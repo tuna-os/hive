@@ -80,7 +80,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.12'
+          go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
 
       # Installed by version rather than via a marketplace action so the tool
@@ -101,7 +101,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.12'
+          go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
 
       # Version floor is load-bearing: gosec v2.21.4 pins golang.org/x/tools
@@ -213,7 +213,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.12'
+          go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
 
       - name: Regenerate NOTICE from the current module graph
