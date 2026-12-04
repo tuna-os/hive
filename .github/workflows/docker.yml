@@ -101,6 +101,7 @@ jobs:
   # their head SHA receives the required `gate` check-run (#4965).
   gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       push: ${{ steps.decide.outputs.push }}
       cross_org: ${{ steps.registries.outputs.cross_org }}
@@ -199,6 +200,7 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -405,6 +407,7 @@ jobs:
   merge:
     if: needs.gate.outputs.push == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     needs: [gate, build]
     steps:
       - name: Checkout tag publisher
@@ -549,6 +552,7 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -607,6 +611,7 @@ jobs:
   merge-contributor:
     if: needs.gate.outputs.push == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     needs: [gate, build-contributor]
     steps:
       - name: Checkout tag publisher
@@ -723,6 +728,7 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -790,6 +796,7 @@ jobs:
   merge-hub:
     if: needs.gate.outputs.push == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     needs: [gate, build-hub]
     steps:
       - name: Checkout tag publisher

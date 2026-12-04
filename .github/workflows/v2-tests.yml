@@ -153,6 +153,7 @@ jobs:
       matrix:
         idx: [1, 2, 3]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: src
@@ -254,6 +255,7 @@ jobs:
       matrix:
         idx: [1, 2, 3, 4, 5]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: src
@@ -365,6 +367,7 @@ jobs:
   # a stale weight makes a bucket slower, not a package untested.
   list-packages:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.partition.outputs.matrix }}
     defaults:
@@ -465,6 +468,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.list-packages.outputs.matrix) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: src
@@ -561,6 +565,7 @@ jobs:
   test-dashboard-shuffle:
     name: test (dashboard shuffle)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: src
@@ -630,6 +635,7 @@ jobs:
   test:
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [list-packages, test-hub, test-agent, test-rest, test-dashboard-shuffle]
     steps:
       - name: Check shard results
@@ -660,6 +666,7 @@ jobs:
   coverage:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [test-hub, test-agent, test-rest]
     steps:
       - name: Download shard coverage artifacts
@@ -856,6 +863,7 @@ jobs:
   create-issue-on-failure:
     if: (failure() || cancelled()) && github.event_name == 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [list-packages, test-hub, test-agent, test-rest, test-dashboard-shuffle]
     permissions:
       contents: read

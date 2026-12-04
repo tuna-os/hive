@@ -285,6 +285,7 @@ jobs:
     # every contributor's red PR.
     if: always() && github.event_name == 'schedule' && needs.coverage.result != 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: coverage
     permissions:
       contents: read
