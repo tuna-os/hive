@@ -1,0 +1,1 @@
+- **`Tagged Release` no longer runs on forks.** The `decide` job now requires the repository owner to be `kubestellar` or `hivecommons`, so a fork's hourly run ends as skipped instead of re-pointing public `vX.Y.Z` image tags in the fork's registry on every run and failing at the release PR step ([#237](https://github.com/tuna-os/hive/issues/237)).
