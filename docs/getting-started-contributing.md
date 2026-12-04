@@ -6,6 +6,10 @@ Hive-specific questions those docs don't. If you want only the mechanics
 (branches, DCO, PR format), see [`CONTRIBUTING.md`](../CONTRIBUTING.md); for
 build/test commands, see [`docs/development.md`](development.md).
 
+> **Working in the tuna-os fork?** Read [`FORK.md`](../FORK.md) and
+> [Contributing to the tuna-os fork](../CONTRIBUTING.md#contributing-to-the-tuna-os-fork)
+> first. They say which changes belong upstream and which belong here.
+
 ## 1. Find something to work on
 
 - Browse the [issue tracker](https://github.com/hivecommons/hive/issues). Issues
