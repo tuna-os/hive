@@ -25,7 +25,7 @@ func Evaluate(raw Raw, prev *HiveReport, th Thresholds, now time.Time) HiveRepor
 
 func evaluate(raw Raw, prev *HiveReport, th Thresholds, now time.Time) HiveReport {
 	t := raw.Target
-	h := HiveReport{Name: t.Name, URL: t.URL, Namespace: t.Namespace, AuthTier: "public"}
+	h := HiveReport{Name: t.Name, URL: t.URL, Namespace: t.Namespace, Container: t.Container, AuthTier: "public"}
 
 	// 1. Reachability.
 	if raw.Health.OK() && strings.Contains(string(raw.Health.Body), "ok") {

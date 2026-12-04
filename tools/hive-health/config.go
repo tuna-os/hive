@@ -20,6 +20,12 @@ type Target struct {
 	// to write runbook commands for a human into the issue body; the probe
 	// never talks to Kubernetes.
 	Namespace string `json:"namespace,omitempty"`
+	// Container is the Docker Compose container name (for example
+	// "hives-school-1") of a Hive that runs under Compose instead of
+	// Kubernetes. When set, runbook commands use docker and the Compose host
+	// instead of kubectl. Namespace is ignored for the commands then. Like
+	// Namespace, it only feeds issue text; the probe never connects to it.
+	Container string `json:"container,omitempty"`
 	// SessionEnv names an environment variable that MAY hold a hive_session
 	// cookie value for a read-role dashboard account. When the variable is
 	// unset or empty the probe uses public endpoints only.

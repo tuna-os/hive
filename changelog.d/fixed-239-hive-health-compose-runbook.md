@@ -1,0 +1,1 @@
+- `hive-health` runbook steps for Docker Compose-hosted Hives (school, reef) now use `docker logs`/`docker exec` and host checks instead of `kubectl`; a new optional `container` field in `targets.json` selects them ([#239](https://github.com/tuna-os/hive/issues/239)).
