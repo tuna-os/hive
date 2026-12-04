@@ -158,3 +158,17 @@ For a target that runs on Kubernetes, send the same request with
 
 A status file carries no model catalog, so the model checks are skipped on
 that path.
+
+## How a target is hosted
+
+The commands under "needs a human" in a health issue depend on how the Hive
+runs. Each entry in `targets.json` may set `"runtime"`:
+
+- `"compose"` with `"container"` (for example `hives-school-1`): the issue
+  suggests `docker logs` / `docker exec` steps. `container` is required.
+- `"kubernetes"`, or no `runtime` at all: the issue suggests `kubectl` steps
+  for the entry's `namespace`.
+
+School and reef are `compose`. Reilly (`hive.reilly.asia`) has only a
+`namespace`, so it keeps the Kubernetes steps; fix its entry if it runs
+elsewhere.
