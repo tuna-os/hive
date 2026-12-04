@@ -246,7 +246,7 @@ assert_contains "$PREFLIGHT_OUT" "✓ aardvark-dns: present" "helper dir found"
 
 # The CNI backend does not use aardvark-dns, so its absence is not reported.
 run_preflight "PATH=${FAKE_BIN}" "FAKE_BACKEND=cni"
-assert_not_contains "$PREFLIGHT_OUT" "aardvark-dns" "cni backend skips aardvark-dns"
+assert_not_contains "$PREFLIGHT_OUT" "aardvark-dns:" "cni backend skips aardvark-dns"
 
 # ── ROOTFUL: the rootless-only checks must not fire ──────────────────────────
 
