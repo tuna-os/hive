@@ -84,7 +84,7 @@
           "Audit"
         ],
         "summary": "Recent audit log entries",
-        "description": "Returns up to 200 newest audit entries from the dashboard audit ring. Requires read-write or higher access.",
+        "description": "Returns up to 200 newest audit entries from the dashboard audit ring, optionally filtered. Requires read-write or higher access. The ring is bounded; see `window` for whether older events may exist only in the on-disk log.",
         "responses": {
           "200": {
             "description": "Audit entries, newest first",
@@ -118,9 +118,49 @@
                           "user_name": {
                             "type": "string",
                             "description": "Hub-delivered display name, stamped at SERVE time only when `user` is an opaque OIDC identity key. The audit ring and the on-disk log keep the raw key, so history survives name changes. Absent when there is no display name to add."
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "operator",
+                              "scheduler",
+                              "agent_result"
+                            ],
+                            "description": "Who decided (operator, scheduler) or reported (agent_result) the event. Derived at serve time, never stored."
                           }
                         },
                         "description": "dashboard.AuditEntry (src/pkg/dashboard/audit.go)."
+                      }
+                    },
+                    "count": {
+                      "type": "integer",
+                      "description": "Number of entries returned."
+                    },
+                    "matched": {
+                      "type": "integer",
+                      "description": "Ring entries matching the filters, before the limit."
+                    },
+                    "truncated": {
+                      "type": "boolean",
+                      "description": "True when matched exceeds count because of the limit."
+                    },
+                    "window": {
+                      "type": "object",
+                      "properties": {
+                        "ring_size": {
+                          "type": "integer"
+                        },
+                        "ring_cap": {
+                          "type": "integer"
+                        },
+                        "oldest": {
+                          "type": "string",
+                          "description": "Timestamp of the oldest ring entry. Absent when the ring is empty."
+                        },
+                        "complete": {
+                          "type": "boolean",
+                          "description": "False once the ring is full: older events may exist only in the on-disk log."
+                        }
                       }
                     }
                   }
@@ -131,7 +171,89 @@
           "403": {
             "description": "Insufficient access"
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "description": "Only entries for this agent name.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "description": "Only entries whose detail has `repo=<value>`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "query",
+            "required": false,
+            "description": "Only entries whose detail has `number=<value>` (issue or PR number).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "required": false,
+            "description": "Only entries by this actor (`user`).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "description": "Only entries of this kind.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "operator",
+                "scheduler",
+                "agent_result"
+              ]
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated exact action names.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "description": "Only entries at or after this time (RFC 3339). Malformed values are ignored.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum entries to return (1-200, default 200). Invalid values are ignored.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          }
+        ]
       }
     },
     "/api/status": {
