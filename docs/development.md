@@ -9,6 +9,7 @@ This guide describes the local workflow for contributing to the Hive Go codebase
 - Docker or Podman if you are exercising containerized contributor relay or deployment paths.
 - `tmux` for local agent/contributor workflows that attach CLIs to terminal sessions.
 - `just` if you use the repository's helper recipes (`brew install just` on macOS, or install from the `just` project for your platform).
+- Node.js `22` and npm, only if you touch the dashboard proxy (`src/proxy`), the dashboard server (`dashboard/`) or the dashboard's inline JavaScript. CI uses Node 22 everywhere.
 - Optional agent CLIs depending on what you test locally: Claude Code, GitHub Copilot/`gh`, Gemini, Bob, Goose, Codex, Pi, or Antigravity.
 
 ## Clone and branch
@@ -139,6 +140,70 @@ Two flags that appear in CI but are *not* part of the PR gate:
 Neither the PR gate nor the cron runs `./test/...`: both enumerate
 `./pkg/... ./cmd/...` explicitly, and the integration suite additionally needs
 the `integration` build tag and a live hive, as described above.
+
+## Test (Node.js proxy and dashboard)
+
+There is no Jest in this repository. The JavaScript tests are plain Node
+scripts, and the dashboard suite uses Node's built-in `node:test` runner. No
+test framework needs installing.
+
+### Proxy (`src/proxy`)
+
+```bash
+cd src/proxy
+npm ci
+npm test
+```
+
+`npm test` is not a test-runner invocation. It is the `test` script in
+[`src/proxy/package.json`](../src/proxy/package.json), which runs each
+`*.test.js` file as its own `node` process, chained with `&&`. The files cover
+`server.js` routing and auth, the session and terminal cookies, the CSP headers,
+the ReDoc pin, the health probe and the `gh` setup proxy. Each file prints its
+own checks and exits non-zero on the first failure. Because of the `&&` chain, a
+failure stops the run, so the files after it never execute.
+
+To run one file, call it directly: `node server.test.js`. A new `*.test.js` file
+is **not** picked up automatically. Add it to the `test` script, or CI will never
+run it.
+
+CI runs the same thing as the `Proxy Tests` step in `v2-ci.yml`
+(`cd proxy && npm ci && npm test`), which is part of the PR gate.
+
+### Dashboard (`dashboard/`)
+
+```bash
+cd dashboard
+npm ci
+npm test        # node --test 'test/**/*.test.js'
+```
+
+This runs `dashboard/test/contribute.test.js` against `dashboard/server.js`,
+which starts on a random local port and writes only to temp directories.
+Failures are reported in `node:test` format, with the failing assertion and a
+non-zero exit code. No workflow currently runs this suite, so run it yourself
+when you change `dashboard/server.js`.
+
+The Go-served UI, `src/pkg/dashboard/static/index.html`, has no browser tests.
+Its inline JavaScript is syntax-checked and run through ESLint `no-undef` by the
+`dashboard-lint.yml` workflow. Reproduce that locally:
+
+```bash
+(cd .github/scripts && npm ci --ignore-scripts --no-audit --no-fund)
+node .github/scripts/check-inline-js.js src/pkg/dashboard/static/index.html
+```
+
+### Troubleshooting
+
+- `Cannot find module 'express'` or `'ws'`: run `npm ci` in that directory first.
+  The proxy and the dashboard each have their own `node_modules`.
+- `SyntaxError` or `ERR_REQUIRE_ESM` on startup: check `node --version`. Use 22.
+  The proxy is an ES module package (`"type": "module"`), while
+  `dashboard/` uses CommonJS.
+- `EADDRINUSE`: another process holds the port. The dashboard tests pick a random
+  port, so a clash is rare. Re-run, or stop whatever is listening.
+- The check-inline-js step fails with a message about ESLint: you skipped the
+  `npm ci` in `.github/scripts`. The checker fails rather than skipping.
 
 ## Format and lint expectations
 
