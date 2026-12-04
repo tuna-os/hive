@@ -1,0 +1,1 @@
+- The security model now documents what the omp credential broker token reaches (every agent, ioscan and meeting-LLM process, outside the proxy) and what the operator must record about its scope and rotation ([#192](https://github.com/tuna-os/hive/issues/192)).

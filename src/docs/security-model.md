@@ -259,6 +259,43 @@ variable names. The dashboard never returns a key value. Agents using cloud
 CLI backends (Claude, Copilot, Codex, Goose) run with the provider credential
 you connected, because the CLI needs it.
 
+**The omp credential broker token.** `OMP_AUTH_BROKER_URL` and
+`OMP_AUTH_BROKER_TOKEN` are on the agent environment allowlist
+(`agentExecEnvNames` in `src/crux/agent/agent_exec_env.go`) because omp reads
+them from its environment. What the hive does with the pair, as the code
+stands:
+
+* **One shared value.** The hive holds a single token and copies it
+  unchanged into every agent's process environment, and into the `ioscan`
+  classifier and meeting-LLM subprocesses that run omp. Nothing is minted
+  per agent, per session or per task, and the hive cannot tell which agent
+  presented it to the broker.
+* **Readable by the agent.** The agent's user owns its process environment,
+  so the agent and anything it runs can read the token. The hive's own API
+  does not accept it, so it grants no access to the hive.
+* **Network path.** The broker host is added to the agent's `NO_PROXY`
+  (`agentNoProxy`), so requests to it bypass the hive proxy and its
+  destination guard. The broker's side of the traffic is not audited by the
+  hive.
+* **No rotation hook.** The hive reads the value once from its own
+  environment at start. Rotating it means changing the hive's environment and
+  restarting the hive, and agents' tmux servers pick the new value up on
+  restart.
+
+What the token authorizes is **decided by the broker, not by this
+repository**, and the repository holds no description of it. The operator
+must record, for their broker: which providers and accounts it can mint
+credentials for; whether a minted credential is bounded in lifetime and
+usage; whether the token can be revoked or rotated without a hive restart;
+and whether the broker logs per-caller use. Until that is documented, treat
+the token as equal to the broker's full grant, usable by any agent and any
+code an agent runs. Narrowing it is a design decision tracked in
+[#192](https://github.com/tuna-os/hive/issues/192): a per-agent token that
+the hive mints, or a broker grant limited to the providers the fleet's
+models need. After a deploy that changes any of this, rotate the broker
+token together with the dashboard token, the hub secret and the mirror
+heartbeat key.
+
 **Secrets at rest.** The secret values a spoke stores on its data volume
 (the owner-only key files under `/data/secrets`, the Copilot device-flow
 token, and the `github.token` value in the persisted runtime config) are
@@ -840,7 +877,9 @@ until code-owner review is required in branch protection.
 * **The L5 `hold` label is applied by agent policy.** The hard guarantee at
   L5 is the withheld merge permission, not the label.
 * **Cloud CLI credentials are shared with the CLI.** The placeholder-key
-  isolation applies to inference-gateway keys only.
+  isolation applies to inference-gateway keys only. The omp broker token is
+  one shared value in every agent's environment, with a scope the hive does
+  not know (see section 5).
 * **DCO is policy-driven inside Hive.** Enforce it repo-side for a hard
   guarantee.
 * **Agents share one container.** Per-user separation is not per-task
