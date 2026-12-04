@@ -154,7 +154,10 @@ go run . -only school -status-file school=school-status.json   # from tools/hive
 
 For a target that runs on Kubernetes, send the same request with
 `kubectl -n <namespace> exec deploy/hive --`. The `namespace` field in
-`targets.json` gives the namespace.
+`targets.json` gives the namespace. A target with a `container` field (for
+example `hives-school-1`) runs under Docker Compose: the runbook steps in its
+issues use `docker logs` / `docker exec` and host checks instead of `kubectl`.
+Leave `container` unset for a Kubernetes target.
 
 A status file carries no model catalog, so the model checks are skipped on
 that path.

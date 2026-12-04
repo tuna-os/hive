@@ -5,12 +5,14 @@
       "name": "school",
       "url": "https://school.tunaos.org",
       "namespace": "hive",
+      "container": "hives-school-1",
       "session_env": "HIVE_HEALTH_SESSION_SCHOOL"
     },
     {
       "name": "reef",
       "url": "https://reef.tunaos.org",
       "namespace": "hive-reef",
+      "container": "hives-reef-1",
       "session_env": "HIVE_HEALTH_SESSION_REEF"
     },
     {
