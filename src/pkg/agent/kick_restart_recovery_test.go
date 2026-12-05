@@ -61,6 +61,14 @@ func forceFastPaneShell(t *testing.T) {
 // so the goroutine is drained before the test's env restores run.
 func quiesceThenMarkReady(t *testing.T, m *Manager, name string) (wait func()) {
 	t.Helper()
+	// The ready marker is rendered ~4s after the relaunch, but the readiness
+	// clock in SendKick/RestartThenSendKick runs against the TestMain-shrunk 5s
+	// cliReadyTimeout, leaving ~1s of margin that vanishes under -race on a
+	// loaded runner ("agent worker CLI did not become ready after restart",
+	// #228). Widen it for every test that uses this helper.
+	prevTimeout := cliReadyTimeout
+	cliReadyTimeout = 20 * time.Second
+	t.Cleanup(func() { cliReadyTimeout = prevTimeout })
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
