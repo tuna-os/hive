@@ -139,6 +139,42 @@ hand:
 
 Add `--enable-linger` to fix that last one during the install rather than after.
 
+#### What the script prints
+
+The script runs nine steps. Each one prints a heading (`N/9  <name>`) and then
+`PASS`, `WARN` or `FAIL` lines. The script writes only to the terminal. It keeps
+no log file, so redirect it if you want one: `bin/hive-podman-setup.sh --rootless 2>&1 | tee setup.log`.
+Set `NO_COLOR=1` to turn colour off.
+
+| Step | What a good run shows | If it fails |
+|---|---|---|
+| 1/9 Runtime selection | no `FAIL` line | `HIVE_DEPLOY_RUNTIME` is set to something other than `podman` (exit 64), or `podman` is not on `PATH` |
+| 2/9 Host preflight | `PASS` lines from the engine, ID and storage preflights | the failing preflight names the problem (cgroup v1, missing `aardvark-dns`, no subordinate IDs). Fix it and re-run |
+| 3/9 Configuration | files written to the config directory (`~/.config/hive` rootless, `/etc/hive` rootful) | existing files are kept unless you pass `--force`. Check you can write to the directory |
+| 4/9 `dashboard.port` | `PASS` once the config reads back the port the unit probes | no `dashboard.port` in `hive.yaml`. Add the key and re-run |
+| 5/9 Secrets directory | mode 750 and group 1002 | `chmod`, `chgrp` or `podman unshare chown` failed. Check ownership of `secrets/` |
+| 6/9 Post-write preflight, units | SELinux, mount, secret and port checks pass, the image is pulled, four Quadlet units and the boot units are installed, `daemon-reload` runs | a port already in use is reported by the preflight. A pull failure stops the run. Use `--skip-pull` only if the image is already local |
+| 7/9 Start and confirm healthy | `hive.service` and `hive-gateway.service` are `active`, then `gateway answered on <port> — healthy end to end` | `activating` means Hive started but its healthcheck has not passed. Read `journalctl -u hive.service` (add `--user` when rootless). A gateway that does not answer within 60 seconds is usually DNS: check that the network backend is `netavark` and `aardvark-dns` is installed |
+| 8/9 `hivectl` | `hivectl` copied to `~/.local/bin` (rootless) or `/usr/local/bin` (rootful) | a `WARN` only. The install still succeeds, and the usual cause is an image built before #5646. The next update fixes it |
+| 9/9 Boot persistence | `lingering is enabled` (rootless) | a `WARN`. The hive runs now but will not return after a reboot. Run `loginctl enable-linger $USER`, then `bin/hive-podman-lifecycle-probe.sh check` |
+
+A successful run ends with a `Hive is running` block. The block shows the dashboard URL,
+the config, secrets and token paths, the `hivectl` path and whether the install
+survives a reboot. Read that block as the readiness check: if you see it and the
+reboot line does not say `will NOT survive`, the install is done.
+
+On failure the script prints `FAILED at step: <step>`, says that it did not roll
+back the earlier steps, and exits non-zero. Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | installed and healthy |
+| 64 | unusable invocation: unknown flag, `--enable-linger` with `--rootful`, or another runtime selected |
+| 70 | the checkout does not match what the script expects, such as a missing unit file or preflight |
+| 78 | a step failed |
+
+To retry, fix the cause and run the same command again. The script is idempotent.
+
 ### Or, by hand
 
 Worth reading even if you use the script: the comments below are where the traps
