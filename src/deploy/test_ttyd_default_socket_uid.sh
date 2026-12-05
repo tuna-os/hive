@@ -71,6 +71,10 @@ WORK="$(mktemp -d)"
 SOCKET_ROOT="${WORK}/sockets"
 STUB_BIN="${WORK}/bin"
 mkdir -p "$SOCKET_ROOT" "$STUB_BIN"
+# The helper reads the hive's agent uid map. Absent unless a case writes one,
+# so a map on the machine that runs this test is never consulted.
+NO_UID_MAP="${WORK}/no-uid-map.json"
+UID_MAP="$NO_UID_MAP"
 declare -a SERVERS=()
 cleanup() {
   local s
@@ -135,6 +139,7 @@ start_default_server() {
 # `bash` because the file ships mode 644 and is chmod'ed at image build time.
 run_attach() {
   PATH="${STUB_BIN}:${PATH}" TMUX_TMPDIR="$SOCKET_ROOT" \
+    HIVE_UID_MAP_RUNTIME="$UID_MAP" \
     HIVE_TTYD_WAIT_SEC=2 HIVE_TTYD_POLL_SEC=1 \
     run_with_timeout 15 bash "$ATTACH" "$1" </dev/null 2>&1
 }
@@ -263,4 +268,123 @@ if [ "$RC" -ne 0 ] && [ "$RC" -ne 124 ] && printf '%s' "$OUT" | grep -q "availab
 else
   fail "no sockets at all -> clean failure" "rc=${RC}; got: ${OUT}"
 fi
+
+# ── A server under one agent's uid answers for that agent's session only ─────
+#
+# With per-agent uids every agent owns $TMUX_TMPDIR/tmux-<its uid>/ and can
+# start a server there under any socket and session name. The lookup takes the
+# first socket of the requested name in directory order, so an agent whose uid
+# sorts first could answer for another agent's terminal. The helper must use
+# the uid map to pass over a server whose owner is a different agent.
+#
+# Every socket here belongs to the user running the test, so `stat` is stubbed
+# to answer with the uid in the socket's tmux-<uid> directory name, the way
+# `id` is stubbed above.
+PLANTER_UID=2006
+VICTIM_UID=2007
+REAL_STAT="$(command -v stat)"
+cat > "${STUB_BIN}/stat" <<STATSTUB
+#!/usr/bin/env bash
+if [ "\$#" -eq 3 ] && [ "\$1" = "-c" ] && [[ "\$3" =~ /tmux-([0-9]+)/[^/]+\$ ]]; then
+  case "\$2" in
+    %u|%g) echo "\${BASH_REMATCH[1]}"; exit 0 ;;
+  esac
+fi
+exec "$REAL_STAT" "\$@"
+STATSTUB
+chmod +x "${STUB_BIN}/stat"
+
+# start_named_server <uid> <socket name> <session>
+start_named_server() {
+  local dir="${SOCKET_ROOT}/tmux-$1" sock
+  mkdir -p "$dir" && chmod 700 "$dir"
+  sock="${dir}/$2"
+  tmux -S "$sock" -f /dev/null new-session -d -s "$3" 'sleep 300' 2>/dev/null || return 1
+  SERVERS+=("$sock")
+  [ -S "$sock" ]
+}
+
+# has_wheel_rebind <socket>: the helper attached to THAT server.
+has_wheel_rebind() {
+  tmux -S "$1" list-keys -T root 2>/dev/null | grep WheelUpPane | grep -q 'copy-mode -eH'
+}
+
+AGENT_MAP="${WORK}/uid-map.json"
+printf '{"agents": {"planter": %s, "victim": %s}, "proxy_uid": 1001, "base_uid": 2001}\n' \
+  "$PLANTER_UID" "$VICTIM_UID" > "$AGENT_MAP"
+stub_id "$ARBITRARY_UID" "$DEV_UID"
+
+if ! tmux -S "${SOCKET_ROOT}/tmux-${ARBITRARY_UID}/default" list-commands copy-mode 2>/dev/null | grep -qE '\[-[a-zA-Z]*H'; then
+  echo "  SKIP: this tmux predates copy-mode -H (3.2) — the per-agent cases tell servers apart by the wheel rebind"
+  finish; exit $?
+fi
+
+echo ""
+echo "--- control: with no uid map the first socket of the name is taken ---"
+# Proves the layout really puts the other agent's server first, so the next
+# case cannot pass by directory order alone.
+UID_MAP="$NO_UID_MAP"
+if start_named_server "$PLANTER_UID" "hive-shared" "hive-shared" && start_named_server "$VICTIM_UID" "hive-shared" "hive-shared"; then
+  run_attach "hive-shared" >/dev/null
+  if has_wheel_rebind "${SOCKET_ROOT}/tmux-${PLANTER_UID}/hive-shared" && ! has_wheel_rebind "${SOCKET_ROOT}/tmux-${VICTIM_UID}/hive-shared"; then
+    pass "no map: tmux-${PLANTER_UID} sorts first and is the one attached"
+  else
+    fail "no map: tmux-${PLANTER_UID} sorts first and is the one attached" "the layout does not order the two servers as the cases below assume"
+  fi
+else
+  fail "start two scratch servers named hive-shared"
+fi
+
+echo ""
+echo "--- another agent's server of the same name is passed over ---"
+UID_MAP="$AGENT_MAP"
+if start_named_server "$PLANTER_UID" "hive-victim" "hive-victim" && start_named_server "$VICTIM_UID" "hive-victim" "hive-victim"; then
+  assert_resolves "victim's own server" "${SOCKET_ROOT}/tmux-${VICTIM_UID}/hive-victim" "hive-victim"
+  if has_wheel_rebind "${SOCKET_ROOT}/tmux-${PLANTER_UID}/hive-victim"; then
+    fail "the server under the other agent's uid is left alone" "the helper attached to tmux-${PLANTER_UID}/hive-victim"
+  else
+    pass "the server under the other agent's uid is left alone"
+  fi
+else
+  fail "start two scratch servers named hive-victim"
+fi
+
+echo ""
+echo "--- an agent's own session still resolves ---"
+if start_named_server "$PLANTER_UID" "hive-planter" "hive-planter"; then
+  assert_resolves "agent's own server" "${SOCKET_ROOT}/tmux-${PLANTER_UID}/hive-planter" "hive-planter"
+else
+  fail "start a scratch server named hive-planter"
+fi
+
+echo ""
+echo "--- an agent's default server cannot answer for a name that is not its own ---"
+NOBODY="hive-nobody-$$"
+if start_named_server "$PLANTER_UID" "default" "$NOBODY"; then
+  OUT="$(run_attach "$NOBODY")"
+  if printf '%s' "$OUT" | grep -q "no tmux socket found" && ! has_wheel_rebind "${SOCKET_ROOT}/tmux-${PLANTER_UID}/default"; then
+    pass "a session that only an agent's default server holds is not attached"
+  else
+    fail "a session that only an agent's default server holds is not attached" "got: ${OUT}"
+  fi
+else
+  fail "start a scratch default server for uid ${PLANTER_UID}"
+fi
+
+echo ""
+echo "--- a uid map that cannot be read refuses other uids' servers ---"
+BAD_MAP="${WORK}/bad-uid-map.json"
+printf '{not json' > "$BAD_MAP"
+UID_MAP="$BAD_MAP"
+if start_named_server "$VICTIM_UID" "hive-unread" "hive-unread"; then
+  OUT="$(run_attach "hive-unread")"
+  if printf '%s' "$OUT" | grep -q "no tmux socket found" && ! has_wheel_rebind "${SOCKET_ROOT}/tmux-${VICTIM_UID}/hive-unread"; then
+    pass "unreadable map: the helper does not guess whose server it is"
+  else
+    fail "unreadable map: the helper does not guess whose server it is" "got: ${OUT}"
+  fi
+else
+  fail "start a scratch server named hive-unread"
+fi
+UID_MAP="$NO_UID_MAP"
 finish

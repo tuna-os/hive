@@ -201,10 +201,45 @@ AGENT_CLIENT_ENV=("PATH=${PATH}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-C.
 [ -n "${LC_ALL:-}" ] && AGENT_CLIENT_ENV+=("LC_ALL=${LC_ALL}")
 [ -n "${TZ:-}" ] && AGENT_CLIENT_ENV+=("TZ=${TZ}")
 
+# AGENT_UID_MAP is the table entrypoint.sh writes (root-owned) before any agent
+# starts: agent name -> the uid that agent runs as.
+AGENT_UID_MAP="${HIVE_UID_MAP_RUNTIME:-/var/run/hive/uid-map.json}"
+
+# socket_owner_agent UID prints the agent the uid map gives UID to, or nothing
+# when that uid is not an agent's. With no map there are no per-agent uids and
+# it prints nothing. A map that exists but cannot be read is an error (exit 2):
+# the caller then cannot tell whose server a socket is.
+socket_owner_agent() {
+  [ -e "$AGENT_UID_MAP" ] || return 0
+  python3 -c 'import json, sys
+agents = json.load(open(sys.argv[1])).get("agents") or {}
+for name, uid in agents.items():
+    if str(uid) == sys.argv[2]:
+        print(name)
+        break' "$AGENT_UID_MAP" "$1" 2>/dev/null || return 2
+}
+
+# socket_may_serve_session SOCKET: a server that runs as an agent's uid answers
+# for that agent's own session (hive-<agent>) and for no other name. Every
+# agent owns /tmp/tmux-<its uid>/ and can start a server there under any socket
+# and session name it likes, and the lookup below takes the first match in
+# directory order. Without this check an agent could stand in for another
+# agent's terminal, or for a user session, and read what the operator types
+# there. The hive's own servers (this script's uid) and uids the map does not
+# name are not agents' and are left to the checks that follow.
+socket_may_serve_session() {
+  local socket="$1" owner_uid owner_agent
+  owner_uid=$(stat -c '%u' "$socket" 2>/dev/null || echo "")
+  [ "$owner_uid" = "$(id -u)" ] && return 0
+  owner_agent=$(socket_owner_agent "$owner_uid") || return 1
+  [ -z "$owner_agent" ] || [ "hive-${owner_agent}" = "$SESSION" ]
+}
+
 socket_has_session() {
   local socket="$1"
   local owner_uid owner_gid owner_spec current_uid
   local run=()
+  socket_may_serve_session "$socket" || return 1
   owner_uid=$(stat -c '%u' "$socket" 2>/dev/null || echo "")
   owner_gid=$(stat -c '%g' "$socket" 2>/dev/null || echo "")
   current_uid=$(id -u)
