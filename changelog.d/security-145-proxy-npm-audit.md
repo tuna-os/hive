@@ -1,0 +1,1 @@
+- Dashboard proxy npm lockfile refreshed with `npm audit fix`: `proxy-addr` 2.0.7 → patched (GHSA-jqcg-44mw-7w3h, IP spoofing via IPv4-mapped IPv6 trust subnet), plus `http-proxy-middleware`, `ws` and `qs` advisories; `npm audit` now reports 0 vulnerabilities in `src/proxy` (#145).
