@@ -38,8 +38,8 @@ func TestBuildSnapshotProdRunsBuilderWithAuthEnv(t *testing.T) {
 	if !slices.Equal(gotArgs, wantArgs) {
 		t.Fatalf("args = %#v, want %#v", gotArgs, wantArgs)
 	}
-	if !slices.Contains(gotEnv, "NODE_TLS_REJECT_UNAUTHORIZED=0") {
-		t.Fatalf("env missing NODE_TLS_REJECT_UNAUTHORIZED: %#v", gotEnv)
+	if slices.Contains(gotEnv, "NODE_TLS_REJECT_UNAUTHORIZED=0") {
+		t.Fatalf("env must not disable TLS verification: %#v", gotEnv)
 	}
 	if !slices.Contains(gotEnv, "DASHBOARD_AUTH_TOKEN=test-token") {
 		t.Fatalf("env missing auth token: %#v", gotEnv)
