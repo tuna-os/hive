@@ -1,0 +1,1 @@
+- [`docs/NOUS_GATE.md`](docs/NOUS_GATE.md) documents the Nous helper scripts in `bin/` (`nous-install.sh`, `nous-runner.sh`, `nous-hive-gate.py`, `nous-sync.py`): the observe/suggest/evolve modes, the repo-scope-forces-suggest rule, the gate's dashboard protocol and 30-minute auto-reject, the governor overlay, and the environment variables. Closes the remaining gap in #115.
