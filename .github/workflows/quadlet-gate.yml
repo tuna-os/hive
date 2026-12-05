@@ -82,7 +82,7 @@ concurrency:
 jobs:
   quadlet-gate:
     name: quadlet --dryrun, rootful and --user
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     env:
