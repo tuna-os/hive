@@ -102,6 +102,8 @@ type HiveReport struct {
 	Name      string `json:"name"`
 	URL       string `json:"url"`
 	Namespace string `json:"namespace,omitempty"`
+	Runtime   string `json:"runtime,omitempty"`
+	Container string `json:"container,omitempty"`
 	HiveID    string `json:"hive_id,omitempty"`
 	Level     Level  `json:"level"`
 	// AuthTier: "public" (no credential), "session" (read-role session

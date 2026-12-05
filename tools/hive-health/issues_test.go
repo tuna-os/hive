@@ -127,3 +127,61 @@ func TestAdviceCoversEveryFailKind(t *testing.T) {
 		}
 	}
 }
+
+// Advice that names a host command must match how the target is hosted.
+func TestAdviceMatchesRuntime(t *testing.T) {
+	kinds := []string{"reachability", "deep-health", "ready", "github-auth", "governor", "crash-loop",
+		"crash-loop-operator", "kick-stale", "hub-heartbeat"}
+	human := func(h HiveReport) string {
+		var b strings.Builder
+		for _, k := range kinds {
+			a := adviceFor(k, h)
+			b.WriteString(strings.Join(a.Human, "\n"))
+			b.WriteString("\n")
+		}
+		return b.String()
+	}
+
+	compose := human(HiveReport{Name: "school", URL: "https://school.tunaos.org", Runtime: RuntimeCompose, Container: "hives-school-1"})
+	for _, want := range []string{"docker logs hives-school-1 --tail=200", "docker exec hives-school-1 tmux capture-pane", "docker ps"} {
+		if !strings.Contains(compose, want) {
+			t.Errorf("compose advice lacks %q:\n%s", want, compose)
+		}
+	}
+	for _, bad := range []string{"kubectl", "pod", "CronJob", "cronjob"} {
+		if strings.Contains(compose, bad) {
+			t.Errorf("compose advice mentions %q:\n%s", bad, compose)
+		}
+	}
+
+	// A target with only a namespace keeps the Kubernetes steps.
+	k8s := human(HiveReport{Name: "reilly", URL: "https://hive.reilly.asia", Namespace: "hive-hanthor"})
+	for _, want := range []string{"kubectl -n hive-hanthor get pods", "kubectl -n hive-hanthor logs deploy/hive --tail=200", "kubectl -n hive-hanthor exec deploy/hive -- tmux capture-pane"} {
+		if !strings.Contains(k8s, want) {
+			t.Errorf("kubernetes advice lacks %q:\n%s", want, k8s)
+		}
+	}
+	if strings.Contains(k8s, "docker") {
+		t.Errorf("kubernetes advice mentions docker:\n%s", k8s)
+	}
+}
+
+func TestParseConfigRuntime(t *testing.T) {
+	ok := `{"hives":[{"name":"a","url":"https://a.example","runtime":"compose","container":"hives-a-1"},
+		{"name":"b","url":"https://b.example","namespace":"ns"}]}`
+	c, err := ParseConfig([]byte(ok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Hives[0].Runtime != RuntimeCompose || c.Hives[0].Container != "hives-a-1" || c.Hives[1].Runtime != "" {
+		t.Fatalf("unexpected targets: %+v", c.Hives)
+	}
+	for _, bad := range []string{
+		`{"hives":[{"name":"a","url":"https://a.example","runtime":"compose"}]}`,
+		`{"hives":[{"name":"a","url":"https://a.example","runtime":"nomad"}]}`,
+	} {
+		if _, err := ParseConfig([]byte(bad)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}

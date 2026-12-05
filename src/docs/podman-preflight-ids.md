@@ -108,6 +108,8 @@ network.
 | --- | --- |
 | Backend `netavark` | pass |
 | Backend `cni` | warn — retired upstream in favour of netavark |
+| Backend `netavark` and `aardvark-dns` found on `PATH` or in a Podman helper directory | pass |
+| Backend `netavark` but `aardvark-dns` **not installed** | **fail** — the gateway cannot resolve `hive` and `:3001` serves 502s |
 | Helper named by the engine and present on the host | pass |
 | Helper named by the engine but **not installed** | **fail** |
 | Engine reports no helper | warn |
@@ -120,6 +122,7 @@ network.
 | `HIVE_PODMAN_MIN_SUBID_COUNT` | `65536` | Smallest delegated range treated as sufficient. |
 | `HIVE_PODMAN_SUBUID_FILE` | `/etc/subuid` | Table to read. Parameterised for the contract tests. |
 | `HIVE_PODMAN_SUBGID_FILE` | `/etc/subgid` | Table to read. Parameterised for the contract tests. |
+| `HIVE_PODMAN_AARDVARK_DIRS` | `/usr/libexec/podman /usr/lib/podman /usr/local/libexec/podman /usr/local/lib/podman` | Directories searched for `aardvark-dns` in addition to `PATH`. |
 
 ## Tests
 
