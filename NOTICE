@@ -2404,9 +2404,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 -----------------------------------------------------------------------------
 
 Package:  go.opentelemetry.io/otel/exporters/otlp/otlptrace
-Version:  v1.46.0
+Version:  v1.47.0
 License:  Apache-2.0
-Source:   https://github.com/open-telemetry/opentelemetry-go/blob/exporters/otlp/otlptrace/v1.46.0/exporters/otlp/otlptrace/LICENSE
+Source:   https://github.com/open-telemetry/opentelemetry-go/blob/exporters/otlp/otlptrace/v1.47.0/exporters/otlp/otlptrace/LICENSE
 
                                  Apache License
                            Version 2.0, January 2004
@@ -2642,9 +2642,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 -----------------------------------------------------------------------------
 
 Package:  go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp
-Version:  v1.46.0
+Version:  v1.47.0
 License:  Apache-2.0
-Source:   https://github.com/open-telemetry/opentelemetry-go/blob/exporters/otlp/otlptrace/otlptracehttp/v1.46.0/exporters/otlp/otlptrace/otlptracehttp/LICENSE
+Source:   https://github.com/open-telemetry/opentelemetry-go/blob/exporters/otlp/otlptrace/otlptracehttp/v1.47.0/exporters/otlp/otlptrace/otlptracehttp/LICENSE
 
                                  Apache License
                            Version 2.0, January 2004
@@ -4265,9 +4265,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 -----------------------------------------------------------------------------
 
 Package:  google.golang.org/genproto/googleapis/api
-Version:  v0.0.0-20260819154853-08b0e4226688
+Version:  v0.0.0-20260928230214-8a89bd6388cc
 License:  Apache-2.0
-Source:   https://github.com/googleapis/go-genproto/blob/08b0e4226688/googleapis/api/LICENSE
+Source:   https://github.com/googleapis/go-genproto/blob/8a89bd6388cc/googleapis/api/LICENSE
 
 
                                  Apache License
@@ -4475,9 +4475,9 @@ Source:   https://github.com/googleapis/go-genproto/blob/08b0e4226688/googleapis
 -----------------------------------------------------------------------------
 
 Package:  google.golang.org/genproto/googleapis/rpc/status
-Version:  v0.0.0-20260819154853-08b0e4226688
+Version:  v0.0.0-20260928230214-8a89bd6388cc
 License:  Apache-2.0
-Source:   https://github.com/googleapis/go-genproto/blob/08b0e4226688/googleapis/rpc/LICENSE
+Source:   https://github.com/googleapis/go-genproto/blob/8a89bd6388cc/googleapis/rpc/LICENSE
 
 
                                  Apache License
@@ -4685,9 +4685,9 @@ Source:   https://github.com/googleapis/go-genproto/blob/08b0e4226688/googleapis
 -----------------------------------------------------------------------------
 
 Package:  google.golang.org/grpc
-Version:  v1.83.1
+Version:  v1.83.2
 License:  Apache-2.0
-Source:   https://github.com/grpc/grpc-go/blob/v1.83.1/LICENSE
+Source:   https://github.com/grpc/grpc-go/blob/v1.83.2/LICENSE
 
 
                                  Apache License

@@ -1212,12 +1212,22 @@ var runSnapshotBuilder = func(args []string, env []string) ([]byte, error) {
 }
 
 // snapshotBuilderEnv returns the environment for the Node snapshot builder.
-// NODE_TLS_REJECT_UNAUTHORIZED=0 is always set for the localhost fetch. When
+// The builder fetches the dashboard over plain http://localhost, so TLS
+// verification is never needed and is deliberately left enabled: setting
+// NODE_TLS_REJECT_UNAUTHORIZED=0 would turn it off for every outbound TLS
+// connection of the Node process (#86). Any inherited value of that variable
+// is dropped so an operator's environment cannot disable it either. When
 // authToken is non-empty it is exposed as DASHBOARD_AUTH_TOKEN so the builder
 // can send the trusted X-Hive-Internal header and receive live data instead of
 // a 401. Open/no-auth spokes (empty token) get the prior behavior unchanged.
 func snapshotBuilderEnv(baseEnv []string, authToken string) []string {
-	env := append(baseEnv, "NODE_TLS_REJECT_UNAUTHORIZED=0")
+	env := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, "NODE_TLS_REJECT_UNAUTHORIZED=") {
+			continue
+		}
+		env = append(env, kv)
+	}
 	if authToken != "" {
 		env = append(env, "DASHBOARD_AUTH_TOKEN="+authToken)
 	}
