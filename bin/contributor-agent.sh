@@ -194,7 +194,7 @@ fi
 
 # Extension seam for downstream images (kubestellar/hive#2393 item 4). A derived
 # image (e.g. projectbluefin/donate-clanker) can drop *.sh into
-# /etc/hive/entrypoint.d/ and/or set HIVE_PRE_AGENT_HOOK to run setup here —
+# /etc/hive/entrypoint.d/ to run setup here —
 # after the full contributor env and default backend helpers are available,
 # before backend detection and the tmux launch — WITHOUT forking this entrypoint
 # and re-implementing the tmux wait/attach logic. Sourced (not exec'd) so hooks
@@ -209,9 +209,12 @@ if [[ -d "$ENTRYPOINT_HOOK_DIR" ]]; then
     source "$_hook"
   done
 fi
+# HIVE_PRE_AGENT_HOOK (an env var eval'd as shell) was removed: any actor able
+# to set one environment variable got arbitrary code execution with the agent's
+# tokens (tuna-os/hive#93). Ship a *.sh file in the hook dir instead.
 if [[ -n "${HIVE_PRE_AGENT_HOOK:-}" ]]; then
-  echo "Running HIVE_PRE_AGENT_HOOK"
-  eval "$HIVE_PRE_AGENT_HOOK"
+  echo "WARNING: HIVE_PRE_AGENT_HOOK is no longer supported and was ignored;" \
+    "put the setup in a *.sh file under ${ENTRYPOINT_HOOK_DIR}" >&2
 fi
 
 # LiteLLM backend: Claude Code pointed at the contributor's own LiteLLM proxy.
