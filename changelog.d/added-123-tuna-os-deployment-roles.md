@@ -1,0 +1,1 @@
+- `docs/tuna-os-deployment-topology.md` documents what each Tuna OS host does (hub, School, Reef, and the `hive.tunaos.org` alias), how the hives relate, and which facts (repository lists, on-call, update steps) are not recorded in the repository, with a short runbook ([#123](https://github.com/tuna-os/hive/issues/123)).
