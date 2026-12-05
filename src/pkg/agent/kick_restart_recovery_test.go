@@ -159,6 +159,15 @@ func TestRestartThenSendKick_CleanSlateThenDelivers(t *testing.T) {
 	t.Setenv("HIVE_WORK_DIR", t.TempDir())
 	forceFastPaneShell(t)
 
+	// quiesceThenMarkReady renders the ready marker ~4s after the relaunch, but
+	// the readiness clock inside RestartThenSendKick starts only after Restart
+	// returns, so the TestMain-shrunk 5s cliReadyTimeout leaves ~1s of margin —
+	// not enough under -race on a loaded runner (flaked "CLI not ready after
+	// restart" across several PRs). Widen it for this test only.
+	prevTimeout := cliReadyTimeout
+	cliReadyTimeout = 20 * time.Second
+	t.Cleanup(func() { cliReadyTimeout = prevTimeout })
+
 	m := NewManager(map[string]config.AgentConfig{
 		"worker": makeAgentConfig("claude", "sonnet"),
 	}, discardLogger(), ProjectContext{})
