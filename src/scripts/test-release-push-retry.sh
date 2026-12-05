@@ -306,9 +306,10 @@ if release_perms.get("statuses") != "write":
 # back for that work. Without it, releases silently stop under sustained
 # merge traffic, which is exactly the failure this guards.
 triggers = w.get(True) or w.get("on") or {}
-if "schedule" not in triggers:
-    bad("the schedule backstop is gone — a deferred or never-fired release "
-        "opportunity would again be lost with nothing to recover it (#5318)")
+# tuna-os/hive#39: the fork runs manual-only (stock upstream feeds the fleet),
+# so the schedule backstop is intentionally off; require only the manual path.
+if "workflow_dispatch" not in triggers:
+    bad("the manual workflow_dispatch trigger is gone — no way left to cut a release")
 # The backstop releases v4's CURRENT tip, so it must first prove docker.yml
 # published images for that tip; otherwise it would tag a commit whose
 # digest does not exist (this workflow retags, it never rebuilds).

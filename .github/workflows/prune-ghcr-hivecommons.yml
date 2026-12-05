@@ -59,7 +59,7 @@ env:
 jobs:
   prune:
     if: github.repository_owner == 'hivecommons'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Prune untagged hive images
         # v3.1.0+ AUTOMATICALLY protects per-architecture child manifests that
@@ -91,7 +91,7 @@ jobs:
   # at the hivecommons packages and this repo's own branch list.
   prune-orphan-branch-tags:
     if: github.repository_owner == 'hivecommons'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Delete orphaned <branch>-latest tags
         env:
@@ -157,7 +157,7 @@ jobs:
   # candidate, edge, latest, or future channel names) are never deleted.
   prune-old-sha-tags:
     if: github.repository_owner == 'hivecommons'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Delete old pure short-SHA image tags
         env:
