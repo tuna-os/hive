@@ -175,7 +175,7 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'v4' )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       release: ${{ steps.derive.outputs.release }}
       version: ${{ steps.derive.outputs.version }}
@@ -270,7 +270,7 @@ jobs:
   precheck:
     needs: decide
     if: needs.decide.outputs.release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       proceed: ${{ steps.tip.outputs.proceed }}
     steps:
@@ -293,7 +293,7 @@ jobs:
   release:
     needs: [decide, precheck]
     if: needs.decide.outputs.release == 'true' && needs.precheck.outputs.proceed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Job-level permissions replace the workflow defaults. Repeat the release
     # job's existing scopes and add statuses:write only here, so decide and
     # precheck cannot manufacture a required context (#5356).
