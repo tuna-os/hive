@@ -1,0 +1,1 @@
+The mutation executor can now self-reconcile an Unknown operation against authoritative external state (via an optional observer) instead of refusing every retry forever after an uncertain effect such as a GitHub 502.

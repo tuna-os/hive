@@ -155,6 +155,28 @@ func TestExecutor_UncertainEffectReconcilesBeforeRetry(t *testing.T) {
 	}
 }
 
+// An Unknown entry self-reconciles through Observe: not applied releases it
+// for one retry; an unknown observation keeps the latch.
+func TestExecutor_ObserveSelfReconcilesUnknown(t *testing.T) {
+	x, c, now := newExecutor(t, proof.ModeEnforce)
+	g, _ := x.Ledger.Acquire(c, "alice", ttl, now)
+	e := testEffect()
+	if _, err := x.Execute(e, g.Epoch, "alice", func() (string, error) {
+		return "", fmt.Errorf("502 bad gateway")
+	}); err == nil {
+		t.Fatal("uncertain effect must surface an error")
+	}
+	x.Observe = func(Effect) (ExternalState, error) { return ExternalState{}, nil }
+	if _, err := x.Execute(e, g.Epoch, "alice", func() (string, error) { return "dup", nil }); !errors.Is(err, ErrNeedsReconciliation) {
+		t.Fatalf("unknown observation must keep the latch: %v", err)
+	}
+	x.Observe = func(Effect) (ExternalState, error) { return ExternalState{Known: true}, nil }
+	op, err := x.Execute(e, g.Epoch, "alice", func() (string, error) { return "acme/widgets#101", nil })
+	if err != nil || op.Status != StatusApplied {
+		t.Fatalf("self-reconciled retry must proceed: %+v %v", op, err)
+	}
+}
+
 // Row: mode inertness. Off touches neither ledger nor journal and runs the
 // effect directly (byte-identical legacy behavior); shadow records but never
 // fences — even a stale epoch executes.
