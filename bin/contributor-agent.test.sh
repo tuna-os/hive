@@ -69,31 +69,33 @@ case "$output" in
     ;;
 esac
 
+# HIVE_PRE_AGENT_HOOK must NOT be eval'd (tuna-os/hive#93).
+pwn_marker="${WORK_DIR}/pre-agent-hook-pwned"
 hook_output="$(
   env -i \
     PATH="${PATH}" \
     HOME="$HOME_DIR" \
     HIVE_REGISTRATION_TOKEN="test-token" \
     HIVE_ENTRYPOINT_HOOK_DIR="${WORK_DIR}/empty-entrypoint.d" \
-    HIVE_PRE_AGENT_HOOK='backend_binary(){ echo "goose-from-pre-agent-hook"; }; backend_perm_flag(){ echo "--from-pre-agent-hook"; }' \
+    HIVE_PRE_AGENT_HOOK="touch '${pwn_marker}'; backend_binary(){ echo injected; }" \
     HIVE_CONTRIBUTOR_AGENT_TEST_RESOLVE_BACKEND=1 \
     AGENT_BACKEND=goose \
-    bash "${ROOT_DIR}/bin/contributor-agent.sh"
+    bash "${ROOT_DIR}/bin/contributor-agent.sh" 2>&1
 )"
 
+if [[ -e "$pwn_marker" ]]; then
+  echo "HIVE_PRE_AGENT_HOOK was executed; it must be ignored" >&2
+  exit 1
+fi
 case "$hook_output" in
-  *"backend_binary=goose-from-pre-agent-hook"* ) ;;
-  *)
-    echo "expected HIVE_PRE_AGENT_HOOK backend_binary override to survive; got:" >&2
+  *"backend_binary=injected"* )
+    echo "HIVE_PRE_AGENT_HOOK overrode backend_binary; got:" >&2
     echo "$hook_output" >&2
     exit 1
     ;;
-esac
-
-case "$hook_output" in
-  *"backend_perm_flag=--from-pre-agent-hook"* ) ;;
+  *"HIVE_PRE_AGENT_HOOK is no longer supported"* ) ;;
   *)
-    echo "expected HIVE_PRE_AGENT_HOOK backend_perm_flag override to survive; got:" >&2
+    echo "expected an ignored-hook warning; got:" >&2
     echo "$hook_output" >&2
     exit 1
     ;;
