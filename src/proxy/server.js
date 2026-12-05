@@ -1453,5 +1453,12 @@ server.on('upgrade', (req, socket, head) => {
     }
     req.url = stripSensitiveTerminalQuery(req.url);
     ttydProxy.upgrade(req, socket, head);
+    return;
   }
+  // No websocket endpoint lives at any other path, so close the socket. Node
+  // hands an upgraded socket over with no 'error' listener. Left alone, it
+  // stays open for as long as the peer likes, and a connection reset on it
+  // is an unhandled 'error' event, which ends this process. The entrypoint
+  // does not restart the proxy.
+  socket.destroy();
 });
