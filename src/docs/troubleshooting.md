@@ -159,6 +159,10 @@ Liveness is judged by the governor's in-process health check, so an agent that k
 1. **Read the work counts, not just liveness.** If an agent reports "Issues triaged: 0" cycle after cycle in the logs, that is the signal — `kubectl -n hive logs deploy/hive | grep <agent>` or attach to the session.
 2. **Cross-check an external surface.** Confirm the effect the agent is supposed to produce (a GitHub API query for the PRs/issues it claims to have handled) rather than trusting its self-reported state.
 
+## The hold-PR backlog is growing
+
+The dashboard shows "awaiting human review — N held for approval" and N keeps rising. Agents in hold-gated mode never merge or remove `hold`, so the queue only drains when a maintainer reviews it. Follow the [hold-PR review runbook](hold-pr-review-runbook.md): list the queue oldest first, triage by CI state, and close stale or superseded PRs rather than letting them accumulate. PRs carrying `needs-human` stopped their automated fix loop and need a person to read the escalation comment first.
+
 ## An agent session completes but no branch or PR appears
 
 The agent ran, the session ended cleanly, the fleet view shows it healthy — and there is no PR and no branch on the remote. Often the agent's own summary says so plainly, in words like "branch committed locally but push failed due to git authentication issue."
