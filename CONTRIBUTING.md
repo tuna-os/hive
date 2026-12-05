@@ -24,6 +24,16 @@ Never post account credentials or API keys in issues or pull requests.
 - Follow the [KubeStellar Code of Conduct](CODE_OF_CONDUCT.md) and [Hive governance](GOVERNANCE.md).
 - Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
+## Contributing to the tuna-os fork
+
+This repository is the `tuna-os` fork of `hivecommons/hive`. This guide is upstream's text, so read [FORK.md](FORK.md) first: it sets the fork's scope and sync policy.
+
+- **Send it upstream** if any fork would want the change: a bug fix in Hive code, a generic feature, or a security report. Open the issue or PR on [`hivecommons/hive`](https://github.com/hivecommons/hive). Every patch kept here must be rebased on each sync, so the fork's goal is a delta near zero.
+- **Send it here** if it is specific to how Tuna OS runs its fleet: registry, org configuration, `tools/hive-health/`, or the fork's own sync. The routing table in [FORK.md](FORK.md#where-to-send-things) lists each case.
+- **Not sure?** Open an issue here and ask before you start work. Say what the change does and why it might be generic.
+- **CI differs from upstream.** The one deliberate delta is `runs-on:`: this fork uses `ubuntu-latest` and `ubuntu-24.04-arm`, where upstream uses `[self-hosted, hive]`. Do not copy upstream's labels into a workflow here.
+- **Syncs with upstream** are merges of `upstream/v4` with a merge commit, never a squash. The fork re-applies its `runs-on:` values after each sync. To see how far behind the fork is, run the `gh api` compare command in [FORK.md](FORK.md#staying-current-with-upstream). If your PR conflicts after a sync, rebase it on `v4` and keep upstream's side of any file that is not on the fork's delta list.
+
 ## Repository layout
 
 - `src/` — the current Go module (`github.com/hivecommons/hive`) and the main development target for this repository.
