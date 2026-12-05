@@ -262,6 +262,12 @@ backend-smoke backends="claude codex":
 test-issue-classifier:
     bash bin/test_issue_classifier.sh
 
+# Contract tests for bin/pr-cluster-detector.sh (label-combo and failure-mode
+# clusters, de-duplication across clusters). Hermetic: no network, no /var writes.
+# Usage: just test-pr-cluster-detector
+test-pr-cluster-detector:
+    bash bin/test_pr_cluster_detector.sh
+
 # Contract tests for bin/hive-open-pr.sh (the agent PR-request chokepoint):
 # argument validation, empty base when omitted, JSON escaping, ignored gh flags.
 # Hermetic: request dir is a temp dir, no network, no /var writes.

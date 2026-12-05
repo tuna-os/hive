@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   prune:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: github.repository_owner == 'kubestellar'
     steps:
       - name: Prune untagged hive images
@@ -60,7 +60,7 @@ jobs:
   # tag with no matching live branch, sparing SHA tags (7 hex chars) and the
   # long-lived branches themselves.
   prune-orphan-branch-tags:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: github.repository_owner == 'kubestellar'
     steps:
       - name: Delete orphaned <branch>-latest tags
@@ -128,7 +128,7 @@ jobs:
   # (v4-latest, stable, candidate, edge, latest, or future channel names) are
   # never deleted by this job.
   prune-old-sha-tags:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: github.repository_owner == 'kubestellar'
     steps:
       - name: Delete old pure short-SHA image tags
