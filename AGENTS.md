@@ -11,7 +11,7 @@ deployed at [hive.tunaos.org](https://hive.tunaos.org) to run agents across
 the `tuna-os` organization. Default branch is `v4`, tracking upstream `v4`.
 
 Fork policy: keep the delta near zero and send generic changes upstream. The
-one deliberate delta is CI `runs-on:` values (`ubuntu-latest` /
+one deliberate delta is CI `runs-on:` values (`ubuntu-24.04` /
 `ubuntu-24.04-arm` instead of upstream's `[self-hosted, hive]`), re-applied on
 every sync. Syncs are merges of `upstream/v4` with a merge commit — never a
 squash, which re-creates duplicated history.
