@@ -1,6 +1,7 @@
 package mutation
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -40,6 +41,10 @@ type Executor struct {
 	Mode string
 	// Now supplies the clock; nil means time.Now.
 	Now func() time.Time
+	// Observe, when set, queries authoritative external state (for
+	// EffectCreatePR: the open-PR-by-head lookup). Execute uses it to
+	// self-reconcile an Unknown/Planned entry instead of latching forever.
+	Observe func(Effect) (ExternalState, error)
 }
 
 func (x Executor) now() time.Time {
@@ -91,6 +96,17 @@ func (x Executor) Execute(e Effect, epoch uint64, holder string, effect EffectFu
 
 	// Intent before effect, durably.
 	op, err := x.Journal.Begin(e, epoch, holder, now)
+	if errors.Is(err, ErrNeedsReconciliation) && x.Observe != nil {
+		// Self-reconcile against authoritative state: an unresolved entry
+		// must not latch retries forever. An observer failure leaves the
+		// latch in place.
+		state, obsErr := x.Observe(e)
+		if obsErr == nil {
+			if _, recErr := x.Journal.Reconcile(e.LogicalID(), state, x.now()); recErr == nil {
+				op, err = x.Journal.Begin(e, epoch, holder, x.now())
+			}
+		}
+	}
 	if err != nil {
 		return Operation{}, err
 	}
