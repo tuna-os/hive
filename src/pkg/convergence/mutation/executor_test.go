@@ -177,6 +177,30 @@ func TestExecutor_ObserveSelfReconcilesUnknown(t *testing.T) {
 	}
 }
 
+// An uncertain effect that observation shows did land returns its recorded
+// result (the caller gets the PR, not an empty Operation) and is not repeated.
+func TestExecutor_ObservedAppliedReturnsRecordedResult(t *testing.T) {
+	x, c, now := newExecutor(t, proof.ModeEnforce)
+	g, _ := x.Ledger.Acquire(c, "alice", ttl, now)
+	e := testEffect()
+	if _, err := x.Execute(e, g.Epoch, "alice", func() (string, error) {
+		return "", fmt.Errorf("502 bad gateway")
+	}); err == nil {
+		t.Fatal("uncertain effect must surface an error")
+	}
+	x.Observe = func(Effect) (ExternalState, error) {
+		return ExternalState{Known: true, Applied: true, Result: "acme/widgets#101"}, nil
+	}
+	ran := false
+	op, err := x.Execute(e, g.Epoch, "alice", func() (string, error) {
+		ran = true
+		return "dup", nil
+	})
+	if err != nil || ran || op.Status != StatusApplied || op.Result != "acme/widgets#101" {
+		t.Fatalf("observed-applied must return the recorded result unrepeated: ran=%v op=%+v err=%v", ran, op, err)
+	}
+}
+
 // A Planned entry is an attempt still in flight, not an uncertain effect:
 // observing it must not release a second attempt that would duplicate it.
 func TestExecutor_ObserveDoesNotReleasePlanned(t *testing.T) {

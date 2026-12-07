@@ -112,6 +112,11 @@ func (x Executor) Execute(e Effect, epoch uint64, holder string, effect EffectFu
 		state, obsErr := x.Observe(e)
 		if obsErr == nil {
 			if _, recErr := x.Journal.Reconcile(e.LogicalID(), state, x.now()); recErr == nil {
+				if done, ok := x.Journal.Get(e.LogicalID()); ok && done.Status == StatusApplied {
+					// The uncertain effect did land: return its recorded
+					// result (PR URL/number) without repeating it.
+					return done, nil
+				}
 				op, err = x.Journal.Begin(e, epoch, holder, x.now())
 			}
 		}
