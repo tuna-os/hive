@@ -9,6 +9,12 @@ import (
 	"time"
 )
 
+// Hosting runtimes a target can declare.
+const (
+	RuntimeKubernetes = "kubernetes"
+	RuntimeCompose    = "compose"
+)
+
 // Target is one Hive to probe.
 type Target struct {
 	// Name is the short, stable key for this Hive. It is the de-duplication
@@ -20,6 +26,13 @@ type Target struct {
 	// to write runbook commands for a human into the issue body; the probe
 	// never talks to Kubernetes.
 	Namespace string `json:"namespace,omitempty"`
+	// Runtime says how the Hive is hosted: "kubernetes" (the default when
+	// empty) or "compose". It only selects which host commands the issue body
+	// suggests to a human; the probe never talks to either.
+	Runtime string `json:"runtime,omitempty"`
+	// Container is the Docker Compose container name (for example
+	// "hives-school-1"). Required when Runtime is "compose".
+	Container string `json:"container,omitempty"`
 	// SessionEnv names an environment variable that MAY hold a hive_session
 	// cookie value for a read-role dashboard account. When the variable is
 	// unset or empty the probe uses public endpoints only.
@@ -175,6 +188,15 @@ func ParseConfig(b []byte) (Config, error) {
 			return Config{}, fmt.Errorf("targets: duplicate hive name %q", h.Name)
 		}
 		seen[h.Name] = true
+		switch h.Runtime {
+		case "", RuntimeKubernetes:
+		case RuntimeCompose:
+			if h.Container == "" {
+				return Config{}, fmt.Errorf("targets: hive %q: runtime %q needs a container name", h.Name, h.Runtime)
+			}
+		default:
+			return Config{}, fmt.Errorf("targets: hive %q: runtime must be %q or %q, got %q", h.Name, RuntimeKubernetes, RuntimeCompose, h.Runtime)
+		}
 		u, err := url.Parse(h.URL)
 		if err != nil || u.Scheme != "https" || u.Host == "" {
 			return Config{}, fmt.Errorf("targets: hive %q: url must be an https URL, got %q", h.Name, h.URL)

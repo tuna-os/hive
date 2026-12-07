@@ -100,7 +100,7 @@ jobs:
   # commit status. Ordinary pull requests still need this job unchanged so
   # their head SHA receives the required `gate` check-run (#4965).
   gate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       push: ${{ steps.decide.outputs.push }}
       cross_org: ${{ steps.registries.outputs.cross_org }}
@@ -195,7 +195,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
@@ -404,7 +404,7 @@ jobs:
   # is skipped entirely.
   merge:
     if: needs.gate.outputs.push == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [gate, build]
     steps:
       - name: Checkout tag publisher
@@ -545,7 +545,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
@@ -606,7 +606,7 @@ jobs:
 
   merge-contributor:
     if: needs.gate.outputs.push == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [gate, build-contributor]
     steps:
       - name: Checkout tag publisher
@@ -719,7 +719,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
@@ -789,7 +789,7 @@ jobs:
 
   merge-hub:
     if: needs.gate.outputs.push == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [gate, build-hub]
     steps:
       - name: Checkout tag publisher
