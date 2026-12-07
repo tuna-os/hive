@@ -48,6 +48,19 @@ Hive reads `/etc/hive/hive.yaml` by default, or `HIVE_CONFIG`/`--config` when se
 
 In Kubernetes, edit the ConfigMap/Secret source and restart the pod; dashboard edits are stored in the `/data` PVC overlay. In Docker Compose, edit the bind-mounted `src/hive.yaml` or the dashboard overlay and restart `hive`.
 
+## A repo edit in the seed config has no effect (`project.repos` drift)
+
+After the first boot, `/data/hive.yaml.runtime` is the source of truth. The entrypoint copies it over the config path on every start, and every save writes it. An edit made only to the seed (`config/hive.yaml`, `/etc/hive/hive.yaml`, or the ConfigMap) is therefore overwritten at the next restart.
+
+Make `project.repos` edits in `/data/hive.yaml.runtime` or through the dashboard. Keep the seed in step so a fresh hive starts with the same list. Back up the file first (`cp /data/hive.yaml.runtime /data/hive.yaml.runtime.bak-<reason>-<ts>`), then restart the hive.
+
+Two kinds of drift show up as wasted API budget or standing alerts:
+
+- **Renamed repo.** The old name returns 404 on every call, with an alert such as `App installation does not include <org>/<old-name>`. The new repo has no coverage until the list is changed. `GET /repos/<org>/<old-name>` answers 301 with the new name.
+- **Archived repo.** It is polled every cycle but never has new work. Remove it from `project.repos`.
+
+To audit a list, compare it against `gh repo list <org> --json name,isArchived --limit 200`. Also look for active repos with open issues or PRs that no spoke watches.
+
 ## GitHub credentials are missing or invalid
 
 When no token or App credentials are usable, Hive starts the dashboard but disables write-capable GitHub work. The code logs these exact messages from `src/cmd/hive/main.go` depending on the state:

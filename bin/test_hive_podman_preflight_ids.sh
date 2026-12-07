@@ -74,12 +74,19 @@ cat >"${FAKE_BIN}/pasta" <<'EOF'
 exit 0
 EOF
 
+# aardvark-dns lives in its own directory so a case can take it off PATH
+# without also losing the fake podman.
+AARDVARK_BIN="${TEST_TMP}/aardvark"
+mkdir -p "$AARDVARK_BIN"
+printf '#!/bin/sh\nexit 0\n' >"${AARDVARK_BIN}/aardvark-dns"
+chmod +x "${AARDVARK_BIN}/aardvark-dns"
+
 chmod +x "${FAKE_BIN}"/*
 
 # PATH is the fake bin ALONE. The preflight needs only podman, stat and shell
 # builtins, so nothing real leaks in — which is what makes "slirp4netns is not
 # installed" a fact of the fixture instead of a fact of the host.
-TEST_PATH="${FAKE_BIN}"
+TEST_PATH="${FAKE_BIN}:${AARDVARK_BIN}"
 
 SUBUID="${TEST_TMP}/subuid"
 SUBGID="${TEST_TMP}/subgid"
@@ -110,6 +117,7 @@ run_preflight() {
     "HIVE_PODMAN_SUBUID_FILE=${SUBUID}"
     "HIVE_PODMAN_SUBGID_FILE=${SUBGID}"
     "USER=testuser"
+    "HIVE_PODMAN_AARDVARK_DIRS=${TEST_TMP}/no-such-dir"
   )
   env+=("$@")
   : >"$CALL_LOG"
@@ -135,7 +143,7 @@ assert_contains "$PREFLIGHT_OUT" "✓ Graphroot:" "healthy graphroot"
 assert_contains "$PREFLIGHT_OUT" "on btrfs" "graphroot fstype reported"
 assert_contains "$PREFLIGHT_OUT" "✓ Network backend: netavark" "healthy backend"
 assert_contains "$PREFLIGHT_OUT" "✓ Rootless network helper: pasta present" "helper present"
-assert_contains "$PREFLIGHT_OUT" "SUMMARY: pass=4 warn=0 fail=0" "healthy summary"
+assert_contains "$PREFLIGHT_OUT" "SUMMARY: pass=5 warn=0 fail=0" "healthy summary"
 
 # Several delegated ranges add up rather than only the first counting.
 printf 'testuser:100000:32768\ntestuser:200000:32768\n' >"$SUBUID"
@@ -222,6 +230,23 @@ run_preflight "FAKE_BACKEND=cni"
 assert_eq 0 "$PREFLIGHT_RC" "cni backend does not fail"
 assert_contains "$PREFLIGHT_OUT" "△ Network backend: cni" "cni reported"
 assert_contains "$PREFLIGHT_OUT" "netavark" "cni remediation names netavark"
+
+# netavark reported but aardvark-dns missing: the gateway cannot resolve `hive`.
+run_preflight "PATH=${FAKE_BIN}"
+assert_eq 78 "$PREFLIGHT_RC" "missing aardvark-dns fails"
+assert_contains "$PREFLIGHT_OUT" "✗ aardvark-dns: not installed" "missing aardvark-dns reported"
+assert_contains "$PREFLIGHT_OUT" "dnf install aardvark-dns" "missing aardvark-dns remediation"
+
+# Found in a podman helper directory rather than on PATH.
+mkdir -p "${TEST_TMP}/libexec"
+cp "${AARDVARK_BIN}/aardvark-dns" "${TEST_TMP}/libexec/aardvark-dns"
+run_preflight "PATH=${FAKE_BIN}" "HIVE_PODMAN_AARDVARK_DIRS=${TEST_TMP}/libexec"
+assert_eq 0 "$PREFLIGHT_RC" "aardvark-dns in a helper dir passes"
+assert_contains "$PREFLIGHT_OUT" "✓ aardvark-dns: present" "helper dir found"
+
+# The CNI backend does not use aardvark-dns, so its absence is not reported.
+run_preflight "PATH=${FAKE_BIN}" "FAKE_BACKEND=cni"
+assert_not_contains "$PREFLIGHT_OUT" "aardvark-dns:" "cni backend skips aardvark-dns"
 
 # ── ROOTFUL: the rootless-only checks must not fire ──────────────────────────
 

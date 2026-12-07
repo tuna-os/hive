@@ -100,7 +100,7 @@ jobs:
   # commit status. Ordinary pull requests still need this job unchanged so
   # their head SHA receives the required `gate` check-run (#4965).
   gate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       push: ${{ steps.decide.outputs.push }}
@@ -196,7 +196,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
@@ -406,7 +406,7 @@ jobs:
   # is skipped entirely.
   merge:
     if: needs.gate.outputs.push == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs: [gate, build]
     steps:
@@ -548,7 +548,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
@@ -610,7 +610,7 @@ jobs:
 
   merge-contributor:
     if: needs.gate.outputs.push == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs: [gate, build-contributor]
     steps:
@@ -724,7 +724,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
@@ -795,7 +795,7 @@ jobs:
 
   merge-hub:
     if: needs.gate.outputs.push == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs: [gate, build-hub]
     steps:

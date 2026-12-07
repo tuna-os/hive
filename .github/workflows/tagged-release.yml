@@ -129,13 +129,13 @@ name: Tagged Release
 # references are owner-derived, and the immutable v<VERSION> tags are
 # additionally mirrored into the cross org by digest — see the cross-org
 # mirror steps in the release job below.
+# MANUAL ONLY (tuna-os/hive#39): the workflow_run and hourly schedule triggers
+# are off. The fleet runs stock upstream releases, so fork v4 tagged releases
+# are not consumed, and the automatic runs failed at "gh pr create" because
+# the repo/org disallows Actions from opening PRs. The jobs below keep their
+# workflow_run/schedule branches so re-adding the triggers is a one-block
+# change; the trigger-dependent comments above describe that design.
 on:
-  workflow_run:
-    workflows: ["Build and Push Docker Image"]
-    types: [completed]
-  schedule:
-    # Hourly, offset off the hour to avoid GitHub's :00 scheduling crush.
-    - cron: "37 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -175,7 +175,7 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'v4' )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       release: ${{ steps.derive.outputs.release }}
@@ -271,7 +271,7 @@ jobs:
   precheck:
     needs: decide
     if: needs.decide.outputs.release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       proceed: ${{ steps.tip.outputs.proceed }}
@@ -295,7 +295,7 @@ jobs:
   release:
     needs: [decide, precheck]
     if: needs.decide.outputs.release == 'true' && needs.precheck.outputs.proceed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     # Job-level permissions replace the workflow defaults. Repeat the release
     # job's existing scopes and add statuses:write only here, so decide and

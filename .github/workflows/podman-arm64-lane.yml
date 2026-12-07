@@ -118,7 +118,7 @@ permissions:
 
 concurrency:
   group: podman-arm64-lane-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   arm64-probe:

@@ -36,12 +36,12 @@ Example — a complete fragment, `changelog.d/fixed-1234-relay-timeout.md`:
 - The contributor relay no longer times out during long tasks ([#1234](https://github.com/kubestellar/hive/issues/1234)). Previously ...
 ```
 
-## Transition (until 2026-09-09)
+## Direct `CHANGELOG.md` edits
 
-Entries already sitting under `## Unreleased` — and PRs in flight that edit it
-directly — keep working: the compiler merges fragments *into* whatever is
-there, and the fragment guard accepts direct `CHANGELOG.md` edits until
-2026-09-09. New PRs should write fragments; that is the whole point.
+User-visible changes use one `changelog.d/<category>-<slug>.md` fragment.
+Direct edits to `CHANGELOG.md`'s `## Unreleased` section are not accepted:
+`changelog-fragment-guard` reports them as an error. Release automation folds
+the fragments into `CHANGELOG.md`.
 
 This `README.md` is never treated as a fragment and keeps the directory alive
 between releases.

@@ -87,7 +87,7 @@ concurrency:
 jobs:
   regenerate-notice:
     name: Commit regenerated NOTICE for Dependabot
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Gate on the triggering run: a Dependabot-authored PR from a branch in
     # this repository. Dependabot never opens PRs from forks, so requiring

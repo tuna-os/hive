@@ -59,7 +59,7 @@ env:
 jobs:
   prune:
     if: github.repository_owner == 'hivecommons'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Prune untagged hive images
@@ -92,7 +92,7 @@ jobs:
   # at the hivecommons packages and this repo's own branch list.
   prune-orphan-branch-tags:
     if: github.repository_owner == 'hivecommons'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Delete orphaned <branch>-latest tags
@@ -159,7 +159,7 @@ jobs:
   # candidate, edge, latest, or future channel names) are never deleted.
   prune-old-sha-tags:
     if: github.repository_owner == 'hivecommons'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Delete old pure short-SHA image tags
