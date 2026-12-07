@@ -177,6 +177,26 @@ func TestExecutor_ObserveSelfReconcilesUnknown(t *testing.T) {
 	}
 }
 
+// A Planned entry is an attempt still in flight, not an uncertain effect:
+// observing it must not release a second attempt that would duplicate it.
+func TestExecutor_ObserveDoesNotReleasePlanned(t *testing.T) {
+	x, c, now := newExecutor(t, proof.ModeEnforce)
+	g, _ := x.Ledger.Acquire(c, "alice", ttl, now)
+	e := testEffect()
+	if _, err := x.Journal.Begin(e, g.Epoch, "alice", now); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	x.Observe = func(Effect) (ExternalState, error) { return ExternalState{Known: true}, nil }
+	ran := false
+	_, err := x.Execute(e, g.Epoch, "alice", func() (string, error) {
+		ran = true
+		return "dup", nil
+	})
+	if !errors.Is(err, ErrNeedsReconciliation) || ran {
+		t.Fatalf("planned attempt in flight must keep the latch: ran=%v err=%v", ran, err)
+	}
+}
+
 // Row: mode inertness. Off touches neither ledger nor journal and runs the
 // effect directly (byte-identical legacy behavior); shadow records but never
 // fences — even a stale epoch executes.
