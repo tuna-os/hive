@@ -49,16 +49,29 @@ current. A fork that is synced by hand is behind by hundreds of commits within
 a week, which means upstream bug fixes and security hardening reach the Tuna OS
 fleet on no defined schedule.
 
-Syncs so far are manual, wholesale merges of upstream `v4` (with the fork's
-commits carried on top). A drift budget and an automated sync are proposed but
-**not yet adopted**; the decision is tracked in
-[#18](https://github.com/tuna-os/hive/issues/18). Until it lands, treat "how far behind is this fork?" as a question to answer before
-relying on any upstream fix being present:
+Syncs are manual and on demand. No drift budget or automation is adopted. An
+automated sync is proposed in
+[#18](https://github.com/tuna-os/hive/issues/18). Until it lands, treat "how far
+behind is this fork?" as a question to answer before relying on any upstream fix
+being present.
 
-```sh
-gh api repos/tuna-os/hive/compare/hivecommons:v4...tuna-os:v4 \
-  --jq '{ahead: .ahead_by, behind: .behind_by}'
-```
+### Sync procedure
+
+The fork owner (hanthor) syncs once a month, or sooner when a needed upstream fix
+is missing.
+
+1. Check the drift:
+
+   ```sh
+   gh api repos/tuna-os/hive/compare/hivecommons:v4...tuna-os:v4 \
+     --jq '{ahead: .ahead_by, behind: .behind_by}'
+   ```
+
+2. Create a branch from `v4` and merge `hivecommons/v4` into it with a merge
+   commit. Never squash: a squash re-creates duplicated history. Re-apply the CI
+   `runs-on:` delta if the merge overwrites it, and refresh the delta table above.
+3. Open a pull request against `v4`. The normal `v4` CI must pass before merge.
+4. Rollback: revert the merge commit.
 
 ## Where to send things
 

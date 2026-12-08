@@ -262,6 +262,26 @@ backend-smoke backends="claude codex":
 test-issue-classifier:
     bash bin/test_issue_classifier.sh
 
+# Contract tests for bin/pr-cluster-detector.sh (label-combo and failure-mode
+# clusters, de-duplication across clusters). Hermetic: no network, no /var writes.
+# Usage: just test-pr-cluster-detector
+test-pr-cluster-detector:
+    bash bin/test_pr_cluster_detector.sh
+
+# Contract tests for bin/kick-outcome-tracker.sh (outcome seeds after a kicking
+# tick, resolution once the cooldown passes, effectiveness arithmetic).
+# Hermetic: every path is an env override into a temp dir, no network, no /var writes.
+# Usage: just test-kick-outcome-tracker
+test-kick-outcome-tracker:
+    bash bin/test_kick_outcome_tracker.sh
+
+# Contract tests for bin/hive-open-pr.sh (the agent PR-request chokepoint):
+# argument validation, empty base when omitted, JSON escaping, ignored gh flags.
+# Hermetic: request dir is a temp dir, no network, no /var writes.
+# Usage: just test-hive-open-pr
+test-hive-open-pr:
+    bash bin/test_hive_open_pr.sh
+
 # One-time setup: register with hub + authenticate GitHub + authenticate CLI
 # Ordering note (#2543): the backend-readiness preflight runs FIRST, before
 # any credential is written to disk or a contributor slot is registered —
