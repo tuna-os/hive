@@ -347,7 +347,7 @@ capped at 256 KiB.
 | `autonomy_readiness`           | Autonomy readiness                                                                                                                               |
 | `spend_read`                   | Spend and budget; with `hours` or `since`/`until`, tokens and $ per agent over that window (see [Spend by agent](#spend-by-agent-over-a-window)) |
 | `launch_cost_read`             | Cost per issue and PR, as on the Cost card (see [Cost by work item](#cost-by-work-item)); optional `ref`, `offset`                               |
-| `pr_models_read`               | PRs by model, as on the Governor card: outcomes, rework and effectiveness rank per model (see note 8); optional `window`                         |
+| `pr_models_read`               | PRs by model, as on the Governor card: outcomes, rework and effectiveness rank per model, or the verdict summary (see note 8); optional `window`, `view`                         |
 | `contributor_model_stats_read` | Contributor run stats by model: runs, verified-PR share, failure rate; optional `days` (0-365, default 7)                                        |
 | `effective_models_read`        | Operations → Most effective models: hive-agent or contributor PRs, coverage (see note 8); optional `window`, `filter`                            |
 | `github_api_usage`             | GitHub API budget and who is spending it (see note 7); optional `limit`                                                                          |
@@ -429,10 +429,14 @@ capped at 256 KiB.
    `hive-output`, `litellm` and `requests` (see
    [design/admin-mcp.md](design/admin-mcp.md#output-and-request-log-sources)),
    and `starts` and `crash` (see
-   [below](#start-records-crash-traces-and-out-of-memory-evidence)).
+   [below](#start-records-crash-traces-and-out-of-memory-evidence)), and
+   `contributor-console` (see
+   [Contributor console diagnostics](#contributor-console-diagnostics)).
 5. **`log_read`:** returns the newest matching lines, oldest first, scrubbed.
    - Optional: `source`, `lines` (default 100, max 1000), `since`/`until`
      (RFC 3339 with offset), `min_level`, `include`, `exclude`, `cursor`.
+   - With `source: contributor-console`, also `contributor`, `instance`,
+     `session` and `task`.
    - Not capped by `limit`. See
      [design/admin-mcp.md](design/admin-mcp.md#log-read).
 6. **`contributor_queue`:** reads `GET /api/contribute/queue`, the request
@@ -476,8 +480,15 @@ capped at 256 KiB.
 
      `pr_models_read` always reads `all`, which joins contributor run stats to
      every PR of a model.
+   - `view` (`pr_models_read` only) is `detailed` (default, the full card
+     payload) or `summary`: the verdict summary the Governor card shows by
+     default, one row per model and setup with a Good / Mixed / Poor / Not
+     enough data verdict, a one-line reason and at most five numbers. It
+     depends on the window only and is the same answer as the dashboard card
+     and Operations > Most effective models (`docs/model-rankings.md`,
+     "Verdicts"). `limit` and `offset` then page `rows`.
 
-   Any other `window`, `days` or `filter` value is refused with its reason;
+   Any other `window`, `days`, `filter` or `view` value is refused with its reason;
    the endpoints themselves would quietly use their default.
 
    Paging:
@@ -895,6 +906,51 @@ The keys and names whose values are shown:
   `KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`
 
 See [design/admin-mcp.md](design/admin-mcp.md#diagnostic-reads).
+
+### Contributor console diagnostics
+
+The `contributor-console` source (#22612) holds the launcher and relay console
+output contributors chose to share with this hive. Sharing is off by default
+and is set per hive by the contributor. The contributor side (how to opt in,
+what is captured and redaction limits) is in
+[contributor-console-diagnostics.md](contributor-console-diagnostics.md).
+
+- **Storage.** The hub keeps the lines in a store of its own under
+  `/data/contributors/console-diagnostics`, not in the audit log. The store
+  survives a hub restart.
+- **Retention.** Lines are kept for 7 days or 16 MiB of text, whichever comes
+  first. The oldest lines are dropped first.
+- **Bounds.** Each contributor may add at most 600 lines or 256 KiB a minute.
+  A line over 4 KiB is cut and marked `cut`.
+- **Scrubbing.** Text is scrubbed when it arrives and again when it is read:
+  credential shapes, credentials inside URLs, private keys and this hive's
+  own secret values.
+- **Access.** Reading it needs the read-write or owner role, as for every
+  `log_read` source.
+
+Each line carries `contributor`, `instance`, `session`, `relay_start`, `task`,
+`generation`, `origin` (`launcher` or `relay`), `stream`, `seq`, the
+contributor's `event_time` and the hub's `received_at`. Lines with
+`kind: gap` stand where lines are missing, with `gap_reason` and `gap_count`.
+
+How to tell an empty answer from a partial one:
+
+| Field | Meaning |
+|---|---|
+| `status: incomplete` | The read stopped on its scan bound. Follow `next_cursor` |
+| `status: cursor_expired` | Retention dropped lines the cursor pointed at. Start again without a cursor |
+| `status: sharing_disabled` | No lines, and the selected contributor has sharing turned off |
+| `status: unsupported_client` | No lines, and the contributor's relay cannot send console diagnostics |
+| `retention_gap` | Older lines than these were dropped by retention |
+| `gap_count` | Gap lines in this page: dropped, truncated, uncaptured, sequence or hub quota |
+| `client_states` | The sharing state the hub last heard for each selected contributor instance |
+
+The dashboard reads the same endpoint, `GET /api/logs/read`, with
+`source=contributor-console`. It links to it from a contributor's run history
+and from their Fleet entry. `format=text` shows the lines as text, and
+`download=1` saves them as a file. `format=jsonl` keeps each line's fields.
+A download starts with a header naming the hive, the selection, the filters
+and whether the result is complete.
 
 ### Start records, crash traces and out-of-memory evidence
 
@@ -1360,8 +1416,11 @@ refuses any other role.
 - `agent.cadences` sets one agent's cadence in one or more governor modes,
   through `PUT /api/config/agent/{name}/cadences` (the agent's Cadences
   settings). It takes `agent` and `modes`, an object with any of `surge`,
-  `busy`, `quiet` and `idle`, each a duration such as `1h` or `90m`, or
-  `pause`. Modes you do not name keep their cadence. A mode the hive does not
+  `busy`, `quiet` and `idle`, each a duration such as `1h` or `90m`, `pause`,
+  or `continuous` (case-insensitive; the agent takes another work prompt after
+  each turn plus `continuous_cooldown`, bounded by `continuous_budget_pct`).
+  The preview names `continuous` as widening (more spend), and setting a mode
+  that is already continuous changes nothing. Modes you do not name keep their cadence. A mode the hive does not
   configure is refused, because the endpoint would skip it. Time-of-day and
   cron schedules are still set on the dashboard. Each mode it sets becomes
   operator-owned (`governor.cadence_owners`), as a dashboard edit does, so a
@@ -1404,7 +1463,8 @@ label at L6:
 ```
 
 The preview shows each mode or kind before and after. It names as widening a
-cadence that gets shorter ("scanner runs more often in surge: more spend"),
+cadence that gets shorter or becomes continuous ("scanner runs more often in
+surge: more spend"),
 and a kind that would write at a lower level, without the opt-in label, or on
 items the hive did not author. If the agent's cadences or the overrides
 change between the preview and the confirm, the confirm is refused; preview

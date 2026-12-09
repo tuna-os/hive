@@ -537,7 +537,11 @@ var closingKeywords = []string{
 // GitHub's "one keyword per number" rule, and that is untouched: with '#'
 // excluded from the gap a match still contains exactly one reference, and
 // referenceListTail remains reference-tier only.
-const claimKeywordGap = `(?:\s*:?\s+|[ \t][^.\n#(]{0,39}?)`
+//
+// The prose alternative must end on a character that cannot continue a repo
+// name, so an ownerless qualifier ("closed utah#1857") is never swallowed as
+// prose with its `#N` left to read as a reference in the default repo.
+const claimKeywordGap = `(?:\s*:?\s+|[ \t][^.\n#(]{0,39}?[^\w.\n#(/-])`
 
 // claimRefPattern matches a closing keyword followed by an issue reference in
 // either the same-repo (`#123`) or cross-repo (`owner/repo#123`) form.
@@ -598,10 +602,17 @@ var (
 	passiveClosePattern      = regexp.MustCompile(`(?i)\b(?:closed|fixed|resolved)\s+by\s+((?:[\w.-]+/[\w.-]+)?#\d+)`)
 )
 
+// stripMarkdownCode blanks fenced code blocks and inline code spans, where a
+// closing keyword is an example rather than an instruction. Fences go first so
+// a backtick inside one cannot pair with one outside it.
+func stripMarkdownCode(text string) string {
+	text = fencedCodeBlockPattern.ReplaceAllString(text, " ")
+	return inlineCodeSpanPattern.ReplaceAllString(text, " ")
+}
+
 func stripClosingFalsePositiveText(text string) string {
 	text = htmlNumericEntityPattern.ReplaceAllString(text, " ")
-	text = fencedCodeBlockPattern.ReplaceAllString(text, " ")
-	text = inlineCodeSpanPattern.ReplaceAllString(text, " ")
+	text = stripMarkdownCode(text)
 	text = closingURLPattern.ReplaceAllString(text, " ")
 	// "closed by #359" names the PR that already did the work, not a claim
 	// by this one (hotshot#364).

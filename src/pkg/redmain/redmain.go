@@ -40,6 +40,15 @@ import (
 // red_main_threshold of its own (maintainer decision on #13617).
 const DefaultThreshold = 6 * time.Hour
 
+// DefaultSettledLookback is how many commits of a base branch, the tip
+// included, a base read walks for a check's newest settled result when the
+// repo sets no red_main_settled_lookback of its own (hivecommons/hive#22658).
+const DefaultSettledLookback = 20
+
+// MaxSettledLookback caps red_main_settled_lookback: one page of the
+// commits listing.
+const MaxSettledLookback = 100
+
 // FixesMainLabel is the explicit label a maintainer or agent puts on a PR to
 // mark it as the fix for a red default branch.
 const FixesMainLabel = "fixes-main"
@@ -55,6 +64,10 @@ const (
 type RedRun struct {
 	// URL is the failing check run's page.
 	URL string
+	// SHA is the commit the red result settled at: the failing run's head
+	// SHA. It is the tip unless the tip had no settled result and an older
+	// base commit's run was read instead (#22641). Empty when unknown.
+	SHA string
 	// CompletedAt is when that run concluded; zero when unknown. It bounds
 	// how far back the red is dated on first sight.
 	CompletedAt time.Time
@@ -81,12 +94,15 @@ type FixPR struct {
 // Fact is a repo whose default branch has had a required check red for
 // longer than its threshold.
 type Fact struct {
-	Repo          string    `json:"repo"`
-	Branch        string    `json:"branch,omitempty"`
-	Check         string    `json:"check"`
-	Since         time.Time `json:"since"`
-	RunURL        string    `json:"run_url,omitempty"`
-	TrackingIssue int       `json:"tracking_issue,omitempty"`
+	Repo   string    `json:"repo"`
+	Branch string    `json:"branch,omitempty"`
+	Check  string    `json:"check"`
+	Since  time.Time `json:"since"`
+	RunURL string    `json:"run_url,omitempty"`
+	// SettledSHA is the commit the check's red result settled at (see
+	// RedRun.SHA), which may be older than the branch tip.
+	SettledSHA    string `json:"settled_sha,omitempty"`
+	TrackingIssue int    `json:"tracking_issue,omitempty"`
 	// Paths are the failing run's annotated files (see RedRun.Paths).
 	Paths []string `json:"paths,omitempty"`
 	// FixPRs are the open PRs detected as fixing main, best first.
@@ -131,13 +147,34 @@ func (f *Fact) fixText() string {
 	return fmt.Sprintf("#%d waiting on %s", fix.Number, firstNonEmpty(fix.WaitingOn, "review"))
 }
 
+// ShortSHA is SettledSHA cut to its first seven characters, "" when unknown.
+func (f *Fact) ShortSHA() string {
+	if f == nil {
+		return ""
+	}
+	sha := strings.TrimSpace(f.SettledSHA)
+	if len(sha) > 7 {
+		sha = sha[:7]
+	}
+	return sha
+}
+
+// settledText is " (settled at <sha>)", or "" when the commit is unknown.
+func (f *Fact) settledText() string {
+	if sha := f.ShortSHA(); sha != "" {
+		return " (settled at " + sha + ")"
+	}
+	return ""
+}
+
 // CardLine is the repo-card summary:
-// "main red since <time> on <check>; fix: #N waiting on <who>".
+// "main red since <time> on <check> (settled at <sha>); fix: #N waiting on <who>".
+// The settled-at part is left out when the commit is unknown.
 func (f *Fact) CardLine() string {
 	if f == nil {
 		return ""
 	}
-	return fmt.Sprintf("main red since %s on %s; fix: %s", f.sinceText(), f.Check, f.fixText())
+	return fmt.Sprintf("main red since %s on %s%s; fix: %s", f.sinceText(), f.Check, f.settledText(), f.fixText())
 }
 
 // PauseReason is the message an agent gets when the hive refuses to open a
@@ -169,6 +206,23 @@ func (f *Fact) PauseReason() string {
 	}
 	b.WriteString("Existing PRs keep going, and the pause lifts automatically once the check is green on main.")
 	return b.String()
+}
+
+// FixMainTask is the single fix-main task for the repo while main is red
+// (hivecommons/hive#22656): per-PR fixes for base-red checks stay skipped,
+// and the one task prefers the open PR that FixesMain (kick its review and
+// repair) over starting a new one. Empty for a nil fact.
+func (f *Fact) FixMainTask() string {
+	if f == nil {
+		return ""
+	}
+	if fix := f.PrimaryFix(); fix != nil {
+		return fmt.Sprintf("FIX-MAIN TASK (one per repo): land #%d (waiting on %s) — review it, repair its CI, and kick its review; do not start a second fix. Do not repair other PRs whose only failures are the red base checks.", fix.Number, firstNonEmpty(fix.WaitingOn, "review"))
+	}
+	if f.TrackingIssue > 0 {
+		return fmt.Sprintf("FIX-MAIN TASK (one per repo): no fix PR is open — one agent opens it with `Fixes #%d`; others wait. Do not repair PRs whose only failures are the red base checks.", f.TrackingIssue)
+	}
+	return fmt.Sprintf("FIX-MAIN TASK (one per repo): no fix PR is open — file the `[shared-ci] %s failing across %s` issue, then one agent opens the fix PR with `Fixes #<issue>`. Do not repair PRs whose only failures are the red base checks.", f.Check, f.Repo)
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -437,6 +491,7 @@ func (t *Tracker) Active(repo string, threshold time.Duration, now time.Time) *F
 			Check:         check,
 			Since:         e.since,
 			RunURL:        e.run.URL,
+			SettledSHA:    e.run.SHA,
 			TrackingIssue: e.run.TrackingIssue,
 			Paths:         append([]string(nil), e.run.Paths...),
 		}

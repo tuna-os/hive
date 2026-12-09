@@ -163,6 +163,7 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [Local development](../../docs/development.md) — the local workflow for contributing to the Go codebase on `v4`: prerequisites, build, and test loop.
 - [ClankeR contributor relay](contributor-relay.md) — local contributor setup, multi-hub subscriptions, moving a relay to another machine, and role requests.
 - [Concurrent isolated contributor relays](contributor-relay.md#concurrent-isolated-relays) — **v6:** per-Hive backend/model setup, separate launch terminals, scoped controls, restart rules, and runtime limitations.
+- [Contributor console diagnostics](contributor-console-diagnostics.md) - **v6:** opt-in sharing of the launcher and relay console output with a hive: capture scope, consent, redaction limits, routing, retention, the offline limitation, and readback through MCP `log_read` and the dashboard.
 - [Hive-curated good first issues](good-first-issue.md) — find or configure contributor-friendly work, welcome comments, relay links, and qualification rules.
 - [Backend smoke](backend-smoke.md) — **CI-maintainer reference, not an operator task:** interpret CLI integration canaries and their failure reports.
 - [CLI pins and the automated pin bump](cli-pins.md) — **Maintainer:** update pinned CLI versions/digests through tested, labelled PRs.
@@ -277,6 +278,7 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [CI runner labels](ci-runner-labels.md) — how `runs-on:` picks the self-hosted fleet, why a fork must degrade to a GitHub-hosted runner, and the one variable `hivecommons` sets.
 - [Contributing drift gate](contributing-drift-gate.md) - the reusable workflow that fails a repo's CI when a command it runs is not mentioned in its CONTRIBUTING.md or README.md, its exemptions file, and how a sibling repo pins it by SHA.
 - [Refresh-only heads](ci-refresh-only-heads.md) - which heavy CI jobs (Docker multi-arch, FOSSA, Mutation) skip a verified hive App base refresh that leaves the PR diff unchanged, and the fail-safe proof behind the skip.
+- [Stacked pull requests](stacked-prs.md) - GitHub native stacks and carrier stack PRs: which PRs the governor leaves to their stack, how it detects them, and the CI re-run back-off.
 - [Session taint design](design/session-taint.md) - **design/proposal:** a session-level record of what an agent has read and the rules that would hold or deny later pushes, comments and PRs against it, off by default with an observe-only first phase (RFC #18987).
 - [Gate-integrity invariants for agent lanes](design/gate-integrity-invariants.md) — proposed write-gate rules for agent lanes: no history rewrites on branches a lane did not create, no sign-off on other authors' commits, and hold-gated demotion for gate manipulation.
 - [Crux: the agent runtime boundary](design/crux.md) — **Design record:** runtime separation, module boundary, staged rollout, and naming decision.

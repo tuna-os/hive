@@ -932,7 +932,8 @@ func TestCardIssueWaitingReturnsAreCounted(t *testing.T) {
 // The buckets pkg/github writes through constants keep the values the card
 // knows: a rename there would otherwise send rows to Unexplained.
 func TestCardBucketConstantsMatchPkgGithub(t *testing.T) {
-	known := map[string]bool{"draft": true}
+	// draft and carried are PR-only buckets, placed by decidePRCard.
+	known := map[string]bool{"draft": true, repoWorkBucketCarried: true}
 	for _, tc := range cardTestBucketTable {
 		known[tc.bucket] = true
 	}

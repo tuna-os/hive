@@ -596,6 +596,14 @@ func runEvalCycle(
 	}
 	ghClient.RecordAPIBudgetSkippedSteps(budgetDecision.SkippedSteps)
 
+	// CI pressure signal (#22649), observe only: probed with the optional
+	// steps so a conserving budget sheds its 2 list calls per repo.
+	if ghClient != nil && !budgetDecision.SkipOptional {
+		if pc := cfg.Governor.CIPressure(); pc.Mode != config.CIPressureModeOff {
+			github.SetCIPressure(observeCIPressure(ctx, pc, cfg.ActiveRepos(), ghClient.ProbeCIPressure, time.Now(), logger))
+		}
+	}
+
 	// Re-ensure the pinned advisory issue whenever it is still unresolved, not
 	// only while the App banner is up (#4167). The startup ensure can fail for
 	// reasons that deliberately do NOT raise that banner — a rate limit, a 5xx,
@@ -693,6 +701,10 @@ func runEvalCycle(
 	if budgetMode != github.APIBudgetCritical {
 		enrichGitHubPRs(cfg, actionable.PRs.Held, func(prs []github.PullRequest) { ghClient.EnrichCIStatus(ctx, prs) })
 	}
+	// A red layer of a GitHub native stack whose lower layer is red too
+	// waits on that lower layer: one fix per stack, for the lowest red
+	// layer (hivecommons/hive#22615).
+	ghClient.DeferNativeStackLayers(actionable)
 	// Stale drafts sit in the same dashboard PR column; they get the
 	// review/link signals only — no mergeability or check-run fetches, a
 	// draft is not a merge candidate (hivecommons/hive#8968).

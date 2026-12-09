@@ -31,6 +31,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if err := c.IntegrationOrchestration.Validate(); err != nil {
 		return err
 	}
+	if err := c.Governor.StackedPRs.Validate(); err != nil {
+		return err
+	}
 	if c.Project.Org == "" {
 		return fmt.Errorf("project.org is required")
 	}
@@ -55,6 +58,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 		if err := ValidateRedMainThreshold(fmt.Sprintf("project.repo_policies: repo %q", rp.Repo), rp.RedMainThreshold); err != nil {
 			return err
 		}
+		if err := ValidateRedMainSettledLookback(fmt.Sprintf("project.repo_policies: repo %q", rp.Repo), rp.RedMainSettledLookback); err != nil {
+			return err
+		}
 		if err := ValidateMaxOpenHeldPRs(fmt.Sprintf("project.repo_policies: repo %q", rp.Repo), rp.MaxOpenHeldPRs); err != nil {
 			return err
 		}
@@ -72,6 +78,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 		return err
 	}
 	if err := ValidateRedMainThreshold("project", c.Project.RedMainThreshold); err != nil {
+		return err
+	}
+	if err := ValidateRedMainSettledLookback("project", c.Project.RedMainSettledLookback); err != nil {
 		return err
 	}
 	if err := c.validateReferenceRepos(); err != nil {
@@ -315,6 +324,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if err := c.AutoMerge.PRGate.Validate(); err != nil {
 		return err
 	}
+	if err := c.AutoMerge.ValidateQueueAwareBaseSync(); err != nil {
+		return err
+	}
 	if err := c.AutoMerge.ContributorLane.Validate(); err != nil {
 		return err
 	}
@@ -397,6 +409,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	}
 	if c.Governor.EvalIntervalMaxS > 0 && c.Governor.EvalIntervalS > 0 && c.Governor.EvalIntervalMaxS < c.Governor.EvalIntervalS {
 		return fmt.Errorf("governor.eval_interval_max_s must be greater than or equal to governor.eval_interval_s")
+	}
+	if err := validateCIPressure(c.Governor.CIPressureSetting); err != nil {
+		return err
 	}
 	if c.Governor.EvalIntervalWebhookS < 0 {
 		return fmt.Errorf("governor.eval_interval_webhook_s must be at least 0")

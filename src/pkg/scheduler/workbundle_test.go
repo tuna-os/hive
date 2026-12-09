@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"bytes"
+	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -256,6 +257,96 @@ func TestFormatIssueList_ScannerLaneDoesNotBundle(t *testing.T) {
 	}
 }
 
+// scannerKickScheduler builds a scheduler whose scanner lane runs in the
+// given mode (empty: the ACMM default table at level), optionally with a
+// materialized replica (scanner-4), so a test can pin the kick a filing or an
+// implementing scanner receives. The mode is the kick's own view of what the
+// relays let the lane do (kickWriteMode).
+func scannerKickScheduler(mode string, level int, replica bool) *Scheduler {
+	agents := map[string]config.AgentConfig{
+		"scanner": {Enabled: true, Mode: mode},
+	}
+	if replica {
+		agents["scanner-4"] = config.AgentConfig{Enabled: true, ReplicaOf: "scanner"}
+	}
+	var levelPtr *int
+	if level > 0 {
+		levelPtr = &level
+	}
+	cfg := &config.Config{
+		ACMMLevel:          levelPtr,
+		Project:            config.ProjectConfig{Org: "test-org", Repos: []string{"test-org/console"}},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{Agents: agents},
+	}
+	return New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+// hivecommons/hive#22685: a scanner whose kick mode can open PRs is
+// dispatched to implement, so its kick is bundled exactly like every other
+// implementing lane's.
+func TestFormatIssueList_ScannerImplementationKickBundles(t *testing.T) {
+	s := scannerKickScheduler("ISSUES_AND_PRS", 0, false)
+	issues := bundleFamily(t, "",
+		bundleChild(101, 20, "min-sample threshold in "+bundleFamilyFile),
+		bundleChild(102, 10, "rows split in "+bundleFamilyFile),
+	)
+
+	out, _ := s.formatIssueListForAgent("scanner", issues, false)
+	if !strings.Contains(out, "WORK PACKAGE (2 children bundled at dispatch)") {
+		t.Errorf("an implementing scanner kick must bundle same-file children:\n%s", out)
+	}
+	if strings.Contains(out, "test-org/console#101 [") {
+		t.Errorf("bundled child #101 must not be offered as its own row:\n%s", out)
+	}
+}
+
+// The filing side of the same distinction: a scanner below ISSUES_AND_PRS
+// only files and decomposes, so its kick keeps every child as its own row.
+func TestFormatIssueList_ScannerFilingKickKeepsPerChildRows(t *testing.T) {
+	s := scannerKickScheduler("ISSUES_ONLY", 0, false)
+	issues := bundleFamily(t, "",
+		bundleChild(101, 20, "min-sample threshold in "+bundleFamilyFile),
+		bundleChild(102, 10, "rows split in "+bundleFamilyFile),
+	)
+
+	out, _ := s.formatIssueListForAgent("scanner", issues, false)
+	if strings.Contains(out, "WORK PACKAGE") {
+		t.Errorf("a filing scanner kick keeps per-child rows; it must not be handed implementation bundles:\n%s", out)
+	}
+	for _, row := range []string{"test-org/console#101 [", "test-org/console#102 ["} {
+		if !strings.Contains(out, row) {
+			t.Errorf("filing kick missing the per-child row %q:\n%s", row, out)
+		}
+	}
+}
+
+// The regression from hivecommons/hive#22685: a scanner replica (scanner-4
+// on an L6 hive, whose scanner mode comes from the ACMM default table) took
+// decomposed children one PR at a time because the lane exemption held on
+// its implementing kicks too. Two children with identical file-ref sets must
+// arrive as one work package on that path.
+func TestFormatIssueList_ScannerReplicaIdenticalFileSetsBundle(t *testing.T) {
+	s := scannerKickScheduler("", 6, true)
+	const budgetDecisionFile = "src/cmd/hive/api_budget_decision.go"
+	issues := bundleFamily(t, "",
+		bundleChild(149, 20, "gate the budget decision in "+budgetDecisionFile),
+		bundleChild(150, 10, "log the budget decision from "+budgetDecisionFile),
+	)
+
+	out, _ := s.formatIssueListForAgent("scanner-4", issues, false)
+	for _, want := range []string{
+		"WORK PACKAGE (2 children bundled at dispatch)",
+		"Fixes #149, Fixes #150",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("implementing scanner replica kick missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "test-org/console#149 [") {
+		t.Errorf("bundled child #149 must not be offered as its own row:\n%s", out)
+	}
+}
+
 func TestBundleDecisionIsVisibleInTheLaneLog(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
@@ -308,6 +399,58 @@ func TestBundleWorkPackages_ProseDirectiveOnRootIsHonored(t *testing.T) {
 	_, bundles := s.bundleWorkPackages(issues)
 	if len(bundles) != 1 || len(bundles[0].Children) != 2 {
 		t.Fatalf("bundles = %+v, want one package covering both children per the prose directive", bundles)
+	}
+}
+
+// The decompose-time stamp (#22364): the issue relay appends the marker the
+// directive parser reads to the root's body when it files the children, so a
+// root body shaped exactly like the relay's output - plain tracker prose
+// plus github.BundleDirectiveMarker - bundles the whole family, children
+// editing disjoint files included.
+func TestBundleWorkPackages_DecomposeTimeStampBundlesFamily(t *testing.T) {
+	s := newSchedulerWithIoscan(false)
+	root := github.Issue{Repo: "test-org/console", Number: 100, Title: "effective models family", AgeMinutes: 30,
+		Body: "Tracker for the effective-models work.\n\n" + github.BundleDirectiveMarker(github.BundleDirectiveConsolidate)}
+	issues := append([]github.Issue{root},
+		bundleChild(101, 20, "min-sample threshold in "+bundleFamilyFile),
+		bundleChild(103, 15, "widget fix in src/pkg/other/widget.go"),
+	)
+	for i := range issues {
+		if i == 0 {
+			continue
+		}
+		issues[i].Repo = "test-org/console"
+		issues[i].Body = strings.TrimRight(issues[i].Body, "\n") + "\n\n<!-- hive:parent 100 -->"
+	}
+
+	_, bundles := s.bundleWorkPackages(issues)
+	if len(bundles) != 1 || len(bundles[0].Children) != 2 {
+		t.Fatalf("bundles = %+v, want one package carrying both children though their files are disjoint", bundles)
+	}
+	if bundles[0].Directive != github.BundleDirectiveConsolidate {
+		t.Fatalf("bundle directive = %q, want consolidate read off the stamped marker", bundles[0].Directive)
+	}
+}
+
+// A root decomposed before the stamp existed carries no marker: the default
+// overlap rule still decides for it, same-file children bundling and
+// disjoint-file children staying separate.
+func TestBundleWorkPackages_PreStampRootFallsBackToOverlapRule(t *testing.T) {
+	s := newSchedulerWithIoscan(false)
+	sameFile := bundleFamily(t, "",
+		bundleChild(101, 20, "min-sample threshold in "+bundleFamilyFile),
+		bundleChild(102, 10, "rows split in "+bundleFamilyFile),
+	)
+	if _, bundles := s.bundleWorkPackages(sameFile); len(bundles) != 1 {
+		t.Fatalf("same-file children of an unmarked root: bundles = %d, want 1 by the overlap rule", len(bundles))
+	}
+	disjoint := bundleFamily(t, "",
+		bundleChild(101, 20, "min-sample threshold in "+bundleFamilyFile),
+		bundleChild(103, 15, "widget fix in src/pkg/other/widget.go"),
+	)
+	singles, bundles := s.bundleWorkPackages(disjoint)
+	if len(bundles) != 0 || len(singles) != 3 {
+		t.Fatalf("disjoint-file children of an unmarked root: bundles = %d, singles = %d; want 0 and 3 by the overlap rule", len(bundles), len(singles))
 	}
 }
 

@@ -58,6 +58,11 @@ type Client struct {
 	blockedOwnerReasons sync.Map
 	// foldedTrackers records issues that finding folds landed on (#11587).
 	foldedTrackers foldedTrackerSet
+	// stacked is the stacked-PR classification (stacked_prs.go,
+	// hivecommons/hive#22615). Zero value ready.
+	stacked stackedPRTracker
+	// rerunQueue is the CI re-run back-off (rerun_queue_backoff.go).
+	rerunQueue rerunQueueBackoff
 	// commentBudget caps automated comments per issue per day (#12733).
 	commentBudget issueCommentBudget
 	// rateLimits clamps rate-limit readings to be monotone within a window
@@ -765,6 +770,11 @@ type Client struct {
 	// one timeline read per label change, not one per stage sync.
 	hiveStageMu sync.Mutex
 	hiveStage   map[string]hiveStageFact
+
+	// queueGate answers "is this base queue-gated?" for queue-aware base
+	// sync (queue_gate.go); created on first use.
+	queueGateOnce sync.Once
+	queueGate     *QueueGateProbe
 }
 
 func (c *Client) SetCanaryScanner(enabled, failClosed bool, reg *ioscan.CanaryRegistry, onLeak func(ioscan.CanaryLeak)) {
@@ -1571,6 +1581,13 @@ type PullRequest struct {
 	// draws it as a hard "waits on" edge (hivecommons/hive#13646). Read from
 	// the list payload, no extra call.
 	DependsOn []PRLinkedIssue `json:"depends_on,omitempty"`
+	// Carries lists the open PRs this stack PR carries
+	// (hivecommons/hive#22615): their CI failures are this PR's to fix, so
+	// it is the one red PR the fix lanes see.
+	Carries []int `json:"carries,omitempty"`
+	// NativeStack is this PR's place in a GitHub native stack
+	// (hivecommons/hive#22615); nil when it is in none.
+	NativeStack *NativeStackEntry `json:"native_stack,omitempty"`
 	// ChangedPaths are the PR's changed file paths when a pass already
 	// listed them (the base-red check does, for red PRs). Best effort and
 	// never serialized; the dashboard only infers a soft "may conflict
@@ -2734,6 +2751,10 @@ func (c *Client) fetchPRsWithDetails(ctx context.Context, repo string, clankerBu
 		return nil, nil, nil, nil, nil, 0, RepoPRBreakdown{}, nil, err
 	}
 	c.prefetchOpenPRDetailsGraphQL(ctx, owner, repoName, repo)
+	// Stacked PRs (hivecommons/hive#22615): a PR another open PR carries is
+	// kept out of every repair and merge lane below.
+	carried := c.detectStackedPRs(ctx, owner, repoName, allPRs)
+	carries := stackCarriesOf(carried)
 
 	holdSources := c.newHoldSourceDetector(HoldKindPR, owner, repoName, now)
 	defer holdSources.flush()
@@ -2775,8 +2796,10 @@ func (c *Client) fetchPRsWithDetails(ctx context.Context, repo string, clankerBu
 			// Also keep the full PR so the CI-repair path can see whether a
 			// held PR is red (hivecommons/hive#7438). Drafts stay out, exactly
 			// as they do for the actionable list. This slice never feeds the
-			// merge sweep — the hold gate is untouched.
-			if !pr.GetDraft() {
+			// merge sweep — the hold gate is untouched. A carried PR stays
+			// out too: its stack PR is the one to repair (#22615).
+			_, isCarried := carried[pr.GetNumber()]
+			if !pr.GetDraft() && !isCarried {
 				headRef, headRepo, fromFork := prHeadOrigin(pr)
 				reqLogins, reqTeams := prRequestedReviews(pr)
 				if reporterTrustReason == "" {
@@ -2820,6 +2843,8 @@ func (c *Client) fetchPRsWithDetails(ctx context.Context, repo string, clankerBu
 					HoldSources:               prHoldSources,
 					ReferencedIssues:          PRReferencedIssues(pr.GetTitle(), pr.GetBody(), repo, pr.GetNumber()),
 					DependsOn:                 ParseDependsOn(pr.GetBody(), repo),
+					Carries:                   carries[pr.GetNumber()],
+					NativeStack:               c.nativeStackPtr(repo, pr.GetNumber()),
 					// The review swarm reviews held PRs too; without the digest
 					// their kicks carry no "Review body digest:" line and their
 					// verdicts split across aggregates (hivecommons/hive#14594).
@@ -2828,6 +2853,17 @@ func (c *Client) fetchPRsWithDetails(ctx context.Context, repo string, clankerBu
 			} else {
 				sidelined = append(sidelined, c.repoWorkPR(repo, pr, labels, hasAttr, workBucketPRDraft, "Held draft"))
 			}
+			continue
+		}
+
+		if cp, ok := carried[pr.GetNumber()]; ok {
+			// Carried by an open stack PR: no fix-pr, CI repair, automerge
+			// or stale-draft handling while the stack is open; the stack PR
+			// takes the work (hivecommons/hive#22615).
+			breakdown.Carried++
+			row := c.repoWorkPR(repo, pr, labels, hasAttr, workBucketPRCarried, cp.Reason())
+			row.CarriedIn = cp.Stack
+			sidelined = append(sidelined, row)
 			continue
 		}
 
@@ -2923,6 +2959,8 @@ func (c *Client) fetchPRsWithDetails(ctx context.Context, repo string, clankerBu
 			RequestedTeams:     reqTeams,
 			ReferencedIssues:   PRReferencedIssues(pr.GetTitle(), pr.GetBody(), repo, pr.GetNumber()),
 			DependsOn:          ParseDependsOn(pr.GetBody(), repo),
+			Carries:            carries[pr.GetNumber()],
+			NativeStack:        c.nativeStackPtr(repo, pr.GetNumber()),
 			Supersedes:         prSupersedesNumberOrZero(pr.GetBody()),
 			Reverts:            PRRevertsReference(pr.GetBody()),
 		})
@@ -5877,12 +5915,18 @@ type RepoWorkPR struct {
 	// ReferencedIssues mirrors PullRequest.ReferencedIssues; stamped by the
 	// enumeration, which has the body.
 	ReferencedIssues []PRLinkedIssue `json:"referenced_issues,omitempty"`
+	// CarriedIn is the stack PR that carries this PR (bucket "carried",
+	// hivecommons/hive#22615); 0 otherwise.
+	CarriedIn int `json:"carried_in,omitempty"`
+	// NativeStack mirrors PullRequest.NativeStack.
+	NativeStack *NativeStackEntry `json:"native_stack,omitempty"`
 }
 
 // Work-detail buckets for sidelined PRs (RepoPRBreakdown field names).
 const (
 	workBucketPRDraft    = "draft"
 	workBucketPRFiltered = "filtered"
+	// workBucketPRCarried ("carried") is declared in stacked_prs.go.
 )
 
 func (c *Client) repoWorkPR(repo string, pr *gh.PullRequest, labels []string, hiveAttributed bool, bucket, reason string) RepoWorkPR {
@@ -5906,6 +5950,7 @@ func (c *Client) repoWorkPR(repo string, pr *gh.PullRequest, labels []string, hi
 		// The list payload carries the body, so the soft issue links cost
 		// no extra call.
 		ReferencedIssues: PRReferencedIssues(pr.GetTitle(), pr.GetBody(), repo, pr.GetNumber()),
+		NativeStack:      c.nativeStackPtr(repo, pr.GetNumber()),
 	}
 }
 
@@ -6144,11 +6189,13 @@ type RepoPRBreakdown struct {
 	Hold       int `json:"hold"`
 	Draft      int `json:"draft"`
 	Filtered   int `json:"filtered"`
-	Other      int `json:"other"`
+	// Carried counts PRs an open stack PR carries (hivecommons/hive#22615).
+	Carried int `json:"carried,omitempty"`
+	Other   int `json:"other"`
 }
 
 func (b RepoPRBreakdown) Total() int {
-	return b.Actionable + b.Hold + b.Draft + b.Filtered + b.Other
+	return b.Actionable + b.Hold + b.Draft + b.Filtered + b.Carried + b.Other
 }
 
 const actionablePriorityLabelsEnv = "HIVE_ACTIONABLE_PRIORITY_LABELS"
