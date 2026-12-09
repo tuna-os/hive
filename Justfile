@@ -268,6 +268,13 @@ test-issue-classifier:
 test-pr-cluster-detector:
     bash bin/test_pr_cluster_detector.sh
 
+# Contract tests for bin/kick-outcome-tracker.sh (outcome seeds after a kicking
+# tick, resolution once the cooldown passes, effectiveness arithmetic).
+# Hermetic: every path is an env override into a temp dir, no network, no /var writes.
+# Usage: just test-kick-outcome-tracker
+test-kick-outcome-tracker:
+    bash bin/test_kick_outcome_tracker.sh
+
 # Contract tests for bin/hive-open-pr.sh (the agent PR-request chokepoint):
 # argument validation, empty base when omitted, JSON escaping, ignored gh flags.
 # Hermetic: request dir is a temp dir, no network, no /var writes.
