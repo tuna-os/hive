@@ -10,10 +10,12 @@ The `tuna-os` fork of [hivecommons/hive](https://github.com/hivecommons/hive),
 deployed at [hive.tunaos.org](https://hive.tunaos.org) to run agents across
 the `tuna-os` organization. Default branch is `v4`, tracking upstream `v4`.
 
-Fork policy: keep the delta near zero and send generic changes upstream. The
-one deliberate delta is CI `runs-on:` values (`ubuntu-24.04` /
+Fork policy: keep the delta small and send generic changes upstream. The
+deliberate delta is CI `runs-on:` values (`ubuntu-latest` /
 `ubuntu-24.04-arm` instead of upstream's `[self-hosted, hive]`), re-applied on
-every sync. Syncs are merges of `upstream/v4` with a merge commit — never a
+every sync. `v4` also carries other fork-only commits, including a few feature
+exceptions; the delta table in `FORK.md` lists each one with its disposition.
+New Hive features are piloted on `tuna/v6`, not added to `v4`. Syncs are merges of `upstream/v4` with a merge commit — never a
 squash, which re-creates duplicated history.
 
 ## Layout
