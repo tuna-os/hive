@@ -164,7 +164,7 @@ agents down, advisory stale, …) deliberately get none rather than a guess.
 | Error streak | "agent NAME model calls failing (N consecutive) — pin a working model" | red | Pin a working model on the agent card | spoke dashboard agent card |
 | Consent wedge | "agent(s) NAME stuck at Copilot consent — restarting in a loop" | amber | Complete the Copilot consent flow on the live pod dashboard | spoke dashboard |
 | No cadence | "agent(s) NAME enabled but never kicked — set cadences" | amber | Set cadences on the agent card | spoke dashboard agent card |
-| Hold stale | "awaiting human review — N held for approval" | amber | Review the held queue ([runbook](hold-pr-review-runbook.md)) | the repo's PR list (direct link) |
+| Hold stale | "awaiting human review — N held for approval" | amber | Review the needs-human queue | the repo's PR list (direct link) |
 | Channel lag | "spoke lags its channel — N commits behind stable" | amber | Check auto-upgrade / force rollout | hub fleet version controls |
 
 ## Detector semantics
