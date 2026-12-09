@@ -55,6 +55,11 @@ type GovernorConfig struct {
 	// self-satisfaction pass (P0-1): nil means on, false disables it
 	// everywhere.
 	MergeGateSelfSatisfyEnabled *bool `yaml:"merge_gate_self_satisfy_enabled,omitempty" json:"merge_gate_self_satisfy_enabled,omitempty"`
+	// StackedPRs is governor.stacked_prs (hivecommons/hive#22615): how the
+	// governor recognises a PR another open PR carries (a stack PR) and
+	// stops treating it as red work of its own. On by default; see
+	// StackedPRsConfig.
+	StackedPRs StackedPRsConfig `yaml:"stacked_prs,omitempty" json:"stacked_prs,omitzero"`
 	// MergeGateSelfSatisfySoak is how long a PR (and its current head) must
 	// have existed before the pass may apply `lgtm`+`approved`. nil means
 	// DefaultMergeGateSelfSatisfySoak; 0 explicitly disables the pass.
