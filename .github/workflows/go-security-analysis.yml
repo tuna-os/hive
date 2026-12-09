@@ -139,7 +139,9 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.11'
+          # Follow src/go.mod so a toolchain bump in a PR does not fail the
+          # lint load with "go.mod requires go >= X" (#225).
+          go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
 
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
