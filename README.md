@@ -104,7 +104,8 @@ that a process was spawned. Docker is not required and is not used.
   distribution `podman` package; a hand-installed podman binary may not carry it.
 - **`aardvark-dns`** — `podman info --format '{{.Host.NetworkBackend}}'` should
   say `netavark`. Without it the gateway starts and cannot resolve `hive`, so
-  `:3001` serves 502s.
+  `:3001` serves 502s. `bin/hive-podman-preflight-ids.sh` fails when the backend
+  is netavark but `aardvark-dns` is not installed.
 - `git`, `openssl`, and a GitHub token (PAT or App) for the org the hive works on
 
 ### One command
@@ -576,6 +577,7 @@ The hub lists two official hives and their public contribution guide.
 | [reef.tunaos.org](https://reef.tunaos.org) | Reef — applications and distribution |
 
 `hive.tunaos.org` is an alias for School, not a third hive.
+[Deployment roles](docs/tuna-os-deployment-topology.md) tells what each host does.
 Hive dashboards need authentication; the contribution guide is public.
 
 - Website: [tunaos.org](https://tunaos.org)
