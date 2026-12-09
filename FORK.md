@@ -49,11 +49,16 @@ current. A fork that is synced by hand is behind by hundreds of commits within
 a week, which means upstream bug fixes and security hardening reach the Tuna OS
 fleet on no defined schedule.
 
-Syncs are manual and on demand. No drift budget or automation is adopted. An
-automated sync is proposed in
-[#18](https://github.com/tuna-os/hive/issues/18). Until it lands, treat "how far
-behind is this fork?" as a question to answer before relying on any upstream fix
-being present.
+Syncs are manual, by hive pull request, and monthly. The drift budget is one
+month: when a sync is due, the fork is at most one month behind. The sync
+procedure and the sync log below are the contract decided in
+[#18](https://github.com/tuna-os/hive/issues/18). A scheduled workflow that
+opens the sync PR is not part of it: it needs a maintainer to add a file under
+`.github/workflows/`, and its text is in a comment on #18.
+
+Upstream froze `v4` on 2026-10-05, so a monthly merge now brings in only the
+commits upstream still back-ports. The fleet runs the `v6` pilot line, which
+has its own rebase cycle. This contract covers `v4` only.
 
 ### Sync procedure
 
@@ -71,7 +76,19 @@ is missing.
    commit. Never squash: a squash re-creates duplicated history. Re-apply the CI
    `runs-on:` delta if the merge overwrites it, and refresh the delta table above.
 3. Open a pull request against `v4`. The normal `v4` CI must pass before merge.
-4. Rollback: revert the merge commit.
+4. Record the ahead/behind count from before and after the merge in the PR
+   description, and add one row to the sync log below.
+5. Rollback: revert the merge commit.
+
+### Sync log
+
+Newest last.
+
+| Date | Behind before | Ahead before | Behind after | Ahead after | PR |
+| --- | --- | --- | --- | --- | --- |
+| 2026-09-02 | 301 | 2 | 357 | 2 | [#9](https://github.com/tuna-os/hive/pull/9) (upstream landed 96 more commits that day) |
+| 2026-09-05 | 357 | 2 | 0 | 7 | [#30](https://github.com/tuna-os/hive/pull/30) |
+| 2026-12-09 (measured, no sync) | 1278 | 96 | — | — | Next sync is due |
 
 ## Where to send things
 
