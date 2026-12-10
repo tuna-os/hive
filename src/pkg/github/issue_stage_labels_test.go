@@ -1856,3 +1856,69 @@ func TestSyncIssueStageLabels_HeldParentFallIsProgressNotRegression(t *testing.T
 		}
 	})
 }
+
+// tuna-os/hive#183: a reopen after the claiming PR merged overrides the
+// claim. The sweep must not close the issue again, with or without a marker
+// comment from the earlier close.
+func TestSyncIssueStageLabels_MergedPRCloseSkipsIssueReopenedAfterMerge(t *testing.T) {
+	merged := stageNow().Add(-48 * time.Hour)
+	claim := func() *IssueClaimContext {
+		return &IssueClaimContext{PRNumber: 67, PRURL: "https://x/pr/67", Closing: true, MergedPR: true, MergedAt: merged}
+	}
+	event := func(name string, at time.Time, actor string) map[string]any {
+		return map[string]any{"event": name, "created_at": at.Format(time.RFC3339), "actor": map[string]any{"login": actor, "type": "User"}}
+	}
+	run := func(t *testing.T, events []map[string]any, comments []string) (*issueStageServer, IssueStageResult) {
+		t.Helper()
+		fake := newIssueStageServer(t)
+		c := issueStageTestClient(t, fake.srv, true)
+		store := stagelabels.NewStore("", stageNow)
+		fake.mu.Lock()
+		fake.timelines = map[int][]map[string]any{64: events}
+		fake.commentBodies[64] = comments
+		fake.mu.Unlock()
+		result := &ActionableResult{}
+		result.Issues = IssueResultFromItems([]Issue{{Repo: "acme/widgets", Number: 64, Labels: []string{stagelabels.CoveredByPR.Label()}, ClaimContext: claim()}})
+		return fake, syncSeeded(t, fake, c, result, store, stageNow())
+	}
+
+	t.Run("reopened after merge: not closed, not commented", func(t *testing.T) {
+		fake, res := run(t, []map[string]any{
+			event("closed", merged.Add(5*time.Second), "someone"),
+			event("reopened", merged.Add(3*time.Hour), "maintainer"),
+		}, nil)
+		if res.MergedPRIssuesClosed != 0 || res.Comments != 0 {
+			t.Fatalf("result = %+v, want no close and no comment", res)
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if _, closed := fake.closed[64]; closed {
+			t.Fatalf("issue reopened after the merge was closed again (%q)", fake.closed[64])
+		}
+	})
+
+	t.Run("reopened after merge with the marker already posted: still not closed", func(t *testing.T) {
+		fake, res := run(t, []map[string]any{event("reopened", merged.Add(3*time.Hour), "maintainer")},
+			[]string{mergedPRClosedStageMarkerFor(67) + "\nFixed by #67 (merged)."})
+		if res.MergedPRIssuesClosed != 0 {
+			t.Fatalf("result = %+v, want no close", res)
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if _, closed := fake.closed[64]; closed {
+			t.Fatalf("issue was closed again despite the reopen (%q)", fake.closed[64])
+		}
+	})
+
+	t.Run("reopen before the merge does not block the close", func(t *testing.T) {
+		fake, res := run(t, []map[string]any{event("reopened", merged.Add(-time.Hour), "maintainer")}, nil)
+		if res.MergedPRIssuesClosed != 1 {
+			t.Fatalf("result = %+v, want the merged-PR close", res)
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if fake.closed[64] != IssueStateReasonCompleted {
+			t.Fatalf("closed = %v, want #64 completed", fake.closed)
+		}
+	})
+}
