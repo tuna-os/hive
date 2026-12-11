@@ -142,9 +142,9 @@ the `integration` build tag and a live hive, as described above.
 
 ## Test (Node.js proxy and dashboard)
 
-Two Node packages sit outside the Go module. Neither pins an `engines` field;
-CI uses Node 22 (`actions/setup-node` with `node-version: '22'`), so use Node
-22 with the npm that ships with it.
+Two packages that use Node sit outside the Go module. Neither pins an
+`engines` field; CI uses Node 22 (`actions/setup-node` with
+`node-version: '22'`), so use Node 22 with the npm that ships with it.
 
 **Proxy (`src/proxy/`).** Install dependencies, then run the suite:
 
@@ -159,19 +159,18 @@ npm test
 the `session_cookie_*` and `session_pubkey_rotation` tests,
 `terminal_cookie_verify`, `redoc_pin`, the two `csp_*` tests,
 `ttyd_auth_retry` and `gh_setup_proxy`). There is no Jest or other test runner;
-each file is a standalone script. The chain is joined with `&&`, so the first
-failing file stops the run and its output is the failure to read. Running one
-file directly (for example `node server.test.js`) is the fastest way to
-iterate. A missing-module error (`Cannot find module 'express'` or `'ws'`)
+each file is a standalone script. The chain joins the files with `&&`, so the
+first file that fails stops the run. Its output shows the failure. To iterate
+fastest, run one file directly (for example `node server.test.js`). A
+missing-module error (`Cannot find module 'express'` or `'ws'`)
 means `npm ci` has not been run in `src/proxy/`.
 
 CI runs the same thing in the `Proxy Tests` step of
 [`.github/workflows/v2-ci.yml`](../.github/workflows/v2-ci.yml):
-`cd proxy && npm ci && npm test` (that job's default working directory is
-`src/`).
+`cd proxy && npm ci && npm test` (the job's default directory is `src/`).
 
-**Dashboard (`dashboard/`).** This package has its own `package.json` and uses
-the built-in Node test runner:
+**Dashboard (`dashboard/`).** This package has its own `package.json` and runs
+its tests with `node --test`, which ships with Node:
 
 ```bash
 cd dashboard
