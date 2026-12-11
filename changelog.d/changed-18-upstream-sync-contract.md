@@ -1,0 +1,1 @@
+- Completes the upstream sync contract in `FORK.md`: a one-month drift budget, ahead/behind counts recorded on each sync, and a sync log ([#18](https://github.com/tuna-os/hive/issues/18)).
