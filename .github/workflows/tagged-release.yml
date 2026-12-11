@@ -169,12 +169,19 @@ jobs:
     # workflow's write token (#11).
     # schedule/workflow_dispatch: the #5318 backstop, which has no triggering
     # run to qualify and instead resolves v4's current tip below.
+    # Owner test: only the two upstream organisations cut releases. A fork
+    # inherits this file with its hourly schedule and its own Unreleased
+    # changelog section. Without this test the fork derives a version, moves
+    # the version image tags in its own registry on every run, and stops only
+    # when it cannot open the release PR. precheck and release need this job,
+    # so they are skipped with it.
     if: >-
+      (github.repository_owner == 'kubestellar' || github.repository_owner == 'hivecommons') && (
       github.event_name != 'workflow_run' || (
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.head_branch == 'v4' )
+      github.event.workflow_run.head_branch == 'v4' ))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
