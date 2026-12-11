@@ -1,0 +1,111 @@
+# fleet-govulncheck: scan what the Tuna OS fleet actually runs for known
+# vulnerabilities.
+#
+# Fork-specific (tuna-os/hive only). go-security-analysis.yml scans pushes and
+# pull requests on the upstream release branches and, on schedule, the default
+# branch (v4). The fleet runs none of those: its binaries are built from
+# tuna/v6 and from the commits FORK.md lists under "What the fleet runs". A
+# schedule only ever runs from the default branch, so this file lives on v4
+# and checks out each fleet ref itself.
+#
+# Each ref is scanned with the Go release its own src/go.mod names, the one
+# tuna-pilot-binary.yml builds the mounted binary with. An advisory in that
+# Go release fails here even when a newer Go exists.
+#
+# A red govulncheck job means a ref below has a known vulnerability its code
+# reaches. The fix is a new build on the fleet, not a change to this file.
+#
+# UPDATE THE MATRIX in the same change as the "Current pins" line in FORK.md.
+#
+# The hive-health job scans tools/hive-health on the default branch. That
+# module is outside src/, so go-security-analysis.yml does not reach it.
+#
+# Accepted advisories: govulncheck has no ignore list, so the fleet jobs read
+# its JSON output and fail on any reached advisory not in ACCEPTED_OSV.
+# GO-2026-6278 (gorilla/websocket v1.5.3, client mask key from math/rand) has
+# no tagged fix yet and only matters over plain ws:// through a caching proxy;
+# the fleet's connections are wss://. Remove it once upstream tags a fix.
+name: Fleet govulncheck
+
+on:
+  schedule:
+    - cron: '43 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-govulncheck
+  cancel-in-progress: false
+
+jobs:
+  govulncheck:
+    name: govulncheck ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ACCEPTED_OSV: '["GO-2026-6278"]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tuna/v6 (pilot line)
+            ref: tuna/v6
+          - name: reef and school (e0c044e15)
+            ref: e0c044e159d7c0c0fa45edd07897aea3e196c9cc
+          - name: hub (230f745)
+            ref: 230f74501a4f11221fe002fb33fac7b5f87fb1e6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: src/go.mod
+          cache: false
+
+      # Same pin as go-security-analysis.yml.
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+
+      # -format json exits 0 whatever it finds, so the step decides. A finding
+      # whose first trace frame has a function is one the code reaches.
+      - name: Scan
+        working-directory: src
+        run: |
+          govulncheck -format json ./... ./crux/... > "$RUNNER_TEMP/govulncheck.json"
+          reached=$(jq -s -r --argjson ok "$ACCEPTED_OSV" '
+            [.[] | select(.finding != null)
+                 | select(.finding.trace[0].function != null)
+                 | .finding.osv]
+            | unique - $ok | .[]' "$RUNNER_TEMP/govulncheck.json")
+          if [ -n "$reached" ]; then
+            echo "::error::govulncheck reached advisories: $(echo $reached)"
+            govulncheck ./... ./crux/... || true
+            exit 1
+          fi
+          echo "No reached advisories outside ACCEPTED_OSV."
+
+  hive-health:
+    name: govulncheck tools/hive-health
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: tools/hive-health/go.mod
+          cache: false
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+
+      - name: Scan
+        working-directory: tools/hive-health
+        run: govulncheck ./...
