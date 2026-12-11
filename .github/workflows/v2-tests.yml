@@ -153,6 +153,7 @@ jobs:
       matrix:
         idx: [1, 2, 3]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: src
@@ -161,7 +162,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache-dependency-path: src/go.sum
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -254,6 +255,7 @@ jobs:
       matrix:
         idx: [1, 2, 3, 4, 5]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: src
@@ -262,7 +264,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache-dependency-path: src/go.sum
 
       - name: Prepare cgo toolchain for race tests
@@ -365,6 +367,7 @@ jobs:
   # a stale weight makes a bucket slower, not a package untested.
   list-packages:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.partition.outputs.matrix }}
     defaults:
@@ -375,7 +378,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache-dependency-path: src/go.sum
 
       - name: Prepare cgo toolchain for race tests
@@ -465,6 +468,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.list-packages.outputs.matrix) }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: src
@@ -473,7 +477,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache-dependency-path: src/go.sum
 
       - name: Prepare cgo toolchain for race tests
@@ -561,6 +565,7 @@ jobs:
   test-dashboard-shuffle:
     name: test (dashboard shuffle)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: src
@@ -569,7 +574,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache-dependency-path: src/go.sum
 
       - name: Prepare cgo toolchain for race tests
@@ -630,6 +635,7 @@ jobs:
   test:
     if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     needs: [list-packages, test-hub, test-agent, test-rest, test-dashboard-shuffle]
     steps:
       - name: Check shard results
@@ -660,6 +666,7 @@ jobs:
   coverage:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     needs: [test-hub, test-agent, test-rest]
     steps:
       - name: Download shard coverage artifacts
@@ -856,6 +863,7 @@ jobs:
   create-issue-on-failure:
     if: (failure() || cancelled()) && github.event_name == 'schedule'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     needs: [list-packages, test-hub, test-agent, test-rest, test-dashboard-shuffle]
     permissions:
       contents: read

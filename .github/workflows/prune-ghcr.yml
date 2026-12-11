@@ -27,6 +27,7 @@ permissions:
 jobs:
   prune:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     if: github.repository_owner == 'kubestellar'
     steps:
       - name: Prune untagged hive images
@@ -61,6 +62,7 @@ jobs:
   # long-lived branches themselves.
   prune-orphan-branch-tags:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     if: github.repository_owner == 'kubestellar'
     steps:
       - name: Delete orphaned <branch>-latest tags
@@ -129,6 +131,7 @@ jobs:
   # never deleted by this job.
   prune-old-sha-tags:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     if: github.repository_owner == 'kubestellar'
     steps:
       - name: Delete old pure short-SHA image tags
