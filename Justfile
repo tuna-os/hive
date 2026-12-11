@@ -282,6 +282,15 @@ test-kick-outcome-tracker:
 test-hive-open-pr:
     bash bin/test_hive_open_pr.sh
 
+# Contract tests for bin/hive-merge.sh (the agent merge-request chokepoint):
+# argument validation, head SHA pinning for the watcher's TOCTOU guard, method
+# shorthands, update_branch, agent identity, and the no-python3 fallback writer.
+# Hermetic: request dir, UID map and token cache are temp files; gh and id are
+# stubs; no network, no /var writes.
+# Usage: just test-hive-merge
+test-hive-merge:
+    bash bin/test_hive_merge.sh
+
 # One-time setup: register with hub + authenticate GitHub + authenticate CLI
 # Ordering note (#2543): the backend-readiness preflight runs FIRST, before
 # any credential is written to disk or a contributor slot is registered —
