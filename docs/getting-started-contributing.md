@@ -82,10 +82,10 @@ This repository is the `tuna-os` fork of `hivecommons/hive`. Read
 [`FORK.md`](../FORK.md) before you open an issue or PR here.
 
 - **Send upstream** a bug in Hive itself or a change any fork would want. Report
-  security issues in Hive code upstream too. New features are piloted on
+  security issues in Hive code upstream too. Pilot new features on
   `tuna/v6` first. [`FORK.md`](../FORK.md#where-to-send-things) lists each case.
 - **Send here** what is specific to how Tuna OS runs its fleet, such as the
-  registry or the fork's own sync.
+  registry or the fork's sync.
 - **Sync policy** is in [`FORK.md`](../FORK.md#staying-current-with-upstream).
 - **Not sure?** Open an issue here and ask before you start work.
 
