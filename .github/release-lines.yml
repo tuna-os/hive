@@ -99,7 +99,8 @@ pinned:
   # exist on the feature-frozen v4 line, so there is nothing there to test.
   # v6 carries its own action unit gate (hive-action-tests.yml, v6 only).
   hive-action-smoke-tests.yml: [-v4, -v6]
-  go-security-analysis.yml: []
+  # tuna/v6 runs the fork fleet line: the same scans gate its PRs (#182).
+  go-security-analysis.yml: [tuna/v6]
   # Unit gate for the reusable hive action's app-handle helper (#9707). The
   # action and its smoke wiring live only on the v6 line, so the push filter
   # watches v6 alone; v4 is feature-frozen and v5 never carried the action,
