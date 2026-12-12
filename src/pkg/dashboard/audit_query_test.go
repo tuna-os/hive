@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/hivecommons/hive/pkg/config"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 // seedInvestigation records one dispatch -> agent result -> merge story:
@@ -121,5 +124,39 @@ func TestAuditEntryKindGovernorAndLoginError(t *testing.T) {
 		if got := auditEntryKind(c.e); got != c.want {
 			t.Errorf("%s: kind=%q want %q", c.name, got, c.want)
 		}
+	}
+}
+
+func TestAuditWindowIncompleteWithRotatedBackups(t *testing.T) {
+	dir := t.TempDir()
+	active := filepath.Join(dir, "audit.jsonl")
+	line := `{"ts":"2026-12-01T00:00:00Z","user":"alice","action":"kick","agent":"scanner"}` + "\n"
+	if err := os.WriteFile(active, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &AuditLog{}
+	a.loadFromDiskPath(active)
+	if res := a.Query(AuditQuery{}); !res.Window.Complete || res.Window.RingSize != 1 {
+		t.Fatalf("expected complete window without backups, got %+v", res.Window)
+	}
+
+	// Lumberjack timestamped compressed backup after rotation + restart:
+	// ring holds only the active file's 1 entry, yet older history exists on disk.
+	backup := filepath.Join(dir, "audit-2026-12-01T00-00-00.000.jsonl.gz")
+	if err := os.WriteFile(backup, []byte("rotated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &AuditLog{}
+	restarted.loadFromDiskPath(active)
+	if res := restarted.Query(AuditQuery{}); res.Window.Complete {
+		t.Fatalf("window.complete must be false when rotated backup %s exists: %+v", backup, res.Window)
+	}
+
+	// Same when configured via writer without loadFromDiskPath.
+	withWriter := &AuditLog{writer: &lumberjack.Logger{Filename: active}}
+	withWriter.Log("alice", "kick", "", "scanner")
+	if res := withWriter.Query(AuditQuery{}); res.Window.Complete {
+		t.Fatalf("window.complete must be false when writer has rotated backup: %+v", res.Window)
 	}
 }

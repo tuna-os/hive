@@ -159,7 +159,7 @@
                         },
                         "complete": {
                           "type": "boolean",
-                          "description": "False once the ring is full: older events may exist only in the on-disk log."
+                          "description": "True when the ring holds all known audit history (below ring_cap and no rotated backups on disk). False once the ring is full or rotated backups exist: older events may exist only in the on-disk log."
                         }
                       }
                     }

@@ -61,9 +61,10 @@ type AuditEntry struct {
 }
 
 type AuditLog struct {
-	mu     sync.Mutex
-	writer *lumberjack.Logger
-	ring   []AuditEntry
+	mu      sync.Mutex
+	writer  *lumberjack.Logger
+	logPath string
+	ring    []AuditEntry
 	// lastAction maps a REAL username (never a pseudo-user; see
 	// auditPseudoUsers) to the timestamp of their most recent audited action —
 	// config saves, agent restarts, ACMM changes, logins, etc. It is the
@@ -100,6 +101,7 @@ func (a *AuditLog) loadFromDisk() {
 }
 
 func (a *AuditLog) loadFromDiskPath(path string) {
+	a.logPath = path
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
@@ -264,6 +266,26 @@ func auditLogFiles(filePath string) []string {
 	}
 	sort.Strings(files)
 	return files
+}
+
+func (a *AuditLog) activeLogPath() string {
+	if a.writer != nil && a.writer.Filename != "" {
+		return a.writer.Filename
+	}
+	return a.logPath
+}
+
+func hasRotatedAuditBackup(filePath string) bool {
+	if filePath == "" {
+		return false
+	}
+	clean := filepath.Clean(filePath)
+	for _, p := range auditLogFiles(filePath) {
+		if filepath.Clean(p) != clean {
+			return true
+		}
+	}
+	return false
 }
 
 // maxAuditFileReadBytes caps how many decompressed bytes readAuditLogFile will

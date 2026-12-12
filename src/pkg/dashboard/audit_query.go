@@ -101,8 +101,10 @@ type AuditWindow struct {
 	RingSize int    `json:"ring_size"`
 	RingCap  int    `json:"ring_cap"`
 	Oldest   string `json:"oldest,omitempty"`
-	// Complete is false once the ring is full: older events may exist only in
-	// the on-disk log, which this view does not read.
+	// Complete is true only when the ring holds all known audit history:
+	// ring_size < ring_cap and no rotated audit log backups exist on disk.
+	// False once the ring is full or rotated backups exist, because older
+	// events may exist only in the on-disk log, which this view does not read.
 	Complete bool `json:"complete"`
 }
 
@@ -124,8 +126,7 @@ func (a *AuditLog) Query(q AuditQuery) AuditResult {
 		limit = auditMaxEntries
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-
+	logPath := a.activeLogPath()
 	res := AuditResult{Entries: []AuditEntry{}}
 	res.Window = AuditWindow{RingSize: len(a.ring), RingCap: auditRingCap, Complete: len(a.ring) < auditRingCap}
 	if len(a.ring) > 0 {
@@ -141,6 +142,11 @@ func (a *AuditLog) Query(q AuditQuery) AuditResult {
 			e.Kind = auditEntryKind(e)
 			res.Entries = append(res.Entries, e)
 		}
+	}
+	a.mu.Unlock()
+
+	if res.Window.Complete && logPath != "" && hasRotatedAuditBackup(logPath) {
+		res.Window.Complete = false
 	}
 	res.Truncated = res.Matched > len(res.Entries)
 	return res
