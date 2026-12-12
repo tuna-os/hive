@@ -657,6 +657,7 @@ type FrontendSession struct {
 type FrontendRepo struct {
 	Name             string `json:"name"`
 	Full             string `json:"full"`
+	Inactive         bool   `json:"inactive,omitempty"`
 	Issues           int    `json:"issues"`
 	PRs              int    `json:"prs"`
 	ActionableIssues []any  `json:"actionableIssues"`

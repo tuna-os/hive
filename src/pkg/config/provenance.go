@@ -164,6 +164,9 @@ func enumerateFields(cfg *Config) []FieldOrigin {
 	if len(cfg.Project.Repos) > 0 {
 		add("project.repos", strconv.Itoa(len(cfg.Project.Repos))+" repo(s)")
 	}
+	if len(cfg.Project.InactiveRepos) > 0 {
+		add("project.inactive_repos", strconv.Itoa(len(cfg.Project.InactiveRepos))+" repo(s)")
+	}
 
 	if cfg.ACMMLevel != nil {
 		add("acmm_level", strconv.Itoa(*cfg.ACMMLevel))

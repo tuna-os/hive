@@ -361,12 +361,13 @@ func mergeableFromState(state string, mergeable *bool) Mergeable {
 }
 
 type ActionableResult struct {
-	GeneratedAt time.Time             `json:"generated_at"`
-	Issues      IssueResult           `json:"issues"`
-	PRs         PRResult              `json:"prs"`
-	Hold        HoldResult            `json:"hold"`
-	Clusters    []IssueCluster        `json:"clusters,omitempty"`
-	TotalByRepo map[string]RepoCounts `json:"total_by_repo,omitempty"`
+	GeneratedAt   time.Time             `json:"generated_at"`
+	Issues        IssueResult           `json:"issues"`
+	PRs           PRResult              `json:"prs"`
+	Hold          HoldResult            `json:"hold"`
+	Clusters      []IssueCluster        `json:"clusters,omitempty"`
+	TotalByRepo   map[string]RepoCounts `json:"total_by_repo,omitempty"`
+	NotFoundRepos []string              `json:"not_found_repos,omitempty"`
 }
 
 type RepoCounts struct {
@@ -534,12 +535,25 @@ func (c *Client) EnumerateActionable(ctx context.Context) (*ActionableResult, er
 	repos := c.getRepos()
 	failedRepos := 0
 	var lastFetchErr error
+	var notFoundRepos []string
+	notFoundSeen := make(map[string]struct{})
+	recordNotFound := func(repo string, err error) {
+		if !IsHTTPNotFound(err) {
+			return
+		}
+		if _, dup := notFoundSeen[repo]; dup {
+			return
+		}
+		notFoundSeen[repo] = struct{}{}
+		notFoundRepos = append(notFoundRepos, repo)
+	}
 	for _, repo := range repos {
 		issues, held, issueTotal, err := c.fetchIssues(ctx, repo, now)
 		if err != nil {
 			c.logger.Warn("failed to fetch issues", "repo", repo, "error", err)
 			failedRepos++
 			lastFetchErr = err
+			recordNotFound(repo, err)
 			continue
 		}
 		allIssues = append(allIssues, issues...)
@@ -551,6 +565,7 @@ func (c *Client) EnumerateActionable(ctx context.Context) (*ActionableResult, er
 			// is partial and must not count toward the all-repos-failed guard,
 			// which would discard real issue data and report an outage.
 			c.logger.Warn("failed to fetch PRs", "repo", repo, "error", err)
+			recordNotFound(repo, err)
 			continue
 		}
 		allPRs = append(allPRs, prs...)
@@ -594,6 +609,7 @@ func (c *Client) EnumerateActionable(ctx context.Context) (*ActionableResult, er
 		Items:  holdItems,
 	}
 	result.TotalByRepo = totalByRepo
+	result.NotFoundRepos = notFoundRepos
 
 	return result, nil
 }
