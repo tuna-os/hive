@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- TunaOS hub-front index source. Publish with publish-hub.py; keep /api and /login on the hub backend. -->
+<!-- TunaOS hub-front index source. Regenerate activity.json with generate_activity.py (see README); keep /api and /login on the hub backend. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -336,7 +336,14 @@
   }
   function renderStrip(d){
     strip.textContent='';
-    (d.spokes||[]).forEach(function(s){
+    var spokes=d.spokes||[];
+    if(!spokes.length && d.registry && d.registry.hives){
+      spokes=d.registry.hives.map(function(h){
+        var host=''; try{host=new URL(h.dashboardUrl).hostname;}catch(e){}
+        return {spoke:host.split('.')[0]||h.projectName||h.id||'', hiveId:h.id, acmmLevel:h.acmmLevel, governorMode:h.governorMode, agents:h.agents||[]};
+      });
+    }
+    spokes.forEach(function(s){
       var working=(s.agents||[]).filter(function(a){return !a.paused;}).map(function(a){return a.name;});
       var paused=(s.agents||[]).filter(function(a){return a.paused;}).map(function(a){return a.name;});
       var box=el('div','spoke');
@@ -349,7 +356,7 @@
       if(working.length) a.appendChild(el('div',null,working.slice(0,6).join(', ')+(working.length>6?'…':'')));
       box.appendChild(a); strip.appendChild(box);
     });
-    if(!(d.spokes||[]).length) strip.appendChild(el('div','feed-empty','No spoke data in this snapshot.'));
+    if(!spokes.length) strip.appendChild(el('div','feed-empty','No spoke data in this snapshot.'));
   }
   function renderFeed(d){
     feed.textContent='';
