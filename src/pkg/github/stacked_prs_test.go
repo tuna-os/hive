@@ -59,7 +59,7 @@ func containsFrom(m map[string][]string) (func(s, k stackCandidate) bool, *int) 
 
 func TestClassifyStackedPRs_HeadContainment(t *testing.T) {
 	cands := []stackCandidate{
-		{Number: 10, HeadSHA: "S", BaseRef: "main"},
+		{Number: 10, HeadSHA: "S", BaseRef: "main", BodyTrusted: true},
 		{Number: 1, HeadSHA: "A", BaseRef: "main"},
 		{Number: 2, HeadSHA: "B", BaseRef: "main", Draft: true},
 		{Number: 3, HeadSHA: "C", BaseRef: "main"},
@@ -97,8 +97,8 @@ func TestClassifyStackedPRs_DraftStackCarriesNothing(t *testing.T) {
 
 func TestClassifyStackedPRs_IdenticalHeadsAreNotAStack(t *testing.T) {
 	cands := []stackCandidate{
-		{Number: 10, HeadSHA: "S", BaseRef: "main"},
-		{Number: 11, HeadSHA: "S", BaseRef: "main"},
+		{Number: 10, HeadSHA: "S", BaseRef: "main", BodyTrusted: true},
+		{Number: 11, HeadSHA: "S", BaseRef: "main", BodyTrusted: true},
 	}
 	contains, _ := containsFrom(map[string][]string{"S": {"S"}})
 	if got := classifyStackedPRs(cands, defaultStackPolicy(), contains); len(got) != 0 {
@@ -116,9 +116,10 @@ func TestClassifyStackedPRs_BodyConventionSkipsContainsCall(t *testing.T) {
 	if got[5].Stack != 20 || got[5].Signal != StackSignalBody {
 		t.Fatalf("carried[5] = %+v, want body-declared in #20", got[5])
 	}
-	// #5 -> #20 is decided by the body; only #20 -> #5 needs a lookup.
-	if *calls != 1 {
-		t.Fatalf("contains calls = %d, want 1", *calls)
+	// #20 -> #5 is decided by the body, and #5 may not carry #20 at all
+	// (untrusted, different author), so neither direction needs a lookup.
+	if *calls != 0 {
+		t.Fatalf("contains calls = %d, want 0", *calls)
 	}
 	off := defaultStackPolicy()
 	off.BodyConvention = false
@@ -130,8 +131,8 @@ func TestClassifyStackedPRs_BodyConventionSkipsContainsCall(t *testing.T) {
 func TestClassifyStackedPRs_NestedStackReportsOutermost(t *testing.T) {
 	// #1 is in #20, #20 is in #30: #30's merge lands both.
 	cands := []stackCandidate{
-		{Number: 30, HeadSHA: "T", BaseRef: "main"},
-		{Number: 20, HeadSHA: "S", BaseRef: "main"},
+		{Number: 30, HeadSHA: "T", BaseRef: "main", BodyTrusted: true},
+		{Number: 20, HeadSHA: "S", BaseRef: "main", BodyTrusted: true},
 		{Number: 1, HeadSHA: "A", BaseRef: "main"},
 	}
 	contains, _ := containsFrom(map[string][]string{"T": {"S", "A"}, "S": {"A"}})
@@ -177,7 +178,7 @@ func TestClassifyStackedPRs_NativeLayersNeverCarryEachOther(t *testing.T) {
 // the Depends-on hold and the carried refusal would deadlock both PRs.
 func TestClassifyStackedPRs_DependsOnVetoesCarrier(t *testing.T) {
 	cands := []stackCandidate{
-		{Number: 31, HeadSHA: "B", BaseRef: "main", DependsOn: map[int]bool{30: true}},
+		{Number: 31, HeadSHA: "B", BaseRef: "main", BodyTrusted: true, DependsOn: map[int]bool{30: true}},
 		{Number: 30, HeadSHA: "A", BaseRef: "main"},
 		{Number: 32, HeadSHA: "C", BaseRef: "main"},
 	}
@@ -255,8 +256,8 @@ func TestFetchPRs_StackedOnLineKeepsPrerequisiteActionable(t *testing.T) {
 func TestClassifyStackedPRs_StackedOnIsTransitive(t *testing.T) {
 	// #516 stacked on #487, #487 stacked on #483: #516 carries neither.
 	cands := []stackCandidate{
-		{Number: 516, HeadSHA: "C", BaseRef: "dev", DependsOn: map[int]bool{487: true}},
-		{Number: 487, HeadSHA: "B", BaseRef: "dev", DependsOn: map[int]bool{483: true}},
+		{Number: 516, HeadSHA: "C", BaseRef: "dev", BodyTrusted: true, DependsOn: map[int]bool{487: true}},
+		{Number: 487, HeadSHA: "B", BaseRef: "dev", BodyTrusted: true, DependsOn: map[int]bool{483: true}},
 		{Number: 483, HeadSHA: "A", BaseRef: "dev"},
 	}
 	contains, _ := containsFrom(map[string][]string{"C": {"A", "B"}, "B": {"A"}})
@@ -445,6 +446,9 @@ func tunaDesktopFixture() *fakeStackGitHub {
 	f := &fakeStackGitHub{merged: map[int]bool{}, prGets: map[int]wirePR{}}
 	stack := stackPR(1660, "S", "main")
 	stack.Body = "Stack PR: lands the batch together."
+	// alice is a trusted author here: the stack carries the App draft
+	// #1602 by containment, which the same-author rule alone would refuse.
+	stack.AuthorAssociation = "MEMBER"
 	c1 := stackPR(1601, "A", "main")
 	c2 := stackPR(1602, "B", "main")
 	c2.Draft = true
@@ -910,5 +914,29 @@ func TestClassifyStackedPRs_UntrustedBodyClaimsOnlyOwnPRs(t *testing.T) {
 	}
 	if got[6].Stack != 20 {
 		t.Fatalf("same-author PR not carried: %+v", got)
+	}
+}
+
+// Head containment sidelines a PR exactly as a body declaration does, so it
+// is believed under the same trust rule: an untrusted stack PR whose commits
+// include another author's head must not carry it (#310/#314), while its own
+// author's PRs and a trusted stack's constituents still carry.
+func TestClassifyStackedPRs_UntrustedContainmentCarriesOnlyOwnPRs(t *testing.T) {
+	cands := []stackCandidate{
+		{Number: 20, HeadSHA: "S", BaseRef: "main", Author: "mallory"},
+		{Number: 5, HeadSHA: "E", BaseRef: "main", Author: "alice"},
+		{Number: 6, HeadSHA: "F", BaseRef: "main", Author: "Mallory"},
+	}
+	contains, _ := containsFrom(map[string][]string{"S": {"E", "F"}})
+	got := classifyStackedPRs(cands, defaultStackPolicy(), contains)
+	if _, ok := got[5]; ok {
+		t.Fatalf("untrusted stack carried another author's PR by containment: %+v", got)
+	}
+	if got[6].Stack != 20 || got[6].Signal != StackSignalHead {
+		t.Fatalf("same-author PR not carried by containment: %+v", got)
+	}
+	cands[0].BodyTrusted = true
+	if got := classifyStackedPRs(cands, defaultStackPolicy(), contains); got[5].Stack != 20 || got[5].Signal != StackSignalHead {
+		t.Fatalf("trusted stack did not carry #5 by containment: %+v", got)
 	}
 }
