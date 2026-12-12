@@ -26,7 +26,7 @@ func setSecretSentinels(t *testing.T) {
 	}
 }
 
-func assertNoSentinel(t *testing.T, what string, env []string) {
+func assertNoSentinelEnv(t *testing.T, what string, env []string) {
 	t.Helper()
 	for _, kv := range env {
 		if strings.Contains(kv, "sentinel-") {
@@ -55,7 +55,7 @@ func TestTmuxServerStartsWithoutHiveSecrets(t *testing.T) {
 			if cmd.Env == nil {
 				t.Fatalf("uid %d: %v inherits the hive environment (Env is nil)", uid, cmd.Args)
 			}
-			assertNoSentinel(t, fmt.Sprintf("uid %d: %v", uid, cmd.Args), cmd.Env)
+			assertNoSentinelEnv(t, fmt.Sprintf("uid %d: %v", uid, cmd.Args), cmd.Env)
 			if !containsEnv(cmd.Env, "HIVE_SOME_SETTING=kept") || !containsEnv(cmd.Env, "PATH="+os.Getenv("PATH")) {
 				t.Errorf("uid %d: %v dropped a non-secret setting the pane needs", uid, cmd.Args)
 			}
@@ -69,7 +69,7 @@ func TestSuExecCommandsGetAgentExecEnv(t *testing.T) {
 		if cmd.Env == nil {
 			t.Fatalf("%v inherits the hive environment", cmd.Args)
 		}
-		assertNoSentinel(t, fmt.Sprint(cmd.Args), cmd.Env)
+		assertNoSentinelEnv(t, fmt.Sprint(cmd.Args), cmd.Env)
 	}
 }
 
@@ -114,7 +114,7 @@ func TestTmuxServerGlobalEnvHasNoHiveSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("show-environment -g: %v: %s", err, out)
 	}
-	assertNoSentinel(t, "the tmux server's global environment", strings.Split(string(out), "\n"))
+	assertNoSentinelEnv(t, "the tmux server's global environment", strings.Split(string(out), "\n"))
 }
 
 func containsEnv(env []string, kv string) bool {

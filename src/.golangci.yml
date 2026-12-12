@@ -56,8 +56,18 @@ linters:
     # satisfied without weakening the injection test.
     - staticcheck
     - depguard
+    # RATCHET: funlen enabled with every current offender allowlisted below
+    # (#182, #188). It blocks a NEW function over 150 lines; it does not ask
+    # anyone to split the existing ones. Delete a function's entry in the PR
+    # that brings it under the cap.
+    - funlen
 
   settings:
+    funlen:
+      # A line cap only: the #182 ruling chose a length lint with a generous
+      # threshold. A statement cap would be a second threshold nobody chose.
+      lines: 150
+      statements: -1
     depguard:
       rules:
         no-hub-from-spoke-dashboard:
@@ -85,6 +95,247 @@ linters:
 
   exclusions:
     generated: lax
+    rules:
+      # funlen baseline (#188): the functions over 150 lines when the gate was
+      # enabled on tuna/v6, one entry each, with the length funlen reported
+      # then. This list only shrinks: remove an entry when its function is
+      # split, and never add one to land a new long function. Paths are relative
+      # to src/, the working directory of the golangci-lint step.
+      - { linters: [funlen], path: 'cmd/hive/boot_knowledge_seed_test\.go$', text: "^Function 'TestSeedKnowledgeGitSource' is too long" } # 154
+      - { linters: [funlen], path: 'cmd/hive/main\.go$', text: "^Function 'bootAgentsWith' is too long" } # 278
+      - { linters: [funlen], path: 'cmd/hive/main\.go$', text: "^Function 'bootConfigWith' is too long" } # 256
+      - { linters: [funlen], path: 'cmd/hive/main\.go$', text: "^Function 'bootDashboardAPIWith' is too long" } # 188
+      - { linters: [funlen], path: 'cmd/hive/main\.go$', text: "^Function 'bootHeartbeatWith' is too long" } # 884
+      - { linters: [funlen], path: 'cmd/hive/main\.go$', text: "^Function 'bootKnowledgeWith' is too long" } # 276
+      - { linters: [funlen], path: 'cmd/hive/main\.go$', text: "^Function 'bootLaunchWith' is too long" } # 181
+      - { linters: [funlen], path: 'cmd/hive/main\.go$', text: "^Function 'bootProxyWith' is too long" } # 209
+      - { linters: [funlen], path: 'cmd/hive/main\.go$', text: "^Function 'bootWatchersWith' is too long" } # 173
+      - { linters: [funlen], path: 'cmd/hive/main\.go$', text: "^Function 'persistStateWithPaths' is too long" } # 196
+      - { linters: [funlen], path: 'cmd/hive/main\.go$', text: "^Function 'runLoopWith' is too long" } # 365
+      - { linters: [funlen], path: 'cmd/hive/main\.go$', text: "^Function 'wireBootClosures' is too long" } # 513
+      - { linters: [funlen], path: 'cmd/hive/main_eval_cycle\.go$', text: "^Function 'runEvalCycle' is too long" } # 883
+      - { linters: [funlen], path: 'cmd/hive/main_sweeps\.go$', text: "^Function 'planReviewDispatchWith' is too long" } # 202
+      - { linters: [funlen], path: 'cmd/hive/merge_eligibility\.go$', text: "^Function 'writeMergeEligible' is too long" } # 337
+      - { linters: [funlen], path: 'cmd/hive/persist_state_test\.go$', text: "^Function 'TestPersistStateRoundTripUsesInjectedPaths' is too long" } # 226
+      - { linters: [funlen], path: 'cmd/hive/selfreport_publish\.go$', text: "^Function 'publishFleetReportsWith' is too long" } # 302
+      - { linters: [funlen], path: 'crux/agent/manager\.go$', text: "^Function 'Start' is too long" } # 173
+      - { linters: [funlen], path: 'crux/agent/manager_env\.go$', text: "^Function 'agentEnvPairs' is too long" } # 188
+      - { linters: [funlen], path: 'crux/agent/manager_launch\.go$', text: "^Function 'launchInTmux' is too long" } # 281
+      - { linters: [funlen], path: 'crux/agent/manager_poll\.go$', text: "^Function 'pollTmuxOutputForAgent' is too long" } # 285
+      - { linters: [funlen], path: 'crux/agent/manager_restart\.go$', text: "^Function 'CheckAndRestartCrashedAgents' is too long" } # 170
+      - { linters: [funlen], path: 'crux/agent/sandbox_executor\.go$', text: "^Function 'Run' is too long" } # 197
+      - { linters: [funlen], path: 'crux/api/client/client_test\.go$', text: "^Function 'TestEveryMethodReachesTheRuntime' is too long" } # 225
+      - { linters: [funlen], path: 'crux/cline/worker\.go$', text: "^Function 'run' is too long" } # 170
+      - { linters: [funlen], path: 'crux/cruxtest/recorder_test\.go$', text: "^Function 'TestRecorderState' is too long" } # 269
+      - { linters: [funlen], path: 'crux/proxy/github_proxy_inference\.go$', text: "^Function 'inferenceTranslatorHandler' is too long" } # 188
+      - { linters: [funlen], path: 'crux/proxy/github_proxy_mitm\.go$', text: "^Function 'proxyHTTPHost' is too long" } # 279
+      - { linters: [funlen], path: 'crux/sandbox/substrate\.go$', text: "^Function 'Run' is too long" } # 167
+      - { linters: [funlen], path: 'crux/watchdog/classify_test\.go$', text: "^Function 'TestClassifyStateMachine' is too long" } # 155
+      - { linters: [funlen], path: 'pkg/codescanning/sweep\.go$', text: "^Function 'Run' is too long" } # 199
+      - { linters: [funlen], path: 'pkg/config/defaults\.go$', text: "^Function 'applyDefaults' is too long" } # 342
+      - { linters: [funlen], path: 'pkg/config/validate\.go$', text: "^Function 'ValidateWithOptions' is too long" } # 510
+      - { linters: [funlen], path: 'pkg/convergence/integration/admission\.go$', text: "^Function 'Decide' is too long" } # 166
+      - { linters: [funlen], path: 'pkg/convergence/integration/store\.go$', text: "^Function 'apply' is too long" } # 167
+      - { linters: [funlen], path: 'pkg/dashboard/api\.go$', text: "^Function 'RegisterAPI' is too long" } # 475
+      - { linters: [funlen], path: 'pkg/dashboard/api_acmm_eval\.go$', text: "^Function 'evaluateAllRepos' is too long" } # 152
+      - { linters: [funlen], path: 'pkg/dashboard/api_agent_config\.go$', text: "^Function 'handleAgentConfigGeneral' is too long" } # 511
+      - { linters: [funlen], path: 'pkg/dashboard/api_config_automerge\.go$', text: "^Function 'handleAutoMergePut' is too long" } # 371
+      - { linters: [funlen], path: 'pkg/dashboard/api_config_knowledge_pipeline\.go$', text: "^Function 'prepare' is too long" } # 190
+      - { linters: [funlen], path: 'pkg/dashboard/api_config_review\.go$', text: "^Function 'handleReviewConfigPut' is too long" } # 416
+      - { linters: [funlen], path: 'pkg/dashboard/api_contribute\.go$', text: "^Function 'handleAPIDocs' is too long" } # 185
+      - { linters: [funlen], path: 'pkg/dashboard/api_evidence_ci_recovery\.go$', text: "^Function 'buildEvidenceCIRecovery' is too long" } # 210
+      - { linters: [funlen], path: 'pkg/dashboard/api_evidence_summary\.go$', text: "^Function 'buildEvidenceSummaryWindowHints' is too long" } # 251
+      - { linters: [funlen], path: 'pkg/dashboard/api_evidence_work_balance\.go$', text: "^Function 'buildEvidenceWorkBalance' is too long" } # 192
+      - { linters: [funlen], path: 'pkg/dashboard/api_governor\.go$', text: "^Function 'handleGovernorConfigGet' is too long" } # 242
+      - { linters: [funlen], path: 'pkg/dashboard/api_governor\.go$', text: "^Function 'handleGovernorHub' is too long" } # 247
+      - { linters: [funlen], path: 'pkg/dashboard/api_governor\.go$', text: "^Function 'handleGovernorLabels' is too long" } # 268
+      - { linters: [funlen], path: 'pkg/dashboard/api_governor\.go$', text: "^Function 'handleGovernorRepos' is too long" } # 224
+      - { linters: [funlen], path: 'pkg/dashboard/api_governor_features\.go$', text: "^Function 'handleGovernorFeatures' is too long" } # 561
+      - { linters: [funlen], path: 'pkg/dashboard/api_governor_features_ops\.go$', text: "^Function 'prepare' is too long" } # 279
+      - { linters: [funlen], path: 'pkg/dashboard/api_governor_features_platform\.go$', text: "^Function 'prepare' is too long" } # 264
+      - { linters: [funlen], path: 'pkg/dashboard/api_governor_features_runs\.go$', text: "^Function 'prepare' is too long" } # 161
+      - { linters: [funlen], path: 'pkg/dashboard/api_governor_pr_models\.go$', text: "^Function 'aggregateGovernorPRModels' is too long" } # 166
+      - { linters: [funlen], path: 'pkg/dashboard/api_governor_security\.go$', text: "^Function 'handleGovernorSecurity' is too long" } # 325
+      - { linters: [funlen], path: 'pkg/dashboard/api_knowledge\.go$', text: "^Function 'handleGitSourcesUpdate' is too long" } # 154
+      - { linters: [funlen], path: 'pkg/dashboard/api_packs\.go$', text: "^Function 'applyPack' is too long" } # 373
+      - { linters: [funlen], path: 'pkg/dashboard/api_packs\.go$', text: "^Function 'handlePackSetLevel' is too long" } # 156
+      - { linters: [funlen], path: 'pkg/dashboard/api_repo_item_decide_delegated\.go$', text: "^Function 'executeDelegatedDecision' is too long" } # 222
+      - { linters: [funlen], path: 'pkg/dashboard/api_repo_item_decision\.go$', text: "^Function 'handleRepoItemDecision' is too long" } # 237
+      - { linters: [funlen], path: 'pkg/dashboard/api_repo_item_decision_test\.go$', text: "^Function 'newRepoItemDecisionServer' is too long" } # 201
+      - { linters: [funlen], path: 'pkg/dashboard/api_version\.go$', text: "^Function 'handleSelfUpgrade' is too long" } # 183
+      - { linters: [funlen], path: 'pkg/dashboard/api_version\.go$', text: "^Function 'handleVersion' is too long" } # 211
+      - { linters: [funlen], path: 'pkg/dashboard/contribute_landing\.go$', text: "^Function 'handleContributeLanding' is too long" } # 7781
+      - { linters: [funlen], path: 'pkg/dashboard/contribute_select\.go$', text: "^Function 'selectTaskPass' is too long" } # 657
+      - { linters: [funlen], path: 'pkg/dashboard/contribute_sse\.go$', text: "^Function 'admissionQueueSnapshot' is too long" } # 177
+      - { linters: [funlen], path: 'pkg/dashboard/contribute_task_prompt\.go$', text: "^Function 'buildTaskPromptBodyWithHintsAndIssueRead' is too long" } # 175
+      - { linters: [funlen], path: 'pkg/dashboard/contribute_withheld_test\.go$', text: "^Function 'withheldCases' is too long" } # 235
+      - { linters: [funlen], path: 'pkg/dashboard/contribute_ws\.go$', text: "^Function 'handleAuthResponse' is too long" } # 225
+      - { linters: [funlen], path: 'pkg/dashboard/contribute_ws\.go$', text: "^Function 'handleTaskComplete' is too long" } # 333
+      - { linters: [funlen], path: 'pkg/dashboard/contribute_ws\.go$', text: "^Function 'handleTaskProgress' is too long" } # 182
+      - { linters: [funlen], path: 'pkg/dashboard/cost_range_buckets_test\.go$', text: "^Function 'TestCostRangeBucketsFollowSelector' is too long" } # 229
+      - { linters: [funlen], path: 'pkg/dashboard/critical_path\.go$', text: "^Function 'computeCriticalPath' is too long" } # 162
+      - { linters: [funlen], path: 'pkg/dashboard/evidence_card_ui_test\.go$', text: "^Function 'TestEvidenceCardInThroughputSection' is too long" } # 205
+      - { linters: [funlen], path: 'pkg/dashboard/evidence_card_ui_test\.go$', text: "^Function 'TestEvidenceMaintainabilityRendering' is too long" } # 164
+      - { linters: [funlen], path: 'pkg/dashboard/gateways\.go$', text: "^Function 'handleGovernorGatewaysUpsert' is too long" } # 221
+      - { linters: [funlen], path: 'pkg/dashboard/integration_execution_observations\.go$', text: "^Function 'observeExecutionPlans' is too long" } # 189
+      - { linters: [funlen], path: 'pkg/dashboard/integration_observations\.go$', text: "^Function 'ReconcileIntegration' is too long" } # 152
+      - { linters: [funlen], path: 'pkg/dashboard/knowledge_settings_parity_test\.go$', text: "^Function 'TestKnowledgePipelineParityBatch8RoundTrip' is too long" } # 169
+      - { linters: [funlen], path: 'pkg/dashboard/nous_campaigns_multi_test\.go$', text: "^Function 'TestNousCampaignsRunConcurrentlyWithScopeGuard' is too long" } # 179
+      - { linters: [funlen], path: 'pkg/dashboard/nous_multi_experiment_ui_test\.go$', text: "^Function 'TestNousMultiExperimentCardsUI' is too long" } # 273
+      - { linters: [funlen], path: 'pkg/dashboard/ops_settings_parity_test\.go$', text: "^Function 'TestGovernorFeaturesOpsSettingsRoundTrip' is too long" } # 164
+      - { linters: [funlen], path: 'pkg/dashboard/ops_settings_parity_test\.go$', text: "^Function 'TestGovernorFeaturesPlatformSettingsRoundTrip' is too long" } # 202
+      - { linters: [funlen], path: 'pkg/dashboard/ownership_11565_test\.go$', text: "^Function 'TestOwnershipLevelTable11565' is too long" } # 170
+      - { linters: [funlen], path: 'pkg/dashboard/server\.go$', text: "^Function 'authenticate' is too long" } # 222
+      - { linters: [funlen], path: 'pkg/dashboard/server\.go$', text: "^Function 'handleHealthDeep' is too long" } # 293
+      - { linters: [funlen], path: 'pkg/dashboard/server\.go$', text: "^Function 'healthSummaryFor' is too long" } # 272
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_activity\.go$', text: "^Function 'stageTrackerCIActivity' is too long" } # 230
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_advisory_test\.go$', text: "^Function 'TestStageTrackerAdvisoryChipAndAction' is too long" } # 157
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_build\.go$', text: "^Function 'buildStageTracker' is too long" } # 538
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_caption\.go$', text: "^Function 'humanizeStageReason' is too long" } # 154
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_decided_test\.go$', text: "^Function 'TestStageTrackerDecidedProjection' is too long" } # 192
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_decided_ui_test\.go$', text: "^Function 'TestStageTrackerDecidedStatesNode' is too long" } # 220
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_decision_pr\.go$', text: "^Function 'decisionForPR' is too long" } # 208
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_decision_test\.go$', text: "^Function 'TestStageTrackerDecisionNeeded' is too long" } # 194
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_external_terminal_test\.go$', text: "^Function 'TestStageTrackerExternalMergeUsesVerifiedTerminalModels' is too long" } # 179
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_lead_action_test\.go$', text: "^Function 'TestStageTrackerLeadActionInline' is too long" } # 179
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_merge_sound_test\.go$', text: "^Function 'TestStageTrackerSoundSelection' is too long" } # 157
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_merge_train_postpass\.go$', text: "^Function 'stageTrackerMergeTrainPostPass' is too long" } # 178
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_merge_train_test\.go$', text: "^Function 'TestStageTrackerMergeTrainSPA' is too long" } # 259
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_merging_hold_test\.go$', text: "^Function 'TestStageTrackerMergingHold' is too long" } # 187
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_motion_test\.go$', text: "^Function 'TestStageTrackerMotionPreviewSample' is too long" } # 202
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_motion_test\.go$', text: "^Function 'TestStageTrackerMotionReconcile' is too long" } # 189
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_new_test\.go$', text: "^Function 'TestStageTrackerNewRowRendering' is too long" } # 161
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_repo_grouping_test\.go$', text: "^Function 'stageTrackerRepoGroupingHarness' is too long" } # 180
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_row_actions_test\.go$', text: "^Function 'TestStageTrackerPRScopedRowActions' is too long" } # 189
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_row_actions_test\.go$', text: "^Function 'TestStageTrackerRowActionResults' is too long" } # 232
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_row_actions_test\.go$', text: "^Function 'stageTrackerRowActionsPreamble' is too long" } # 176
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_sentinel_lane_test\.go$', text: "^Function 'TestStageTrackerSentinelLaneText' is too long" } # 226
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_sound_resume_test\.go$', text: "^Function 'TestStageTrackerSoundResumeAsync' is too long" } # 318
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_ui_prelude_test\.go$', text: "^Function 'stageTrackerRowsPreludeJS' is too long" } # 198
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_ui_rows_test\.go$', text: "^Function 'TestStageTrackerRows' is too long" } # 914
+      - { linters: [funlen], path: 'pkg/dashboard/stage_tracker_ui_test\.go$', text: "^Function 'TestStageTrackerFilterSortPage' is too long" } # 285
+      - { linters: [funlen], path: 'pkg/dashboard/status_builder\.go$', text: "^Function 'buildAgentsWithHidden' is too long" } # 401
+      - { linters: [funlen], path: 'pkg/dashboard/status_builder\.go$', text: "^Function 'buildReposWithForge' is too long" } # 175
+      - { linters: [funlen], path: 'pkg/dashboard/validation_test\.go$', text: "^Function 'TestValidateAgentGeneralInput' is too long" } # 183
+      - { linters: [funlen], path: 'pkg/dashboard/workflows_editor_ui_test\.go$', text: "^Function 'TestWorkflowsEditorNode' is too long" } # 335
+      - { linters: [funlen], path: 'pkg/dashboard/your_turn_agreement_11569_test\.go$', text: "^Function 'TestYourTurnSurfacesAgreeOnTheSameSet11569' is too long" } # 203
+      - { linters: [funlen], path: 'pkg/delegatedecision/facts\.go$', text: "^Function 'Facts' is too long" } # 157
+      - { linters: [funlen], path: 'pkg/escalation/escalation\.go$', text: "^Function 'Sweep' is too long" } # 171
+      - { linters: [funlen], path: 'pkg/evidence/evidence\.go$', text: "^Function 'Validate' is too long" } # 171
+      - { linters: [funlen], path: 'pkg/gfi/gfi\.go$', text: "^Function 'Sweep' is too long" } # 157
+      - { linters: [funlen], path: 'pkg/github/advisory\.go$', text: "^Function 'PostAdvisoryDigest' is too long" } # 171
+      - { linters: [funlen], path: 'pkg/github/app_discovery_test\.go$', text: "^Function 'TestDiscoverInstallationID' is too long" } # 153
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_base_preparation_test\.go$', text: "^Function 'newPreparationAPI' is too long" } # 154
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_contributor_adopt\.go$', text: "^Function 'supersedeAdoptedPR' is too long" } # 162
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_contributor_adopt_test\.go$', text: "^Function 'handle' is too long" } # 256
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_contributor_adopted_merge_test\.go$', text: "^Function 'TestTrySweepContributorLanePRAdoptedByHiveAdmission' is too long" } # 185
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_contributor_held_runs_test\.go$', text: "^Function 'TestContributorLaneApprovesHeldRunsForRegistryTrusted' is too long" } # 162
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_contributor_lane\.go$', text: "^Function 'evaluateContributorLanePR' is too long" } # 215
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_contributor_lane_test\.go$', text: "^Function 'TestTrySweepContributorLanePRAutoPromotionScope' is too long" } # 182
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_contributor_lane_test\.go$', text: "^Function 'TestTrySweepContributorLanePRRegistryAdmission' is too long" } # 173
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_contributor_lane_test\.go$', text: "^Function 'TestTrySweepContributorLanePRSkipReasons' is too long" } # 245
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_contributor_lane_test\.go$', text: "^Function 'newContributorLaneAPI' is too long" } # 393
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_contributor_workflow_approval_test\.go$', text: "^Function 'TestContributorLaneWorkflowFenceApprovalCarriesOverHiveBaseRefresh' is too long" } # 167
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_contributor_workflow_approval_test\.go$', text: "^Function 'TestContributorLaneWorkflowFenceOwnerApproval' is too long" } # 163
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_merge_train_test\.go$', text: "^Function 'TestGroupMergeTrains' is too long" } # 166
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_stage_labels\.go$', text: "^Function 'ApplyStageLabels' is too long" } # 614
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_stage_labels_test\.go$', text: "^Function 'newStageAPI' is too long" } # 169
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_sweep_loop\.go$', text: "^Function 'SweepSelfAuthoredAutoMerges' is too long" } # 226
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_sweep_queued\.go$', text: "^Function 'trySweepQueuedPR' is too long" } # 217
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_sweep_test\.go$', text: "^Function 'newAutoMergeSweepAPI' is too long" } # 181
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_sweep_test\.go$', text: "^Function 'newSelfAuthoredAutoMergeAPI' is too long" } # 187
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_sweep_trusted\.go$', text: "^Function 'trySweepSelfAuthoredPR' is too long" } # 291
+      - { linters: [funlen], path: 'pkg/github/automerge/automerge_sweep_trusted\.go$', text: "^Function 'trySweepTrustedAuthorPR' is too long" } # 203
+      - { linters: [funlen], path: 'pkg/github/automerge/base_preparation_observation_test\.go$', text: "^Function 'TestActiveBasePreparationCurrentHeadLifecycleAndReadOnlyRestart' is too long" } # 160
+      - { linters: [funlen], path: 'pkg/github/ci_reporting\.go$', text: "^Function 'observeCIReporting' is too long" } # 193
+      - { linters: [funlen], path: 'pkg/github/client\.go$', text: "^Function 'EnumerateActionable' is too long" } # 177
+      - { linters: [funlen], path: 'pkg/github/client\.go$', text: "^Function 'fetchIssues' is too long" } # 199
+      - { linters: [funlen], path: 'pkg/github/client\.go$', text: "^Function 'fetchPRsWithDetails' is too long" } # 185
+      - { linters: [funlen], path: 'pkg/github/close_on_merge\.go$', text: "^Function 'closeIssueForMergedPRClaimWithIssue' is too long" } # 172
+      - { linters: [funlen], path: 'pkg/github/commit_ci\.go$', text: "^Function 'EvaluateCommitCI' is too long" } # 260
+      - { linters: [funlen], path: 'pkg/github/commit_ci_dco_context_test\.go$', text: "^Function 'TestEvaluateCommitCIDCOAndMetaContexts' is too long" } # 155
+      - { linters: [funlen], path: 'pkg/github/commit_ci_test\.go$', text: "^Function 'TestEvaluateCommitCIFreshHeadExpectedChecks' is too long" } # 207
+      - { linters: [funlen], path: 'pkg/github/hard_suppress_reconcile_test\.go$', text: "^Function 'TestReconcileHiveHardSuppress' is too long" } # 191
+      - { linters: [funlen], path: 'pkg/github/integration_candidate_observation\.go$', text: "^Function 'ReadIntegrationCandidateObservation' is too long" } # 192
+      - { linters: [funlen], path: 'pkg/github/integration_candidate_observation_test\.go$', text: "^Function 'TestIntegrationCandidateObserverBindsActualRunJobCheckArtifactAndOrderedSubject' is too long" } # 284
+      - { linters: [funlen], path: 'pkg/github/integration_materializer_observation\.go$', text: "^Function 'ReadIntegrationMaterializerObservation' is too long" } # 179
+      - { linters: [funlen], path: 'pkg/github/issue_request_prior_art_test\.go$', text: "^Function 'TestIssueRequestWatcher_PriorArtFilingVerdict' is too long" } # 155
+      - { linters: [funlen], path: 'pkg/github/issue_request_watcher\.go$', text: "^Function 'createIssue' is too long" } # 214
+      - { linters: [funlen], path: 'pkg/github/issue_request_watcher\.go$', text: "^Function 'handleOneIssueRequestFrom' is too long" } # 652
+      - { linters: [funlen], path: 'pkg/github/issue_stage_goldens_test\.go$', text: "^Function 'generateIssueStageGoldens' is too long" } # 290
+      - { linters: [funlen], path: 'pkg/github/issue_stage_labels\.go$', text: "^Function 'SyncIssueStageLabelsWith' is too long" } # 252
+      - { linters: [funlen], path: 'pkg/github/issue_stage_labels_test\.go$', text: "^Function 'newIssueStageServer' is too long" } # 214
+      - { linters: [funlen], path: 'pkg/github/issue_unpark_command\.go$', text: "^Function 'SweepIssueUnparkCommands' is too long" } # 174
+      - { linters: [funlen], path: 'pkg/github/issue_unpark_command\.go$', text: "^Function 'tryUnparkIssue' is too long" } # 171
+      - { linters: [funlen], path: 'pkg/github/issue_unpark_command_test\.go$', text: "^Function 'newUnparkServer' is too long" } # 200
+      - { linters: [funlen], path: 'pkg/github/merge_block_reason_7515_test\.go$', text: "^Function 'TestBranchProtectionBlockReason' is too long" } # 151
+      - { linters: [funlen], path: 'pkg/github/merge_ci_policy_gap_test\.go$', text: "^Function 'TestRequiredStatusCheckContexts' is too long" } # 292
+      - { linters: [funlen], path: 'pkg/github/merge_failure_alert_checks_test\.go$', text: "^Function 'TestMissingMergeCheckAlertExactCurrentHead' is too long" } # 219
+      - { linters: [funlen], path: 'pkg/github/merge_request_watcher\.go$', text: "^Function 'handleOneMergeRequest' is too long" } # 186
+      - { linters: [funlen], path: 'pkg/github/native_queue_observation\.go$', text: "^Function 'ReadNativeQueueObservation' is too long" } # 174
+      - { linters: [funlen], path: 'pkg/github/pr_duplicate_guard_test\.go$', text: "^Function 'TestCreatePR_DuplicateGuard' is too long" } # 207
+      - { linters: [funlen], path: 'pkg/github/pr_request_watcher\.go$', text: "^Function 'handleOnePRRequest' is too long" } # 287
+      - { linters: [funlen], path: 'pkg/github/pr_supersession_sweep_test\.go$', text: "^Function 'supersessionSweepServer' is too long" } # 291
+      - { linters: [funlen], path: 'pkg/github/review_backlog\.go$', text: "^Function 'fileReviewBacklog' is too long" } # 210
+      - { linters: [funlen], path: 'pkg/github/review_backlog_blocks\.go$', text: "^Function 'ReconcileReviewBacklogBlocks' is too long" } # 178
+      - { linters: [funlen], path: 'pkg/github/review_request_watcher\.go$', text: "^Function 'handleOneReviewRequest' is too long" } # 372
+      - { linters: [funlen], path: 'pkg/github/sentinel_sweep_test\.go$', text: "^Function 'newSentinelServer' is too long" } # 151
+      - { linters: [funlen], path: 'pkg/github/task_list_sweep_test\.go$', text: "^Function 'taskListSweepServer' is too long" } # 168
+      - { linters: [funlen], path: 'pkg/governor/governor\.go$', text: "^Function 'agentsDueForKickReport' is too long" } # 152
+      - { linters: [funlen], path: 'pkg/hivectl/commands/evidence_backfill\.go$', text: "^Function 'runEvidenceBackfill' is too long" } # 193
+      - { linters: [funlen], path: 'pkg/hivectl/commands/hives_hub_enroll\.go$', text: "^Function 'runHivesHubRefresh' is too long" } # 174
+      - { linters: [funlen], path: 'pkg/hivectl/commands/hives_preset_onboard\.go$', text: "^Function 'runPresetOnboard' is too long" } # 165
+      - { linters: [funlen], path: 'pkg/hivectl/contribution_tree\.go$', text: "^Function 'BuildContributionTree' is too long" } # 159
+      - { linters: [funlen], path: 'pkg/hivectl/relay_control_test\.go$', text: "^Function 'TestSignalRunningRelay' is too long" } # 187
+      - { linters: [funlen], path: 'pkg/hivestate/observe_test\.go$', text: "^Function 'TestObserve' is too long" } # 172
+      - { linters: [funlen], path: 'pkg/hub/alerts\.go$', text: "^Function 'evaluateAlertsInFleet' is too long" } # 225
+      - { linters: [funlen], path: 'pkg/hub/cluster_app_key_test\.go$', text: "^Function 'TestDecideAppKeySync' is too long" } # 284
+      - { linters: [funlen], path: 'pkg/hub/drift\.go$', text: "^Function 'computeDrift' is too long" } # 181
+      - { linters: [funlen], path: 'pkg/hub/drift_test\.go$', text: "^Function 'TestComputeDriftSignals' is too long" } # 262
+      - { linters: [funlen], path: 'pkg/hub/evidence_findings\.go$', text: "^Function 'evidenceFindingsByKey' is too long" } # 185
+      - { linters: [funlen], path: 'pkg/hub/forge\.go$', text: "^Function 'handleSwitchForge' is too long" } # 179
+      - { linters: [funlen], path: 'pkg/hub/github_host_backfill_test\.go$', text: "^Function 'TestReconcileGitHubHostFromSpoke' is too long" } # 170
+      - { linters: [funlen], path: 'pkg/hub/health_verdict_reasons_test\.go$', text: "^Function 'TestHiveHealthForReasons' is too long" } # 204
+      - { linters: [funlen], path: 'pkg/hub/health_verdict_test\.go$', text: "^Function 'TestHiveHealthFor_ACMMBands' is too long" } # 342
+      - { linters: [funlen], path: 'pkg/hub/orphaned_pod_reaper_test\.go$', text: "^Function 'TestPodIsOrphanedTerminating' is too long" } # 172
+      - { linters: [funlen], path: 'pkg/hub/perhive_env_reconcile\.go$', text: "^Function 'reconcilePerHiveEnv' is too long" } # 157
+      - { linters: [funlen], path: 'pkg/hub/remediation_test\.go$', text: "^Function 'TestRemediationPerSignature' is too long" } # 291
+      - { linters: [funlen], path: 'pkg/hub/saas_cluster_health\.go$', text: "^Function 'buildClusterHealth' is too long" } # 186
+      - { linters: [funlen], path: 'pkg/hub/saas_cluster_health\.go$', text: "^Function 'buildSingleClusterHealth' is too long" } # 280
+      - { linters: [funlen], path: 'pkg/hub/saas_hives_api\.go$', text: "^Function 'buildMyHivesResponse' is too long" } # 472
+      - { linters: [funlen], path: 'pkg/hub/saas_hives_api\.go$', text: "^Function 'handleCreateHive' is too long" } # 212
+      - { linters: [funlen], path: 'pkg/hub/saas_provision\.go$', text: "^Function 'provisionHive' is too long" } # 206
+      - { linters: [funlen], path: 'pkg/hub/saas_provisioning\.go$', text: "^Function 'handleAssignHive' is too long" } # 221
+      - { linters: [funlen], path: 'pkg/hub/saas_upgrade\.go$', text: "^Function 'triggerAutoUpgrades' is too long" } # 301
+      - { linters: [funlen], path: 'pkg/hub/selfreport_relay\.go$', text: "^Function 'handleSelfReportIngest' is too long" } # 192
+      - { linters: [funlen], path: 'pkg/hub/server\.go$', text: "^Function 'NewHubServer' is too long" } # 172
+      - { linters: [funlen], path: 'pkg/hub/server\.go$', text: "^Function 'handleHeartbeat' is too long" } # 984
+      - { linters: [funlen], path: 'pkg/hub/spoke/cluster_metrics\.go$', text: "^Function 'collectClusterHealthWithContext' is too long" } # 322
+      - { linters: [funlen], path: 'pkg/hub/spoke/heartbeat\.go$', text: "^Function 'StartHeartbeat' is too long" } # 156
+      - { linters: [funlen], path: 'pkg/hub/spoke/heartbeat_reconnect_upgrade_coverage_test\.go$', text: "^Function 'TestStartHeartbeatProcessesFullResponse' is too long" } # 166
+      - { linters: [funlen], path: 'pkg/hub/stale_upgrade_test\.go$', text: "^Function 'TestEvaluateOrphanedUpgrade' is too long" } # 231
+      - { linters: [funlen], path: 'pkg/hub/timeline_test\.go$', text: "^Function 'TestDetectTransitions' is too long" } # 237
+      - { linters: [funlen], path: 'pkg/hub/upgrade_progress_test\.go$', text: "^Function 'TestUpgradeProgressForStates' is too long" } # 176
+      - { linters: [funlen], path: 'pkg/hub/upgrade_schedule_test\.go$', text: "^Function 'TestShouldAutoUpgradeNow' is too long" } # 172
+      - { linters: [funlen], path: 'pkg/hub/usage_test\.go$', text: "^Function 'TestBuildUsageBuckets' is too long" } # 166
+      - { linters: [funlen], path: 'pkg/keystore/openbao/openbao_test\.go$', text: "^Function 'handler' is too long" } # 161
+      - { linters: [funlen], path: 'pkg/knowledge/connector/googlemeet_test\.go$', text: "^Function 'handler' is too long" } # 197
+      - { linters: [funlen], path: 'pkg/knowledge/connector/slackhuddles_test\.go$', text: "^Function 'handler' is too long" } # 161
+      - { linters: [funlen], path: 'pkg/knowledge/connector/webex_test\.go$', text: "^Function 'handler' is too long" } # 178
+      - { linters: [funlen], path: 'pkg/planengine/engine_conformance_test\.go$', text: "^Function 'TestConformance_FailureMappingTable' is too long" } # 183
+      - { linters: [funlen], path: 'pkg/review/dispatch\.go$', text: "^Function 'PlanDispatch' is too long" } # 254
+      - { linters: [funlen], path: 'pkg/review/dispatch_pending_ttl_test\.go$', text: "^Function 'TestPlanDispatchPendingTTL' is too long" } # 151
+      - { linters: [funlen], path: 'pkg/review/permissions_delta_test\.go$', text: "^Function 'TestWorkflowPermissionsTighteningOnly' is too long" } # 230
+      - { linters: [funlen], path: 'pkg/review/pipeline/pipeline_test\.go$', text: "^Function 'TestDerive_Stages' is too long" } # 214
+      - { linters: [funlen], path: 'pkg/review/review\.go$', text: "^Function 'aggregateReports' is too long" } # 270
+      - { linters: [funlen], path: 'pkg/scheduler/lane_messages\.go$', text: "^Function 'buildCIFailingListForAgent' is too long" } # 194
+      - { linters: [funlen], path: 'pkg/scheduler/policy_overlays\.go$', text: "^Function 'formatRedPRFixDataWithTopics' is too long" } # 203
+      - { linters: [funlen], path: 'pkg/stageengine/derive_pr_classify\.go$', text: "^Function 'ClassifyStage' is too long" } # 217
+      - { linters: [funlen], path: 'pkg/stageengine/stage_goldens_test\.go$', text: "^Function 'generateStageGoldens' is too long" } # 405
+      - { linters: [funlen], path: 'pkg/tokens/bob_scanner\.go$', text: "^Function 'scanBobSessions' is too long" } # 151
+      - { linters: [funlen], path: 'pkg/tui/app\.go$', text: "^Function 'Update' is too long" } # 243
+      - { linters: [funlen], path: 'pkg/turn/runner\.go$', text: "^Function 'Step' is too long" } # 215
+      - { linters: [funlen], path: 'pkg/upstreamwatch/watch_test\.go$', text: "^Function 'TestWatchRun' is too long" } # 168
 
 issues:
   # Report every occurrence. The defaults (50 per linter, 3 per identical
