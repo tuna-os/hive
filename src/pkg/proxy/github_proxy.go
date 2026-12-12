@@ -160,6 +160,7 @@ type GitHubProxy struct {
 	caX509              *x509.Certificate
 	logger              *slog.Logger
 	uidMap              *agent.UIDMap
+	allowedReposMu      sync.RWMutex
 	allowedRepos        map[string]bool
 
 	// proxyAdvisoryOK mirrors entrypoint.sh's HIVE_PROXY_ADVISORY_OK — the SAME
@@ -274,11 +275,7 @@ func NewGitHubProxy(logger *slog.Logger, org string, repos []string) (*GitHubPro
 		}
 	}
 
-	allowed := make(map[string]bool, len(repos))
-	for _, repo := range repos {
-		key := org + "/" + repo
-		allowed[key] = true
-	}
+	allowed := buildAllowedReposMap(org, repos)
 
 	p := &GitHubProxy{
 		listenAddr:      fmt.Sprintf("127.0.0.1:%d", proxyListenPort),
@@ -310,6 +307,39 @@ func NewGitHubProxy(logger *slog.Logger, org string, repos []string) (*GitHubPro
 
 // ListenAddr returns the proxy listen address.
 func (p *GitHubProxy) ListenAddr() string { return p.listenAddr }
+
+// SetRepos updates the allowed repository set enforced by the MITM proxy.
+func (p *GitHubProxy) SetRepos(org string, repos []string) {
+	if p == nil {
+		return
+	}
+	allowed := buildAllowedReposMap(org, repos)
+	p.allowedReposMu.Lock()
+	p.allowedRepos = allowed
+	p.allowedReposMu.Unlock()
+}
+
+func (p *GitHubProxy) isRepoAllowed(method, path string) bool {
+	p.allowedReposMu.RLock()
+	allowed := p.allowedRepos
+	p.allowedReposMu.RUnlock()
+	if len(allowed) == 0 {
+		return true
+	}
+	return RepoFilterAllowed(allowed, method, path)
+}
+
+func buildAllowedReposMap(org string, repos []string) map[string]bool {
+	allowed := make(map[string]bool, len(repos))
+	for _, repo := range repos {
+		key := repo
+		if !strings.Contains(repo, "/") {
+			key = org + "/" + repo
+		}
+		allowed[key] = true
+	}
+	return allowed
+}
 
 // Violations returns a snapshot of per-agent violation counts.
 func (p *GitHubProxy) Violations() map[string]int {
@@ -980,7 +1010,7 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 			if msg, denied := DeniedMessage(req.Method, req.URL.Path); denied && msg != "" {
 				blockReason = msg
 			}
-		} else if len(p.allowedRepos) > 0 && !RepoFilterAllowed(p.allowedRepos, req.Method, req.URL.Path) {
+		} else if !p.isRepoAllowed(req.Method, req.URL.Path) {
 			blocked = true
 			blockReason = "repo not in hive config"
 		}

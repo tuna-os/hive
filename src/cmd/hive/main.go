@@ -939,7 +939,7 @@ func initGitHubAuth(ctx context.Context, cfg *config.Config, logger *slog.Logger
 		// the very first token this process mints is scoped to the right org
 		// rather than 403ing on every write until the self-heal tick runs.
 		healGitHubAppInstallation(ctx, out.AppAuth, cfg, logger)
-		out.Client = github.NewClientFromAppWithBotLogin(out.AppAuth, cfg.Project.Org, cfg.Project.Repos, logger, cfg.GitHub.BotLogin())
+		out.Client = github.NewClientFromAppWithBotLogin(out.AppAuth, cfg.Project.Org, cfg.Project.ActiveRepos(), logger, cfg.GitHub.BotLogin())
 		startDocsTokenRefresh(ctx, cfg, appKeyFile, logger)
 		return out
 	}
@@ -950,7 +950,7 @@ func initGitHubAuth(ctx context.Context, cfg *config.Config, logger *slog.Logger
 	}
 	switch {
 	case ghToken != "":
-		out.Client = github.NewClient(ghToken, cfg.Project.Org, cfg.Project.Repos, logger, cfg.GitHub.ResolvedAPIURL())
+		out.Client = github.NewClient(ghToken, cfg.Project.Org, cfg.Project.ActiveRepos(), logger, cfg.GitHub.ResolvedAPIURL())
 		// PAT path only: introspect the token's granted scopes ONCE, here, so a
 		// too-narrow token is named at boot instead of surfacing hours later as
 		// a generic 403 inside an agent — or, worse, as an empty backlog that
@@ -1635,6 +1635,14 @@ func main() {
 		})
 	}
 
+	repoReconciler := newRepoReconciler(cfg, ghClient, logger)
+	activeRepoReconciler.Store(repoReconciler)
+	if ghClient != nil {
+		bootCtx, bootCancel := context.WithTimeout(ctx, repoReconcileBootTimeout)
+		repoReconciler.ReconcileAll(bootCtx)
+		bootCancel()
+	}
+
 	// Find or create the pinned advisory issue. Any level can have advisory
 	// agents whose findings should be posted to this issue.
 	advisoryIssues := map[string]int{}
@@ -1714,7 +1722,7 @@ func main() {
 
 	projectCtx := agent.ProjectContext{
 		Org:             cfg.Project.Org,
-		Repos:           cfg.Project.Repos,
+		Repos:           repoReconciler.EffectiveActiveRepos(),
 		PrimaryRepoName: cfg.Project.PrimaryRepo,
 		ACMMLevel:       acmmLevel,
 		PRsAllowed:      cfg.Project.PRsAllowed(),
@@ -2054,7 +2062,7 @@ func main() {
 		}
 		if saved.ConfigOverrides != nil {
 			applyConfigOverrides(cfg, saved.ConfigOverrides)
-			ghClient.SetRepos(cfg.Project.Repos)
+			repoReconciler.SyncAfterReposChanged()
 			if len(cfg.Governor.Labels.Exempt) > 0 {
 				ghClient.SetExemptLabels(cfg.Governor.Labels.Exempt)
 				ghClient.SetAutoMergeLabel(normalizedAutoMergeLabel(cfg.Governor.Labels.AutoMerge))
@@ -2871,6 +2879,10 @@ func main() {
 		HookFire: func(ctx context.Context, p hooks.Payload) {
 			hookDispatcher().Fire(ctx, p)
 		},
+		OnReposUpdated: func() {
+			repoReconciler.SyncAfterReposChanged()
+			repoReconciler.ReconcileAll(ctx)
+		},
 		PersistFunc: func() {
 			persistState(agentMgr, gov, cfg, statePath, logger, dashSrv, wd)
 		},
@@ -2926,7 +2938,7 @@ func main() {
 			if err != nil {
 				return fmt.Errorf("initializing app auth: %w", err)
 			}
-			newClient := github.NewClientFromAppWithBotLogin(newAppAuth, cfg.Project.Org, cfg.Project.Repos, logger, cfg.GitHub.BotLogin())
+			newClient := github.NewClientFromAppWithBotLogin(newAppAuth, cfg.Project.Org, repoReconciler.EffectiveActiveRepos(), logger, cfg.GitHub.BotLogin())
 			if len(cfg.Governor.Labels.Exempt) > 0 {
 				newClient.SetExemptLabels(cfg.Governor.Labels.Exempt)
 				newClient.SetAutoMergeLabel(normalizedAutoMergeLabel(cfg.Governor.Labels.AutoMerge))
@@ -2939,6 +2951,8 @@ func main() {
 			ghClient = newClient
 			appAuth = newAppAuth
 			agentMgr.SetAppAuth(newAppAuth)
+			repoReconciler.SetGHClient(newClient)
+			go repoReconciler.ReconcileAll(ctx)
 			// Deliver fresh per-agent scoped tokens to already-running agents
 			// immediately — the periodic refresh loop only ticks every 40m,
 			// far too long for agents whose caches are empty or stale (#4072).
@@ -3025,7 +3039,7 @@ func main() {
 				// as "app not installed / no read" — sending the operator after
 				// credentials that were never broken. Checking first means the
 				// specific, correct message wins over the generic one.
-				if raise, diag, state := classifyGitHubAppRepoCoverage(ctx, ghClient.AppAuth(), cfg.Project.Org, cfg.Project.Repos, logger); raise {
+				if raise, diag, state := classifyGitHubAppRepoCoverage(ctx, ghClient.AppAuth(), cfg.Project.Org, cfg.Project.ActiveRepos(), logger); raise {
 					dashSrv.SetGitHubAppPermIssue(diag)
 					dashSrv.SetGitHubAppState(state.String())
 					logger.Warn("github app recheck: installation does not cover every configured repo",
@@ -3033,6 +3047,7 @@ func main() {
 					dashSrv.AuditLog("system", "github_app_check", "result=repos not in installation: "+diag, "")
 					return false
 				}
+				repoReconciler.ReconcileAll(ctx)
 				num, err := ghClient.EnsureAdvisoryIssue(ctx, recheckRepo)
 				if err != nil {
 					logger.Debug("github app recheck: not accessible", "repo", recheckRepo, "error", err)
@@ -3309,7 +3324,7 @@ func main() {
 		*cfg = *newCfg
 
 		// Re-sync subsystems that cache config values
-		ghClient.SetRepos(cfg.Project.Repos)
+		repoReconciler.SyncAfterReposChanged()
 		gov.UpdateConfig(cfg.Governor)
 		// A reload can add or archive repos, which moves every scaled default
 		// threshold — re-sync it alongside the repo list above.
@@ -3385,7 +3400,7 @@ func main() {
 				if appErr != nil {
 					logger.Error("github app auth rebuild after config reload failed", "error", appErr)
 				} else {
-					newClient := github.NewClientFromAppWithBotLogin(newAppAuth, cfg.Project.Org, cfg.Project.Repos, logger, cfg.GitHub.BotLogin())
+					newClient := github.NewClientFromAppWithBotLogin(newAppAuth, cfg.Project.Org, repoReconciler.EffectiveActiveRepos(), logger, cfg.GitHub.BotLogin())
 					if len(cfg.Governor.Labels.Exempt) > 0 {
 						newClient.SetExemptLabels(cfg.Governor.Labels.Exempt)
 						newClient.SetAutoMergeLabel(normalizedAutoMergeLabel(cfg.Governor.Labels.AutoMerge))
@@ -3397,6 +3412,7 @@ func main() {
 					ghClient = newClient
 					appAuth = newAppAuth
 					agentMgr.SetAppAuth(newAppAuth)
+					repoReconciler.SetGHClient(newClient)
 					// Immediate per-agent token delivery — see #4072.
 					go agentMgr.RefreshAgentTokens(ctx)
 					agentMgr.SetSandboxPushMinter(pushbroker.GitHubAppMinter{Auth: newAppAuth})
@@ -3501,7 +3517,7 @@ func main() {
 		ghClient.SetCanaryScanner(cfg.Ioscan.IsEnabled() && cfg.Ioscan.Canaries, cfg.Ioscan.FailClosed(), ioscan.DefaultCanaries, canaryLeakHandler)
 	}
 
-	githubProxy, err := proxy.NewGitHubProxy(logger, cfg.Project.Org, cfg.Project.Repos)
+	githubProxy, err := proxy.NewGitHubProxy(logger, cfg.Project.Org, repoReconciler.EffectiveActiveRepos())
 	if err != nil {
 		logger.Error("failed to create github proxy", "error", err)
 	} else {
@@ -4793,7 +4809,7 @@ func main() {
 				// easily as a hand-edited config; correct (and persist) it
 				// before building a client that would 403 on every write.
 				healGitHubAppInstallation(ctx, newAppAuth, cfg, logger)
-				newClient := github.NewClientFromAppWithBotLogin(newAppAuth, cfg.Project.Org, cfg.Project.Repos, logger, cfg.GitHub.BotLogin())
+				newClient := github.NewClientFromAppWithBotLogin(newAppAuth, cfg.Project.Org, repoReconciler.EffectiveActiveRepos(), logger, cfg.GitHub.BotLogin())
 				if len(cfg.Governor.Labels.Exempt) > 0 {
 					newClient.SetExemptLabels(cfg.Governor.Labels.Exempt)
 					newClient.SetAutoMergeLabel(normalizedAutoMergeLabel(cfg.Governor.Labels.AutoMerge))
@@ -4805,6 +4821,8 @@ func main() {
 				ghClient = newClient
 				appAuth = newAppAuth
 				agentMgr.SetAppAuth(newAppAuth)
+				repoReconciler.SetGHClient(newClient)
+				go repoReconciler.ReconcileAll(ctx)
 				// Immediate per-agent token delivery: hosted spokes get their
 				// App creds via this heartbeat path AFTER agents have already
 				// launched (with empty 0-byte caches), so waiting for the next
@@ -4988,7 +5006,7 @@ func main() {
 			// config-watcher reload path). The issue filter is cached the same
 			// way, so re-install it too — a hub-delivered filter must take
 			// effect on the next enumeration, not the next restart.
-			ghClient.SetRepos(cfg.Project.Repos)
+			repoReconciler.SyncAfterReposChanged()
 			ghClient.SetIssueFilter(cfg.Project.IssueFilter)
 
 			// Persist to the PVC overlay so the claim survives a pod restart
@@ -4996,6 +5014,7 @@ func main() {
 			if err := cfg.Save(); err != nil {
 				logger.Error("failed to save claimed project config", "error", err)
 			}
+			go repoReconciler.ReconcileAll(ctx)
 		}), hub.GatewayConfigCallback(func(gw *hub.HeartbeatGatewayConfig) {
 			// The hub funded an OpenRouter gateway on this hive's behalf (scan-to-
 			// fund from My Hives) and delivered it over the heartbeat channel — the
@@ -5127,6 +5146,10 @@ func main() {
 			"long_stall_days", cfg.Retro.LongStallDays,
 			"analysis_enabled", cfg.Retro.AnalysisModel != "")
 	}
+
+	repoReconciler.SetConsumers(agentMgr, githubProxy, gov, advisoryIssues, configWatcher.SkipNext)
+	repoReconciler.SetDashboard(dashSrv)
+	go repoReconciler.StartDaily(ctx)
 
 	logger.Info("entering governor loop", "interval_seconds", cfg.Governor.EvalIntervalS)
 	lastEvalInterval := cfg.Governor.EvalIntervalS
@@ -6159,6 +6182,8 @@ func actionableAfterGitHubEnumerate(cfg *config.Config, actionable *github.Actio
 	return actionable, true
 }
 
+var activeRepoReconciler atomic.Pointer[repoReconciler]
+
 func runEvalCycle(
 	ctx context.Context,
 	cfg *config.Config,
@@ -6228,6 +6253,13 @@ func runEvalCycle(
 	enumCtx, enumSpan := tracing.StartSpan(ctx, "governor.enumerate_actionable")
 	actionable, err := ghClient.EnumerateActionable(enumCtx)
 	enumSpan.End()
+	if rec := activeRepoReconciler.Load(); rec != nil {
+		if err != nil && github.IsHTTPNotFound(err) {
+			rec.ReconcileRepos(ctx, rec.EffectiveActiveRepos())
+		} else if actionable != nil && len(actionable.NotFoundRepos) > 0 {
+			rec.ReconcileRepos(ctx, actionable.NotFoundRepos)
+		}
+	}
 	actionable, ok := actionableAfterGitHubEnumerate(cfg, actionable, err, logger)
 	if !ok {
 		return

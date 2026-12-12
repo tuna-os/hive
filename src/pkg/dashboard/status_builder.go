@@ -1279,6 +1279,7 @@ func buildRepos(cfg *config.Config, actionable *github.ActionableResult) []Front
 		r := FrontendRepo{
 			Name:             repoName,
 			Full:             full,
+			Inactive:         cfg.Project.IsRepoInactive(repoName),
 			Issues:           issueCount,
 			PRs:              prCount,
 			ActionableIssues: issuesByRepo[repoName],
