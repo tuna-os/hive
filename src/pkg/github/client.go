@@ -186,6 +186,33 @@ type Client struct {
 	// commitTreeMu.
 	commitTreeMu sync.RWMutex
 	commitTrees  map[string]string
+	// prMutation wires the fenced mutation ledger and self-reconciling
+	// operation journal around CreatePR's POST /pulls boundary (#91). Guarded
+	// because it may be installed after construction.
+	prMutationMu sync.RWMutex
+	prMutation   *PRMutationConfig
+}
+
+// SetPRMutation wires the fenced mutation ledger, idempotent operation journal,
+// and mode resolver into CreatePR (the backend for hive-open-pr). Passing nil
+// disables mutation journaling/fencing.
+func (c *Client) SetPRMutation(cfg *PRMutationConfig) {
+	if c == nil {
+		return
+	}
+	c.prMutationMu.Lock()
+	c.prMutation = cfg
+	c.prMutationMu.Unlock()
+}
+
+func (c *Client) getPRMutation() *PRMutationConfig {
+	if c == nil {
+		return nil
+	}
+	c.prMutationMu.RLock()
+	cfg := c.prMutation
+	c.prMutationMu.RUnlock()
+	return cfg
 }
 
 func (c *Client) SetCanaryScanner(enabled, failClosed bool, reg *ioscan.CanaryRegistry, onLeak func(ioscan.CanaryLeak)) {
