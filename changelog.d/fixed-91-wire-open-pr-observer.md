@@ -1,0 +1,1 @@
+- Wired the self-reconciling mutation executor and GitHub open-PR observer into `hive-open-pr` (`CreatePR`) so `Unknown` operations recorded after an uncertain failure (such as a GitHub 502) reconcile against authoritative GitHub state and retry or reuse the created PR across sessions ([#91](https://github.com/tuna-os/hive/issues/91)).

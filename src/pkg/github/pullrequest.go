@@ -100,6 +100,7 @@ func (c *Client) CreatePR(ctx context.Context, repo, head, base, title, body str
 		c.logger.Warn("CreatePR: dedupe lookup failed, proceeding to create",
 			slog.String("repo", repo), slog.String("head", head), slog.String("error", err.Error()))
 	} else if existing != nil {
+		c.reconcileExistingPR(owner, repo, head, base, title, body, existing)
 		c.logger.Info("CreatePR: open PR already exists for head, reusing",
 			slog.String("repo", repo), slog.String("head", head), slog.Int("number", existing.GetNumber()))
 		return CreatePRResult{Number: existing.GetNumber(), URL: existing.GetHTMLURL(), Author: existing.GetUser().GetLogin(), AlreadyExisted: true}, nil
@@ -130,25 +131,7 @@ func (c *Client) CreatePR(ctx context.Context, repo, head, base, title, body str
 		}, nil
 	}
 
-	pr, _, err := c.client.PullRequests.Create(ctx, owner, repo, &gh.NewPullRequest{
-		Title: gh.Ptr(title),
-		Head:  gh.Ptr(head),
-		Base:  gh.Ptr(base),
-		Body:  gh.Ptr(body),
-	})
-	if err != nil {
-		// A concurrent creator may have raced us; treat an existing-PR 422 as a
-		// reuse rather than a hard failure.
-		if strings.Contains(err.Error(), "A pull request already exists") {
-			if existing, lookErr := c.findOpenPRForHead(ctx, owner, repo, head); lookErr == nil && existing != nil {
-				return CreatePRResult{Number: existing.GetNumber(), URL: existing.GetHTMLURL(), Author: existing.GetUser().GetLogin(), AlreadyExisted: true}, nil
-			}
-		}
-		return CreatePRResult{}, fmt.Errorf("creating PR %s/%s %s->%s: %w", owner, repo, head, base, err)
-	}
-	c.logger.Info("CreatePR: opened PR as the App bot",
-		slog.String("repo", repo), slog.String("head", head), slog.Int("number", pr.GetNumber()))
-	return CreatePRResult{Number: pr.GetNumber(), URL: pr.GetHTMLURL(), Author: pr.GetUser().GetLogin()}, nil
+	return c.createPRThroughMutation(ctx, owner, repo, head, base, title, body)
 }
 
 // MergePRResult is what MergePR returns after a successful merge.
