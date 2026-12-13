@@ -92,12 +92,13 @@ func TestRemoveTreeAsOwnerReadOnlySymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	logPath := filepath.Join(root, "commands")
-	shim := "#!/bin/sh\nshift\nprintf '%s\\n' \"$1\" >> \"$CLEANUP_COMMAND_LOG\"\nexec \"$@\"\n"
+	// su-exec helpers run with a minimal environment (suExecHelperEnv), so
+	// the shim carries the log path in its own text, not in an env var.
+	shim := "#!/bin/sh\nshift\nprintf '%s\\n' \"$1\" >> '" + logPath + "'\nexec \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(bin, "su-exec"), []byte(shim), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("CLEANUP_COMMAND_LOG", logPath)
 
 	outside := filepath.Join(root, "outside")
 	if err := os.Mkdir(outside, 0o755); err != nil {
