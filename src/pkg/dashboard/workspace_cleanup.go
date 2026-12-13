@@ -380,9 +380,20 @@ func removeTree(path string) error {
 // removal even if chmod fails: some entries may already be removable.
 func removeTreeAsOwner(path, ownerName string) error {
 	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink == 0 {
-		_ = exec.Command("su-exec", ownerName, "chmod", "-R", "u+w", "--", path).Run()
+		chmodCmd := exec.Command("su-exec", ownerName, "chmod", "-R", "u+w", "--", path)
+		chmodCmd.Env = suExecHelperEnv()
+		_ = chmodCmd.Run()
 	}
-	return exec.Command("su-exec", ownerName, "rm", "-rf", "--", path).Run()
+	rmCmd := exec.Command("su-exec", ownerName, "rm", "-rf", "--", path)
+	rmCmd.Env = suExecHelperEnv()
+	return rmCmd.Run()
+}
+
+// suExecHelperEnv is the environment for short-lived helpers run through
+// su-exec as another user. It deliberately carries only PATH, never the hive
+// process environment.
+func suExecHelperEnv() []string {
+	return []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
 }
 
 // isGitClone reports whether dir is the root of a git checkout: it contains a
