@@ -1,0 +1,1 @@
+- `bin/notify.sh` now builds its Slack and Discord payloads with `jq -n --arg`, so titles and bodies containing backslashes or newlines no longer produce invalid JSON that the webhook silently rejects. Discord also posts to the native webhook URL with `content` instead of the `/slack` compatibility endpoint (#346).
