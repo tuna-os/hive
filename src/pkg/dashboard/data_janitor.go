@@ -86,6 +86,7 @@ func RemoveTree(parent *os.File, name string) error {
 	}
 	makeAnchoredTreeWritable(parent, name, owner)
 	cmd := exec.Command("su-exec", owner, "rm", "-rf", "--", "/dev/fd/3/"+name)
+	cmd.Env = suExecHelperEnv()
 	cmd.ExtraFiles = []*os.File{parent}
 	if suErr := cmd.Run(); suErr != nil {
 		return fmt.Errorf("remove: %w; su-exec rm: %v", err, suErr)
@@ -103,6 +104,7 @@ func makeAnchoredTreeWritable(parent *os.File, name, owner string) {
 	dir := os.NewFile(uintptr(fd), name)
 	defer dir.Close()
 	cmd := exec.Command("su-exec", owner, "chmod", "-R", "u+w", "--", "/dev/fd/3/.")
+	cmd.Env = suExecHelperEnv()
 	cmd.ExtraFiles = []*os.File{dir}
 	_ = cmd.Run()
 }
