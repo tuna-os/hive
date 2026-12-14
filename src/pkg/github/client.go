@@ -2981,7 +2981,7 @@ func (c *Client) fetchPRsWithDetails(ctx context.Context, repo string, clankerBu
 			// not from when it opened, so an active one is never called
 			// stale, and it is offered to the stack planner and the ready
 			// sweep as a full row.
-			draftFirst := c.appBotLogin != "" && strings.EqualFold(author, c.appBotLogin) && HasDraftFirstMarker(pr.GetBody())
+			draftFirst := c.isDraftFirstPR(author, pr.GetBody())
 			if draftFirst {
 				headRef, headRepo, fromFork := prHeadOrigin(pr)
 				c.noteDraftFirstRow(repo, PullRequest{

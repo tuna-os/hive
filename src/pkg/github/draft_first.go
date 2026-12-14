@@ -26,6 +26,12 @@ func HasDraftFirstMarker(body string) bool {
 	return strings.Contains(body, DraftFirstMarker)
 }
 
+// isDraftFirstPR reports whether an open draft PR authored by author with body
+// is an App-created draft-first draft (hivecommons/hive#22937).
+func (c *Client) isDraftFirstPR(author, body string) bool {
+	return c != nil && c.appBotLogin != "" && strings.EqualFold(author, c.appBotLogin) && HasDraftFirstMarker(body)
+}
+
 // withDraftFirstMarker appends the marker once.
 func withDraftFirstMarker(body string) string {
 	if HasDraftFirstMarker(body) {
