@@ -282,6 +282,13 @@ test-kick-outcome-tracker:
 test-hive-open-pr:
     bash bin/test_hive_open_pr.sh
 
+# Contract and regression tests for bin/gh-zombie-reaper.sh (age threshold,
+# exact comm match, GH_ZOMBIE_MAX_AGE override, vanished-pid sweep resilience).
+# Hermetic: ps and kill are stubs, no real process is signalled and no /var writes.
+# Usage: just test-gh-zombie-reaper
+test-gh-zombie-reaper:
+    bash bin/test_gh_zombie_reaper.sh
+
 # One-time setup: register with hub + authenticate GitHub + authenticate CLI
 # Ordering note (#2543): the backend-readiness preflight runs FIRST, before
 # any credential is written to disk or a contributor slot is registered —

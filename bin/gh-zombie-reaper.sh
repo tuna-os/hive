@@ -18,10 +18,11 @@ while IFS= read -r line; do
   age_seconds=$(echo "$line" | awk '{print $2}')
 
   if [ "$age_seconds" -gt "$MAX_AGE_SECONDS" ] 2>/dev/null; then
-    cmdline=$(ps -p "$pid" -o args= 2>/dev/null)
-    kill "$pid" 2>/dev/null
-    echo "$(date -Iseconds) KILLED pid=$pid age=${age_seconds}s cmd=$cmdline" >> "$LOG"
-    KILLED=$((KILLED + 1))
+    cmdline=$(ps -p "$pid" -o args= 2>/dev/null || true)
+    if kill "$pid" 2>/dev/null; then
+      echo "$(date -Iseconds) KILLED pid=$pid age=${age_seconds}s cmd=$cmdline" >> "$LOG"
+      KILLED=$((KILLED + 1))
+    fi
   fi
 done < <(ps -eo pid,etimes,comm | awk '$3 == "gh" {print $1, $2}')
 

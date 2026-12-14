@@ -1,0 +1,1 @@
+- `bin/gh-zombie-reaper.sh` no longer aborts its sweep when a `gh` process exits between the `ps` scan and the per-PID `ps -p`/`kill` calls, and only counts and logs successful kills ([#345](https://github.com/tuna-os/hive/issues/345)).
