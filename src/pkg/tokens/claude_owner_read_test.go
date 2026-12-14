@@ -364,3 +364,49 @@ func TestParseClaudeSession_UserTypePromptStillAttributes(t *testing.T) {
 		t.Errorf("TotalTokens = %d", summary.TotalTokens)
 	}
 }
+
+// The owner helpers run as the tree owner's UID, so that user can read their
+// environment. Neither may inherit the hive's own.
+func TestOwnerHelpersDoNotInheritHiveEnv(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The helpers get a minimal environment, so the shim carries the log
+	// path in its own text, not in an env var.
+	envLog := filepath.Join(root, "helper-env")
+	shim := "#!/bin/sh\nshift\nenv >> '" + envLog + "'\nexec \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, suExecBinary), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HIVE_DASHBOARD_TOKEN", "sentinel-dashboard-token")
+	t.Setenv("HIVE_HUB_SECRET", "sentinel-hub-secret")
+
+	if _, err := ownerRun(fakeOwnerSpec, ownerListTimeout, "sh", "-c", "exit 0"); err != nil {
+		t.Fatalf("ownerRun: %v", err)
+	}
+	transcript := filepath.Join(root, "session.jsonl")
+	if err := os.WriteFile(transcript, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := ownerOpen(fakeOwnerSpec, transcript)
+	if err != nil {
+		t.Fatalf("ownerOpen: %v", err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatalf("ownerOpen close: %v", err)
+	}
+
+	seen, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatalf("the su-exec shim did not run: %v", err)
+	}
+	if strings.Contains(string(seen), "sentinel-") {
+		t.Fatalf("a su-exec helper inherited the hive environment:\n%s", seen)
+	}
+	if got := strings.Count("\n"+string(seen), "\nPATH="); got != 2 {
+		t.Fatalf("su-exec shim ran %d times, want 2 (ownerRun and ownerOpen)", got)
+	}
+}
