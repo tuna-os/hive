@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,5 +91,52 @@ func TestSweepDraftFirstReadyNoDraftsNoCalls(t *testing.T) {
 	sweepDraftFirstReady(context.Background(), &config.Config{}, f, &github.ActionableResult{}, nil, time.Now())
 	if len(f.calls) != 0 {
 		t.Fatalf("no draft-first rows must mean no calls, got %v", f.calls)
+	}
+}
+
+// TestDraftFirstSweepWarnsOnStrandedDraft: a draft left for a person must not
+// strand silently. After a few settle windows the sweep warns once, even
+// though it no longer asks MarkDraftFirstReady about the same head.
+func TestDraftFirstSweepWarnsOnStrandedDraft(t *testing.T) {
+	cfg := &config.Config{}
+	tr := newDraftFirstTracker()
+	f := &fakeDraftFirstReadier{outcome: github.DraftFirstPersonToggle}
+	t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	settle := cfg.DraftFirstSettleDuration()
+	rows := []github.PullRequest{draftFirstRow(10, "aaa")}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	ctx := context.Background()
+
+	runDraftFirstReady(ctx, cfg, f, tr, rows, logger, t0)
+	runDraftFirstReady(ctx, cfg, f, tr, rows, logger, t0.Add(settle))
+	if strings.Contains(logs.String(), "still a draft") {
+		t.Fatalf("warned before the draft was stranded: %s", logs.String())
+	}
+
+	// Long past the stranding threshold: one warning, no extra ready calls.
+	// The draft is left at t0+settle, so it has been sitting for 3 settle
+	// windows by t0+4*settle.
+	logs.Reset()
+	runDraftFirstReady(ctx, cfg, f, tr, rows, logger, t0.Add(4*settle))
+	if n := strings.Count(logs.String(), "still a draft"); n != 1 {
+		t.Fatalf("stranded warning count = %d, want 1: %s", n, logs.String())
+	}
+	if len(f.calls) != 1 {
+		t.Fatalf("a stranded draft was asked about again: %v", f.calls)
+	}
+
+	// Once per head: the next tick is quiet, and a new head re-arms the watch.
+	logs.Reset()
+	runDraftFirstReady(ctx, cfg, f, tr, rows, logger, t0.Add(20*settle))
+	if strings.Contains(logs.String(), "still a draft") {
+		t.Fatalf("warned twice for the same head: %s", logs.String())
+	}
+	runDraftFirstReady(ctx, cfg, f, tr, []github.PullRequest{draftFirstRow(10, "bbb")}, logger, t0.Add(20*settle))
+	runDraftFirstReady(ctx, cfg, f, tr, []github.PullRequest{draftFirstRow(10, "bbb")}, logger, t0.Add(21*settle))
+	logs.Reset()
+	runDraftFirstReady(ctx, cfg, f, tr, []github.PullRequest{draftFirstRow(10, "bbb")}, logger, t0.Add(24*settle))
+	if !strings.Contains(logs.String(), "still a draft") {
+		t.Fatalf("a new head did not re-arm the stranded warning: %s", logs.String())
 	}
 }

@@ -82,11 +82,20 @@ const (
 	DraftFirstPersonToggle = "already moved between draft and ready"
 )
 
+// draftFirstReadyQuery must read the filtered timeline NODES, never
+// totalCount. GitHub answers timelineItems with the count of the whole
+// timeline even when itemTypes is set (verified against the live API:
+// quickcast#122 reported totalCount 10 with zero READY_FOR_REVIEW_EVENT /
+// CONVERT_TO_DRAFT_EVENT nodes), while nodes honours the filter. Every PR has
+// at least one timeline item, so a totalCount check reads as "a person moved
+// this PR" for every draft and the sweep strands it forever.
 const draftFirstReadyQuery = `query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       id state isDraft headRefOid
-      timelineItems(itemTypes: [READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) { totalCount }
+      timelineItems(first: 1, itemTypes: [READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+        nodes { __typename }
+      }
     }
   }
 }`
@@ -110,7 +119,9 @@ func (c *Client) MarkDraftFirstReady(ctx context.Context, repo string, number in
 				IsDraft       bool   `json:"isDraft"`
 				HeadRefOid    string `json:"headRefOid"`
 				TimelineItems struct {
-					TotalCount int `json:"totalCount"`
+					Nodes []struct {
+						Typename string `json:"__typename"`
+					} `json:"nodes"`
 				} `json:"timelineItems"`
 			} `json:"pullRequest"`
 		} `json:"repository"`
@@ -128,7 +139,7 @@ func (c *Client) MarkDraftFirstReady(ctx context.Context, repo string, number in
 		return DraftFirstNotOpen, nil
 	case !pr.IsDraft:
 		return DraftFirstNotDraft, nil
-	case pr.TimelineItems.TotalCount > 0:
+	case len(pr.TimelineItems.Nodes) > 0:
 		return DraftFirstPersonToggle, nil
 	case strings.TrimSpace(expectHead) != "" && !SameCommit(pr.HeadRefOid, expectHead):
 		return DraftFirstHeadMoved, nil

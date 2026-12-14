@@ -1,6 +1,12 @@
 package github
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -57,5 +63,69 @@ func TestNoteAndTakeDraftFirstRows(t *testing.T) {
 	}
 	if rows := c.takeDraftFirstRows("acme/widget"); len(rows) != 0 {
 		t.Fatalf("rows taken twice: %+v", rows)
+	}
+}
+
+// draftFirstReadyResponse renders the GraphQL reply MarkDraftFirstReady reads.
+// timelineNodes is what the FILTERED timelineItems connection actually returns
+// on GitHub: nodes honours itemTypes, while totalCount does not (it counts the
+// whole timeline). Every draft-first PR has at least one timeline item, so the
+// old totalCount check read every draft as person-toggled.
+func draftFirstReadyResponse(nodeIDs []string) string {
+	nodes := make([]string, 0, len(nodeIDs))
+	for _, typ := range nodeIDs {
+		nodes = append(nodes, fmt.Sprintf(`{"__typename":%q}`, typ))
+	}
+	return `{"data":{"repository":{"pullRequest":{
+		"id":"PR_node_1","state":"OPEN","isDraft":true,
+		"headRefOid":"0123456789abcdef0123456789abcdef01234567",
+		"timelineItems":{"totalCount":17,"nodes":[` + strings.Join(nodes, ",") + `]}
+	}}}}`
+}
+
+func draftFirstReadyClient(t *testing.T, response string, request *string) *Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/graphql") {
+			if request != nil && *request == "" {
+				body, _ := io.ReadAll(r.Body)
+				*request = string(body)
+			}
+			_, _ = io.WriteString(w, response)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return NewClientForTest(srv.URL, "acme", []string{"widget"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+func TestMarkDraftFirstReadyReadsFilteredTimelineNodes(t *testing.T) {
+	var request string
+	c := draftFirstReadyClient(t, draftFirstReadyResponse(nil), &request)
+
+	outcome, err := c.MarkDraftFirstReady(context.Background(), "acme/widget", 7, "0123456789abcdef0123456789abcdef01234567")
+	if err != nil {
+		t.Fatalf("MarkDraftFirstReady: %v", err)
+	}
+	if outcome != DraftFirstReadied {
+		t.Fatalf("outcome = %q, want %q — a draft whose timeline only carries commits/labels must be marked ready", outcome, DraftFirstReadied)
+	}
+	// The bug: a non-empty timelineItems totalCount must not be treated as a
+	// person toggle, and the query must ask for nodes so the filter applies.
+	if !strings.Contains(request, "nodes") {
+		t.Fatalf("query does not read filtered timeline nodes: %s", request)
+	}
+}
+
+func TestMarkDraftFirstReadyHonoursRealPersonToggle(t *testing.T) {
+	c := draftFirstReadyClient(t, draftFirstReadyResponse([]string{"ReadyForReviewEvent"}), nil)
+	outcome, err := c.MarkDraftFirstReady(context.Background(), "acme/widget", 7, "")
+	if err != nil {
+		t.Fatalf("MarkDraftFirstReady: %v", err)
+	}
+	if outcome != DraftFirstPersonToggle {
+		t.Fatalf("outcome = %q, want %q", outcome, DraftFirstPersonToggle)
 	}
 }
