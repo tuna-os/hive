@@ -1,0 +1,1 @@
+- Draft-first pull requests no longer get stranded when GitHub counts unrelated timeline events as part of the draft/ready history.

@@ -82,11 +82,15 @@ const (
 	DraftFirstPersonToggle = "already moved between draft and ready"
 )
 
+// GitHub's timelineItems.totalCount can include events excluded by itemTypes.
+// The nodes honor the filter, and one matching event is enough to stop the sweep.
 const draftFirstReadyQuery = `query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       id state isDraft headRefOid
-      timelineItems(itemTypes: [READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) { totalCount }
+      timelineItems(first: 1, itemTypes: [READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+        nodes { __typename }
+      }
     }
   }
 }`
@@ -110,7 +114,7 @@ func (c *Client) MarkDraftFirstReady(ctx context.Context, repo string, number in
 				IsDraft       bool   `json:"isDraft"`
 				HeadRefOid    string `json:"headRefOid"`
 				TimelineItems struct {
-					TotalCount int `json:"totalCount"`
+					Nodes []struct{} `json:"nodes"`
 				} `json:"timelineItems"`
 			} `json:"pullRequest"`
 		} `json:"repository"`
@@ -128,7 +132,7 @@ func (c *Client) MarkDraftFirstReady(ctx context.Context, repo string, number in
 		return DraftFirstNotOpen, nil
 	case !pr.IsDraft:
 		return DraftFirstNotDraft, nil
-	case pr.TimelineItems.TotalCount > 0:
+	case len(pr.TimelineItems.Nodes) > 0:
 		return DraftFirstPersonToggle, nil
 	case strings.TrimSpace(expectHead) != "" && !SameCommit(pr.HeadRefOid, expectHead):
 		return DraftFirstHeadMoved, nil
