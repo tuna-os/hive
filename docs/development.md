@@ -75,9 +75,22 @@ go test ./cmd/hive
 
 ### The plain command above is weaker than the gate
 
-`go test ./...` is not what CI runs. Every shard in
-[`.github/workflows/v2-tests.yml`](../.github/workflows/v2-tests.yml) — the
-workflow that publishes the required `test` check — uses the same three flags:
+`go test ./...` is not what CI runs.
+[`.github/workflows/v2-tests.yml`](../.github/workflows/v2-tests.yml) is the
+workflow that publishes the required `test` check. Its runs differ by event,
+but every test job uses the same three flags.
+
+On a pull request, one job, `test (fast lane)`, runs the whole suite. A second
+job, `test (dashboard shuffle)`, runs `pkg/dashboard` in shuffled order. The
+`test` check passes only when both jobs pass:
+
+```bash
+cd src
+go test ./pkg/... ./cmd/... ./internal/... -short -race -count=1   # test (fast lane)
+```
+
+On the hourly schedule, on a push, and on a manual run, the workflow shards the
+same suite across many jobs. This is for wall-clock time only:
 
 ```bash
 cd src
@@ -86,21 +99,18 @@ go test ./pkg/agent   -short -race -count=1 -run '<1/5 slice>'   # test (agent i
 go test $PKGS         -short -race -count=1                      # test (rest i/3)
 ```
 
-The workflow shards for wall-clock only: `pkg/hub` and `pkg/agent` are each
-sliced across several jobs by test *function* (they are single packages too
-slow to run whole), and everything else from `go list ./pkg/... ./cmd/...` is
-partitioned into balanced buckets. Every shard also runs with `-v` and posts
-its slowest test functions to the job's step summary — look there before
-reaching for a local profile when the gate feels slow. Scheduled runs add
-`-shuffle=on` (the seed is in the log); the PR gate does not, so an
-order-dependent test shows up as a filed issue rather than as a red PR. The union of the shards is the whole of `./pkg/...` and
-`./cmd/...`, so what changes between your loop and the gate is the *flags*, not
-the coverage. To reproduce the gate locally in one unsharded run:
+`pkg/hub` and `pkg/agent` are each sliced across several jobs by test
+*function* (they are single packages too slow to run whole). Everything else
+from `go list ./pkg/... ./cmd/... ./internal/...` is partitioned into balanced
+buckets. The union of the shards is the same package set as the fast lane.
+Every test job also runs with `-v` and posts its slowest test functions to the
+job's step summary. Look there before you use a local profile when the gate
+feels slow. The sharded runs add `-shuffle=on` (the seed is in the log); the
+fast lane does not, so an order-dependent test outside `pkg/dashboard` shows
+up as a filed issue rather than as a red PR.
 
-```bash
-cd src
-go test ./pkg/... ./cmd/... -short -race -count=1
-```
+What changes between your loop and the gate is the *flags*, not the coverage.
+To reproduce the PR gate locally, run the fast-lane command above.
 
 What each flag changes:
 
@@ -115,7 +125,7 @@ What each flag changes:
 - **`-short`** sets `testing.Short()`, so any test guarded by
   `if testing.Short() { t.Skip(...) }` does **not** run in CI. This cuts both
   ways, and both directions bite. A slow test you write without a `Short` guard
-  runs on every shard and adds to the gate's wall clock. A test you write
+  runs in every test job and adds to the gate's wall clock. A test you write
   *behind* a `Short` guard is never executed by the gate at all — a green
   required check says nothing about it, exactly as a plain run says nothing
   about the `integration` suite above. Guard slow *setup*, not the assertion
@@ -129,15 +139,16 @@ Two flags that appear in CI but are *not* part of the PR gate:
 
 - **`-timeout 600s`** is used only by the hourly coverage cron
   ([`.github/workflows/coverage-hourly.yml`](../.github/workflows/coverage-hourly.yml)),
-  which runs the suite unsharded. The PR shards pass no `-timeout`, so they take
-  Go's default of 10 minutes per shard binary. The practical bound on a shard is
-  therefore the same 10 minutes, applied to a much smaller slice of the suite.
-- **`-coverprofile`** is added by each shard to feed a per-package coverage
+  which runs the suite unsharded. The PR fast lane and the shards pass no
+  `-timeout`, so each test binary gets Go's default of 10 minutes. On a pull
+  request that bound applies to each whole package, and the fast-lane job
+  itself stops after 30 minutes (`timeout-minutes: 30`).
+- **`-coverprofile`** is added by the fast lane and by each shard to feed a per-package coverage
   report. Coverage is scored, but it is not the required merge gate; a failing
   test is.
 
 Neither the PR gate nor the cron runs `./test/...`: both enumerate
-`./pkg/... ./cmd/...` explicitly, and the integration suite additionally needs
+`./pkg/... ./cmd/... ./internal/...` explicitly, and the integration suite additionally needs
 the `integration` build tag and a live hive, as described above.
 
 ## Test (Node.js proxy and dashboard)
