@@ -1,0 +1,1 @@
+- This fork now lists its own maintainer in `OWNERS`, `CODEOWNERS`, `GOVERNANCE.md`, and `SECURITY.md` instead of the upstream committee ([#19](https://github.com/tuna-os/hive/issues/19)).

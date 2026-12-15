@@ -44,12 +44,18 @@ real one.
 
 ## Who Responds
 
-The maintainer committee of Hive handles reports. See
-[`src/docs/security-response.md`](src/docs/security-response.md) for these topics:
+The maintainers in [`OWNERS`](OWNERS) handle reports filed in this
+repository. Per the decision on issue #19, `OWNERS` lists hanthor only.
+This repository lists no other security contact.
 
-- Who is on the committee today.
-- How the committee triages and resolves a report.
-- How the committee chooses its members.
-- What to do if you get no response.
+If the issue is in upstream Hive code and is not specific to this fork,
+use the private report process on
+[`hivecommons/hive`](https://github.com/hivecommons/hive). A report
+filed here reaches the maintainers of this fork only. Upstream
+maintainers do not see it.
+
+See [`src/docs/security-response.md`](src/docs/security-response.md) for
+the response steps. The fork note at the top of that page scopes its
+upstream committee text to upstream Hive.
 
 Thank you for your help with the security of Hive.

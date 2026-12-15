@@ -5,6 +5,14 @@ report is handled** once it reaches the project. For **where and how to
 report** a vulnerability, see [`SECURITY.md`](../../SECURITY.md) — this page
 does not duplicate or override that process.
 
+> **Fork note (tuna-os/hive, issue #19):** This page is upstream Hive text.
+> For this fork, the maintainers in [`OWNERS`](../../OWNERS) handle reports
+> filed here. `OWNERS` lists hanthor only. The upstream Maintainer
+> Committee named below does not handle reports in this fork. The
+> statement below that `OWNERS` must agree with upstream governance does
+> not apply to this fork. Read the committee text below as upstream's
+> process, kept as an attributed reference.
+
 ## Who responds
 
 Security response is a duty of the Hive **Maintainer Committee**, the same

@@ -1,38 +1,26 @@
-# Hive maintainers and reviewers.
+# Maintainers and reviewers for this fork.
 #
-# This file is the machine-readable form of the Maintainer Committee recorded in
-# GOVERNANCE-HIVE.md upstream:
-# https://github.com/kubestellar/kubestellar/blob/main/GOVERNANCE-HIVE.md#current-maintainers
+# This file lists the maintainers for tuna-os/hive only. It does not need
+# to agree with upstream governance.
 #
-# The two files MUST agree. A change here without the matching upstream change
-# (or vice versa) is a governance drift bug, not a housekeeping detail — CNCF
-# maturity review checks that code ownership matches documented governance
-# roles.
+# Upstream Hive governance is kept as an attributed reference:
+# https://github.com/kubestellar/kubestellar/blob/main/GOVERNANCE-HIVE.md
+# The upstream Maintainer Committee does not approve merges in this fork.
 #
 # Roles:
-#   approvers — may approve and merge. Members of the Maintainer Committee.
+#   approvers — may approve and merge in this fork.
 #   reviewers — may review and LGTM; approval still requires an approver.
-#               This is the Contributor Ladder rung below maintainer and is the
-#               normal path onto the committee.
 #
-# Adding or removing anyone here follows the maintainer lifecycle in
-# GOVERNANCE-HIVE.md: nomination by an existing maintainer, lazy consensus of
-# the committee, and a PR against BOTH this file and the upstream table.
-# Affiliation changes must be reflected within 30 days.
-
-# Maintainer roster. Affiliation is recorded because CNCF maturity review asks
-# for it; "independent" is a legitimate entry and is not a lesser status.
+# To add or remove a maintainer, open a PR against this file in this fork.
+# A maintainer in this file decides the change.
 #
-#   clubanderson  Andy Anderson    IBM
+# Maintainer roster. Per the maintainer decision on issue #19, this fork
+# lists hanthor only.
+#
 #   hanthor       James Reilly     Universal Blue
-#   Danathar      Doug Baggett     independent
 
 approvers:
-  - clubanderson
   - hanthor
-  - Danathar
 
 reviewers:
-  - clubanderson
   - hanthor
-  - Danathar
