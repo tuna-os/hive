@@ -1,0 +1,1 @@
+- The TunaOS hub front page (`hub.tunaos.org`) stats no longer freeze on the initial empty snapshot: `activity.json` is now regenerated from the live Hive registries by the new `generate_activity.py` in `examples/tuna-os/hub-front`, and the spoke strip derives cards from registry data when the snapshot carries none.
