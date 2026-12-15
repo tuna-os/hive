@@ -3,8 +3,11 @@
 `tuna-os/hive` is a fork of [`hivecommons/hive`](https://github.com/hivecommons/hive)
 (formerly `kubestellar/hive`; the old URL redirects).
 It exists so that the Tuna OS organization can run the Hive agent fleet against
-its own repositories and container registry. It is **not** a separate project,
-and it is not a place to develop new Hive features.
+its own repositories and container registry. It is **not** a separate project.
+Policy: new Hive features are piloted on `tuna/v6` (see below), not on `v4`.
+The `v4` branch nevertheless carries a few feature commits that landed before
+that policy; the delta table below lists each one as an exception awaiting
+upstreaming.
 
 Read this page before opening an issue or a pull request here: several documents
 in this repository are inherited from upstream unchanged and describe the
@@ -22,17 +25,46 @@ patch that upstream merges is dropped at the next rebase onto `v6`.
 This `v4` branch tracks the upstream `v4` branch, which upstream froze on
 2026-10-05. **The fleet does not run `v4`** — see "What the fleet runs" below.
 
-Current delta against `hivecommons:v4` (after the 2026-09-05 sync in #30):
+Current delta against `hivecommons:v4` (96 commits ahead, 1,278 behind on
+2026-12-09; the last sync was #30 on 2026-09-05). The table groups fork-only
+commits by theme and omits merge commits, the sync commits (#9, #30) and their
+conflict-resolution merges. Dispositions: **upstream candidate** (generic, not
+yet proposed upstream), **fork-only** (specific to Tuna OS, stays here), or
+**feature exception** (new Hive feature on `v4`, against the policy above; it
+moves to `tuna/v6` or upstream, and is not extended here).
 
-| Commit | Change | Disposition |
+| Commits | Change | Disposition |
 | --- | --- | --- |
-| `4955b9f` | Publish images to `ghcr.io/${{ github.repository_owner }}` instead of the hardcoded upstream org | Generic to any fork — should be upstreamed, tracked in [#2](https://github.com/tuna-os/hive/issues/2) and [#10](https://github.com/tuna-os/hive/issues/10) |
-| `1433a16` | Run CI on GitHub-hosted runners instead of upstream's self-hosted fleet | Fork-specific: upstream's runner labels do not exist here |
-| `2f6421c` | Point the PR Verifier at the `pr-verifier` image's current org (#29) | Generic — upstream candidate |
-| `3b4fc73`, `01f9ef8` | ACMM evaluation: report "GitHub did not answer" as unknown, not as a missing file (#32) | Generic — upstream candidate |
-| `aff6235` | Agent onboarding files at the repository root (`AGENTS.md`, `CLAUDE.md`, editor and tool entrypoints) (#34) | Generic — upstream candidate |
-| `f29a791` | `governor.acmm.repo_roots`: probe a configured sub-root so `src/`-layout repos are seen (#35) | Generic — upstream candidate |
-| (this PR) | `tools/hive-health/` + `hive-health.yml`: hourly read-only probe of the live Tuna OS Hives, one self-closing `[operations]` issue per failing Hive | Fork-specific: it watches this org's deployments. Kept outside `src/` so it never conflicts with a sync |
+| `4955b9f` | Publish images to `ghcr.io/${{ github.repository_owner }}` instead of the hardcoded upstream org | Upstream candidate, tracked in [#2](https://github.com/tuna-os/hive/issues/2) and [#10](https://github.com/tuna-os/hive/issues/10) |
+| `1433a16`, `ede93b1` | Run CI on GitHub-hosted runners, pinned to explicit Ubuntu images (#284) | Fork-only: upstream's runner labels do not exist here. This is the "one deliberate delta" in `AGENTS.md` |
+| `2f6421c` | Point the PR Verifier at the `pr-verifier` image's current org (#29) | Upstream candidate |
+| `3b4fc73`, `01f9ef8` | ACMM evaluation: report "GitHub did not answer" as unknown (#32) | Upstream candidate |
+| `f29a791` | `governor.acmm.repo_roots`: probe a configured sub-root (#35) | Upstream candidate |
+| `710064d`, `03782ee`, `1ca0af5`, `7c3be5a` | Escalation fixes: idempotent needs-human, ignore dependency bots, hold repo-wide CI failures (#51), require a human shared-CI control (#156) | Upstream candidate |
+| `500465f` | Positive-CI merge gate: absent check runs are not passing (#96) | Upstream candidate (ported from upstream's fix) |
+| `3ce31fd`, `dc8dac3`, `c177ff4`, `277f9ed`, `96da39e`, `373a39a` | Security fixes: protect API proxy event logs (#75), no `NODE_TLS_REJECT_UNAUTHORIZED=0` in the snapshot builder (#259), no `eval` of `HIVE_PRE_AGENT_HOOK` (#260), npm audit fixes (#130, #270, #269) | Upstream candidate. None of it runs on the fleet, which runs `tuna/v6` (below); `dc8dac3` and `c177ff4` do not apply cleanly to `tuna/v6` (see [#69](https://github.com/tuna-os/hive/issues/69)) |
+| `c274c5b`, `9fa426f`, `66589be`, `a5d821c` | Go 1.26.11 build with pinned deps (#201); flaky-test timeout widening (#104, #274, #280) | Upstream candidate |
+| `4664f33`, `654dd71`, `0821731`, `ed726ae` | Muse Code (`muse`) contributor backend and follow-up fixes (#48, #50, #52, #53), about 530 lines | **Feature exception**: awaiting upstreaming |
+| `1a1aef9` | `github-copilot` as a first-class rotation backend (#14), about 600 lines; `93e94ac` adds its token-resolution tests | **Feature exception**: awaiting upstreaming |
+| `39984b0`, `a8e32f0` | Opt-in dependency-aware change-set planner (#221); typed issue and release artifacts verified as non-code handoffs (#220) | **Feature exception**: awaiting upstreaming |
+| `e841e7f` | Refuse an unsubstituted prompt placeholder as a repository name (#54) | Upstream candidate |
+| `ec8ce36`, `e838cc6`, `e030023`, `35d07c0` | `tools/hive-health/` and `hive-health.yml`: hourly read-only probe of the live Tuna OS Hives (#77, #160, #185, #273) | Fork-only: it watches this org's deployments. Outside `src/`, so it never conflicts with a sync |
+| `4cd9346`, `2e1148c`, `db4d727`, `e2054b1`, `1dbdc46`, `bd70e62`, `6cb4612` | CI and release workflow changes: fork-only v6 image build, gate prune jobs to the upstream owner, tagged release manual-only and limited to this repo, concurrency groups, prose token permissions | Fork-only |
+| `9ee77c9`, `f8d87a9`, `4b50390`, `5e21bae`, `b476335` | Simplified Technical English check, ratcheted budget, and doc fixes it required (#36, #207, #249, #148, #218) | Fork-only: the org-wide check is a Tuna OS policy |
+| `aff6235`, `1b20eb5`, `48b263d`, `469f7f7`, `dbc7aa7`, `e1dae3e`, `d92a453` | Agent onboarding files (#34), root `tests/` runner (#254), e2e smoke test (#255), contract tests for `bin/` scripts, kick-outcome-tracker tests | Upstream candidate |
+| `b63270e`, `f55270163` | TunaOS Hive Constellation hub-front assets; embedded SaaS dashboard asset (#159) | Fork-only (branding); #159 is an upstream candidate |
+| `77b0c5d`, `5a5394780`, `14aa61a`, `b34178c`, `f6d9289` to `c748786`, `fa6506b`, `d286e63`, `fe426bd` and other docs commits | Fork scope, personas, observability notes, fleet records, Tuna OS examples, deployment roles, contribute-page text (#1, #13, #45, #79, #164 to #173, #177, #213, #217, #251, #277, #278, #305) | Fork-only docs, except #45, #251, #277 and #278, which are upstream candidates |
+
+None of the upstream candidates has an upstream pull request recorded yet; that
+work is tracked in [#2](https://github.com/tuna-os/hive/issues/2).
+
+Drift measurements:
+
+| Date | Ahead | Behind | Note |
+| --- | --- | --- | --- |
+| 2026-09-02 | n/a | 301 | before sync #9 |
+| 2026-09-24 | 37 | 1,273 | 19 days after sync #30 |
+| 2026-12-09 | 96 | 1,278 | upstream froze `v4` on 2026-10-05, so behind barely moves |
 
 Regenerate this table with `git log --oneline --no-merges hivecommons/v4..v4`.
 
