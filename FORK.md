@@ -125,8 +125,16 @@ The Matrix pilot also mounts its commit-matched dashboard HTML over
 `/opt/hive/proxy/public/index.html`: replacing only the Go binary leaves the
 public browser UI on the old image's page.
 
-Current pins: Reef and School `e0c044e15`; Hub remains on `230f745`.
-The operator scoped this rollout to passive Code activity on the two spokes.
+The table records rollouts up to 2026-11-01. On that date the pins were:
+Reef and School `e0c044e15`, Hub `230f745`. The operator scoped that rollout
+to passive Code activity on the two spokes.
+
+These pins are not current. On 2026-12-04 the fleet moved to stock upstream
+v6.80.0 (see the `230f745` row below). After that, Reef moved to fork canary
+builds. Each Reef PR shows its build in a `hive_version=` footer. Reef PRs
+opened from 2026-12-11 13:47 UTC show `6.138.0-stacking-e194d36e7`: commit
+`e194d36e7` on branch `canary/v6-active-stacking-4`. The table does not yet
+record these rollouts or the builds that School and Hub run now.
 
 | Since (UTC) | Services | Branch | Commit | Base |
 | --- | --- | --- | --- | --- |
