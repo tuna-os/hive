@@ -135,6 +135,13 @@ governor:
     - waiting-on-author
     - wip
 
+  # Builds with stacked-PR detection (canary/stacking lines) believe head
+  # containment from any PR, so an outside PR can sideline hive PRs (#314).
+  # Keep it off until the build carries the trust gate. Ignored by builds
+  # without stacked-PR detection.
+  stacked_prs:
+    head_containment: false
+
   modes:
     surge:
       threshold: 20
