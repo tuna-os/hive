@@ -696,7 +696,7 @@ func (c *Engine) humanEvidence(ctx context.Context, tracker *StageTracker, key s
 	// Nothing has reported on the head yet: it was just pushed (a repo
 	// with no CI at all would not pass the lane's evidence gate either).
 	e.HeadFresh = known && summary.Total == 0
-	if soak := c.currentContributorLanePolicy().Soak; soak > 0 {
+	if soak := c.contributorSoakWindow(obs.Owner, obs.Repo, obs.Number, obs.HeadSHA); soak > 0 {
 		e.Soak = soak
 		if known && summary.Total > 0 && summary.Pending == 0 && len(summary.Red) == 0 {
 			first := c.soakFirstGreen(ctx, obs.Owner, obs.Repo, obs.Number, obs.HeadSHA, now)
