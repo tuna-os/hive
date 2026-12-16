@@ -30,6 +30,10 @@ type Config struct {
 		Actionable string `toml:"actionable"`
 		Hold       string `toml:"hold"`
 		NeedsHuman string `toml:"needs_human"`
+		// Extra labels put on every PR hive-lite opens, in the same write as
+		// the hold label. Beside a full hive on the same App, its pause label
+		// (hive-pause/<hive>) keeps the hive from adopting hive-lite's PRs.
+		PR []string `toml:"pr"`
 	} `toml:"labels"`
 
 	Governor struct {

@@ -291,9 +291,22 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.Verdict == "REQUEST_CHANGES" {
 		return fix(&Feedback{Why: "review", Verdict: b.VerdictBody})
 	}
+	// Approved, but the repo reports no CI at all: the merge gate needs green
+	// CI, so without this the PR would wait forever. A grace period covers
+	// checks that register a little after the push.
+	if ci.State == "none" {
+		b.Stage = StPROpen
+		if !pr.CreatedAt.IsZero() && time.Since(pr.CreatedAt) > noCIGrace {
+			g.escalate(ctx, b, "approved, but no CI reported on this PR; hive-lite only auto-merges on green CI")
+		}
+		return candidate{}, false
+	}
 	b.Stage = StMergeReady
 	return candidate{}, false
 }
+
+// noCIGrace is how long an approved PR waits for CI to appear at all.
+var noCIGrace = 30 * time.Minute
 
 // escalate parks a bead for a human: one label and one comment, ever.
 func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {

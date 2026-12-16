@@ -251,9 +251,13 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	if err != nil {
 		return err
 	}
+	labels := append([]string{}, r.cfg.Labels.PR...)
 	if r.cfg.mode() == "pr-hold" {
-		if err := r.forge.AddLabel(ctx, runID, b.Repo, p.Number, r.cfg.Labels.Hold); err != nil {
-			log.Printf("%s: hold label: %v", b.ID, err)
+		labels = append(labels, r.cfg.Labels.Hold)
+	}
+	if len(labels) > 0 {
+		if err := r.forge.AddLabel(ctx, runID, b.Repo, p.Number, labels...); err != nil {
+			log.Printf("%s: PR labels: %v", b.ID, err)
 		}
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage = p.Number, wt.Head(ctx), agent, StPROpen

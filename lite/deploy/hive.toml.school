@@ -36,12 +36,14 @@ key_file = "/var/home/james/.config/hive-lite/school/gh-app-key.pem"
 actionable  = "hive-lite/actionable"
 hold        = "hive-lite/hold"
 needs_human = "hive-lite/needs-human"
+# the full school hive shares this App: its pause label keeps it off our PRs
+pr          = ["hive-pause/school"]
 
 [governor]
-autonomy_mode    = "advisory"       # then pr-hold; auto-merge last
+autonomy_mode    = "auto-merge"     # prod A/B against the full hive (2026-12-16)
 max_open_prs     = 3
 max_parallel     = 2
-run_timeout_sec  = 900
+run_timeout_sec  = 1800
 idle_timeout_sec = 180
 max_retries      = 3
 budget_usd_daily = 25.0

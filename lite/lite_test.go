@@ -644,3 +644,41 @@ func TestQuotaGuardStopsCalling(t *testing.T) {
 		t.Fatalf("hits=%d stats=%+v", hits, s)
 	}
 }
+
+// Beside a full hive on the same App, hive-lite's PRs carry the hive's pause
+// label so the hive leaves them alone: one extra write, on the PR.
+func TestPRLabelsInOneWrite(t *testing.T) {
+	r := newRig(t, "pr-hold")
+	r.a.cfg.Labels.PR = []string{"hive-pause/school"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	if pr == nil || !hasLabel(pr.Labels, "hive-pause/school") || !hasLabel(pr.Labels, "hive/hold") {
+		t.Fatalf("PR labels: %+v", pr)
+	}
+	want := []string{"POST /pulls", "POST /issues/101/labels"}
+	if strings.Join(r.fk.writes, ",") != strings.Join(want, ",") {
+		t.Fatalf("forge writes: %v", r.fk.writes)
+	}
+}
+
+// A repo with no CI: the reviewer approves, the merge gate cannot pass, so
+// after the grace period the PR goes to a human instead of waiting forever.
+func TestNoCIEscalatesInsteadOfHanging(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker opens the PR; no checks or statuses will ever appear
+	r.fk.syncHeads(t, r.remote, "")
+	pr := r.fk.onlyPR()
+	r.fk.mu.Lock()
+	pr.CreatedAt = time.Now().Add(-time.Hour)
+	r.fk.mu.Unlock()
+	r.tick(t) // reviewer approves
+	r.tick(t)
+	if pr.Merged {
+		t.Fatal("merged without CI")
+	}
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || b.Verdict != "APPROVE" || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
+		t.Fatalf("not escalated: %+v", b)
+	}
+}

@@ -312,7 +312,9 @@ type PR struct {
 	Body    string  `json:"body"`
 	HTMLURL string  `json:"html_url"`
 	Labels  []Label `json:"labels"`
-	Head    struct {
+	// CreatedAt is zero when the forge does not say (treated as "just now").
+	CreatedAt time.Time `json:"created_at"`
+	Head      struct {
 		Ref  string `json:"ref"`
 		SHA  string `json:"sha"`
 		Repo *struct {
