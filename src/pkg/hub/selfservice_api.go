@@ -681,10 +681,11 @@ func (s *HubServer) selfServiceProveOwnership(w http.ResponseWriter, r *http.Req
 				}
 			}
 		}
-		s.auditSelfServiceRefused(login, id, selfServiceRefusedNotAdmin, "repo", repo, "github_status", res.status)
+		auditReason := selfServiceRefusedNotAdmin
 		if reason == selfServiceReasonUnverifiable {
-			s.auditSelfServiceRefused(login, id, selfServiceRefusedUnverifiable, "repo", repo, "github_status", res.status)
+			auditReason = selfServiceRefusedUnverifiable
 		}
+		s.auditSelfServiceRefused(login, id, auditReason, "repo", repo, "github_status", res.status)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
 		body := map[string]string{"error": msg, "repo": repo, "reason": reason}

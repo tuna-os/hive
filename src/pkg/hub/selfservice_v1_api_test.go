@@ -350,6 +350,9 @@ func TestHubV1PatchRefusals(t *testing.T) {
 		body    string
 		status  int
 		wantErr string // exact error message, when set
+		// wantAudit is the single selfservice_hive_refused reason this case
+		// must log; the other reason must be absent.
+		wantAudit string
 	}{
 		{name: "stale etag", user: selfServiceTestUser, ifMatch: "stale", body: `{"repos":{"add":["alice/docs"]}}`, status: http.StatusPreconditionFailed},
 		{name: "made-up etag", user: selfServiceTestUser, ifMatch: `"nope"`, body: `{"repos":{"add":["alice/docs"]}}`, status: http.StatusPreconditionFailed},
@@ -357,8 +360,8 @@ func TestHubV1PatchRefusals(t *testing.T) {
 		{name: "missing if-match", user: selfServiceTestUser, ifMatch: "", body: `{"repos":{"add":["alice/docs"]}}`, status: http.StatusPreconditionRequired},
 		{name: "someone else's registration", user: selfServiceTestOther, ifMatch: "current", body: `{"repos":{"add":["alice/docs"]}}`, status: http.StatusNotFound},
 		{name: "hub admin cannot edit", user: selfServiceTestAdmin, ifMatch: "current", body: `{"dashboard_url":"https://x.example.org/"}`, status: http.StatusNotFound},
-		{name: "not admin of added repo", user: selfServiceTestUser, ifMatch: "current", body: `{"repos":{"add":["alice/readonly"]}}`, status: http.StatusForbidden},
-		{name: "added repo invisible to token", user: selfServiceTestUser, ifMatch: "current", body: `{"repos":["alice/lab","alice/secret"]}`, status: http.StatusForbidden},
+		{name: "not admin of added repo", user: selfServiceTestUser, ifMatch: "current", body: `{"repos":{"add":["alice/readonly"]}}`, status: http.StatusForbidden, wantAudit: selfServiceRefusedNotAdmin},
+		{name: "added repo invisible to token", user: selfServiceTestUser, ifMatch: "current", body: `{"repos":["alice/lab","alice/secret"]}`, status: http.StatusForbidden, wantAudit: selfServiceRefusedUnverifiable},
 		{name: "org is not editable", user: selfServiceTestUser, ifMatch: "current", body: `{"org":"evil"}`, status: http.StatusBadRequest, wantErr: "org is not editable; delete and re-register"},
 		{name: "org with other fields", user: selfServiceTestUser, ifMatch: "current", body: `{"org":"evil","dashboard_url":"https://x.example.org/"}`, status: http.StatusBadRequest, wantErr: "org is not editable; delete and re-register"},
 		{name: "key is not editable", user: selfServiceTestUser, ifMatch: "current", body: `{"key_hash":"00"}`, status: http.StatusBadRequest},
@@ -403,8 +406,18 @@ func TestHubV1PatchRefusals(t *testing.T) {
 			if _, ok := env.s.verifyHeartbeatBearerGeneration(key, id); !ok {
 				t.Fatal("refused PATCH disturbed the key")
 			}
-			if tc.status == http.StatusForbidden && !strings.Contains(env.logs.String(), "reason="+selfServiceRefusedNotAdmin) {
-				t.Fatal("no not_repo_admin audit line")
+			if tc.status == http.StatusForbidden {
+				other := selfServiceRefusedUnverifiable
+				if tc.wantAudit == selfServiceRefusedUnverifiable {
+					other = selfServiceRefusedNotAdmin
+				}
+				logs := env.logs.String()
+				if tc.wantAudit == "" || !strings.Contains(logs, "reason="+tc.wantAudit) {
+					t.Fatalf("no %s audit line in %q", tc.wantAudit, logs)
+				}
+				if strings.Contains(logs, "reason="+other) {
+					t.Fatalf("refusal audited as %s, want only %s: %q", tc.wantAudit, other, logs)
+				}
 			}
 			if tc.status == http.StatusPreconditionFailed && rec.Header().Get("ETag") != selfServiceETag(after) {
 				t.Fatal("412 does not carry the current ETag")
