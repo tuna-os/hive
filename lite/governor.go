@@ -247,6 +247,14 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false
 	}
 	if pr == nil {
+		if b.PR != 0 {
+			// merged outside the merge gate (from the merge queue) before
+			// GitHub closed the issue: done, not "start over"
+			if p, err := g.forge.GetPR(ctx, b.Repo, b.PR); err == nil && p.Merged {
+				b.Stage = StMerged
+				return candidate{}, false
+			}
+		}
 		if b.Stage != StActionable && b.Stage != StClaimed {
 			b.Stage = StActionable // PR gone (closed/deleted branch): start over
 			b.PR, b.HeadSHA = 0, ""
@@ -327,6 +335,22 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	return candidate{}, false
 }
 
+// queuedMark records "enqueued at this head, at this time" in last_error.
+func queuedMark(sha string) string {
+	return fmt.Sprintf("in merge queue @%s since %d", sha, time.Now().Unix())
+}
+
+// queued: enqueued at this head within the last 45 min. After that it is
+// enqueued again: a queue run that failed drops the PR without telling us.
+func queued(b *Bead, sha string) bool {
+	var at string
+	var ts int64
+	if n, _ := fmt.Sscanf(b.LastError, "in merge queue @%s since %d", &at, &ts); n != 2 || at != sha {
+		return false
+	}
+	return time.Since(time.Unix(ts, 0)) < 45*time.Minute
+}
+
 // noCIGrace is how long an approved PR waits for CI to appear at all.
 var noCIGrace = 30 * time.Minute
 
@@ -394,7 +418,13 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 			return nil
 		}
 		// green, or a repo with no CI at all: the ruling is the gate
-		if err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod); err != nil {
+		err = g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod)
+		if errors.Is(err, errQueued) {
+			b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA) // GitHub merges it from the queue
+			log.Printf("%s: decider enqueued PR #%d", b.ID, pr.Number)
+			return nil
+		}
+		if err != nil {
 			b.Stage = StPROpen
 			return fmt.Errorf("merge: %w", err)
 		}
@@ -550,7 +580,13 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" {
 				continue
 			}
-			if err := g.forge.Merge(ctx, repo, b.PR, p.Head.SHA, g.cfg.Governor.MergeMethod); err != nil {
+			if queued(b, p.Head.SHA) {
+				continue // in the merge queue at this head: GitHub merges it
+			}
+			if err := g.forge.Merge(ctx, repo, b.PR, p.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
+				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
+				b.LastError = queuedMark(p.Head.SHA)
+			} else if err != nil {
 				log.Printf("%s: merge: %v", b.ID, err)
 				b.LastError = "merge: " + err.Error()
 			} else {

@@ -38,6 +38,8 @@ type fakeGH struct {
 	next     int
 	writes   []string       // every non-GET, in order
 	closed   map[int]string // closed issues -> state_reason
+	mq       bool           // repo requires a merge queue
+	queued   []string       // node ids enqueued
 }
 
 func newFake() *fakeGH {
@@ -119,6 +121,7 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.next++
 		pr := &fakePR{}
 		pr.Number, pr.Title, pr.Body, pr.State = f.next, in["title"].(string), in["body"].(string), "open"
+		pr.NodeID = fmt.Sprintf("PR_node%d", f.next)
 		pr.HTMLURL = fmt.Sprintf("https://example/pull/%d", f.next)
 		pr.Head.Ref, pr.Base.Ref = in["head"].(string), in["base"].(string)
 		pr.Head.Repo = &struct {
@@ -129,6 +132,8 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out(pr.PRState)
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET":
 		out(f.prs[num(1)].PRState)
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.mq:
+		http.Error(w, `{"message":"Repository rule violations found\n\nChanges must be made through the merge queue\n\n"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge":
 		pr := f.prs[num(1)]
 		pr.Merged, pr.State = true, "closed"
@@ -155,6 +160,12 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "status":
 		out(map[string]any{"state": "pending", "statuses": []any{}})
 	default:
+		if r.URL.Path == "/graphql" && r.Method == "POST" {
+			v := in["variables"].(map[string]any)
+			f.queued = append(f.queued, v["id"].(string)+"@"+v["sha"].(string))
+			out(map[string]any{"data": map[string]any{"enqueuePullRequest": map[string]any{"mergeQueueEntry": map[string]any{"position": 1}}}})
+			return
+		}
 		http.Error(w, "fake: unhandled "+r.Method+" "+p, 404)
 	}
 }
@@ -904,5 +915,32 @@ func TestDeciderOutageDoesNotSpendRulings(t *testing.T) {
 	}
 	if b := r.bead(t, 7); b.Decisions != 0 || b.DecideWhy == "" {
 		t.Fatalf("outage spent a ruling: %+v", b)
+	}
+}
+
+// A repo that requires a merge queue: hive-lite enqueues the approved head
+// once, then waits for GitHub to merge it.
+func TestMergeQueueEnqueuesOnce(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.mq = true
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t) // review
+	r.tick(t) // merge gate: 405 -> enqueue
+	r.tick(t) // already queued at this head: nothing
+	pr := r.fk.onlyPR()
+	if len(r.fk.queued) != 1 || r.fk.queued[0] != "PR_node101@"+pr.Head.SHA {
+		t.Fatalf("queued: %v", r.fk.queued)
+	}
+	if b := r.bead(t, 7); !queued(b, pr.Head.SHA) {
+		t.Fatalf("not marked queued: %+v", b)
+	}
+	r.fk.mu.Lock()
+	pr.Merged, pr.State = true, "closed" // GitHub merges it from the queue
+	r.fk.mu.Unlock()
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StMerged {
+		t.Fatalf("stage %s", b.Stage)
 	}
 }

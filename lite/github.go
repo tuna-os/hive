@@ -307,6 +307,7 @@ type Issue struct {
 }
 
 type PR struct {
+	NodeID  string  `json:"node_id"`
 	Number  int     `json:"number"`
 	Title   string  `json:"title"`
 	Body    string  `json:"body"`

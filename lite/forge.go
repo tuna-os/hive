@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -252,9 +253,41 @@ func (f *Forge) PostReview(ctx context.Context, runID, repo string, pr int, sha,
 		map[string]string{"commit_id": sha, "body": body, "event": "COMMENT"}, nil)
 }
 
+// errQueued: the PR is in the repo's merge queue; GitHub merges it once the
+// queue's checks pass. Callers treat it as "merging", not as a failure.
+var errQueued = errors.New("in the merge queue")
+
+// Merge merges the PR at sha. A repo whose rules require a merge queue
+// refuses a direct merge (405); the PR is then enqueued, pinned to sha.
 func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method string) error {
-	return f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/merge", repo, pr), repo,
+	err := f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/merge", repo, pr), repo,
 		map[string]string{"sha": sha, "merge_method": method}, nil)
+	var he *HTTPError
+	if !errors.As(err, &he) || he.Status != 405 || !strings.Contains(strings.ToLower(he.Body), "merge queue") {
+		return err
+	}
+	p, err := f.GetPR(ctx, repo, pr)
+	if err != nil {
+		return err
+	}
+	if p.NodeID == "" {
+		return errors.New("merge queue: PR has no node id")
+	}
+	var out struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	q := `mutation($id: ID!, $sha: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $sha}) { mergeQueueEntry { position } } }`
+	if err := f.write(ctx, "", "POST", "/graphql", repo,
+		map[string]any{"query": q, "variables": map[string]string{"id": p.NodeID, "sha": sha}}, &out); err != nil {
+		return fmt.Errorf("merge queue: %w", err)
+	}
+	if len(out.Errors) > 0 && !strings.Contains(strings.ToLower(out.Errors[0].Message), "already") {
+		return fmt.Errorf("merge queue: %s", out.Errors[0].Message)
+	}
+	return errQueued
 }
 
 func hasHold(cfg *Config, ls []Label) bool { return hasLabel(ls, cfg.Labels.Hold) }
