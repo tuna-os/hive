@@ -231,7 +231,10 @@ func TestBootHeartbeatWith_CallbacksReconcileRunningConfig(t *testing.T) {
 
 	users := heartbeatCallback[spoke.AuthorizedUsersCallback](t, f)
 	users([]string{"bob"}, map[string]string{"bob": "Bob"})
-	if !sameStringSlice(cfg.Dashboard.AuthorizedUsers, []string{"bob"}) || cfg.Dashboard.AuthorizedUserNames["bob"] != "Bob" {
+	// Union semantics (tuna-os/hive#332): the hub list wins its entries, but the
+	// boot-time local seed ("alice", set above) survives the push instead of
+	// being replaced by it.
+	if !sameStringSlice(cfg.Dashboard.AuthorizedUsers, []string{"bob", "alice"}) || cfg.Dashboard.AuthorizedUserNames["bob"] != "Bob" {
 		t.Fatalf("authorized users not reconciled: %v %v", cfg.Dashboard.AuthorizedUsers, cfg.Dashboard.AuthorizedUserNames)
 	}
 	f.log.Reset()
@@ -272,6 +275,40 @@ func TestBootHeartbeatWith_CallbacksReconcileRunningConfig(t *testing.T) {
 	gw(&spoke.HeartbeatGatewayConfig{Name: "openrouter"})
 	if strings.Contains(f.log.String(), "failed to apply hub-delivered gateway") {
 		t.Fatal("keyless gateway delivery treated as an apply")
+	}
+}
+
+// tuna-os/hive#332: a hub heartbeat push must not drop users from the
+// spoke's boot-time local allowlist (the ConfigMap/env seed). Reef/school
+// seed nothing locally, so the hub list alone decides for them; a spoke that
+// DOES seed must keep those users across pushes. The hub still wins role
+// conflicts and identity-form duplicates (github:REPIRES vs repires), and a
+// hub-only user removed hub-side disappears on the next push.
+func TestBootHeartbeatWith_AuthorizedUsersUnionKeepsLocalSeed(t *testing.T) {
+	f := newBootHeartbeatFake()
+	cfg := bootHeartbeatConfig()
+	cfg.Dashboard.AuthorizedUsers = []string{"repires:owner", "alice:read"}
+	b := newBootHeartbeatBoot(t, f, cfg)
+	b.bootHeartbeatWith(f.deps)
+
+	users := heartbeatCallback[spoke.AuthorizedUsersCallback](t, f)
+
+	users([]string{"hanthor:owner", "alice:owner"}, nil)
+	if want := []string{"hanthor:owner", "alice:owner", "repires:owner"}; !sameStringSlice(cfg.Dashboard.AuthorizedUsers, want) {
+		t.Fatalf("union = %v, want %v (hub first, hub role wins, seed-only preserved)", cfg.Dashboard.AuthorizedUsers, want)
+	}
+
+	// Empty hub push: seed stands alone (direct-route stays enforced).
+	users([]string{}, nil)
+	if want := []string{"repires:owner", "alice:read"}; !sameStringSlice(cfg.Dashboard.AuthorizedUsers, want) {
+		t.Fatalf("empty hub push = %v, want local seed %v", cfg.Dashboard.AuthorizedUsers, want)
+	}
+
+	// Identity-form duplicate: hub's github:REPIRES:read wins over the seed's
+	// repires:owner — dedupe is by normalized identity, not raw string.
+	users([]string{"github:REPIRES:read"}, nil)
+	if want := []string{"github:REPIRES:read", "alice:read"}; !sameStringSlice(cfg.Dashboard.AuthorizedUsers, want) {
+		t.Fatalf("identity-form union = %v, want %v", cfg.Dashboard.AuthorizedUsers, want)
 	}
 }
 

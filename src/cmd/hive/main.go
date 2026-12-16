@@ -5541,6 +5541,12 @@ func (b *boot) bootHeartbeatWith(deps bootHeartbeatDeps) {
 			b.processStartedAt.UTC().Format(time.RFC3339),
 			gitShort,
 		)
+		// Boot-time local allowlist seed (hive.yaml / HIVE_AUTHORIZED_USERS),
+		// captured once before the first beat can replace the list. The
+		// AuthorizedUsers callback unions hub pushes with this seed instead of
+		// replacing it, so a locally configured user is not dropped by a hub
+		// record that lacks them (tuna-os/hive#332).
+		localAuthorizedSeed := append([]string(nil), b.cfg.Dashboard.AuthorizedUsers...)
 		deps.startHeartbeat(b.ctx, b.hubURL, func() *spoke.HeartbeatPayload {
 			if !b.cfg.Hub.Enabled {
 				return nil
@@ -6607,19 +6613,26 @@ func (b *boot) bootHeartbeatWith(deps bootHeartbeatDeps) {
 				}
 			}),
 			spoke.AuthorizedUsersCallback(func(users []string, names map[string]string) {
-				// The hub delivered its authoritative access list. Reconcile our
-				// login allowlist so Manage Access grants take effect on this
-				// heartbeat-only spoke without any kubectl push. The dashboard reads
-				// cfg.Dashboard.AuthorizedUsers is read live by the dashboard, while
-				// dashboard chat has its own running authorization map. Update both so
-				// grants and revocations take effect without a restart.
-				if !sameStringSlice(b.cfg.Dashboard.AuthorizedUsers, users) {
+				// The hub delivered its access list. Reconcile our login allowlist
+				// so Manage Access grants take effect on this heartbeat-only spoke
+				// without any kubectl push, unioned with the boot-time local seed
+				// (mergeAuthorizedUsers, tuna-os/hive#332): locally configured users
+				// survive hub pushes that lack them, the hub wins role/identity
+				// conflicts, and hub-only users still disappear when revoked
+				// hub-side. Deliberate tradeoff: a hub revocation cannot remove a
+				// locally-seeded user — revoke those in local config. The dashboard
+				// reads cfg.Dashboard.AuthorizedUsers live, while dashboard chat
+				// has its own running authorization map. Update both so grants and
+				// revocations take effect without a restart.
+				effective := mergeAuthorizedUsers(users, localAuthorizedSeed)
+				if !sameStringSlice(b.cfg.Dashboard.AuthorizedUsers, effective) {
 					b.logger.Info("authorized users updated from hub heartbeat",
-						"was", len(b.cfg.Dashboard.AuthorizedUsers), "now", len(users))
-					b.cfg.Dashboard.AuthorizedUsers = users
+						"was", len(b.cfg.Dashboard.AuthorizedUsers), "now", len(effective),
+						"hub", len(users), "local_seed", len(localAuthorizedSeed))
+					b.cfg.Dashboard.AuthorizedUsers = effective
 				}
 				if b.dashChat != nil {
-					b.dashChat.SetAllowedUsers(users)
+					b.dashChat.SetAllowedUsers(effective)
 				}
 				// AuthorizedUserNames is purely cosmetic (see its doc) — it never
 				// gates sign-in, so it's fine to just take whatever the hub sent
@@ -8348,6 +8361,47 @@ func sameStringSlice(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// mergeAuthorizedUsers unions a hub-delivered allowlist with the spoke's
+// boot-time local seed (tuna-os/hive#332). Hub entries come first and win
+// identity conflicts; seed-only entries follow in seed order. Dedupe is by
+// normalized identity (config.IdentityMatchKey over the entry's name part),
+// so "github:REPIRES:read" and a seeded "repires:owner" collide — one entry
+// per person, the hub's spelling/role kept. Either list may be empty: an
+// empty hub list yields the seed alone, an empty seed yields the hub list
+// alone (the pre-union replace behavior for unseeded spokes).
+func mergeAuthorizedUsers(hubUsers, localSeed []string) []string {
+	out := make([]string, 0, len(hubUsers)+len(localSeed))
+	seen := make(map[string]struct{}, len(hubUsers)+len(localSeed))
+	for _, list := range [][]string{hubUsers, localSeed} {
+		for _, entry := range list {
+			key := authorizedIdentityKey(entry)
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// authorizedIdentityKey reduces an allowlist entry ("name" or "name:role") to
+// the normalized identity config.AuthorizedRole matches on, so merge dedupe
+// and login authorization can never disagree about who is the same person.
+func authorizedIdentityKey(entry string) string {
+	name := strings.TrimSpace(entry)
+	if idx := strings.LastIndex(name, ":"); idx >= 0 && config.ValidRole(name[idx+1:]) {
+		name = strings.TrimSpace(name[:idx])
+	}
+	if name == "" {
+		return ""
+	}
+	return config.IdentityMatchKey(name)
 }
 
 func inferACMMLevel(cfg *config.Config) int {
