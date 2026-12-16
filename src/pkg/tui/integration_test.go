@@ -1115,11 +1115,16 @@ func TestStreamEventUpdatesAgentAndGovernorStateImmediately(t *testing.T) {
 		return m.reconcileInterval == sseReconcileInterval
 	})
 	h.settle()
-	f.publish(t, "", integrationStatusBusy)
-
-	h.waitForView("the header governor mode to follow the stream event", func(v string) bool {
-		return strings.Contains(v, "governor: SURGE")
-	})
+	// settle only drains the message queue; a poll HTTP request issued before
+	// the stretch can still be in flight on a loaded runner and answer after
+	// the event, putting QUIET back (CI flake, #354). The stretch means no new
+	// poll is issued, so the in-flight set is finite: republish until the
+	// event is the last writer and SURGE sticks.
+	testutil.EventuallyEvery(t, waitTimeout, 50*time.Millisecond, func() bool {
+		f.publish(t, "", integrationStatusBusy)
+		time.Sleep(20 * time.Millisecond)
+		return strings.Contains(h.view(), "governor: SURGE")
+	}, "the header governor mode to follow the stream event")
 	h.waitForView("the header ws field to report the live stream", func(v string) bool {
 		return strings.Contains(v, "ws: "+wsConnected)
 	})
