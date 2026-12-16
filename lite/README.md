@@ -88,6 +88,35 @@ hive-lite audit --tail 50
 | control tick | 500 ms | 1–10 ms excluding forge round trips |
 | end to end | — | issue → PR → reviewer APPROVE in 23 s (claude-haiku, local engine); 40 s in podman incl. first start |
 
+## Compared with the full Hive (karnataka, 2026-12-16)
+
+Same host, same org, same Claude token. Hive figures are the live school and
+reef spokes (podman stats, their `/api/status`, GitHub search); hive-lite
+figures are the live `hive-lite@school`/`@reef` instances and an offline
+replay of 8 issues the hives had already solved (base commit only, leak
+checked; `bench_test.go`).
+
+| | school | reef | hive-lite |
+|---|---|---|---|
+| RAM | 3.3 GB | 1.7 GB | 30 MB |
+| binary / image | 148 MB / 7.8 GB | same | 20 MB / 4.7 GB runner |
+| Go code | 1.25 M lines | same | 3.0 k lines |
+| config | 1,134-line runtime YAML | — | 56-line TOML |
+| PRs merged, last 24 h / 7 d | 0 / 21 | 16 / 86 | (advisory; replay below) |
+| issue → merge, median | 35.6 h | 14.7 h | — |
+| issue → reviewed PR | — | — | 23 s median (replay) |
+| agent sessions, 24 h | 1,753 | 2,039 | 2 runs per task |
+| tokens, 24 h | 6.5 B | 10.8 B | — |
+| tokens per task | — | ~675 M per merged PR | 0.22 M median (replay) |
+| cost per task | — | — | $0.11 mean, claude-reported |
+| bot forge writes per task | median 11, max 73 (30 d) | — | 3 by design (PR, review, merge) |
+| GitHub API quota used | ~1,990/h | ~1,920/h | ~0/h idle (ETag 304s); 34 calls per cold start |
+
+Caveats: replayed issues were written, very prescriptively, by the hives'
+own agents, so the replay measures execution, not discovery; no real-CI
+fix rounds or human review loops were replayed; hive token totals cover
+every agent (triage, review, planning), not only PR authors.
+
 ## Deviations from the spec, and why
 
 - **Multiple repos per daemon** (`forge.repos`), not one: tuna-os has many.
