@@ -106,7 +106,10 @@ prompt; on an open PR it triggers a rework round), **MERGE** (the
 maintainer's approval of the PR head; never with failing CI, and with CI
 pending the merge gate waits for green), **CLOSE_ISSUE** (already done,
 obsolete, not wanted), or **ESCALATE** (hardware, secrets, money, legal).
-Each ruling is one public comment on the issue. A person sees the item only
+Rulings are passive notice, not requests: the work goes on, and the person
+reads what was decided and can overrule it. Each ruling is one public
+comment on the issue (notification streams come after the PoC). A person is
+asked to act only
 after `max_decisions` rulings (default 3), or when the decider escalates;
 removing `needs-human` then resets the count.
 
@@ -153,9 +156,13 @@ machine.
 - **Sandbox without podman.** Laptops rarely have podman. The `local` engine
   (an isolated worktree with no forge credentials) becomes the default, and
   a container is used only when one is already there.
-- **The decider is the user.** Rulings, not questions; a person hears about
-  an item only when it needs their hardware, account, money or a legal call.
-  A daily summary, rather than a notification per item, says what changed.
+- **The decider informs; it does not wait.** Design rule: the decider rules
+  and tells the person afterwards, so no work waits on them. They step in
+  only to overrule (revert, reopen, or give a different direction) or when
+  an item needs their hardware, account, money or a legal call.
+- **Notification streams (after the PoC).** Today each ruling is one comment
+  on the issue. Later: a stream of what was decided and done (a digest, a
+  feed or a desktop notification), never a queue of questions.
 - **Lite stays lite.** Defaults over options: one repo, auto-merge with
   green CI, a budget cap. Every new knob has to earn its place.
 
