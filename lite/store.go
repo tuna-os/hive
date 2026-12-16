@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -18,6 +20,7 @@ const (
 	StNeedsHuman = "045-needs-human"
 	StMergeReady = "050-merge-ready"
 	StMerged     = "060-merged"
+	StClosed     = "070-closed" // the decider closed the issue (done, obsolete, not wanted)
 )
 
 // The spec schema, plus the internal tracking columns that keep hive-lite's
@@ -33,9 +36,9 @@ CREATE TABLE IF NOT EXISTS beads (
     title TEXT NOT NULL,
     stage TEXT NOT NULL CHECK(stage IN (
         '010-actionable', '020-claimed', '030-pr-open',
-        '040-fixing', '045-needs-human', '050-merge-ready', '060-merged'
+        '040-fixing', '045-needs-human', '050-merge-ready', '060-merged', '070-closed'
     )),
-    owner_role TEXT CHECK(owner_role IN ('worker', 'reviewer') OR owner_role IS NULL),
+    owner_role TEXT CHECK(owner_role IN ('worker', 'reviewer', 'decider') OR owner_role IS NULL),
     lease_expires_at INTEGER,
     pr_number INTEGER,
     retries INTEGER NOT NULL DEFAULT 0,
@@ -53,13 +56,18 @@ CREATE TABLE IF NOT EXISTS beads (
     backoff_until INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
     escalated INTEGER NOT NULL DEFAULT 0,
-    posted_review_sha TEXT NOT NULL DEFAULT ''
+    posted_review_sha TEXT NOT NULL DEFAULT '',
+    -- the decider: rulings made on the maintainer's behalf instead of parking
+    decide_why TEXT NOT NULL DEFAULT '',        -- non-empty: a decision is wanted
+    decisions INTEGER NOT NULL DEFAULT 0,       -- rulings made (capped)
+    direction TEXT NOT NULL DEFAULT '',         -- the latest ruling, binding on the worker
+    direction_pending INTEGER NOT NULL DEFAULT 0 -- an open PR still has to act on it
 );
 
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
     bead_id TEXT NOT NULL REFERENCES beads(id) ON DELETE CASCADE,
-    role TEXT NOT NULL CHECK(role IN ('worker', 'reviewer')),
+    role TEXT NOT NULL CHECK(role IN ('worker', 'reviewer', 'decider')),
     agent_cli TEXT NOT NULL,
     started_at INTEGER NOT NULL,
     finished_at INTEGER,
@@ -108,6 +116,9 @@ type Bead struct {
 	LastError                        string
 	Escalated                        bool
 	PostedReviewSHA                  string
+	DecideWhy, Direction             string
+	Decisions                        int
+	DirectionPending                 bool
 }
 
 func openStore(path string) (*Store, error) {
@@ -119,23 +130,105 @@ func openStore(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}
-	// additive migrations for databases created by an earlier build
-	for _, col := range []string{"tokens_in", "tokens_out", "tokens_cache_read", "tokens_cache_write"} {
-		_, _ = db.Exec(`ALTER TABLE runs ADD COLUMN ` + col + ` INTEGER NOT NULL DEFAULT 0`)
+	if err := migrate(db); err != nil {
+		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
 	return &Store{db}, nil
+}
+
+// migrate rebuilds beads and runs when an earlier build created them:
+// SQLite cannot alter a CHECK constraint (new stage and role values) and
+// rebuilding also adds any new columns. SQLite's documented 12-step
+// procedure: foreign keys off, copy into a new table, drop, rename.
+func migrate(db *sql.DB) error {
+	var ddl string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='beads'`).Scan(&ddl); err != nil {
+		return err
+	}
+	if strings.Contains(ddl, "direction_pending") && strings.Contains(ddl, "'decider'") {
+		return nil
+	}
+	if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+		return err
+	}
+	defer db.Exec(`PRAGMA foreign_keys = ON`)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, t := range []string{"beads", "runs"} {
+		i := strings.Index(schema, "CREATE TABLE IF NOT EXISTS "+t+" (")
+		j := i + strings.Index(schema[i:], "\n);") + 3
+		newDDL := strings.Replace(schema[i:j], "IF NOT EXISTS "+t+" ", t+"_new ", 1)
+		if _, err := tx.Exec(newDDL); err != nil {
+			return fmt.Errorf("%s: %w", t, err)
+		}
+		cols, err := columns(tx, t)
+		if err != nil {
+			return err
+		}
+		keep, err := columns(tx, t+"_new")
+		if err != nil {
+			return err
+		}
+		var common []string
+		for _, c := range cols {
+			if slices.Contains(keep, c) {
+				common = append(common, c)
+			}
+		}
+		list := strings.Join(common, ", ")
+		for _, q := range []string{
+			`INSERT INTO ` + t + `_new (` + list + `) SELECT ` + list + ` FROM ` + t,
+			`DROP TABLE ` + t,
+			`ALTER TABLE ` + t + `_new RENAME TO ` + t,
+		} {
+			if _, err := tx.Exec(q); err != nil {
+				return fmt.Errorf("%s: %w", t, err)
+			}
+		}
+	}
+	for _, q := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_beads_stage ON beads(stage)`,
+		`CREATE INDEX IF NOT EXISTS idx_runs_bead ON runs(bead_id)`,
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func columns(tx *sql.Tx, table string) ([]string, error) {
+	rows, err := tx.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) Close() error { return s.db.Close() }
 
 const beadCols = `id, external_ref, title, stage, COALESCE(owner_role,''), COALESCE(lease_expires_at,0), COALESCE(pr_number,0), retries, updated_at,
- repo, issue, head_sha, review_sha, verdict, verdict_body, ci_handled_sha, human_review_id, author_agent, backoff_until, last_error, escalated, posted_review_sha`
+ repo, issue, head_sha, review_sha, verdict, verdict_body, ci_handled_sha, human_review_id, author_agent, backoff_until, last_error, escalated, posted_review_sha,
+ decide_why, decisions, direction, direction_pending`
 
 func scanBead(r interface{ Scan(...any) error }) (*Bead, error) {
 	b := &Bead{}
 	err := r.Scan(&b.ID, &b.Ref, &b.Title, &b.Stage, &b.OwnerRole, &b.Lease, &b.PR, &b.Retries, &b.Updated,
 		&b.Repo, &b.Issue, &b.HeadSHA, &b.ReviewSHA, &b.Verdict, &b.VerdictBody, &b.CIHandledSHA, &b.HumanReviewID,
-		&b.AuthorAgent, &b.BackoffUntil, &b.LastError, &b.Escalated, &b.PostedReviewSHA)
+		&b.AuthorAgent, &b.BackoffUntil, &b.LastError, &b.Escalated, &b.PostedReviewSHA,
+		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending)
 	return b, err
 }
 
@@ -195,10 +288,10 @@ func (s *Store) Save(b *Bead) error {
 	}
 	_, err := s.db.Exec(`UPDATE beads SET title=?, stage=?, owner_role=?, lease_expires_at=?, pr_number=?, retries=?, updated_at=?,
 		head_sha=?, review_sha=?, verdict=?, verdict_body=?, ci_handled_sha=?, human_review_id=?, author_agent=?, backoff_until=?,
-		last_error=?, escalated=?, posted_review_sha=? WHERE id=?`,
+		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=? WHERE id=?`,
 		b.Title, b.Stage, role, nullZero(b.Lease), nullZero(int64(b.PR)), b.Retries, b.Updated,
 		b.HeadSHA, b.ReviewSHA, b.Verdict, b.VerdictBody, b.CIHandledSHA, b.HumanReviewID, b.AuthorAgent, b.BackoffUntil,
-		b.LastError, b.Escalated, b.PostedReviewSHA, b.ID)
+		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.ID)
 	return err
 }
 

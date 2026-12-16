@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -212,6 +213,25 @@ func (f *Forge) DefaultBranch(ctx context.Context, repo string) (string, error) 
 
 func (f *Forge) AddLabel(ctx context.Context, runID, repo string, n int, labels ...string) error {
 	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/labels", repo, n), repo, map[string]any{"labels": labels}, nil)
+}
+
+func (f *Forge) RemoveLabel(ctx context.Context, runID, repo string, n int, label string) error {
+	err := f.write(ctx, runID, "DELETE", fmt.Sprintf("/repos/%s/issues/%d/labels/%s", repo, n, urlPathEscape(label)), repo, nil, nil)
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == 404 {
+		return nil // already gone
+	}
+	return err
+}
+
+// CloseIssue closes an issue; reason is completed or not_planned.
+func (f *Forge) CloseIssue(ctx context.Context, runID, repo string, n int, reason string) error {
+	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/issues/%d", repo, n), repo,
+		map[string]string{"state": "closed", "state_reason": reason}, nil)
+}
+
+func (f *Forge) ClosePR(ctx context.Context, runID, repo string, n int) error {
+	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, n), repo, map[string]string{"state": "closed"}, nil)
 }
 
 func (f *Forge) Comment(ctx context.Context, runID, repo string, n int, body string) error {

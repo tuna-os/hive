@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 )
@@ -108,7 +109,7 @@ func (g *Governor) Tick(ctx context.Context) {
 		errs = append([]string{"github quota exhausted (shared App installation); waiting for reset"}, errs...)
 	}
 	// Feedback on open PRs first: it unblocks work already in review.
-	order := map[string]int{"fix": 0, "reviewer": 1, "worker": 2}
+	order := map[string]int{"decider": 0, "fix": 1, "reviewer": 2, "worker": 3}
 	sortStable(cands, func(a, b candidate) bool { return order[a.kind()] < order[b.kind()] })
 	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
 	overBudget := g.cfg.Governor.BudgetUSDDaily > 0 && spent >= g.cfg.Governor.BudgetUSDDaily
@@ -220,15 +221,26 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, load string) (candidate, bool) {
 	gc := g.cfg.Governor
 	needsHuman := hasLabel(is.Labels, g.cfg.Labels.NeedsHuman)
+	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) {
+		// parked for a human before the decider existed (or by an older
+		// build): the decider takes it now
+		b.DecideWhy = "it was parked for a human: " + b.LastError
+	}
+	if b.Stage == StNeedsHuman && b.DecideWhy != "" && g.deciderOn() {
+		if time.Now().Unix() < b.BackoffUntil {
+			return candidate{}, false
+		}
+		return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+	}
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
-		b.Retries, b.Escalated, b.LastError, b.BackoffUntil = 0, false, "", 0
+		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions = 0, false, "", 0, 0
 		b.Stage = StActionable
 		if pr != nil {
 			b.Stage = StPROpen
 		}
 	}
-	if needsHuman || b.Stage == StNeedsHuman || b.Stage == StMerged {
+	if needsHuman || b.Stage == StNeedsHuman || b.Stage == StMerged || b.Stage == StClosed {
 		return candidate{}, false
 	}
 	if time.Now().Unix() < b.BackoffUntil {
@@ -239,10 +251,15 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.Stage = StActionable // PR gone (closed/deleted branch): start over
 			b.PR, b.HeadSHA = 0, ""
 		}
-		if load == "drain" || b.Retries >= gc.MaxRetries {
-			if b.Retries >= gc.MaxRetries {
-				g.escalate(ctx, b, "the worker failed "+fmt.Sprint(b.Retries)+" times: "+b.LastError)
-			}
+		// "No change" is the agent saying it does not know what is wanted or
+		// thinks it cannot be done: a ruling helps; a blind retry rarely does.
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < gc.MaxDecisions {
+			return g.park(ctx, b, is, pr, "the worker made no change: "+b.LastError)
+		}
+		if b.Retries >= gc.MaxRetries {
+			return g.park(ctx, b, is, pr, "the worker failed "+fmt.Sprint(b.Retries)+" times: "+b.LastError)
+		}
+		if load == "drain" {
 			return candidate{}, false
 		}
 		return candidate{bead: b, issue: is, role: "worker"}, true
@@ -257,11 +274,17 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	fix := func(fb *Feedback) (candidate, bool) {
 		if b.Retries >= gc.MaxRetries {
-			g.escalate(ctx, b, fmt.Sprintf("%d fix rounds did not converge (last: %s)", b.Retries, fb.Why))
-			return candidate{}, false
+			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
+			if fb.Why == "review" && fb.Verdict != "" {
+				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
+			}
+			return g.park(ctx, b, is, pr, why)
 		}
 		b.Stage = StFixing
 		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
+	}
+	if b.DirectionPending {
+		return fix(&Feedback{Why: "decision", Verdict: b.Direction})
 	}
 	if hr, err := g.forge.HumanChangesRequest(ctx, b.Repo, pr.Number); err == nil && hr != nil && hr.ID != b.HumanReviewID {
 		return fix(&Feedback{Why: "human", Human: hr})
@@ -283,8 +306,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.ReviewSHA != pr.Head.SHA {
 		b.Stage = StPROpen
 		if b.Retries >= gc.MaxRetries {
-			g.escalate(ctx, b, "review did not complete: "+b.LastError)
-			return candidate{}, false
+			return g.park(ctx, b, is, pr, "the review did not complete: "+b.LastError)
 		}
 		return candidate{bead: b, issue: is, pr: pr, role: "reviewer"}, true
 	}
@@ -297,7 +319,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if ci.State == "none" {
 		b.Stage = StPROpen
 		if !pr.CreatedAt.IsZero() && time.Since(pr.CreatedAt) > noCIGrace {
-			g.escalate(ctx, b, "approved, but no CI reported on this PR; hive-lite only auto-merges on green CI")
+			return g.park(ctx, b, is, pr, "the reviewer approved, but the repo reports no CI on this PR, and hive-lite auto-merges only on green CI: rule whether to merge it")
 		}
 		return candidate{}, false
 	}
@@ -308,9 +330,111 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 // noCIGrace is how long an approved PR waits for CI to appear at all.
 var noCIGrace = 30 * time.Minute
 
+func (g *Governor) deciderOn() bool {
+	return g.cfg.mode() != "advisory" && len(g.cfg.Roles.Decider) > 0
+}
+
+// decidable: parked beads the decider may take. A PR a person closed, and
+// advisory proposals, are a person's call.
+func decidable(b *Bead) bool {
+	return b.LastError != "PR closed without merge" && b.LastError != "advisory proposal posted"
+}
+
+// park hands a stuck bead to the decider, which rules on the maintainer's
+// behalf; a human gets it only when the decider is off, out of rulings, or
+// itself escalates.
+func (g *Governor) park(ctx context.Context, b *Bead, is *Issue, pr *PRState, why string) (candidate, bool) {
+	if !g.deciderOn() || b.Decisions >= g.cfg.Governor.MaxDecisions {
+		if g.deciderOn() {
+			why = fmt.Sprintf("%s (after %d rulings by the decider)", why, b.Decisions)
+		}
+		g.escalate(ctx, b, why)
+		return candidate{}, false
+	}
+	b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, why
+	return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+}
+
+// applyDecision carries out the decider's ruling. One comment records it on
+// the issue: the maintainer reads rulings, not status updates.
+func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *Decision) error {
+	b.Decisions++
+	what := map[string]string{"DIRECT": "go ahead, as directed", "MERGE": "merge", "CLOSE_ISSUE": "close", "ESCALATE": "a person is needed"}[d.Decision]
+	body := fmt.Sprintf("🐝 **hive-lite ruled, on the maintainer's behalf: %s.** %s", what, d.Rationale)
+	if d.Decision == "DIRECT" {
+		body += "\n\n<details><summary>direction to the worker</summary>\n\n" + d.Direction + "\n</details>"
+	}
+	body += fmt.Sprintf("\n\n<sub>decider `%s` · ruling %d of %d</sub>", d.Agent, b.Decisions, g.cfg.Governor.MaxDecisions)
+	unpark := func() {
+		if b.Escalated {
+			if err := g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Labels.NeedsHuman); err == nil {
+				b.Escalated = false
+			}
+		}
+	}
+	switch d.Decision {
+	case "MERGE":
+		if pr == nil {
+			return errors.New("MERGE without an open PR")
+		}
+		ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+		if err != nil {
+			return err
+		}
+		if ci.State == "failure" {
+			return errors.New("MERGE refused: CI is failing") // the gate holds even for the decider
+		}
+		// The ruling is the maintainer's approval of this head.
+		b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
+		b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
+		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		unpark()
+		if ci.State == "pending" {
+			b.Stage = StPROpen // the merge gate merges it once CI is green
+			return nil
+		}
+		// green, or a repo with no CI at all: the ruling is the gate
+		if err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod); err != nil {
+			b.Stage = StPROpen
+			return fmt.Errorf("merge: %w", err)
+		}
+		b.Stage = StMerged
+		log.Printf("%s: decider merged PR #%d", b.ID, pr.Number)
+	case "CLOSE_ISSUE":
+		reason := d.CloseReason
+		if reason != "completed" {
+			reason = "not_planned"
+		}
+		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		if pr != nil {
+			if err := g.forge.ClosePR(ctx, d.RunID, b.Repo, pr.Number); err != nil {
+				return err
+			}
+		}
+		if err := g.forge.CloseIssue(ctx, d.RunID, b.Repo, b.Issue, reason); err != nil {
+			return err
+		}
+		unpark()
+		b.Stage, b.DecideWhy = StClosed, ""
+	case "ESCALATE":
+		b.Decisions = g.cfg.Governor.MaxDecisions // the decider's own call: no more rulings
+		b.DecideWhy = ""
+		g.escalate(ctx, b, "the decider escalated: "+d.Rationale)
+	default: // DIRECT
+		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		unpark()
+		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError = d.Direction, "", 0, 0, ""
+		b.Stage = StActionable
+		if pr != nil {
+			b.Stage, b.DirectionPending = StPROpen, true
+		}
+	}
+	return nil
+}
+
 // escalate parks a bead for a human: one label and one comment, ever.
 func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
-	b.Stage, b.LastError = StNeedsHuman, why
+	b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, ""
 	if b.Escalated {
 		return
 	}
@@ -353,13 +477,29 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 	log.Printf("%s: dispatch %s %s", b.ID, c.kind(), j.Why)
 	go func() {
 		var err error
-		if c.role == "reviewer" {
+		switch c.role {
+		case "reviewer":
 			err = g.roles.Review(ctx, b, c.issue, c.pr)
-		} else {
+		case "decider":
+			var d *Decision
+			if d, err = g.roles.Decide(ctx, b, c.issue, c.pr); err == nil {
+				err = g.applyDecision(ctx, b, c.pr, d)
+			}
+		default:
 			err = g.roles.Work(ctx, b, c.issue, c.pr, c.fb)
 		}
 		b.OwnerRole, b.Lease = "", 0
-		if err != nil {
+		if err != nil && c.role == "decider" {
+			// a failed ruling still counts: the cap bounds what a stuck item costs
+			b.Decisions++
+			b.LastError = "decider: " + err.Error()
+			b.BackoffUntil = time.Now().Add(5 * time.Minute).Unix()
+			if b.Decisions >= g.cfg.Governor.MaxDecisions {
+				b.DecideWhy = ""
+				g.escalate(ctx, b, b.LastError)
+			}
+			log.Printf("%s: decider failed: %v", b.ID, err)
+		} else if err != nil {
 			b.LastError = err.Error()
 			b.Retries++
 			// exponential backoff: 1, 2, 4 … minutes

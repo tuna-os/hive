@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,11 +36,12 @@ type fakeGH struct {
 	comments map[int][]Comment
 	checks   map[string]string // sha -> "success" | "failure" | "pending"
 	next     int
-	writes   []string // every non-GET, in order
+	writes   []string       // every non-GET, in order
+	closed   map[int]string // closed issues -> state_reason
 }
 
 func newFake() *fakeGH {
-	return &fakeGH{issues: map[int]*Issue{}, prs: map[int]*fakePR{}, comments: map[int][]Comment{}, checks: map[string]string{}, next: 100}
+	return &fakeGH{issues: map[int]*Issue{}, prs: map[int]*fakePR{}, comments: map[int][]Comment{}, checks: map[string]string{}, closed: map[int]string{}, next: 100}
 }
 
 func (f *fakeGH) labels(n int) *[]Label {
@@ -65,8 +68,8 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out(map[string]string{"default_branch": "main"})
 	case p == "/issues" && r.Method == "GET":
 		l := []Issue{}
-		for _, is := range f.issues {
-			if hasLabel(is.Labels, r.URL.Query().Get("labels")) {
+		for n, is := range f.issues {
+			if _, gone := f.closed[n]; !gone && hasLabel(is.Labels, r.URL.Query().Get("labels")) {
 				l = append(l, *is)
 			}
 		}
@@ -79,6 +82,23 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out(ls)
+	case len(seg) == 4 && seg[0] == "issues" && seg[2] == "labels" && r.Method == "DELETE":
+		ls := f.labels(num(1))
+		name, _ := url.PathUnescape(seg[3])
+		var keep []Label
+		for _, l := range *ls {
+			if l.Name != name {
+				keep = append(keep, l)
+			}
+		}
+		*ls = keep
+		out(ls)
+	case len(seg) == 2 && seg[0] == "issues" && r.Method == "PATCH":
+		f.closed[num(1)] = in["state_reason"].(string)
+		out(map[string]any{})
+	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "PATCH":
+		f.prs[num(1)].State = "closed"
+		out(map[string]any{})
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "comments":
 		if r.Method == "POST" {
 			f.comments[num(1)] = append(f.comments[num(1)], Comment{Body: in["body"].(string), User: User{"hive-lite[bot]"}})
@@ -172,12 +192,17 @@ func sh(t *testing.T, dir string, args ...string) string {
 	return string(b)
 }
 
-// fakeAgent acts as worker or reviewer depending on the prompt.
+// fakeAgent acts as worker, reviewer or decider depending on the prompt.
+// WORKER_NOCHANGE: the worker changes nothing until a ruling is in its prompt.
 const fakeAgent = `#!/bin/sh
 p=$(cat)
+[ -n "$PROMPT_LOG" ] && printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
 case "$p" in
+*"You decide on behalf of the maintainer"*)
+   if [ -n "$DECISION_JSON" ]; then echo "$DECISION_JSON"; else echo '{"decision":"DIRECT","direction":"Append one line to README.md; that is the whole task.","rationale":"Small, reversible: ship the first slice."}'; fi ;;
 *"independent reviewer"*) if [ -n "$VERDICT_JSON" ]; then echo "$VERDICT_JSON"; else echo '{"verdict":"APPROVE","summary":"looks right"}'; fi ;;
 *) [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
+   case "$p" in *"Maintainer's ruling"*) ;; *) [ -n "$WORKER_NOCHANGE" ] && { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; } ;; esac
    echo "line $(date +%N)" >> README.md
    echo '{"summary":"Appended a line.","title":"docs: append a line"}' ;;
 esac
@@ -223,7 +248,8 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Governor.AutonomyMode = mode
 	cfg.Roles.Worker = []string{"fake"}
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
-		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "WORKER_FAIL": os.Getenv("WORKER_FAIL")}}}
+		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
+		"DECISION_JSON": os.Getenv("DECISION_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "PROMPT_LOG": os.Getenv("PROMPT_LOG")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
 	cfg.defaults()
@@ -680,5 +706,181 @@ func TestNoCIEscalatesInsteadOfHanging(t *testing.T) {
 	}
 	if b := r.bead(t, 7); b.Stage != StNeedsHuman || b.Verdict != "APPROVE" || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
 		t.Fatalf("not escalated: %+v", b)
+	}
+}
+
+// ---- the decider ----
+
+func withDecider(r *rig) *rig {
+	r.a.cfg.Roles.Decider = []string{"fake"}
+	return r
+}
+
+func comments(r *rig, n int) string {
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	var s []string
+	for _, c := range r.fk.comments[n] {
+		s = append(s, c.Body)
+	}
+	return strings.Join(s, "\n---\n")
+}
+
+// The worker does not know what is wanted: instead of three blind retries
+// and a needs-human label, the decider rules once and the work ships.
+func TestDeciderRulesInsteadOfParking(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "A or B", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	if b := r.bead(t, 7); b.Retries != 1 || !strings.Contains(b.LastError, "A or B?") {
+		t.Fatalf("worker's reason not kept: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t) // decider rules DIRECT at once, no blind retries
+	b := r.bead(t, 7)
+	if b.Decisions != 1 || b.Direction == "" || b.Stage != StActionable || b.Retries != 0 {
+		t.Fatalf("after ruling: %+v", b)
+	}
+	if c := comments(r, 7); !strings.Contains(c, "hive-lite ruled, on the maintainer's behalf: go ahead") || !strings.Contains(c, "Append one line") {
+		t.Fatalf("ruling comment: %q", c)
+	}
+	r.tick(t) // worker, now with the binding ruling in its prompt
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		t.Fatalf("no PR after the ruling: %+v", r.bead(t, 7))
+	}
+	p, _ := os.ReadFile(log)
+	if !strings.Contains(string(p), "## Maintainer's ruling (binding") {
+		t.Fatal("ruling missing from the worker prompt")
+	}
+	if hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
+		t.Fatal("parked for a human")
+	}
+}
+
+func TestDeciderClosesResolvedIssue(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
+		`DECISION_JSON={"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Already on main."}`))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Old", Body: "done already", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StClosed {
+		t.Fatalf("stage %s", b.Stage)
+	}
+	if r.fk.closed[7] != "completed" {
+		t.Fatalf("issue not closed as completed: %v", r.fk.closed)
+	}
+}
+
+// A repo with no CI: the decider rules on the approved PR and merges it.
+func TestDeciderMergesApprovedPRWithoutCI(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound change; the repo has no CI."}`))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "")
+	pr := r.fk.onlyPR()
+	r.fk.mu.Lock()
+	pr.CreatedAt = time.Now().Add(-time.Hour)
+	r.fk.mu.Unlock()
+	r.tick(t) // reviewer approves
+	r.tick(t) // no CI past the grace period: decider merges
+	r.tick(t)
+	if !pr.Merged || r.bead(t, 7).Stage != StMerged {
+		t.Fatalf("not merged: %+v", r.bead(t, 7))
+	}
+}
+
+// The decider refuses nothing by fiat: a merge ruling on red CI is refused.
+func TestDeciderCannotMergeRedCI(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "failure")
+	pr := r.fk.onlyPR()
+	b := r.bead(t, 7)
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err == nil || pr.Merged {
+		t.Fatalf("merged on red CI: %v", err)
+	}
+}
+
+// The decider's own ESCALATE is final: one label, one comment, no more rulings.
+func TestDeciderEscalates(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
+		`DECISION_JSON={"decision":"ESCALATE","rationale":"Needs a hardware token."}`))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Enroll the key", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != r.a.cfg.Governor.MaxDecisions {
+		t.Fatalf("%+v", b)
+	}
+	if n := strings.Count(comments(r, 7), "needs a human"); n != 1 {
+		t.Fatalf("%d escalation comments", n)
+	}
+}
+
+// Work parked for a human before the decider existed is ruled on, and the
+// needs-human label comes off.
+func TestDeciderTakesOverParkedWork(t *testing.T) {
+	r := newRig(t, "auto-merge", "WORKER_FAIL=boom")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	for i := 0; i < 4; i++ {
+		r.tick(t)
+		r.clearBackoff(t)
+	}
+	if b := r.bead(t, 7); !b.Escalated || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
+		t.Fatalf("not parked: %+v", b)
+	}
+	withDecider(r).tick(t)
+	b := r.bead(t, 7)
+	if b.Escalated || b.Decisions != 1 || hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) || b.Stage != StActionable {
+		t.Fatalf("not taken over: %+v labels %v", b, r.fk.issues[7].Labels)
+	}
+}
+
+// A database from the previous build (old CHECK constraints) migrates in
+// place and keeps its rows.
+func TestStoreMigratesOldSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hive.db")
+	old := strings.NewReplacer(", '070-closed'", "", ", 'decider'", "").Replace(schema)
+	i := strings.Index(old, "    posted_review_sha TEXT NOT NULL DEFAULT '',")
+	j := strings.Index(old[i:], "\n);")
+	old = old[:i] + "    posted_review_sha TEXT NOT NULL DEFAULT ''" + old[i+j:]
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO beads (id, external_ref, title, stage, retries, updated_at, repo, issue) VALUES ('o/r#1','u','t','045-needs-human',2,1,'o/r',1);
+		INSERT INTO runs (id, bead_id, role, agent_cli, started_at) VALUES ('r1','o/r#1','worker','c',1)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	b, err := st.Bead("o/r#1")
+	if err != nil || b == nil || b.Retries != 2 {
+		t.Fatalf("bead lost: %+v %v", b, err)
+	}
+	b.Stage, b.OwnerRole, b.DecideWhy = StClosed, "decider", "why"
+	if err := st.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.StartRun(&Run{ID: "r2", Bead: b.ID, Role: "decider", Agent: "c"}); err != nil {
+		t.Fatal(err)
+	}
+	runs, _ := st.Runs(10)
+	if len(runs) != 2 {
+		t.Fatalf("runs: %d", len(runs))
 	}
 }

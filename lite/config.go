@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,6 +44,7 @@ type Config struct {
 		RunTimeoutSec  int     `toml:"run_timeout_sec"`
 		IdleTimeoutSec int     `toml:"idle_timeout_sec"` // no model traffic for this long kills a run; <0 off
 		MaxRetries     int     `toml:"max_retries"`
+		MaxDecisions   int     `toml:"max_decisions"`    // decider rulings per issue before a human gets it (default 3)
 		BudgetUSDDaily float64 `toml:"budget_usd_daily"` // 0 = unlimited
 		MergeMethod    string  `toml:"merge_method"`
 		// PostReviews: "final" posts the reviewer's verdict once, when it
@@ -54,6 +56,9 @@ type Config struct {
 	Roles struct {
 		Worker   []string `toml:"worker"`
 		Reviewer []string `toml:"reviewer"`
+		// Decider: rules on the maintainer's behalf wherever hive-lite would
+		// otherwise park work for a human. Empty: park for a human, as before.
+		Decider []string `toml:"decider"`
 	} `toml:"roles"`
 
 	Agents    map[string]*Agent    `toml:"agents"`
@@ -174,6 +179,9 @@ func (c *Config) defaults() {
 	if g.MaxRetries <= 0 {
 		g.MaxRetries = 3
 	}
+	if g.MaxDecisions <= 0 {
+		g.MaxDecisions = 3
+	}
 	if g.MergeMethod == "" {
 		g.MergeMethod = "squash"
 	}
@@ -272,7 +280,7 @@ func (c *Config) validate() error {
 	if len(c.Roles.Worker) == 0 {
 		return fmt.Errorf("roles.worker is empty")
 	}
-	for _, n := range append(append([]string{}, c.Roles.Worker...), c.Roles.Reviewer...) {
+	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider) {
 		a := c.Agents[n]
 		if a == nil {
 			return fmt.Errorf("roles: unknown agent %q", n)

@@ -88,6 +88,28 @@ hive-lite audit --tail 50
 | control tick | 500 ms | 1–10 ms excluding forge round trips |
 | end to end | — | issue → PR → reviewer APPROVE in 23 s (claude-haiku, local engine); 40 s in podman incl. first start |
 
+## The decider: rulings instead of parking
+
+Wherever hive-lite would park work for a human, a third role rules on the
+maintainer's behalf (`[roles] decider`, Opus by default in `deploy/`):
+
+| stuck because | before | now |
+|---|---|---|
+| the worker made no change (it does not know what is wanted) | 3 blind retries, then `needs-human` | the decider rules after the first |
+| worker failed `max_retries` times | `needs-human` | ruling |
+| fix rounds did not converge | `needs-human` | ruling |
+| approved PR, repo reports no CI | `needs-human` | ruling (it can merge) |
+| parked before the decider existed | stays parked | ruled on, label removed |
+
+A ruling is one of: **DIRECT** (a binding direction the worker gets in its
+prompt; on an open PR it triggers a rework round), **MERGE** (the
+maintainer's approval of the PR head; never with failing CI, and with CI
+pending the merge gate waits for green), **CLOSE_ISSUE** (already done,
+obsolete, not wanted), or **ESCALATE** (hardware, secrets, money, legal).
+Each ruling is one public comment on the issue. A person sees the item only
+after `max_decisions` rulings (default 3), or when the decider escalates;
+removing `needs-human` then resets the count.
+
 ## Compared with the full Hive (karnataka, 2026-12-16)
 
 Same host, same org, same Claude token. Hive figures are the live school and
