@@ -120,6 +120,12 @@ type StepRequest struct {
 type StepUsage struct {
 	InputTokens  int64 `json:"input_tokens"`
 	OutputTokens int64 `json:"output_tokens"`
+	// Prompt-cache tokens and the backend's own cost figure, when it reports
+	// them (claude -p does). Uncached input alone undercounts a cached
+	// agent's usage by one to two orders of magnitude.
+	CacheReadTokens     int64   `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens int64   `json:"cache_creation_tokens,omitempty"`
+	CostUSD             float64 `json:"cost_usd,omitempty"`
 }
 
 // SchemaViolation is one way an answer missed the schema.

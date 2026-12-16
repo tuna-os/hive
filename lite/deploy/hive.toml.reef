@@ -1,19 +1,40 @@
-# hive-lite on karnataka for tuna-os. Starts in advisory mode: it only
+# hive-lite@reef on karnataka, beside the reef hive. Starts in advisory mode: it only
 # comments a proposed diff on issues a maintainer labels hive-lite/actionable.
 # Labels are namespaced so they never interact with the school/reef hives.
 
-data_dir = "/var/home/james/.local/share/hive-lite"
-listen   = "127.0.0.1:3107"
+data_dir = "/var/home/james/.local/share/hive-lite/reef"
+listen   = "127.0.0.1:3109"
 
 [forge]
 type = "github"
-repos = ["tuna-os/tunaOS"]          # start with one repo
-poll_interval_sec = 60
-# Identity: a dedicated GitHub App is cleanest (PRs show as its [bot]).
-# app_id = 0
-# installation_id = 0
-# key_file = "/var/home/james/.config/hive-lite/gh-app-key.pem"
-token_env = "HIVE_LITE_GITHUB_TOKEN"
+# reef also lists mariner (missing) and protota, icefish (archived): left out
+repos = [
+  "tuna-os/Tavern",
+  "tuna-os/corral",
+  "tuna-os/flatpak-index",
+  "tuna-os/gtk-office-suite",
+  "tuna-os/blueshell",
+  "tuna-os/dualcut",
+  "tuna-os/gnome-hive-monitor",
+  "tuna-os/hive",
+  "tuna-os/mandelbrot",
+  "tuna-os/spindle",
+  "tuna-os/compass",
+  "tuna-os/ccleft",
+  "tuna-os/hive-operator",
+  "tuna-os/quickcast",
+  "tuna-os/lifafa",
+  "tuna-os/tuna-mail",
+  "tuna-os/proton-unofficial-sdk",
+  "tuna-os/tuta-unofficial-sdk",
+  "tuna-os/media-writer",
+  "tuna-os/ohio",
+]
+poll_interval_sec = 120          # opt-in labels: polls are ETag 304s, free
+# Reuses the reef hive's GitHub App: work shows as its [bot].
+app_id = 5546574
+installation_id = 177007234
+key_file = "/var/home/james/.config/hive-lite/reef/gh-app-key.pem"
 
 [labels]
 actionable  = "hive-lite/actionable"
@@ -53,4 +74,4 @@ network = "pasta:--map-host-loopback,169.254.1.2"
 memory_mb = 4096
 
 [proxy]
-listen = "127.0.0.1:3108"
+listen = "127.0.0.1:3110"

@@ -66,7 +66,11 @@ CREATE TABLE IF NOT EXISTS runs (
     exit_code INTEGER,
     est_cost_usd REAL DEFAULT 0.0,
     status TEXT NOT NULL DEFAULT '',
-    detail TEXT NOT NULL DEFAULT ''
+    detail TEXT NOT NULL DEFAULT '',
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    tokens_cache_read INTEGER NOT NULL DEFAULT 0,
+    tokens_cache_write INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -114,6 +118,10 @@ func openStore(path string) (*Store, error) {
 	db.SetMaxOpenConns(1) // one writer; WAL lets `hive-lite status` read alongside
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("store: %w", err)
+	}
+	// additive migrations for databases created by an earlier build
+	for _, col := range []string{"tokens_in", "tokens_out", "tokens_cache_read", "tokens_cache_write"} {
+		_, _ = db.Exec(`ALTER TABLE runs ADD COLUMN ` + col + ` INTEGER NOT NULL DEFAULT 0`)
 	}
 	return &Store{db}, nil
 }
@@ -214,6 +222,8 @@ type Run struct {
 	Exit                  int
 	Cost                  float64
 	Status, Detail        string
+	TokIn, TokOut         int64
+	TokCacheR, TokCacheW  int64
 }
 
 func (s *Store) StartRun(r *Run) error {
@@ -225,8 +235,9 @@ func (s *Store) StartRun(r *Run) error {
 
 func (s *Store) FinishRun(r *Run) error {
 	r.Finished = time.Now().Unix()
-	_, err := s.db.Exec(`UPDATE runs SET finished_at=?, exit_code=?, est_cost_usd=?, status=?, detail=? WHERE id=?`,
-		r.Finished, r.Exit, r.Cost, r.Status, trunc(r.Detail, 2000), r.ID)
+	_, err := s.db.Exec(`UPDATE runs SET finished_at=?, exit_code=?, est_cost_usd=?, status=?, detail=?,
+		tokens_in=?, tokens_out=?, tokens_cache_read=?, tokens_cache_write=? WHERE id=?`,
+		r.Finished, r.Exit, r.Cost, r.Status, trunc(r.Detail, 2000), r.TokIn, r.TokOut, r.TokCacheR, r.TokCacheW, r.ID)
 	return err
 }
 

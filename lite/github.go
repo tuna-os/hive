@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,72 @@ type GH struct {
 	exp  time.Time
 	key  *rsa.PrivateKey
 	tags map[string]etagEntry
+
+	// API accounting, and a shared-quota guard: an App installation's rate
+	// limit is shared with whatever else uses it (the full hive), so once it
+	// is exhausted hive-lite stops calling until the reset instead of adding
+	// 403s to the pile.
+	Stats       APIStats
+	pausedUntil time.Time
+}
+
+type APIStats struct {
+	Requests    int64     `json:"requests"`     // sent to GitHub
+	NotModified int64     `json:"not_modified"` // 304s: free against the quota
+	Limited     int64     `json:"rate_limited"` // 403/429 rate-limit responses
+	Skipped     int64     `json:"skipped"`      // not sent: quota exhausted
+	Remaining   int       `json:"quota_remaining"`
+	Limit       int       `json:"quota_limit"`
+	Reset       time.Time `json:"quota_reset"`
+	Since       time.Time `json:"since"`
+}
+
+var errQuota = fmt.Errorf("github: installation quota exhausted, waiting for reset")
+
+func (g *GH) APIStats() APIStats {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.Stats
+}
+
+// account records one response's rate-limit headers.
+func (g *GH) account(resp *http.Response) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.Stats.Requests++
+	if resp.StatusCode == http.StatusNotModified {
+		g.Stats.NotModified++
+	}
+	if v, err := strconv.Atoi(resp.Header.Get("X-RateLimit-Remaining")); err == nil {
+		g.Stats.Remaining = v
+	}
+	if v, err := strconv.Atoi(resp.Header.Get("X-RateLimit-Limit")); err == nil {
+		g.Stats.Limit = v
+	}
+	if v, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+		g.Stats.Reset = time.Unix(v, 0)
+	}
+	if (resp.StatusCode == 403 || resp.StatusCode == 429) && (g.Stats.Remaining == 0 || resp.Header.Get("Retry-After") != "") {
+		g.Stats.Limited++
+		until := g.Stats.Reset
+		if ra, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
+			until = time.Now().Add(time.Duration(ra) * time.Second)
+		}
+		if until.Before(time.Now()) {
+			until = time.Now().Add(time.Minute)
+		}
+		g.pausedUntil = until
+	}
+}
+
+func (g *GH) paused() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if time.Now().Before(g.pausedUntil) {
+		g.Stats.Skipped++
+		return true
+	}
+	return false
 }
 
 type etagEntry struct {
@@ -48,7 +115,7 @@ type HTTPError struct {
 func (e *HTTPError) Error() string { return fmt.Sprintf("github: HTTP %d: %s", e.Status, e.Body) }
 
 func newGH(cfg *Config) (*GH, error) {
-	g := &GH{api: cfg.Forge.BaseURL, cfg: cfg, hc: &http.Client{Timeout: 60 * time.Second}, tags: map[string]etagEntry{}}
+	g := &GH{Stats: APIStats{Since: time.Now()}, api: cfg.Forge.BaseURL, cfg: cfg, hc: &http.Client{Timeout: 60 * time.Second}, tags: map[string]etagEntry{}}
 	if cfg.Forge.AppID != 0 {
 		b, err := os.ReadFile(cfg.Forge.KeyFile)
 		if err != nil {
@@ -134,6 +201,9 @@ func (g *GH) Token(ctx context.Context) (string, error) {
 
 // Do performs one request. GETs go through the ETag cache. out may be nil.
 func (g *GH) Do(ctx context.Context, method, path string, in, out any) error {
+	if g.paused() {
+		return errQuota
+	}
 	tok, err := g.Token(ctx)
 	if err != nil {
 		return err
@@ -166,6 +236,7 @@ func (g *GH) Do(ctx context.Context, method, path string, in, out any) error {
 		return err
 	}
 	defer resp.Body.Close()
+	g.account(resp)
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return err

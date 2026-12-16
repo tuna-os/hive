@@ -143,3 +143,12 @@ func TestCodexBackendCommandAndParse(t *testing.T) {
 		t.Fatalf("Parse silent failure = %+v", out)
 	}
 }
+
+func TestClaudeParseCacheAndCost(t *testing.T) {
+	out := `{"type":"result","subtype":"success","result":"{\"ok\":true}","num_turns":3,"total_cost_usd":0.0421,` +
+		`"usage":{"input_tokens":12,"output_tokens":340,"cache_read_input_tokens":51200,"cache_creation_input_tokens":8000}}`
+	o := claudeBackend{}.Parse(Spec{}, sandbox.Result{Stdout: out}, nil)
+	if o.Usage.CacheReadTokens != 51200 || o.Usage.CacheCreationTokens != 8000 || o.Usage.CostUSD != 0.0421 || o.Usage.InputTokens != 12 {
+		t.Fatalf("usage %+v", o.Usage)
+	}
+}

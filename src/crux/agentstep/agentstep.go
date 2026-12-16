@@ -241,6 +241,9 @@ func execute(ctx context.Context, host Host, store Store, step api.Step, p plan)
 		a, outcome := runAttempt(ctx, host, store, step, p, n, prompt)
 		step.Usage.InputTokens += outcome.Usage.InputTokens
 		step.Usage.OutputTokens += outcome.Usage.OutputTokens
+		step.Usage.CacheReadTokens += outcome.Usage.CacheReadTokens
+		step.Usage.CacheCreationTokens += outcome.Usage.CacheCreationTokens
+		step.Usage.CostUSD += outcome.Usage.CostUSD
 		if outcome.Status != "" {
 			a.Status, a.Reason = outcome.Status, outcome.Reason
 			_ = store.AppendTranscript(step.N, a)

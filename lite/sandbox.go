@@ -44,6 +44,7 @@ type StepResult struct {
 	Answer json.RawMessage // schema-valid answer (status succeeded)
 	Out    string          // transcript tail, scrubbed by crux
 	Cost   float64
+	Usage  api.StepUsage
 	Idle   bool // killed by the idle watchdog
 	Err    error
 }
@@ -114,7 +115,7 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 		// host vars podman itself needs; crux gives them to the podman
 		// process only, never to the container
 		EnvAllowlist: podmanHostEnv,
-		Launcher: l, Timeout: s.cfg.runTimeout(),
+		Launcher:     l, Timeout: s.cfg.runTimeout(),
 	}
 	req := api.StepRequest{
 		Prompt: prompt, Backend: a.Backend, Model: a.Model, Command: a.Cmd,
@@ -122,7 +123,16 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	}
 	step, err := agentstep.Run(ctx, host, req)
 	res := StepResult{Status: step.Status, Answer: step.Answer, Out: transcriptTail(runDir, step), Idle: l.idleKill.Load()}
-	res.Cost = float64(step.Usage.InputTokens)/1e6*a.PriceInMTok + float64(step.Usage.OutputTokens)/1e6*a.PriceOutMTk
+	res.Usage = step.Usage
+	// Prefer the backend's own cost figure (claude reports it, cache
+	// included); else estimate from the price table, cache reads at 10%
+	// and cache writes at 125% of the input price.
+	res.Cost = step.Usage.CostUSD
+	if res.Cost == 0 {
+		u := step.Usage
+		res.Cost = (float64(u.InputTokens)+0.1*float64(u.CacheReadTokens)+1.25*float64(u.CacheCreationTokens))/1e6*a.PriceInMTok +
+			float64(u.OutputTokens)/1e6*a.PriceOutMTk
+	}
 	switch {
 	case err != nil && step.Status == "":
 		res.Err = err

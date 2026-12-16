@@ -181,14 +181,17 @@ func (claudeBackend) Command(spec Spec) ([]string, error) {
 
 // claudeResult is the subset of the -p JSON result crux reads.
 type claudeResult struct {
-	Type     string `json:"type"`
-	Subtype  string `json:"subtype"`
-	IsError  bool   `json:"is_error"`
-	Result   string `json:"result"`
-	NumTurns int    `json:"num_turns"`
+	Type     string  `json:"type"`
+	Subtype  string  `json:"subtype"`
+	IsError  bool    `json:"is_error"`
+	Result   string  `json:"result"`
+	NumTurns int     `json:"num_turns"`
+	CostUSD  float64 `json:"total_cost_usd"`
 	Usage    struct {
-		InputTokens  int64 `json:"input_tokens"`
-		OutputTokens int64 `json:"output_tokens"`
+		InputTokens              int64 `json:"input_tokens"`
+		OutputTokens             int64 `json:"output_tokens"`
+		CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
 	} `json:"usage"`
 	PermissionDenials []struct {
 		ToolName string `json:"tool_name"`
@@ -203,6 +206,8 @@ func (claudeBackend) Parse(_ Spec, res sandbox.Result, _ func(string) ([]byte, e
 	}
 	out := Outcome{Turns: r.NumTurns}
 	out.Usage.InputTokens, out.Usage.OutputTokens = r.Usage.InputTokens, r.Usage.OutputTokens
+	out.Usage.CacheReadTokens, out.Usage.CacheCreationTokens = r.Usage.CacheReadInputTokens, r.Usage.CacheCreationInputTokens
+	out.Usage.CostUSD = r.CostUSD
 	switch {
 	case len(r.PermissionDenials) > 0:
 		names := make([]string, len(r.PermissionDenials))

@@ -169,6 +169,7 @@ type statusView struct {
 	Jobs       []Job             `json:"jobs"`
 	Beads      []*Bead           `json:"beads"`
 	Runs       []Run             `json:"runs"`
+	API        APIStats          `json:"github_api"`
 }
 
 func (a *app) status() statusView {
@@ -185,6 +186,7 @@ func (a *app) status() statusView {
 		}
 		a.gov.mu.Unlock()
 		v.Jobs = a.gov.Jobs()
+		v.API = a.gh.APIStats()
 		for n := range a.roles.Cooling() {
 			v.Cooling = append(v.Cooling, n)
 		}
@@ -221,6 +223,11 @@ func printStatus(v statusView) {
 		v.Mode, v.Engine, ago(v.LastTick), v.TickMS, v.SpendToday, v.Budget)
 	for r, l := range v.Load {
 		fmt.Printf("  %s: %s\n", r, l)
+	}
+	if v.API.Requests > 0 {
+		hrs := time.Since(v.API.Since).Hours()
+		fmt.Printf("github api: %d requests (%.0f/h), %d were free 304s, %d rate-limited, %d skipped; quota %d/%d\n",
+			v.API.Requests, float64(v.API.Requests)/max(hrs, 1.0/60), v.API.NotModified, v.API.Limited, v.API.Skipped, v.API.Remaining, v.API.Limit)
 	}
 	if v.TickErr != "" {
 		fmt.Println("tick error:", v.TickErr)

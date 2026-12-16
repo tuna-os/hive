@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -70,15 +71,41 @@ type candidate struct {
 
 func (g *Governor) Tick(ctx context.Context) {
 	start := time.Now()
+	// Repos are polled in parallel (8 at a time); results are merged in
+	// config order so selection stays deterministic.
+	type result struct {
+		c   []candidate
+		err error
+	}
+	results := make([]result, len(g.cfg.Forge.Repos))
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i, repo := range g.cfg.Forge.Repos {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			c, err := g.reconcile(ctx, repo)
+			results[i] = result{c, err}
+		}()
+	}
+	wg.Wait()
 	var cands []candidate
 	var errs []string
-	for _, repo := range g.cfg.Forge.Repos {
-		c, err := g.reconcile(ctx, repo)
-		if err != nil {
-			log.Printf("%s: %v", repo, err)
-			errs = append(errs, repo+": "+err.Error())
+	quota := false
+	for i, r := range results {
+		switch {
+		case errors.Is(r.err, errQuota):
+			quota = true
+		case r.err != nil:
+			log.Printf("%s: %v", g.cfg.Forge.Repos[i], r.err)
+			errs = append(errs, g.cfg.Forge.Repos[i]+": "+r.err.Error())
 		}
-		cands = append(cands, c...)
+		cands = append(cands, r.c...)
+	}
+	if quota {
+		errs = append([]string{"github quota exhausted (shared App installation); waiting for reset"}, errs...)
 	}
 	// Feedback on open PRs first: it unblocks work already in review.
 	order := map[string]int{"fix": 0, "reviewer": 1, "worker": 2}

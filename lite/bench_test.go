@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ type benchCase struct {
 	RefHours float64  `json:"ref_hours"`
 	RefCmts  int      `json:"ref_commits"`
 	Mirror   string   `json:"mirror"`
+	RefHead  string   `json:"ref_head"` // the merged PR's head sha: must be absent
 }
 
 type benchResult struct {
@@ -58,6 +60,8 @@ type benchResult struct {
 	RefHours    float64  `json:"ref_hours"`
 	RefCommits  int      `json:"ref_commits"`
 	ForgeWrites int      `json:"forge_writes"`
+	Tokens      int64    `json:"tokens_total"` // in + out + cache read + cache write
+	TokensOut   int64    `json:"tokens_out"`
 }
 
 func TestBenchReplay(t *testing.T) {
@@ -96,16 +100,28 @@ func TestBenchReplay(t *testing.T) {
 	}
 }
 
-
 func runBenchCase(t *testing.T, c benchCase, model string) benchResult {
 	res := benchResult{Repo: c.Repo, Issue: c.Issue, RefPR: c.RefPR, Model: model, RefFiles: c.RefFiles,
 		RefAdd: c.RefAdd, RefDel: c.RefDel, RefHours: c.RefHours, RefCommits: c.RefCmts}
 	r := newRig(t, "auto-merge")
 	// Point the rig's remote o/r at the real repo, reset to the base commit.
+	// Only the base commit's history may exist in the replay remote: a full
+	// clone would carry the merged fix on other refs (and as loose objects),
+	// and an agent can find it with git log --all.
 	_ = os.RemoveAll(r.remote)
-	sh(t, filepath.Dir(r.remote), "git", "clone", "-q", "--bare", "--no-tags", c.Mirror, r.remote)
-	sh(t, r.remote, "git", "update-ref", "refs/heads/main", c.BaseSHA)
+	sh(t, c.Mirror, "git", "update-ref", "refs/heads/hive-lite-bench-base", c.BaseSHA)
+	sh(t, filepath.Dir(r.remote), "git", "clone", "-q", "--bare", "--no-local", "--no-tags", "--single-branch",
+		"--branch", "hive-lite-bench-base", "file://"+c.Mirror, r.remote)
+	sh(t, r.remote, "git", "branch", "-m", "hive-lite-bench-base", "main")
 	sh(t, r.remote, "git", "symbolic-ref", "HEAD", "refs/heads/main")
+	if refs := strings.Fields(sh(t, r.remote, "git", "for-each-ref", "--format=%(refname)")); len(refs) != 1 {
+		t.Fatalf("replay remote leaks refs: %v", refs)
+	}
+	if c.RefHead != "" {
+		if err := exec.Command("git", "-C", r.remote, "cat-file", "-e", c.RefHead).Run(); err == nil {
+			t.Fatalf("replay remote contains the reference PR head %s", c.RefHead)
+		}
+	}
 	r.realClaude(t)
 	r.a.cfg.Agents["claude"].Model = model
 	r.a.cfg.Agents["claude"].PriceInMTok, r.a.cfg.Agents["claude"].PriceOutMTk = 3, 15
@@ -126,6 +142,7 @@ func runBenchCase(t *testing.T, c benchCase, model string) benchResult {
 		res.Error = b.LastError
 		res.TotalSec = res.WorkerSec
 		res.CostUSD = spend(r)
+		res.Tokens, res.TokensOut = tokens(r)
 		return res
 	}
 	r.fk.syncHeads(t, r.remote, "success")
@@ -148,7 +165,14 @@ func runBenchCase(t *testing.T, c benchCase, model string) benchResult {
 	}
 	res.FileJaccard = jaccard(res.Files, c.RefFiles)
 	res.ForgeWrites = len(r.fk.writes)
+	res.Tokens, res.TokensOut = tokens(r)
 	return res
+}
+
+func tokens(r *rig) (total, out int64) {
+	_ = r.a.store.db.QueryRow(`SELECT COALESCE(SUM(tokens_in+tokens_out+tokens_cache_read+tokens_cache_write),0),
+		COALESCE(SUM(tokens_out),0) FROM runs`).Scan(&total, &out)
+	return
 }
 
 func spend(r *rig) float64 {

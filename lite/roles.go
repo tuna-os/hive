@@ -133,6 +133,8 @@ func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, p
 	}
 	res := r.sb.Run(ctx, run.ID, b.Repo, a, dir, prompt, schema, retries)
 	run.Cost, run.Status = res.Cost, res.Status
+	run.TokIn, run.TokOut = res.Usage.InputTokens, res.Usage.OutputTokens
+	run.TokCacheR, run.TokCacheW = res.Usage.CacheReadTokens, res.Usage.CacheCreationTokens
 	if res.Err != nil {
 		run.Exit, run.Detail = 1, res.Err.Error()+" | "+tail(res.Out, 1200)
 		if quotaRE.MatchString(tail(res.Out, 4000)) {

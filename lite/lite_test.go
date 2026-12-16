@@ -620,3 +620,27 @@ func TestRealClaudePodman(t *testing.T) {
 	}
 	t.Logf("PR %q: %s", pr.Title, sh(t, r.remote, "git", "show", "hive-lite/1:CONTRIBUTING.md"))
 }
+
+func TestQuotaGuardStopsCalling(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+		http.Error(w, `{"message":"API rate limit exceeded"}`, 403)
+	}))
+	defer srv.Close()
+	t.Setenv("T", "x")
+	cfg := &Config{}
+	cfg.Forge.BaseURL, cfg.Forge.TokenEnv = srv.URL, "T"
+	gh, _ := newGH(cfg)
+	_ = gh.Do(context.Background(), "GET", "/x", nil, nil)
+	for i := 0; i < 5; i++ {
+		if err := gh.Do(context.Background(), "GET", "/x", nil, nil); err != errQuota {
+			t.Fatalf("want errQuota, got %v", err)
+		}
+	}
+	if s := gh.APIStats(); hits != 1 || s.Limited != 1 || s.Skipped != 5 {
+		t.Fatalf("hits=%d stats=%+v", hits, s)
+	}
+}
