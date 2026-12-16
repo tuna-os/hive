@@ -16,6 +16,22 @@ import (
 	"github.com/hivecommons/hive/crux/taskmcp"
 )
 
+// gooseMinimalBootstrapPrompt is the first instruction goose is launched with
+// when there is no bootstrap prompt.
+const gooseMinimalBootstrapPrompt = "You are an AI agent. Wait for instructions from the supervisor."
+
+// gooseMinimalTextArg returns the --text argument of a goose launch that has
+// no bootstrap prompt. goose reads promptFile only when the write succeeded;
+// otherwise the prompt is passed inline (goose needs --text to stay
+// interactive).
+func gooseMinimalTextArg(promptFile string, writeErr error, logger *slog.Logger, name string) string {
+	if writeErr != nil {
+		logger.Warn("failed to write minimal bootstrap prompt; passing it on the command line", "name", name, "error", writeErr)
+		return " --text " + shellQuote(gooseMinimalBootstrapPrompt)
+	}
+	return fmt.Sprintf(" --text \"$(cat %s)\"", promptFile)
+}
+
 func (m *Manager) launchInTmux(ctx context.Context, agent *AgentProcess) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -265,10 +281,7 @@ func (m *Manager) launchInTmux(ctx context.Context, agent *AgentProcess) error {
 	// visible to tmux capture-pane (--instructions - uses hidden TUI).
 	if backend == "goose" && bootstrapPrompt == "" {
 		minimalPrompt := filepath.Join(agentStateDir, fmt.Sprintf(".hive-bootstrap-%s.txt", agent.Name))
-		if err := writeAgentStateFile(minimalPrompt, []byte("You are an AI agent. Wait for instructions from the supervisor.")); err != nil {
-			m.logger.Warn("failed to write minimal bootstrap prompt", "name", agent.Name, "error", err)
-		}
-		launchCmd += fmt.Sprintf(" --text \"$(cat %s)\"", minimalPrompt)
+		launchCmd += gooseMinimalTextArg(minimalPrompt, writeAgentStateFile(minimalPrompt, []byte(gooseMinimalBootstrapPrompt)), m.logger, agent.Name)
 	}
 
 	// A surviving pane is reused only when its shape matches this launch:

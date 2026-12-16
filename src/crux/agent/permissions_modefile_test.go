@@ -114,3 +114,18 @@ func TestFixModeFilesSkipsNonRegular(t *testing.T) {
 		t.Errorf("planted dir mode = %v, want 0700 untouched", got)
 	}
 }
+
+// TestFixModeFilesDoesNotWaitOnFIFO: a FIFO matching the glob does not block
+// the scan.
+func TestFixModeFilesDoesNotWaitOnFIFO(t *testing.T) {
+	dir := t.TempDir()
+	mkStateFIFO(t, dir, ".hive-mode-fifo")
+	readable := mkModeFile(t, dir, "quality", modeFileStartMode)
+	withModeFileGlob(t, filepath.Join(dir, ".hive-mode-*"))
+
+	within(t, "fixModeFiles", func() { fixModeFiles(quietLogger()) })
+
+	if got := statMode(t, readable); got&modeFileReadBits != modeFileReadBits {
+		t.Errorf("mode = %v: the file after the FIFO was not repaired", got)
+	}
+}
