@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -74,5 +75,15 @@ func TestOmpHomeWithoutSignInIsNotAWarning(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "level=WARN") {
 		t.Fatalf("discoverOmpModels must not emit any WARN for a HOME without a sign-in: %s", buf.String())
+	}
+}
+
+func TestOmpModelsArgsDisableExtensions(t *testing.T) {
+	args := ompModelsArgs()
+	if len(args) == 0 || args[0] != ompModelsSubcommand {
+		t.Fatalf("args = %v, want %q first", args, ompModelsSubcommand)
+	}
+	if !slices.Contains(args, ompModelsJSONFlag) || !slices.Contains(args, "--no-extensions") {
+		t.Fatalf("args = %v, want %s and --no-extensions", args, ompModelsJSONFlag)
 	}
 }
