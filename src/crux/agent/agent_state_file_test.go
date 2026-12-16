@@ -140,14 +140,14 @@ func TestWriteAgentStateFileChmodsViaDescriptor(t *testing.T) {
 	if !ok {
 		t.Fatal("runtime.Caller failed")
 	}
-	body, err := os.ReadFile(filepath.Join(filepath.Dir(file), "manager_homes.go"))
+	body, err := os.ReadFile(filepath.Join(filepath.Dir(file), "agent_state_file.go"))
 	if err != nil {
-		t.Fatalf("read manager.go: %v", err)
+		t.Fatalf("read agent_state_file.go: %v", err)
 	}
 	text := string(body)
 	start := strings.Index(text, "func writeAgentStateFile(")
 	if start < 0 {
-		t.Fatal("writeAgentStateFile not found in manager.go")
+		t.Fatal("writeAgentStateFile not found in agent_state_file.go")
 	}
 	end := strings.Index(text[start:], "\n}\n")
 	if end < 0 {
