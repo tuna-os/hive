@@ -19,7 +19,10 @@ StandardOutput=append:%h/.local/state/hive-lite/%i.log
 StandardError=append:%h/.local/state/hive-lite/%i.log
 Restart=on-failure
 RestartSec=10
-MemoryMax=512M
+# the daemon is ~50 MB; git clones and fetches of large repos (page cache,
+# index-pack) are what need headroom. MemoryHigh reclaims cache first.
+MemoryHigh=1G
+MemoryMax=4G
 
 [Install]
 WantedBy=default.target

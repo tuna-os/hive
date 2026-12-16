@@ -87,7 +87,9 @@ func TestClaudeBackendCommandAndParse(t *testing.T) {
 		{`{"type":"result","subtype":"error_during_execution","is_error":true}`, api.StepBackendError, ""},
 		{`garbage`, api.StepBackendError, ""},
 	} {
-		out := Backends["claude"].Parse(Spec{}, sandbox.Result{Stdout: tc.stdout}, nil)
+		// allowlist mode, where a denial is a breach (bypass mode:
+		// TestClaudeBypassDenialIsNotABreach)
+		out := Backends["claude"].Parse(Spec{Tools: []string{"Read"}}, sandbox.Result{Stdout: tc.stdout}, nil)
 		if out.Status != tc.status || string(out.Answer) != tc.answer {
 			t.Errorf("Parse(%s) = %+v", tc.stdout, out)
 		}
@@ -150,5 +152,16 @@ func TestClaudeParseCacheAndCost(t *testing.T) {
 	o := claudeBackend{}.Parse(Spec{}, sandbox.Result{Stdout: out}, nil)
 	if o.Usage.CacheReadTokens != 51200 || o.Usage.CacheCreationTokens != 8000 || o.Usage.CostUSD != 0.0421 || o.Usage.InputTokens != 12 {
 		t.Fatalf("usage %+v", o.Usage)
+	}
+}
+
+func TestClaudeBypassDenialIsNotABreach(t *testing.T) {
+	out := `{"type":"result","subtype":"success","result":"{\"ok\":true}","num_turns":6,` +
+		`"permission_denials":[{"tool_name":"Bash","tool_input":{"command":"rm -rf /nonexistent"}}]}`
+	if o := (claudeBackend{}).Parse(Spec{}, sandbox.Result{Stdout: out}, nil); o.Status != "" || string(o.Answer) != `{"ok":true}` {
+		t.Fatalf("bypass mode: %+v", o)
+	}
+	if o := (claudeBackend{}).Parse(Spec{Tools: []string{"Read"}}, sandbox.Result{Stdout: out}, nil); o.Status != api.StepToolDenied {
+		t.Fatalf("allowlist mode: %+v", o)
 	}
 }

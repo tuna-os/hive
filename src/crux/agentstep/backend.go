@@ -198,7 +198,7 @@ type claudeResult struct {
 	} `json:"permission_denials"`
 }
 
-func (claudeBackend) Parse(_ Spec, res sandbox.Result, _ func(string) ([]byte, error)) Outcome {
+func (claudeBackend) Parse(spec Spec, res sandbox.Result, _ func(string) ([]byte, error)) Outcome {
 	raw := extractJSON(res.Stdout)
 	var r claudeResult
 	if raw == nil || json.Unmarshal(raw, &r) != nil || r.Type != "result" {
@@ -209,7 +209,11 @@ func (claudeBackend) Parse(_ Spec, res sandbox.Result, _ func(string) ([]byte, e
 	out.Usage.CacheReadTokens, out.Usage.CacheCreationTokens = r.Usage.CacheReadInputTokens, r.Usage.CacheCreationInputTokens
 	out.Usage.CostUSD = r.CostUSD
 	switch {
-	case len(r.PermissionDenials) > 0:
+	// With no allowlist claude runs with --dangerously-skip-permissions, and a
+	// denial is claude's own built-in guard refusing one command (seen: a
+	// probe like "rm -rf /nonexistent"): the agent carries on, so the step is
+	// judged on its answer, not failed. Only an allowlist makes it a breach.
+	case len(r.PermissionDenials) > 0 && len(spec.Tools) > 0:
 		names := make([]string, len(r.PermissionDenials))
 		for i, d := range r.PermissionDenials {
 			names[i] = d.ToolName
