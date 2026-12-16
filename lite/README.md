@@ -110,6 +110,55 @@ Each ruling is one public comment on the issue. A person sees the item only
 after `max_decisions` rulings (default 3), or when the decider escalates;
 removing `needs-human` then resets the count.
 
+## Roadmap
+
+hive-lite's aim: lite on tokens, lite on RAM, disk and CPU, lite on options
+and features, and very fast at being an AI maintainer for a project.
+
+### Gate: prove it is a smaller, faster hive
+
+Nothing below starts until the production race against the full hive
+(2026-12-16, 12 matched issue pairs, `~/.local/share/hive-lite/race/` on
+karnataka) shows, at day 7, on the same rules for both arms:
+
+- at least as many matched issues merged, and faster;
+- no worse on quality: reverts and follow-up fixes within 7 days, CI on the
+  default branch after merge, and a blind review of every merged PR;
+- far less of everything else: tokens per merged PR, RAM, forge writes and
+  API quota.
+
+### Next: hive-lite on your own computer, set up by your agent
+
+The goal: a non-technical person gives an agent one prompt, and hive-lite
+then maintains their project for them on their own Windows, macOS or Linux
+machine.
+
+- **Agent-first, through MCP.** `hive-lite mcp` is a stdio MCP server, the
+  interface Claude Desktop, the Codex desktop app, Antigravity and Copilot
+  all speak. Its tools: set up a project, see status, say what you want
+  (becomes an issue), see what was done. The agent is the user interface;
+  there is no new app to learn.
+- **One setup prompt.** It is published with the release and is the whole
+  install guide. For example: *"Set up hive-lite to maintain my project
+  in ~/code/myapp: install it, connect it to you, and have it start on
+  login."* The agent then:
+  1. downloads the single static binary (already CGO-free: pure-Go SQLite);
+  2. runs a non-interactive `hive-lite init`;
+  3. signs in to GitHub with the device flow;
+  4. adds hive-lite to its own MCP config;
+  5. installs a login service (launchd, systemd `--user`, or Task Scheduler).
+- **The user's own subscription.** The worker, reviewer and decider run
+  through the agent CLI the user already has signed in (claude or codex), so
+  setup never handles an API key.
+- **Sandbox without podman.** Laptops rarely have podman. The `local` engine
+  (an isolated worktree with no forge credentials) becomes the default, and
+  a container is used only when one is already there.
+- **The decider is the user.** Rulings, not questions; a person hears about
+  an item only when it needs their hardware, account, money or a legal call.
+  A daily summary, rather than a notification per item, says what changed.
+- **Lite stays lite.** Defaults over options: one repo, auto-merge with
+  green CI, a budget cap. Every new knob has to earn its place.
+
 ## Compared with the full Hive (karnataka, 2026-12-16)
 
 Same host, same org, same Claude token. Hive figures are the live school and
