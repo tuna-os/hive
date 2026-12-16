@@ -1,0 +1,8 @@
+# hive-lite sandbox runner: the agent CLIs (claude, codex, pi, git, node)
+# with no entrypoint, so crux's launcher runs the step command directly.
+# Built FROM the contributor image for the PoC; a slim debian + CLIs image
+# is the follow-up (the base is 4.7 GB).
+ARG BASE=ghcr.io/hivecommons/hive-contributor:latest
+FROM ${BASE}
+ENTRYPOINT []
+CMD ["sh"]

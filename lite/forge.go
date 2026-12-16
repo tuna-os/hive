@@ -1,0 +1,247 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// Forge is the GitHub adapter (spec §3). Reads are ETag-cached polls. Every
+// write goes through write(), which records it in audit_log: hive-lite is
+// the only holder of forge credentials, so this is the write broker.
+//
+// The forge carries only what a human acts on. Inputs: the actionable and
+// hold labels people set, human reviews, CI results. Outputs: branches, PRs,
+// one posted review verdict, merges, and a needs-human label + comment when a
+// bead escalates. All other tracking stays in SQLite.
+type Forge struct {
+	gh    *GH
+	cfg   *Config
+	store *Store
+}
+
+// BranchPrefix names hive-lite's branches: hive-lite/<issue>.
+const BranchPrefix = "hive-lite/"
+
+func branchFor(issue int) string { return fmt.Sprintf("%s%d", BranchPrefix, issue) }
+
+type PRState struct {
+	PR
+	Draft  bool `json:"draft"`
+	Merged bool `json:"merged"`
+	State  string
+}
+
+func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in, out any) error {
+	if f.cfg.mode() == "advisory" && !strings.HasSuffix(path, "/comments") {
+		f.store.Audit(runID, method, path, repo, "DENY", "advisory mode: comments only")
+		return fmt.Errorf("advisory mode forbids %s %s", method, path)
+	}
+	err := f.gh.Do(ctx, method, path, in, out)
+	reason := "ok"
+	if err != nil {
+		reason = err.Error()
+	}
+	f.store.Audit(runID, method, path, repo, "ALLOW", reason)
+	return err
+}
+
+func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, error) {
+	var is []Issue
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues?state=open&per_page=100&labels=%s", repo, url.QueryEscape(f.cfg.Labels.Actionable)), nil, &is)
+	var out []Issue
+	for _, i := range is {
+		if i.PullRequest == nil {
+			out = append(out, i)
+		}
+	}
+	return out, err
+}
+
+// OpenPRs returns hive-lite's open PRs keyed by issue number.
+func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, error) {
+	var prs []PRState
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls?state=open&per_page=100", repo), nil, &prs); err != nil {
+		return nil, err
+	}
+	out := map[int]*PRState{}
+	for i := range prs {
+		p := &prs[i]
+		if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) || !strings.HasPrefix(p.Head.Ref, BranchPrefix) {
+			continue
+		}
+		var n int
+		if _, err := fmt.Sscanf(strings.TrimPrefix(p.Head.Ref, BranchPrefix), "%d", &n); err == nil && n > 0 {
+			out[n] = p
+		}
+	}
+	return out, nil
+}
+
+func (f *Forge) GetPR(ctx context.Context, repo string, n int) (*PRState, error) {
+	var p PRState
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d", repo, n), nil, &p)
+	return &p, err
+}
+
+func (f *Forge) GetIssue(ctx context.Context, repo string, n int) (*Issue, error) {
+	var is Issue
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues/%d", repo, n), nil, &is)
+	return &is, err
+}
+
+// CI is the combined state of check runs and commit statuses on a sha.
+type CI struct {
+	State  string // none | pending | success | failure
+	Failed []CheckRun
+}
+
+func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
+	var runs struct {
+		CheckRuns []CheckRun `json:"check_runs"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=100", repo, sha), nil, &runs); err != nil {
+		return CI{}, err
+	}
+	var st struct {
+		State    string `json:"state"`
+		Statuses []struct {
+			Context     string `json:"context"`
+			State       string `json:"state"`
+			Description string `json:"description"`
+			TargetURL   string `json:"target_url"`
+		} `json:"statuses"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/status", repo, sha), nil, &st); err != nil {
+		return CI{}, err
+	}
+	ci := CI{State: "none"}
+	pending := false
+	for _, c := range runs.CheckRuns {
+		switch {
+		case c.Status != "completed":
+			pending = true
+		case c.Conclusion == "failure" || c.Conclusion == "timed_out" || c.Conclusion == "cancelled":
+			ci.Failed = append(ci.Failed, c)
+		}
+	}
+	for _, s := range st.Statuses {
+		switch s.State {
+		case "pending":
+			pending = true
+		case "failure", "error":
+			c := CheckRun{Name: s.Context, Conclusion: s.State, DetailsURL: s.TargetURL}
+			c.Output.Summary = s.Description
+			ci.Failed = append(ci.Failed, c)
+		}
+	}
+	switch {
+	case len(ci.Failed) > 0 && !pending:
+		ci.State = "failure"
+	case pending:
+		ci.State = "pending"
+	case len(runs.CheckRuns)+len(st.Statuses) > 0:
+		ci.State = "success"
+	}
+	return ci, nil
+}
+
+// HumanChangesRequest returns the newest CHANGES_REQUESTED review from a
+// human writer that no later approval superseded.
+func (f *Forge) HumanChangesRequest(ctx context.Context, repo string, pr int) (*Review, error) {
+	var rs []Review
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100", repo, pr), nil, &rs); err != nil {
+		return nil, err
+	}
+	for i := len(rs) - 1; i >= 0; i-- {
+		r := rs[i]
+		if !writer(r.AuthorAssociation) || strings.HasSuffix(r.User.Login, "[bot]") {
+			continue
+		}
+		switch r.State {
+		case "CHANGES_REQUESTED":
+			return &r, nil
+		case "APPROVED", "DISMISSED":
+			return nil, nil
+		}
+	}
+	return nil, nil
+}
+
+type ReviewComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Body string `json:"body"`
+}
+
+func (f *Forge) ReviewComments(ctx context.Context, repo string, pr int, review int64) ([]ReviewComment, error) {
+	var rc []ReviewComment
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d/reviews/%d/comments", repo, pr, review), nil, &rc)
+	return rc, err
+}
+
+func (f *Forge) IssueComments(ctx context.Context, repo string, n int) ([]Comment, error) {
+	var cs []Comment
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=100", repo, n), nil, &cs)
+	return cs, err
+}
+
+// CheckLog returns the tail of an Actions job log (check run id == job id).
+func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
+	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
+		return ""
+	}
+	s, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, c.ID), 12000)
+	if err != nil {
+		return ""
+	}
+	return s
+}
+
+func (f *Forge) DefaultBranch(ctx context.Context, repo string) (string, error) {
+	var r struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	err := f.gh.Do(ctx, "GET", "/repos/"+repo, nil, &r)
+	return r.DefaultBranch, err
+}
+
+// ---- writes (audited) ----
+
+func (f *Forge) AddLabel(ctx context.Context, runID, repo string, n int, label string) error {
+	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/labels", repo, n), repo, map[string]any{"labels": []string{label}}, nil)
+}
+
+func (f *Forge) Comment(ctx context.Context, runID, repo string, n int, body string) error {
+	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/comments", repo, n), repo, map[string]string{"body": body}, nil)
+}
+
+func (f *Forge) OpenPR(ctx context.Context, runID, repo, head, base, title, body string) (*PRState, error) {
+	var p PRState
+	err := f.write(ctx, runID, "POST", "/repos/"+repo+"/pulls", repo,
+		map[string]any{"title": title, "head": head, "base": base, "body": body, "draft": false}, &p)
+	return &p, err
+}
+
+// PostReview posts a COMMENT review: a GitHub App cannot approve a PR it
+// authored, and approval is the merge gate's call, not the forge's.
+func (f *Forge) PostReview(ctx context.Context, runID, repo string, pr int, sha, body string) error {
+	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, pr), repo,
+		map[string]string{"commit_id": sha, "body": body, "event": "COMMENT"}, nil)
+}
+
+func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method string) error {
+	return f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/merge", repo, pr), repo,
+		map[string]string{"sha": sha, "merge_method": method}, nil)
+}
+
+func hasHold(cfg *Config, ls []Label) bool { return hasLabel(ls, cfg.Labels.Hold) }
+
+func since(t int64) string {
+	if t == 0 {
+		return "-"
+	}
+	return time.Since(time.Unix(t, 0)).Round(time.Second).String()
+}

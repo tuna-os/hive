@@ -1,0 +1,25 @@
+# systemd --user unit for hive-lite on karnataka (rootless: the daemon drives
+# rootless podman for its sandboxes).
+#   install -Dm755 hive-lite ~/.local/bin/hive-lite
+#   install -Dm644 hive.toml.tuna-os ~/.config/hive-lite/hive.toml
+#   install -Dm600 /dev/null ~/.config/hive-lite/env   # then add the secrets below
+#   install -Dm644 hive-lite.service ~/.config/systemd/user/hive-lite.service
+#   systemctl --user daemon-reload && systemctl --user enable --now hive-lite
+# ~/.config/hive-lite/env (0600):
+#   HIVE_LITE_GITHUB_TOKEN=...      (or App key_file in hive.toml)
+#   CLAUDE_CODE_OAUTH_TOKEN=...
+[Unit]
+Description=hive-lite deterministic AI software factory
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/hive-lite/env
+Environment=HIVE_LITE_CONFIG=%h/.config/hive-lite/hive.toml
+ExecStart=%h/.local/bin/hive-lite run
+Restart=on-failure
+RestartSec=10
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

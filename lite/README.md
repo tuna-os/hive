@@ -1,0 +1,134 @@
+# hive-lite
+
+A small, deterministic AI software factory: the Hive pattern ("code decides,
+agents work") as one Go binary. It follows the *Hive-Lite: Bare-Minimum
+Implementation Specification*; where it deviates, the reason is below.
+
+```
+issue labelled hive/actionable
+  → governor claims it (SQLite)            010 → 020
+  → worker runs in a sandbox, daemon pushes + opens PR   → 030
+  → forge CI runs
+  → independent reviewer runs on the head  (verdict in SQLite)
+  → CI red / REQUEST_CHANGES → worker fix round          → 040 (max_retries → 045 needs-human)
+  → CI green + APPROVE + not draft + no hold             → 050
+  → merge gate: one merge per repo per tick              → 060
+```
+
+## Modules
+
+| Spec module | File | Notes |
+|---|---|---|
+| Forge adapter | `forge.go`, `github.go` | GitHub REST, App or PAT auth, ETag-cached polls (a 304 is free against the rate limit) |
+| Governor loop | `governor.go` | ticker + webhook kick; stage derivation, idle/busy/drain backpressure, daily budget, exponential backoff, leases |
+| Merge gate | `governor.go` (`mergeGate`) | serialized, ≤1 merge per repo per tick, checks mode, CI, verdict on the exact head sha, draft, hold |
+| State store | `store.go` | SQLite WAL: the spec's `beads` / `runs` / `audit_log`, plus internal tracking columns |
+| Sandbox launcher | `sandbox.go` | **Crux off the shelf**: `crux/agentstep` runs each step (per-CLI flags, schema-checked JSON answer with a corrective retry, output scrubbing, deadline, transcript) over `crux/sandbox.PodmanLauncher` |
+| Policy proxy | `proxy.go` | model traffic only: per-run token → real key, method/path allowlist, `audit_log`, idle-watchdog signal |
+| Roles | `roles.go` | `worker` and `reviewer`; prompts inject ≤25 bullets of `.hive/facts.md` |
+| Git broker | `workspace.go` | bare mirror per repo + fresh worktree per run; only the daemon fetches/pushes |
+
+## Security model
+
+- **Zero credentials in the sandbox.** Forge credentials never enter it: the
+  agent edits a worktree and exits; the daemon validates the change (deny
+  paths, verify command), commits and pushes. Model keys stay in the
+  daemon: claude gets a per-run token through an `apiKeyHelper` in a per-run
+  `CLAUDE_CONFIG_DIR`, and the proxy swaps in the real key. Crux additionally
+  refuses to pass any `*TOKEN*`/`*SECRET*`/known-key env name into a container.
+- **Sandbox**: rootless podman via crux — `--read-only`, `--cap-drop=all`,
+  `--security-opt=no-new-privileges`, `--userns=keep-id`, pids and memory
+  limits; writable mounts are only the worktree and the per-run config dir.
+- **Separation of powers**: the reviewer is a separate run with a clean
+  context, preferring a different agent than the author. Reviews are posted as
+  `COMMENT` (an App cannot approve its own PR); the merge gate reads the
+  verdict from SQLite, pinned to the head sha.
+- **Audit**: every proxied model call (ALLOW/DENY) and every forge write.
+  `hive-lite audit --tail 50`.
+
+## Quiet on the forge
+
+Internal tracking (stages, claims, retries, verdicts, backoff, spend) lives
+in SQLite. The forge only carries what a human acts on:
+
+- in: the labels people set (`actionable`, `hold`), human reviews, CI;
+- out: the PR (`Closes #N`), one review when the reviewer approves
+  (`post_reviews = "all"` posts every verdict), the merge, and — only when a
+  bead gives up — one `needs-human` label and one comment. Removing that
+  label is the retry signal.
+
+No claim labels, progress comments or hidden markers. A failed worker run
+touches nothing on the forge.
+
+## Autonomy modes
+
+| Mode | Forge writes | Merge |
+|---|---|---|
+| `advisory` | comments only (the proposed diff, on the issue); everything else is DENY in `audit_log` | never |
+| `pr-hold` (default) | branches, PRs, reviews; the PR gets the hold label | after a human removes the hold label |
+| `auto-merge` | same, no hold | CI green + reviewer APPROVE |
+
+## CLI
+
+```
+hive-lite init                 # hive.toml + .hive/facts.md templates
+hive-lite run                  # control loop, proxy, status page
+hive-lite status               # mode, load, spend, beads (from the daemon, else the DB)
+hive-lite hold|release o/r#N   # the hold label
+hive-lite audit --tail 50
+```
+
+## Measured (karnataka, 2026-12-16)
+
+| Spec target | Bound | Measured |
+|---|---|---|
+| binary | 20 MB | 19.9 MiB stripped (crux + SQLite + TOML linked in) |
+| code | 5,000 LOC | 3,034 (non-test) |
+| sandbox cold start | 1.5 s | 0.25–0.29 s warm; ~26 s on the first keep-id start of a new image |
+| control tick | 500 ms | 1–10 ms excluding forge round trips |
+| end to end | — | issue → PR → reviewer APPROVE in 23 s (claude-haiku, local engine); 40 s in podman incl. first start |
+
+## Deviations from the spec, and why
+
+- **Multiple repos per daemon** (`forge.repos`), not one: tuna-os has many.
+- **Forge writes are brokered after the run, not proxied during it.** The
+  sandbox never talks to the forge at all, which is stricter than a git
+  proxy and needs no receive-pack parsing.
+- **Network**: pasta maps only host loopback to `169.254.1.2` for the proxy,
+  but pasta does not filter other egress. The sandbox holds no credentials, so
+  egress is an exfiltration path for repository content only. Follow-up: an
+  `--internal` podman network with a dual-homed proxy.
+- **Idle watchdog** uses model traffic seen by the proxy (5 s poll), not
+  stdout: `claude -p --output-format json` prints nothing until it finishes.
+- **Agents**: one table per agent and `[roles]` fallback lists, rather than
+  `[agents.worker]`/`[agents.reviewer]`; a quota error cools an agent for 30 min.
+- **Forgejo** is not implemented yet.
+- **Runner image** is `FROM hive-contributor` with an empty entrypoint
+  (`deploy/Containerfile.runner`, 4.7 GB). A slim image is a follow-up.
+
+## Crux gotcha
+
+`crux/sandbox.PodmanLauncher` passes env to podman **by name** (`--env K`),
+so podman itself runs with the step's env. Never put `PATH`, `HOME`, `XDG_*`
+or `TMPDIR` in a step's env; host variables podman needs go in
+`agentstep.Host.EnvAllowlist`, which reaches the podman process but not the
+container.
+
+## Tests
+
+```
+GOWORK=off go test -race ./...                                  # fake forge, local git remote
+LITE_REAL_CLAUDE=1 CLAUDE_CODE_OAUTH_TOKEN=... go test -run RealClaudeThroughProxy
+LITE_REAL_PODMAN_IMAGE=localhost/hive-lite-runner:poc CLAUDE_CODE_OAUTH_TOKEN=... go test -run RealClaudePodman
+```
+
+The suite asserts the exact list of forge writes on the happy path (one PR,
+one review, one merge) so status spam cannot creep back in.
+
+## Deploy (karnataka, rootless)
+
+See `deploy/hive-lite.service` and `deploy/hive.toml.tuna-os`. It runs as a
+`systemd --user` service beside the `hives` stack and shares nothing with
+it: its own labels (`hive-lite/*`), ports `127.0.0.1:3107` (status) and
+`:3108` (proxy), and state in `~/.local/share/hive-lite/hive.db`. It does
+not follow the hives' bihar/karnataka failover lease.

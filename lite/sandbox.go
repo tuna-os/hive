@@ -1,0 +1,291 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/hivecommons/hive/crux/agentstep"
+	"github.com/hivecommons/hive/crux/api"
+	"github.com/hivecommons/hive/crux/sandbox"
+)
+
+// Sandbox runs one agent step (spec §5.1, §7.3, §7.5) through Crux's
+// agentstep service, off the shelf: crux owns the per-CLI flags, the prompt
+// file, result parsing, the schema-checked answer with a corrective retry,
+// output scrubbing, the wall-clock deadline and the transcript. With engine
+// podman the launcher is crux's PodmanLauncher (--cap-drop=all,
+// no-new-privileges, keep-id userns, pids limit, credential env names never
+// passed) with a read-only rootfs and the worktree as the only writable
+// mount besides a per-run HOME. hive-lite adds the proxy grant and the idle
+// watchdog.
+type Sandbox struct {
+	cfg   *Config
+	proxy *Proxy
+}
+
+const sandboxHome = "/home/lite"
+
+var podmanHostEnv = []string{"PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS", "CONTAINER_HOST", "CONTAINERS_CONF", "CONTAINERS_STORAGE_CONF"}
+
+type StepResult struct {
+	Status string          // crux step status
+	Answer json.RawMessage // schema-valid answer (status succeeded)
+	Out    string          // transcript tail, scrubbed by crux
+	Cost   float64
+	Idle   bool // killed by the idle watchdog
+	Err    error
+}
+
+func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage) StepResult {
+	home := filepath.Join(s.cfg.DataDir, "homes", runID)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
+		return StepResult{Err: err}
+	}
+	defer os.RemoveAll(home)
+	runDir := filepath.Join(s.cfg.DataDir, "runs", runID)
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return StepResult{Err: err}
+	}
+
+	homeIn := home
+	if s.cfg.Sandbox.Engine == "podman" {
+		homeIn = sandboxHome
+	}
+	env := map[string]string{
+		"HOME": homeIn, "LANG": "C.UTF-8", "TERM": "dumb", "CI": "1", "GIT_TERMINAL_PROMPT": "0",
+		"PATH": os.Getenv("PATH"),
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+		"DISABLE_AUTOUPDATER":                      "1",
+		// the worktree's objects belong to the daemon; let the agent read them
+		"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
+	}
+	if s.cfg.Sandbox.Engine == "podman" {
+		// crux hands env to podman by name (--env K), so podman itself runs
+		// with these values: anything podman reads (PATH, HOME, XDG_*,
+		// TMPDIR, CONTAINERS_*) must not be set here. The agent finds its
+		// per-run config through CLAUDE_CONFIG_DIR instead.
+		for _, k := range []string{"PATH", "HOME", "TMPDIR"} {
+			delete(env, k)
+		}
+	}
+	for k, v := range a.Env {
+		env[k] = v
+	}
+	var g *grant
+	if a.Provider != "" {
+		prov := s.cfg.Providers[a.Provider]
+		tok, gr, revoke := s.proxy.Grant(runID, repo, prov)
+		defer revoke()
+		g = gr
+		if err := s.credentials(a, prov, home, tok, env); err != nil {
+			return StepResult{Err: err}
+		}
+	}
+	if err := s.own(home); err != nil {
+		return StepResult{Err: err}
+	}
+	// crux writes the prompt under <workspace>/.crux; it must be readable by
+	// the agent and must never be committed.
+	if err := os.MkdirAll(filepath.Join(dir, ".crux", "steps"), 0o755); err != nil {
+		return StepResult{Err: err}
+	}
+	_ = s.own(filepath.Join(dir, ".crux"))
+	defer os.RemoveAll(filepath.Join(dir, ".crux"))
+
+	l := &watchLauncher{s: s, g: g, home: home}
+	host := agentstep.Host{
+		Run: runID, RunDir: runDir, Workspace: dir, Env: env,
+		Image: s.cfg.Sandbox.Image, Network: s.cfg.Sandbox.Network,
+		// host vars podman itself needs; crux gives them to the podman
+		// process only, never to the container
+		EnvAllowlist: podmanHostEnv,
+		Launcher: l, Timeout: s.cfg.runTimeout(),
+	}
+	req := api.StepRequest{
+		Prompt: prompt, Backend: a.Backend, Model: a.Model, Command: a.Cmd,
+		OutputSchema: schema, RetryOnMismatch: 1,
+	}
+	step, err := agentstep.Run(ctx, host, req)
+	res := StepResult{Status: step.Status, Answer: step.Answer, Out: transcriptTail(runDir, step), Idle: l.idleKill.Load()}
+	res.Cost = float64(step.Usage.InputTokens)/1e6*a.PriceInMTok + float64(step.Usage.OutputTokens)/1e6*a.PriceOutMTk
+	switch {
+	case err != nil && step.Status == "":
+		res.Err = err
+	case res.Idle:
+		res.Err = fmt.Errorf("watchdog: no model traffic for %ds", s.cfg.Governor.IdleTimeoutSec)
+	case step.Status == api.StepSucceeded || step.Status == api.StepSchemaMismatch:
+	default:
+		res.Err = fmt.Errorf("%s: %s", step.Status, step.Reason)
+	}
+	return res
+}
+
+// credentials wires a run token into the agent. claude reads it through an
+// apiKeyHelper in the per-run HOME (crux never passes *TOKEN*/*KEY* env names
+// into a container, and that is the point). Other backends get the base URL
+// through the env names their provider expects.
+func (s *Sandbox) credentials(a *Agent, prov *Provider, home, tok string, env map[string]string) error {
+	base := s.proxy.BaseURL(prov)
+	switch a.Backend {
+	case "claude":
+		env["ANTHROPIC_BASE_URL"] = base
+		inside := filepath.Join(home, ".claude")
+		if s.cfg.Sandbox.Engine == "podman" {
+			inside = sandboxHome + "/.claude"
+		}
+		env["CLAUDE_CONFIG_DIR"] = inside
+		settings := map[string]any{"apiKeyHelper": "echo " + tok}
+		b, _ := json.Marshal(settings)
+		if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), b, 0o600); err != nil {
+			return err
+		}
+		// skip first-run onboarding (both the legacy and config-dir locations)
+		ob := []byte(`{"hasCompletedOnboarding":true}`)
+		_ = os.WriteFile(filepath.Join(home, ".claude.json"), ob, 0o600)
+		return os.WriteFile(filepath.Join(home, ".claude", ".claude.json"), ob, 0o600)
+	case "codex":
+		env["OPENAI_BASE_URL"] = base + "/v1"
+		return os.WriteFile(filepath.Join(home, "hive-lite-token"), []byte(tok), 0o600)
+	default:
+		env["HIVE_LITE_BASE_URL"] = base
+		return os.WriteFile(filepath.Join(home, "hive-lite-token"), []byte(tok), 0o600)
+	}
+}
+
+// own hands a path to the local-engine agent uid (podman keep-id needs nothing).
+func (s *Sandbox) own(path string) error {
+	if s.cfg.Sandbox.Engine != "local" || s.cfg.Sandbox.UID == 0 {
+		return nil
+	}
+	return filepath.WalkDir(path, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		return os.Lchown(p, int(s.cfg.Sandbox.UID), int(s.cfg.Sandbox.GID))
+	})
+}
+
+// watchLauncher adapts crux's launch to the configured engine and runs the
+// idle watchdog: polled every 5s, it kills a run whose model traffic (seen
+// by the proxy) has been silent for idle_timeout_sec.
+type watchLauncher struct {
+	s        *Sandbox
+	g        *grant
+	home     string
+	idleKill atomic.Bool
+}
+
+func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if idle := time.Duration(l.s.cfg.Governor.IdleTimeoutSec) * time.Second; l.g != nil && idle > 0 {
+		go func() {
+			t := time.NewTicker(5 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if l.g.idle() > idle {
+						l.idleKill.Store(true)
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
+	if l.s.cfg.Sandbox.Engine == "podman" {
+		spec.ReadOnly = true
+		spec.MemoryLimit = l.s.cfg.Sandbox.MemoryMB << 20
+		spec.CPUs = l.s.cfg.Sandbox.CPUs
+		if l.home != "" {
+			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: l.home, Target: sandboxHome})
+		}
+		return sandbox.PodmanLauncher{Binary: "podman"}.Run(ctx, spec)
+	}
+	return l.local(ctx, spec)
+}
+
+func (l *watchLauncher) local(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
+	cmd := exec.CommandContext(ctx, spec.Command[0], spec.Command[1:]...)
+	cmd.Dir = spec.Workspace
+	for k, v := range spec.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	var so, se bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &so, &se
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if u := l.s.cfg.Sandbox.UID; u != 0 {
+		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: u, Gid: l.s.cfg.Sandbox.GID}
+	}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 10 * time.Second
+	if spec.OnStarted != nil {
+		spec.OnStarted()
+	}
+	err := cmd.Run()
+	res := sandbox.Result{Stdout: so.String(), Stderr: se.String(), ExitCode: -1}
+	if cmd.ProcessState != nil {
+		res.ExitCode = cmd.ProcessState.ExitCode()
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ctx.Err() == nil {
+		err = nil // a non-zero exit is the backend's outcome, not a launch failure
+	}
+	return res, err
+}
+
+func transcriptTail(runDir string, step api.Step) string {
+	if step.TranscriptPath == "" {
+		return step.Reason
+	}
+	b, err := os.ReadFile(filepath.Join(runDir, filepath.FromSlash(step.TranscriptPath)))
+	if err != nil {
+		return step.Reason
+	}
+	return tail(string(b), 8000)
+}
+
+// pruneRuns drops run transcripts older than a week.
+func pruneRuns(dataDir string) {
+	dir := filepath.Join(dataDir, "runs")
+	es, _ := os.ReadDir(dir)
+	for _, e := range es {
+		if fi, err := e.Info(); err == nil && time.Since(fi.ModTime()) > 7*24*time.Hour {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+// facts reads .hive/facts.md from the worktree: at most max_items bullets,
+// injected verbatim (spec §8).
+func facts(cfg *Config, dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, cfg.Facts.Path))
+	if err != nil {
+		return ""
+	}
+	var out []string
+	for _, ln := range strings.Split(string(b), "\n") {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") {
+			out = append(out, t)
+			if len(out) == cfg.Facts.MaxItems {
+				break
+			}
+		}
+	}
+	return strings.Join(out, "\n")
+}

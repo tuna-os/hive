@@ -1,0 +1,622 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// ---- a fake forge: just enough GitHub REST, backed by maps ----
+
+type fakePR struct {
+	PRState
+	reviews []Review
+}
+
+type fakeGH struct {
+	mu       sync.Mutex
+	issues   map[int]*Issue
+	prs      map[int]*fakePR
+	comments map[int][]Comment
+	checks   map[string]string // sha -> "success" | "failure" | "pending"
+	next     int
+	writes   []string // every non-GET, in order
+}
+
+func newFake() *fakeGH {
+	return &fakeGH{issues: map[int]*Issue{}, prs: map[int]*fakePR{}, comments: map[int][]Comment{}, checks: map[string]string{}, next: 100}
+}
+
+func (f *fakeGH) labels(n int) *[]Label {
+	if is, ok := f.issues[n]; ok {
+		return &is.Labels
+	}
+	return &f.prs[n].Labels
+}
+
+func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := strings.TrimPrefix(r.URL.Path, "/repos/o/r")
+	if r.Method != "GET" {
+		f.writes = append(f.writes, r.Method+" "+p)
+	}
+	seg := strings.Split(strings.Trim(p, "/"), "/")
+	num := func(i int) int { n, _ := strconv.Atoi(seg[i]); return n }
+	out := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	var in map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	switch {
+	case p == "" && r.Method == "GET":
+		out(map[string]string{"default_branch": "main"})
+	case p == "/issues" && r.Method == "GET":
+		l := []Issue{}
+		for _, is := range f.issues {
+			if hasLabel(is.Labels, r.URL.Query().Get("labels")) {
+				l = append(l, *is)
+			}
+		}
+		out(l)
+	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "labels":
+		ls := f.labels(num(1))
+		for _, n := range in["labels"].([]any) {
+			if !hasLabel(*ls, n.(string)) {
+				*ls = append(*ls, Label{n.(string)})
+			}
+		}
+		out(ls)
+	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "comments":
+		if r.Method == "POST" {
+			f.comments[num(1)] = append(f.comments[num(1)], Comment{Body: in["body"].(string), User: User{"hive-lite[bot]"}})
+			w.WriteHeader(201)
+			out(map[string]any{})
+			return
+		}
+		out(append([]Comment{}, f.comments[num(1)]...))
+	case p == "/pulls" && r.Method == "GET":
+		l := []PRState{}
+		for _, pr := range f.prs {
+			if pr.State == "open" {
+				l = append(l, pr.PRState)
+			}
+		}
+		out(l)
+	case p == "/pulls" && r.Method == "POST":
+		f.next++
+		pr := &fakePR{}
+		pr.Number, pr.Title, pr.Body, pr.State = f.next, in["title"].(string), in["body"].(string), "open"
+		pr.HTMLURL = fmt.Sprintf("https://example/pull/%d", f.next)
+		pr.Head.Ref, pr.Base.Ref = in["head"].(string), in["base"].(string)
+		pr.Head.Repo = &struct {
+			FullName string `json:"full_name"`
+		}{"o/r"}
+		f.prs[pr.Number] = pr
+		w.WriteHeader(201)
+		out(pr.PRState)
+	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET":
+		out(f.prs[num(1)].PRState)
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge":
+		pr := f.prs[num(1)]
+		pr.Merged, pr.State = true, "closed"
+		out(map[string]any{"merged": true})
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "reviews":
+		pr := f.prs[num(1)]
+		if r.Method == "POST" {
+			pr.reviews = append(pr.reviews, Review{ID: int64(len(pr.reviews) + 1), State: "COMMENTED", Body: in["body"].(string), User: User{"hive-lite[bot]"}})
+			out(map[string]any{})
+			return
+		}
+		out(append([]Review{}, pr.reviews...))
+	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
+		runs := []CheckRun{}
+		switch f.checks[seg[1]] {
+		case "success":
+			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "success"})
+		case "failure":
+			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "failure"})
+		case "pending":
+			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "in_progress"})
+		}
+		out(map[string]any{"check_runs": runs})
+	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "status":
+		out(map[string]any{"state": "pending", "statuses": []any{}})
+	default:
+		http.Error(w, "fake: unhandled "+r.Method+" "+p, 404)
+	}
+}
+
+// setSHAChecks marks CI for every open PR's current remote head.
+func (f *fakeGH) syncHeads(t *testing.T, remote string, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, pr := range f.prs {
+		if pr.State != "open" {
+			continue
+		}
+		pr.Head.SHA = strings.TrimSpace(sh(t, remote, "git", "rev-parse", pr.Head.Ref))
+		if state != "" {
+			f.checks[pr.Head.SHA] = state
+		}
+	}
+}
+
+func (f *fakeGH) onlyPR() *fakePR {
+	for _, p := range f.prs {
+		return p
+	}
+	return nil
+}
+
+func sh(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	c := exec.Command(args[0], args[1:]...)
+	c.Dir = dir
+	b, err := c.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %v\n%s", args, err, b)
+	}
+	return string(b)
+}
+
+// fakeAgent acts as worker or reviewer depending on the prompt.
+const fakeAgent = `#!/bin/sh
+p=$(cat)
+case "$p" in
+*"independent reviewer"*) if [ -n "$VERDICT_JSON" ]; then echo "$VERDICT_JSON"; else echo '{"verdict":"APPROVE","summary":"looks right"}'; fi ;;
+*) [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
+   echo "line $(date +%N)" >> README.md
+   echo '{"summary":"Appended a line.","title":"docs: append a line"}' ;;
+esac
+`
+
+type rig struct {
+	a      *app
+	fk     *fakeGH
+	remote string
+}
+
+func newRig(t *testing.T, mode string, env ...string) *rig {
+	t.Helper()
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote", "o", "r.git")
+	seed := filepath.Join(root, "seed")
+	sh(t, root, "git", "init", "-q", "--bare", "-b", "main", remote)
+	sh(t, root, "git", "init", "-q", "-b", "main", seed)
+	os.MkdirAll(filepath.Join(seed, ".hive"), 0o755)
+	os.WriteFile(filepath.Join(seed, "README.md"), []byte("hello\n"), 0o644)
+	var facts strings.Builder
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&facts, "- fact %d\n", i)
+	}
+	os.WriteFile(filepath.Join(seed, ".hive", "facts.md"), []byte(facts.String()), 0o644)
+	sh(t, seed, "git", "add", ".")
+	sh(t, seed, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+	sh(t, seed, "git", "push", "-q", remote, "main")
+
+	agent := filepath.Join(root, "agent.sh")
+	os.WriteFile(agent, []byte(fakeAgent), 0o755)
+
+	fk := newFake()
+	srv := httptest.NewServer(fk)
+	t.Cleanup(srv.Close)
+	t.Setenv("FAKE_TOKEN", "t0k-forge")
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		t.Setenv(k, v)
+	}
+	cfg := &Config{DataDir: filepath.Join(root, "data")}
+	cfg.Forge.BaseURL, cfg.Forge.GitURL, cfg.Forge.Repos, cfg.Forge.TokenEnv = srv.URL, "file://"+filepath.Join(root, "remote"), []string{"o/r"}, "FAKE_TOKEN"
+	cfg.Governor.AutonomyMode = mode
+	cfg.Roles.Worker = []string{"fake"}
+	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
+		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "WORKER_FAIL": os.Getenv("WORKER_FAIL")}}}
+	cfg.Sandbox.Engine = "local"
+	cfg.Proxy.Listen = "127.0.0.1:0"
+	cfg.defaults()
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(cfg.DataDir, 0o700)
+	st, err := openStore(filepath.Join(cfg.DataDir, "hive.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	gh, err := newGH(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &app{cfg: cfg, store: st, gh: gh, forge: &Forge{gh: gh, cfg: cfg, store: st}, start: time.Now()}
+	a.wire()
+	return &rig{a: a, fk: fk, remote: remote}
+}
+
+// tick runs one governor tick and waits for its jobs.
+func (r *rig) tick(t *testing.T) {
+	t.Helper()
+	r.a.gov.Tick(context.Background())
+	for i := 0; len(r.a.gov.Jobs()) > 0; i++ {
+		if i > 12000 {
+			t.Fatal("jobs did not finish")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (r *rig) bead(t *testing.T, n int) *Bead {
+	t.Helper()
+	b, err := r.a.store.Bead(beadID("o/r", n))
+	if err != nil || b == nil {
+		t.Fatalf("bead %d: %v", n, err)
+	}
+	return b
+}
+
+func (r *rig) clearBackoff(t *testing.T) {
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET backoff_until = 0`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---- tests ----
+
+// The whole happy path in auto-merge mode, and the forge sees only the PR,
+// one review and the merge: no labels, no status comments, no markers.
+func TestAutoMergeHappyPathAndNoSpam(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+
+	r.tick(t) // worker
+	pr := r.fk.onlyPR()
+	if pr == nil || pr.Head.Ref != "hive-lite/7" || !strings.Contains(pr.Body, "Closes #7") || pr.Title != "docs: append a line" {
+		t.Fatalf("PR: %+v", pr)
+	}
+	if b := r.bead(t, 7); b.Stage != StPROpen || b.AuthorAgent != "fake" {
+		t.Fatalf("bead after worker: %+v", b)
+	}
+	r.fk.syncHeads(t, r.remote, "pending")
+	r.tick(t) // CI pending: nothing
+	if b := r.bead(t, 7); b.ReviewSHA != "" {
+		t.Fatal("reviewed before CI finished")
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t) // reviewer approves; merge gate merges in the same tick? no: next tick sees 050
+	if b := r.bead(t, 7); b.Verdict != "APPROVE" {
+		t.Fatalf("verdict: %+v", b)
+	}
+	r.tick(t) // 050 -> merge
+	r.tick(t)
+	if !pr.Merged {
+		t.Fatalf("not merged; bead %+v", r.bead(t, 7))
+	}
+	if b := r.bead(t, 7); b.Stage != StMerged {
+		t.Fatalf("stage %s", b.Stage)
+	}
+	want := []string{"POST /pulls", "POST /pulls/101/reviews", "PUT /pulls/101/merge"}
+	if strings.Join(r.fk.writes, ",") != strings.Join(want, ",") {
+		t.Fatalf("forge writes:\n got %v\nwant %v", r.fk.writes, want)
+	}
+	if len(r.fk.comments[7]) != 0 {
+		t.Fatalf("issue spam: %+v", r.fk.comments[7])
+	}
+	// The forge writes are in the audit log.
+	rows, _ := r.a.store.AuditTail(10)
+	if len(rows) != 3 || rows[0].Decision != "ALLOW" {
+		t.Fatalf("audit: %+v", rows)
+	}
+	runs, _ := r.a.store.Runs(10)
+	if len(runs) != 2 || runs[0].Role != "reviewer" || runs[1].Role != "worker" {
+		t.Fatalf("runs: %+v", runs)
+	}
+}
+
+func TestFactsCappedAt25(t *testing.T) {
+	d := t.TempDir()
+	os.MkdirAll(filepath.Join(d, ".hive"), 0o755)
+	var b strings.Builder
+	b.WriteString("# heading is not a fact\n")
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&b, "- fact %d\n", i)
+	}
+	os.WriteFile(filepath.Join(d, ".hive", "facts.md"), []byte(b.String()), 0o644)
+	cfg := &Config{}
+	cfg.defaults()
+	f := facts(cfg, d)
+	if !strings.Contains(f, "- fact 24") || strings.Contains(f, "- fact 25") || strings.Contains(f, "heading") {
+		t.Fatalf("facts: %q", f)
+	}
+}
+
+func TestPRHoldWaitsForHuman(t *testing.T) {
+	r := newRig(t, "pr-hold")
+	r.fk.issues[3] = &Issue{Number: 3, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	if !hasLabel(pr.Labels, "hive/hold") {
+		t.Fatal("pr-hold must label the PR")
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t)
+	r.tick(t)
+	r.tick(t)
+	if pr.Merged {
+		t.Fatal("merged while held")
+	}
+	if r.bead(t, 3).Stage != StMergeReady {
+		t.Fatalf("stage %s", r.bead(t, 3).Stage)
+	}
+	pr.Labels = nil // a human removes the hold
+	r.tick(t)
+	if !pr.Merged {
+		t.Fatal("not merged after hold release")
+	}
+}
+
+func TestReviewerRequestsChangesThenEscalates(t *testing.T) {
+	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"wrong file"}`)
+	r.fk.issues[5] = &Issue{Number: 5, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	for i := 0; i < 12; i++ {
+		r.fk.syncHeads(t, r.remote, "success")
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	b := r.bead(t, 5)
+	if b.Stage != StNeedsHuman || b.Retries != 3 {
+		t.Fatalf("bead: stage %s retries %d", b.Stage, b.Retries)
+	}
+	if !hasLabel(r.fk.issues[5].Labels, "needs-human") || len(r.fk.comments[5]) != 1 {
+		t.Fatalf("escalation should be one label + one comment: %+v %+v", r.fk.issues[5].Labels, r.fk.comments[5])
+	}
+	if !strings.Contains(r.fk.comments[5][0].Body, "wrong file") {
+		t.Fatal("escalation should carry the unposted review")
+	}
+	// post_reviews=final: REQUEST_CHANGES verdicts stayed internal.
+	if n := len(r.fk.onlyPR().reviews); n != 0 {
+		t.Fatalf("posted %d internal reviews", n)
+	}
+	// A human removing needs-human is the retry signal.
+	r.fk.issues[5].Labels = []Label{{"hive/actionable"}}
+	r.tick(t)
+	if b := r.bead(t, 5); b.Retries > 1 || b.Escalated {
+		t.Fatalf("not reset: %+v", b)
+	}
+}
+
+func TestCIFailureFixRound(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "failure")
+	r.tick(t) // fix round
+	b := r.bead(t, 8)
+	if b.Retries != 1 || b.CIHandledSHA == "" {
+		t.Fatalf("fix: %+v", b)
+	}
+	if n := strings.Count(sh(t, r.remote, "git", "log", "--oneline", "hive-lite/8"), "\n"); n != 3 {
+		t.Fatalf("want init + work + fix commits, got %d", n)
+	}
+}
+
+func TestWorkerFailureBackoffAndEscalation(t *testing.T) {
+	r := newRig(t, "auto-merge", "WORKER_FAIL=API Error: 429 rate limit")
+	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	b := r.bead(t, 4)
+	if b.Retries != 1 || b.BackoffUntil <= time.Now().Unix() || b.Stage != StActionable {
+		t.Fatalf("after failure: %+v", b)
+	}
+	if _, ok := r.a.roles.Cooling()["fake"]; !ok {
+		t.Fatal("quota error did not cool the agent")
+	}
+	r.tick(t) // backoff + cooling: nothing runs
+	if runs, _ := r.a.store.Runs(10); len(runs) != 1 {
+		t.Fatalf("ran during backoff: %d", len(runs))
+	}
+	if len(r.fk.writes) != 0 {
+		t.Fatalf("failures should not touch the forge: %v", r.fk.writes)
+	}
+}
+
+func TestAdvisoryCommentsOnly(t *testing.T) {
+	r := newRig(t, "advisory")
+	r.fk.issues[2] = &Issue{Number: 2, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	if len(r.fk.prs) != 0 {
+		t.Fatal("advisory opened a PR")
+	}
+	if c := r.fk.comments[2]; len(c) != 1 || !strings.Contains(c[0].Body, "```diff") {
+		t.Fatalf("advisory comment: %+v", c)
+	}
+	if out := sh(t, r.remote, "git", "branch", "--list", "hive-lite/*"); strings.TrimSpace(out) != "" {
+		t.Fatalf("advisory pushed: %s", out)
+	}
+	r.tick(t)
+	if len(r.fk.comments[2]) != 1 {
+		t.Fatal("advisory repeated itself")
+	}
+	if err := r.a.forge.Merge(context.Background(), "o/r", 1, "x", "squash"); err == nil {
+		t.Fatal("advisory allowed a merge")
+	}
+	if rows, _ := r.a.store.AuditTail(5); rows[len(rows)-1].Decision != "DENY" {
+		t.Fatalf("deny not audited: %+v", rows)
+	}
+}
+
+func TestDrainBackpressure(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Governor.MaxOpenPRs = 1
+	r.fk.issues[1] = &Issue{Number: 1, Title: "a", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.issues[2] = &Issue{Number: 2, Title: "b", Labels: []Label{{"hive/actionable"}}}
+	r.fk.syncHeads(t, r.remote, "pending")
+	r.tick(t)
+	if len(r.fk.prs) != 1 || r.a.gov.load["o/r"] != "drain" {
+		t.Fatalf("drain ignored: %d PRs, load %s", len(r.fk.prs), r.a.gov.load["o/r"])
+	}
+}
+
+func TestAgentSeesNoForgeCredentials(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; env > leaked.txt; cat .git >> leaked.txt 2>/dev/null; echo '{"summary":"x"}'`}
+	r.a.cfg.DenyPaths = nil
+	r.fk.issues[9] = &Issue{Number: 9, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	leaked := sh(t, r.remote, "git", "show", "hive-lite/9:leaked.txt")
+	if strings.Contains(leaked, "t0k-forge") || strings.Contains(leaked, "FAKE_TOKEN") {
+		t.Fatalf("agent saw forge credentials:\n%s", leaked)
+	}
+}
+
+func TestProxySwapsKeyAndAudits(t *testing.T) {
+	var gotKey, gotPath string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey, gotPath = r.Header.Get("X-Api-Key"), r.URL.Path
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	defer up.Close()
+	r := newRig(t, "auto-merge", "REAL_KEY=sk-real")
+	prov := &Provider{Name: "anthropic", Upstream: up.URL, KeyEnv: "REAL_KEY", Auth: "x-api-key", Allow: []string{"POST /v1/messages"}}
+	px := httptest.NewServer(r.a.proxy)
+	defer px.Close()
+	r.a.store.Ensure("o/r", 1, "x", "u")
+	r.a.store.StartRun(&Run{ID: "run1", Bead: "o/r#1", Role: "worker", Agent: "x"})
+	tok, _, revoke := r.a.proxy.Grant("run1", "o/r", prov)
+	call := func(method, path, key string) int {
+		req, _ := http.NewRequest(method, px.URL+"/p/anthropic"+path, strings.NewReader("{}"))
+		req.Header.Set("X-Api-Key", key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if c := call("POST", "/v1/messages", tok); c != 200 || gotKey != "sk-real" || gotPath != "/v1/messages" {
+		t.Fatalf("forward: %d key=%q path=%q", c, gotKey, gotPath)
+	}
+	if c := call("POST", "/v1/files", tok); c != 403 {
+		t.Fatalf("allowlist: %d", c)
+	}
+	if c := call("POST", "/v1/messages", "hl-run-bogus"); c != 403 {
+		t.Fatalf("bad token: %d", c)
+	}
+	revoke()
+	if c := call("POST", "/v1/messages", tok); c != 403 {
+		t.Fatalf("revoked token: %d", c)
+	}
+	rows, _ := r.a.store.AuditTail(10)
+	var allow, deny int
+	for _, a := range rows {
+		if a.Decision == "ALLOW" {
+			allow++
+		} else {
+			deny++
+		}
+	}
+	if allow != 1 || deny != 3 {
+		t.Fatalf("audit allow=%d deny=%d: %+v", allow, deny, rows)
+	}
+}
+
+func TestAppJWT(t *testing.T) {
+	k, _ := rsa.GenerateKey(rand.Reader, 2048)
+	j, err := appJWT(42, k, time.Unix(1_000_000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Split(j, ".")
+	c, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	if len(parts) != 3 || !strings.Contains(string(c), `"iss":"42"`) {
+		t.Fatalf("jwt %s", c)
+	}
+}
+
+func TestInitAndConfigTemplate(t *testing.T) {
+	d := t.TempDir()
+	if err := cmdInit(d); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(filepath.Join(d, "hive.toml")); err != nil {
+		t.Fatalf("template does not load: %v", err)
+	}
+}
+
+// TestRealClaudeThroughProxy runs the real claude CLI (local engine) with
+// only a run token: the proxy holds the real OAuth token. Opt-in:
+// LITE_REAL_CLAUDE=1 and CLAUDE_CODE_OAUTH_TOKEN set.
+func TestRealClaudeThroughProxy(t *testing.T) {
+	if os.Getenv("LITE_REAL_CLAUDE") == "" || os.Getenv("CLAUDE_CODE_OAUTH_TOKEN") == "" {
+		t.Skip("set LITE_REAL_CLAUDE=1 and CLAUDE_CODE_OAUTH_TOKEN")
+	}
+	r := newRig(t, "auto-merge")
+	r.realClaude(t)
+	r.fk.issues[1] = &Issue{Number: 1, Title: "Add CONTRIBUTING.md", Body: "Create CONTRIBUTING.md with one sentence asking people to open an issue first.", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		runs, _ := r.a.store.Runs(5)
+		t.Fatalf("no PR: %+v", runs)
+	}
+	t.Logf("PR %q\n%s", pr.Title, pr.Body)
+	t.Logf("file: %s", sh(t, r.remote, "git", "show", "hive-lite/1:CONTRIBUTING.md"))
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t)
+	b := r.bead(t, 1)
+	t.Logf("verdict %s:\n%s", b.Verdict, b.VerdictBody)
+	rows, _ := r.a.store.AuditTail(50)
+	for _, a := range rows {
+		t.Logf("audit %s %s %s %s", a.Decision, a.Method, a.Path, a.Reason)
+	}
+	if b.Verdict == "" {
+		t.Fatal("no verdict")
+	}
+}
+
+func (r *rig) realClaude(t *testing.T) {
+	ln := httptest.NewServer(r.a.proxy)
+	t.Cleanup(ln.Close)
+	r.a.cfg.Proxy.Listen = strings.TrimPrefix(ln.URL, "http://")
+	r.a.cfg.Sandbox.ProxyHost = "127.0.0.1"
+	r.a.cfg.Providers = map[string]*Provider{"anthropic": {Name: "anthropic", Upstream: "https://api.anthropic.com",
+		KeyEnv: "CLAUDE_CODE_OAUTH_TOKEN", Auth: "anthropic-oauth", Allow: []string{"POST /v1/messages", "GET /v1/models"}}}
+	r.a.cfg.Agents["claude"] = &Agent{Name: "claude", Backend: "claude", Model: "claude-haiku-4-5", Provider: "anthropic", PriceInMTok: 1, PriceOutMTk: 5}
+	r.a.cfg.Roles.Worker, r.a.cfg.Roles.Reviewer = []string{"claude"}, []string{"claude"}
+	r.a.cfg.Governor.RunTimeoutSec = 300
+}
+
+// TestRealClaudePodman is the same run inside crux's rootless podman sandbox:
+// read-only rootfs, caps dropped, keep-id, pasta with only host loopback
+// mapped for the proxy. Opt-in: LITE_REAL_PODMAN_IMAGE=<image with claude>.
+func TestRealClaudePodman(t *testing.T) {
+	img := os.Getenv("LITE_REAL_PODMAN_IMAGE")
+	if img == "" || os.Getenv("CLAUDE_CODE_OAUTH_TOKEN") == "" {
+		t.Skip("set LITE_REAL_PODMAN_IMAGE and CLAUDE_CODE_OAUTH_TOKEN")
+	}
+	r := newRig(t, "auto-merge")
+	r.realClaude(t)
+	r.a.cfg.Sandbox.Engine, r.a.cfg.Sandbox.Image = "podman", img
+	r.a.cfg.Sandbox.ProxyHost = "169.254.1.2"
+	r.fk.issues[1] = &Issue{Number: 1, Title: "Add CONTRIBUTING.md", Body: "Create CONTRIBUTING.md with one sentence asking people to open an issue first.", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	runs, _ := r.a.store.Runs(5)
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		t.Fatalf("no PR: %+v", runs)
+	}
+	t.Logf("PR %q: %s", pr.Title, sh(t, r.remote, "git", "show", "hive-lite/1:CONTRIBUTING.md"))
+}

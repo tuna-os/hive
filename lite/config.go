@@ -1,0 +1,308 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+// Config is hive.toml. Internal tracking (stages, claims, retries, verdicts,
+// runs, spend, audit) lives in hive-lite's SQLite; the forge only carries what
+// a human acts on: the labels people set, the PRs, a final review, and a
+// needs-human escalation.
+type Config struct {
+	Forge struct {
+		Type            string   `toml:"type"`     // github (forgejo: not yet)
+		BaseURL         string   `toml:"base_url"` // REST API
+		GitURL          string   `toml:"git_url"`  // clone/push base
+		Repos           []string `toml:"repos"`
+		PollIntervalSec int      `toml:"poll_interval_sec"`
+		TokenEnv        string   `toml:"token_env"` // PAT auth
+		AppID           int64    `toml:"app_id"`    // App auth (preferred)
+		InstallationID  int64    `toml:"installation_id"`
+		KeyFile         string   `toml:"key_file"`
+		WebhookSecret   string   `toml:"webhook_secret_env"`
+	} `toml:"forge"`
+
+	Labels struct {
+		Actionable string `toml:"actionable"`
+		Hold       string `toml:"hold"`
+		NeedsHuman string `toml:"needs_human"`
+	} `toml:"labels"`
+
+	Governor struct {
+		AutonomyMode   string  `toml:"autonomy_mode"` // advisory | pr-hold | auto-merge
+		MaxOpenPRs     int     `toml:"max_open_prs"`  // per repo; at or above it the repo drains
+		MaxParallel    int     `toml:"max_parallel"`
+		RunTimeoutSec  int     `toml:"run_timeout_sec"`
+		IdleTimeoutSec int     `toml:"idle_timeout_sec"` // no model traffic for this long kills a run; <0 off
+		MaxRetries     int     `toml:"max_retries"`
+		BudgetUSDDaily float64 `toml:"budget_usd_daily"` // 0 = unlimited
+		MergeMethod    string  `toml:"merge_method"`
+		// PostReviews: "final" posts the reviewer's verdict once, when it
+		// approves or when the bead escalates; "all" posts every verdict.
+		PostReviews string `toml:"post_reviews"`
+	} `toml:"governor"`
+
+	// Roles name agents in fallback order.
+	Roles struct {
+		Worker   []string `toml:"worker"`
+		Reviewer []string `toml:"reviewer"`
+	} `toml:"roles"`
+
+	Agents    map[string]*Agent    `toml:"agents"`
+	Providers map[string]*Provider `toml:"providers"`
+
+	Sandbox struct {
+		Engine    string  `toml:"engine"` // podman | local
+		Image     string  `toml:"image"`
+		Network   string  `toml:"network"`    // podman --network
+		ProxyHost string  `toml:"proxy_host"` // how a sandbox reaches the proxy
+		MemoryMB  int64   `toml:"memory_mb"`
+		CPUs      float64 `toml:"cpus"`
+		// local engine only: run agents as this uid/gid (0 = unchanged)
+		UID uint32 `toml:"uid"`
+		GID uint32 `toml:"gid"`
+	} `toml:"sandbox"`
+
+	Proxy struct {
+		Listen string `toml:"listen"`
+	} `toml:"proxy"`
+
+	Facts struct {
+		Path     string `toml:"path"`
+		MaxItems int    `toml:"max_items"`
+	} `toml:"facts"`
+
+	DenyPaths []string            `toml:"deny_paths"`
+	Verify    map[string][]string `toml:"verify"` // repo -> command run in the sandbox after the worker
+
+	Commit struct {
+		Name  string `toml:"name"`
+		Email string `toml:"email"`
+	} `toml:"commit"`
+
+	DataDir string `toml:"data_dir"` // hive.db, mirrors, worktrees, transcripts
+	Listen  string `toml:"listen"`   // status + webhook HTTP
+}
+
+// Agent is one crux agentstep backend: claude or codex (crux builds the CLI
+// flags and parses the result) or process (Cmd, prompt on stdin).
+type Agent struct {
+	Name        string            `toml:"-"`
+	Backend     string            `toml:"backend"`
+	Model       string            `toml:"model"`
+	Cmd         []string          `toml:"cmd"`
+	Provider    string            `toml:"provider"`       // credentials come through this proxy provider
+	PriceInMTok float64           `toml:"price_in_mtok"`  // USD per 1M input tokens, for the budget
+	PriceOutMTk float64           `toml:"price_out_mtok"` // USD per 1M output tokens
+	Env         map[string]string `toml:"env"`            // fixed, non-secret
+}
+
+// Provider is an upstream model API the proxy fronts. Real keys live only in
+// the daemon's environment; a sandbox gets a per-run token.
+type Provider struct {
+	Name     string `toml:"-"`
+	Upstream string `toml:"upstream"` // https://api.anthropic.com
+	KeyEnv   string `toml:"key_env"`  // daemon env var with the real key
+	Auth     string `toml:"auth"`     // x-api-key | bearer | anthropic-oauth
+	// Allow lists "METHOD /path-prefix" a sandbox may call.
+	Allow []string `toml:"allow"`
+}
+
+func loadConfig(path string) (*Config, error) {
+	c := &Config{}
+	md, err := toml.DecodeFile(path, c)
+	if err != nil {
+		return nil, err
+	}
+	if und := md.Undecoded(); len(und) > 0 {
+		return nil, fmt.Errorf("%s: unknown keys %v", path, und)
+	}
+	c.defaults()
+	return c, c.validate()
+}
+
+func (c *Config) defaults() {
+	f := &c.Forge
+	if f.Type == "" {
+		f.Type = "github"
+	}
+	if f.BaseURL == "" {
+		f.BaseURL = "https://api.github.com"
+	}
+	f.BaseURL = strings.TrimRight(f.BaseURL, "/")
+	if f.GitURL == "" {
+		f.GitURL = "https://github.com"
+	}
+	f.GitURL = strings.TrimRight(f.GitURL, "/")
+	if f.PollIntervalSec <= 0 {
+		f.PollIntervalSec = 60
+	}
+	l := &c.Labels
+	if l.Actionable == "" {
+		l.Actionable = "hive/actionable"
+	}
+	if l.Hold == "" {
+		l.Hold = "hive/hold"
+	}
+	if l.NeedsHuman == "" {
+		l.NeedsHuman = "needs-human"
+	}
+	g := &c.Governor
+	if g.AutonomyMode == "" {
+		g.AutonomyMode = "pr-hold"
+	}
+	if g.MaxOpenPRs <= 0 {
+		g.MaxOpenPRs = 3
+	}
+	if g.MaxParallel <= 0 {
+		g.MaxParallel = 2
+	}
+	if g.RunTimeoutSec <= 0 {
+		g.RunTimeoutSec = 600
+	}
+	if g.IdleTimeoutSec == 0 {
+		g.IdleTimeoutSec = 120
+	}
+	if g.MaxRetries <= 0 {
+		g.MaxRetries = 3
+	}
+	if g.MergeMethod == "" {
+		g.MergeMethod = "squash"
+	}
+	if g.PostReviews == "" {
+		g.PostReviews = "final"
+	}
+	if len(c.Roles.Reviewer) == 0 {
+		c.Roles.Reviewer = c.Roles.Worker
+	}
+	for n, a := range c.Agents {
+		a.Name = n
+		if a.Backend == "" && len(a.Cmd) > 0 {
+			a.Backend = "process"
+		}
+	}
+	for n, p := range c.Providers {
+		p.Name = n
+		p.Upstream = strings.TrimRight(p.Upstream, "/")
+		if p.Auth == "" {
+			p.Auth = "x-api-key"
+		}
+		if len(p.Allow) == 0 {
+			p.Allow = []string{"POST /v1/messages", "GET /v1/models"}
+		}
+	}
+	s := &c.Sandbox
+	if s.Engine == "" {
+		s.Engine = "podman"
+	}
+	if s.Network == "" {
+		s.Network = "pasta:--map-host-loopback,169.254.1.2"
+	}
+	if s.ProxyHost == "" {
+		s.ProxyHost = "169.254.1.2"
+		if s.Engine == "local" {
+			s.ProxyHost = "127.0.0.1"
+		}
+	}
+	if s.MemoryMB == 0 {
+		s.MemoryMB = 4096
+	}
+	if c.Proxy.Listen == "" {
+		c.Proxy.Listen = "127.0.0.1:3108"
+	}
+	if c.Facts.Path == "" {
+		c.Facts.Path = ".hive/facts.md"
+	}
+	if c.Facts.MaxItems <= 0 {
+		c.Facts.MaxItems = 25
+	}
+	if c.DenyPaths == nil {
+		c.DenyPaths = []string{".github/workflows/"}
+	}
+	if c.Commit.Name == "" {
+		c.Commit.Name = "hive-lite"
+	}
+	if c.Commit.Email == "" {
+		c.Commit.Email = "hive-lite@users.noreply.github.com"
+	}
+	if c.DataDir == "" {
+		c.DataDir = "/var/lib/hive-lite"
+	}
+	if c.Listen == "" {
+		c.Listen = "127.0.0.1:3107"
+	}
+}
+
+func (c *Config) validate() error {
+	if c.Forge.Type != "github" {
+		return fmt.Errorf("forge.type %q: only github is implemented", c.Forge.Type)
+	}
+	if len(c.Forge.Repos) == 0 {
+		return fmt.Errorf("forge.repos is empty")
+	}
+	for _, r := range c.Forge.Repos {
+		if strings.Count(r, "/") != 1 {
+			return fmt.Errorf("forge.repos: %q is not owner/name", r)
+		}
+	}
+	if c.Forge.AppID == 0 && c.Forge.TokenEnv == "" {
+		return fmt.Errorf("forge: set app_id (+installation_id, key_file) or token_env")
+	}
+	if c.Forge.AppID != 0 && (c.Forge.InstallationID == 0 || c.Forge.KeyFile == "") {
+		return fmt.Errorf("forge: app auth needs installation_id and key_file")
+	}
+	switch c.Governor.AutonomyMode {
+	case "advisory", "pr-hold", "auto-merge":
+	default:
+		return fmt.Errorf("governor.autonomy_mode %q: advisory | pr-hold | auto-merge", c.Governor.AutonomyMode)
+	}
+	switch c.Governor.PostReviews {
+	case "final", "all":
+	default:
+		return fmt.Errorf("governor.post_reviews %q: final | all", c.Governor.PostReviews)
+	}
+	if len(c.Roles.Worker) == 0 {
+		return fmt.Errorf("roles.worker is empty")
+	}
+	for _, n := range append(append([]string{}, c.Roles.Worker...), c.Roles.Reviewer...) {
+		a := c.Agents[n]
+		if a == nil {
+			return fmt.Errorf("roles: unknown agent %q", n)
+		}
+		switch a.Backend {
+		case "claude", "codex":
+			if len(a.Cmd) > 0 {
+				return fmt.Errorf("agents.%s: cmd is for backend process", n)
+			}
+		case "process":
+			if len(a.Cmd) == 0 {
+				return fmt.Errorf("agents.%s: backend process needs cmd", n)
+			}
+		default:
+			return fmt.Errorf("agents.%s: backend %q: claude | codex | process", n, a.Backend)
+		}
+		if a.Provider != "" && c.Providers[a.Provider] == nil {
+			return fmt.Errorf("agents.%s: unknown provider %q", n, a.Provider)
+		}
+	}
+	switch c.Sandbox.Engine {
+	case "podman":
+		if c.Sandbox.Image == "" {
+			return fmt.Errorf("sandbox.image is required for engine podman")
+		}
+	case "local":
+	default:
+		return fmt.Errorf("sandbox.engine %q: podman | local", c.Sandbox.Engine)
+	}
+	return nil
+}
+
+func (c *Config) runTimeout() time.Duration {
+	return time.Duration(c.Governor.RunTimeoutSec) * time.Second
+}
+
+func (c *Config) mode() string { return c.Governor.AutonomyMode }

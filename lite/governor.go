@@ -1,0 +1,400 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+)
+
+// Governor is the deterministic control loop (spec §7). Plain code selects,
+// orders and assigns work; agents never pick their own.
+type Governor struct {
+	cfg   *Config
+	store *Store
+	forge *Forge
+	roles *Roles
+
+	kick chan struct{}
+	mu   sync.Mutex
+	jobs map[string]*Job // bead id -> running job
+
+	lastTick, tickTook time.Time
+	tickDur            time.Duration
+	load               map[string]string // repo -> idle | busy | drain
+	tickErr            string
+}
+
+type Job struct {
+	Bead    string    `json:"bead"`
+	Role    string    `json:"role"`
+	Why     string    `json:"why"`
+	Started time.Time `json:"started"`
+}
+
+func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
+	return &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
+		jobs: map[string]*Job{}, load: map[string]string{}}
+}
+
+func (g *Governor) Loop(ctx context.Context) {
+	t := time.NewTicker(time.Duration(g.cfg.Forge.PollIntervalSec) * time.Second)
+	defer t.Stop()
+	for {
+		g.Tick(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-g.kick:
+		}
+	}
+}
+
+func (g *Governor) Poke() {
+	select {
+	case g.kick <- struct{}{}:
+	default:
+	}
+}
+
+// candidate is a unit of work the tick decided on.
+type candidate struct {
+	bead  *Bead
+	issue *Issue
+	pr    *PRState
+	role  string
+	fb    *Feedback
+}
+
+func (g *Governor) Tick(ctx context.Context) {
+	start := time.Now()
+	var cands []candidate
+	var errs []string
+	for _, repo := range g.cfg.Forge.Repos {
+		c, err := g.reconcile(ctx, repo)
+		if err != nil {
+			log.Printf("%s: %v", repo, err)
+			errs = append(errs, repo+": "+err.Error())
+		}
+		cands = append(cands, c...)
+	}
+	// Feedback on open PRs first: it unblocks work already in review.
+	order := map[string]int{"fix": 0, "reviewer": 1, "worker": 2}
+	sortStable(cands, func(a, b candidate) bool { return order[a.kind()] < order[b.kind()] })
+	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
+	overBudget := g.cfg.Governor.BudgetUSDDaily > 0 && spent >= g.cfg.Governor.BudgetUSDDaily
+	dispatched := 0
+	for _, c := range cands {
+		if overBudget {
+			break
+		}
+		if g.dispatch(ctx, c) {
+			dispatched++
+		}
+	}
+	g.mergeGate(ctx)
+	g.mu.Lock()
+	g.lastTick, g.tickDur = start, time.Since(start)
+	g.tickErr = ""
+	if len(errs) > 0 {
+		g.tickErr = errs[0]
+	}
+	g.mu.Unlock()
+	if len(cands) > 0 || overBudget {
+		log.Printf("tick: %d candidates, %d dispatched, spend today $%.2f%s (%s)", len(cands), dispatched, spent,
+			map[bool]string{true: " OVER BUDGET", false: ""}[overBudget], time.Since(start).Round(time.Millisecond))
+	}
+}
+
+func (c candidate) kind() string {
+	if c.role == "worker" && c.fb != nil {
+		return "fix"
+	}
+	return c.role
+}
+
+func (g *Governor) running(id string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.jobs[id] != nil
+}
+
+// reconcile reads one repo from the forge and moves beads through the
+// state machine; it returns the runs this tick wants.
+func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, error) {
+	issues, err := g.forge.ActionableIssues(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	prs, err := g.forge.OpenPRs(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	load := "idle"
+	switch {
+	case len(prs) >= g.cfg.Governor.MaxOpenPRs:
+		load = "drain"
+	case len(prs) > 0:
+		load = "busy"
+	}
+	g.mu.Lock()
+	g.load[repo] = load
+	g.mu.Unlock()
+
+	var out []candidate
+	seen := map[string]bool{}
+	for i := range issues {
+		is := &issues[i]
+		if hasLabel(is.Labels, g.cfg.Labels.Hold) {
+			continue // hold on the issue: bypass entirely
+		}
+		b, err := g.store.Ensure(repo, is.Number, is.Title, is.HTMLURL)
+		if err != nil {
+			return out, err
+		}
+		seen[b.ID] = true
+		if g.running(b.ID) {
+			continue
+		}
+		pr := prs[is.Number]
+		if c, ok := g.step(ctx, b, is, pr, load); ok {
+			out = append(out, c)
+		}
+		if err := g.store.Save(b); err != nil {
+			return out, err
+		}
+	}
+	// Beads whose PR left the open list: merged or closed by a human.
+	open, err := g.store.Beads("repo = ? AND stage IN (?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman)
+	if err != nil {
+		return out, err
+	}
+	for _, b := range open {
+		if b.PR == 0 || prs[b.Issue] != nil || g.running(b.ID) {
+			continue
+		}
+		p, err := g.forge.GetPR(ctx, repo, b.PR)
+		if err != nil {
+			continue
+		}
+		if p.Merged {
+			b.Stage = StMerged
+		} else if p.State == "closed" || p.Head.SHA == "" {
+			b.Stage, b.LastError, b.PR = StNeedsHuman, "PR closed without merge", 0
+		}
+		_ = g.store.Save(b)
+	}
+	return out, nil
+}
+
+// step derives one bead's stage from the forge and its own record.
+func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, load string) (candidate, bool) {
+	gc := g.cfg.Governor
+	needsHuman := hasLabel(is.Labels, g.cfg.Labels.NeedsHuman)
+	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
+		// A human removed the needs-human label: that is the retry signal.
+		b.Retries, b.Escalated, b.LastError, b.BackoffUntil = 0, false, "", 0
+		b.Stage = StActionable
+		if pr != nil {
+			b.Stage = StPROpen
+		}
+	}
+	if needsHuman || b.Stage == StNeedsHuman || b.Stage == StMerged {
+		return candidate{}, false
+	}
+	if time.Now().Unix() < b.BackoffUntil {
+		return candidate{}, false
+	}
+	if pr == nil {
+		if b.Stage != StActionable && b.Stage != StClaimed {
+			b.Stage = StActionable // PR gone (closed/deleted branch): start over
+			b.PR, b.HeadSHA = 0, ""
+		}
+		if load == "drain" || b.Retries >= gc.MaxRetries {
+			if b.Retries >= gc.MaxRetries {
+				g.escalate(ctx, b, "the worker failed "+fmt.Sprint(b.Retries)+" times: "+b.LastError)
+			}
+			return candidate{}, false
+		}
+		return candidate{bead: b, issue: is, role: "worker"}, true
+	}
+
+	b.PR = pr.Number
+	if pr.Head.SHA != b.HeadSHA {
+		b.HeadSHA = pr.Head.SHA // pushed by us or by a human
+	}
+	if b.Stage == StActionable || b.Stage == StClaimed {
+		b.Stage = StPROpen
+	}
+	fix := func(fb *Feedback) (candidate, bool) {
+		if b.Retries >= gc.MaxRetries {
+			g.escalate(ctx, b, fmt.Sprintf("%d fix rounds did not converge (last: %s)", b.Retries, fb.Why))
+			return candidate{}, false
+		}
+		b.Stage = StFixing
+		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
+	}
+	if hr, err := g.forge.HumanChangesRequest(ctx, b.Repo, pr.Number); err == nil && hr != nil && hr.ID != b.HumanReviewID {
+		return fix(&Feedback{Why: "human", Human: hr})
+	}
+	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+	if err != nil {
+		return candidate{}, false
+	}
+	switch ci.State {
+	case "pending":
+		b.Stage = StPROpen
+		return candidate{}, false
+	case "failure":
+		if b.CIHandledSHA != pr.Head.SHA {
+			return fix(&Feedback{Why: "ci", Checks: ci.Failed})
+		}
+		return candidate{}, false
+	}
+	if b.ReviewSHA != pr.Head.SHA {
+		b.Stage = StPROpen
+		if b.Retries >= gc.MaxRetries {
+			g.escalate(ctx, b, "review did not complete: "+b.LastError)
+			return candidate{}, false
+		}
+		return candidate{bead: b, issue: is, pr: pr, role: "reviewer"}, true
+	}
+	if b.Verdict == "REQUEST_CHANGES" {
+		return fix(&Feedback{Why: "review", Verdict: b.VerdictBody})
+	}
+	b.Stage = StMergeReady
+	return candidate{}, false
+}
+
+// escalate parks a bead for a human: one label and one comment, ever.
+func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
+	b.Stage, b.LastError = StNeedsHuman, why
+	if b.Escalated {
+		return
+	}
+	body := fmt.Sprintf("🐝 hive-lite needs a human here: %s\n\nRemove the `%s` label to let it try again.", why, g.cfg.Labels.NeedsHuman)
+	if b.VerdictBody != "" && b.PostedReviewSHA != b.ReviewSHA {
+		body += "\n\n<details><summary>last review</summary>\n\n" + b.VerdictBody + "\n</details>"
+	}
+	// Escalated means "the needs-human label is on the issue": removing it
+	// is the human's retry signal. Advisory mode cannot label, so there a
+	// parked bead stays parked.
+	if g.cfg.mode() != "advisory" && g.forge.AddLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman) == nil {
+		b.Escalated = true
+	}
+	_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, body)
+	if g.cfg.mode() == "advisory" {
+		b.Escalated = false
+	}
+}
+
+func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
+	g.mu.Lock()
+	if len(g.jobs) >= g.cfg.Governor.MaxParallel || g.jobs[c.bead.ID] != nil {
+		g.mu.Unlock()
+		return false
+	}
+	j := &Job{Bead: c.bead.ID, Role: c.role, Started: time.Now()}
+	if c.fb != nil {
+		j.Why = c.fb.Why
+	}
+	g.jobs[c.bead.ID] = j
+	g.mu.Unlock()
+
+	b := c.bead
+	prevStage := b.Stage
+	b.OwnerRole, b.Lease = c.role, time.Now().Add(3*g.cfg.runTimeout()).Unix()
+	if c.role == "worker" && c.fb == nil {
+		b.Stage = StClaimed
+	}
+	_ = g.store.Save(b)
+	log.Printf("%s: dispatch %s %s", b.ID, c.kind(), j.Why)
+	go func() {
+		var err error
+		if c.role == "reviewer" {
+			err = g.roles.Review(ctx, b, c.issue, c.pr)
+		} else {
+			err = g.roles.Work(ctx, b, c.issue, c.pr, c.fb)
+		}
+		b.OwnerRole, b.Lease = "", 0
+		if err != nil {
+			b.LastError = err.Error()
+			b.Retries++
+			// exponential backoff: 1, 2, 4 … minutes
+			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(b.Retries-1, 6)) * time.Minute).Unix()
+			if b.Stage == StClaimed {
+				b.Stage = StActionable
+			} else if c.role == "reviewer" {
+				b.Stage = prevStage
+			}
+			log.Printf("%s: %s failed: %v", b.ID, c.kind(), err)
+		}
+		if err := g.store.Save(b); err != nil {
+			log.Printf("%s: save: %v", b.ID, err)
+		}
+		g.mu.Lock()
+		delete(g.jobs, b.ID)
+		g.mu.Unlock()
+		g.Poke()
+	}()
+	return true
+}
+
+// mergeGate merges at most one PR per repo per tick (spec §7.4).
+func (g *Governor) mergeGate(ctx context.Context) {
+	mode := g.cfg.mode()
+	if mode == "advisory" {
+		return
+	}
+	for _, repo := range g.cfg.Forge.Repos {
+		ready, err := g.store.Beads("repo = ? AND stage = ?", repo, StMergeReady)
+		if err != nil || len(ready) == 0 {
+			continue
+		}
+		for _, b := range ready {
+			if g.running(b.ID) {
+				continue
+			}
+			p, err := g.forge.GetPR(ctx, repo, b.PR)
+			if err != nil || p.State != "open" || p.Draft || p.Head.SHA != b.HeadSHA || hasHold(g.cfg, p.Labels) {
+				continue // in pr-hold, waits here until a human removes the hold label
+			}
+			if b.Verdict != "APPROVE" || b.ReviewSHA != p.Head.SHA {
+				continue
+			}
+			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" {
+				continue
+			}
+			if err := g.forge.Merge(ctx, repo, b.PR, p.Head.SHA, g.cfg.Governor.MergeMethod); err != nil {
+				log.Printf("%s: merge: %v", b.ID, err)
+				b.LastError = "merge: " + err.Error()
+			} else {
+				log.Printf("%s: merged PR #%d", b.ID, b.PR)
+				b.Stage = StMerged
+			}
+			_ = g.store.Save(b)
+			break // one merge per repo per tick
+		}
+	}
+}
+
+func (g *Governor) Jobs() []Job {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out []Job
+	for _, j := range g.jobs {
+		out = append(out, *j)
+	}
+	sortStable(out, func(a, b Job) bool { return a.Started.Before(b.Started) })
+	return out
+}
+
+func sortStable[T any](s []T, less func(a, b T) bool) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && less(s[j], s[j-1]); j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}

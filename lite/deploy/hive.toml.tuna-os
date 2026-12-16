@@ -1,0 +1,56 @@
+# hive-lite on karnataka for tuna-os. Starts in advisory mode: it only
+# comments a proposed diff on issues a maintainer labels hive-lite/actionable.
+# Labels are namespaced so they never interact with the school/reef hives.
+
+data_dir = "/var/home/james/.local/share/hive-lite"
+listen   = "127.0.0.1:3107"
+
+[forge]
+type = "github"
+repos = ["tuna-os/tunaOS"]          # start with one repo
+poll_interval_sec = 60
+# Identity: a dedicated GitHub App is cleanest (PRs show as its [bot]).
+# app_id = 0
+# installation_id = 0
+# key_file = "/var/home/james/.config/hive-lite/gh-app-key.pem"
+token_env = "HIVE_LITE_GITHUB_TOKEN"
+
+[labels]
+actionable  = "hive-lite/actionable"
+hold        = "hive-lite/hold"
+needs_human = "hive-lite/needs-human"
+
+[governor]
+autonomy_mode    = "advisory"       # then pr-hold; auto-merge last
+max_open_prs     = 3
+max_parallel     = 2
+run_timeout_sec  = 900
+idle_timeout_sec = 180
+max_retries      = 3
+budget_usd_daily = 25.0
+post_reviews     = "final"
+
+[roles]
+worker   = ["claude"]
+reviewer = ["claude"]
+
+[agents.claude]
+backend  = "claude"
+model    = "claude-sonnet-5-5"
+provider = "anthropic"
+price_in_mtok  = 3.0                # subscription token: an estimate, for the budget only
+price_out_mtok = 15.0
+
+[providers.anthropic]
+upstream = "https://api.anthropic.com"
+key_env  = "CLAUDE_CODE_OAUTH_TOKEN"   # the hives' existing token; daemon memory only
+auth     = "anthropic-oauth"
+
+[sandbox]
+engine  = "podman"
+image   = "localhost/hive-lite-runner:poc"
+network = "pasta:--map-host-loopback,169.254.1.2"
+memory_mb = 4096
+
+[proxy]
+listen = "127.0.0.1:3108"

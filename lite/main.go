@@ -1,0 +1,435 @@
+// hive-lite: a small, deterministic AI software factory ("code decides,
+// agents work"). One binary: forge adapter, governor loop, merge gate,
+// SQLite ledger, sandbox launcher (crux agentstep + podman) and a local
+// policy proxy for model credentials.
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"html/template"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+)
+
+const usage = `hive-lite — deterministic AI software factory
+
+  hive-lite init   [-dir .]          write hive.toml and .hive/facts.md templates
+  hive-lite run    [-config hive.toml]  run the control loop, proxy and status server
+  hive-lite status [-config hive.toml]  mode, load, leases, beads, spend
+  hive-lite hold    <owner/repo#N>   add the hold label to an issue or PR
+  hive-lite release <owner/repo#N>   remove it
+  hive-lite audit  [-tail 50]        proxy and forge-write audit log
+`
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.LUTC)
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	cfgPath := fs.String("config", envDefault("HIVE_LITE_CONFIG", "hive.toml"), "config file")
+	dir := fs.String("dir", ".", "init: target directory")
+	n := fs.Int("tail", 50, "audit: rows")
+	_ = fs.Parse(args)
+	var err error
+	switch cmd {
+	case "init":
+		err = cmdInit(*dir)
+	case "run":
+		err = cmdRun(*cfgPath)
+	case "status":
+		err = cmdStatus(*cfgPath)
+	case "hold", "release":
+		err = cmdHold(*cfgPath, cmd == "hold", fs.Args())
+	case "audit":
+		err = cmdAudit(*cfgPath, *n)
+	default:
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func envDefault(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+
+type app struct {
+	cfg   *Config
+	store *Store
+	gh    *GH
+	forge *Forge
+	proxy *Proxy
+	roles *Roles
+	gov   *Governor
+	start time.Time
+}
+
+func open(cfgPath string, withForge bool) (*app, error) {
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, err
+	}
+	st, err := openStore(filepath.Join(cfg.DataDir, "hive.db"))
+	if err != nil {
+		return nil, err
+	}
+	a := &app{cfg: cfg, store: st, start: time.Now()}
+	if withForge {
+		if a.gh, err = newGH(cfg); err != nil {
+			return nil, err
+		}
+		a.forge = &Forge{gh: a.gh, cfg: cfg, store: st}
+	}
+	return a, nil
+}
+
+func (a *app) wire() {
+	a.proxy = newProxy(a.cfg, a.store)
+	sb := &Sandbox{cfg: a.cfg, proxy: a.proxy}
+	a.roles = &Roles{cfg: a.cfg, store: a.store, forge: a.forge, git: &Git{cfg: a.cfg, gh: a.gh}, sb: sb, cool: map[string]time.Time{}}
+	a.gov = newGovernor(a.cfg, a.store, a.forge, a.roles)
+}
+
+func cmdRun(cfgPath string) error {
+	a, err := open(cfgPath, true)
+	if err != nil {
+		return err
+	}
+	defer a.store.Close()
+	a.wire()
+	if err := a.store.ClearLeases(); err != nil { // nothing can be running at start
+		return err
+	}
+	pruneRuns(a.cfg.DataDir)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	servers := []*http.Server{
+		{Addr: a.cfg.Listen, Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second},
+		{Addr: a.cfg.Proxy.Listen, Handler: a.proxy, ReadHeaderTimeout: 10 * time.Second},
+	}
+	for _, s := range servers {
+		go func() {
+			if err := s.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+				log.Fatal(err)
+			}
+		}()
+	}
+	log.Printf("hive-lite: mode=%s engine=%s repos=%d status=%s proxy=%s", a.cfg.mode(), a.cfg.Sandbox.Engine, len(a.cfg.Forge.Repos), a.cfg.Listen, a.cfg.Proxy.Listen)
+	a.gov.Loop(ctx)
+	for _, s := range servers {
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.Shutdown(sctx)
+		cancel()
+	}
+	return nil
+}
+
+// ---- status ----
+
+type statusView struct {
+	Mode       string            `json:"mode"`
+	Engine     string            `json:"engine"`
+	Started    time.Time         `json:"started"`
+	LastTick   time.Time         `json:"last_tick"`
+	TickMS     int64             `json:"tick_ms"`
+	TickErr    string            `json:"tick_error,omitempty"`
+	Load       map[string]string `json:"load"`
+	SpendToday float64           `json:"spend_today_usd"`
+	Budget     float64           `json:"budget_usd_daily"`
+	Cooling    []string          `json:"cooling"`
+	Jobs       []Job             `json:"jobs"`
+	Beads      []*Bead           `json:"beads"`
+	Runs       []Run             `json:"runs"`
+}
+
+func (a *app) status() statusView {
+	v := statusView{Mode: a.cfg.mode(), Engine: a.cfg.Sandbox.Engine, Started: a.start, Budget: a.cfg.Governor.BudgetUSDDaily}
+	v.SpendToday, _ = a.store.SpendSince(startOfDayUTC(time.Now()))
+	v.Beads, _ = a.store.Beads("stage != ? OR updated_at > ?", StMerged, time.Now().Add(-48*time.Hour).Unix())
+	v.Runs, _ = a.store.Runs(20)
+	if a.gov != nil {
+		a.gov.mu.Lock()
+		v.LastTick, v.TickMS, v.TickErr = a.gov.lastTick, a.gov.tickDur.Milliseconds(), a.gov.tickErr
+		v.Load = map[string]string{}
+		for k, l := range a.gov.load {
+			v.Load[k] = l
+		}
+		a.gov.mu.Unlock()
+		v.Jobs = a.gov.Jobs()
+		for n := range a.roles.Cooling() {
+			v.Cooling = append(v.Cooling, n)
+		}
+	}
+	return v
+}
+
+func cmdStatus(cfgPath string) error {
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	// Ask the running daemon first (it knows jobs and load); else read the DB.
+	if resp, err := http.Get("http://" + strings.Replace(cfg.Listen, "0.0.0.0", "127.0.0.1", 1) + "/api/status"); err == nil {
+		defer resp.Body.Close()
+		var v statusView
+		if json.NewDecoder(resp.Body).Decode(&v) == nil {
+			printStatus(v)
+			return nil
+		}
+	}
+	a, err := open(cfgPath, false)
+	if err != nil {
+		return err
+	}
+	defer a.store.Close()
+	fmt.Println("(daemon not reachable; from the database)")
+	printStatus(a.status())
+	return nil
+}
+
+func printStatus(v statusView) {
+	fmt.Printf("mode %s · engine %s · last tick %s (%dms) · spend today $%.2f / $%.2f\n",
+		v.Mode, v.Engine, ago(v.LastTick), v.TickMS, v.SpendToday, v.Budget)
+	for r, l := range v.Load {
+		fmt.Printf("  %s: %s\n", r, l)
+	}
+	if v.TickErr != "" {
+		fmt.Println("tick error:", v.TickErr)
+	}
+	if len(v.Cooling) > 0 {
+		fmt.Println("cooling:", strings.Join(v.Cooling, ", "))
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(w, "\nBEAD\tSTAGE\tPR\tRETRIES\tVERDICT\tLEASE\tLAST ERROR")
+	for _, b := range v.Beads {
+		lease := "-"
+		if b.OwnerRole != "" {
+			lease = b.OwnerRole
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\n", b.ID, b.Stage, prNum(b.PR), b.Retries, dash(b.Verdict), lease, trunc(b.LastError, 60))
+	}
+	w.Flush()
+}
+
+func prNum(n int) string {
+	if n == 0 {
+		return "-"
+	}
+	return "#" + strconv.Itoa(n)
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func ago(t time.Time) string {
+	if t.IsZero() {
+		return "never"
+	}
+	return time.Since(t).Round(time.Second).String() + " ago"
+}
+
+func cmdHold(cfgPath string, hold bool, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: hive-lite hold|release owner/repo#N")
+	}
+	repo, num, ok := strings.Cut(args[0], "#")
+	n, err := strconv.Atoi(num)
+	if !ok || err != nil {
+		return fmt.Errorf("ref %q: want owner/repo#N", args[0])
+	}
+	a, err := open(cfgPath, true)
+	if err != nil {
+		return err
+	}
+	defer a.store.Close()
+	ctx := context.Background()
+	path := fmt.Sprintf("/repos/%s/issues/%d/labels", repo, n)
+	if hold {
+		return a.forge.write(ctx, "", "POST", path, repo, map[string]any{"labels": []string{a.cfg.Labels.Hold}}, nil)
+	}
+	return a.forge.write(ctx, "", "DELETE", path+"/"+urlPathEscape(a.cfg.Labels.Hold), repo, nil, nil)
+}
+
+func cmdAudit(cfgPath string, n int) error {
+	a, err := open(cfgPath, false)
+	if err != nil {
+		return err
+	}
+	defer a.store.Close()
+	rows, err := a.store.AuditTail(n)
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(w, "TIME\tDECISION\tMETHOD\tPATH\tREPO\tRUN\tREASON")
+	for _, r := range rows {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", time.Unix(r.TS, 0).UTC().Format("01-02 15:04:05"), r.Decision, r.Method, trunc(r.Path, 60), r.Repo, dash(r.Run), trunc(r.Reason, 60))
+	}
+	return w.Flush()
+}
+
+// ---- HTTP ----
+
+func (a *app) routes() http.Handler {
+	m := http.NewServeMux()
+	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		a.gov.mu.Lock()
+		last := a.gov.lastTick
+		a.gov.mu.Unlock()
+		if !last.IsZero() && time.Since(last) > 5*time.Duration(a.cfg.Forge.PollIntervalSec)*time.Second+a.cfg.runTimeout() {
+			http.Error(w, "control loop stalled", http.StatusServiceUnavailable)
+			return
+		}
+		io.WriteString(w, "ok\n")
+	})
+	m.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(a.status())
+	})
+	m.HandleFunc("POST /webhook", a.webhook)
+	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = page.Execute(w, a.status())
+	})
+	return m
+}
+
+// webhook only triggers a tick: the payload is not trusted or parsed.
+func (a *app) webhook(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 25<<20))
+	if env := a.cfg.Forge.WebhookSecret; env != "" {
+		mac := hmac.New(sha256.New, []byte(os.Getenv(env)))
+		mac.Write(body)
+		if !hmac.Equal([]byte("sha256="+hex.EncodeToString(mac.Sum(nil))), []byte(r.Header.Get("X-Hub-Signature-256"))) {
+			http.Error(w, "bad signature", http.StatusUnauthorized)
+			return
+		}
+	}
+	a.gov.Poke()
+	w.WriteHeader(http.StatusAccepted)
+}
+
+var page = template.Must(template.New("p").Funcs(template.FuncMap{"ago": ago, "pr": prNum, "unix": func(t int64) string { return ago(time.Unix(t, 0)) }}).Parse(`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="10">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>hive-lite</title>
+<style>:root{color-scheme:light dark;font:14px/1.45 system-ui,sans-serif}body{max-width:1000px;margin:2rem auto;padding:0 1rem}
+h1{font-size:1.3rem}h2{font-size:1rem;margin-top:1.6rem}table{border-collapse:collapse;width:100%}
+td,th{text-align:left;padding:.3rem .5rem;border-bottom:1px solid #8884;vertical-align:top}.m{opacity:.65}.bad{color:#cf222e}code{font-size:.92em}</style></head><body>
+<h1>🐝 hive-lite <span class="m">· {{.Mode}} · {{.Engine}}</span></h1>
+<p class="m">last tick {{ago .LastTick}} ({{.TickMS}} ms) · spend today ${{printf "%.2f" .SpendToday}}{{if .Budget}} / ${{printf "%.2f" .Budget}}{{end}}
+{{range $r,$l := .Load}} · <code>{{$r}}</code> {{$l}}{{end}}{{range .Cooling}} · <span class="bad">{{.}} cooling</span>{{end}}</p>
+{{if .TickErr}}<p class="bad">{{.TickErr}}</p>{{end}}
+<h2>Running</h2>{{if .Jobs}}<table>{{range .Jobs}}<tr><td>{{.Bead}}</td><td>{{.Role}} {{.Why}}</td><td>{{ago .Started}}</td></tr>{{end}}</table>{{else}}<p class="m">idle</p>{{end}}
+<h2>Beads</h2>{{if .Beads}}<table><tr><th>bead</th><th>stage</th><th>PR</th><th>retries</th><th>verdict</th><th>last error</th></tr>
+{{range .Beads}}<tr><td>{{.ID}} <span class="m">{{.Title}}</span></td><td>{{.Stage}}</td><td>{{pr .PR}}</td><td>{{.Retries}}</td><td>{{.Verdict}}</td><td class="m">{{.LastError}}</td></tr>{{end}}</table>{{else}}<p class="m">none</p>{{end}}
+<h2>Recent runs</h2>{{if .Runs}}<table><tr><th>run</th><th>bead</th><th>role</th><th>agent</th><th>status</th><th>cost</th></tr>
+{{range .Runs}}<tr><td class="m">{{.ID}}</td><td>{{.Bead}}</td><td>{{.Role}}</td><td>{{.Agent}}</td><td>{{.Status}} <span class="m">{{.Detail}}</span></td><td>${{printf "%.3f" .Cost}}</td></tr>{{end}}</table>{{end}}
+</body></html>`))
+
+// ---- init ----
+
+const tomlTemplate = `# hive-lite configuration. Internal tracking lives in data_dir/hive.db;
+# the forge only sees labels people set, PRs, one review, and escalations.
+
+data_dir = "./.hive-lite"
+listen   = "127.0.0.1:3107"
+
+[forge]
+type = "github"
+repos = ["org/target-repo"]
+poll_interval_sec = 60
+token_env = "GITHUB_TOKEN"        # or app_id / installation_id / key_file
+
+[labels]
+actionable  = "hive/actionable"
+hold        = "hive/hold"
+needs_human = "needs-human"
+
+[governor]
+autonomy_mode    = "advisory"     # advisory | pr-hold | auto-merge
+max_open_prs     = 3
+max_parallel     = 2
+run_timeout_sec  = 600
+idle_timeout_sec = 120
+max_retries      = 3
+budget_usd_daily = 25.0
+post_reviews     = "final"        # final | all
+
+[roles]
+worker   = ["claude"]
+reviewer = ["claude"]
+
+[agents.claude]
+backend  = "claude"
+model    = "claude-sonnet-5-5"
+provider = "anthropic"
+price_in_mtok  = 3.0
+price_out_mtok = 15.0
+
+[providers.anthropic]
+upstream = "https://api.anthropic.com"
+key_env  = "ANTHROPIC_API_KEY"    # held only by the daemon
+auth     = "x-api-key"            # or anthropic-oauth for a CLAUDE_CODE_OAUTH_TOKEN
+
+[sandbox]
+engine = "podman"
+image  = "ghcr.io/hivecommons/hive:v6-latest"
+
+[proxy]
+listen = "127.0.0.1:3108"
+`
+
+const factsTemplate = `# Project facts for hive-lite agents (max 25 bullets, injected verbatim).
+# Change these only through reviewed pull requests.
+
+- Run the test suite with the repository's documented command before finishing.
+`
+
+func cmdInit(dir string) error {
+	for path, body := range map[string]string{"hive.toml": tomlTemplate, ".hive/facts.md": factsTemplate} {
+		p := filepath.Join(dir, path)
+		if _, err := os.Stat(p); err == nil {
+			fmt.Println("exists, kept:", p)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			return err
+		}
+		fmt.Println("wrote", p)
+	}
+	return nil
+}
