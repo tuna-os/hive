@@ -1485,6 +1485,10 @@ cascade, ghost and terminal effects are retired; there is no side-by-side
 legacy view. Saved `?kiosk=1&view=matrix` display URLs keep working as a
 deprecated alias that opens the reader; prefer `?kiosk=1&view=reader`. The
 `mx.*` URL options and `hive.matrix.*` browser preferences are ignored.
+On the tuna pilot fork line the retired Matrix view is retained at
+`view=matrix` as a separate display (see
+[Matrix display](streaming-the-activity-monitor.md#matrix-display-tuna-pilot-line));
+`view=reader` remains the Code activity reader above.
 
 The internal `dashboard.matrix.*` configuration names and `/api/matrix/lines`
 endpoint are deprecated names retained for compatibility; do not rename existing
@@ -1544,7 +1548,9 @@ Buffers no longer persist across restarts, including the legacy Matrix line
 projection. Existing `/data/matrix-lines.json` files are neither restored nor
 updated; operators may remove such historical files according to their own
 retention policy. The sentinel evaluated-head map remains separate and persists.
-There is no `dashboard.matrix.workspaces` setting or pre-push capture.
+On the tuna pilot fork line, `dashboard.matrix.workspaces: true` separately
+opts into passive managed-workspace capture (off by default; see
+[Matrix display](streaming-the-activity-monitor.md#matrix-display-tuna-pilot-line)).
 
 ## PR review and link signals
 

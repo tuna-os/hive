@@ -12,7 +12,10 @@ import (
 // keys.
 // The dashboard.matrix names are deprecated but retained for configuration compatibility.
 type DashboardMatrixConfig struct {
-	Enabled      bool     `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Workspaces separately opts into unpublished edits in managed workspaces
+	// (tuna pilot passive code activity; separate from pushed PR patches).
+	Workspaces   bool     `yaml:"workspaces,omitempty" json:"workspaces,omitempty"`
 	Repos        []string `yaml:"repos,omitempty" json:"repos,omitempty"`
 	ExcludePaths []string `yaml:"exclude_paths,omitempty" json:"exclude_paths,omitempty"`
 }

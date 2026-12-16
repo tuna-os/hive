@@ -343,12 +343,106 @@ The separate Code activity channel uses the
 its display, source restrictions, compatibility and access policy.
 Dashboard authentication alone does not authorize broadcasting.
 
+### Matrix display (tuna pilot line)
+
+Use **Code activity** in the Activity Monitor toolbar to open a passive,
+full-screen diff reader. Its URL is
+`/?kiosk=1&view=matrix&mx.effect=cascade`. This is a code activity view, not
+a simulated editor. It shows complete changed regions, in order, with green
+`+` additions and red `−` removals. Indentation, blank lines and repeated lines
+stay intact. Long paragraphs wrap. Unchanged context is not collected.
+
+Each block names its repository, file and observation time. **Pushed PR**
+blocks link to the real pull request. **In progress** blocks name the managed
+agent workspace and compare its unpublished changes with Git HEAD. Workspace
+ownership is not proof that a particular model wrote every byte. A snapshot
+is not a keystroke stream and does not prove an edit was tested or retained.
+
+Both sources require dashboard read access and an explicit public-repository
+allowlist. Published patches also require a positively identified hive author.
+Unpublished edits require a separate, default-off opt-in:
+
+```yaml
+dashboard:
+  matrix:
+    enabled: true
+    workspaces: true
+    repos: [owner/public-repository]
+    exclude_paths: ["deploy/**"]
+```
+
+Workspace discovery includes configured agents under `$HIVE_WORK_DIR`
+(`/data/agents` by default) and temporary subtrees owned by a registered,
+isolated agent UID. Shared, root and dashboard-service UIDs cannot authorize
+temporary capture. Symlinked directories are not followed; ownership is checked
+again before sampling temporary checkouts. Existing filesystem permissions
+remain in force; unreadable checkouts are skipped. Agent terminals and arbitrary
+host paths are not inspected. Discovery runs every 30 seconds, inspecting at most
+4,096 top-level temporary entries; two workspaces are sampled per two-second
+batch, round-robin, with a shared 64-workspace bound. New files, edits and
+deletions are included. Git commands are read-only, time-bounded and
+output-bounded; external diff drivers, text
+converters and configured clean/process filters are disabled. The collector
+verifies repository visibility on GitHub before publishing a changed workspace
+snapshot. Unknown visibility, private repositories and origins outside the
+allowlist fail closed.
+
+Both sides of a diff pass the same secret, entropy and path filters. An unsafe
+line drops its whole changed region; oversized regions are omitted, not cut
+into fragments. Limits are 4,096 runes per line, 16 KiB per block, 200 changed
+lines per head/snapshot, 600 per minute, and a 2,000-line / 512-KiB text
+backlog. Blocks are admitted, paged and evicted whole. Policy changes clear
+the backlog and advance its epoch so browsers forget old code.
+
+**Unpublished edits can contain sensitive work even in a public repository.**
+Secret detection is heuristic, not a disclosure guarantee. Keep `workspaces`
+off for public broadcasts unless the owner separately approves exposing
+unfinished work. Dashboard authentication alone does not make broadcasting
+safe. The existing Matrix Twitch channel and overlay remain default-off.
+
+The reader scrolls slowly and holds when caught up. **Pause**, `P`, Space,
+scrolling and touch let a viewer inspect a paragraph. Hidden tabs pause.
+Reduced motion uses a static, scrollable set of whole blocks, not auto-pages.
+Buffered replay is off by default. Enable **Replay buffered changes** or
+`mx.replay=on` to loop the bounded history; those blocks say **Buffered replay**.
+The browser retains at most 1,200 lines / 256 KiB of estimated text, and the
+animated viewport holds at most 32 whole block cards.
+
+Display options use `mx.*` URL parameters and `hive.matrix.*` local storage:
+
+| `mx.effect` | Display |
+|---|---|
+| `cascade` (default) | Readable code activity: complete green additions and red removals. Unknown effects use this view. |
+| `rain` | Decorative falling characters from added lines only. |
+| `ghost` | Decorative editor-style typing of added lines, grouped by PR, with at most six tabs. |
+| `terminal` | Decorative green added-line scroll with repository and file captions. |
+
+The three decorative effects retain a 120-line addition-only window and
+omit blank or over-160-rune lines. They can replay old lines; their animation
+is not proof of fresh activity. `mx.speed` (0.1–5, default 1) and `mx.fps`
+(1–60, default 30) set playback speed. `mx.palette` and `mx.captions` apply to
+the decorative canvas; the diff reader keeps its red/green semantics and
+provenance labels.
+
+### Pull contract
+
+`GET /api/matrix/lines?since=<seq>&max=<n>` is authenticated and `no-store`.
+Each row includes `seq`, `block`, `change` (`add` or `remove`), `stage`
+(`in-progress` or `pushed`), repository, file, head and observation time.
+Workspace rows include `agent`; their PR number is zero, not a fabricated PR.
+`seq` in the response is the continuation cursor; `latest` is the newest
+available sequence, and `epoch` identifies the current capture policy.
+Keep paging while `seq < latest`. A page never splits a block; a small `max`
+can return one whole block of up to 200 lines. The `code-lines` SSE event
+still contains only a sequence nudge, never source text.
+
 [`overlays/hive-hosted-matrix/`](../deploy/stream/overlays/hive-hosted-matrix/kustomization.yaml)
 reuses the streamer image and base as a separate instance. It renders Deployment,
 ConfigMap and NetworkPolicy `matrix-hive-stream` in namespace `hive-stream-matrix`,
 with separate pod selectors and secret references scoped to that namespace.
-It opens `/?kiosk=1&view=matrix&sound=off` (the deprecated alias, which now
-shows Code activity) and sets `STREAM_AUDIO=silent`.
+It opens `/?kiosk=1&view=matrix&sound=off` (on this fork line that shows the
+pilot Matrix display; upstream serves Code activity there) and sets
+`STREAM_AUDIO=silent`.
 Its independent process and deployment isolate restarts and failures from the
 existing stream. The `hive-hosted` overlay and `twitch.tv/hivecommons` are
 unaffected.
@@ -357,8 +451,9 @@ unaffected.
 channel.** The overlay has `replicas: 0`; applying it starts no streamer.
 Channel availability alone does not authorize activation. The owner must:
 
-1. Confirm the deployed dashboard build serves Code activity for
-   `view=matrix` (the alias the overlay opens) and `view=reader`. A build without it broadcasts the ordinary kiosk
+1. Confirm the deployed dashboard build serves the Matrix display for
+   `view=matrix` (the view the overlay opens) and Code activity for
+   `view=reader`. A build without either broadcasts the ordinary kiosk
    Activity Monitor on the separate channel, not code changes.
 2. Enable `dashboard.matrix` with an explicit, reviewed public repo allowlist
    and verify Code activity and its author restriction and scrub/drop rules

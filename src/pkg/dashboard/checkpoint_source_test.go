@@ -301,7 +301,10 @@ func TestCheckpointAPIAuthColdAndEpoch(t *testing.T) {
 	s.MatrixObserver(cfg)(matrixObs(1, "real-head", sentinel.File{Path: "a.go", Patch: "@@ -1,2 +0,0 @@\n-old\n-old\n"}))
 	select {
 	case frame := <-frames:
-		if string(frame) != matrixCodeLinesSSEFrame(0) {
+		// Upstream waits for the seq-0 checkpoint nudge; the tuna pilot legacy
+		// projection also admits these removal lines, so its ingest frame
+		// (seq 2) satisfies the same "observer finished" barrier.
+		if string(frame) != matrixCodeLinesSSEFrame(0) && string(frame) != matrixCodeLinesSSEFrame(2) {
 			t.Fatalf("unexpected frame %q", frame)
 		}
 	case <-time.After(2 * time.Second):

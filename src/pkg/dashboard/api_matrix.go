@@ -56,7 +56,9 @@ func (s *Server) currentMatrixConfig() config.DashboardMatrixConfig {
 }
 
 // matrixActiveSource returns the active matrix line source and its active config,
-// or (nil, nil) if the source is nil or the flag is off/inactive.
+// or (nil, nil) if the source is nil or the flag is off/inactive. It starts
+// an enabled source independently of sentinel sweeps, so workspace edits do
+// not wait for a PR push or a GitHub polling cycle (tuna pilot).
 func (s *Server) matrixActiveSource() (*matrixSource, *config.DashboardMatrixConfig) {
 	if s == nil {
 		return nil, nil
@@ -65,22 +67,33 @@ func (s *Server) matrixActiveSource() (*matrixSource, *config.DashboardMatrixCon
 	if !cfg.Active() {
 		return nil, nil
 	}
+	s.MatrixObserver(cfg)
 	s.matrixMu.Lock()
-	defer s.matrixMu.Unlock()
-	if s.matrix == nil {
+	m := s.matrix
+	s.matrixMu.Unlock()
+	if m == nil {
 		return nil, nil
 	}
-	mCfg := s.matrix.cfg.Load()
+	mCfg := m.cfg.Load()
 	if mCfg == nil || !mCfg.Active() {
 		return nil, nil
 	}
-	return s.matrix, &cfg
+	if s.deps != nil && s.deps.AgentMgr != nil {
+		m.workspaceOnce.Do(func() { go s.watchMatrixWorkspaces(m) })
+	}
+	return m, &cfg
 }
 
 type matrixLinesResponse struct {
-	Seq    uint64       `json:"seq"`
-	Source string       `json:"source"`
-	Lines  []matrixLine `json:"lines"`
+	// Seq is the continuation cursor: pass it back as `since` for the next
+	// page. Latest is the newest sequence in the backlog; Epoch identifies
+	// the current capture policy (browsers forget content on change).
+	Seq        uint64       `json:"seq"`
+	Latest     uint64       `json:"latest"`
+	Epoch      uint64       `json:"epoch"`
+	Source     string       `json:"source"`
+	Workspaces bool         `json:"workspaces"`
+	Lines      []matrixLine `json:"lines"`
 	// More is true only when another line this caller may see remains.
 	More bool `json:"more"`
 	// LastIngestAt is when the pass that feeds this source last finished
@@ -132,16 +145,24 @@ func (s *Server) handleMatrixLines(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Filter inside the scan so max counts only lines this caller may see.
-	lines, latest, more := src.SinceMatching(since, limit, func(l matrixLine) bool {
-		return cfg.RepoAllowed(l.Repo)
+	// Whole blocks are paged: a page never splits a block, so a small max
+	// can return one whole block.
+	lines, cursor, latest, epoch := src.SinceFiltered(since, limit, cfg)
+	rest, _, _ := src.SinceMatching(cursor, 1, func(l matrixLine) bool {
+		return cfg.RepoAllowed(l.Repo) && !(l.Stage == "in-progress" && !cfg.Workspaces) &&
+			!matrixPathDenied(l.Path, cfg.ExcludePaths)
 	})
+	more := len(rest) > 0
 
 	w.Header().Set("Content-Type", "application/json")
 	resp := matrixLinesResponse{
-		Seq:    latest,
-		Source: "pushed-lines",
-		Lines:  lines,
-		More:   more,
+		Seq:        cursor,
+		Latest:     latest,
+		Epoch:      epoch,
+		Source:     "pushed-lines",
+		Workspaces: cfg.Workspaces,
+		Lines:      lines,
+		More:       more,
 	}
 	if last, nextS := src.ingestStatus(src.now()); !last.IsZero() {
 		resp.LastIngestAt = &last

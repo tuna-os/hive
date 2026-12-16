@@ -52,6 +52,7 @@ css/sessions.css
 css/kiosk.css
 css/popout.css
 css/reader.css
+css/matrix.css
 css/skin-layout.css
 css/variables.css
 css/skins.css
@@ -60,6 +61,7 @@ glue/style-close-body-open.html
 js/skin-boot.js
 js/auth-headers.js
 js/reader.js
+js/matrix.js
 js/boot.js
 js/form-factors.js
 js/skin-engine.js

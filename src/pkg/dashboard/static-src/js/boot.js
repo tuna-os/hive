@@ -36,12 +36,19 @@
 (function(){
   var kiosk=false, popout=false, display=false, view='', sound=true, density='', shift=false;
   try { var u=new URL(window.location.href); kiosk=u.searchParams.get('kiosk')==='1'; view=u.searchParams.get('view'); popout=u.searchParams.get('popout')==='1'; display=u.searchParams.get('display')==='1'; density=u.searchParams.get('density')==='tv'?'tv':''; shift=u.searchParams.get('shift')==='1'; sound=new URL(window.location.href).searchParams.get('sound')!=='off'; } catch(e) {}
-  // Code activity is the sole opt-in code display (#16477); view=matrix is a
-  // deprecated alias so saved Matrix display URLs open the reader.
-  window.HIVE_READER = kiosk && (view === 'reader' || view === 'matrix');
+  // Code activity reader (view=reader, upstream #16477) and the tuna pilot
+  // Matrix display (view=matrix) are separate kiosk views. Upstream's
+  // deprecated view=matrix reader alias is dropped on this fork line so
+  // pilot fleet URLs keep opening Matrix.
+  window.HIVE_READER = kiosk && view === 'reader';
+  window.HIVE_MATRIX = kiosk && view === 'matrix';
   if(window.HIVE_READER){
     document.body.classList.add('reader-mode');
     document.addEventListener('DOMContentLoaded', function(){ typeof hiveReaderStart === 'function' && hiveReaderStart(); });
+  }
+  if(window.HIVE_MATRIX){
+    document.body.classList.add('matrix-mode');
+    document.addEventListener('DOMContentLoaded', function(){ typeof hiveMatrixStart === 'function' && hiveMatrixStart(); });
   }
   window.HIVE_KIOSK=kiosk;
   window.HIVE_POPOUT=popout&&!kiosk;

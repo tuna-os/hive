@@ -28,7 +28,7 @@ func TestReaderUIWiring(t *testing.T) {
 			t.Errorf("reader.js missing %q", want)
 		}
 	}
-	for _, want := range []string{"window.HIVE_READER = kiosk && (view === 'reader' || view === 'matrix');", "document.body.classList.add('reader-mode');", "hiveReaderStart();", "if (window.HIVE_READER) window.hiveReaderAttach(source);", `id="oc-matrix-tab" href="?kiosk=1&amp;view=reader"`, "getElementById('oc-matrix-tab')"} {
+	for _, want := range []string{"window.HIVE_READER = kiosk && view === 'reader';", "window.HIVE_MATRIX = kiosk && view === 'matrix';", "document.body.classList.add('reader-mode');", "hiveReaderStart();", "if (window.HIVE_READER) window.hiveReaderAttach(source);", `id="oc-matrix-tab" href="?kiosk=1&amp;view=reader"`, "getElementById('oc-matrix-tab')"} {
 		if !strings.Contains(html, want) {
 			t.Errorf("generated page missing %q", want)
 		}
@@ -142,7 +142,7 @@ async function scenario(query, opts = {}) {
   for (const fn of docEvents.DOMContentLoaded || []) fn();
   const flush = async () => {for (let i = 0; i < 64; i++) await Promise.resolve()};
   await flush();
-  assert.equal(!!win.HIVE_READER, /[?&]kiosk=1(&|$)/.test(query) && /[?&]view=(reader|matrix)(&|$)/.test(query), query);
+  assert.equal(!!win.HIVE_READER, /[?&]kiosk=1(&|$)/.test(query) && /[?&]view=reader(&|$)/.test(query), query);
   if (!win.HIVE_READER) {assert.equal(requests.length, 0); assert(!doc.getElementById('hive-reader')); return;}
   const byClass = n => elements.find(e => e.className === n);
   const feed = byClass('reader-feed'), statusEl = byClass('reader-status'), button = byClass('reader-pause');
@@ -253,7 +253,8 @@ async function scenario(query, opts = {}) {
 }
 (async () => {
   await scenario(''); await scenario('?view=reader'); await scenario('?view=matrix'); await scenario('?kiosk=1');
-  // Saved Matrix display URLs (view=matrix) are a deprecated alias for the reader.
+  // On this fork line view=matrix opens the pilot Matrix display instead;
+  // the reader scenario must stay inactive there.
   await scenario('?kiosk=1&view=matrix&sound=off');
   await scenario(toolbarQuery);
   await scenario('?kiosk=1&view=reader', {reduced: true});

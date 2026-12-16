@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -41,9 +42,40 @@ func matrixObs(number int, head string, files ...sentinel.File) github.SentinelP
 	}
 }
 
+// matrixPacketObs builds a source-independent observation (the pilot
+// workspace/block projection input); matrixObs above builds the sentinel
+// observation for the pushed-line projection.
+func matrixPacketObs(number int, head string, files ...sentinel.File) matrixObservation {
+	obs := matrixObservation{stage: "pushed", Repo: matrixTestRepo, Number: number, HeadSHA: head,
+		Author: "hive-bot", HiveIdentified: true}
+	for _, file := range files {
+		obs.Files = append(obs.Files, matrixFile{Path: file.Path, Patch: file.Patch})
+	}
+	return obs
+}
+
+func matrixSeparatedPatch(lines ...string) string {
+	var b strings.Builder
+	for _, line := range lines {
+		b.WriteString("@@ -0,0 +1 @@\n+" + line + "\n")
+	}
+	return b.String()
+}
+
 func matrixPatch(lines ...string) string {
 	var b strings.Builder
 	b.WriteString("--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n")
+	for _, l := range lines {
+		b.WriteString("+" + l + "\n")
+	}
+	return b.String()
+}
+
+// matrixHunkOnly is matrixPatch without file headers, for concatenating
+// several hunks into one patch (headers mid-patch would read as changes).
+func matrixHunkOnly(lines ...string) string {
+	var b strings.Builder
+	b.WriteString("@@ -0,0 +1 @@\n")
 	for _, l := range lines {
 		b.WriteString("+" + l + "\n")
 	}
@@ -70,8 +102,8 @@ func TestMatrixSourceDropsSecretsFromFixturePatch(t *testing.T) {
 	scrubbed := "aws_key = " + awsKey
 	paneToken := "key: sk-" + "abc123def"
 	files := []sentinel.File{
-		{Path: "pkg/client.go", Patch: matrixPatch(
-			"func main() {",
+		{Path: "pkg/client.go", Patch: matrixHunkOnly(
+			"func main() {") + matrixHunkOnly(
 			"token := \""+ghToken+"\"",
 			scrubbed,
 			paneToken,
@@ -80,13 +112,12 @@ func TestMatrixSourceDropsSecretsFromFixturePatch(t *testing.T) {
 			"MIIEowIBAAKCAQEA",
 			"abc",
 			"-----END RSA PRIVATE KEY-----",
-			"return nil",
-		)},
-		{Path: "certs/server.pem", Patch: matrixPatch("pem visible line")},
-		{Path: ".env", Patch: matrixPatch("DB_HOST=localhost")},
-		{Path: "deploy/secrets.yaml", Patch: matrixPatch("password: hunter2")},
+		) + matrixHunkOnly("return nil")},
+		{Path: "certs/server.pem", Patch: matrixHunkOnly("pem visible line")},
+		{Path: ".env", Patch: matrixHunkOnly("DB_HOST=localhost")},
+		{Path: "deploy/secrets.yaml", Patch: matrixHunkOnly("password: hunter2")},
 	}
-	if got := m.ingest(matrixObs(1, "h1", files...)); got != 2 {
+	if got := m.ingestObservation(matrixPacketObs(1, "h1", files...)); got != 2 {
 		t.Fatalf("ingest added %d lines, want 2", got)
 	}
 	var got []string
@@ -237,6 +268,68 @@ func TestMatrixAddedLines(t *testing.T) {
 	}
 }
 
+func TestMatrixAcceptBlockLine(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+		ok   bool
+	}{
+		{name: "whitespace preserved", in: "  return x + y  ", want: "  return x + y  ", ok: true},
+		{name: "blank preserved", in: "   ", want: "   ", ok: true},
+		{name: "invalid utf8", in: "bad \xff byte"},
+		{name: "control char", in: "esc \x1b[31m red"},
+		{name: "tab allowed", in: "a\tb", want: "a\tb", ok: true},
+		{name: "full paragraph at rune bound", in: strings.Repeat("ab ", 1365) + "x", want: strings.Repeat("ab ", 1365) + "x", ok: true},
+		{name: "over rune bound dropped not truncated", in: strings.Repeat("ab ", 1366)},
+		{name: "entropy run", in: "sum := " + strings.Repeat("0f", 16)},
+		{name: "entropy run 31 ok", in: "id " + strings.Repeat("a", 31), want: "id " + strings.Repeat("a", 31), ok: true},
+		{name: "redaction marker", in: "value <redacted> here"},
+		{name: "scrub changes", in: "key AKIA" + "IOSFODNN7EXAMPLE end"},
+		{name: "yaml password", in: "password: hunter2"},
+		{name: "env api key", in: "API_KEY=abc123"},
+		{name: "quoted secret", in: `secret: "x"`},
+		{name: "json password", in: `"password": "hunter2"`},
+		{name: "json api key compact", in: `"api_key":"abc"`},
+		{name: "php password", in: `'password' => 'hunter2'`},
+		{name: "ruby symbol token", in: `token: "abc"`},
+		{name: "go short declare kept", in: "token := parse(r)", want: "token := parse(r)", ok: true},
+		{name: "comment kept", in: "// the token is refreshed hourly", want: "// the token is refreshed hourly", ok: true},
+		{name: "identifier kept", in: "tokenize(line)", want: "tokenize(line)", ok: true},
+		{name: "pane scrub changes", in: "use sk-" + "abcdef12 now"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := matrixAcceptBlockLine(tc.in)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("matrixAcceptBlockLine(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestMatrixDiffBlocksPreserveParagraphsAndRejectUnsafeRegions(t *testing.T) {
+	patch := "--- a/f\n+++ b/f\n@@ -1,2 +1,4 @@\n-old paragraph\n+  new paragraph\n+\n+}\n+}\n context\n+safe neighbour\n+password: hunter2\n context\n+--- actual code, not a header\n"
+	blocks := matrixDiffBlocks(patch)
+	if len(blocks) != 2 {
+		t.Fatalf("got %d safe regions, want the replacement and final addition", len(blocks))
+	}
+	want := []matrixPatchLine{{"remove", "old paragraph"}, {"add", "  new paragraph"}, {"add", ""}, {"add", "}"}, {"add", "}"}}
+	if !slices.Equal(blocks[0].lines, want) || blocks[1].lines[0].text != "--- actual code, not a header" {
+		t.Fatalf("paragraph changed: %#v", blocks)
+	}
+	for name, patch := range map[string]string{
+		"empty": "", "binary": "@@\n+a\x00b", "blank only": matrixPatch("", "  "),
+		"removed secret":      "@@\n-password: hunter2\n+safe looking replacement\n",
+		"context armour":      "@@\n -----BEGIN X-----\n-abc\n+def\n@@\n ghi\n+short fragment\n -----END X-----\n",
+		"oversized paragraph": matrixPatch(matrixUniqueLines("line", matrixMaxLinesPerHead+1)...),
+	} {
+		if got := matrixDiffBlocks(patch); len(got) != 0 {
+			t.Errorf("%s leaked a partial/unsafe region: %#v", name, got)
+		}
+	}
+}
+
 func TestMatrixLang(t *testing.T) {
 	for path, want := range map[string]string{"a/b.go": "go", "x.TSX": "typescript", "Makefile": "", "s.yml": "yaml"} {
 		if got := matrixLang(path); got != want {
@@ -248,35 +341,35 @@ func TestMatrixLang(t *testing.T) {
 func TestMatrixSourceDedup(t *testing.T) {
 	m, clk := newTestMatrixSource(t, matrixTestConfig())
 	file := sentinel.File{Path: "a.go", Patch: matrixPatch("one", "two", "one")}
-	if got := m.ingest(matrixObs(1, "h1", file)); got != 2 {
-		t.Fatalf("first ingest = %d, want 2", got)
+	if got := m.ingestObservation(matrixPacketObs(1, "h1", file)); got != 3 {
+		t.Fatalf("repeated paragraph line lost: got %d, want 3", got)
 	}
-	if got := m.ingest(matrixObs(1, "h1", file)); got != 0 {
+	if got := m.ingestObservation(matrixPacketObs(1, "h1", file)); got != 0 {
 		t.Fatalf("same head re-observed added %d", got)
 	}
 	rebased := sentinel.File{Path: "a.go", Patch: matrixPatch("one", "two", "three")}
-	if got := m.ingest(matrixObs(1, "h2", rebased)); got != 1 {
-		t.Fatalf("rebased head added %d, want 1 new line", got)
+	if got := m.ingestObservation(matrixPacketObs(1, "h2", rebased)); got != 3 {
+		t.Fatalf("changed paragraph must remain complete: got %d, want 3", got)
 	}
 	other := sentinel.File{Path: "b.go", Patch: matrixPatch("one")}
-	if got := m.ingest(matrixObs(1, "h2", other)); got != 1 {
+	if got := m.ingestObservation(matrixPacketObs(1, "h2", other)); got != 1 {
 		t.Fatalf("same line in another file added %d, want 1", got)
 	}
-	if got := m.ingest(matrixObs(2, "h1", file)); got != 2 {
-		t.Fatalf("another PR added %d, want 2", got)
+	if got := m.ingestObservation(matrixPacketObs(2, "h1", file)); got != 3 {
+		t.Fatalf("another PR lost paragraph lines: got %d, want 3", got)
 	}
 	clk.advance(matrixDedupTTL + time.Minute)
-	if got := m.ingest(matrixObs(3, "h", sentinel.File{Path: "c.go", Patch: matrixPatch("z")})); got != 1 {
+	if got := m.ingestObservation(matrixPacketObs(3, "h", sentinel.File{Path: "c.go", Patch: matrixPatch("z")})); got != 1 {
 		t.Fatalf("fresh PR added %d", got)
 	}
-	if _, ok := m.prs[matrixTestRepo+"#1"]; ok {
+	if _, ok := m.prs[matrixTestRepo+"#1:"]; ok {
 		t.Fatalf("PR set older than the TTL was not pruned")
 	}
 	if m.totalHashes != 1 {
 		t.Fatalf("totalHashes = %d after prune, want 1", m.totalHashes)
 	}
-	if got := m.ingest(matrixObs(1, "h2", file)); got != 2 {
-		t.Fatalf("after TTL expiry re-observed head added %d, want 2", got)
+	if got := m.ingestObservation(matrixPacketObs(1, "h2", file)); got != 3 {
+		t.Fatalf("expired paragraph lost lines: got %d, want 3", got)
 	}
 }
 
@@ -286,13 +379,17 @@ func TestMatrixSourcePerHeadCap(t *testing.T) {
 		{Path: "a.go", Patch: matrixPatch(matrixUniqueLines("a", 150)...)},
 		{Path: "b.go", Patch: matrixPatch(matrixUniqueLines("b", 150)...)},
 	}
-	if got := m.ingest(matrixObs(1, "h1", files...)); got != matrixMaxLinesPerHead {
-		t.Fatalf("ingest = %d, want %d", got, matrixMaxLinesPerHead)
+	if got := m.ingestObservation(matrixPacketObs(1, "h1", files...)); got != 150 {
+		t.Fatalf("head budget split a paragraph: got %d, want 150", got)
 	}
-	if got := m.ingest(matrixObs(1, "h1", sentinel.File{Path: "c.go", Patch: matrixPatch("more")})); got != 0 {
-		t.Fatalf("head over its cap still added %d", got)
+	tail := sentinel.File{Path: "c.go", Patch: matrixPatch(matrixUniqueLines("tail", 50)...)}
+	if got := m.ingestObservation(matrixPacketObs(1, "h1", tail)); got != 50 {
+		t.Fatalf("exact-fit paragraph = %d, want 50", got)
 	}
-	if got := m.ingest(matrixObs(1, "h2", sentinel.File{Path: "c.go", Patch: matrixPatch("more")})); got != 1 {
+	if got := m.ingestObservation(matrixPacketObs(1, "h1", sentinel.File{Path: "d.go", Patch: matrixPatch("overflow")})); got != 0 {
+		t.Fatalf("head over cap still added %d", got)
+	}
+	if got := m.ingestObservation(matrixPacketObs(1, "h2", sentinel.File{Path: "d.go", Patch: matrixPatch("new head")})); got != 1 {
 		t.Fatalf("new head added %d, want 1", got)
 	}
 }
@@ -328,13 +425,13 @@ func TestMatrixSourceRateLimit(t *testing.T) {
 	m, clk := newTestMatrixSource(t, matrixTestConfig())
 	total := 0
 	for pr := 1; pr <= 4; pr++ {
-		total += m.ingest(matrixObs(pr, "h", sentinel.File{Path: "a.go", Patch: matrixPatch(matrixUniqueLines(fmt.Sprint(pr), 175)...)}))
+		total += m.ingestObservation(matrixPacketObs(pr, "h", sentinel.File{Path: "a.go", Patch: matrixPatch(matrixUniqueLines(fmt.Sprint(pr), 175)...)}))
 	}
-	if total != matrixMaxLinesPerRate || m.rateDropped != 1 {
-		t.Fatalf("accepted %d (dropped %d), want %d", total, m.rateDropped, matrixMaxLinesPerRate)
+	if total != 525 || m.rateDropped != 1 {
+		t.Fatalf("rate budget split a paragraph: accepted %d (dropped %d), want 525", total, m.rateDropped)
 	}
 	clk.advance(matrixRateWindow)
-	if got := m.ingest(matrixObs(5, "h", sentinel.File{Path: "a.go", Patch: matrixPatch("next window")})); got != 1 {
+	if got := m.ingestObservation(matrixPacketObs(5, "h", sentinel.File{Path: "a.go", Patch: matrixPatch("next window")})); got != 1 {
 		t.Fatalf("next window accepted %d", got)
 	}
 }
@@ -343,12 +440,12 @@ func TestMatrixSourceDedupBounds(t *testing.T) {
 	m, clk := newTestMatrixSource(t, matrixTestConfig())
 	for pr := 1; pr <= matrixMaxTrackedPRs+20; pr++ {
 		clk.advance(time.Second)
-		m.ingest(matrixObs(pr, "h", sentinel.File{Path: "a.go", Patch: matrixPatch(fmt.Sprintf("pr %d", pr))}))
+		m.ingestObservation(matrixPacketObs(pr, "h", sentinel.File{Path: "a.go", Patch: matrixPatch(fmt.Sprintf("pr %d", pr))}))
 	}
 	if len(m.prs) != matrixMaxTrackedPRs {
 		t.Fatalf("tracked PRs = %d, want %d", len(m.prs), matrixMaxTrackedPRs)
 	}
-	if _, ok := m.prs[matrixTestRepo+"#1"]; ok {
+	if _, ok := m.prs[matrixTestRepo+"#1:"]; ok {
 		t.Fatalf("oldest PR set was not evicted")
 	}
 
@@ -358,13 +455,13 @@ func TestMatrixSourceDedupBounds(t *testing.T) {
 	m2, clk2 := newTestMatrixSource(t, matrixTestConfig())
 	for pr := 1; pr <= 4; pr++ {
 		clk2.advance(time.Second)
-		m2.ingest(matrixObs(pr, "h", sentinel.File{Path: "a.go", Patch: matrixPatch(matrixUniqueLines(fmt.Sprint(pr), 20)...)}))
+		m2.ingestObservation(matrixPacketObs(pr, "h", sentinel.File{Path: "a.go", Patch: matrixSeparatedPatch(matrixUniqueLines(fmt.Sprint(pr), 20)...)}))
 	}
 	if m2.totalHashes > matrixMaxDedupHashes || len(m2.prs) != 2 {
 		t.Fatalf("hash cap not held: total=%d prs=%d", m2.totalHashes, len(m2.prs))
 	}
 	m3, _ := newTestMatrixSource(t, matrixTestConfig())
-	m3.ingest(matrixObs(1, "h", sentinel.File{Path: "a.go", Patch: matrixPatch(matrixUniqueLines("x", 60)...)}))
+	m3.ingestObservation(matrixPacketObs(1, "h", sentinel.File{Path: "a.go", Patch: matrixSeparatedPatch(matrixUniqueLines("x", 60)...)}))
 	if m3.totalHashes != 0 || len(m3.prs) != 0 {
 		t.Fatalf("single over-cap PR kept: total=%d prs=%d", m3.totalHashes, len(m3.prs))
 	}
@@ -480,11 +577,11 @@ func TestServerMatrixObserver(t *testing.T) {
 
 func TestMatrixSourceExpiredHashInLivePR(t *testing.T) {
 	m, clk := newTestMatrixSource(t, matrixTestConfig())
-	m.ingest(matrixObs(1, "h1", sentinel.File{Path: "a.go", Patch: matrixPatch("a")}))
+	m.ingestObservation(matrixPacketObs(1, "h1", sentinel.File{Path: "a.go", Patch: matrixPatch("a")}))
 	clk.advance(matrixDedupTTL - time.Hour)
-	m.ingest(matrixObs(1, "h2", sentinel.File{Path: "a.go", Patch: matrixPatch("b")}))
+	m.ingestObservation(matrixPacketObs(1, "h2", sentinel.File{Path: "a.go", Patch: matrixPatch("b")}))
 	clk.advance(2 * time.Hour)
-	if got := m.ingest(matrixObs(1, "h3", sentinel.File{Path: "a.go", Patch: matrixPatch("a", "b")})); got != 1 {
+	if got := m.ingestObservation(matrixPacketObs(1, "h3", sentinel.File{Path: "a.go", Patch: matrixSeparatedPatch("a", "b")})); got != 1 {
 		t.Fatalf("expired hash re-ingest added %d, want 1", got)
 	}
 	if m.totalHashes != 2 {

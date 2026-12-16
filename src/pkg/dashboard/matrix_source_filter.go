@@ -114,6 +114,132 @@ func matrixAddedLines(patch string) []string {
 	return out
 }
 
+// matrixPatchLine is a changed line, retaining indentation and blank lines.
+type matrixPatchLine struct {
+	change string
+	text   string
+}
+
+// matrixPatchBlock is one contiguous changed region of a unified diff.
+// Context and hunk boundaries separate blocks; neither is displayed as code.
+
+// matrixPatchBlock is one contiguous changed region of a unified diff.
+// Context and hunk boundaries separate blocks; neither is displayed as code.
+type matrixPatchBlock struct {
+	lines []matrixPatchLine
+	raw   string
+	bytes int
+}
+
+// matrixDiffBlocks admits complete changed regions, including deletions.
+// A rejected line rejects its whole region, so filtering cannot splice two
+// unrelated pieces into what appears to be a complete paragraph. Armour is
+// tracked through context as well as both changed sides of the diff.
+
+// matrixDiffBlocks admits complete changed regions, including deletions.
+// A rejected line rejects its whole region, so filtering cannot splice two
+// unrelated pieces into what appears to be a complete paragraph. Armour is
+// tracked through context as well as both changed sides of the diff.
+func matrixDiffBlocks(patch string) []matrixPatchBlock {
+	if patch == "" || strings.ContainsRune(patch, 0) {
+		return nil
+	}
+	var out []matrixPatchBlock
+	var lines []matrixPatchLine
+	inHunk, inArmour, rejected, content := false, false, false, false
+	start, end, offset, size := 0, 0, 0, 0
+	flush := func() {
+		if !rejected && content && len(lines) > 0 {
+			out = append(out, matrixPatchBlock{lines: lines, raw: patch[start:end], bytes: size})
+			lines = nil
+		} else {
+			clear(lines)
+			lines = lines[:0]
+		}
+		rejected, content, size = false, false, 0
+	}
+	for raw := range strings.SplitSeq(patch, "\n") {
+		lineStart := offset
+		offset = min(len(patch), offset+len(raw)+1)
+		if strings.HasPrefix(raw, "@@ ") || raw == "@@" {
+			flush()
+			inHunk = true
+			continue
+		}
+		if !inHunk || strings.HasPrefix(raw, "\\") {
+			continue
+		}
+		if raw == "" {
+			flush()
+			continue
+		}
+		begin := strings.Contains(raw[1:], "-----BEGIN ")
+		finish := strings.Contains(raw[1:], "-----END ")
+		armoured := inArmour || begin || finish
+		if begin {
+			inArmour = true
+		}
+		if finish {
+			inArmour = false
+		}
+		if raw[0] != '+' && raw[0] != '-' {
+			flush()
+			continue
+		}
+		if len(lines) == 0 {
+			start = lineStart
+		}
+		end = offset
+		if armoured {
+			rejected = true
+		}
+		line, ok := matrixAcceptBlockLine(raw[1:])
+		size += len(line) + 1
+		if !ok || len(lines) >= matrixMaxLinesPerHead || size > matrixMaxBlockBytes {
+			rejected = true
+		}
+		if rejected {
+			continue
+		}
+		change := "add"
+		if raw[0] == '-' {
+			change = "remove"
+		}
+		lines = append(lines, matrixPatchLine{change: change, text: line})
+		content = content || strings.TrimSpace(line) != ""
+	}
+	flush()
+	return out
+}
+
+// matrixAcceptBlockLine preserves whitespace and rejects unsafe or oversized
+// content without masking or truncating it. Blank lines are retained only
+// within a block containing nonblank changed text.
+func matrixAcceptBlockLine(raw string) (string, bool) {
+	line := strings.TrimSuffix(raw, "\r")
+	if !utf8.ValidString(line) || utf8.RuneCountInString(line) > matrixMaxBlockLineRunes {
+		return "", false
+	}
+	for _, r := range line {
+		if unicode.IsControl(r) && r != '\t' {
+			return "", false
+		}
+	}
+	if matrixHasEntropyRun(line) {
+		return "", false
+	}
+	if matrixKeyValueSecret.MatchString(line) {
+		return "", false
+	}
+	if logscrub.ContainsRedactionMarker(line) {
+		return "", false
+	}
+	if logscrub.ScrubString(line) != line || logscrub.RedactPaneTokens(line) != line {
+		return "", false
+	}
+	return line, true
+}
+
 // matrixAcceptLine trims a candidate line and reports whether it may be
 // shown. Every rule drops; nothing is ever masked, so a rejected line never
 // leaves a partial secret behind.
