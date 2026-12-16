@@ -884,3 +884,25 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 		t.Fatalf("runs: %d", len(runs))
 	}
 }
+
+// An outage (quota, forge, checkout) does not use up one of an item's rulings.
+func TestDeciderOutageDoesNotSpendRulings(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.clearBackoff(t)
+	r.a.gh.mu.Lock()
+	r.a.gh.pausedUntil = time.Now().Add(time.Hour) // quota exhausted
+	r.a.gh.mu.Unlock()
+	b := r.bead(t, 7)
+	b.Stage, b.DecideWhy = StNeedsHuman, "stuck"
+	r.a.store.Save(b)
+	c := candidate{bead: b, issue: r.fk.issues[7], role: "decider"}
+	r.a.gov.dispatch(context.Background(), c)
+	for len(r.a.gov.Jobs()) > 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if b := r.bead(t, 7); b.Decisions != 0 || b.DecideWhy == "" {
+		t.Fatalf("outage spent a ruling: %+v", b)
+	}
+}

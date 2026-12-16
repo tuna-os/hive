@@ -459,7 +459,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) (*Decision, error) {
 	ref, err := r.forge.DefaultBranch(ctx, b.Repo)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errInfra, err)
 	}
 	base := ref
 	if pr != nil {
@@ -467,7 +467,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	wt, err := r.git.Checkout(ctx, b.Repo, ref, strings.NewReplacer("/", "_", "#", "-").Replace(b.ID)+"-decide")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errInfra, err)
 	}
 	defer wt.Remove()
 	var s strings.Builder
@@ -522,10 +522,14 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		return &d, nil
 	}
 	if len(errs) == 0 {
-		return nil, errors.New("every decider agent is cooling down")
+		return nil, fmt.Errorf("%w: every decider agent is cooling down", errInfra)
 	}
 	return nil, errors.New(strings.Join(errs, "; "))
 }
+
+// errInfra marks a failure that is not the decider's: the forge, the quota,
+// a checkout, a cooling agent. It does not use up one of the item's rulings.
+var errInfra = errors.New("infrastructure")
 
 func formatVerdict(v verdict, agent string) string {
 	var s strings.Builder

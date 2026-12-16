@@ -490,10 +490,13 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 		}
 		b.OwnerRole, b.Lease = "", 0
 		if err != nil && c.role == "decider" {
-			// a failed ruling still counts: the cap bounds what a stuck item costs
-			b.Decisions++
+			// A failed ruling counts (the cap bounds what a stuck item costs);
+			// an outage does not.
 			b.LastError = "decider: " + err.Error()
 			b.BackoffUntil = time.Now().Add(5 * time.Minute).Unix()
+			if !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
+				b.Decisions++
+			}
 			if b.Decisions >= g.cfg.Governor.MaxDecisions {
 				b.DecideWhy = ""
 				g.escalate(ctx, b, b.LastError)
