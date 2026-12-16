@@ -220,6 +220,33 @@ func TestExtractSNISessionIDPresent(t *testing.T) {
 	}
 }
 
+// TestReadAgentModeAndCapsRefusePlantedLink: a symlinked mode or caps file is
+// not followed.
+func TestReadAgentModeAndCapsRefusePlantedLink(t *testing.T) {
+	agentName := fmt.Sprintf("test-planted-%d", time.Now().UnixNano())
+	dir := t.TempDir()
+	plant := func(prefix, content string) {
+		t.Helper()
+		target := filepath.Join(dir, filepath.Base(prefix)+"target")
+		if err := os.WriteFile(target, []byte(content), 0644); err != nil {
+			t.Fatalf("write %s: %v", target, err)
+		}
+		if err := os.Symlink(target, prefix+agentName); err != nil {
+			t.Skipf("cannot link %s: %v", prefix+agentName, err)
+		}
+		t.Cleanup(func() { _ = os.Remove(prefix + agentName) })
+	}
+	plant(modeFilePrefix, "ISSUES_PRS_MERGE")
+	plant(capsFilePrefix, agent.AgentCapabilities{Converse: true}.String())
+
+	if got := readAgentMode(agentName); got != agent.ModeAdvisory {
+		t.Errorf("readAgentMode through a planted link = %v, want ADVISORY", got)
+	}
+	if got := readAgentCaps(agentName); got != (agent.AgentCapabilities{}) {
+		t.Errorf("readAgentCaps through a planted link = %+v, want none", got)
+	}
+}
+
 // ---------- readAgentMode: use the actual /tmp path ----------
 
 func TestReadAgentModeFromRealTmpFile(t *testing.T) {

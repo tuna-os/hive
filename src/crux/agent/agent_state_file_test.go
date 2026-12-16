@@ -1,12 +1,14 @@
 package agent
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // N15 (CWE-367/732/20): per-agent control state in the pod-shared /tmp must be
@@ -45,7 +47,7 @@ import (
 // not the hive uid). The write must be exact regardless of the caller's umask.
 func TestWriteAgentStateFileIsOwnerWriteWorldRead(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, ".hive-mode-victim")
+	path := filepath.Join(dir, ".hive-mode-other")
 
 	restore := syscall.Umask(0o077) // the restrictive umask that produced 0600 in prod (#3882)
 	defer syscall.Umask(restore)
@@ -138,14 +140,14 @@ func TestWriteAgentStateFileChmodsViaDescriptor(t *testing.T) {
 	if !ok {
 		t.Fatal("runtime.Caller failed")
 	}
-	body, err := os.ReadFile(filepath.Join(filepath.Dir(file), "manager_homes.go"))
+	body, err := os.ReadFile(filepath.Join(filepath.Dir(file), "agent_state_file.go"))
 	if err != nil {
-		t.Fatalf("read manager.go: %v", err)
+		t.Fatalf("read agent_state_file.go: %v", err)
 	}
 	text := string(body)
 	start := strings.Index(text, "func writeAgentStateFile(")
 	if start < 0 {
-		t.Fatal("writeAgentStateFile not found in manager.go")
+		t.Fatal("writeAgentStateFile not found in agent_state_file.go")
 	}
 	end := strings.Index(text[start:], "\n}\n")
 	if end < 0 {
@@ -178,5 +180,169 @@ func TestWriteAgentStateFileOverwritesRegularFile(t *testing.T) {
 	b, err := os.ReadFile(path)
 	if err != nil || string(b) != "NO_GITHUB" {
 		t.Fatalf("content = %q err=%v, want NO_GITHUB (truncating rewrite)", b, err)
+	}
+}
+
+// stateFileTestTimeout is how long a state-file call may take before a test
+// calls it stuck in open(2).
+const stateFileTestTimeout = 5 * time.Second
+
+// asOtherUID makes the files this test process owns look like another uid's
+// for the duration of the test.
+func asOtherUID(t *testing.T) {
+	t.Helper()
+	orig := agentStateFileOwner
+	agentStateFileOwner = func() int { return os.Getuid() + 1 }
+	t.Cleanup(func() { agentStateFileOwner = orig })
+}
+
+// mkStateFIFO creates a FIFO at dir/name, or skips where FIFOs are unavailable.
+func mkStateFIFO(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Skipf("FIFOs unavailable: %v", err)
+	}
+	return path
+}
+
+// within fails the test when fn has not returned after stateFileTestTimeout.
+func within(t *testing.T, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(stateFileTestTimeout):
+		t.Fatalf("%s did not return within %v: it waits on the FIFO in open(2)", what, stateFileTestTimeout)
+	}
+}
+
+// TestReadAgentStateFileReturnsOwnFile is the positive control for the reader
+// the proxy takes an agent's mode and capabilities from.
+func TestReadAgentStateFileReturnsOwnFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".hive-mode-own")
+	if err := writeAgentStateFile(path, []byte("ISSUES_AND_PRS")); err != nil {
+		t.Fatalf("writeAgentStateFile: %v", err)
+	}
+	got, err := ReadAgentStateFile(path)
+	if err != nil {
+		t.Fatalf("ReadAgentStateFile: %v", err)
+	}
+	if string(got) != "ISSUES_AND_PRS" {
+		t.Fatalf("content = %q, want ISSUES_AND_PRS", got)
+	}
+}
+
+// TestReadAgentStateFileRefusesAnotherUIDsFile: a file owned by another uid is
+// not read.
+func TestReadAgentStateFileRefusesAnotherUIDsFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".hive-mode-other")
+	if err := os.WriteFile(path, []byte("ISSUES_PRS_MERGE"), 0o644); err != nil {
+		t.Fatalf("plant: %v", err)
+	}
+	asOtherUID(t)
+
+	got, err := ReadAgentStateFile(path)
+	if !errors.Is(err, ErrAgentStateFileNotOurs) {
+		t.Fatalf("err = %v, want ErrAgentStateFileNotOurs", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("content = %q, want none from a file the hive does not own", got)
+	}
+}
+
+// TestReadAgentStateFileRefusesSymlink: a symlink is not followed.
+func TestReadAgentStateFileRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "planted")
+	if err := os.WriteFile(target, []byte("ISSUES_PRS_MERGE"), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	link := filepath.Join(dir, ".hive-mode-other")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if got, err := ReadAgentStateFile(link); err == nil {
+		t.Fatalf("read through a planted symlink succeeded with %q", got)
+	}
+}
+
+// TestReadAgentStateFileDoesNotWaitOnFIFO: a FIFO is refused without blocking.
+func TestReadAgentStateFileDoesNotWaitOnFIFO(t *testing.T) {
+	path := mkStateFIFO(t, t.TempDir(), ".hive-mode-other")
+	within(t, "ReadAgentStateFile", func() {
+		if _, err := ReadAgentStateFile(path); !errors.Is(err, ErrAgentStateFileNotOurs) {
+			t.Errorf("err = %v, want ErrAgentStateFileNotOurs", err)
+		}
+	})
+}
+
+// TestWriteAgentStateFileRefusesAnotherUIDsFile: the write must fail with the
+// named error, and must not empty the file first.
+func TestWriteAgentStateFileRefusesAnotherUIDsFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".hive-mode-other")
+	if err := os.WriteFile(path, []byte("PLANTED"), 0o666); err != nil {
+		t.Fatalf("plant: %v", err)
+	}
+	asOtherUID(t)
+
+	err := writeAgentStateFile(path, []byte("ADVISORY"))
+	if !errors.Is(err, ErrAgentStateFileNotOurs) {
+		t.Fatalf("err = %v, want ErrAgentStateFileNotOurs", err)
+	}
+	b, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("read: %v", readErr)
+	}
+	if string(b) != "PLANTED" {
+		t.Fatalf("content = %q, want PLANTED: the file was changed before the owner check", b)
+	}
+}
+
+// TestWriteAgentStateFileDoesNotWaitOnFIFO: the write does not block on a FIFO.
+func TestWriteAgentStateFileDoesNotWaitOnFIFO(t *testing.T) {
+	path := mkStateFIFO(t, t.TempDir(), ".hive-mode-other")
+	within(t, "writeAgentStateFile", func() {
+		if err := writeAgentStateFile(path, []byte("ADVISORY")); err == nil {
+			t.Error("write to a FIFO succeeded")
+		}
+	})
+}
+
+// TestWriteAgentStateFileRefusesFIFOWithReader: with a reader on the FIFO the
+// open succeeds, so the type check is what stops the write.
+func TestWriteAgentStateFileRefusesFIFOWithReader(t *testing.T) {
+	path := mkStateFIFO(t, t.TempDir(), ".hive-mode-other")
+	reader, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatalf("open reader: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+	within(t, "writeAgentStateFile", func() {
+		if err := writeAgentStateFile(path, []byte("ADVISORY")); !errors.Is(err, ErrAgentStateFileNotOurs) {
+			t.Errorf("err = %v, want ErrAgentStateFileNotOurs", err)
+		}
+	})
+}
+
+// TestGooseMinimalTextArg: goose reads the prompt file only after a successful
+// write.
+func TestGooseMinimalTextArg(t *testing.T) {
+	const promptFile = "/tmp/.hive-bootstrap-other.txt"
+
+	if got, want := gooseMinimalTextArg(promptFile, nil, quietLogger(), "other"), " --text \"$(cat "+promptFile+")\""; got != want {
+		t.Errorf("after a good write: %q, want %q", got, want)
+	}
+
+	got := gooseMinimalTextArg(promptFile, ErrAgentStateFileNotOurs, quietLogger(), "other")
+	if strings.Contains(got, promptFile) || strings.Contains(got, "$(") {
+		t.Errorf("after a failed write the launch still reads the file: %q", got)
+	}
+	if want := " --text '" + gooseMinimalBootstrapPrompt + "'"; got != want {
+		t.Errorf("after a failed write: %q, want %q", got, want)
 	}
 }

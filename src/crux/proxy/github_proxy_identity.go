@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"strings"
 
 	"github.com/hivecommons/hive/crux/agent"
@@ -149,7 +148,7 @@ func readAgentCaps(agentName string) agent.AgentCapabilities {
 	if agentName == "" {
 		return agent.AgentCapabilities{}
 	}
-	data, err := os.ReadFile(capsFilePrefix + agentName)
+	data, err := agent.ReadAgentStateFile(capsFilePrefix + agentName)
 	if err != nil {
 		return agent.AgentCapabilities{}
 	}
@@ -160,7 +159,7 @@ func readAgentMode(agentName string) agent.AgentMode {
 	if agentName == "" {
 		return agent.ModeAdvisory
 	}
-	data, err := os.ReadFile(modeFilePrefix + agentName)
+	data, err := agent.ReadAgentStateFile(modeFilePrefix + agentName)
 	if err != nil {
 		return agent.ModeAdvisory
 	}
