@@ -123,11 +123,15 @@ func (r *Roles) Cooling() map[string]time.Time {
 
 // step runs one agent and records it in runs.
 func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string) {
+	retries := 0
+	if role == "reviewer" {
+		retries = 1
+	}
 	run := &Run{ID: newRunID(), Bead: b.ID, Role: role, Agent: a.Name}
 	if err := r.store.StartRun(run); err != nil {
 		return StepResult{Err: err}, run.ID
 	}
-	res := r.sb.Run(ctx, run.ID, b.Repo, a, dir, prompt, schema)
+	res := r.sb.Run(ctx, run.ID, b.Repo, a, dir, prompt, schema, retries)
 	run.Cost, run.Status = res.Cost, res.Status
 	if res.Err != nil {
 		run.Exit, run.Detail = 1, res.Err.Error()+" | "+tail(res.Out, 1200)

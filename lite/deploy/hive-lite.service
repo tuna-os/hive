@@ -17,6 +17,9 @@ Wants=network-online.target
 EnvironmentFile=%h/.config/hive-lite/env
 Environment=HIVE_LITE_CONFIG=%h/.config/hive-lite/hive.toml
 ExecStart=%h/.local/bin/hive-lite run
+# hosts without a persistent user journal (karnataka) would drop the logs
+StandardOutput=append:%h/.local/state/hive-lite/hive-lite.log
+StandardError=append:%h/.local/state/hive-lite/hive-lite.log
 Restart=on-failure
 RestartSec=10
 MemoryMax=512M

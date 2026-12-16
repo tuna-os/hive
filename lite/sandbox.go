@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,7 +48,10 @@ type StepResult struct {
 	Err    error
 }
 
-func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage) StepResult {
+// retries is crux's RetryOnMismatch: a corrective attempt reruns the whole
+// agent, so the worker passes 0 (its product is the worktree, the JSON is
+// only the PR text) and the reviewer 1 (its product is the verdict).
+func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int) StepResult {
 	home := filepath.Join(s.cfg.DataDir, "homes", runID)
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
 		return StepResult{Err: err}
@@ -114,7 +118,7 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	}
 	req := api.StepRequest{
 		Prompt: prompt, Backend: a.Backend, Model: a.Model, Command: a.Cmd,
-		OutputSchema: schema, RetryOnMismatch: 1,
+		OutputSchema: schema, RetryOnMismatch: retries,
 	}
 	step, err := agentstep.Run(ctx, host, req)
 	res := StepResult{Status: step.Status, Answer: step.Answer, Out: transcriptTail(runDir, step), Idle: l.idleKill.Load()}
@@ -288,4 +292,20 @@ func facts(cfg *Config, dir string) string {
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// Prewarm starts the runner image once so the first real run does not pay
+// podman's keep-id layer remap (~26 s for a multi-GB image on first use).
+func (s *Sandbox) Prewarm(ctx context.Context) {
+	if s.cfg.Sandbox.Engine != "podman" {
+		return
+	}
+	start := time.Now()
+	out, err := exec.CommandContext(ctx, "podman", "run", "--rm", "--userns=keep-id", "--read-only",
+		"--network=none", "--entrypoint", "true", s.cfg.Sandbox.Image).CombinedOutput()
+	if err != nil {
+		log.Printf("sandbox prewarm failed: %v: %s", err, tail(string(out), 300))
+		return
+	}
+	log.Printf("sandbox prewarm: %s ready in %s", s.cfg.Sandbox.Image, time.Since(start).Round(time.Millisecond))
 }
