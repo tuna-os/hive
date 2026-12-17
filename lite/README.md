@@ -222,6 +222,9 @@ every agent (triage, review, planning), not only PR authors.
   stdout: `claude -p --output-format json` prints nothing until it finishes.
 - **Agents**: one table per agent and `[roles]` fallback lists, rather than
   `[agents.worker]`/`[agents.reviewer]`; a quota error cools an agent for 30 min.
+  A usage limit is not the item's fault: the item waits for the agent to cool
+  down and does not use up a try or a ruling. On subscriptions, set
+  `budget_usd_daily = 0` (no dollar cap) and let the usage limits stop work.
 - **Forgejo** is not implemented yet.
 - **Runner image** is `FROM hive-contributor` with an empty entrypoint
   (`deploy/Containerfile.runner`, 4.7 GB). A slim image is a follow-up.

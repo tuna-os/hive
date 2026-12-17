@@ -226,6 +226,7 @@ func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, p
 			r.cool[a.Name] = time.Now().Add(30 * time.Minute)
 			r.coolMu.Unlock()
 			log.Printf("agent %s: quota hit, cooling 30m", a.Name)
+			res.Err = fmt.Errorf("%w: %w", errLimit, res.Err)
 		}
 	}
 	_ = r.store.FinishRun(run)
@@ -269,6 +270,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		return err
 	}
 	var errs []string
+	limited := true
 	for _, name := range r.cfg.Roles.Worker {
 		a := r.cfg.Agents[name]
 		if r.cooling(name) {
@@ -289,6 +291,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		}
 		if res.Err != nil {
 			errs = append(errs, name+": "+res.Err.Error())
+			limited = limited && errors.Is(res.Err, errLimit)
 			log.Printf("%s: worker %s: %v", b.ID, name, res.Err)
 			wt.Reset(ctx)
 			if res.Idle {
@@ -301,10 +304,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		}
 		return r.publish(ctx, b, issue, pr, fb, wt, a.Name, runID, ans)
 	}
-	if len(errs) == 0 {
-		return errors.New("every worker agent is cooling down")
-	}
-	return errors.New(strings.Join(errs, "; "))
+	return limitedErr(errs, limited, "every worker agent is cooling down")
 }
 
 func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, wt *Worktree, agent, runID string, ans workerAnswer) error {
@@ -474,6 +474,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		}
 	}
 	var errs []string
+	limited := true
 	for _, name := range order {
 		if r.cooling(name) {
 			continue
@@ -485,6 +486,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		}
 		if res.Err != nil {
 			errs = append(errs, name+": "+res.Err.Error())
+			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
 		b.ReviewSHA, b.Verdict, b.VerdictBody = pr.Head.SHA, v.Verdict, formatVerdict(v, name)
@@ -498,7 +500,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		log.Printf("%s: reviewer %s: %s", b.ID, name, v.Verdict)
 		return nil
 	}
-	return errors.New(strings.Join(append(errs, "no reviewer available"), "; "))
+	return limitedErr(errs, limited, "every reviewer agent is cooling down")
 }
 
 // Decide runs the decider on a stuck bead and returns its ruling; the
@@ -554,7 +556,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			continue
 		}
 		res, runID := r.step(ctx, b, "decider", r.cfg.Agents[name], wt.Dir, s.String(), deciderSchema)
-		if res.Err != nil && !outage(res) {
+		if res.Err != nil && !outage(res) && !errors.Is(res.Err, errLimit) {
 			infra = false
 		}
 		var d Decision
@@ -575,7 +577,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		return &d, nil
 	}
 	if len(errs) == 0 {
-		return nil, fmt.Errorf("%w: every decider agent is cooling down", errInfra)
+		return nil, fmt.Errorf("%w: every decider agent is cooling down", errLimit)
 	}
 	if infra {
 		return nil, fmt.Errorf("%w: %s", errInfra, strings.Join(errs, "; "))
@@ -589,6 +591,41 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 // it never started.
 func outage(res StepResult) bool {
 	return res.Idle || res.Status == "" || res.Status == api.StepCancelled || res.Status == api.StepBackendError
+}
+
+// errLimit marks a subscription's usage limit: the agent is cooling, and the
+// item did nothing wrong, so it must not use up one of the item's tries.
+var errLimit = fmt.Errorf("%w: usage limit", errInfra)
+
+// limitedErr joins the agents' failures. When every failure was a usage limit
+// (or every agent is cooling) it wraps errLimit, so the governor waits instead
+// of counting a try.
+func limitedErr(errs []string, limited bool, none string) error {
+	if len(errs) == 0 {
+		return fmt.Errorf("%w: %s", errLimit, none)
+	}
+	if limited {
+		return fmt.Errorf("%w: %s", errLimit, strings.Join(errs, "; "))
+	}
+	return errors.New(strings.Join(errs, "; "))
+}
+
+// CoolUntil is when the first of these agents stops cooling, or zero when one
+// of them is not cooling.
+func (r *Roles) CoolUntil(names []string) time.Time {
+	r.coolMu.Lock()
+	defer r.coolMu.Unlock()
+	var first time.Time
+	for _, n := range names {
+		t := r.cool[n]
+		if !time.Now().Before(t) {
+			return time.Time{}
+		}
+		if first.IsZero() || t.Before(first) {
+			first = t
+		}
+	}
+	return first
 }
 
 // errInfra marks a failure that is not the decider's: the forge, the quota,

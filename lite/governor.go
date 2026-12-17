@@ -551,6 +551,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 			// an outage does not.
 			b.LastError = "decider: " + err.Error()
 			b.BackoffUntil = time.Now().Add(5 * time.Minute).Unix()
+			if until := g.roles.CoolUntil(g.cfg.Roles.Decider); errors.Is(err, errLimit) && !until.IsZero() {
+				b.BackoffUntil = until.Unix() // a subscription ran out: wait for it
+			}
 			if !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
 				b.Decisions++
 			}
@@ -559,6 +562,24 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 				g.escalate(ctx, b, b.LastError)
 			}
 			log.Printf("%s: decider failed: %v", b.ID, err)
+		} else if errors.Is(err, errLimit) {
+			// A subscription ran out: wait for it, and do not count a try.
+			b.LastError = err.Error()
+			names := g.cfg.Roles.Worker
+			if c.role == "reviewer" {
+				names = g.cfg.Roles.Reviewer
+			}
+			until := g.roles.CoolUntil(names)
+			if until.IsZero() {
+				until = time.Now().Add(5 * time.Minute)
+			}
+			b.BackoffUntil = until.Unix()
+			if b.Stage == StClaimed {
+				b.Stage = StActionable
+			} else if c.role == "reviewer" {
+				b.Stage = prevStage
+			}
+			log.Printf("%s: %s waits for a usage limit until %s: %v", b.ID, c.kind(), until.UTC().Format("15:04Z"), err)
 		} else if err != nil {
 			b.LastError = err.Error()
 			b.Retries++

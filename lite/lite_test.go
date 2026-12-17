@@ -463,23 +463,44 @@ func TestCIFailureFixRound(t *testing.T) {
 	}
 }
 
-func TestWorkerFailureBackoffAndEscalation(t *testing.T) {
+// A subscription's usage limit is not the item's fault: the item waits for the
+// agent to cool down and does not use up a try, however long the limit lasts.
+func TestUsageLimitWaitsWithoutUsingTries(t *testing.T) {
 	r := newRig(t, "auto-merge", "WORKER_FAIL=API Error: 429 rate limit")
 	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	b := r.bead(t, 4)
-	if b.Retries != 1 || b.BackoffUntil <= time.Now().Unix() || b.Stage != StActionable {
-		t.Fatalf("after failure: %+v", b)
+	if b.Retries != 0 || b.Stage != StActionable || b.BackoffUntil < time.Now().Add(29*time.Minute).Unix() {
+		t.Fatalf("after a usage limit: %+v", b)
 	}
 	if _, ok := r.a.roles.Cooling()["fake"]; !ok {
 		t.Fatal("quota error did not cool the agent")
 	}
-	r.tick(t) // backoff + cooling: nothing runs
+	for i := 0; i < 5; i++ { // the agent is still cooling: nothing runs, nothing counts
+		r.clearBackoff(t)
+		r.tick(t)
+	}
 	if runs, _ := r.a.store.Runs(10); len(runs) != 1 {
-		t.Fatalf("ran during backoff: %d", len(runs))
+		t.Fatalf("ran while cooling: %d", len(runs))
+	}
+	if b := r.bead(t, 4); b.Retries != 0 || b.Escalated {
+		t.Fatalf("a usage limit used up tries: %+v", b)
 	}
 	if len(r.fk.writes) != 0 {
 		t.Fatalf("failures should not touch the forge: %v", r.fk.writes)
+	}
+}
+
+func TestWorkerFailureBackoff(t *testing.T) {
+	r := newRig(t, "auto-merge", "WORKER_FAIL=boom")
+	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	if b := r.bead(t, 4); b.Retries != 1 || b.BackoffUntil <= time.Now().Unix() || b.Stage != StActionable {
+		t.Fatalf("after failure: %+v", b)
+	}
+	r.tick(t) // backoff: nothing runs
+	if runs, _ := r.a.store.Runs(10); len(runs) != 1 {
+		t.Fatalf("ran during backoff: %d", len(runs))
 	}
 }
 
@@ -1140,5 +1161,28 @@ func TestWorktreeSurvivesMirrorRefresh(t *testing.T) {
 	}
 	if wt.Head(ctx) != wt.Base {
 		t.Fatalf("HEAD moved or is unborn: %q vs %q", wt.Head(ctx), wt.Base)
+	}
+}
+
+// A decider that is out of usage waits for it and keeps all its rulings.
+func TestDeciderWaitsOutUsageLimit(t *testing.T) {
+	r := newRig(t, "auto-merge", "WORKER_FAIL=boom")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	for i := 0; i < 4; i++ {
+		r.tick(t)
+		r.clearBackoff(t)
+	}
+	if b := r.bead(t, 7); !b.Escalated {
+		t.Fatalf("not parked: %+v", b)
+	}
+	withDecider(r)
+	until := time.Now().Add(2 * time.Hour)
+	r.a.roles.coolMu.Lock()
+	r.a.roles.cool["fake"] = until
+	r.a.roles.coolMu.Unlock()
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.Decisions != 0 || b.BackoffUntil < until.Unix()-1 {
+		t.Fatalf("a usage limit cost a ruling or did not wait for it: %+v", b)
 	}
 }
