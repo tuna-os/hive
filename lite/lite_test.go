@@ -1119,3 +1119,26 @@ func TestKeepIssueOpenRegexp(t *testing.T) {
 		}
 	}
 }
+
+func TestWorktreeSurvivesMirrorRefresh(t *testing.T) {
+	// Another run's fetch --prune used to delete this run's local job/*
+	// branch, leaving HEAD unborn ("You do not have the initial commit yet").
+	r := newRig(t, "auto-merge")
+	g := r.a.roles.git
+	ctx := context.Background()
+	wt, err := g.Checkout(ctx, "o/r", "main", "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wt.Remove()
+	r.pushToMain(t, "OTHER.md", "x")
+	if _, err := g.mirror(ctx, "o/r"); err != nil { // what a concurrent run does
+		t.Fatal(err)
+	}
+	if conflicts, err := wt.MergeIn(ctx, "main"); err != nil || len(conflicts) != 0 {
+		t.Fatalf("merge after a refresh: %v %v", conflicts, err)
+	}
+	if wt.Head(ctx) != wt.Base {
+		t.Fatalf("HEAD moved or is unborn: %q vs %q", wt.Head(ctx), wt.Base)
+	}
+}

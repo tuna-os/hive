@@ -64,9 +64,9 @@ func (g *Git) mirror(ctx context.Context, repo string) (string, error) {
 
 // Worktree is one run's checkout.
 type Worktree struct {
-	g          *Git
-	Dir, Base  string // Base: the sha the run started from
-	mirror, br string
+	g         *Git
+	Dir, Base string // Base: the sha the run started from
+	mirror    string
 	// mergeParent is set while the worktree holds an unfinished merge of the
 	// base branch (a conflict round): Commit then writes a two-parent merge
 	// commit instead of squashing onto Base.
@@ -83,11 +83,13 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 	dir := filepath.Join(g.cfg.DataDir, "work", name)
 	_ = os.RemoveAll(dir)
 	_, _ = g.run(ctx, mirror, "worktree", "prune")
-	br := "job/" + name
-	if _, err := g.run(ctx, mirror, "worktree", "add", "--force", "-B", br, dir, ref); err != nil {
+	// Detached, not on a local branch: the mirror's fetch --prune of
+	// refs/heads/* deletes any local branch the remote lacks, so a run
+	// refreshing the mirror would orphan another run's HEAD mid-flight.
+	if _, err := g.run(ctx, mirror, "worktree", "add", "--force", "--detach", dir, ref); err != nil {
 		return nil, err
 	}
-	w := &Worktree{g: g, Dir: dir, mirror: mirror, br: br}
+	w := &Worktree{g: g, Dir: dir, mirror: mirror}
 	sha, err := g.run(ctx, dir, "rev-parse", "HEAD")
 	w.Base = strings.TrimSpace(sha)
 	return w, err
@@ -96,7 +98,6 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 func (w *Worktree) Remove() {
 	_, _ = w.g.run(context.Background(), w.mirror, "worktree", "remove", "--force", w.Dir)
 	_ = os.RemoveAll(w.Dir)
-	_, _ = w.g.run(context.Background(), w.mirror, "branch", "-D", w.br)
 }
 
 func (w *Worktree) Reset(ctx context.Context) {
