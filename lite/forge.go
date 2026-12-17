@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,6 +25,85 @@ type Forge struct {
 	gh    *GH
 	cfg   *Config
 	store *Store
+
+	reqMu sync.Mutex
+	req   map[string]reqEntry // repo -> required checks on its default branch
+}
+
+type reqEntry struct {
+	names []string
+	at    time.Time
+}
+
+const reqTTL = 10 * time.Minute
+
+// RequiredChecks lists the checks the default branch requires, from its
+// rulesets and its classic branch protection. These are the checks GitHub
+// itself gates a merge on. A repo with none returns an empty list. A failure
+// to read the rules is an error: the caller waits instead of guessing.
+func (f *Forge) RequiredChecks(ctx context.Context, repo string) ([]string, error) {
+	f.reqMu.Lock()
+	if e, ok := f.req[repo]; ok && time.Since(e.at) < reqTTL {
+		f.reqMu.Unlock()
+		return e.names, nil
+	}
+	f.reqMu.Unlock()
+	branch, err := f.DefaultBranch(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var names []string
+	add := func(n string) {
+		if n != "" && !seen[n] {
+			seen[n] = true
+			names = append(names, n)
+		}
+	}
+	var rules []struct {
+		Type       string `json:"type"`
+		Parameters struct {
+			Checks []struct {
+				Context string `json:"context"`
+			} `json:"required_status_checks"`
+		} `json:"parameters"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/rules/branches/%s", repo, urlPathEscape(branch)), nil, &rules); err != nil && !isNotFound(err) {
+		return nil, err
+	}
+	for _, r := range rules {
+		if r.Type == "required_status_checks" {
+			for _, c := range r.Parameters.Checks {
+				add(c.Context)
+			}
+		}
+	}
+	var br struct {
+		Protection struct {
+			Required struct {
+				Contexts []string `json:"contexts"`
+				Checks   []struct {
+					Context string `json:"context"`
+				} `json:"checks"`
+			} `json:"required_status_checks"`
+		} `json:"protection"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/branches/%s", repo, urlPathEscape(branch)), nil, &br); err != nil && !isNotFound(err) {
+		return nil, err
+	}
+	for _, c := range br.Protection.Required.Contexts {
+		add(c)
+	}
+	for _, c := range br.Protection.Required.Checks {
+		add(c.Context)
+	}
+	f.reqMu.Lock()
+	if f.req == nil {
+		f.req = map[string]reqEntry{}
+	}
+	f.req[repo] = reqEntry{names, time.Now()}
+	f.reqMu.Unlock()
+	return names, nil
 }
 
 // BranchPrefix names hive-lite's branches: hive-lite/<issue>.
@@ -162,18 +242,21 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 	}
 	runs.CheckRuns = latestRuns(runs.CheckRuns)
 	var st struct {
-		State    string `json:"state"`
-		Statuses []struct {
-			Context     string `json:"context"`
-			State       string `json:"state"`
-			Description string `json:"description"`
-			TargetURL   string `json:"target_url"`
-		} `json:"statuses"`
+		State    string         `json:"state"`
+		Statuses []commitStatus `json:"statuses"`
 	}
 	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/status", repo, sha), nil, &st); err != nil {
 		return CI{}, err
 	}
 	ci := CI{State: "none"}
+	required, err := f.RequiredChecks(ctx, repo)
+	if err != nil {
+		// cannot read what the branch requires: wait, never guess green
+		return CI{State: "pending"}, nil
+	}
+	if len(required) > 0 {
+		return gateOnRequired(required, runs.CheckRuns, st.Statuses), nil
+	}
 	pending := false
 	for _, c := range runs.CheckRuns {
 		switch {
@@ -382,4 +465,60 @@ func since(t int64) string {
 		return "-"
 	}
 	return time.Since(time.Unix(t, 0)).Round(time.Second).String()
+}
+
+type commitStatus struct {
+	Context     string `json:"context"`
+	State       string `json:"state"`
+	Description string `json:"description"`
+	TargetURL   string `json:"target_url"`
+}
+
+// gateOnRequired is the CI state as GitHub gates the merge: only required
+// checks count. A required check that has not reported, or is still running,
+// is a wait; a failing one is a failure. A failing check that is not required
+// (tunaOS's image matrix, where one known-broken cell would otherwise block
+// every PR) does not block.
+func gateOnRequired(required []string, runs []CheckRun, statuses []commitStatus) CI {
+	ci := CI{State: "success"}
+	pending := false
+	for _, name := range required {
+		var run *CheckRun
+		for i := range runs {
+			if runs[i].Name == name {
+				run = &runs[i]
+				break
+			}
+		}
+		var stat *commitStatus
+		for i := range statuses {
+			if statuses[i].Context == name {
+				stat = &statuses[i]
+				break
+			}
+		}
+		switch {
+		case run != nil && run.Status != "completed":
+			pending = true
+		case run != nil && run.Conclusion != "success" && run.Conclusion != "skipped" && run.Conclusion != "neutral":
+			ci.Failed = append(ci.Failed, *run)
+		case run != nil:
+		case stat != nil && stat.State == "pending":
+			pending = true
+		case stat != nil && (stat.State == "failure" || stat.State == "error"):
+			c := CheckRun{Name: stat.Context, Conclusion: stat.State, DetailsURL: stat.TargetURL}
+			c.Output.Summary = stat.Description
+			ci.Failed = append(ci.Failed, c)
+		case stat != nil:
+		default:
+			pending = true // required, but it has not reported yet
+		}
+	}
+	switch {
+	case len(ci.Failed) > 0 && !pending:
+		ci.State = "failure"
+	case pending:
+		ci.State = "pending"
+	}
+	return ci
 }

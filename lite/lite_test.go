@@ -39,6 +39,8 @@ type fakeGH struct {
 	prs       map[int]*fakePR
 	comments  map[int][]Comment
 	checks    map[string]string // sha -> "success" | "failure" | "pending"
+	required  []string          // checks the default branch requires (a ruleset)
+	rulesErr  bool              // reading the rules fails
 	next      int
 	writes    []string       // every non-GET, in order
 	closed    map[int]string // closed issues -> state_reason
@@ -74,6 +76,22 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case p == "" && r.Method == "GET":
 		out(map[string]string{"default_branch": "main"})
+	case len(seg) == 3 && seg[0] == "rules" && seg[1] == "branches":
+		if f.rulesErr {
+			http.Error(w, `{"message":"boom"}`, 500)
+			return
+		}
+		rules := []map[string]any{}
+		if len(f.required) > 0 {
+			var cs []map[string]string
+			for _, c := range f.required {
+				cs = append(cs, map[string]string{"context": c})
+			}
+			rules = append(rules, map[string]any{"type": "required_status_checks", "parameters": map[string]any{"required_status_checks": cs}})
+		}
+		out(rules)
+	case len(seg) == 2 && seg[0] == "branches" && r.Method == "GET":
+		out(map[string]any{"name": seg[1], "protected": false})
 	case p == "/issues" && r.Method == "GET":
 		l := []Issue{}
 		for n, is := range f.issues {
@@ -192,6 +210,14 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "rerun-green": // a cancelled first attempt, then a re-run that passed (listed newest first)
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "cancelled"})
+		case "matrix": // the required check passed; an image cell that is not required failed
+			runs = append(runs, CheckRun{ID: 1, Name: "Lint", Status: "completed", Conclusion: "success"},
+				CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
+		case "matrix-lint-red":
+			runs = append(runs, CheckRun{ID: 1, Name: "Lint", Status: "completed", Conclusion: "failure"},
+				CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
+		case "matrix-no-lint":
+			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
 		case "rerun-red": // passed once, then a re-run failed
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "failure"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "success"})
@@ -1528,5 +1554,33 @@ func TestCIUsesLatestRunOfEachCheck(t *testing.T) {
 		if err != nil || ci.State != want {
 			t.Errorf("%s: state %q (err %v), want %s", mode, ci.State, err, want)
 		}
+	}
+}
+
+// Only the checks the base branch requires gate the merge, as on GitHub. A
+// required check that has not reported is a wait, and rules that cannot be
+// read are a wait too, never green.
+func TestCIGatesOnRequiredChecks(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"Lint"}
+	for mode, want := range map[string]string{"matrix": "success", "matrix-lint-red": "failure", "matrix-no-lint": "pending"} {
+		r.fk.checks["sha-"+mode] = mode
+		ci, err := r.a.forge.CIState(context.Background(), "o/r", "sha-"+mode)
+		if err != nil || ci.State != want {
+			t.Errorf("%s: state %q (err %v), want %s", mode, ci.State, err, want)
+		}
+	}
+	// no required checks: every check counts, as before
+	r2 := newRig(t, "auto-merge")
+	r2.fk.checks["m"] = "matrix"
+	if ci, _ := r2.a.forge.CIState(context.Background(), "o/r", "m"); ci.State != "failure" {
+		t.Errorf("without rules a failing check must block, got %s", ci.State)
+	}
+	// unreadable rules: wait
+	r3 := newRig(t, "auto-merge")
+	r3.fk.rulesErr = true
+	r3.fk.checks["m"] = "success"
+	if ci, _ := r3.a.forge.CIState(context.Background(), "o/r", "m"); ci.State != "pending" {
+		t.Errorf("unreadable rules must be a wait, got %s", ci.State)
 	}
 }
