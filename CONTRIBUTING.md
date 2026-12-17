@@ -1,8 +1,8 @@
 # Contributing to Hive
 
-Thank you for helping improve KubeStellar Hive. This guide is for contributing code and documentation to this repository. If you want to donate compute to a running hive, see [Contribute to a Hive](README.md#contribute-to-a-hive) instead.
+Thank you for your help with KubeStellar Hive. This guide is for code and documentation changes to this repository. If you want to donate compute to a hive that is live, see [Contribute to a Hive](README.md#contribute-to-a-hive) instead.
 
-**New here?** Start with the [getting-started guide for first-time contributors](docs/getting-started-contributing.md) — it walks the end-to-end journey (finding an issue, local setup, testing without a cluster, key concepts, and what the review/CI process looks like) and links back into this guide for the mechanics.
+**New here?** Start with the [getting-started guide for first-time contributors](docs/getting-started-contributing.md) — it covers the full path: how to find an issue, set up locally, and test without a cluster. It also explains key concepts and the review and CI process. It links back to this guide for the details.
 
 <!-- hive-contribute-plea: donated-compute appeal, keep in sync across repos -->
 ## Contribute compute — no code needed
@@ -28,8 +28,8 @@ Never post account credentials or API keys in issues or pull requests.
 
 - `src/` — the current Go module (`github.com/hivecommons/hive`) and the main development target for this repository.
   - `src/cmd/hive` — main Hive binary.
-  - `src/cmd/hivectl`, `src/cmd/apiproxy`, `src/cmd/hive-backup` — supporting command-line tools.
-  - `src/pkg/` — Go packages for agents, GitHub integration, scheduling, policies, dashboards, hubs, backups, and related runtime behavior.
+  - `src/cmd/hivectl`, `src/cmd/apiproxy`, `src/cmd/hive-backup` — command-line tools that support Hive.
+  - `src/pkg/` — Go packages for agents, GitHub integration, the scheduler, policies, dashboards, hubs, backups, and related runtime behavior.
   - `src/policies/` — policy prompts and rule files used by the deterministic/agent pipeline. Treat policy changes like code: review the behavior they enable, test where possible, and explain risk in the PR.
   - `src/deploy/` and `src/examples/` — deployment manifests and example configuration.
   - `src/docs/` — architecture and operator/developer reference material.
@@ -45,7 +45,7 @@ Never post account credentials or API keys in issues or pull requests.
 
 Use `v4` as the base branch for Hive work and PRs unless a maintainer asks otherwise. The `main` branch is not the active target for changes.
 
-Before starting work:
+Before you start work:
 
 ```bash
 git fetch origin
@@ -62,7 +62,7 @@ go build ./...
 go test ./...
 ```
 
-The Go version is declared in [`src/go.mod`](src/go.mod). Install that version or newer compatible tooling before building.
+[`src/go.mod`](src/go.mod) declares the Go version. Install that version or a newer one before you build.
 
 ## Contributor `just` recipes
 
@@ -86,7 +86,7 @@ See [src/docs/contributor-relay.md](src/docs/contributor-relay.md) for the end-t
 
 - Format Go changes with `gofmt`.
 - Prefer small, focused PRs with tests or a clear explanation when tests are not practical.
-- Keep configuration values configurable instead of hard-coding environment-specific paths, tokens, or endpoints.
+- Make configuration values configurable. Do not fix paths, tokens, or endpoints for one environment in the code.
 - Do not commit secrets, generated credentials, or local runtime state.
 - For documentation changes, verify every command, path, and branch name you mention.
 
@@ -99,7 +99,7 @@ is the project's standing expectation, not a per-PR negotiation.
   parent commit and passes on the fix. A fix whose test passes either way has
   not demonstrated it fixes anything.
 - **New functionality** adds tests covering its normal path and the failure
-  modes a caller can actually hit.
+  modes a caller can hit.
 - **Security-relevant changes** assert the invariant, not the implementation.
   A test that merely calls a guard proves nothing; it must fail when the guard
   is removed.
@@ -113,7 +113,7 @@ a reason for a reviewer to push back.
 
 Static analysis runs in CI (`go vet`, `golangci-lint`, `gosec`, and
 `govulncheck`; see [`.github/workflows/go-security-analysis.yml`](.github/workflows/go-security-analysis.yml)).
-Fix findings rather than suppressing them; when a suppression is genuinely
+Fix findings. Do not suppress them; when a suppression is genuinely
 right, comment why at the suppression site.
 
 ## Optional git hooks
@@ -136,7 +136,7 @@ Every commit must include a Developer Certificate of Origin sign-off. Use:
 git commit -s
 ```
 
-The sign-off adds a `Signed-off-by:` trailer certifying that you have the right to submit the contribution under this repository's license. If you forget, amend the commit with `git commit --amend -s` and force-push your branch.
+The sign-off adds a `Signed-off-by:` trailer. It certifies that you have the right to submit the contribution under this repository's license. If you forget, amend the commit with `git commit --amend -s` and force-push your branch.
 
 ## Pull requests
 
@@ -146,7 +146,7 @@ The sign-off adds a `Signed-off-by:` trailer certifying that you have the right 
 - Describe what changed, why, and how you tested it.
 - Include the relevant command output or a short note such as `Not run (docs only)` when tests are not applicable.
 - Add a changelog fragment under [`changelog.d/`](changelog.d/README.md) for user-visible changes — features, fixes, security changes, migrations, deprecations, and breaking changes (see "Changelog fragments" below). Routine refactors, test-only changes, and dependency churn are explicitly out of scope — add the `no-changelog` label if the advisory `changelog-fragment-guard` check asks anyway. Do **not** append to `CHANGELOG.md`'s `## Unreleased` section directly: every PR editing that one shared heading is what made unrelated PRs merge-conflict with each other ([#5675](https://github.com/hivecommons/hive/issues/5675)); fragments are compiled into [CHANGELOG.md](CHANGELOG.md) automatically at release time.
-- Expect maintainers to ask for focused follow-up changes rather than broad drive-by edits.
+- Expect maintainers to ask for focused follow-up changes, not broad drive-by edits.
 
 ## Changelog fragments
 
@@ -162,4 +162,4 @@ git commit -s
 
 ## Maintainer resources
 
-Project governance lives in [GOVERNANCE.md](GOVERNANCE.md). The current owner/approver signal is also reflected in [OWNERS](OWNERS). Security disclosure is handled through [SECURITY.md](SECURITY.md), not public issues.
+Project governance lives in [GOVERNANCE.md](GOVERNANCE.md). The current owner/approver signal is also reflected in [OWNERS](OWNERS). Report security issues as [SECURITY.md](SECURITY.md) describes, not in public issues.
