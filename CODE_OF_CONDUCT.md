@@ -4,7 +4,7 @@ Hive follows the [CNCF Code of Conduct](https://github.com/cncf/foundation/blob/
 
 As contributors, maintainers, and participants, we pledge to make this project open, friendly, inclusive, and free from harassment for everyone. Positive behavior includes empathy, respectful disagreement, constructive feedback, accountability, and care for what is best for the community.
 
-Unacceptable behavior includes harassment, discriminatory language, and personal attacks. It also includes threats or violence, sustained disruption, and sharing private information without permission. Any other conduct that is not suitable in a professional open source community is also unacceptable.
+Unacceptable behavior includes harassment, discriminatory language, and personal attacks. It also includes threats or violence, sustained disruption, and the release of private information without permission. Any other conduct that is not suitable in a professional open source community is also unacceptable.
 
 ## Scope
 
