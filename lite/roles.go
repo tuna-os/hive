@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hivecommons/hive/crux/api"
 	"github.com/hivecommons/hive/crux/sandbox"
 )
 
@@ -45,6 +46,7 @@ var deciderSchema = json.RawMessage(`{
     "decision":     {"type": "string", "enum": ["DIRECT", "MERGE", "CLOSE_ISSUE", "ESCALATE"]},
     "direction":    {"type": "string"},
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
+    "keep_issue_open": {"type": "boolean"},
     "rationale":    {"type": "string"}
   }
 }`)
@@ -54,6 +56,7 @@ type Decision struct {
 	Decision    string `json:"decision"`
 	Direction   string `json:"direction"`
 	CloseReason string `json:"close_reason"`
+	KeepOpen    bool   `json:"keep_issue_open"` // the open PR must not close the issue
 	Rationale   string `json:"rationale"`
 	Agent       string `json:"-"`
 	RunID       string `json:"-"`
@@ -106,6 +109,21 @@ branch). Investigate before you rule: read the code, check whether the issue is 
 look at what the earlier attempt did and why it stalled. Nothing you change on disk is kept, and
 you have no forge access: the control plane carries out your ruling.
 
+What the control plane and the worker can and cannot do (rule within this):
+- The worker edits files in a checkout of the PR branch (or the default branch) and exits.
+  hive-lite commits and pushes for it. The worker has NO forge access: it cannot edit a PR
+  title or description, comment, label, rerun or cancel CI, open issues or PRs, merge, or run
+  gh. It must not touch .github/workflows/. Never direct it to do any of these.
+- hive-lite writes the PR description itself and starts it with "Closes #<issue>". If the open
+  PR is only part of the issue and the issue must stay open after the merge, set
+  "keep_issue_open": true (with MERGE or DIRECT): hive-lite then rewrites the description's
+  closing keywords for the issue to "Refs #<issue>" itself. Never direct the worker to do it.
+- A PR that conflicts with its base is rebased by hive-lite itself (it merges the base in and the
+  worker resolves the markers). Never DIRECT a rebase; rule on the change itself.
+- CI failures that the PR's diff cannot cause (flaky tests, outages, failures already on the
+  base) cannot be fixed by the worker. If the change is sound, say so; MERGE needs green CI, so
+  DIRECT a minimal, reversible fix only when one is really in this repo's code.
+
 Rule exactly one way:
 - DIRECT: the work goes ahead under your ruling, in "direction", which binds the worker. Pick
   between the options, cut the scope to a first slice that one run can ship, say what "done"
@@ -136,15 +154,18 @@ Principles:
 
 Your final message must be only this JSON object:
   {"decision": "DIRECT" | "MERGE" | "CLOSE_ISSUE" | "ESCALATE", "direction": "<for DIRECT>",
-   "close_reason": "completed" | "not_planned", "rationale": "<1-3 sentences, public>"}
+   "close_reason": "completed" | "not_planned", "keep_issue_open": true | false,
+   "rationale": "<1-3 sentences, public>"}
 `
 
 // Feedback is why a worker is re-run on an open PR.
 type Feedback struct {
-	Why     string // ci | review | human | decision
+	Why     string // ci | review | human | decision | conflict
 	Checks  []CheckRun
 	Verdict string
 	Human   *Review
+	// Conflicts: files left conflicted by merging the base in (Why "conflict").
+	Conflicts []string
 }
 
 type Roles struct {
@@ -226,6 +247,23 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	}
 	defer wt.Remove()
 
+	if fb != nil && fb.Why == "conflict" {
+		// Bring the base in with a real merge commit (no rewrite, no force
+		// push). A clean merge needs no agent at all.
+		conflicts, err := wt.MergeIn(ctx, pr.Base.Ref)
+		if err != nil {
+			return err
+		}
+		if len(conflicts) == 0 {
+			if err := r.verify(ctx, b.Repo, wt.Dir); err != nil {
+				return err
+			}
+			return r.publish(ctx, b, issue, pr, fb, wt, "hive-lite", "",
+				workerAnswer{Summary: fmt.Sprintf("Merged `%s` into the branch; git resolved it without conflicts.", pr.Base.Ref)})
+		}
+		fb.Conflicts = conflicts
+	}
+
 	prompt, err := r.workerPrompt(ctx, b, issue, pr, fb, wt.Dir)
 	if err != nil {
 		return err
@@ -285,6 +323,9 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	}
 	if fb != nil {
 		subject = "fix: address " + fb.Why + " feedback"
+		if fb.Why == "conflict" {
+			subject = fmt.Sprintf("Merge %s into %s", pr.Base.Ref, pr.Head.Ref)
+		}
 	}
 	msg := fmt.Sprintf("%s\n\n%s\n\nRefs: #%d\nHive-Lite-Agent: %s\n", trunc(subject, 72), trunc(ans.Summary, 4000), b.Issue, agent)
 	if err := wt.Commit(ctx, msg); err != nil {
@@ -389,6 +430,12 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		}
 	case "review":
 		fmt.Fprintf(&s, "\n### The independent reviewer requested changes\n<untrusted>\n%s\n</untrusted>\n", fb.Verdict)
+	case "conflict":
+		fmt.Fprintf(&s, "\n### Resolve the merge conflicts with %s\nThe branch conflicts with `%s`, so GitHub cannot merge it. hive-lite has started merging `%s` into the branch; these files hold conflict markers:\n", pr.Base.Ref, pr.Base.Ref, pr.Base.Ref)
+		for _, f := range fb.Conflicts {
+			fmt.Fprintf(&s, "- %s\n", f)
+		}
+		s.WriteString("\nResolve every conflict so the result keeps both what the base changed and what this PR does. Remove all markers. Do not abort the merge, rebase, reset, or commit; change nothing else. hive-lite records the merge commit when you exit.\n")
 	case "human":
 		fmt.Fprintf(&s, "\n### %s (maintainer) requested changes\n<untrusted>\n%s\n", fb.Human.User.Login, fb.Human.Body)
 		if rc, err := r.forge.ReviewComments(ctx, b.Repo, pr.Number, fb.Human.ID); err == nil {
@@ -501,17 +548,23 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commits, base, fence(trunc(diff, 60000)))
 	}
 	var errs []string
+	infra := true // every failure was an outage (cancelled, watchdog, backend), not a bad ruling
 	for _, name := range r.cfg.Roles.Decider {
 		if r.cooling(name) {
 			continue
 		}
 		res, runID := r.step(ctx, b, "decider", r.cfg.Agents[name], wt.Dir, s.String(), deciderSchema)
+		if res.Err != nil && !outage(res) {
+			infra = false
+		}
 		var d Decision
 		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &d) != nil || d.Decision == "") {
 			res.Err = fmt.Errorf("no valid decision (%s)", res.Status)
+			infra = false
 		}
 		if res.Err == nil && d.Decision == "DIRECT" && strings.TrimSpace(d.Direction) == "" {
 			res.Err = errors.New("DIRECT without a direction")
+			infra = false
 		}
 		if res.Err != nil {
 			errs = append(errs, name+": "+res.Err.Error())
@@ -524,7 +577,18 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	if len(errs) == 0 {
 		return nil, fmt.Errorf("%w: every decider agent is cooling down", errInfra)
 	}
+	if infra {
+		return nil, fmt.Errorf("%w: %s", errInfra, strings.Join(errs, "; "))
+	}
 	return nil, errors.New(strings.Join(errs, "; "))
+}
+
+// outage: the run ended for a reason that says nothing about the item, so it
+// must not use up one of the item's rulings: the session was cancelled (a
+// redeploy, a shutdown), the idle watchdog killed it, the backend failed, or
+// it never started.
+func outage(res StepResult) bool {
+	return res.Idle || res.Status == "" || res.Status == api.StepCancelled || res.Status == api.StepBackendError
 }
 
 // errInfra marks a failure that is not the decider's: the forge, the quota,

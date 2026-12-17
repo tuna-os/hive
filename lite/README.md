@@ -113,6 +113,19 @@ asked to act only
 after `max_decisions` rulings (default 3), or when the decider escalates;
 removing `needs-human` then resets the count.
 
+The decider's prompt states what the worker cannot do: it has no forge access
+(no PR text, labels, CI reruns or merges) and must not touch workflows. When
+the open PR is only part of the issue, the decider sets `keep_issue_open` and
+hive-lite itself rewrites the PR's `Closes #N` to `Refs #N`. A session that is
+cancelled, killed by the idle watchdog or lost to a backend error is an
+outage, not a ruling.
+
+**Merge conflicts.** When GitHub refuses a merge because the branch conflicts
+with its base, hive-lite does not retry it. It runs a conflict round: it merges
+the base into the PR branch itself, and the worker resolves only the conflict
+markers. The result is a real merge commit, pushed without force. A clean merge
+needs no agent. The new head then goes through CI and a fresh review as usual.
+
 ## Roadmap
 
 hive-lite's aim: lite on tokens, lite on RAM, disk and CPU, lite on options

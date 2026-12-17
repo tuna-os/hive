@@ -67,6 +67,11 @@ type Worktree struct {
 	g          *Git
 	Dir, Base  string // Base: the sha the run started from
 	mirror, br string
+	// mergeParent is set while the worktree holds an unfinished merge of the
+	// base branch (a conflict round): Commit then writes a two-parent merge
+	// commit instead of squashing onto Base.
+	mergeParent string
+	Conflicts   []string // files left conflicted by MergeIn
 }
 
 // Checkout makes a fresh worktree of ref (a branch in the mirror).
@@ -97,6 +102,48 @@ func (w *Worktree) Remove() {
 func (w *Worktree) Reset(ctx context.Context) {
 	_, _ = w.g.run(ctx, w.Dir, "reset", "-q", "--hard", w.Base)
 	_, _ = w.g.run(ctx, w.Dir, "clean", "-qfdx")
+	if w.mergeParent != "" { // the next agent starts from the same half-done merge
+		_, _ = w.g.run(ctx, w.Dir, "merge", "--no-ff", "--no-commit", w.mergeParent)
+	}
+}
+
+// MergeIn starts merging branch (the PR's base) into the worktree without
+// committing. It reports the files left with conflicts; none means the merge
+// is clean and Commit can finish it as is.
+func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error) {
+	sha, err := w.g.run(ctx, w.Dir, "rev-parse", "refs/heads/"+branch)
+	if err != nil {
+		return nil, fmt.Errorf("base branch %s: %w", branch, err)
+	}
+	w.mergeParent = strings.TrimSpace(sha)
+	_, mergeErr := w.g.run(ctx, w.Dir, "merge", "--no-ff", "--no-commit", w.mergeParent)
+	out, err := w.g.run(ctx, w.Dir, "diff", "--name-only", "--diff-filter=U")
+	if err != nil {
+		return nil, err
+	}
+	w.Conflicts = strings.Fields(out)
+	if mergeErr != nil && len(w.Conflicts) == 0 {
+		return nil, fmt.Errorf("merge %s: %w", branch, mergeErr)
+	}
+	return w.Conflicts, nil
+}
+
+// conflictMarkers lists the given files that still hold conflict markers.
+func (w *Worktree) conflictMarkers(ctx context.Context, files []string) []string {
+	var left []string
+	for _, f := range files {
+		b, err := os.ReadFile(filepath.Join(w.Dir, f))
+		if err != nil {
+			continue // deleted while resolving: fine
+		}
+		for _, l := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(l, "<<<<<<< ") || strings.HasPrefix(l, ">>>>>>> ") {
+				left = append(left, f)
+				break
+			}
+		}
+	}
+	return left
 }
 
 // Accept stages the agent's change and enforces the path policy.
@@ -112,7 +159,29 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 	if len(files) == 0 {
 		return nil, errNoChange
 	}
-	for _, f := range files {
+	check := files
+	if w.mergeParent != "" {
+		// A merge brings in everything that landed on the base. Only files
+		// that now differ from both parents are the agent's own resolution.
+		fromBase, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", w.mergeParent)
+		if err != nil {
+			return nil, err
+		}
+		both := map[string]bool{}
+		for _, f := range strings.Fields(fromBase) {
+			both[f] = true
+		}
+		check = nil
+		for _, f := range files {
+			if both[f] {
+				check = append(check, f)
+			}
+		}
+		if left := w.conflictMarkers(ctx, w.Conflicts); len(left) > 0 {
+			return files, fmt.Errorf("conflict markers left in: %s", strings.Join(left, ", "))
+		}
+	}
+	for _, f := range check {
 		for _, d := range deny {
 			if strings.HasPrefix(f, d) {
 				return files, fmt.Errorf("the agent changed a denied path: %s", f)
@@ -138,6 +207,26 @@ func (w *Worktree) RangeDiff(ctx context.Context, base string) (diff, log string
 // Commit squashes anything the agent committed plus the staged change into
 // one commit on Base.
 func (w *Worktree) Commit(ctx context.Context, msg string) error {
+	if w.mergeParent != "" {
+		if _, err := w.g.run(ctx, w.Dir, "add", "-A"); err != nil {
+			return err
+		}
+		tree, err := w.g.run(ctx, w.Dir, "write-tree")
+		if err != nil {
+			return err
+		}
+		c, err := w.g.run(ctx, w.Dir, "commit-tree", strings.TrimSpace(tree), "-p", w.Base, "-p", w.mergeParent, "-m", msg)
+		if err != nil {
+			return err
+		}
+		// the index already matches the tree: end the merge state, then point
+		// the branch at the merge commit
+		if _, err := w.g.run(ctx, w.Dir, "merge", "--quit"); err != nil {
+			return err
+		}
+		_, err = w.g.run(ctx, w.Dir, "update-ref", "HEAD", strings.TrimSpace(c))
+		return err
+	}
 	if _, err := w.g.run(ctx, w.Dir, "reset", "-q", "--soft", w.Base); err != nil {
 		return err
 	}

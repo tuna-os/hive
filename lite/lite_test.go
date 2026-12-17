@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/hivecommons/hive/crux/api"
 )
 
 // ---- a fake forge: just enough GitHub REST, backed by maps ----
@@ -39,6 +42,7 @@ type fakeGH struct {
 	writes   []string       // every non-GET, in order
 	closed   map[int]string // closed issues -> state_reason
 	mq       bool           // repo requires a merge queue
+	conflict bool           // merges are refused: the PR conflicts with its base
 	queued   []string       // node ids enqueued
 }
 
@@ -99,7 +103,12 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.closed[num(1)] = in["state_reason"].(string)
 		out(map[string]any{})
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "PATCH":
-		f.prs[num(1)].State = "closed"
+		if st, ok := in["state"].(string); ok {
+			f.prs[num(1)].State = st
+		}
+		if b, ok := in["body"].(string); ok {
+			f.prs[num(1)].Body = b
+		}
 		out(map[string]any{})
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "comments":
 		if r.Method == "POST" {
@@ -132,6 +141,8 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out(pr.PRState)
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET":
 		out(f.prs[num(1)].PRState)
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.conflict:
+		http.Error(w, `{"message":"Pull Request has merge conflicts"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.mq:
 		http.Error(w, `{"message":"Repository rule violations found\n\nChanges must be made through the merge queue\n\n"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge":
@@ -212,6 +223,9 @@ case "$p" in
 *"You decide on behalf of the maintainer"*)
    if [ -n "$DECISION_JSON" ]; then echo "$DECISION_JSON"; else echo '{"decision":"DIRECT","direction":"Append one line to README.md; that is the whole task.","rationale":"Small, reversible: ship the first slice."}'; fi ;;
 *"independent reviewer"*) if [ -n "$VERDICT_JSON" ]; then echo "$VERDICT_JSON"; else echo '{"verdict":"APPROVE","summary":"looks right"}'; fi ;;
+*"Resolve the merge conflicts"*)
+   sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md
+   echo '{"summary":"Kept both sides."}' ;;
 *) [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
    case "$p" in *"Maintainer's ruling"*) ;; *) [ -n "$WORKER_NOCHANGE" ] && { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; } ;; esac
    echo "line $(date +%N)" >> README.md
@@ -942,5 +956,166 @@ func TestMergeQueueEnqueuesOnce(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage != StMerged {
 		t.Fatalf("stage %s", b.Stage)
+	}
+}
+
+// pushToMain commits a change to the remote's main, as a human merging
+// something else would.
+func (r *rig) pushToMain(t *testing.T, file, line string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "other")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	f, _ := os.OpenFile(filepath.Join(dir, file), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	fmt.Fprintln(f, line)
+	f.Close()
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "other change")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+	return strings.TrimSpace(sh(t, dir, "git", "rev-parse", "HEAD"))
+}
+
+// approvedPR runs issue 7 to an approved PR with green CI.
+func approvedPR(t *testing.T, r *rig) *fakePR {
+	t.Helper()
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t) // review
+	if b := r.bead(t, 7); b.Verdict != "APPROVE" {
+		t.Fatalf("not approved: %+v", b)
+	}
+	return r.fk.onlyPR()
+}
+
+func parents(t *testing.T, remote, ref string) []string {
+	return strings.Fields(sh(t, remote, "git", "log", "-1", "--format=%P", ref))
+}
+
+func TestConflictRoundMergesBaseIn(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	oldHead := pr.Head.SHA
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed") // same spot: a real conflict
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t) // merge gate: 405 conflict -> conflict round
+	}
+	ps := parents(t, r.remote, pr.Head.Ref)
+	if len(ps) != 2 || ps[0] != oldHead || ps[1] != mainTip {
+		t.Fatalf("want a merge commit of %s and %s, got parents %v", oldHead, mainTip, ps)
+	}
+	readme := sh(t, r.remote, "git", "show", pr.Head.Ref+":README.md")
+	if strings.Contains(readme, "<<<<<<<") || !strings.Contains(readme, "a line someone else landed") {
+		t.Fatalf("README after the conflict round:\n%s", readme)
+	}
+	if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+		t.Fatalf("escalated: %+v", b)
+	}
+	for _, w := range r.fk.writes {
+		if strings.Contains(w, "--force") {
+			t.Fatal("force push")
+		}
+	}
+	// the merged head goes through the gate again: CI and a fresh review
+	r.fk.conflict = false
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StMerged {
+		t.Fatalf("stage %s, last error %q", b.Stage, b.LastError)
+	}
+}
+
+func TestCleanConflictRoundNeedsNoAgent(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	oldHead := pr.Head.SHA
+	mainTip := r.pushToMain(t, "OTHER.md", "unrelated")
+	r.fk.conflict = true // GitHub says conflict; git merges it cleanly
+	count := func() int {
+		rs, _ := r.a.store.Runs(1000)
+		return len(rs)
+	}
+	before := count()
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+		t.Fatalf("parents %v", ps)
+	}
+	if after := count(); after != before {
+		t.Fatalf("a clean merge ran an agent: %d -> %d runs", before, after)
+	}
+}
+
+func TestDeciderMergeClearsPendingDirection(t *testing.T) {
+	// A ruling to merge used to leave an earlier DIRECT pending: the next
+	// tick asked for another fix round and escalated seconds after queueing.
+	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","keep_issue_open":true,"rationale":"Sound; part of the issue."}`))
+	pr := approvedPR(t, r)
+	r.fk.mq = true
+	b := r.bead(t, 7)
+	b.Stage, b.DecideWhy, b.Decisions, b.Retries = StNeedsHuman, "3 rounds did not converge", 2, 3
+	b.Direction, b.DirectionPending = "Edit the PR body.", true
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t) // decider: MERGE -> enqueued
+	r.tick(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if b.Escalated || hasLabel(r.fk.issues[7].Labels, "hive/needs-human") || b.DirectionPending {
+		t.Fatalf("escalated after a MERGE ruling: %+v\n%s", b, comments(r, 7))
+	}
+	if len(r.fk.queued) != 1 {
+		t.Fatalf("queued: %v", r.fk.queued)
+	}
+	r.fk.mu.Lock()
+	body := r.fk.prs[pr.Number].Body
+	r.fk.mu.Unlock()
+	if !strings.Contains(body, "Refs #7") || closingRE(7).MatchString(body) {
+		t.Fatalf("keep_issue_open: body still closes the issue:\n%s", body)
+	}
+}
+
+func TestDeciderPromptStatesWorkerLimits(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	r.clearBackoff(t)
+	r.tick(t) // decider
+	b, _ := os.ReadFile(log)
+	for _, want := range []string{"NO forge access", "keep_issue_open", "Never DIRECT a rebase"} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("decider prompt lacks %q", want)
+		}
+	}
+}
+
+func TestOutageKinds(t *testing.T) {
+	for _, c := range []struct {
+		res  StepResult
+		want bool
+	}{
+		{StepResult{Status: api.StepCancelled, Err: errors.New("cancelled")}, true},
+		{StepResult{Status: api.StepBackendError, Err: errors.New("x")}, true},
+		{StepResult{Idle: true, Status: api.StepSucceeded, Err: errors.New("watchdog")}, true},
+		{StepResult{Err: errors.New("never started")}, true},
+		{StepResult{Status: api.StepTimeout, Err: errors.New("timeout")}, false},
+		{StepResult{Status: api.StepSchemaMismatch, Err: errors.New("bad json")}, false},
+	} {
+		if got := outage(c.res); got != c.want {
+			t.Errorf("outage(%+v) = %v", c.res, got)
+		}
+	}
+}
+
+func TestKeepIssueOpenRegexp(t *testing.T) {
+	re := closingRE(12)
+	for in, want := range map[string]bool{"Closes #12": true, "fixes: #12": true, "Resolved #12": true, "Closes #123": false, "Refs #12": false} {
+		if re.MatchString(in) != want {
+			t.Errorf("%q: want %v", in, want)
+		}
 	}
 }

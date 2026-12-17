@@ -280,6 +280,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.Stage == StActionable || b.Stage == StClaimed {
 		b.Stage = StPROpen
 	}
+	if b.Stage == StMergeReady && queued(b, pr.Head.SHA) {
+		return candidate{}, false // in the merge queue at this head: GitHub merges it
+	}
 	fix := func(fb *Feedback) (candidate, bool) {
 		if b.Retries >= gc.MaxRetries {
 			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
@@ -290,6 +293,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		b.Stage = StFixing
 		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
+	}
+	if conflicted(b, pr.Head.SHA) {
+		return fix(&Feedback{Why: "conflict"})
 	}
 	if b.DirectionPending {
 		return fix(&Feedback{Why: "decision", Verdict: b.Direction})
@@ -351,6 +357,12 @@ func queued(b *Bead, sha string) bool {
 	return time.Since(time.Unix(ts, 0)) < 45*time.Minute
 }
 
+// conflictMark records "GitHub refused to merge this head: it conflicts with
+// the base" in last_error; step turns it into a conflict round.
+func conflictMark(sha string) string { return "merge conflict @" + sha }
+
+func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
+
 // noCIGrace is how long an approved PR waits for CI to appear at all.
 var noCIGrace = 30 * time.Minute
 
@@ -396,11 +408,19 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 			}
 		}
 	}
+	if d.KeepOpen && pr != nil && d.Decision != "CLOSE_ISSUE" && d.Decision != "ESCALATE" {
+		if err := g.forge.KeepIssueOpen(ctx, d.RunID, b.Repo, pr.Number, b.Issue); err != nil {
+			log.Printf("%s: keep issue open: %v", b.ID, err)
+		}
+	}
 	switch d.Decision {
 	case "MERGE":
 		if pr == nil {
 			return errors.New("MERGE without an open PR")
 		}
+		// A ruling to merge supersedes any earlier direction: nothing is left
+		// for the worker unless the merge itself needs a conflict round.
+		b.Direction, b.DirectionPending, b.Retries, b.BackoffUntil = "", false, 0, 0
 		ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
 		if err != nil {
 			return err
@@ -424,6 +444,13 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 			log.Printf("%s: decider enqueued PR #%d", b.ID, pr.Number)
 			return nil
 		}
+		if errors.Is(err, errConflict) {
+			// approved, but it conflicts with the base: a conflict round, then
+			// the normal gate (CI and review of the merged head)
+			b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)
+			log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, pr.Number)
+			return nil
+		}
 		if err != nil {
 			b.Stage = StPROpen
 			return fmt.Errorf("merge: %w", err)
@@ -445,7 +472,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 			return err
 		}
 		unpark()
-		b.Stage, b.DecideWhy = StClosed, ""
+		b.Stage, b.DecideWhy, b.Direction, b.DirectionPending = StClosed, "", "", false
 	case "ESCALATE":
 		b.Decisions = g.cfg.Governor.MaxDecisions // the decider's own call: no more rulings
 		b.DecideWhy = ""
@@ -586,6 +613,9 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if err := g.forge.Merge(ctx, repo, b.PR, p.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
 				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
 				b.LastError = queuedMark(p.Head.SHA)
+			} else if errors.Is(err, errConflict) {
+				log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, b.PR)
+				b.Stage, b.LastError, b.Retries, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), 0, 0 // approved: only the conflict is left
 			} else if err != nil {
 				log.Printf("%s: merge: %v", b.ID, err)
 				b.LastError = "merge: " + err.Error()

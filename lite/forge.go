@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -235,6 +237,25 @@ func (f *Forge) ClosePR(ctx context.Context, runID, repo string, n int) error {
 	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, n), repo, map[string]string{"state": "closed"}, nil)
 }
 
+// KeepIssueOpen rewrites closing keywords for issue in the PR's description
+// ("Closes #12" -> "Refs #12"), so merging the PR leaves the issue open.
+func (f *Forge) KeepIssueOpen(ctx context.Context, runID, repo string, pr, issue int) error {
+	p, err := f.GetPR(ctx, repo, pr)
+	if err != nil {
+		return err
+	}
+	body := closingRE(issue).ReplaceAllString(p.Body, "Refs #"+strconv.Itoa(issue))
+	if body == p.Body {
+		return nil
+	}
+	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, pr), repo, map[string]string{"body": body}, nil)
+}
+
+// closingRE matches GitHub's closing keywords for issue n.
+func closingRE(n int) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#` + strconv.Itoa(n) + `\b`)
+}
+
 func (f *Forge) Comment(ctx context.Context, runID, repo string, n int, body string) error {
 	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/comments", repo, n), repo, map[string]string{"body": body}, nil)
 }
@@ -257,12 +278,19 @@ func (f *Forge) PostReview(ctx context.Context, runID, repo string, pr int, sha,
 // queue's checks pass. Callers treat it as "merging", not as a failure.
 var errQueued = errors.New("in the merge queue")
 
+// errConflict: GitHub refused the merge because the branch conflicts with its
+// base. Retrying cannot help; a conflict round on the worker can.
+var errConflict = errors.New("the PR has merge conflicts with its base")
+
 // Merge merges the PR at sha. A repo whose rules require a merge queue
 // refuses a direct merge (405); the PR is then enqueued, pinned to sha.
 func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method string) error {
 	err := f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/merge", repo, pr), repo,
 		map[string]string{"sha": sha, "merge_method": method}, nil)
 	var he *HTTPError
+	if errors.As(err, &he) && he.Status == 405 && strings.Contains(strings.ToLower(he.Body), "merge conflict") {
+		return fmt.Errorf("%w: %w", errConflict, err)
+	}
 	if !errors.As(err, &he) || he.Status != 405 || !strings.Contains(strings.ToLower(he.Body), "merge queue") {
 		return err
 	}
