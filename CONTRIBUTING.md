@@ -93,18 +93,18 @@ See [src/docs/contributor-relay.md](src/docs/contributor-relay.md) for the end-t
 ## Test policy
 
 **A change to behavior must come with a test that would fail without it.** This
-is the project's standing expectation, not a per-PR negotiation.
+is a fixed rule of the project, not a choice for each PR.
 
-- **Bug fixes** add a test that reproduces the bug — one that fails on the
-  parent commit and passes on the fix. A fix whose test passes either way has
-  not demonstrated it fixes anything.
-- **New functionality** adds tests covering its normal path and the failure
-  modes a caller can hit.
+- **Bug fixes** add a test that reproduces the bug. The test fails on the
+  parent commit and passes on the fix. A test that passes
+  in both cases does not prove the fix.
+- **New functionality** adds tests for its normal path and for the failure
+  modes that a caller can hit.
 - **Security-relevant changes** assert the invariant, not the implementation.
-  A test that merely calls a guard proves nothing; it must fail when the guard
-  is removed.
-- **Tests are in scope for review.** A test asserting the wrong thing is worse
-  than no test, because it reports green while the behavior is broken.
+  A test that only calls a guard proves nothing. The test must fail when you
+  remove the guard.
+- **Tests are in scope for review.** A test that checks the wrong thing is worse
+  than no test. It shows green while the behavior fails.
 
 Where a test is genuinely impractical — a change that only affects real cloud
 infrastructure, or a docs-only edit — say so in the PR body and explain what
@@ -124,7 +124,7 @@ The repository includes `githooks/post-checkout`. Install it only if you want th
 git config core.hooksPath githooks
 ```
 
-The hook runs after branch checkouts in the primary worktree. It prevents that worktree from staying on a branch other than `main` by printing guidance and checking `main` back out. It is intended for long-running dashboard checkouts where feature work should happen in separate `git worktree add ...` directories. It does not run for file checkouts or linked worktrees, because linked worktrees have a `.git` file instead of a `.git` directory.
+The hook runs after branch checkouts in the primary worktree. It stops that worktree from remaining on a branch other than `main`: it prints guidance and checks `main` out again. Use it for dashboard checkouts that run for a long time, where you do feature work in separate `git worktree add ...` directories. It does not run for file checkouts or linked worktrees, because linked worktrees have a `.git` file instead of a `.git` directory.
 
 If the hook is not installed, normal Git behavior applies. If it blocks a checkout unexpectedly, use a separate worktree from an unprotected checkout or remove the hooksPath setting for repositories where the guard is not desired.
 
