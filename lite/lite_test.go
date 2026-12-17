@@ -189,6 +189,12 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "failure"})
 		case "pending":
 			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "in_progress"})
+		case "rerun-green": // a cancelled first attempt, then a re-run that passed (listed newest first)
+			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "success"},
+				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "cancelled"})
+		case "rerun-red": // passed once, then a re-run failed
+			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "failure"},
+				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "success"})
 		}
 		out(map[string]any{"check_runs": runs})
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "status":
@@ -1508,5 +1514,19 @@ func TestDeciderMergeRetriesWhenBaseMoved(t *testing.T) {
 	}
 	if b := r.bead(t, 7); b.Stage != StMerged || b.Decisions != 1 {
 		t.Fatalf("want merged after one ruling, got stage %s decisions %d (%s)", b.Stage, b.Decisions, b.LastError)
+	}
+}
+
+// Only the newest run of each check counts: a cancelled attempt that a
+// re-run replaced is not a failure, and a pass that a re-run replaced is not
+// a pass.
+func TestCIUsesLatestRunOfEachCheck(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	for mode, want := range map[string]string{"rerun-green": "success", "rerun-red": "failure"} {
+		r.fk.checks["abc"+mode] = mode
+		ci, err := r.a.forge.CIState(context.Background(), "o/r", "abc"+mode)
+		if err != nil || ci.State != want {
+			t.Errorf("%s: state %q (err %v), want %s", mode, ci.State, err, want)
+		}
 	}
 }

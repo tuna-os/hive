@@ -858,6 +858,7 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 		if err != nil {
 			return "", err
 		}
+		runs = latestRuns(runs)
 		var found *CheckRun
 		for i := range runs {
 			if strings.EqualFold(runs[i].Name, e.Ref) {

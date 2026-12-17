@@ -121,6 +121,31 @@ func (f *Forge) CheckRuns(ctx context.Context, repo, sha string) ([]CheckRun, er
 	return append(all, CheckRun{Name: "(more check runs than hive-lite reads)", Status: "queued"}), nil
 }
 
+// latestRuns keeps only the newest run of each check (by app and name), as
+// GitHub does when it gates a merge: a re-run that passed replaces the run it
+// re-ran. Without this a cancelled first attempt reads as a failing check
+// forever (tuna-os/hive PR #370: "ste" was cancelled, re-run green, and
+// hive-lite refused the merge and sent the worker to fix it).
+func latestRuns(runs []CheckRun) []CheckRun {
+	idx := map[string]int{}
+	var out []CheckRun
+	for _, r := range runs {
+		k := r.Name
+		if r.App != nil {
+			k = r.App.Slug + "\x00" + r.Name
+		}
+		if i, ok := idx[k]; ok {
+			if r.ID > out[i].ID {
+				out[i] = r
+			}
+			continue
+		}
+		idx[k] = len(out)
+		out = append(out, r)
+	}
+	return out
+}
+
 // CI is the combined state of check runs and commit statuses on a sha.
 type CI struct {
 	State  string // none | pending | success | failure
@@ -135,6 +160,7 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 	if runs.CheckRuns, err = f.CheckRuns(ctx, repo, sha); err != nil {
 		return CI{}, err
 	}
+	runs.CheckRuns = latestRuns(runs.CheckRuns)
 	var st struct {
 		State    string `json:"state"`
 		Statuses []struct {
