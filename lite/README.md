@@ -118,7 +118,16 @@ The decider's prompt states what the worker cannot do: it has no forge access
 the open PR is only part of the issue, the decider sets `keep_issue_open` and
 hive-lite itself rewrites the PR's `Closes #N` to `Refs #N`. A session that is
 cancelled, killed by the idle watchdog or lost to a backend error is an
-outage, not a ruling.
+outage, not a ruling. So is a run cut short when hive-lite stops (a deploy or
+restart): it costs the item no try.
+
+**Evidence.** Every ruling except ESCALATE lists the facts it rests on, as
+items hive-lite can check: a file (and line) in the checkout, a commit, a PR
+(merged or not), an issue, or a CI check on the PR head and its result.
+hive-lite checks each one before it acts; a ruling whose evidence does not
+hold is rejected and counts as a failed ruling. The ruling comment lists the
+checked evidence with links. A claim about the world outside the repository
+(a host, a service) is not evidence: such a ruling must escalate.
 
 **Partial PRs.** A worker that does only part of an issue answers
 `"partial": true`, and its PR says "Refs #N" rather than "Closes #N". When a PR

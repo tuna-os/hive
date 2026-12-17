@@ -8,7 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,19 +51,24 @@ var deciderSchema = json.RawMessage(`{
     "direction":    {"type": "string"},
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
     "keep_issue_open": {"type": "boolean"},
-    "rationale":    {"type": "string"}
+    "rationale":    {"type": "string"},
+    "evidence":     {"type": "array", "items": {"type": "object", "required": ["kind", "ref", "claim"],
+                     "properties": {"kind":  {"type": "string", "enum": ["file", "commit", "pr", "issue", "check"]},
+                                    "ref":   {"type": "string"},
+                                    "claim": {"type": "string"}}}}
   }
 }`)
 
 // Decision is the decider's ruling.
 type Decision struct {
-	Decision    string `json:"decision"`
-	Direction   string `json:"direction"`
-	CloseReason string `json:"close_reason"`
-	KeepOpen    bool   `json:"keep_issue_open"` // the open PR must not close the issue
-	Rationale   string `json:"rationale"`
-	Agent       string `json:"-"`
-	RunID       string `json:"-"`
+	Decision    string     `json:"decision"`
+	Direction   string     `json:"direction"`
+	CloseReason string     `json:"close_reason"`
+	KeepOpen    bool       `json:"keep_issue_open"` // the open PR must not close the issue
+	Rationale   string     `json:"rationale"`
+	Evidence    []Evidence `json:"evidence"`
+	Agent       string     `json:"-"`
+	RunID       string     `json:"-"`
 }
 
 type workerAnswer struct {
@@ -159,6 +167,17 @@ Rule exactly one way:
   secrets hive-lite cannot hold, spending money, or a legal or licensing call. Even then prefer
   DIRECT with the reversible slice that can be done now.
 
+Evidence (required for every ruling except ESCALATE): list what your ruling rests on, as items
+hive-lite can check before it acts. A ruling whose evidence does not check out is rejected.
+- {"kind": "file", "ref": "path/in/repo.rs:120", "claim": "..."}: a file (and line) in this checkout.
+- {"kind": "commit", "ref": "<sha>", "claim": "..."}: a commit in this repository.
+- {"kind": "pr", "ref": "#123" or "owner/repo#123", "claim": "..."}: a PR; say "merged" only if it is.
+- {"kind": "issue", "ref": "#45" or "owner/repo#45", "claim": "..."}: an issue.
+- {"kind": "check", "ref": "<check run name>", "claim": "passed" | "failed"}: a CI check on the PR
+  head (or the default branch when there is no PR), with its real result.
+Cite only what you looked at in this run. A claim about the world outside this repository (a host,
+a service, another system's state) is not evidence: if a ruling depends on one, ESCALATE.
+
 Principles:
 1. Prefer what keeps work moving and is reversible; between equal options take the smaller,
    safer step.
@@ -175,7 +194,8 @@ Principles:
 Your final message must be only this JSON object:
   {"decision": "DIRECT" | "MERGE" | "CLOSE_ISSUE" | "ESCALATE", "direction": "<for DIRECT>",
    "close_reason": "completed" | "not_planned", "keep_issue_open": true | false,
-   "rationale": "<1-3 sentences, public>"}
+   "rationale": "<1-3 sentences, public>",
+   "evidence": [{"kind": "...", "ref": "...", "claim": "..."}]}
 `
 
 // Feedback is why a worker is re-run on an open PR.
@@ -609,6 +629,12 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			res.Err = errors.New("DIRECT without a direction")
 			infra = false
 		}
+		if res.Err == nil {
+			if err := r.checkEvidence(ctx, b, pr, wt, &d); err != nil {
+				res.Err = err
+				infra = infra && errors.Is(err, errInfra)
+			}
+		}
 		if res.Err != nil {
 			errs = append(errs, name+": "+res.Err.Error())
 			continue
@@ -707,3 +733,180 @@ func writeComments(s *strings.Builder, cs []Comment) {
 }
 
 func fence(s string) string { return strings.ReplaceAll(s, "```", "``\u200b`") }
+
+// Evidence is one fact a ruling rests on, in a form hive-lite can check.
+type Evidence struct {
+	Kind  string `json:"kind"` // file | commit | pr | issue | check
+	Ref   string `json:"ref"`
+	Claim string `json:"claim"`
+	URL   string `json:"-"` // set once checked
+}
+
+var (
+	refRE      = regexp.MustCompile(`^(?:([\w.-]+/[\w.-]+))?#(\d+)$`)
+	fileLineRE = regexp.MustCompile(`^(.+?)(?::(\d+)(?:-\d+)?)?$`)
+	mergedRE   = regexp.MustCompile(`(?i)\bmerged\b`)
+	unmergedRE = regexp.MustCompile(`(?i)\b(not|never|un)[ -]?merged\b`)
+	passRE     = regexp.MustCompile(`(?i)\b(pass(es|ed)?|green|succe(ss|eded|eds))\b`)
+	failRE     = regexp.MustCompile(`(?i)\b(fail(s|ed|ing|ure)?|red)\b`)
+)
+
+const maxEvidence = 10
+
+// checkEvidence verifies every item a ruling cites, so a ruling cannot rest
+// on a fact that is not there (hive#245 was closed for a host-side sweep that
+// was switched off; tunaOS#5242 was ruled MERGE on "CI is green" when it was
+// red). A forge error is an outage (errInfra); a fact that does not hold is
+// a bad ruling.
+func (r *Roles) checkEvidence(ctx context.Context, b *Bead, pr *PRState, wt *Worktree, d *Decision) error {
+	if d.Decision == "ESCALATE" {
+		return nil
+	}
+	if len(d.Evidence) == 0 {
+		return errors.New("the ruling cites no evidence")
+	}
+	if len(d.Evidence) > maxEvidence {
+		d.Evidence = d.Evidence[:maxEvidence]
+	}
+	gh := webURL(r.cfg)
+	var bad []string
+	for i := range d.Evidence {
+		e := &d.Evidence[i]
+		e.Ref = strings.TrimSpace(e.Ref)
+		why, err := r.checkOne(ctx, b, pr, wt, e, gh)
+		if err != nil {
+			return fmt.Errorf("%w: checking evidence %s %s: %w", errInfra, e.Kind, e.Ref, err)
+		}
+		if why != "" {
+			bad = append(bad, fmt.Sprintf("%s %q: %s", e.Kind, e.Ref, why))
+		}
+	}
+	if len(bad) > 0 {
+		return errors.New("evidence does not check out: " + strings.Join(bad, "; "))
+	}
+	return nil
+}
+
+// checkOne returns why the item does not hold ("" when it does), or an error
+// when it could not be checked.
+func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree, e *Evidence, gh string) (string, error) {
+	switch e.Kind {
+	case "file":
+		m := fileLineRE.FindStringSubmatch(e.Ref)
+		path := filepath.Clean(strings.TrimPrefix(m[1], "/"))
+		if path == "." || strings.HasPrefix(path, "..") {
+			return "not a path in the repository", nil
+		}
+		data, err := os.ReadFile(filepath.Join(wt.Dir, path))
+		if err != nil {
+			return "no such file in the checkout", nil
+		}
+		anchor := ""
+		if m[2] != "" {
+			n, _ := strconv.Atoi(m[2])
+			if n < 1 || n > strings.Count(string(data), "\n")+1 {
+				return "the file has no such line", nil
+			}
+			anchor = "#L" + m[2]
+		}
+		e.URL = fmt.Sprintf("%s/%s/blob/%s/%s%s", gh, b.Repo, wt.Head(ctx), path, anchor)
+	case "commit":
+		if !regexp.MustCompile(`^[0-9a-f]{7,40}$`).MatchString(e.Ref) {
+			return "not a commit sha", nil
+		}
+		if _, err := r.git.run(ctx, wt.Dir, "cat-file", "-e", e.Ref+"^{commit}"); err != nil {
+			return "no such commit in the repository", nil
+		}
+		e.URL = fmt.Sprintf("%s/%s/commit/%s", gh, b.Repo, e.Ref)
+	case "pr", "issue":
+		m := refRE.FindStringSubmatch(e.Ref)
+		if m == nil {
+			return `not a reference like "#123" or "owner/repo#123"`, nil
+		}
+		repo := b.Repo
+		if m[1] != "" {
+			repo = m[1]
+		}
+		n, _ := strconv.Atoi(m[2])
+		if e.Kind == "pr" {
+			p, err := r.forge.GetPR(ctx, repo, n)
+			if err != nil {
+				if isNotFound(err) {
+					return "no such pull request", nil
+				}
+				return "", err
+			}
+			if mergedRE.MatchString(e.Claim) && !unmergedRE.MatchString(e.Claim) && !p.Merged {
+				return "the claim says merged, but it is not", nil
+			}
+			e.URL = fmt.Sprintf("%s/%s/pull/%d", gh, repo, n)
+		} else {
+			if _, err := r.forge.GetIssue(ctx, repo, n); err != nil {
+				if isNotFound(err) {
+					return "no such issue", nil
+				}
+				return "", err
+			}
+			e.URL = fmt.Sprintf("%s/%s/issues/%d", gh, repo, n)
+		}
+	case "check":
+		sha := wt.Head(ctx)
+		if pr != nil {
+			sha = pr.Head.SHA
+		}
+		runs, err := r.forge.CheckRuns(ctx, b.Repo, sha)
+		if err != nil {
+			return "", err
+		}
+		var found *CheckRun
+		for i := range runs {
+			if strings.EqualFold(runs[i].Name, e.Ref) {
+				found = &runs[i]
+				break
+			}
+		}
+		if found == nil {
+			return "no check run of that name on " + short(sha), nil
+		}
+		switch {
+		case failRE.MatchString(e.Claim) && found.Conclusion == "success":
+			return "the claim says failed, but it passed", nil
+		case passRE.MatchString(e.Claim) && !failRE.MatchString(e.Claim) && found.Conclusion != "success":
+			return fmt.Sprintf("the claim says passed, but it is %s", firstNonEmpty(found.Conclusion, found.Status)), nil
+		}
+		e.URL = found.DetailsURL
+	default:
+		return "unknown kind", nil
+	}
+	return "", nil
+}
+
+func short(sha string) string {
+	if len(sha) > 9 {
+		return sha[:9]
+	}
+	return sha
+}
+
+func firstNonEmpty(s ...string) string {
+	for _, x := range s {
+		if x != "" {
+			return x
+		}
+	}
+	return ""
+}
+
+// webURL is where people view the forge: GitURL when it is a web address
+// (https://github.com by default), else github.com.
+func webURL(c *Config) string {
+	if strings.HasPrefix(c.Forge.GitURL, "http") {
+		return strings.TrimSuffix(c.Forge.GitURL, "/")
+	}
+	return "https://github.com"
+}
+
+func isNotFound(err error) bool {
+	var h *HTTPError
+	return errors.As(err, &h) && h.Status == 404
+}

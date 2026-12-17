@@ -435,6 +435,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 	b.Decisions++
 	what := map[string]string{"DIRECT": "go ahead, as directed", "MERGE": "merge", "CLOSE_ISSUE": "close", "ESCALATE": "a person is needed"}[d.Decision]
 	body := fmt.Sprintf("🐝 **hive-lite ruled, on the maintainer's behalf: %s.** %s", what, d.Rationale)
+	if ev := formatEvidence(d.Evidence); ev != "" {
+		body += "\n\n" + ev
+	}
 	if d.Decision == "DIRECT" {
 		body += "\n\n<details><summary>direction to the worker</summary>\n\n" + d.Direction + "\n</details>"
 	}
@@ -584,7 +587,17 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 			err = g.roles.Work(ctx, b, c.issue, c.pr, c.fb)
 		}
 		b.OwnerRole, b.Lease = "", 0
-		if err != nil && c.role == "decider" {
+		if err != nil && ctx.Err() != nil {
+			// hive-lite is shutting down (a deploy or restart) and cut the
+			// run short: not the item's fault, so it costs no try or ruling.
+			b.LastError = "interrupted by a restart: " + err.Error()
+			if b.Stage == StClaimed {
+				b.Stage = StActionable
+			} else if c.role == "reviewer" {
+				b.Stage = prevStage
+			}
+			log.Printf("%s: %s interrupted by shutdown", b.ID, c.kind())
+		} else if err != nil && c.role == "decider" {
 			// A failed ruling counts (the cap bounds what a stuck item costs);
 			// an outage does not.
 			b.LastError = "decider: " + err.Error()
@@ -709,4 +722,22 @@ func sortStable[T any](s []T, less func(a, b T) bool) {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
+}
+
+// formatEvidence lists what a ruling rests on, each item checked by hive-lite.
+func formatEvidence(ev []Evidence) string {
+	if len(ev) == 0 {
+		return ""
+	}
+	var s strings.Builder
+	s.WriteString("<details><summary>evidence (checked by hive-lite)</summary>\n\n")
+	for _, e := range ev {
+		ref := "`" + e.Ref + "`"
+		if e.URL != "" {
+			ref = "[" + e.Ref + "](" + e.URL + ")"
+		}
+		fmt.Fprintf(&s, "- %s %s: %s\n", e.Kind, ref, strings.ReplaceAll(e.Claim, "\n", " "))
+	}
+	s.WriteString("\n</details>")
+	return s.String()
 }

@@ -100,6 +100,13 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		*ls = keep
 		out(ls)
+	case len(seg) == 2 && seg[0] == "issues" && r.Method == "GET":
+		is, ok := f.issues[num(1)]
+		if !ok {
+			http.Error(w, `{"message":"Not Found"}`, 404)
+			return
+		}
+		out(is)
 	case len(seg) == 2 && seg[0] == "issues" && r.Method == "PATCH":
 		f.closed[num(1)] = in["state_reason"].(string)
 		out(map[string]any{})
@@ -233,12 +240,13 @@ p=$(cat)
 [ -n "$PROMPT_LOG" ] && printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
 case "$p" in
 *"You decide on behalf of the maintainer"*)
-   if [ -n "$DECISION_JSON" ]; then echo "$DECISION_JSON"; else echo '{"decision":"DIRECT","direction":"Append one line to README.md; that is the whole task.","rationale":"Small, reversible: ship the first slice."}'; fi ;;
+   if [ -n "$DECISION_JSON" ]; then echo "$DECISION_JSON"; else echo '{"decision":"DIRECT","direction":"Append one line to README.md; that is the whole task.","rationale":"Small, reversible: ship the first slice.","evidence":[{"kind":"file","ref":"README.md","claim":"the file to change"}]}'; fi ;;
 *"independent reviewer"*) if [ -n "$VERDICT_JSON" ]; then echo "$VERDICT_JSON"; else echo '{"verdict":"APPROVE","summary":"looks right"}'; fi ;;
 *"Resolve the merge conflicts"*)
    sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md
    echo '{"summary":"Kept both sides."}' ;;
-*) [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
+*) [ -n "$WORKER_SLEEP" ] && sleep "$WORKER_SLEEP"
+   [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
    case "$p" in *"Maintainer's ruling"*) ;; *) [ -n "$WORKER_NOCHANGE" ] && { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; } ;; esac
    echo "line $(date +%N)" >> README.md
    if [ -n "$WORKER_PARTIAL" ]; then echo '{"summary":"Appended a line.","title":"docs: append a line","partial":true}'; else echo '{"summary":"Appended a line.","title":"docs: append a line"}'; fi ;;
@@ -286,7 +294,7 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Roles.Worker = []string{"fake"}
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
 		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
-		"DECISION_JSON": os.Getenv("DECISION_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL")}}}
+		"DECISION_JSON": os.Getenv("DECISION_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
 	cfg.defaults()
@@ -859,7 +867,7 @@ func TestDeciderRulesInsteadOfParking(t *testing.T) {
 
 func TestDeciderClosesResolvedIssue(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
-		`DECISION_JSON={"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Already on main."}`))
+		`DECISION_JSON={"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Already on main.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Old", Body: "done already", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.clearBackoff(t)
@@ -874,7 +882,7 @@ func TestDeciderClosesResolvedIssue(t *testing.T) {
 
 // A repo with no CI: the decider rules on the approved PR and merges it.
 func TestDeciderMergesApprovedPRWithoutCI(t *testing.T) {
-	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound change; the repo has no CI."}`))
+	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound change; the repo has no CI.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "")
@@ -1124,7 +1132,7 @@ func TestCleanConflictRoundNeedsNoAgent(t *testing.T) {
 func TestDeciderMergeClearsPendingDirection(t *testing.T) {
 	// A ruling to merge used to leave an earlier DIRECT pending: the next
 	// tick asked for another fix round and escalated seconds after queueing.
-	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","keep_issue_open":true,"rationale":"Sound; part of the issue."}`))
+	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","keep_issue_open":true,"rationale":"Sound; part of the issue.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`))
 	pr := approvedPR(t, r)
 	r.fk.mq = true
 	b := r.bead(t, 7)
@@ -1392,5 +1400,86 @@ func TestCIReadsEveryCheckRunPage(t *testing.T) {
 	ci, err := r.a.forge.CIState(context.Background(), "o/r", "abc")
 	if err != nil || ci.State != "failure" || len(ci.Failed) != 1 || ci.Failed[0].Name != "Lint" {
 		t.Fatalf("CI over two pages: %+v %v", ci, err)
+	}
+}
+
+// Every ruling except ESCALATE cites evidence, and hive-lite checks it before
+// acting: a ruling that rests on a missing file, a false "merged" or a check
+// result that is not so is rejected and counts as a failed ruling.
+func TestDeciderEvidenceIsChecked(t *testing.T) {
+	for name, tc := range map[string]struct {
+		evidence string
+		ok       bool
+	}{
+		"file and line":  {`[{"kind":"file","ref":"README.md:1","claim":"x"}]`, true},
+		"no evidence":    {`[]`, false},
+		"missing file":   {`[{"kind":"file","ref":"src/gone.rs","claim":"x"}]`, false},
+		"line too far":   {`[{"kind":"file","ref":"README.md:9999","claim":"x"}]`, false},
+		"escapes repo":   {`[{"kind":"file","ref":"../../etc/passwd","claim":"x"}]`, false},
+		"bad commit":     {`[{"kind":"commit","ref":"deadbeefdeadbeef","claim":"x"}]`, false},
+		"missing issue":  {`[{"kind":"issue","ref":"#404","claim":"x"}]`, false},
+		"existing issue": {`[{"kind":"issue","ref":"#7","claim":"this one"}]`, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
+				`DECISION_JSON={"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Done.","evidence":`+tc.evidence+`}`))
+			r.fk.issues[7] = &Issue{Number: 7, Title: "Old", Body: "done already", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			r.clearBackoff(t)
+			r.tick(t)
+			b := r.bead(t, 7)
+			if closed := r.fk.closed[7] != ""; closed != tc.ok {
+				t.Fatalf("closed=%v, want %v (stage %s, last error %q)", closed, tc.ok, b.Stage, b.LastError)
+			}
+			if !tc.ok && (b.Decisions != 1 || !strings.Contains(b.LastError, "evidence")) {
+				t.Fatalf("a rejected ruling must count and say why: %+v", b)
+			}
+			if tc.ok && !strings.Contains(comments(r, 7), "evidence (checked by hive-lite)") {
+				t.Fatalf("ruling comment lacks the evidence:\n%s", comments(r, 7))
+			}
+		})
+	}
+}
+
+// A check result that is not so: "passed" for a failing check.
+func TestDeciderCheckEvidence(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.checks[pr.Head.SHA] = "failure"
+	b := r.bead(t, 7)
+	wt := &Worktree{Dir: r.remote, g: r.a.roles.git}
+	ps := &PRState{}
+	ps.Number = pr.Number
+	ps.Head.SHA = pr.Head.SHA
+	for claim, ok := range map[string]bool{"passed": false, "failed": true, "is green": false} {
+		d := &Decision{Decision: "MERGE", Evidence: []Evidence{{Kind: "check", Ref: "test", Claim: claim}}}
+		err := r.a.roles.checkEvidence(context.Background(), b, ps, wt, d)
+		if (err == nil) != ok {
+			t.Errorf("claim %q on a failing check: err %v", claim, err)
+		}
+	}
+	d := &Decision{Decision: "MERGE", Evidence: []Evidence{{Kind: "check", Ref: "lint", Claim: "passed"}}}
+	if err := r.a.roles.checkEvidence(context.Background(), b, ps, wt, d); err == nil {
+		t.Error("a check that does not exist was accepted")
+	}
+}
+
+// A restart (deploy) cuts in-flight runs short. That must not cost the item
+// one of its tries: a busy spoke could otherwise never be redeployed safely.
+func TestShutdownCostsNoTry(t *testing.T) {
+	r := newRig(t, "auto-merge", "WORKER_SLEEP=5")
+	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(700 * time.Millisecond); cancel() }()
+	r.a.gov.Tick(ctx)
+	deadline := time.Now().Add(10 * time.Second)
+	for r.a.gov.running(r.bead(t, 4).ID) && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	b := r.bead(t, 4)
+	if b.Retries != 0 || b.Stage != StActionable || !strings.Contains(b.LastError, "restart") {
+		t.Fatalf("after a shutdown: %+v", b)
 	}
 }
