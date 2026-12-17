@@ -595,15 +595,12 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	if b.Direction != "" {
 		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", b.Direction)
 	}
+	s.WriteString(rejectedNote(b.LastError))
 	if pr != nil {
 		diff, commits := wt.RangeDiff(ctx, base)
 		fmt.Fprintf(&s, "\n## Open PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 4000))
 		if ci, err := r.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil {
-			fmt.Fprintf(&s, "\nCI on the head: %s", ci.State)
-			for _, c := range ci.Failed {
-				fmt.Fprintf(&s, " · failed: %s", c.Name)
-			}
-			s.WriteString("\n")
+			s.WriteString(ciNote(ci))
 		}
 		if b.VerdictBody != "" {
 			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(b.VerdictBody, 6000))
@@ -910,4 +907,42 @@ func webURL(c *Config) string {
 func isNotFound(err error) bool {
 	var h *HTTPError
 	return errors.As(err, &h) && h.Status == 404
+}
+
+// maxCINames bounds the check names a prompt lists.
+const maxCINames = 40
+
+// ciNote tells the decider the CI state and the exact names of the checks
+// that gate the merge, so its check evidence names a real check (rulings
+// cited "CI" and "CI on PR head" and were rejected for it).
+func ciNote(ci CI) string {
+	var s strings.Builder
+	fmt.Fprintf(&s, "\nCI on the head: %s", ci.State)
+	for _, c := range ci.Failed {
+		fmt.Fprintf(&s, " · failed: %s", c.Name)
+	}
+	if len(ci.Checks) > 0 {
+		s.WriteString("\nChecks that gate the merge (cite a check by one of these exact names):")
+		for i, c := range ci.Checks {
+			if i == maxCINames {
+				fmt.Fprintf(&s, "\n- … %d more", len(ci.Checks)-maxCINames)
+				break
+			}
+			fmt.Fprintf(&s, "\n- %s: %s", c.Name, firstNonEmpty(c.Conclusion, c.Status))
+		}
+	}
+	s.WriteString("\n")
+	return s.String()
+}
+
+// rejectedNote repeats why the last ruling's evidence was rejected, so the
+// next ruling does not cite the same thing again.
+func rejectedNote(lastErr string) string {
+	if i := strings.Index(lastErr, "evidence does not check out: "); i >= 0 {
+		return "\nYour last ruling was rejected because its evidence did not check out: " + lastErr[i+len("evidence does not check out: "):] + ". Cite only what exists, by its exact name.\n"
+	}
+	if strings.Contains(lastErr, "the ruling cites no evidence") {
+		return "\nYour last ruling was rejected because it cited no evidence.\n"
+	}
+	return ""
 }

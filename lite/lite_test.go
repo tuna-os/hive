@@ -1584,3 +1584,31 @@ func TestCIGatesOnRequiredChecks(t *testing.T) {
 		t.Errorf("unreadable rules must be a wait, got %s", ci.State)
 	}
 }
+
+// The decider is told the exact names of the checks that gate the merge, and
+// why its last ruling's evidence was rejected, so it cites a real check.
+func TestDeciderSeesCheckNamesAndRejection(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"required-checks"}
+	r.fk.checks["s"] = "success"
+	ci, err := r.a.forge.CIState(context.Background(), "o/r", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := ciNote(ci); !strings.Contains(n, "- required-checks: expected") {
+		t.Errorf("required check missing from the note:\n%s", n)
+	}
+	r2 := newRig(t, "auto-merge")
+	r2.fk.checks["s"] = "success"
+	ci, _ = r2.a.forge.CIState(context.Background(), "o/r", "s")
+	if n := ciNote(ci); !strings.Contains(n, "- test: success") {
+		t.Errorf("green check missing from the note:\n%s", n)
+	}
+	note := rejectedNote(`opus: evidence does not check out: check "CI": no check run of that name on 364747cdc`)
+	if !strings.Contains(note, `check "CI": no check run of that name`) {
+		t.Errorf("rejection note: %q", note)
+	}
+	if rejectedNote("merge: boom") != "" {
+		t.Error("a note for an unrelated error")
+	}
+}

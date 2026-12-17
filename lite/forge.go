@@ -230,6 +230,7 @@ func latestRuns(runs []CheckRun) []CheckRun {
 type CI struct {
 	State  string // none | pending | success | failure
 	Failed []CheckRun
+	Checks []CheckRun // the checks that gate the merge, newest run of each
 }
 
 func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
@@ -256,6 +257,10 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 	}
 	if len(required) > 0 {
 		return gateOnRequired(required, runs.CheckRuns, st.Statuses), nil
+	}
+	ci.Checks = runs.CheckRuns
+	for _, s := range st.Statuses {
+		ci.Checks = append(ci.Checks, CheckRun{Name: s.Context, Status: "completed", Conclusion: s.State})
 	}
 	pending := false
 	for _, c := range runs.CheckRuns {
@@ -496,6 +501,14 @@ func gateOnRequired(required []string, runs []CheckRun, statuses []commitStatus)
 				stat = &statuses[i]
 				break
 			}
+		}
+		switch {
+		case run != nil:
+			ci.Checks = append(ci.Checks, *run)
+		case stat != nil:
+			ci.Checks = append(ci.Checks, CheckRun{Name: stat.Context, Status: "completed", Conclusion: stat.State})
+		default:
+			ci.Checks = append(ci.Checks, CheckRun{Name: name, Status: "expected"})
 		}
 		switch {
 		case run != nil && run.Status != "completed":
