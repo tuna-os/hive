@@ -96,6 +96,9 @@ func (f *Forge) GetIssue(ctx context.Context, repo string, n int) (*Issue, error
 	return &is, err
 }
 
+// maxCheckPages bounds the check-run pages read per commit (100 runs each).
+const maxCheckPages = 10
+
 // CI is the combined state of check runs and commit statuses on a sha.
 type CI struct {
 	State  string // none | pending | success | failure
@@ -104,10 +107,27 @@ type CI struct {
 
 func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 	var runs struct {
-		CheckRuns []CheckRun `json:"check_runs"`
+		CheckRuns []CheckRun
 	}
-	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=100", repo, sha), nil, &runs); err != nil {
-		return CI{}, err
+	// Read every page: a big matrix (tunaOS has 300+ check runs per commit)
+	// hides a failing required check past the first 100, and CI then
+	// reads green when it is red.
+	for page := 1; page <= maxCheckPages; page++ {
+		var pg struct {
+			Total     int        `json:"total_count"`
+			CheckRuns []CheckRun `json:"check_runs"`
+		}
+		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=100&page=%d", repo, sha, page), nil, &pg); err != nil {
+			return CI{}, err
+		}
+		runs.CheckRuns = append(runs.CheckRuns, pg.CheckRuns...)
+		if len(pg.CheckRuns) < 100 || len(runs.CheckRuns) >= pg.Total {
+			break
+		}
+		if page == maxCheckPages {
+			// cannot see them all: do not call it green
+			runs.CheckRuns = append(runs.CheckRuns, CheckRun{Name: "(more check runs than hive-lite reads)", Status: "queued"})
+		}
 	}
 	var st struct {
 		State    string `json:"state"`

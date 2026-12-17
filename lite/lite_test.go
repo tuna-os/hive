@@ -160,6 +160,17 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out(append([]Review{}, pr.reviews...))
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
 		runs := []CheckRun{}
+		if f.checks[seg[1]] == "failure-on-page-2" { // a big matrix: the red check is past the first 100
+			if r.URL.Query().Get("page") == "2" {
+				runs = append(runs, CheckRun{ID: 101, Name: "Lint", Status: "completed", Conclusion: "failure"})
+			} else {
+				for i := 1; i <= 100; i++ {
+					runs = append(runs, CheckRun{ID: int64(i), Name: fmt.Sprintf("build-%d", i), Status: "completed", Conclusion: "success"})
+				}
+			}
+			out(map[string]any{"total_count": 101, "check_runs": runs})
+			return
+		}
 		switch f.checks[seg[1]] {
 		case "success":
 			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "success"})
@@ -1370,5 +1381,16 @@ func TestMergedAndClosedIssueIsDone(t *testing.T) {
 	}
 	if b := r.bead(t, 7); b.Stage != StMerged {
 		t.Fatalf("a closed issue started again: %+v", b)
+	}
+}
+
+// tunaOS#5242: a failing required check past the first 100 check runs read as
+// green, the decider ruled MERGE and the merge gate asked again every tick.
+func TestCIReadsEveryCheckRunPage(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.checks["abc"] = "failure-on-page-2"
+	ci, err := r.a.forge.CIState(context.Background(), "o/r", "abc")
+	if err != nil || ci.State != "failure" || len(ci.Failed) != 1 || ci.Failed[0].Name != "Lint" {
+		t.Fatalf("CI over two pages: %+v %v", ci, err)
 	}
 }

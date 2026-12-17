@@ -385,6 +385,9 @@ const (
 
 var nextPartGrace = 15 * time.Minute
 
+// mergeRetryWait is how long a refused merge waits before it is tried again.
+var mergeRetryWait = 10 * time.Minute
+
 // nextPartAfter is the merged PR a new attempt follows on from, or 0.
 func nextPartAfter(b *Bead) int {
 	n, _ := strconv.Atoi(strings.TrimPrefix(b.LastError, nextPartMark))
@@ -675,6 +678,10 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			} else if err != nil {
 				log.Printf("%s: merge: %v", b.ID, err)
 				b.LastError = "merge: " + err.Error()
+				// GitHub refused for a reason the next tick cannot change (a
+				// failing required check, a ruleset): wait instead of asking
+				// again every tick.
+				b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
 			} else {
 				log.Printf("%s: merged PR #%d", b.ID, b.PR)
 				b.Stage = StMerged
