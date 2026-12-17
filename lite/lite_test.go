@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -229,7 +230,7 @@ case "$p" in
 *) [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
    case "$p" in *"Maintainer's ruling"*) ;; *) [ -n "$WORKER_NOCHANGE" ] && { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; } ;; esac
    echo "line $(date +%N)" >> README.md
-   echo '{"summary":"Appended a line.","title":"docs: append a line"}' ;;
+   if [ -n "$WORKER_PARTIAL" ]; then echo '{"summary":"Appended a line.","title":"docs: append a line","partial":true}'; else echo '{"summary":"Appended a line.","title":"docs: append a line"}'; fi ;;
 esac
 `
 
@@ -274,7 +275,7 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Roles.Worker = []string{"fake"}
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
 		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
-		"DECISION_JSON": os.Getenv("DECISION_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "PROMPT_LOG": os.Getenv("PROMPT_LOG")}}}
+		"DECISION_JSON": os.Getenv("DECISION_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
 	cfg.defaults()
@@ -691,6 +692,46 @@ func TestRealClaudePodman(t *testing.T) {
 		t.Fatalf("no PR: %+v", runs)
 	}
 	t.Logf("PR %q: %s", pr.Title, sh(t, r.remote, "git", "show", "hive-lite/1:CONTRIBUTING.md"))
+}
+
+// TestRealClaudePodmanRust checks the runner image's toolchain and the shared
+// build cache: the agent must build and test a crate inside the sandbox, and
+// the build output must land in the cache. Opt-in like TestRealClaudePodman;
+// LITE_REAL_CACHE names the cache (default: a temp dir, a cold toolchain install).
+func TestRealClaudePodmanRust(t *testing.T) {
+	img := os.Getenv("LITE_REAL_PODMAN_IMAGE")
+	if img == "" || os.Getenv("CLAUDE_CODE_OAUTH_TOKEN") == "" {
+		t.Skip("set LITE_REAL_PODMAN_IMAGE and CLAUDE_CODE_OAUTH_TOKEN")
+	}
+	cache := os.Getenv("LITE_REAL_CACHE")
+	if cache == "" {
+		cache = t.TempDir()
+	}
+	r := newRig(t, "auto-merge")
+	r.realClaude(t)
+	r.a.cfg.Sandbox.Engine, r.a.cfg.Sandbox.Image = "podman", img
+	r.a.cfg.Sandbox.ProxyHost = "169.254.1.2"
+	r.a.cfg.Sandbox.CacheDir = cache
+	r.a.cfg.Sandbox.MemoryMB = 8192
+	r.fk.issues[1] = &Issue{Number: 1, Title: "Add a tiny Rust crate", Body: "Add a Rust library crate at the repository root: Cargo.toml (package name lite-probe, edition 2021, no dependencies) and src/lib.rs with `pub fn add(a: i32, b: i32) -> i32` and a unit test for it. Run `cargo test` and finish only when it passes. Do not commit a Cargo.lock or target/.", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	if pr := r.fk.onlyPR(); pr == nil {
+		runs, _ := r.a.store.Runs(5)
+		t.Fatalf("no PR: %+v", runs)
+	}
+	sh(t, r.remote, "git", "show", "hive-lite/1:Cargo.toml")
+	target := filepath.Join(cache, "target", "o_r")
+	t.Cleanup(func() { os.RemoveAll(target) })
+	var built []string // the layout under target/ changes between cargo releases
+	_ = filepath.WalkDir(target, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && strings.Contains(strings.ReplaceAll(d.Name(), "_", "-"), "lite-probe") {
+			built = append(built, p)
+		}
+		return nil
+	})
+	if len(built) == 0 {
+		t.Fatalf("no build output in the shared cache %s", cache)
+	}
 }
 
 func TestQuotaGuardStopsCalling(t *testing.T) {
@@ -1184,5 +1225,150 @@ func TestDeciderWaitsOutUsageLimit(t *testing.T) {
 	b := r.bead(t, 7)
 	if b.Decisions != 0 || b.BackoffUntil < until.Unix()-1 {
 		t.Fatalf("a usage limit cost a ruling or did not wait for it: %+v", b)
+	}
+}
+
+// The shared build cache: one rustup and cargo home, a target dir per repo,
+// and the directory to mount; nothing without a cache_dir.
+func TestCacheEnv(t *testing.T) {
+	dir := t.TempDir()
+	s := &Sandbox{cfg: &Config{}}
+	env := map[string]string{}
+	if m, err := s.cacheEnv("tuna-os/compass", env); err != nil || m != "" || len(env) != 0 {
+		t.Fatalf("no cache_dir: mount %q env %v err %v", m, env, err)
+	}
+	s.cfg.Sandbox.CacheDir = dir
+	m, err := s.cacheEnv("tuna-os/compass", env)
+	if err != nil || m != dir {
+		t.Fatalf("mount %q err %v", m, err)
+	}
+	want := map[string]string{
+		"RUSTUP_HOME":      dir + "/rustup",
+		"CARGO_HOME":       dir + "/cargo",
+		"CARGO_TARGET_DIR": dir + "/target/tuna-os_compass",
+	}
+	for k, v := range want {
+		if env[k] != v {
+			t.Errorf("%s = %q, want %q", k, env[k], v)
+		}
+		if fi, err := os.Stat(v); err != nil || !fi.IsDir() {
+			t.Errorf("%s: %v", v, err)
+		}
+	}
+}
+
+func TestCacheDirMustBeAbsolute(t *testing.T) {
+	c := &Config{}
+	c.Forge.Type = "github"
+	c.Forge.Repos = []string{"o/r"}
+	c.Sandbox.CacheDir = "relative/cache"
+	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "cache_dir") {
+		t.Fatalf("relative cache_dir accepted: %v", err)
+	}
+}
+
+// In the podman sandbox the worker learns what it can run, and that a missing
+// tool is a reason to do the part it can, not to stop.
+func TestWorkerPromptDescribesSandbox(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	if r.a.roles.envNote() != "" {
+		t.Fatal("local engine got the runner image's description")
+	}
+	r.a.cfg.Sandbox.Engine = "podman"
+	note := r.a.roles.envNote()
+	for _, want := range []string{"cargo", "libadwaita", "soffice", "no\\npodman"} {
+		if !strings.Contains(note, strings.ReplaceAll(want, "\\n", "\n")) {
+			t.Errorf("env note lacks %q", want)
+		}
+	}
+	if !strings.Contains(workerRules, "let the PR's CI run it") {
+		t.Error("worker rules do not ask for the part it can do")
+	}
+}
+
+// GitHub can still say "conflict" after a round merged the base in. The next
+// round must see the base is already there and push nothing (compass#539 got
+// an empty second merge commit), then merge once GitHub catches up.
+func TestStaleConflictAddsNoEmptyMerge(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	oldHead := pr.Head.SHA
+	r.pushToMain(t, "OTHER.md", "unrelated")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	merged := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+	if merged == oldHead {
+		t.Fatal("no conflict round")
+	}
+	r.fk.syncHeads(t, r.remote, "success") // CI green on the merged head; GitHub still says conflict
+	for i := 0; i < 6; i++ {
+		r.tick(t)
+		r.clearBackoff(t)
+	}
+	if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != merged {
+		t.Fatalf("a stale conflict pushed again: %s -> %s (parents %v)", merged, now, parents(t, r.remote, pr.Head.Ref))
+	}
+	r.fk.conflict = false
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StMerged {
+		t.Fatalf("stage %s, last error %q", b.Stage, b.LastError)
+	}
+}
+
+// A PR that does part of an issue must not close it (hive#37 closed after 8 of
+// 670 findings), and once it merges the issue gets its next part instead of
+// holding a slot forever.
+func TestPartialPRLeavesIssueOpenAndContinues(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := newRig(t, "auto-merge", "WORKER_PARTIAL=1", "PROMPT_LOG="+log)
+	defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
+	nextPartGrace = 0
+	pr := approvedPR(t, r)
+	if strings.Contains(pr.Body, "Closes #7") || !strings.Contains(pr.Body, "Refs #7") {
+		t.Fatalf("a partial PR closes the issue:\n%s", pr.Body)
+	}
+	first := pr.Number
+	for i := 0; i < 4 && r.bead(t, 7).Stage != StMerged; i++ {
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); b.Stage != StMerged {
+		t.Fatalf("not merged: %+v", b)
+	}
+	for i := 0; i < 3 && r.bead(t, 7).PR == first; i++ {
+		r.tick(t) // grace, then the next part: a new worker run and PR
+		r.clearBackoff(t)
+	}
+	b := r.bead(t, 7)
+	if b.PR == first || b.PR == 0 || b.Stage == StMerged {
+		t.Fatalf("no next part: %+v", b)
+	}
+	p, _ := os.ReadFile(log)
+	if !strings.Contains(string(p), fmt.Sprintf("the last was #%d", first)) {
+		t.Fatal("the next part's prompt does not name the merged PR")
+	}
+}
+
+// A merged PR whose issue GitHub closed is done: no next part.
+func TestMergedAndClosedIssueIsDone(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
+	nextPartGrace = 0
+	approvedPR(t, r)
+	for i := 0; i < 4 && r.bead(t, 7).Stage != StMerged; i++ {
+		r.tick(t)
+	}
+	r.fk.mu.Lock()
+	delete(r.fk.issues, 7) // GitHub closed it: it leaves the actionable list
+	r.fk.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		r.tick(t)
+		r.clearBackoff(t)
+	}
+	if b := r.bead(t, 7); b.Stage != StMerged {
+		t.Fatalf("a closed issue started again: %+v", b)
 	}
 }

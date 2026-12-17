@@ -84,6 +84,10 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 			delete(env, k)
 		}
 	}
+	cache, err := s.cacheEnv(repo, env)
+	if err != nil {
+		return StepResult{Err: err}
+	}
 	for k, v := range a.Env {
 		env[k] = v
 	}
@@ -108,7 +112,7 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	_ = s.own(filepath.Join(dir, ".crux"))
 	defer os.RemoveAll(filepath.Join(dir, ".crux"))
 
-	l := &watchLauncher{s: s, g: g, home: home}
+	l := &watchLauncher{s: s, g: g, home: home, cache: cache}
 	host := agentstep.Host{
 		Run: runID, RunDir: runDir, Workspace: dir, Env: env,
 		Image: s.cfg.Sandbox.Image, Network: s.cfg.Sandbox.Network,
@@ -197,6 +201,7 @@ type watchLauncher struct {
 	s        *Sandbox
 	g        *grant
 	home     string
+	cache    string // shared build cache, mounted at the same path
 	idleKill atomic.Bool
 }
 
@@ -228,6 +233,11 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		if l.home != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: l.home, Target: sandboxHome})
 		}
+		// crux mounts VenvEntryDir read-write at the same path with the
+		// shared SELinux label (:z), which is what a cache used by
+		// concurrent runs needs; a plain Mount gets :Z, private to the
+		// newest container, and would lock the others out mid-build.
+		spec.VenvEntryDir = l.cache
 		return sandbox.PodmanLauncher{Binary: "podman"}.Run(ctx, spec)
 	}
 	return l.local(ctx, spec)
@@ -318,4 +328,26 @@ func (s *Sandbox) Prewarm(ctx context.Context) {
 		return
 	}
 	log.Printf("sandbox prewarm: %s ready in %s", s.cfg.Sandbox.Image, time.Since(start).Round(time.Millisecond))
+}
+
+// cacheEnv points the build tools at the shared cache: one rustup and cargo
+// home for every run (a toolchain pin or a crate downloads once) and a target
+// dir per repo (later runs build incrementally). Cargo and rustup take their
+// own file locks, so concurrent runs are safe. It returns the directory to
+// mount, or "" without a cache_dir.
+func (s *Sandbox) cacheEnv(repo string, env map[string]string) (string, error) {
+	dir := s.cfg.Sandbox.CacheDir
+	if dir == "" {
+		return "", nil
+	}
+	target := filepath.Join(dir, "target", strings.NewReplacer("/", "_").Replace(repo))
+	for _, d := range []string{filepath.Join(dir, "rustup"), filepath.Join(dir, "cargo"), target} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return "", err
+		}
+	}
+	env["RUSTUP_HOME"] = filepath.Join(dir, "rustup")
+	env["CARGO_HOME"] = filepath.Join(dir, "cargo")
+	env["CARGO_TARGET_DIR"] = target
+	return dir, nil
 }

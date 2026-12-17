@@ -111,12 +111,21 @@ func (w *Worktree) Reset(ctx context.Context) {
 // MergeIn starts merging branch (the PR's base) into the worktree without
 // committing. It reports the files left with conflicts; none means the merge
 // is clean and Commit can finish it as is.
+// errAlreadyMerged: the base is already in the branch, so there is nothing to merge.
+var errAlreadyMerged = errors.New("the base branch is already merged in")
+
 func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error) {
 	sha, err := w.g.run(ctx, w.Dir, "rev-parse", "refs/heads/"+branch)
 	if err != nil {
 		return nil, fmt.Errorf("base branch %s: %w", branch, err)
 	}
-	w.mergeParent = strings.TrimSpace(sha)
+	tip := strings.TrimSpace(sha)
+	if _, err := w.g.run(ctx, w.Dir, "merge-base", "--is-ancestor", tip, "HEAD"); err == nil {
+		// GitHub can still report a conflict for a moment after the last
+		// round pushed; a merge commit now would only add an empty one.
+		return nil, errAlreadyMerged
+	}
+	w.mergeParent = tip
 	_, mergeErr := w.g.run(ctx, w.Dir, "merge", "--no-ff", "--no-commit", w.mergeParent)
 	out, err := w.g.run(ctx, w.Dir, "diff", "--name-only", "--diff-filter=U")
 	if err != nil {

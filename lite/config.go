@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -65,12 +66,15 @@ type Config struct {
 	Providers map[string]*Provider `toml:"providers"`
 
 	Sandbox struct {
-		Engine    string  `toml:"engine"` // podman | local
-		Image     string  `toml:"image"`
-		Network   string  `toml:"network"`    // podman --network
-		ProxyHost string  `toml:"proxy_host"` // how a sandbox reaches the proxy
-		MemoryMB  int64   `toml:"memory_mb"`
-		CPUs      float64 `toml:"cpus"`
+		Engine    string `toml:"engine"` // podman | local
+		Image     string `toml:"image"`
+		Network   string `toml:"network"`    // podman --network
+		ProxyHost string `toml:"proxy_host"` // how a sandbox reaches the proxy
+		MemoryMB  int64  `toml:"memory_mb"`
+		// CacheDir is a host directory shared by every run for build caches
+		// (rustup toolchains, cargo crates, per-repo target dirs). Empty: none.
+		CacheDir string  `toml:"cache_dir"`
+		CPUs     float64 `toml:"cpus"`
 		// local engine only: run agents as this uid/gid (0 = unchanged)
 		UID uint32 `toml:"uid"`
 		GID uint32 `toml:"gid"`
@@ -255,6 +259,9 @@ func (c *Config) validate() error {
 	}
 	if len(c.Forge.Repos) == 0 {
 		return fmt.Errorf("forge.repos is empty")
+	}
+	if d := c.Sandbox.CacheDir; d != "" && !filepath.IsAbs(d) {
+		return fmt.Errorf("sandbox.cache_dir %q: must be an absolute path", d)
 	}
 	for _, r := range c.Forge.Repos {
 		if strings.Count(r, "/") != 1 {

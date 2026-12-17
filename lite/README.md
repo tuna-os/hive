@@ -120,11 +120,20 @@ hive-lite itself rewrites the PR's `Closes #N` to `Refs #N`. A session that is
 cancelled, killed by the idle watchdog or lost to a backend error is an
 outage, not a ruling.
 
+**Partial PRs.** A worker that does only part of an issue answers
+`"partial": true`, and its PR says "Refs #N" rather than "Closes #N". When a PR
+has merged and its issue is still open 15 minutes later (a partial PR, or one
+that did not close it), hive-lite starts the next part, telling the worker
+which PR merged last. When nothing is left, the worker says so and the decider
+closes the issue.
+
 **Merge conflicts.** When GitHub refuses a merge because the branch conflicts
 with its base, hive-lite does not retry it. It runs a conflict round: it merges
 the base into the PR branch itself, and the worker resolves only the conflict
 markers. The result is a real merge commit, pushed without force. A clean merge
-needs no agent. The new head then goes through CI and a fresh review as usual.
+needs no agent. The new head then goes through CI and a fresh review as usual. When the
+base is already in the branch (GitHub can report a conflict for a moment after
+a round pushes), the round pushes nothing and the merge is retried shortly.
 
 ## Roadmap
 
@@ -226,8 +235,18 @@ every agent (triage, review, planning), not only PR authors.
   down and does not use up a try or a ruling. On subscriptions, set
   `budget_usd_daily = 0` (no dollar cap) and let the usage limits stop work.
 - **Forgejo** is not implemented yet.
-- **Runner image** is `FROM hive-contributor` with an empty entrypoint
-  (`deploy/Containerfile.runner`, 4.7 GB). A slim image is a follow-up.
+- **Runner image** (`deploy/Containerfile.runner`, 4.4 GB) is Fedora with the
+  agent CLIs and the toolchains the tuna-os repos build with: Rust via rustup,
+  gcc/clang, the GTK 4, libadwaita, GStreamer and WebKitGTK headers, Go, Node,
+  Python, headless LibreOffice and xvfb-run. Fedora rather than Debian because
+  gtk-office-suite needs GTK 4.20+ and libadwaita 1.8+. It has no podman and
+  no KVM; the worker prompt says so and asks for the part it can do, with CI
+  confirming the rest.
+- **Build cache** (`[sandbox] cache_dir`): one host directory shared by every
+  run, holding rustup toolchains, cargo crates and a target dir per repo, so a
+  toolchain pin installs once and later builds are incremental. crux mounts it
+  as `VenvEntryDir`, the one mount it labels `:z` (shared), because concurrent
+  runs use it; an ordinary mount gets `:Z` and would lock the others out.
 
 ## Crux gotcha
 

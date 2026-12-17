@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -240,6 +241,22 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.Stage = StPROpen
 		}
 	}
+	if b.Stage == StMerged && !needsHuman && b.PR != 0 {
+		// The PR merged but the issue is still open (a partial PR, or one
+		// that did not close it): after a grace period for GitHub to close
+		// it, start on the next part instead of holding the issue forever.
+		if !strings.HasPrefix(b.LastError, mergedOpenMark) {
+			b.LastError = fmt.Sprintf("%s%d", mergedOpenMark, b.PR)
+			b.BackoffUntil = time.Now().Add(nextPartGrace).Unix()
+			return candidate{}, false
+		}
+		if time.Now().Unix() < b.BackoffUntil {
+			return candidate{}, false
+		}
+		log.Printf("%s: PR #%d merged and the issue is still open: next part", b.ID, b.PR)
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue,
+			Stage: StActionable, LastError: fmt.Sprintf("%s%d", nextPartMark, b.PR)}
+	}
 	if needsHuman || b.Stage == StNeedsHuman || b.Stage == StMerged || b.Stage == StClosed {
 		return candidate{}, false
 	}
@@ -359,6 +376,24 @@ func queued(b *Bead, sha string) bool {
 
 // conflictMark records "GitHub refused to merge this head: it conflicts with
 // the base" in last_error; step turns it into a conflict round.
+// A merged PR whose issue stays open: the issue gets its next part after a
+// grace period (GitHub closes an issue a few seconds after a closing merge).
+const (
+	mergedOpenMark = "merged, issue still open: PR #"
+	nextPartMark   = "next part after PR #"
+)
+
+var nextPartGrace = 15 * time.Minute
+
+// nextPartAfter is the merged PR a new attempt follows on from, or 0.
+func nextPartAfter(b *Bead) int {
+	n, _ := strconv.Atoi(strings.TrimPrefix(b.LastError, nextPartMark))
+	if !strings.HasPrefix(b.LastError, nextPartMark) {
+		return 0
+	}
+	return n
+}
+
 func conflictMark(sha string) string { return "merge conflict @" + sha }
 
 func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
