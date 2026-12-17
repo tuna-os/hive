@@ -317,6 +317,11 @@ func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method stri
 	if errors.As(err, &he) && he.Status == 405 && strings.Contains(strings.ToLower(he.Body), "merge conflict") {
 		return fmt.Errorf("%w: %w", errConflict, err)
 	}
+	if errors.As(err, &he) && he.Status == 405 && strings.Contains(strings.ToLower(he.Body), "base branch was modified") {
+		// main moved between the check and the merge: try again, it is not
+		// a verdict on the PR (spindle#1022 was escalated for this)
+		return fmt.Errorf("%w: %w", errInfra, err)
+	}
 	if !errors.As(err, &he) || he.Status != 405 || !strings.Contains(strings.ToLower(he.Body), "merge queue") {
 		return err
 	}

@@ -34,17 +34,18 @@ type fakePR struct {
 }
 
 type fakeGH struct {
-	mu       sync.Mutex
-	issues   map[int]*Issue
-	prs      map[int]*fakePR
-	comments map[int][]Comment
-	checks   map[string]string // sha -> "success" | "failure" | "pending"
-	next     int
-	writes   []string       // every non-GET, in order
-	closed   map[int]string // closed issues -> state_reason
-	mq       bool           // repo requires a merge queue
-	conflict bool           // merges are refused: the PR conflicts with its base
-	queued   []string       // node ids enqueued
+	mu        sync.Mutex
+	issues    map[int]*Issue
+	prs       map[int]*fakePR
+	comments  map[int][]Comment
+	checks    map[string]string // sha -> "success" | "failure" | "pending"
+	next      int
+	writes    []string       // every non-GET, in order
+	closed    map[int]string // closed issues -> state_reason
+	mq        bool           // repo requires a merge queue
+	conflict  bool           // merges are refused: the PR conflicts with its base
+	baseMoved int            // the next merges are refused: "Base branch was modified"
+	queued    []string       // node ids enqueued
 }
 
 func newFake() *fakeGH {
@@ -149,6 +150,9 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out(pr.PRState)
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET":
 		out(f.prs[num(1)].PRState)
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.baseMoved > 0:
+		f.baseMoved--
+		http.Error(w, `{"message":"Base branch was modified. Review and try the merge again."}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.conflict:
 		http.Error(w, `{"message":"Pull Request has merge conflicts"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.mq:
@@ -1481,5 +1485,28 @@ func TestShutdownCostsNoTry(t *testing.T) {
 	b := r.bead(t, 4)
 	if b.Retries != 0 || b.Stage != StActionable || !strings.Contains(b.LastError, "restart") {
 		t.Fatalf("after a shutdown: %+v", b)
+	}
+}
+
+// GitHub's 405 "Base branch was modified" means main moved under the merge.
+// A decider MERGE that hits it must not use up a ruling (spindle#1022 was
+// escalated after this); the merge is simply tried again.
+func TestDeciderMergeRetriesWhenBaseMoved(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound.","evidence":[{"kind":"file","ref":"README.md","claim":"x"}]}`))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	r.fk.baseMoved = 2
+	b := r.bead(t, 7)
+	b.Stage, b.DecideWhy = StNeedsHuman, "test: rule on it"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 8 && r.bead(t, 7).Stage != StMerged; i++ {
+		r.tick(t) // one ruling; the refused merges are retried by the merge gate
+		r.clearBackoff(t)
+	}
+	if b := r.bead(t, 7); b.Stage != StMerged || b.Decisions != 1 {
+		t.Fatalf("want merged after one ruling, got stage %s decisions %d (%s)", b.Stage, b.Decisions, b.LastError)
 	}
 }
