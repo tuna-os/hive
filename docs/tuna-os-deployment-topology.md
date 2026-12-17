@@ -98,3 +98,20 @@ the host and are **not recorded here**.
 
 **Check how far the fork is behind upstream.** See the
 [upstream sync section](../FORK.md#staying-current-with-upstream) in FORK.md.
+
+## Hive v7 and backend lanes
+
+**v7 is deferred.** Maintainer decision on
+[#317](https://github.com/tuna-os/hive/issues/317): do not create a `tuna/v7`
+branch or roll School or Reef to v7 until upstream `hivecommons/hive` cuts a
+first `v7.x` release with a `v6 → v7` section in its `UPGRADE.md`. Check
+upstream no more than weekly, and comment on the issue only when the v7 release
+state changes. When v7 is releasable, roll out School first (verify contributor
+relay reconnect and task completion), then Reef. Rollback is the previous image
+tag.
+
+**Backend lanes do not wait for v7.** Apply them on the current v6 line. The
+Claude backend is quota-paused until 2026-12-15, so lanes use `muse`, `kiro`
+(through `pi` and `pi-kiro-api`, `KIRO_API_KEY`) or `opencode`. Verify `muse`
+and `opencode` with a live task each. The live lane assignments and cluster
+apply are **not recorded here**; they are operator actions on the host.
