@@ -8,10 +8,14 @@
 
 set -euo pipefail
 
-OUTPUT_FILE="/var/run/hive-metrics/outreach-prs.json"
+# Every path and the gh binary can be overridden from the environment so the
+# contract tests can run hermetically; the defaults are the production values.
+OUTPUT_FILE="${NOUS_METRICS_DIR:-/var/run/hive-metrics}/outreach-prs.json"
 TMP_FILE="${OUTPUT_FILE}.tmp"
-LOG="/var/log/kick-agents.log"
-REAL_GH="/usr/bin/gh"
+LOG="${KICK_AGENTS_LOG:-/var/log/kick-agents.log}"
+REAL_GH="${HIVE_OUTREACH_REAL_GH:-/usr/bin/gh}"
+STATE_DIR="${GOVERNOR_STATE_DIR:-/var/run/kick-governor}"
+AUDIT_LOG="${KICK_AUDIT_LOG:-/var/log/kick-audit.jsonl}"
 
 PROJECT_YAML="${HIVE_PROJECT_YAML:-/etc/hive/hive-project.yaml}"
 RUNTIME_YAML="${HIVE_RUNTIME_CONFIG:-/etc/hive/hive-runtime.yaml}"
@@ -49,12 +53,12 @@ TARGET=$(echo "$CONFIG" | python3 -c "import json,sys; print(json.load(sys.stdin
 INTERNAL_REPOS=$(echo "$CONFIG" | python3 -c "import json,sys; print(' '.join(json.load(sys.stdin).get('repos',[])))" 2>/dev/null)
 
 # Record pause state alongside tracker run
-_OT_PAUSED_GOV=false; [[ -f "/var/run/kick-governor/paused_outreach" ]] && _OT_PAUSED_GOV=true
-_OT_PAUSED_OP=false; [[ -f "/var/run/kick-governor/operator_paused_outreach" ]] && _OT_PAUSED_OP=true
+_OT_PAUSED_GOV=false; [[ -f "$STATE_DIR/paused_outreach" ]] && _OT_PAUSED_GOV=true
+_OT_PAUSED_OP=false; [[ -f "$STATE_DIR/operator_paused_outreach" ]] && _OT_PAUSED_OP=true
 log "START — tracking outreach PRs by $AI_AUTHOR outside $ORG (paused_gov=$_OT_PAUSED_GOV paused_op=$_OT_PAUSED_OP)"
-[[ -f "/var/log/kick-audit.jsonl" ]] || { touch "/var/log/kick-audit.jsonl" 2>/dev/null || true; }
+[[ -f "$AUDIT_LOG" ]] || { touch "$AUDIT_LOG" 2>/dev/null || true; }
 printf '{"ts":"%s","agent":"outreach","action":"TRACK","reason":"outreach-tracker","caller":"outreach-tracker","paused_governor":%s,"paused_operator":%s,"paused_etc":false}\n' \
-  "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" "$_OT_PAUSED_GOV" "$_OT_PAUSED_OP" >> "/var/log/kick-audit.jsonl"
+  "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" "$_OT_PAUSED_GOV" "$_OT_PAUSED_OP" >> "$AUDIT_LOG"
 
 # Search for all open PRs by the AI author on external repos
 open_prs=$($REAL_GH search prs --author "$AI_AUTHOR" --state open --limit 200 \
