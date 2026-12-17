@@ -219,8 +219,12 @@ func cmdStatus(cfgPath string) error {
 }
 
 func printStatus(v statusView) {
-	fmt.Printf("mode %s · engine %s · last tick %s (%dms) · spend today $%.2f / $%.2f\n",
-		v.Mode, v.Engine, ago(v.LastTick), v.TickMS, v.SpendToday, v.Budget)
+	budget := "no cap"
+	if v.Budget > 0 {
+		budget = fmt.Sprintf("$%.2f", v.Budget)
+	}
+	fmt.Printf("mode %s · engine %s · last tick %s (%dms) · spend today $%.2f / %s\n",
+		v.Mode, v.Engine, ago(v.LastTick), v.TickMS, v.SpendToday, budget)
 	for r, l := range v.Load {
 		fmt.Printf("  %s: %s\n", r, l)
 	}
