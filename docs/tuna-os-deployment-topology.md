@@ -106,7 +106,9 @@ the host and are **not recorded here**.
 branch. Do not move School or Reef to v7 before upstream `hivecommons/hive`
 cuts a first `v7.x` release. That release must have a `v6 → v7` section in its
 `UPGRADE.md`. Check upstream once a week at most. Comment on the issue only
-when the v7 release state changes. When v7 is ready, move School first. Check
+when the v7 release state changes.
+
+**Order of the v7 move.** When v7 is ready, move School first. Check
 that the contributor relay reconnects and tasks complete, then move Reef.
 Rollback is the previous image tag.
 
