@@ -1,15 +1,15 @@
 # Local development
 
-This guide describes the local workflow for contributing to the Hive Go codebase on the `v4` branch.
+This guide describes the local workflow to change the Hive Go codebase on the `v4` branch.
 
 ## Prerequisites
 
 - Git and GitHub CLI (`gh`) for normal issue and PR workflows.
 - Go `1.25.6`, as declared by [`src/go.mod`](../src/go.mod).
-- Docker or Podman if you are exercising containerized contributor relay or deployment paths.
+- Docker or Podman if you test containerized contributor relay or deployment paths.
 - `tmux` for local agent/contributor workflows that attach CLIs to terminal sessions.
 - `just` if you use the repository's helper recipes (`brew install just` on macOS, or install from the `just` project for your platform).
-- Optional agent CLIs depending on what you test locally: Claude Code, GitHub Copilot/`gh`, Gemini, Bob, Goose, Codex, Pi, or Antigravity.
+- Optional agent CLIs for the agents you test locally: Claude Code, GitHub Copilot/`gh`, Gemini, Bob, Goose, Codex, Pi, or Antigravity.
 
 ## Clone and branch
 
@@ -19,7 +19,7 @@ cd hive
 git switch -c <topic-branch> origin/v4
 ```
 
-Use `v4` as the PR base for ordinary Hive development. Rebase or recreate your branch from a fresh `origin/v4` before opening or updating a PR.
+Use `v4` as the PR base for ordinary Hive development. Rebase or recreate your branch from a fresh `origin/v4` before you open or update a PR.
 
 ## Build
 
@@ -212,7 +212,7 @@ Run `gofmt` on Go files you edit:
 gofmt -w path/to/file.go
 ```
 
-The v4 CI workflow runs `go vet ./...` after building the Hive binary. Reproduce that check locally from the Go module:
+The v4 CI workflow runs `go vet ./...` after it builds the Hive binary. Reproduce that check locally from the Go module:
 
 ```bash
 cd src
@@ -247,7 +247,7 @@ Three things that will otherwise cost you a CI round trip:
 - **A red `notice-drift` is not always yours.** Because `NOTICE` lives on the
   branch, a dependency bump merged without regenerating it leaves `v4` itself
   stale — and then *every* open PR inherits the failure, including docs-only
-  ones. Check whether `v4` is clean before assuming your change caused it.
+  ones. Check whether `v4` is clean before you blame your change.
 
 A `FORBIDDEN` result is a different problem: the module graph contains a
 licence the project cannot ship (this is how an AGPL-3.0 dependency was caught
@@ -279,20 +279,20 @@ The root [`Justfile`](../Justfile) is the discoverable entry point for contribut
 just --list
 ```
 
-Current public recipes are centered on the **contribute** workflow:
+Current public recipes focus on the **contribute** workflow:
 
 - `just contribute-check <backend>` — read-only preflight for an agent backend CLI.
 - `just contribute-setup <backend>` — one-time setup for GitHub auth, hub registration, and backend readiness.
-- `just contribute-hive [backend] [mode]` — start contributing work to a hive, using a container by default or local mode when requested.
+- `just contribute-hive [backend] [mode]` — start contribution work for a hive; it uses a container by default, or local mode on request.
 - `just contribute-status`, `just contribute-browse`, and `just contribute-stop` — inspect, discover, or stop contributor relay activity.
 - `just contribute-k8s [namespace] [outfile] [image_tag]` — print Kubernetes manifests for a headless contributor workload; it prints or writes the manifest you request and does not apply it.
 - `just hive-api <endpoint>` and `just hive-api-docs` — inspect hub API endpoints for the configured hive.
 
-Deployment and development tasks that are not listed by `just --list` are not public recipes today. Use the Go, Docker Compose, and Kubernetes commands documented in the README and `src/docs/` for those workflows.
+Deployment and development tasks that `just --list` does not show are not public recipes today. Use the Go, Docker Compose, and Kubernetes commands documented in the README and `src/docs/` for those workflows.
 
 ## Before opening a PR
 
 1. Rebase on the latest `origin/v4`.
 2. Run the build and tests that match your change.
 3. Commit with DCO sign-off: `git commit -s`.
-4. Open a PR against `v4` with an emoji-prefixed title, testing notes, and `Fixes #...` lines for closing issues.
+4. Open a PR against `v4` with an emoji-prefixed title, test notes, and `Fixes #...` lines for the issues it closes.
