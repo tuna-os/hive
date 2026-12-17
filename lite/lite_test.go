@@ -1612,3 +1612,35 @@ func TestDeciderSeesCheckNamesAndRejection(t *testing.T) {
 		t.Error("a note for an unrelated error")
 	}
 }
+
+// A claim that a maintainer decided something must cite the comment, and
+// hive-lite checks the comment exists here, who wrote it, and what it says.
+func TestDeciderCommentEvidence(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.fk.comments[7] = []Comment{
+		{ID: 9001, Body: "/hive approve\nClose this audit as done.", User: User{"owner"}, AuthorAssociation: "OWNER"},
+		{ID: 9002, Body: "I approve, close it", User: User{"drive-by"}, AuthorAssociation: "NONE"},
+	}
+	r.tick(t)
+	b := r.bead(t, 7)
+	wt := &Worktree{Dir: r.remote, g: r.a.roles.git}
+	for _, tc := range []struct {
+		ref, claim string
+		ok         bool
+	}{
+		{"issuecomment-9001", `the maintainer approved: "close this audit as done"`, true},
+		{"https://github.com/o/r/issues/7#issuecomment-9001", "the maintainer decided it", true},
+		{"issuecomment-9001", `the maintainer said "ship the exporters"`, false},
+		{"issuecomment-9002", "the maintainer approved closing it", false},
+		{"issuecomment-9002", "a user asked to close it", true},
+		{"issuecomment-4242", "the maintainer approved", false},
+		{"#7", "x", false},
+	} {
+		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}
+		err := r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s %q: err %v, want ok=%v", tc.ref, tc.claim, err, tc.ok)
+		}
+	}
+}

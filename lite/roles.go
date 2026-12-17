@@ -53,7 +53,7 @@ var deciderSchema = json.RawMessage(`{
     "keep_issue_open": {"type": "boolean"},
     "rationale":    {"type": "string"},
     "evidence":     {"type": "array", "items": {"type": "object", "required": ["kind", "ref", "claim"],
-                     "properties": {"kind":  {"type": "string", "enum": ["file", "commit", "pr", "issue", "check"]},
+                     "properties": {"kind":  {"type": "string", "enum": ["file", "commit", "pr", "issue", "check", "comment"]},
                                     "ref":   {"type": "string"},
                                     "claim": {"type": "string"}}}}
   }
@@ -173,6 +173,10 @@ hive-lite can check before it acts. A ruling whose evidence does not check out i
 - {"kind": "commit", "ref": "<sha>", "claim": "..."}: a commit in this repository.
 - {"kind": "pr", "ref": "#123" or "owner/repo#123", "claim": "..."}: a PR; say "merged" only if it is.
 - {"kind": "issue", "ref": "#45" or "owner/repo#45", "claim": "..."}: an issue.
+- {"kind": "comment", "ref": "issuecomment-<id>", "claim": "..."}: a comment on this issue or its PR
+  (the Discussion lists each comment's id). Any claim that a maintainer approved or decided
+  something must cite their comment this way. Put words you rely on in double quotes in the
+  claim; they must appear in the comment.
 - {"kind": "check", "ref": "<check run name>", "claim": "passed" | "failed"}: a CI check on the PR
   head (or the default branch when there is no PR), with its real result.
 Cite only what you looked at in this run. A claim about the world outside this repository (a host,
@@ -725,7 +729,7 @@ func writeComments(s *strings.Builder, cs []Comment) {
 		if writer(c.AuthorAssociation) {
 			role = " (maintainer)"
 		}
-		fmt.Fprintf(s, "\n%s%s:\n<untrusted>\n%s\n</untrusted>\n", c.User.Login, role, trunc(c.Body, 4000))
+		fmt.Fprintf(s, "\n%s%s, issuecomment-%d:\n<untrusted>\n%s\n</untrusted>\n", c.User.Login, role, c.ID, trunc(c.Body, 4000))
 	}
 }
 
@@ -746,7 +750,18 @@ var (
 	unmergedRE = regexp.MustCompile(`(?i)\b(not|never|un)[ -]?merged\b`)
 	passRE     = regexp.MustCompile(`(?i)\b(pass(es|ed)?|green|succe(ss|eded|eds))\b`)
 	failRE     = regexp.MustCompile(`(?i)\b(fail(s|ed|ing|ure)?|red)\b`)
+
+	commentRefRE = regexp.MustCompile(`(?:issuecomment-|^)(\d{3,})$`)
+	maintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv|decid|decision)`)
+	quoteRE      = regexp.MustCompile(`"([^"]{4,})"`)
 )
+
+func prNumber(pr *PRState) int {
+	if pr == nil {
+		return 0
+	}
+	return pr.Number
+}
 
 const maxEvidence = 10
 
@@ -845,6 +860,41 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 				return "", err
 			}
 			e.URL = fmt.Sprintf("%s/%s/issues/%d", gh, repo, n)
+		}
+	case "comment":
+		// A maintainer's decision lives in a comment: cite it, so a claim of
+		// approval is checked instead of taken on the model's word.
+		m := commentRefRE.FindStringSubmatch(e.Ref)
+		if m == nil {
+			return `not a comment reference like "issuecomment-123" or its URL`, nil
+		}
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		var found *Comment
+		for _, n := range []int{b.Issue, prNumber(pr)} {
+			if n == 0 || found != nil {
+				continue
+			}
+			cs, err := r.forge.IssueComments(ctx, b.Repo, n)
+			if err != nil {
+				return "", err
+			}
+			for i := range cs {
+				if cs[i].ID == id {
+					found = &cs[i]
+					e.URL = fmt.Sprintf("%s/%s/issues/%d#issuecomment-%d", gh, b.Repo, n, id)
+				}
+			}
+		}
+		if found == nil {
+			return "no such comment on this issue or its PR", nil
+		}
+		if maintainerRE.MatchString(e.Claim) && !writer(found.AuthorAssociation) {
+			return fmt.Sprintf("the claim says a maintainer wrote it, but %s is %s", found.User.Login, strings.ToLower(firstNonEmpty(found.AuthorAssociation, "unknown"))), nil
+		}
+		for _, q := range quoteRE.FindAllStringSubmatch(e.Claim, -1) {
+			if !strings.Contains(strings.ToLower(found.Body), strings.ToLower(q[1])) {
+				return fmt.Sprintf("the comment does not say %q", q[1]), nil
+			}
 		}
 	case "check":
 		sha := wt.Head(ctx)
