@@ -275,6 +275,14 @@ test-pr-cluster-detector:
 test-kick-outcome-tracker:
     bash bin/test_kick_outcome_tracker.sh
 
+# Contract tests for bin/outreach-tracker.sh (external vs internal PR
+# classification, adopters detection, one-PR-per-org violations, placement
+# arithmetic). Hermetic: gh is a stub, every path is an env override into a
+# temp dir, no network, no /var writes.
+# Usage: just test-outreach-tracker
+test-outreach-tracker:
+    bash bin/test_outreach_tracker.sh
+
 # Contract tests for bin/hive-open-pr.sh (the agent PR-request chokepoint):
 # argument validation, empty base when omitted, JSON escaping, ignored gh flags.
 # Hermetic: request dir is a temp dir, no network, no /var writes.
