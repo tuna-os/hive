@@ -424,3 +424,32 @@ func (l *lockedBuf) String() string {
 	defer l.mu.Unlock()
 	return l.b.String()
 }
+
+// 2026-12-18, the night the contributors moved over: a contributor's PR
+// comes from their fork. hive-lite listed only its own hive-lite/* branches
+// and checked out the PR's branch by name from its mirror, where a fork's
+// branch is not, so an adopted contributor PR was never reviewed or merged.
+func TestContributorForkPRIsReviewedAndMerged(t *testing.T) {
+	cr := newContribRig(t)
+	b := cr.ready(t, 7)
+	head := strings.TrimSpace(sh(t, cr.remote, "git", "rev-parse", "main"))
+	sh(t, cr.remote, "git", "update-ref", "refs/pull/55/head", head) // GitHub's ref for a fork PR
+	pr := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "fix: the thing", Body: "Closes #7"}, State: "open"}}
+	pr.Head.SHA, pr.Head.Ref, pr.Base.Ref = head, "fix-7", "main"
+	pr.Head.Repo = &struct {
+		FullName string `json:"full_name"`
+	}{"alice/r"} // the fork
+	cr.fk.prs[55] = pr
+	cr.fk.checks[head] = "success"
+	b.Stage, b.PR, b.HeadSHA, b.AuthorAgent = StPROpen, 55, head, "contributor:alice"
+	if err := cr.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4 && cr.bead(t, 7).Stage != StMerged; i++ {
+		cr.tick(t)
+		_, _ = cr.a.store.db.Exec(`UPDATE beads SET backoff_until = 0`)
+	}
+	if b := cr.bead(t, 7); b.ReviewSHA != head || b.Stage != StMerged {
+		t.Fatalf("the contributor's fork PR was not reviewed and merged: %+v", b)
+	}
+}

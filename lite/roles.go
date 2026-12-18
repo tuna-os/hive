@@ -730,7 +730,11 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 
 // Review runs the reviewer on the PR head in a clean worktree.
 func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) error {
-	wt, err := r.git.Checkout(ctx, b.Repo, pr.Head.Ref, strings.NewReplacer("/", "_", "#", "-").Replace(b.ID)+"-review")
+	ref, err := r.git.PRRef(ctx, b.Repo, pr)
+	if err != nil {
+		return err
+	}
+	wt, err := r.git.Checkout(ctx, b.Repo, ref, strings.NewReplacer("/", "_", "#", "-").Replace(b.ID)+"-review")
 	if err != nil {
 		return err
 	}
@@ -796,7 +800,9 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	base := ref
 	if pr != nil {
-		ref = pr.Head.Ref
+		if ref, err = r.git.PRRef(ctx, b.Repo, pr); err != nil {
+			return nil, err
+		}
 	}
 	wt, err := r.git.Checkout(ctx, b.Repo, ref, strings.NewReplacer("/", "_", "#", "-").Replace(b.ID)+"-decide")
 	if err != nil {

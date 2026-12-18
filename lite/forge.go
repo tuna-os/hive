@@ -149,15 +149,17 @@ func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, err
 	return out, err
 }
 
-// OpenPRs returns hive-lite's open PRs keyed by issue number.
-func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, error) {
+// OpenPRs returns hive-lite's open PRs keyed by issue number, and every
+// open PR keyed by its own number (a contributor's comes from a fork).
+func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, map[int]*PRState, error) {
 	var prs []PRState
 	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls?state=open&per_page=100", repo), nil, &prs); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := map[int]*PRState{}
+	out, all := map[int]*PRState{}, map[int]*PRState{}
 	for i := range prs {
 		p := &prs[i]
+		all[p.Number] = p
 		if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) || !strings.HasPrefix(p.Head.Ref, BranchPrefix) {
 			continue
 		}
@@ -166,7 +168,7 @@ func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, err
 			out[n] = p
 		}
 	}
-	return out, nil
+	return out, all, nil
 }
 
 func (f *Forge) GetPR(ctx context.Context, repo string, n int) (*PRState, error) {

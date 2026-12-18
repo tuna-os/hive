@@ -105,6 +105,24 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 	return w, err
 }
 
+// PRRef names a ref to check out a PR's head: its branch, or for a PR from
+// a fork (a contributor's) GitHub's refs/pull/N/head, fetched into the
+// mirror outside refs/heads so the mirror's prune leaves it alone.
+func (g *Git) PRRef(ctx context.Context, repo string, pr *PRState) (string, error) {
+	if pr.Head.Repo == nil || strings.EqualFold(pr.Head.Repo.FullName, repo) {
+		return pr.Head.Ref, nil
+	}
+	mirror, err := g.mirror(ctx, repo)
+	if err != nil {
+		return "", fmt.Errorf("%w: mirror: %w", errForgeDown, err)
+	}
+	ref := fmt.Sprintf("refs/pull/%d/head", pr.Number)
+	if _, err := g.run(ctx, mirror, "fetch", "--force", g.remote(repo), "+"+ref+":"+ref); err != nil {
+		return "", fmt.Errorf("%w: fetch %s: %w", errForgeDown, ref, err)
+	}
+	return ref, nil
+}
+
 func (w *Worktree) Remove() {
 	_, _ = w.g.run(context.Background(), w.mirror, "worktree", "remove", "--force", w.Dir)
 	_ = removeTree(w.Dir)

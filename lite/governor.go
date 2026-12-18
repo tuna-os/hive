@@ -159,9 +159,18 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	if err != nil {
 		return nil, err
 	}
-	prs, err := g.forge.OpenPRs(ctx, repo)
+	prs, all, err := g.forge.OpenPRs(ctx, repo)
 	if err != nil {
 		return nil, err
+	}
+	// a contributor's PR (from their fork) that an item has adopted is that
+	// item's PR, though it is not on a hive-lite/ branch
+	if adopted, err := g.store.Beads("repo = ? AND pr_number > 0 AND stage IN (?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman); err == nil {
+		for _, b := range adopted {
+			if prs[b.Issue] == nil && all[b.PR] != nil {
+				prs[b.Issue] = all[b.PR]
+			}
+		}
 	}
 	load := "idle"
 	switch {
