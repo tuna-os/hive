@@ -24,14 +24,16 @@ type RunSpec struct {
 	Workflow string            `json:"workflow"` // a file in .github/workflows
 	Ref      string            `json:"ref"`      // the default branch or the PR's head branch
 	Inputs   map[string]string `json:"inputs,omitempty"`
-	Dispatch bool              `json:"dispatch"` // false: wait for the next run GitHub starts itself
+	Dispatch bool              `json:"dispatch"`        // false: wait for the next run GitHub starts itself
+	Rerun    bool              `json:"rerun,omitempty"` // re-run the failed jobs of the newest run on ref
 }
 
 // plumbing is a bead's RUN in flight.
 type plumbing struct {
 	RunSpec
-	Since int64 `json:"since"`
-	RunID int64 `json:"run_id,omitempty"`
+	Since   int64 `json:"since"`
+	RunID   int64 `json:"run_id,omitempty"`
+	Attempt int   `json:"attempt,omitempty"` // a rerun: the attempt to wait for
 }
 
 // WorkflowRun is one Actions run.
@@ -42,6 +44,7 @@ type WorkflowRun struct {
 	HTMLURL    string `json:"html_url"`
 	Event      string `json:"event"`
 	CreatedAt  string `json:"created_at"`
+	RunAttempt int    `json:"run_attempt"`
 }
 
 var (
@@ -79,6 +82,9 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool) s
 	}
 	if spec.Ref != base && (pr == nil || spec.Ref != pr.Head.Ref) {
 		return fmt.Sprintf("ref %q is neither the default branch %q nor the PR's head branch", spec.Ref, base)
+	}
+	if spec.Rerun && (spec.Dispatch || len(spec.Inputs) > 0) {
+		return "a rerun takes no dispatch and no inputs"
 	}
 	if !spec.Dispatch {
 		if len(spec.Inputs) > 0 {
@@ -221,6 +227,28 @@ func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*Workflow
 	return first, nil
 }
 
+// LatestRun is the newest run of the workflow on ref, or nil.
+func (f *Forge) LatestRun(ctx context.Context, repo, workflow, ref string) (*WorkflowRun, error) {
+	var r struct {
+		Runs []WorkflowRun `json:"workflow_runs"`
+	}
+	q := fmt.Sprintf("/repos/%s/actions/workflows/%s/runs?per_page=10&branch=%s", repo, url.PathEscape(workflow), url.QueryEscape(ref))
+	if err := f.gh.Do(ctx, "GET", q, nil, &r); err != nil {
+		return nil, err
+	}
+	for i := range r.Runs { // newest first; a dispatched run never gates a PR
+		if r.Runs[i].Event != "workflow_dispatch" {
+			return &r.Runs[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// Rerun re-runs a run's failed (and cancelled) jobs.
+func (f *Forge) Rerun(ctx context.Context, runID, repo string, id int64) error {
+	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/actions/runs/%d/rerun-failed-jobs", repo, id), repo, map[string]any{}, nil)
+}
+
 func (f *Forge) Run(ctx context.Context, repo string, id int64) (*WorkflowRun, error) {
 	var r WorkflowRun
 	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs/%d", repo, id), nil, &r)
@@ -279,6 +307,19 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 // startRun carries out a RUN ruling.
 func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 	p := plumbing{RunSpec: *d.Run, Since: time.Now().Unix()}
+	if p.Rerun {
+		run, err := g.forge.LatestRun(ctx, b.Repo, p.Workflow, p.Ref)
+		if err != nil {
+			return err
+		}
+		if run == nil || run.Status != "completed" {
+			return fmt.Errorf("rerun %s: no finished run on %s to re-run", p.Workflow, p.Ref)
+		}
+		if err := g.forge.Rerun(ctx, d.RunID, b.Repo, run.ID); err != nil {
+			return fmt.Errorf("rerun %s: %w", p.Workflow, err)
+		}
+		p.RunID, p.Attempt = run.ID, run.RunAttempt+1
+	}
 	if p.Dispatch {
 		if err := g.forge.Dispatch(ctx, d.RunID, b.Repo, p.RunSpec); err != nil {
 			return fmt.Errorf("dispatch %s: %w", p.Workflow, err)
@@ -327,7 +368,7 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 		if err != nil {
 			return candidate{}, false
 		}
-		if run.Status != "completed" {
+		if run.Status != "completed" || run.RunAttempt < p.Attempt {
 			if age <= plumbWait {
 				return candidate{}, false
 			}

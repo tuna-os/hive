@@ -88,6 +88,15 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out(map[string]any{"workflow_runs": f.runs})
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "jobs" && seg[3] == "logs":
 		_, _ = w.Write([]byte("step 3: assertion failed: wanted green"))
+	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "rerun-failed-jobs":
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		for i := range f.runs {
+			if f.runs[i].ID == id {
+				f.runs[i].Status, f.runs[i].Conclusion = "queued", ""
+				f.runs[i].RunAttempt++
+			}
+		}
+		w.WriteHeader(http.StatusCreated)
 	case len(seg) >= 3 && seg[0] == "actions" && seg[1] == "runs":
 		id, _ := strconv.ParseInt(seg[2], 10, 64)
 		for _, run := range f.runs {
@@ -3154,5 +3163,57 @@ func TestPlumberGateNeedsARealRed(t *testing.T) {
 	why, _ := (&Plumber{cfg: cfg}).gate(context.Background(), dir, "HEAD", []string{"lite/governor.go", "lite/lite_test.go"}, "+func TestX(t *testing.T) {\n+x\n")
 	if !strings.Contains(why, "could not run") {
 		t.Fatalf("want the gate to say it could not run, got %q", why)
+	}
+}
+
+// installer#442 (2026-12-18 21:08): the PR's own "Recipe compliance" run was
+// cancelled, the decider dispatched the workflow, it passed, and the merge
+// was refused: GitHub gates on the PR's own run. RUN with rerun re-runs the
+// failed jobs of the newest run on the ref and waits for that attempt.
+func TestRunRerunsThePRsOwnRun(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"main","dispatch":false,"rerun":true},"rationale":"Re-run the cancelled check.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, "DECISION_JSON="+run))
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".github", "workflows", "check.yml"), []byte("on: [push, pull_request]\njobs: {}\n"), 0o644)
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "wf")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+	old := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "cancelled", Event: "push", RunAttempt: 1, CreatedAt: old}}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	r.clearBackoff(t)
+	r.tick(t) // decider: RUN rerun
+	if !strings.Contains(strings.Join(r.fk.writes, "\n"), "POST /actions/runs/42/rerun-failed-jobs") {
+		t.Fatalf("no rerun: %v", r.fk.writes)
+	}
+	r.clearBackoff(t)
+	r.tick(t) // the attempt is queued: still waiting
+	if b := r.bead(t, 7); b.Plumb == "" {
+		t.Fatalf("stopped waiting before the new attempt finished: %+v", b)
+	}
+	r.fk.mu.Lock()
+	r.fk.runs[0].Status, r.fk.runs[0].Conclusion = "completed", "success"
+	r.fk.mu.Unlock()
+	r.clearBackoff(t)
+	r.tick(t)
+	if p, _ := os.ReadFile(log); !strings.Contains(string(p), "run 42") || !strings.Contains(string(p), "finished: success") {
+		t.Fatal("the decider did not get the re-run's result")
+	}
+	if !strings.Contains(deciderRules, "satisfies a PR's required check") {
+		t.Fatal("the decider is not told a dispatched run does not count for the PR")
+	}
+}
+
+// Four decider runs on tunaOS timed out at 30 minutes on 2026-12-18 (two on
+// tunaOS#4517, which spent its rulings that way and was parked for a person
+// for nothing): the decider was building. It is told its time limit and to
+// leave measurements to RUN.
+func TestDeciderIsToldItsTimeLimit(t *testing.T) {
+	if !strings.Contains(deciderRules, "Never build images or run whole test suites") || !strings.Contains(deciderRules, "time limit") {
+		t.Fatal("the decider is not told to stay inside its time limit")
 	}
 }

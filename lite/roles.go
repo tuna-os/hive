@@ -52,7 +52,7 @@ var deciderSchema = json.RawMessage(`{
     "run":          {"type": "object", "required": ["workflow", "dispatch"],
                      "properties": {"workflow": {"type": "string"}, "ref": {"type": "string"},
                                     "inputs": {"type": "object", "additionalProperties": {"type": "string"}},
-                                    "dispatch": {"type": "boolean"}}},
+                                    "dispatch": {"type": "boolean"}, "rerun": {"type": "boolean"}}},
     "direction":    {"type": "string"},
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
     "keep_issue_open": {"type": "boolean"},
@@ -151,7 +151,10 @@ human decisions on my behalf". Be decisive, and a careful steward of the project
 You run in a checkout of the repository (the PR branch when there is a PR, else the default
 branch). Investigate before you rule: read the code, check whether the issue is already resolved,
 look at what the earlier attempt did and why it stalled. Nothing you change on disk is kept, and
-you have no forge access: the control plane carries out your ruling.
+you have no forge access: the control plane carries out your ruling. Your run has a time limit
+(30 minutes by default) and running out of time costs a ruling: rule from the code, the logs and
+the CI results. Never build images or run whole test suites; when a measurement is what is
+missing, rule RUN and let CI take it.
 
 What the control plane and the worker can and cannot do (rule within this):
 - The worker edits files in a checkout of the PR branch (or the default branch) and exits.
@@ -196,7 +199,10 @@ Rule exactly one way:
   "dispatch": true | false}. Every input that publishes, pushes, releases, deploys or uploads
   must be "false"; hive-lite refuses a run that publishes, since that needs a person. When the
   run finishes you get its conclusion, jobs, failed-job log tails and artifact names, and rule
-  again. Prefer RUN to ESCALATE whenever a run is all that is missing.
+  again. Prefer RUN to ESCALATE whenever a run is all that is missing. A dispatched run never
+  satisfies a PR's required check: GitHub gates the merge on the PR's own run. When that run
+  failed or was cancelled for a reason the diff cannot cause, give "rerun": true (with
+  "dispatch": false and no inputs): hive-lite re-runs its failed jobs and waits for the result.
 - ESCALATE: only when no ruling can move it: it needs physical hardware or a person's account,
   secrets hive-lite cannot hold, spending money, or a legal or licensing call. Even then prefer
   DIRECT with the reversible slice that can be done now.
