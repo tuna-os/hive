@@ -85,3 +85,9 @@ memory_mb = 4096
 
 [proxy]
 listen = "127.0.0.1:3108"
+
+# The full hive's contributor relays (README "Contributors (opt-in)"). Off by default.
+[contribute]
+enabled   = false
+listen    = "100.64.0.10:3111"   # karnataka's tailnet address; Spindle's proxy forwards school.tunaos.org/contribute here
+hive_name = "school"

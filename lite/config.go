@@ -107,6 +107,14 @@ type Config struct {
 		MaxLines int      `toml:"max_lines"` // the largest change it may ship (default 400)
 	} `toml:"plumber"`
 
+	// Contribute: the full hive's contributor relay protocol (contribute.go),
+	// opt-in. Off unless enabled.
+	Contribute struct {
+		Enabled  bool   `toml:"enabled"`
+		Listen   string `toml:"listen"`    // where relays connect (behind a TLS proxy); empty: the status listener
+		HiveName string `toml:"hive_name"` // shown to contributors
+	} `toml:"contribute"`
+
 	Agents    map[string]*Agent    `toml:"agents"`
 	Providers map[string]*Provider `toml:"providers"`
 

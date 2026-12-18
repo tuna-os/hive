@@ -172,6 +172,9 @@ func openStore(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}
+	if _, err := db.Exec(contributeSchema); err != nil {
+		return nil, fmt.Errorf("store: contribute: %w", err)
+	}
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}

@@ -318,6 +318,58 @@ The item leaves the queue when the maintainer acts:
 
 **Measuring it from outside:** `scripts/speed.py` reads GitHub only and compares hive-lite with the full hive. PRs from `hive-lite/*` branches count as hive-lite's, PRs from the Apps' other branches as the full hive's. It reports merges and issues closed per day, PR cycle time, unmerged closes, issues reopened after a merge, and PRs a person had to commit to.
 
+## Contributors (opt-in)
+
+With `[contribute] enabled = true`, hive-lite serves the full hive's external-contributor queue
+(`contribute.go`, `contribute_ws.go`). It speaks the same protocol (1.4), so a contributor relay
+(`ghcr.io/hivecommons/hive-contributor`, `bin/contributor-relay.js`) works against hive-lite
+unchanged. The repository's tests run the real relay against it when `HIVE_LITE_RELAY_JS` and
+`NODE_PATH` are set.
+
+- **Endpoints:**
+  - `POST /api/contribute/register`: a self-asserted login becomes a newcomer; the token is shown once.
+  - `GET /api/contribute/status`: what an idle relay polls.
+  - `GET /api/contribute/ws`: the relay protocol. A relay configured with `wss://<host>/contribute`
+    connects here by itself.
+- **Work:** hive-lite's own ready queue, longest waiting first. It never offers an item that is
+  waiting on the decider, on a person or on a RUN. A decider's binding direction goes into the
+  task prompt.
+- **Leases:** a lease keeps hive-lite's own workers off the item. It ends after 30 minutes without
+  progress or 4 hours in all. The issue gets the full hive's `hive:claim` marker.
+- **Credential:** after `task_accepted`, the relay gets an installation token scoped to the task's one
+  repository and the tier's permissions. hive-lite re-mints it before 55 minutes.
+- **The PR:** hive-lite checks it is open, targets the default branch and was written by the
+  contributor. It stamps the full hive's `-- hive:` attribution line, labels it `author/clanker`,
+  and the PR joins the pipeline: the same reviewer and merge gate as every PR.
+- **Fix rounds:** hive-lite never pushes to the contributor's fork. A fix round goes back to the
+  author as a `fix-pr` task. If the author has been gone 15 minutes, hive-lite adopts the PR into
+  its own `hive-lite/<issue>` branch, with `Co-authored-by` credit, and closes the original with
+  a pointer.
+- **Trust:** the full hive's tiers. A newcomer becomes a contributor after 5 verified PRs;
+  trusted and merger are an operator's call.
+
+  | Tier | Token | Tasks per hour / day / at once |
+  |---|---|---|
+  | newcomer | issues | 3 / 10 / 1 |
+  | contributor | issues, contents, PRs | 10 / 50 / 2 |
+  | trusted, merger | + checks (read) | 30 / 200 / 5 |
+  | advisor | read only | no tasks |
+  | revoked | refused at the handshake | |
+
+  No tier skips review. Trust is per spoke, as in the full hive.
+- **CLI:**
+  - `hive-lite contributors list`
+  - `hive-lite contributors set-tier <login> <tier>`
+  - `hive-lite contributors import <dir>`: the full hive's profile JSON files, once. Token hashes are
+    kept, so relays already registered there connect without registering again.
+
+Not carried over from the full hive: the leaderboard, evals, standby lanes, repo-scope
+negotiation, quota holds, federation, and dashboard UIs. A relay that asks for them is answered,
+or its frame is ignored.
+
+
+**Registering** needs proof of identity, unlike the full hive: `POST /api/contribute/register` with `{"github_username": "<login>"}` and `Authorization: Bearer <that login's GitHub token>`. hive-lite checks the token's `/user` login and does not keep the token. Otherwise anyone could register as anyone and be handed an App token. Relays never call it; contributors imported from the full hive keep their registration tokens.
+
 ## Roadmap
 
 hive-lite's aim: lite on tokens, lite on RAM, disk and CPU, lite on options
