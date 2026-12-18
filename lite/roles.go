@@ -159,6 +159,9 @@ What the control plane and the worker can and cannot do (rule within this):
   closing keywords for the issue to "Refs #<issue>" itself. Never direct the worker to do it.
 - A PR that conflicts with its base is rebased by hive-lite itself (it merges the base in and the
   worker resolves the markers). Never DIRECT a rebase; rule on the change itself.
+- "CI on the head" counts only the checks that gate the merge. A check listed under "CI checks
+  that have not passed" that failed is not green CI: never say CI is green while one is there,
+  and never MERGE over a check that measures what the PR changes and failed.
 - CI failures that the PR's diff cannot cause (flaky tests, outages, failures already on the
   base) cannot be fixed by the worker. If the change is sound, say so; MERGE needs green CI, so
   DIRECT a minimal, reversible fix only when one is really in this repo's code.
@@ -801,6 +804,9 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		fmt.Fprintf(&s, "\n## Open PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 4000))
 		if ci, err := r.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil {
 			s.WriteString(ciNote(ci))
+		}
+		if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
+			s.WriteString(notPassedNote(latestRuns(runs)))
 		}
 		if b.VerdictBody != "" {
 			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(b.VerdictBody, 6000))

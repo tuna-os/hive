@@ -2659,6 +2659,37 @@ func TestReviewerSeesChecksThatHaveNotPassed(t *testing.T) {
 	}
 }
 
+// gtk-office-suite PR #3155: the decider ruled MERGE saying "CI on the PR
+// head is now green throughout" while the real-document render had failed
+// on the very baseline the PR set ("A: green -> amber"). It saw only the
+// required checks, which were green. It now sees the rest that have not
+// passed, and is told a failed one is not green.
+func TestDeciderSeesChecksThatHaveNotPassed(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
+	r.fk.required = []string{"Lint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "matrix")
+	pr := r.fk.onlyPR()
+	if _, err := r.a.roles.Decide(context.Background(), r.bead(t, 7), r.fk.issues[7], &pr.PRState); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(log)
+	var dec string
+	for _, p := range strings.Split(string(b), "=====") {
+		if strings.Contains(p, "You decide on behalf of the maintainer") {
+			dec = p
+		}
+	}
+	if !strings.Contains(dec, "- sailfin:tuna: failure") {
+		t.Fatalf("decider prompt lacks the failed non-required check:\n%s", dec)
+	}
+	if !strings.Contains(deciderRules, "is not green CI") {
+		t.Fatal("decider not told that a failed check is not green")
+	}
+}
+
 // ...and when nothing failed, a required check that never reports while
 // every other check finished parks the PR with the check's name after an
 // hour, instead of a silent wait; a person must fix the branch rule. Once
