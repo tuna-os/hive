@@ -355,7 +355,7 @@ func (s *Sandbox) cacheEnv(repo string, env map[string]string) (string, error) {
 		return "", nil
 	}
 	target := filepath.Join(dir, "target", strings.NewReplacer("/", "_").Replace(repo))
-	for _, d := range []string{filepath.Join(dir, "rustup"), filepath.Join(dir, "cargo"), target} {
+	for _, d := range []string{filepath.Join(dir, "rustup"), filepath.Join(dir, "cargo"), target, filepath.Join(dir, "gomod"), filepath.Join(dir, "gobuild")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return "", err
 		}
@@ -363,6 +363,11 @@ func (s *Sandbox) cacheEnv(repo string, env map[string]string) (string, error) {
 	env["RUSTUP_HOME"] = filepath.Join(dir, "rustup")
 	env["CARGO_HOME"] = filepath.Join(dir, "cargo")
 	env["CARGO_TARGET_DIR"] = target
+	// Go's caches too: shared, out of the worktree, and writable so they
+	// can be cleaned (a module cache left in a worktree blocked its removal)
+	env["GOMODCACHE"] = filepath.Join(dir, "gomod")
+	env["GOCACHE"] = filepath.Join(dir, "gobuild")
+	env["GOFLAGS"] = "-modcacherw"
 	return dir, nil
 }
 

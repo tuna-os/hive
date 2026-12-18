@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,7 +82,9 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 		return nil, fmt.Errorf("mirror: %w", err)
 	}
 	dir := filepath.Join(g.cfg.DataDir, "work", name)
-	_ = os.RemoveAll(dir)
+	if err := removeTree(dir); err != nil {
+		return nil, fmt.Errorf("clear the old worktree: %w", err)
+	}
 	_, _ = g.run(ctx, mirror, "worktree", "prune")
 	// Detached, not on a local branch: the mirror's fetch --prune of
 	// refs/heads/* deletes any local branch the remote lacks, so a run
@@ -97,7 +100,7 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 
 func (w *Worktree) Remove() {
 	_, _ = w.g.run(context.Background(), w.mirror, "worktree", "remove", "--force", w.Dir)
-	_ = os.RemoveAll(w.Dir)
+	_ = removeTree(w.Dir)
 }
 
 func (w *Worktree) Reset(ctx context.Context) {
@@ -278,4 +281,19 @@ func (w *Worktree) stage(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// removeTree deletes dir even when a tool left read-only directories in it
+// (Go's module cache is 0555): os.RemoveAll alone fails on those.
+func removeTree(dir string) error {
+	if err := os.RemoveAll(dir); err == nil {
+		return nil
+	}
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			_ = os.Chmod(p, 0o755)
+		}
+		return nil
+	})
+	return os.RemoveAll(dir)
 }

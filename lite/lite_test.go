@@ -1355,6 +1355,8 @@ func TestCacheEnv(t *testing.T) {
 		"RUSTUP_HOME":      dir + "/rustup",
 		"CARGO_HOME":       dir + "/cargo",
 		"CARGO_TARGET_DIR": dir + "/target/tuna-os_compass",
+		"GOMODCACHE":       dir + "/gomod",
+		"GOCACHE":          dir + "/gobuild",
 	}
 	for k, v := range want {
 		if env[k] != v {
@@ -2555,5 +2557,29 @@ func TestNoSummaryDoesNotCloseTheIssue(t *testing.T) {
 	}
 	if !strings.Contains(reviewerRules, "everything the issue asks") {
 		t.Error("the reviewer is not told to check a Closes claim against the issue")
+	}
+}
+
+// Go leaves its module cache read-only (dirs 0555). A run that put one in
+// its worktree left a tree os.RemoveAll could not delete, so every later
+// "git worktree add" for that item failed (ccleft#151: 9 fix rounds and 3
+// rulings spent). Checkout clears such a tree; the shared cache keeps Go's
+// caches out of the worktree and writable.
+func TestCheckoutClearsReadOnlyLeftovers(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	ro := filepath.Join(r.a.cfg.DataDir, "work", "o_r-7", "go", "pkg", "mod", "x@v1")
+	if err := os.MkdirAll(ro, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ro, "a.go"), []byte("package x"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ro, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	if len(r.fk.prs) != 1 {
+		t.Fatalf("no PR: bead %+v", r.bead(t, 7))
 	}
 }
