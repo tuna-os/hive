@@ -1,0 +1,125 @@
+# hive-lite handoff
+
+State as of 2026-12-18 03:30 UTC. Read this file, then `lite/README.md`.
+
+## What hive-lite is
+
+hive-lite is a small AI co-maintainer, forked from hive. It works the tuna-os backlog and merges automatically.
+- It has three roles: worker, reviewer and decider. The decider rules on the maintainer's behalf instead of parking items for a person.
+- It keeps its state in SQLite, not in GitHub labels or comments.
+- It uses crux off the shelf.
+- Code: branch `feat/hive-lite` of `tuna-os/hive`, directory `lite/`. The working copy is `~/dev/tuna-os/hive-lite`.
+- It stays a fork. No code goes upstream until it has proven itself. The design review is the upstream RFC hivecommons/hive#24964.
+
+Rule from James: add only what an AI co-maintainer cannot do without. Don't slow development down or bulk up the app.
+
+## Where it runs (karnataka, user units)
+
+| Thing | Where |
+|---|---|
+| Spokes | `hive-lite@school` (17 repos, tuna-desktop included) and `hive-lite@reef` (20 repos), systemd --user units |
+| Binary | `~/.local/bin/hive-lite` |
+| Config | `~/.config/hive-lite/{school,reef}/hive.toml` |
+| Secrets | `~/.config/hive-lite/{school,reef}/env`, mode 0600. Never print them. |
+| Data | `~/.local/share/hive-lite/{school,reef}/hive.db` (SQLite), plus `mirrors/`, `work/`, `runs/` |
+| Logs | `~/.local/state/hive-lite/{school,reef}.log` |
+| Status page | school `127.0.0.1:3107`, reef `127.0.0.1:3109`. Or run `hive-lite status -config <hive.toml>`. |
+| Proxy | school `:3108`, reef `:3110`. It holds model keys; each sandboxed run gets only a per-run token. |
+| Runner image | `localhost/hive-lite-runner:fedora`, built from `lite/deploy/Containerfile.runner`. The previous image is tagged `:fedora-prev`. |
+| Feeder | `~/.local/share/hive-lite/feed.py`, run by `hive-lite-feed.timer` at :23 every hour. It keeps 10 items active per spoke. Its local skip list is `~/.local/share/hive-lite/feed-skip.txt`. |
+| Cleaner | `~/.local/share/hive-lite/clean.sh`, run by `hive-lite-clean.timer` every 15 min. It keeps the build cache at 15 GB or less. Log: `clean.log`. |
+| Comparison log | `~/.local/share/hive-lite/hive-vs-hive-lite.md`, a watch log and gap list |
+
+**Build and deploy:**
+
+```sh
+cd lite
+GOTMPDIR=~/.cache/gotmp GOWORK=off go test -race ./...
+GOTMPDIR=~/.cache/gotmp GOWORK=off go build -o ~/.local/bin/hive-lite.new . && mv ~/.local/bin/hive-lite.new ~/.local/bin/hive-lite
+systemctl --user restart hive-lite@school hive-lite@reef   # a restart costs no tries
+```
+
+Keep Go's temp files out of /tmp, which is near its quota; the `GOTMPDIR` above does that. Commits are signed (`git commit -s`), have emoji titles, and end with the Co-Authored-By and Claude-Session trailers.
+
+## Inference sources
+
+hive-lite tries a role's agents least recently used first. An agent that hits a usage limit rests until the reset time its CLI reports, or 30 minutes if it doesn't report one. Fallback agents run only when no other agent can.
+
+| Agent | Source | How it runs | State |
+|---|---|---|---|
+| `claude`, `opus` | Claude account A (OAuth) | proxied | working; account at 96% of its usage |
+| `claude-b`, `opus-b` | Claude account B | proxied | **not set up**: James must run `claude setup-token` on B and add `CLAUDE_CODE_OAUTH_TOKEN_B` to both env files |
+| `agy`, `agy-opus` | Antigravity (agy), Claude/GPT quota | its login is copied into the run's home (`home_files`) | working; quota draining, resting until 05:48 UTC |
+| `agy-gemini` | Antigravity, Gemini 4 Hydrogen | same | quota out until Dec 19 03:11 UTC |
+| `kiro-sonnet`, `kiro-ergo`, `kiro-opus` | Kiro (`pi` + `pi-kiro-api`, patched to read `KIRO_BASE_URL`) | proxied (`KIRO_API_KEY`) | working; Ergo hits Kiro's per-user request-rate limit at times |
+| `muse-spark`, `muse-ember` (fallback) | Meta muse-code (`MUSE_META_API_KEY`) | proxied, via `-c endpoint_transport=…` | **broken, see Open bugs** |
+| `opencode` (fallback) | opencode free Zen models | no key | working |
+
+The resting state lives in memory, so after a restart each exhausted agent fails one run before it rests again. That's cheap, so it was left alone.
+
+## Safety controls
+
+- **Merge gate:** a merge needs the base branch's required checks green and an APPROVE on the head SHA. The merge is pinned to that SHA and goes through GitHub's native merge queue.
+- **Pause:** `hive-lite pause merge|close|all [why]` and `hive-lite resume …`. The pause is stored in SQLite, so a restart doesn't lift it. While closes are paused, a CLOSE_ISSUE ruling is posted as a proposal and the item goes to a person.
+- **Decider evidence:**
+  - Every ruling cites evidence that hive-lite checks. The kinds are file, commit, pr, issue, check and comment.
+  - A claim that a maintainer wrote a comment needs an author with write access.
+  - Any claim that cites an agent-signed comment must say an agent wrote it. Agent signatures: the full hive's `-- hive: backend=` footer, `🐝 **Hive Agent**`, `<!-- hive-decider -->`, `<!-- hive:…`, and hive-lite's own marker. The full hive's agents post as hanthor, so this is the only way to tell them apart from James.
+  - A close for a merged fix must show the fix reached the deployed system when the issue is about one.
+- **Denied paths:** `deny_paths` defaults to `.github/workflows/`. The check uses `--no-renames`, so a move out of a denied path counts as a change to it.
+- **Tests first:** the worker writes a failing test before the fix (red, then green). The reviewer proves red-green with `git apply -R` and runs static analysis.
+- **Backpressure:** each repo admits at most `max_open_prs` + 2 queued items. A PR parked on CI is rechecked every 10 minutes and goes back into the pipeline once green.
+
+## Standing limits
+
+- The full hive stays **off** until the experiment ends. Do not restart it, the decider, `hive-roster-sync` or `hive-fallback`.
+- tuna-desktop is back on hive-lite (school) since 2026-12-18 03:35 UTC, at James's request. Its old items, frozen while it was held, resume from where they stopped.
+- tunaOS's `max_open_prs` stays at 3.
+- Never touch `ublue-os/*`.
+- Never print secrets.
+- Public posts (the RFC, upstream) need James's approval of the exact text. Pushes to `feat/hive-lite` and comments on our tracking issues need no approval.
+- Disk cleanup follows the disk-cleanup skill. Never delete under `~/dev` without approval, never touch `/tmp/claude-1000`, never touch anything changed in the last 48 h. The kubelet taints the node below about 73 GB free on /var.
+
+## Tracking
+
+- tuna-os/hive#366: development checklist, including the RFC round-2 triage.
+- tuna-os/hive#367: rulings audit (evidence).
+- tuna-os/hive#368: results, updated every 3 h. The format promised on the RFC: proposed, verified, executed, audited and wrong writes by action type; every figure with a window and a unit; "not audited" kept apart from "correct".
+  - Last update: 03:30 UTC. Over 24 h: 37 closes, of which 15 audited and 4 wrong; 18 merges, 1 audited; 64 PRs merged.
+- RFC hivecommons/hive#24964:
+  - Reviews from Danathar and clubanderson have been answered, most recently at 03:2x Dec 18.
+  - Watch it for new guidance. Draft any reply for James and post it only after he approves it.
+
+## Waiting on James
+
+1. **Pause closes during the pilot?** Both reviewers ask for it; the command is `hive-lite pause close`. The audit found 4 wrong closes out of 15 checked, so this is recommended.
+2. **Claude account B token:** see the inference table.
+3. **Practice issues per repo:** should hive-lite file one issue per repo (about 36) for fuzzing and diff-scoped mutation testing in CI? It's a public write across repos, so it needs his yes. Red-green TDD and static analysis are already in the worker and reviewer rules.
+4. **tunaOS PR #5805:** its required "Unit Tests" check never runs, so it can't pass the gate.
+
+## Open bugs
+
+**muse fails in production.** Every run ends with "failed to fetch model catalog: API error 404: 404 page not found", and the proxy's audit table has no row for it.
+
+What is known:
+- muse fetches its model list at the host root (`/muse-code/models`) but posts work under the base URL (`/p/meta/responses`).
+- b6abb5cab makes the proxy route a root-path request to the provider granted to that run's token. It is deployed, and covered by `TestProxySwapsKeyAndAudits`.
+- A request with no run token gets exactly this 404, and the proxy doesn't audit a 404, which fits the missing audit row.
+- Reproduced outside hive-lite with the production command, `sh -lc`, `--read-only`, a `/workspace` mount and a 55-character `hl-run-` token. In all of those, muse sends `Authorization: Bearer <token>` with the full token.
+
+So in production the catalog request reaches the proxy without a token the proxy knows, and the cause isn't found yet.
+
+Next steps:
+1. Make the proxy log (not audit) the path and whether a token was present when it returns a 404.
+2. Or run a real grant through `hive-lite` with only muse in a role.
+
+**Restart during jobs:** the store closes before running jobs end, so a cancelled worker tries its other agents, each failing with "sql: database is closed". Nothing is saved, so no try is lost and the item is redispatched. Harmless, so not fixed.
+
+## Babysit routine (hourly while James wants it)
+
+1. Health: both spokes active; logs since the last run, filtered on date and time; `df -h /var`; node taints.
+2. Stuck work: long stage times, PRs green but not merged, repeated LastError, wrong escalations. Reset an item by removing `hive-lite/needs-human` on GitHub, which is the retry signal.
+3. Rulings audit: read every ruling and its cited comments. Check authors and agent signatures, and whether a close was premature.
+4. The RFC (above).
+5. Fixes: each with a regression test that fails on the old code, then the suite with `-race`, a signed commit, push and deploy.
+6. Records: the comparison log, and #368 every 3 h.
