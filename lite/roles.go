@@ -223,6 +223,35 @@ type Roles struct {
 	coolMu sync.Mutex
 	cool   map[string]time.Time
 	used   map[string]time.Time // when each agent last started a run
+	pushed map[string]push      // each bead's last push by hive-lite
+}
+
+type push struct {
+	sha string
+	at  time.Time
+}
+
+// pushLag is how long GitHub may keep reporting a PR's old head after a
+// push: within it, an older head is GitHub lagging, not a new push.
+const pushLag = 3 * time.Minute
+
+func (r *Roles) notePush(id, sha string) {
+	r.coolMu.Lock()
+	defer r.coolMu.Unlock()
+	if r.pushed == nil {
+		r.pushed = map[string]push{}
+	}
+	r.pushed[id] = push{sha, time.Now()}
+}
+
+// headLags says GitHub still reports an older head than the one hive-lite
+// pushed moments ago (brussels#160 got a second fix round against the old
+// review 5 seconds after a push).
+func (r *Roles) headLags(id, githubHead string) bool {
+	r.coolMu.Lock()
+	defer r.coolMu.Unlock()
+	p, ok := r.pushed[id]
+	return ok && p.sha != "" && p.sha != githubHead && time.Since(p.at) < pushLag
 }
 
 // order is the role's agents to try, in turn: ready and not cooling, least
@@ -508,6 +537,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		if err := wt.Push(ctx, b.Repo, pr.Head.Ref, false); err != nil {
 			return err
 		}
+		r.notePush(b.ID, wt.Head(ctx))
 		f := *fb
 		b.Retries++
 		if f.Why == "decision" {
@@ -876,8 +906,9 @@ var (
 	commentRefRE = regexp.MustCompile(`(?:issuecomment-|^)(\d{3,})$`)
 	maintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv|decid|decision)`)
 	// agentSigRE spots a comment an agent posted from a person's account:
-	// the full hive's contributor footer, or hive-lite's own marker.
-	agentSigRE = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite`)
+	// the full hive's contributor footer and its <!-- hive-decider -->,
+	// <!-- hive:… --> markers (docs#906), or hive-lite's own marker.
+	agentSigRE = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]`)
 	quoteRE    = regexp.MustCompile(`"([^"]{4,})"`)
 )
 

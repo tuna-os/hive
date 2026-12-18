@@ -1643,6 +1643,7 @@ func TestDeciderCommentEvidence(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.fk.comments[7] = []Comment{
+		{ID: 9004, Body: "/hive done Fix landed in #911 and the advisory is published. <!-- hive-decider -->", User: User{"owner"}, AuthorAssociation: "OWNER"},
 		{ID: 9001, Body: "/hive approve\nClose this audit as done.", User: User{"owner"}, AuthorAssociation: "OWNER"},
 		{ID: 9002, Body: "I approve, close it", User: User{"drive-by"}, AuthorAssociation: "NONE"},
 		{ID: 9003, Body: "The preview half is merged.\n\n-- hive: backend=claude model=x\n\n---\n🐝 **Hive Agent**: `contributor`", User: User{"owner"}, AuthorAssociation: "OWNER"},
@@ -1662,6 +1663,7 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-4242", "the maintainer approved", false},
 		{"issuecomment-9003", "Maintainer states the preview half is merged", false}, // an agent, as the owner
 		{"issuecomment-9003", "a contributor agent reported the preview half merged", true},
+		{"issuecomment-9004", `maintainer wrote "Fix landed in #911"`, false}, // the full hive's decider, as the owner
 		{"#7", "x", false},
 	} {
 		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}
@@ -1944,5 +1946,30 @@ func TestGitCommonDirFindsTheMirror(t *testing.T) {
 	}
 	if got := gitCommonDir(root); got != "" {
 		t.Fatalf("not a worktree: got %q", got)
+	}
+}
+
+// Right after a fix round pushes, GitHub may still report the old head. The
+// old head's REQUEST_CHANGES must not start another fix round (brussels#160
+// lost a round this way and escalated): hive-lite waits for GitHub.
+func TestNoFixRoundWhileGitHubLagsAPush(t *testing.T) {
+	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"no"}`)
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	b := r.bead(t, 7)
+	if b.PR == 0 {
+		t.Fatal("no PR")
+	}
+	old := r.fk.prs[b.PR].Head.SHA
+	b.Stage, b.ReviewSHA, b.Verdict, b.VerdictBody = StPROpen, old, "REQUEST_CHANGES", "fix it"
+	b.HeadSHA = "f00dfeedf00dfeedf00dfeedf00dfeedf00dfeed" // pushed a moment ago
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.a.roles.notePush(b.ID, b.HeadSHA)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Retries != 0 || b.Stage == StFixing || b.HeadSHA != "f00dfeedf00dfeedf00dfeedf00dfeedf00dfeed" {
+		t.Fatalf("acted on GitHub's stale head: stage %s retries %d head %s", b.Stage, b.Retries, b.HeadSHA)
 	}
 }
