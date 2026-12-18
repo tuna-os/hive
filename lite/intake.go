@@ -359,9 +359,12 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue) {
 		log.Printf("%s: triage %s: %s", id, name, v.Verdict)
 		return
 	}
-	if len(errs) == 0 || limited {
+	if len(errs) == 0 {
+		return // every agent is cooling: try again later
+	}
+	if limited {
 		log.Printf("%s: triage waits for an agent: %s", id, strings.Join(errs, "; "))
-		return // every agent is cooling or out: try again later
+		return // every agent ran out: try again later
 	}
 	fail(strings.Join(errs, "; "))
 }
