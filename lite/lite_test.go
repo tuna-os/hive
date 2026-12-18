@@ -2288,3 +2288,40 @@ func TestRulesWantMeasuredOutcomes(t *testing.T) {
 		}
 	}
 }
+
+// An agent whose backend fails every run rests after a few, so the fallback
+// gets the work instead of the broken agent being tried first forever.
+func TestBrokenAgentRestsSoFallbackRuns(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.roles.cool = map[string]time.Time{}
+	for i := 0; i < brokenAfter; i++ {
+		if r.a.roles.cooling("fake") {
+			t.Fatalf("resting after %d failures", i)
+		}
+		r.a.roles.noteBroken("fake", true)
+	}
+	if !r.a.roles.cooling("fake") {
+		t.Fatal("still ready after repeated backend failures")
+	}
+	r.a.roles.noteBroken("other", true)
+	r.a.roles.noteBroken("other", false) // a success clears the count
+	r.a.roles.noteBroken("other", true)
+	r.a.roles.noteBroken("other", true)
+	if r.a.roles.cooling("other") {
+		t.Fatal("a success did not clear the failure count")
+	}
+}
+
+// Triage that fails only because agents are out of quota is retried soon,
+// not recorded as a failure that waits six hours.
+func TestTriageOutOfQuotaIsNotAFailure(t *testing.T) {
+	r := newRig(t, "auto-merge", "WORKER_FAIL=You've hit your usage limit · resets 6am")
+	r.a.cfg.Intake.Triage = true
+	r.a.cfg.Agents["fake"].Env["TRIAGE_JSON"] = ""
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo "You've hit your usage limit · resets 6am"; exit 1`}
+	r.fk.issues[5] = &Issue{Number: 5, Title: "x", UpdatedAt: "t1"}
+	r.intake(t)
+	if v, _, _ := r.a.store.Triage(beadID("o/r", 5)); v != "" {
+		t.Fatalf("verdict %q, want none (retry once an agent is back)", v)
+	}
+}

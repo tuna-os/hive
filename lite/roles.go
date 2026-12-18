@@ -233,6 +233,7 @@ type Roles struct {
 	coolMu sync.Mutex
 	cool   map[string]time.Time
 	used   map[string]time.Time // when each agent last started a run
+	broken map[string]int       // backend failures in a row, per agent
 	pushed map[string]push      // each bead's last push by hive-lite
 }
 
@@ -433,7 +434,11 @@ func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, p
 			r.coolMu.Unlock()
 			log.Printf("agent %s: usage limit, cooling until %s", a.Name, until.UTC().Format(time.RFC3339))
 			res.Err = fmt.Errorf("%w: %w", errLimit, res.Err)
+		} else if res.Status == api.StepBackendError {
+			r.noteBroken(a.Name, true)
 		}
+	} else {
+		r.noteBroken(a.Name, false)
 	}
 	_ = r.store.FinishRun(run)
 	return res, run.ID
@@ -1183,4 +1188,31 @@ func rejectedNote(lastErr string) string {
 func keepsOpen(summary string, issue int) bool {
 	re := regexp.MustCompile(`(?i)\brefs:?\s+#` + strconv.Itoa(issue) + `\b|\b(stays?|remains?|keeps?|left|kept)\s+open\b|\bdoes(n't| not) close\b|\bpartial\b|\bslice \d+ of\b|\bstill to come\b`)
 	return re.MatchString(summary)
+}
+
+// brokenAfter backend failures in a row rest an agent for brokenRest, as a
+// usage limit does. An agent that fails every run (muse, whose model-catalog
+// fetch 404s) would otherwise stay "ready", be tried first, and keep the
+// fallback agents from ever running while the others cool down.
+const (
+	brokenAfter = 3
+	brokenRest  = 30 * time.Minute
+)
+
+func (r *Roles) noteBroken(name string, failed bool) {
+	r.coolMu.Lock()
+	defer r.coolMu.Unlock()
+	if r.broken == nil {
+		r.broken = map[string]int{}
+	}
+	if !failed {
+		delete(r.broken, name)
+		return
+	}
+	r.broken[name]++
+	if r.broken[name] >= brokenAfter {
+		r.cool[name] = time.Now().Add(brokenRest)
+		r.broken[name] = 0
+		log.Printf("agent %s: %d backend failures in a row, resting until %s", name, brokenAfter, r.cool[name].UTC().Format(time.RFC3339))
+	}
 }

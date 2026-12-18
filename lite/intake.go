@@ -328,6 +328,7 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue) {
 	}
 	subject := &Bead{ID: id, Repo: repo, Issue: is.Number}
 	var errs []string
+	limited := true // every failure was a usage limit or an outage: try again soon, not in failedRetry
 	for _, name := range in.roles.order(in.cfg.Roles.Triager) {
 		if in.roles.cooling(name) {
 			continue
@@ -345,6 +346,9 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue) {
 			if ctx.Err() != nil {
 				return // a restart: try again later, as if never run
 			}
+			if !errors.Is(res.Err, errLimit) && !errors.Is(res.Err, errInfra) && !outage(res) {
+				limited = false
+			}
 			continue
 		}
 		if err := in.apply(ctx, runID, repo, is, &v, name); err != nil {
@@ -355,8 +359,9 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue) {
 		log.Printf("%s: triage %s: %s", id, name, v.Verdict)
 		return
 	}
-	if len(errs) == 0 {
-		return // every agent is cooling: try again later
+	if len(errs) == 0 || limited {
+		log.Printf("%s: triage waits for an agent: %s", id, strings.Join(errs, "; "))
+		return // every agent is cooling or out: try again later
 	}
 	fail(strings.Join(errs, "; "))
 }
