@@ -132,10 +132,11 @@ The first audit ran on 2026-12-18 and covered all 72 issues hive-lite closed fro
 
 ## Waiting on James
 
-1. **Claude account B token:** see the inference table.
-2. **Practice issues per repo:** should hive-lite file one issue per repo (about 36) for fuzzing and diff-scoped mutation testing in CI? It's a public write across repos, so it needs his yes. Red-green TDD and static analysis are already in the worker and reviewer rules.
-3. **tunaOS PR #5805:** its required "Unit Tests" check never runs, so it can't pass the gate.
-4. **Uncovered repos:** 8 org repos with open issues are on neither spoke: escape-hatch (24), tuna-remote (23), ci (13), tuna-auth (8), bootables (8) and three small ones. Add them?
+Done 2026-12-18: Claude account B is live; James approved and we posted the RFC reply to Danathar (hivecommons/hive#24964, comment 7854239715); bst-ci's required check is `Test` instead of the retired `actionlint` (James's approval). Most new questions now reach him through his queue board (orgs/tuna-os/projects/2).
+
+1. **Practice issues per repo:** should hive-lite file one issue per repo (about 36) for fuzzing and diff-scoped mutation testing in CI? It's a public write across repos, so it needs his yes. Red-green TDD and static analysis are already in the worker and reviewer rules.
+2. **tunaOS PR #5805:** its required "Unit Tests" check never runs, so it can't pass the gate.
+3. **Uncovered repos:** 8 org repos with open issues are on neither spoke: escape-hatch (24), tuna-remote (23), ci (13), tuna-auth (8), bootables (8) and three small ones. Add them?
 
 ## Open bugs
 
