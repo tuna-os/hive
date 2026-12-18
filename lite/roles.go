@@ -567,8 +567,10 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		return err
 	}
 	link := fmt.Sprintf("Closes #%d", b.Issue)
-	if ans.Partial {
+	if ans.Partial || keepsOpen(ans.Summary, b.Issue) {
 		link = fmt.Sprintf("Refs #%d (part of it: the issue stays open for the rest)", b.Issue)
+		// the summary must not close it either
+		ans.Summary = closingRE(b.Issue).ReplaceAllString(ans.Summary, "Refs #"+strconv.Itoa(b.Issue))
 	}
 	body := fmt.Sprintf("%s\n\n%s\n\n---\n🐝 hive-lite · worker `%s` · an independent reviewer runs next; CI and %s gate the merge.",
 		link, ans.Summary, agent, map[string]string{"pr-hold": "a human (remove `" + r.cfg.Labels.Hold + "`)", "auto-merge": "the reviewer's approval"}[r.cfg.mode()])
@@ -1166,4 +1168,15 @@ func rejectedNote(lastErr string) string {
 		return "\nYour last ruling was rejected because it cited no evidence.\n"
 	}
 	return ""
+}
+
+// keepsOpen says the worker's summary describes part of the issue, even when
+// it did not set "partial": "Refs #N", "the issue stays open", "slice 1 of".
+// Six issues (remora#222, bst-ci#152, gtk-office-suite#1407 and #1534,
+// hive#37, tunaOS#5353) were closed by a "Closes #N" PR whose own text said
+// the issue stays open. Keeping one open by mistake costs a ruling; closing
+// one by mistake loses the rest of the work.
+func keepsOpen(summary string, issue int) bool {
+	re := regexp.MustCompile(`(?i)\brefs:?\s+#` + strconv.Itoa(issue) + `\b|\b(stays?|remains?|keeps?|left|kept)\s+open\b|\bdoes(n't| not) close\b|\bpartial\b|\bslice \d+ of\b|\bstill to come\b`)
+	return re.MatchString(summary)
 }

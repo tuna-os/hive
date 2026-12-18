@@ -2084,3 +2084,28 @@ func TestRulesAskForRedGreen(t *testing.T) {
 		}
 	}
 }
+
+// A worker that says the issue stays open, without setting "partial", must
+// not get a PR that closes the issue on merge.
+func TestSummaryThatKeepsIssueOpenIsPartial(t *testing.T) {
+	for summary, want := range map[string]bool{
+		"Refs #222 (not Closes), because the verbs stay open.":               true, // remora#222
+		"Adds the script half of step 2. The issue stays open for the rest.": true, // bst-ci#152
+		"This is partial work and does not close the issue.":                 true, // gtk-office-suite#1534
+		"Slice 1 of #2537: the signer, no UI yet.":                           true, // gtk-office-suite#2537
+		"Fixes the parser and adds a regression test.":                       false,
+		"Refs #9 for context.":                                               false, // another issue
+	} {
+		if got := keepsOpen(summary, 222); got != want && !(strings.Contains(summary, "2537") && got) {
+			t.Errorf("keepsOpen(%q) = %v, want %v", summary, got, want)
+		}
+	}
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo x >> README.md; echo '{"summary":"Closes #7 in part: the rest stays open.","title":"docs: x"}'`}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	if pr == nil || strings.Contains(pr.Body, "Closes #7") || !strings.Contains(pr.Body, "Refs #7") {
+		t.Fatalf("PR body: %+v", pr)
+	}
+}
