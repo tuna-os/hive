@@ -17,7 +17,7 @@ Rule from James: add only what an AI co-maintainer cannot do without. Don't slow
 
 | Thing | Where |
 |---|---|
-| Spokes | `hive-lite@school` (17 repos, tuna-desktop included) and `hive-lite@reef` (20 repos), systemd --user units |
+| Spokes | `hive-lite@school` (21 repos, tuna-desktop included) and `hive-lite@reef` (24 repos; 8 added 2026-12-18 at James's request), systemd --user units |
 | Binary | `~/.local/bin/hive-lite` |
 | Config | `~/.config/hive-lite/{school,reef}/hive.toml` |
 | Secrets | `~/.config/hive-lite/{school,reef}/env`, mode 0600. Never print them. |
@@ -134,9 +134,8 @@ The first audit ran on 2026-12-18 and covered all 72 issues hive-lite closed fro
 
 Done 2026-12-18: Claude account B is live; James approved and we posted the RFC reply to Danathar (hivecommons/hive#24964, comment 7854239715); bst-ci's required check is `Test` instead of the retired `actionlint` (James's approval). Most new questions now reach him through his queue board (orgs/tuna-os/projects/2).
 
-1. **Practice issues per repo:** should hive-lite file one issue per repo (about 36) for fuzzing and diff-scoped mutation testing in CI? It's a public write across repos, so it needs his yes. Red-green TDD and static analysis are already in the worker and reviewer rules.
+1. **Practice issues:** James (2026-12-18): file fuzzing, mutation-testing and static-analysis issues only where they fit the project. The intake scanner does it (one practice per scan, fingerprinted).
 2. **tunaOS PR #5805:** its required "Unit Tests" check never runs, so it can't pass the gate.
-3. **Uncovered repos:** 8 org repos with open issues are on neither spoke: escape-hatch (24), tuna-remote (23), ci (13), tuna-auth (8), bootables (8) and three small ones. Add them?
 
 ## Open bugs
 

@@ -500,6 +500,19 @@ uses) and look for:
 Not wanted: style nits, renames, broad refactors, new features, anything already in the open
 issues below, anything that needs a person's decision, credentials, hardware or a deploy.
 
+Testing practice (at most one such finding per scan, and only where it fits this project):
+- Fuzzing (fingerprint "practice:fuzz"): only for code that parses untrusted or complex input
+  (file formats, protocols, config or command parsers) and has no fuzz target yet.
+- Mutation testing (fingerprint "practice:mutation"): only for real logic that already has a
+  test suite, where surviving mutants would show weak tests, and only if none is set up.
+- Static analysis (fingerprint "practice:static"): only when the main language's standard
+  analyser or linter is not run at all.
+Never for a repository of docs, configuration, branding, packaging metadata or thin wrappers,
+and never when CI already runs it or an open issue already asks for it. Scope it so an agent
+can deliver it: the targets or configuration and a command that runs it, with done_when being
+that command passing. Workers cannot edit .github/workflows/: name wiring it into CI as the
+maintainer's follow-up step in the body, not part of the work.
+
 Return at most %d findings, the most valuable first, or none. For each: title (one line, what
 is wrong and where); body (where, with file:line; how you saw it, the command and its output;
 what to change); done_when (the test or command that proves it fixed); fingerprint (a short

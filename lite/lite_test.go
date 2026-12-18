@@ -3217,3 +3217,14 @@ func TestDeciderIsToldItsTimeLimit(t *testing.T) {
 		t.Fatal("the decider is not told to stay inside its time limit")
 	}
 }
+
+// James, 2026-12-18: hive-lite files fuzzing, mutation-testing and static
+// analysis issues only where they are appropriate for the project. The
+// scanner is told when each fits, never for docs or config repos, and once.
+func TestScannerFilesPracticeOnlyWhereItFits(t *testing.T) {
+	for _, want := range []string{`"practice:fuzz"`, `"practice:mutation"`, `"practice:static"`, "only where it fits this project", "Never for a repository of docs"} {
+		if !strings.Contains(scanRules, want) {
+			t.Errorf("scan rules lack %q", want)
+		}
+	}
+}
