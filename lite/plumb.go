@@ -63,7 +63,7 @@ const (
 // checkRun refuses a RUN that is not safe and sound: the workflow exists, the
 // ref is the default branch or the PR's head, and a dispatch publishes
 // nothing (publishing needs a person). It fills in a missing ref.
-func checkRun(spec *RunSpec, dir, base string, pr *PRState) string {
+func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool) string {
 	if spec == nil {
 		return `RUN needs "run"`
 	}
@@ -90,6 +90,14 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState) string {
 		return fmt.Sprintf("%s has no workflow_dispatch trigger", spec.Workflow)
 	}
 	declared := dispatchInputs(src)
+	for k := range spec.Inputs {
+		if !declared[k] {
+			return fmt.Sprintf("%s declares no input %q", spec.Workflow, k)
+		}
+	}
+	if allowPublish {
+		return "" // the maintainer allows runs that publish
+	}
 	gated := false
 	for k := range declared {
 		if publishRE.MatchString(k) {

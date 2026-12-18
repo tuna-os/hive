@@ -51,6 +51,7 @@ type fakeGH struct {
 	queued    []string       // node ids enqueued
 	timeline  map[int]string // issue -> state of a PR that refers to it ("open" | "closed")
 	runs      []WorkflowRun  // Actions runs, newest first
+	boards    []string       // org project boards (ids)
 }
 
 func newFake() *fakeGH {
@@ -279,6 +280,23 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "status":
 		out(map[string]any{"state": "pending", "statuses": []any{}})
 	default:
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "projectsV2(") {
+			nodes := []map[string]any{}
+			for i, id := range f.boards {
+				nodes = append(nodes, map[string]any{"id": id, "title": "Needs you", "url": "https://example/projects/" + id, "number": i + 1})
+			}
+			out(map[string]any{"data": map[string]any{"organization": map[string]any{"id": "org", "projectsV2": map[string]any{"nodes": nodes}}}})
+			return
+		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "createProjectV2") {
+			f.mu.Unlock()
+			time.Sleep(20 * time.Millisecond) // a slow create: concurrent callers overlap
+			f.mu.Lock()
+			id := fmt.Sprintf("P%d", len(f.boards)+1)
+			f.boards = append(f.boards, id)
+			out(map[string]any{"data": map[string]any{"createProjectV2": map[string]any{"projectV2": map[string]any{"id": id, "url": "https://example/projects/" + id}}}})
+			return
+		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" {
 			v := in["variables"].(map[string]any)
 			f.queued = append(f.queued, v["id"].(string)+"@"+v["sha"].(string))
@@ -2862,7 +2880,7 @@ func TestRunThatPublishesIsRefused(t *testing.T) {
 		{RunSpec{Workflow: "missing.yml"}, false},
 	} {
 		spec := tc.spec
-		if why := checkRun(&spec, dir, "main", pr); (why == "") != tc.ok {
+		if why := checkRun(&spec, dir, "main", pr, false); (why == "") != tc.ok {
 			t.Errorf("%+v: ok=%v want %v (%s)", tc.spec, why == "", tc.ok, why)
 		}
 	}
@@ -3047,5 +3065,45 @@ func TestEscalationQueuesForTheMaintainer(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(r.fk.writes, "\n"), "DELETE /issues/7/assignees") {
 		t.Fatalf("not taken out of the maintainer's queue: %v", r.fk.writes)
+	}
+}
+
+// James, 2026-12-18: "hive-lite can publish without my approval". With
+// allow_publish a RUN may publish; undeclared inputs are still refused.
+func TestRunMayPublishWhenAllowed(t *testing.T) {
+	dir := t.TempDir()
+	wf := filepath.Join(dir, ".github", "workflows")
+	os.MkdirAll(wf, 0o755)
+	os.WriteFile(filepath.Join(wf, "build.yml"), []byte("on:\n  workflow_dispatch:\n    inputs:\n      publish:\n        type: boolean\njobs:\n  b:\n    steps:\n      - run: podman push x\n"), 0o644)
+	ok := RunSpec{Workflow: "build.yml", Dispatch: true, Inputs: map[string]string{"publish": "true"}}
+	if why := checkRun(&ok, dir, "main", nil, true); why != "" {
+		t.Fatalf("an allowed publish was refused: %s", why)
+	}
+	if why := checkRun(&ok, dir, "main", nil, false); why == "" {
+		t.Fatal("a publish was allowed without allow_publish")
+	}
+	bad := RunSpec{Workflow: "build.yml", Dispatch: true, Inputs: map[string]string{"nope": "1"}}
+	if why := checkRun(&bad, dir, "main", nil, true); why == "" {
+		t.Fatal("an undeclared input passed")
+	}
+}
+
+// The queue board was created four times on its first day: the governor
+// steps repos concurrently and find-or-create was not serialized.
+func TestQueueBoardIsCreatedOnce(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := r.a.forge.queueProject(context.Background(), "o/r", "Needs you"); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if len(r.fk.boards) != 1 {
+		t.Fatalf("%d boards created, want 1", len(r.fk.boards))
 	}
 }

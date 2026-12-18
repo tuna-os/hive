@@ -813,6 +813,9 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", b.Direction)
 	}
 	s.WriteString(rejectedNote(b.LastError))
+	if r.cfg.Governor.AllowPublish {
+		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
+	}
 	if pr != nil {
 		diff, commits := wt.RangeDiff(ctx, base)
 		fmt.Fprintf(&s, "\n## Open PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 4000))
@@ -847,7 +850,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			infra = false
 		}
 		if res.Err == nil && d.Decision == "RUN" {
-			why := checkRun(d.Run, wt.Dir, base, pr)
+			why := checkRun(d.Run, wt.Dir, base, pr, r.cfg.Governor.AllowPublish)
 			if b.RunsUsed >= maxRuns {
 				why = fmt.Sprintf("this item has had its %d runs; rule on what they showed", maxRuns)
 			}

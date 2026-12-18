@@ -55,7 +55,11 @@ type Config struct {
 		Maintainer string `toml:"maintainer"`
 		// QueueProject: the title of the org project board that lists every
 		// queued item (created on first use). Empty: no board.
-		QueueProject   string  `toml:"queue_project"`
+		QueueProject string `toml:"queue_project"`
+		// AllowPublish: a RUN may dispatch a run that publishes (James,
+		// 2026-12-18: "hive-lite can publish without my approval"). Off by
+		// default: RUN then refuses any run that publishes.
+		AllowPublish   bool    `toml:"allow_publish"`
 		BudgetUSDDaily float64 `toml:"budget_usd_daily"` // 0 = unlimited
 		MergeMethod    string  `toml:"merge_method"`
 		// PostReviews: "final" posts the reviewer's verdict once, when it

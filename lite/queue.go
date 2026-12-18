@@ -22,14 +22,16 @@ import (
 
 // queueState caches the board's id and the issues already answered.
 type queueState struct {
+	create  sync.Mutex // one find-or-create at a time: concurrent repos made four boards
 	mu      sync.Mutex
 	project map[string][2]string // owner -> {project id, url}
 	seen    map[string]string    // bead -> issue updated_at already read for an answer
+	boarded map[string]bool      // beads put on the board since this process started
 }
 
 func (q *queueState) init() {
 	if q.project == nil {
-		q.project, q.seen = map[string][2]string{}, map[string]string{}
+		q.project, q.seen, q.boarded = map[string][2]string{}, map[string]string{}, map[string]bool{}
 	}
 }
 
@@ -55,6 +57,8 @@ func (f *Forge) gql(ctx context.Context, repo, q string, vars map[string]any, ou
 // queueProject finds the org's queue board by title, or creates it.
 func (f *Forge) queueProject(ctx context.Context, repo, title string) (id, url string, err error) {
 	owner, _, _ := strings.Cut(repo, "/")
+	f.queue.create.Lock()
+	defer f.queue.create.Unlock()
 	f.queue.mu.Lock()
 	f.queue.init()
 	if p, ok := f.queue.project[owner]; ok {
@@ -66,17 +70,30 @@ func (f *Forge) queueProject(ctx context.Context, repo, title string) (id, url s
 		Organization struct {
 			ID         string `json:"id"`
 			ProjectsV2 struct {
-				Nodes []struct{ ID, Title, URL string } `json:"nodes"`
+				Nodes []struct {
+					ID, Title, URL string
+					Number         int
+				} `json:"nodes"`
 			} `json:"projectsV2"`
 		} `json:"organization"`
 	}
-	if err := f.gql(ctx, repo, `query($o:String!,$t:String!){organization(login:$o){id projectsV2(first:20,query:$t){nodes{id title url}}}}`,
+	if err := f.gql(ctx, repo, `query($o:String!,$t:String!){organization(login:$o){id projectsV2(first:20,query:$t){nodes{id title url number}}}}`,
 		map[string]any{"o": owner, "t": title}, &found); err != nil {
 		return "", "", err
 	}
+	// the oldest board with the title is the queue; younger ones are this
+	// code's own duplicates (from before the create lock): delete them
+	keep := 0
 	for _, p := range found.Organization.ProjectsV2.Nodes {
-		if p.Title == title {
-			id, url = p.ID, p.URL
+		if p.Title == title && (keep == 0 || p.Number < keep) {
+			id, url, keep = p.ID, p.URL, p.Number
+		}
+	}
+	for _, p := range found.Organization.ProjectsV2.Nodes {
+		if p.Title == title && p.Number != keep {
+			if err := f.gql(ctx, repo, `mutation($p:ID!){deleteProjectV2(input:{projectId:$p}){projectV2{id}}}`, map[string]any{"p": p.ID}, nil); err == nil {
+				log.Printf("queue: deleted the duplicate board %s", p.URL)
+			}
 		}
 	}
 	if id == "" {
@@ -116,7 +133,19 @@ func (f *Forge) Assign(ctx context.Context, repo string, n int, login string, on
 
 // Queue puts the issue in the maintainer's queue, or takes it out, and
 // returns the board's URL.
+// queued: this process has put the bead in the queue (assignee and board).
+func (g *Governor) queued(b *Bead) bool {
+	g.forge.queue.mu.Lock()
+	defer g.forge.queue.mu.Unlock()
+	g.forge.queue.init()
+	return g.forge.queue.boarded[b.ID]
+}
+
 func (g *Governor) queue(ctx context.Context, b *Bead, on bool) string {
+	g.forge.queue.mu.Lock()
+	g.forge.queue.init()
+	g.forge.queue.boarded[b.ID] = on
+	g.forge.queue.mu.Unlock()
 	m := g.cfg.Governor.Maintainer
 	if m == "" {
 		return ""

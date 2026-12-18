@@ -293,8 +293,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.Stage == StNeedsHuman && b.Escalated && needsHuman {
 		// In the maintainer's queue: frozen until they act. Their comment is
 		// their answer, and the decider takes it from there.
-		if g.cfg.Governor.Maintainer != "" && !assigned(is, g.cfg.Governor.Maintainer) {
-			g.queue(ctx, b, true) // queued before the queue existed
+		if g.cfg.Governor.Maintainer != "" && !g.queued(b) {
+			g.queue(ctx, b, true) // once per start: assignee and board (idempotent)
 		}
 		if c := g.maintainerAnswer(ctx, b, is); c != nil {
 			_ = g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman)
