@@ -57,6 +57,22 @@ hive-lite tries a role's agents least recently used first. An agent that hits a 
 
 The resting state lives in memory, so after a restart each exhausted agent fails one run before it rests again. That's cheap, so it was left alone.
 
+## Intake (top of the funnel, since 2026-12-18)
+
+hive-lite now finds its own work. The details are in README "Intake". Both
+spokes have the following in `hive.toml` (backups `*.pre-intake`):
+
+```toml
+[intake]
+triage = true
+scan_hours = 24
+```
+
+- **Triage** takes issues with no stage label, stale `stage/040-covered-by-pr` issues and answered `stage/045-needs-decision` issues. Each gets a verdict: ACTIONABLE (with a "Done when"), NEEDS_DECISION (asked once), CLOSE (evidence checked) or SKIP. Verdicts are in SQLite (`triage` table).
+- **Scan** runs on a repo with fewer than 5 actionable issues, once a day, and files up to 3 findings as `stage/010-actionable`. Each finding is filed once, tracked in the `findings` table.
+- `hive-lite status` shows the 24-hour counts.
+- Babysit: spot-check ACTIONABLE and CLOSE verdicts and scan findings. A wrong verdict is fixed by relabelling and commenting; fix its cause in the prompt or code.
+
 ## Safety controls
 
 - **Merge gate:** a merge needs the base branch's required checks green and an APPROVE on the head SHA. The merge is pinned to that SHA and goes through GitHub's native merge queue.
@@ -139,7 +155,7 @@ Next steps:
 
 1. Health: both spokes active; logs since the last run, filtered on date and time; `df -h /var`; node taints.
 2. Stuck work: long stage times, PRs green but not merged, repeated LastError, wrong escalations. Reset an item by removing `hive-lite/needs-human` on GitHub, which is the retry signal.
-3. Rulings audit: read every ruling and its cited comments. Check authors and agent signatures, and whether a close was premature. Also audit the issues closed since the last run (see Closed-issue audit), and reopen and follow up as needed.
+3. Rulings audit (and intake: spot-check triage verdicts and scan findings, as in the Intake section): read every ruling and its cited comments. Check authors and agent signatures, and whether a close was premature. Also audit the issues closed since the last run (see Closed-issue audit), and reopen and follow up as needed.
 4. The RFC (above).
 5. Fixes: each with a regression test that fails on the old code, then the suite with `-race`, a signed commit, push and deploy.
 6. Records: the comparison log, and #368 every 3 h.
