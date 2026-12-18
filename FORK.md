@@ -33,6 +33,7 @@ Current delta against `hivecommons:v4` (after the 2026-09-05 sync in #30):
 | `aff6235` | Agent onboarding files at the repository root (`AGENTS.md`, `CLAUDE.md`, editor and tool entrypoints) (#34) | Generic — upstream candidate |
 | `f29a791` | `governor.acmm.repo_roots`: probe a configured sub-root so `src/`-layout repos are seen (#35) | Generic — upstream candidate |
 | (this PR) | `tools/hive-health/` + `hive-health.yml`: hourly read-only probe of the live Tuna OS Hives, one self-closing `[operations]` issue per failing Hive | Fork-specific: it watches this org's deployments. Kept outside `src/` so it never conflicts with a sync |
+| (this PR) | `OWNERS` and `.github/CODEOWNERS` name the fork owner (`hanthor`) instead of upstream's maintainers, so agents stop pinging upstream ([#19](https://github.com/tuna-os/hive/issues/19)) | Fork-specific: ownership of the fork |
 
 Regenerate this table with `git log --oneline --no-merges hivecommons/v4..v4`.
 
@@ -94,8 +95,6 @@ should go upstream.
 These files are inherited verbatim and are kept unedited so the fork stays cheap
 to rebase. Read them as upstream's, and scope them with this page:
 
-- `OWNERS` — the KubeStellar Maintainer Committee. It governs merges upstream,
-  not in this fork.
 - `GOVERNANCE.md` — upstream's decision-making process, including the RFC and
   supermajority rules.
 - `ROADMAP.md` — upstream's release-line trajectory (v4, v5). This fork has no
@@ -105,6 +104,10 @@ to rebase. Read them as upstream's, and scope them with this page:
 - `SECURITY.md` — upstream's disclosure policy; see the routing table above.
 - `CONTRIBUTING.md` and `CODE_OF_CONDUCT.md` — upstream's, and they apply to
   contributions sent upstream.
+
+`OWNERS` and `.github/CODEOWNERS` are the exception: they name the fork owner
+(hanthor), not upstream's Maintainer Committee, whose roster stays in upstream's
+`GOVERNANCE-HIVE.md` and in the `OWNERS` file of `hivecommons/hive`.
 
 ## Where the fleet runs
 
