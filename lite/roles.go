@@ -164,6 +164,9 @@ Rule exactly one way:
   remaining objections are not worth another round. Never with failing or pending CI.
 - CLOSE_ISSUE: the issue is already resolved on the default branch (verify it in the code),
   obsolete, a duplicate, or not wanted. Set close_reason: completed or not_planned.
+  When the issue is about a deployed system (production, an image, a release), a merged
+  fix is not enough: cite evidence that it reached that system, or rule DIRECT or ESCALATE.
+  Never close an issue that a maintainer's comment says is still partly open.
 - ESCALATE: only when no ruling can move it: it needs physical hardware or a person's account,
   secrets hive-lite cannot hold, spending money, or a legal or licensing call. Even then prefer
   DIRECT with the reversible slice that can be done now.

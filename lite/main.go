@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -35,6 +36,8 @@ const usage = `hive-lite — deterministic AI software factory
   hive-lite hold    <owner/repo#N>   add the hold label to an issue or PR
   hive-lite release <owner/repo#N>   remove it
   hive-lite audit  [-tail 50]        proxy and forge-write audit log
+  hive-lite pause  merge|close|all [why]  stop that class of write until resume
+  hive-lite resume merge|close|all
 `
 
 func main() {
@@ -61,6 +64,8 @@ func main() {
 		err = cmdHold(*cfgPath, cmd == "hold", fs.Args())
 	case "audit":
 		err = cmdAudit(*cfgPath, *n)
+	case "pause", "resume":
+		err = cmdPause(*cfgPath, cmd == "pause", fs.Args())
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -166,6 +171,7 @@ type statusView struct {
 	SpendToday float64           `json:"spend_today_usd"`
 	Budget     float64           `json:"budget_usd_daily"`
 	Cooling    []string          `json:"cooling"`
+	Pauses     []string          `json:"pauses"`
 	Jobs       []Job             `json:"jobs"`
 	Beads      []*Bead           `json:"beads"`
 	Runs       []Run             `json:"runs"`
@@ -264,6 +270,7 @@ func (a *app) status() statusView {
 			v.Cooling = append(v.Cooling, n)
 		}
 		v.Agents = a.roles.Agents()
+		v.Pauses = a.store.Pauses()
 	}
 	return v
 }
@@ -331,6 +338,9 @@ func printStatus(v statusView) {
 			fmt.Printf("  %-12s %-28s %s · %s%s\n", ag.Name, strings.Join(ag.Roles, ", "), st, used, fb)
 		}
 	}
+	for _, p := range v.Pauses {
+		fmt.Println("⏸ PAUSED " + p)
+	}
 	printPipeline(v.Pipeline, v.DoneToday)
 	for r, n := range v.Held {
 		fmt.Printf("          not counted: %s is held or out of the config (%d open items, frozen)\n", r, n)
@@ -388,6 +398,27 @@ func cmdHold(cfgPath string, hold bool, args []string) error {
 		return a.forge.write(ctx, "", "POST", path, repo, map[string]any{"labels": []string{a.cfg.Labels.Hold}}, nil)
 	}
 	return a.forge.write(ctx, "", "DELETE", path+"/"+urlPathEscape(a.cfg.Labels.Hold), repo, nil, nil)
+}
+
+// cmdPause writes to the store the daemon reads, so it takes effect on the
+// next tick with no restart, and a restart does not lift it.
+func cmdPause(cfgPath string, pause bool, args []string) error {
+	if len(args) < 1 || !slices.Contains([]string{"merge", "close", "all"}, args[0]) {
+		return errors.New("want merge, close or all")
+	}
+	a, err := open(cfgPath, false)
+	if err != nil {
+		return err
+	}
+	defer a.store.Close()
+	if !pause {
+		return a.store.Resume(args[0])
+	}
+	why := strings.Join(args[1:], " ")
+	if why == "" {
+		why = "paused by a person"
+	}
+	return a.store.Pause(args[0], why)
 }
 
 func cmdAudit(cfgPath string, n int) error {
@@ -470,6 +501,7 @@ td,th{text-align:left;padding:.3rem .5rem;border-bottom:1px solid #8884;vertical
 {{range .}}<tr title="{{.Tip}}"><td class="l"><div class="cell"><div class="bar mv" style="width:{{printf "%.1f" .MovPct}}%"></div><span class="n">{{.Moving}}</span></div></td>
 <td class="c">{{.Label}}</td><td><div class="cell"><div class="bar st" style="width:{{printf "%.1f" .StuckPct}}%"></div><span class="n">{{.Stuck}}</span>{{if .Stuck}}<span class="m">longest {{.Oldest}}</span>{{end}}</div></td></tr>{{end}}
 </table>{{end}}<p class="m">last 24 h: {{index .DoneToday "060-merged"}} merged · {{index .DoneToday "070-closed"}} closed · hover a row for the stuck items{{range $r,$n := .Held}}<br>not counted: <code>{{$r}}</code> is held or out of the config ({{$n}} open items, frozen){{end}}</p>
+{{range .Pauses}}<p class="bad"><b>⏸ PAUSED</b> {{.}}</p>{{end}}
 <h2>Inference</h2><table><tr><th>agent</th><th>roles</th><th>state</th><th>last used</th></tr>
 {{range .Agents}}<tr><td>{{.Name}}{{if .Fallback}} <span class="m">fallback</span>{{end}}</td><td>{{range $i,$r := .Roles}}{{if $i}}, {{end}}{{$r}}{{end}}</td><td{{if ne .State "ready"}} class="bad"{{end}}>{{.State}}{{if not .Until.IsZero}} until {{.Until.Local.Format "Mon 15:04"}}{{end}}</td><td class="m">{{if .LastUsed.IsZero}}never{{else}}{{ago .LastUsed}}{{end}}</td></tr>{{end}}</table>
 <h2>Running</h2>{{if .Jobs}}<table>{{range .Jobs}}<tr><td>{{.Bead}}</td><td>{{.Role}} {{.Why}}</td><td>{{ago .Started}}</td></tr>{{end}}</table>{{else}}<p class="m">idle</p>{{end}}

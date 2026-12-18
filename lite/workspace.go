@@ -161,7 +161,9 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 	if _, err := w.g.run(ctx, w.Dir, "add", "-A"); err != nil {
 		return nil, err
 	}
-	names, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", w.Base)
+	// --no-renames: a rename lists both paths, so moving a file out of a
+	// denied path is caught (with renames on, only the new name shows)
+	names, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", "--no-renames", w.Base)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +175,7 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 	if w.mergeParent != "" {
 		// A merge brings in everything that landed on the base. Only files
 		// that now differ from both parents are the agent's own resolution.
-		fromBase, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", w.mergeParent)
+		fromBase, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", "--no-renames", w.mergeParent)
 		if err != nil {
 			return nil, err
 		}

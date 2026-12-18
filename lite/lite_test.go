@@ -1994,3 +1994,76 @@ func TestNoFixRoundWhileGitHubLagsAPush(t *testing.T) {
 		t.Fatalf("acted on GitHub's stale head: stage %s retries %d head %s", b.Stage, b.Retries, b.HeadSHA)
 	}
 }
+
+// A person's pause stops merges until resume, and lives in the store, so a
+// restart (a new store handle) does not lift it.
+func TestPauseMergeHoldsUntilResume(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	if err := r.a.store.Pause("merge", "test"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := openStore(filepath.Join(r.a.cfg.DataDir, "hive.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Paused("merge") || st.Paused("close") {
+		t.Fatal("the pause did not survive a reopen, or spread to closes")
+	}
+	st.Close()
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.syncHeads(t, r.remote, "success")
+	for i := 0; i < 4; i++ {
+		r.tick(t)
+	}
+	if pr.Merged {
+		t.Fatal("merged while merges are paused")
+	}
+	if err := r.a.store.Resume("merge"); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	r.tick(t)
+	if !pr.Merged {
+		t.Fatalf("not merged after resume: %+v", r.bead(t, 7))
+	}
+}
+
+// While closes are paused, a CLOSE_ISSUE ruling is a proposal for a person.
+func TestPauseCloseTurnsRulingIntoProposal(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
+		`DECISION_JSON={"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Already on main.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Old", Body: "done already", Labels: []Label{{"hive/actionable"}}}
+	r.a.store.Pause("all", "test")
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	if _, closed := r.fk.closed[7]; closed {
+		t.Fatal("closed while closes are paused")
+	}
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !strings.Contains(comments(r, 7), "Closes are paused, so a person decides") {
+		t.Fatalf("stage %s, comments %q", b.Stage, comments(r, 7))
+	}
+}
+
+// Moving a file out of a denied path is a change to that path.
+func TestDeniedPathCaughtThroughRename(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	c := t.TempDir()
+	sh(t, c, "git", "clone", "-q", "file://"+r.remote, ".")
+	os.MkdirAll(filepath.Join(c, ".github", "workflows"), 0o755)
+	os.WriteFile(filepath.Join(c, ".github", "workflows", "ci.yml"), []byte("on: push\njobs: {}\n"), 0o644)
+	sh(t, c, "git", "add", "-A")
+	sh(t, c, "git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "ci")
+	sh(t, c, "git", "push", "-q", "origin", "HEAD")
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; mv .github/workflows/ci.yml ci.yml; echo '{"summary":"moved"}'`}
+	r.fk.issues[9] = &Issue{Number: 9, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	if len(r.fk.prs) != 0 {
+		t.Fatal("a PR that moves a workflow out of .github/workflows/ was opened")
+	}
+	if b := r.bead(t, 9); !strings.Contains(b.LastError, "denied path: .github/workflows/ci.yml") {
+		t.Fatalf("last error %q", b.LastError)
+	}
+}

@@ -93,6 +93,14 @@ CREATE TABLE IF NOT EXISTS audit_log (
     reason TEXT NOT NULL
 );
 
+-- A person's stop on one class of write (merge, close, or all); only a
+-- person lifts it, so a restart never does.
+CREATE TABLE IF NOT EXISTS pauses (
+    action TEXT PRIMARY KEY CHECK(action IN ('merge', 'close', 'all')),
+    why TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_beads_stage ON beads(stage);
 CREATE INDEX IF NOT EXISTS idx_runs_bead ON runs(bead_id);
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
@@ -475,4 +483,43 @@ func (s *Store) Pipeline(now time.Time, doneSince time.Time, repos []string) (ou
 		}
 	}
 	return out, done, held, rows.Err()
+}
+
+// Pause stops one class of write ("merge", "close" or "all") until Resume.
+func (s *Store) Pause(action, why string) error {
+	_, err := s.db.Exec(`INSERT INTO pauses (action, why, at) VALUES (?, ?, ?)
+		ON CONFLICT(action) DO UPDATE SET why = excluded.why, at = excluded.at`, action, why, time.Now().Unix())
+	return err
+}
+
+func (s *Store) Resume(action string) error {
+	_, err := s.db.Exec(`DELETE FROM pauses WHERE action = ?`, action)
+	return err
+}
+
+// Paused says whether action is stopped, by its own pause or by "all". A
+// pause that cannot be read counts as set: the stop fails safe.
+func (s *Store) Paused(action string) bool {
+	var n int
+	if err := s.db.QueryRow(`SELECT count(*) FROM pauses WHERE action IN (?, 'all')`, action).Scan(&n); err != nil {
+		return true
+	}
+	return n > 0
+}
+
+// Pauses lists the pauses in force, as "action: why".
+func (s *Store) Pauses() []string {
+	rows, err := s.db.Query(`SELECT action, why FROM pauses ORDER BY action`)
+	if err != nil {
+		return []string{"(pauses unreadable: every write is held)"}
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a, w string
+		if rows.Scan(&a, &w) == nil {
+			out = append(out, a+": "+w)
+		}
+	}
+	return out
 }

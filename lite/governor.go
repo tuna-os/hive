@@ -538,6 +538,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 			b.Stage = StPROpen // the merge gate merges it once CI is green
 			return nil
 		}
+		if g.store.Paused("merge") {
+			// approved and recorded; the merge gate merges it after resume
+			b.Stage, b.LastError = StMergeReady, "merges are paused"
+			return nil
+		}
 		// green, or a repo with no CI at all: the ruling is the gate
 		err = g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod)
 		if errors.Is(err, errQueued) {
@@ -562,6 +567,15 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		reason := d.CloseReason
 		if reason != "completed" {
 			reason = "not_planned"
+		}
+		if g.store.Paused("close") {
+			// a person reviews every close while closes are paused: the
+			// ruling and its checked evidence become a proposal
+			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.Replace(body,
+				"hive-lite ruled, on the maintainer's behalf: close.", "hive-lite proposes closing this. Closes are paused, so a person decides.", 1))
+			b.Decisions, b.DecideWhy = g.cfg.Governor.MaxDecisions, ""
+			g.escalate(ctx, b, "closes are paused: the decider proposes closing this ("+reason+"); a person decides")
+			return nil
 		}
 		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
 		if pr != nil {
@@ -741,6 +755,9 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			if queued(b, p.Head.SHA) {
 				continue // in the merge queue at this head: GitHub merges it
+			}
+			if g.store.Paused("merge") {
+				continue // a person paused merges: approved PRs wait here
 			}
 			if err := g.forge.Merge(ctx, repo, b.PR, p.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
 				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)

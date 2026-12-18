@@ -369,6 +369,9 @@ func (f *Forge) RemoveLabel(ctx context.Context, runID, repo string, n int, labe
 
 // CloseIssue closes an issue; reason is completed or not_planned.
 func (f *Forge) CloseIssue(ctx context.Context, runID, repo string, n int, reason string) error {
+	if f.store != nil && f.store.Paused("close") {
+		return errPaused
+	}
 	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/issues/%d", repo, n), repo,
 		map[string]string{"state": "closed", "state_reason": reason}, nil)
 }
@@ -425,6 +428,9 @@ var errConflict = errors.New("the PR has merge conflicts with its base")
 // Merge merges the PR at sha. A repo whose rules require a merge queue
 // refuses a direct merge (405); the PR is then enqueued, pinned to sha.
 func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method string) error {
+	if f.store != nil && f.store.Paused("merge") {
+		return errPaused // the backstop: callers check first and wait
+	}
 	err := f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/merge", repo, pr), repo,
 		map[string]string{"sha": sha, "merge_method": method}, nil)
 	var he *HTTPError
@@ -540,3 +546,7 @@ func gateOnRequired(required []string, runs []CheckRun, statuses []commitStatus)
 	}
 	return ci
 }
+
+// errPaused: a person paused this class of write (hive-lite pause). Not a
+// failure of the item: it waits, and no try or ruling is used.
+var errPaused = fmt.Errorf("%w: paused by a person (hive-lite resume to lift)", errInfra)
