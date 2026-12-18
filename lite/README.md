@@ -175,6 +175,45 @@ needs no agent. The new head then goes through CI and a fresh review as usual. W
 base is already in the branch (GitHub can report a conflict for a moment after
 a round pushes), the round pushes nothing and the merge is retried shortly.
 
+## Intake: the top of the funnel
+
+Without intake, hive-lite only works issues that someone else already marked
+actionable. `intake.go` adds two jobs. They run beside the governor, at most
+`intake.parallel` at a time per spoke (default 2), on the worker's agents
+unless `roles.triager` or `roles.scanner` names others.
+
+**Triage** (`[intake] triage = true`) takes an open issue that has no stage
+label. It also takes issues marked `stage/040-covered-by-pr` once no open PR
+refers to them, and issues marked `stage/045-needs-decision` after they change.
+The agent reads the issue against a checkout of the default branch and returns
+one of four verdicts:
+
+| Verdict | What hive-lite does |
+|---|---|
+| ACTIONABLE | Comments a "Done when" a reviewer can check, and labels the issue `stage/010-actionable`, which the feeder picks up. |
+| NEEDS_DECISION | Comments the question, its options and a recommendation, and labels the issue `stage/045-needs-decision`. It asks only once. When someone answers, the issue is triaged again. |
+| CLOSE | Closes the issue, but only on evidence that hive-lite checks, the same check as a decider's close. |
+| SKIP | Writes nothing on GitHub. Used for trackers, epics and discussions. |
+
+A verdict is stored in SQLite (`triage`) and kept until the issue changes, so
+each issue costs one run.
+
+**Scan** (`scan_hours = 24`) runs on a repo with fewer than `scan_below`
+actionable issues (default 5), at most once every `scan_hours`. The agent runs
+the repo's tests and linters on the default branch and looks for:
+- failures, including the default branch's failing checks;
+- bugs it can demonstrate;
+- missing tests or fuzz targets;
+- documentation that contradicts the code.
+
+The rules favour red-green TDD, static analysis, fuzzing and mutation testing.
+A scan files at most `max_findings` (default 3) issues, labelled
+`stage/010-actionable`, each with a "Done when". Each finding is filed once: its
+fingerprint is kept in SQLite (`findings`) and in a marker in the issue body.
+Scans skip anything an open issue already names.
+
+`hive-lite status` shows a 24-hour count of verdicts and filed findings.
+
 ## Roadmap
 
 hive-lite's aim: lite on tokens, lite on RAM, disk and CPU, lite on options

@@ -83,14 +83,15 @@ func envDefault(k, d string) string {
 }
 
 type app struct {
-	cfg   *Config
-	store *Store
-	gh    *GH
-	forge *Forge
-	proxy *Proxy
-	roles *Roles
-	gov   *Governor
-	start time.Time
+	cfg    *Config
+	store  *Store
+	gh     *GH
+	forge  *Forge
+	proxy  *Proxy
+	roles  *Roles
+	gov    *Governor
+	intake *Intake
+	start  time.Time
 }
 
 func open(cfgPath string, withForge bool) (*app, error) {
@@ -120,6 +121,7 @@ func (a *app) wire() {
 	sb := &Sandbox{cfg: a.cfg, proxy: a.proxy}
 	a.roles = &Roles{cfg: a.cfg, store: a.store, forge: a.forge, git: &Git{cfg: a.cfg, gh: a.gh}, sb: sb, cool: map[string]time.Time{}}
 	a.gov = newGovernor(a.cfg, a.store, a.forge, a.roles)
+	a.intake = newIntake(a.cfg, a.store, a.forge, a.roles)
 }
 
 func cmdRun(cfgPath string) error {
@@ -149,6 +151,7 @@ func cmdRun(cfgPath string) error {
 	}
 	go a.roles.sb.Prewarm(ctx)
 	log.Printf("hive-lite: mode=%s engine=%s repos=%d status=%s proxy=%s", a.cfg.mode(), a.cfg.Sandbox.Engine, len(a.cfg.Forge.Repos), a.cfg.Listen, a.cfg.Proxy.Listen)
+	go a.intake.Loop(ctx)
 	a.gov.Loop(ctx)
 	for _, s := range servers {
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -172,6 +175,7 @@ type statusView struct {
 	Budget     float64           `json:"budget_usd_daily"`
 	Cooling    []string          `json:"cooling"`
 	Pauses     []string          `json:"pauses"`
+	Intake     map[string]int    `json:"intake,omitempty"`
 	Jobs       []Job             `json:"jobs"`
 	Beads      []*Bead           `json:"beads"`
 	Runs       []Run             `json:"runs"`
@@ -253,7 +257,7 @@ func printPipeline(p []StageCount, done map[string]int) {
 func (a *app) status() statusView {
 	v := statusView{Mode: a.cfg.mode(), Engine: a.cfg.Sandbox.Engine, Started: a.start, Budget: a.cfg.Governor.BudgetUSDDaily}
 	v.SpendToday, _ = a.store.SpendSince(startOfDayUTC(time.Now()))
-	v.Beads, _ = a.store.Beads("stage != ? OR updated_at > ?", StMerged, time.Now().Add(-48*time.Hour).Unix())
+	v.Beads, _ = a.store.Beads("issue != 0 AND (stage != ? OR updated_at > ?)", StMerged, time.Now().Add(-48*time.Hour).Unix())
 	v.Runs, _ = a.store.Runs(20)
 	v.Pipeline, v.DoneToday, v.Held, _ = a.store.Pipeline(time.Now(), time.Now().Add(-24*time.Hour), a.cfg.Forge.Repos)
 	if a.gov != nil {
@@ -272,6 +276,7 @@ func (a *app) status() statusView {
 		v.Agents = a.roles.Agents()
 		v.Pauses = a.store.Pauses()
 	}
+	v.Intake = a.store.TriageCounts(time.Now().Add(-24 * time.Hour))
 	return v
 }
 
@@ -340,6 +345,15 @@ func printStatus(v statusView) {
 	}
 	for _, p := range v.Pauses {
 		fmt.Println("⏸ PAUSED " + p)
+	}
+	if len(v.Intake) > 0 {
+		var parts []string
+		for _, k := range []string{"ACTIONABLE", "NEEDS_DECISION", "CLOSE", "SKIP", "COVERED", "FAILED", "FILED"} {
+			if v.Intake[k] > 0 {
+				parts = append(parts, fmt.Sprintf("%s %d", strings.ToLower(k), v.Intake[k]))
+			}
+		}
+		fmt.Println("\nintake, 24h: " + strings.Join(parts, " · "))
 	}
 	printPipeline(v.Pipeline, v.DoneToday)
 	for r, n := range v.Held {

@@ -62,7 +62,25 @@ type Config struct {
 		// Decider: rules on the maintainer's behalf wherever hive-lite would
 		// otherwise park work for a human. Empty: park for a human, as before.
 		Decider []string `toml:"decider"`
+		// Triager and Scanner work the top of the funnel (intake.go).
+		// Empty: the worker's agents.
+		Triager []string `toml:"triager"`
+		Scanner []string `toml:"scanner"`
 	} `toml:"roles"`
+
+	// Intake feeds the pipeline: it triages issues nobody has staged and
+	// scans repos that are running out of work (intake.go).
+	Intake struct {
+		Triage      bool     `toml:"triage"`
+		ScanHours   int      `toml:"scan_hours"`       // per repo; 0: no scans
+		ScanBelow   int      `toml:"scan_below"`       // scan only a repo with fewer open actionable issues (default 5)
+		MaxFindings int      `toml:"max_findings"`     // issues one scan may open (default 3)
+		Parallel    int      `toml:"parallel"`         // intake runs at once (default 2)
+		Actionable  string   `toml:"actionable_label"` // what triage and scans set (default stage/010-actionable)
+		Decision    string   `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
+		Covered     string   `toml:"covered_label"`    // re-triaged once no open PR covers it (default stage/040-covered-by-pr)
+		SkipLabels  []string `toml:"skip_labels"`
+	} `toml:"intake"`
 
 	Agents    map[string]*Agent    `toml:"agents"`
 	Providers map[string]*Provider `toml:"providers"`
@@ -230,6 +248,34 @@ func (c *Config) defaults() {
 	if len(c.Roles.Reviewer) == 0 {
 		c.Roles.Reviewer = c.Roles.Worker
 	}
+	if len(c.Roles.Triager) == 0 {
+		c.Roles.Triager = c.Roles.Worker
+	}
+	if len(c.Roles.Scanner) == 0 {
+		c.Roles.Scanner = c.Roles.Worker
+	}
+	in := &c.Intake
+	if in.ScanBelow <= 0 {
+		in.ScanBelow = 5
+	}
+	if in.MaxFindings <= 0 {
+		in.MaxFindings = 3
+	}
+	if in.Parallel <= 0 {
+		in.Parallel = 2
+	}
+	if in.Actionable == "" {
+		in.Actionable = "stage/010-actionable"
+	}
+	if in.Decision == "" {
+		in.Decision = "stage/045-needs-decision"
+	}
+	if in.Covered == "" {
+		in.Covered = "stage/040-covered-by-pr"
+	}
+	if in.SkipLabels == nil {
+		in.SkipLabels = []string{"tracking", "roadmap", "epic", "hold", "blocked", "do-not-merge", "duplicate", "wontfix", "question", "discussion"}
+	}
 	for n, a := range c.Agents {
 		a.Name = n
 		if a.Backend == "" && len(a.Cmd) > 0 {
@@ -322,7 +368,7 @@ func (c *Config) validate() error {
 	if len(c.Roles.Worker) == 0 {
 		return fmt.Errorf("roles.worker is empty")
 	}
-	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider) {
+	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner) {
 		a := c.Agents[n]
 		if a == nil {
 			return fmt.Errorf("roles: unknown agent %q", n)

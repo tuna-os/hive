@@ -101,6 +101,31 @@ CREATE TABLE IF NOT EXISTS pauses (
     at INTEGER NOT NULL
 );
 
+-- Intake (intake.go). triage: one verdict per issue, kept until the issue
+-- changes. findings: what scans filed, by a stable fingerprint, so a finding
+-- is filed once. scanned: when each repo was last scanned.
+CREATE TABLE IF NOT EXISTS triage (
+    id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    updated TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    why TEXT NOT NULL DEFAULT '',
+    at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS findings (
+    repo TEXT NOT NULL,
+    fp TEXT NOT NULL,
+    issue INTEGER NOT NULL DEFAULT 0,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo, fp)
+);
+CREATE TABLE IF NOT EXISTS scanned (
+    repo TEXT PRIMARY KEY,
+    at INTEGER NOT NULL,
+    filed INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_beads_stage ON beads(stage);
 CREATE INDEX IF NOT EXISTS idx_runs_bead ON runs(bead_id);
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
@@ -434,7 +459,7 @@ var activeStages = []string{StActionable, StClaimed, StPROpen, StFixing, StMerge
 // taken out of the config) are frozen where they were and would show as a
 // clog that nothing will clear: held returns their open count per repo.
 func (s *Store) Pipeline(now time.Time, doneSince time.Time, repos []string) (out []StageCount, done map[string]int, held map[string]int, err error) {
-	rows, err := s.db.Query(`SELECT id, repo, stage, stage_since FROM beads ORDER BY stage_since`)
+	rows, err := s.db.Query(`SELECT id, repo, stage, stage_since FROM beads WHERE issue != 0 ORDER BY stage_since`)
 	if err != nil {
 		return nil, nil, nil, err
 	}

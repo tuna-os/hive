@@ -304,6 +304,7 @@ type Issue struct {
 	User        User      `json:"user"`
 	HTMLURL     string    `json:"html_url"`
 	PullRequest *struct{} `json:"pull_request"`
+	UpdatedAt   string    `json:"updated_at"`
 }
 
 type PR struct {

@@ -550,3 +550,52 @@ func gateOnRequired(required []string, runs []CheckRun, statuses []commitStatus)
 // errPaused: a person paused this class of write (hive-lite pause). Not a
 // failure of the item: it waits, and no try or ruling is used.
 var errPaused = fmt.Errorf("%w: paused by a person (hive-lite resume to lift)", errInfra)
+
+// OpenIssues lists a repo's open issues, newest first, up to pages*100.
+func (f *Forge) OpenIssues(ctx context.Context, repo string, pages int) ([]Issue, error) {
+	var out []Issue
+	for p := 1; p <= pages; p++ {
+		var is []Issue
+		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues?state=open&per_page=100&sort=created&direction=desc&page=%d", repo, p), nil, &is); err != nil {
+			return out, err
+		}
+		for _, i := range is {
+			if i.PullRequest == nil {
+				out = append(out, i)
+			}
+		}
+		if len(is) < 100 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// OpenPRCovers says whether an open pull request refers to the issue.
+func (f *Forge) OpenPRCovers(ctx context.Context, repo string, n int) (bool, error) {
+	var ev []struct {
+		Event  string `json:"event"`
+		Source struct {
+			Issue *struct {
+				State       string    `json:"state"`
+				PullRequest *struct{} `json:"pull_request"`
+			} `json:"issue"`
+		} `json:"source"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues/%d/timeline?per_page=100", repo, n), nil, &ev); err != nil {
+		return false, err
+	}
+	for _, e := range ev {
+		if e.Event == "cross-referenced" && e.Source.Issue != nil && e.Source.Issue.PullRequest != nil && e.Source.Issue.State == "open" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *Forge) CreateIssue(ctx context.Context, runID, repo, title, body string, labels []string) (int, error) {
+	var is Issue
+	err := f.write(ctx, runID, "POST", "/repos/"+repo+"/issues", repo,
+		map[string]any{"title": title, "body": body, "labels": labels}, &is)
+	return is.Number, err
+}

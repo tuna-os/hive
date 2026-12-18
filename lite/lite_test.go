@@ -49,6 +49,7 @@ type fakeGH struct {
 	baseMoved int            // the next merges are refused: "Base branch was modified"
 	headMoved int            // the next merges are refused: 409 "Head branch was modified"
 	queued    []string       // node ids enqueued
+	timeline  map[int]string // issue -> state of a PR that refers to it ("open" | "closed")
 }
 
 func newFake() *fakeGH {
@@ -93,10 +94,26 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out(rules)
 	case len(seg) == 2 && seg[0] == "branches" && r.Method == "GET":
 		out(map[string]any{"name": seg[1], "protected": false})
+	case p == "/issues" && r.Method == "POST":
+		f.next++
+		is := &Issue{Number: f.next, Title: in["title"].(string), Body: in["body"].(string)}
+		for _, l := range in["labels"].([]any) {
+			is.Labels = append(is.Labels, Label{l.(string)})
+		}
+		f.issues[is.Number] = is
+		w.WriteHeader(201)
+		out(is)
+	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "timeline":
+		ev := []map[string]any{}
+		if st := f.timeline[num(1)]; st != "" {
+			ev = append(ev, map[string]any{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{"state": st, "pull_request": map[string]any{}}}})
+		}
+		out(ev)
 	case p == "/issues" && r.Method == "GET":
 		l := []Issue{}
+		want := r.URL.Query().Get("labels")
 		for n, is := range f.issues {
-			if _, gone := f.closed[n]; !gone && hasLabel(is.Labels, r.URL.Query().Get("labels")) {
+			if _, gone := f.closed[n]; !gone && (want == "" || hasLabel(is.Labels, want)) {
 				l = append(l, *is)
 			}
 		}
@@ -109,9 +126,9 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out(ls)
-	case len(seg) == 4 && seg[0] == "issues" && seg[2] == "labels" && r.Method == "DELETE":
+	case len(seg) >= 4 && seg[0] == "issues" && seg[2] == "labels" && r.Method == "DELETE":
 		ls := f.labels(num(1))
-		name, _ := url.PathUnescape(seg[3])
+		name, _ := url.PathUnescape(strings.Join(seg[3:], "/")) // the server decodes %2F in a label name
 		var keep []Label
 		for _, l := range *ls {
 			if l.Name != name {
@@ -281,6 +298,8 @@ p=$(cat)
 case "$p" in
 *"You decide on behalf of the maintainer"*)
    if [ -n "$DECISION_JSON" ]; then echo "$DECISION_JSON"; else echo '{"decision":"DIRECT","direction":"Append one line to README.md; that is the whole task.","rationale":"Small, reversible: ship the first slice.","evidence":[{"kind":"file","ref":"README.md","claim":"the file to change"}]}'; fi ;;
+*"You triage issue"*) echo "$TRIAGE_JSON" ;;
+*"You scan "*) echo "$SCAN_JSON" ;;
 *"independent reviewer"*) if [ -n "$VERDICT_JSON" ]; then echo "$VERDICT_JSON"; else echo '{"verdict":"APPROVE","summary":"looks right"}'; fi ;;
 *"Resolve the merge conflicts"*)
    sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md
@@ -334,7 +353,8 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Roles.Worker = []string{"fake"}
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
 		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
-		"DECISION_JSON": os.Getenv("DECISION_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP")}}}
+		"DECISION_JSON": os.Getenv("DECISION_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
+		"TRIAGE_JSON": os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
 	cfg.defaults()
@@ -2107,5 +2127,145 @@ func TestSummaryThatKeepsIssueOpenIsPartial(t *testing.T) {
 	pr := r.fk.onlyPR()
 	if pr == nil || strings.Contains(pr.Body, "Closes #7") || !strings.Contains(pr.Body, "Refs #7") {
 		t.Fatalf("PR body: %+v", pr)
+	}
+}
+
+// ---- intake: triage and scans ----
+
+func (r *rig) intake(t *testing.T) {
+	t.Helper()
+	r.a.intake.forget("o/r")
+	r.a.intake.Tick(context.Background(), true)
+}
+
+// An issue nobody staged gets a verdict; an actionable one gets the source
+// label and its done-when, and is not triaged again until it changes.
+func TestTriageMakesIssueActionable(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := newRig(t, "auto-merge", "PROMPT_LOG="+log,
+		`TRIAGE_JSON={"verdict":"ACTIONABLE","done_when":"go test ./... covers the parser","rationale":"small and local"}`)
+	r.a.cfg.Intake.Triage = true
+	r.fk.issues[5] = &Issue{Number: 5, Title: "parser drops the last line", UpdatedAt: "t1"}
+	r.fk.issues[6] = &Issue{Number: 6, Title: "staged already", Labels: []Label{{"stage/040-covered-by-pr"}}, UpdatedAt: "t1"}
+	r.fk.timeline = map[int]string{6: "open"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "[Epic] everything", UpdatedAt: "t1"}
+	r.intake(t)
+	if !hasLabel(r.fk.issues[5].Labels, "stage/010-actionable") {
+		t.Fatalf("labels: %v", r.fk.issues[5].Labels)
+	}
+	if c := r.fk.comments[5]; len(c) != 1 || !strings.Contains(c[0].Body, "Done when: go test ./... covers the parser") {
+		t.Fatalf("comments: %+v", c)
+	}
+	if len(r.fk.comments[6])+len(r.fk.comments[7]) != 0 || hasLabel(r.fk.issues[6].Labels, "stage/010-actionable") {
+		t.Fatal("an issue an open PR covers, or a tracker, was triaged")
+	}
+	p, _ := os.ReadFile(log)
+	if n := strings.Count(string(p), "You triage issue"); n != 1 {
+		t.Fatalf("%d triage runs, want 1", n)
+	}
+	// Nothing changed: no second run, even with the label gone.
+	r.fk.issues[5].Labels = nil
+	r.intake(t)
+	p, _ = os.ReadFile(log)
+	if n := strings.Count(string(p), "You triage issue"); n != 1 {
+		t.Fatalf("%d triage runs after a no-op tick, want 1", n)
+	}
+}
+
+// Covered by a PR that is no longer open: triaged again, and the stale
+// label goes.
+func TestTriageRetakesStaleCoveredIssue(t *testing.T) {
+	r := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"NEEDS_DECISION","question":"Ship A or B? I recommend A.","rationale":"two designs"}`)
+	r.a.cfg.Intake.Triage = true
+	r.fk.issues[6] = &Issue{Number: 6, Title: "x", Labels: []Label{{"stage/040-covered-by-pr"}}, UpdatedAt: "t1"}
+	r.fk.timeline = map[int]string{6: "closed"}
+	r.intake(t)
+	ls := r.fk.issues[6].Labels
+	if !hasLabel(ls, "stage/045-needs-decision") || hasLabel(ls, "stage/040-covered-by-pr") {
+		t.Fatalf("labels: %v", ls)
+	}
+	if c := r.fk.comments[6]; len(c) != 1 || !strings.Contains(c[0].Body, "Ship A or B?") {
+		t.Fatalf("comments: %+v", c)
+	}
+}
+
+// A close needs evidence that holds.
+func TestTriageCloseNeedsEvidence(t *testing.T) {
+	r := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"CLOSE","close_reason":"completed","rationale":"done","evidence":[{"kind":"file","ref":"NOPE.md","claim":"the fix"}]}`)
+	r.a.cfg.Intake.Triage = true
+	r.fk.issues[5] = &Issue{Number: 5, Title: "x", UpdatedAt: "t1"}
+	r.intake(t)
+	if _, gone := r.fk.closed[5]; gone {
+		t.Fatal("closed on evidence that does not hold")
+	}
+	if v, _, _ := r.a.store.Triage(beadID("o/r", 5)); v != "FAILED" {
+		t.Fatalf("verdict %q, want FAILED", v)
+	}
+
+	r2 := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"CLOSE","close_reason":"completed","rationale":"done","evidence":[{"kind":"file","ref":"README.md","claim":"the README exists"}]}`)
+	r2.a.cfg.Intake.Triage = true
+	r2.fk.issues[5] = &Issue{Number: 5, Title: "x", UpdatedAt: "t1"}
+	r2.intake(t)
+	if r2.fk.closed[5] != "completed" {
+		t.Fatalf("closed: %v", r2.fk.closed)
+	}
+}
+
+// A scan files each new finding once, skips one an open issue already has,
+// and only scans a repo short of work.
+func TestScanFilesNewFindingsOnce(t *testing.T) {
+	r := newRig(t, "auto-merge", `SCAN_JSON={"findings":[`+
+		`{"title":"Parser panics on empty input","body":"src/p.rs:3","done_when":"cargo test empty","fingerprint":"panic:src/p.rs:empty"},`+
+		`{"title":"Already filed","body":"b","done_when":"d","fingerprint":"dup"},`+
+		`{"title":"No proof","body":"b","done_when":"","fingerprint":"nodw"}]}`)
+	r.a.cfg.Intake.ScanHours = 1
+	r.fk.issues[3] = &Issue{Number: 3, Title: "already filed"}
+	r.intake(t)
+	var filed []*Issue
+	for _, is := range r.fk.issues {
+		if strings.Contains(is.Body, "hive-lite:scan") {
+			filed = append(filed, is)
+		}
+	}
+	if len(filed) != 1 || filed[0].Title != "Parser panics on empty input" || !hasLabel(filed[0].Labels, "stage/010-actionable") ||
+		!strings.Contains(filed[0].Body, "**Done when:** cargo test empty") {
+		t.Fatalf("filed: %+v", filed)
+	}
+	// Due again, same finding: filed once only.
+	r.a.store.db.Exec(`UPDATE scanned SET at = 0`)
+	delete(r.fk.issues, filed[0].Number)
+	r.intake(t)
+	for _, is := range r.fk.issues {
+		if strings.Contains(is.Body, "hive-lite:scan") {
+			t.Fatalf("filed again: %+v", is)
+		}
+	}
+	// Enough actionable work: no scan.
+	r.a.store.db.Exec(`UPDATE scanned SET at = 0`)
+	for i := 0; i < 5; i++ {
+		r.fk.issues[200+i] = &Issue{Number: 200 + i, Title: fmt.Sprint("w", i), Labels: []Label{{"stage/010-actionable"}}}
+	}
+	r.intake(t)
+	if r.a.store.Scanned("o/r").Unix() != 0 {
+		t.Fatal("scanned a repo with enough work")
+	}
+}
+
+// An issue waiting on a person's decision is not asked again; once someone
+// answers (the issue changes), it is triaged again and can become actionable.
+func TestTriageRevisitsAnsweredDecision(t *testing.T) {
+	r := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"NEEDS_DECISION","question":"A or B?","rationale":"r"}`)
+	r.a.cfg.Intake.Triage = true
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"stage/045-needs-decision"}}, UpdatedAt: "t1"}
+	r.intake(t)
+	if len(r.fk.comments[8]) != 0 {
+		t.Fatalf("asked again: %+v", r.fk.comments[8])
+	}
+	r.fk.issues[8].UpdatedAt = "t2" // a person answered
+	r.a.cfg.Agents["fake"].Env["TRIAGE_JSON"] = `{"verdict":"ACTIONABLE","done_when":"B is built and tested","rationale":"answered: B"}`
+	r.intake(t)
+	ls := r.fk.issues[8].Labels
+	if !hasLabel(ls, "stage/010-actionable") || hasLabel(ls, "stage/045-needs-decision") {
+		t.Fatalf("labels: %v", ls)
 	}
 }

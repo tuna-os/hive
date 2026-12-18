@@ -300,7 +300,8 @@ type AgentState struct {
 // Agents reports every agent a role uses.
 func (r *Roles) Agents() []AgentState {
 	roles := map[string][]string{}
-	for role, names := range map[string][]string{"worker": r.cfg.Roles.Worker, "reviewer": r.cfg.Roles.Reviewer, "decider": r.cfg.Roles.Decider} {
+	for role, names := range map[string][]string{"worker": r.cfg.Roles.Worker, "reviewer": r.cfg.Roles.Reviewer, "decider": r.cfg.Roles.Decider,
+		"triager": r.cfg.Roles.Triager, "scanner": r.cfg.Roles.Scanner} {
 		for _, n := range names {
 			roles[n] = append(roles[n], role)
 		}
