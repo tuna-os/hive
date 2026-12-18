@@ -311,6 +311,13 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			return candidate{}, false
 		}
 	}
+	if b.Stage == StActionable && pr == nil && !needsHuman && b.Decisions == 0 && b.Direction == "" && b.DecideWhy == "" &&
+		g.deciderOn() && g.cfg.Intake.Decision != "" && hasLabel(is.Labels, g.cfg.Intake.Decision) {
+		// Triage said a person must decide first. The decider decides on
+		// the maintainer's behalf; only what it escalates reaches them
+		// (James, 2026-12-18).
+		b.Stage, b.DecideWhy = StNeedsHuman, triageDecision
+	}
 	if (b.Stage == StPROpen || b.Stage == StFixing || b.Stage == StMergeReady) && pr != nil && !g.running(b.ID) {
 		// The stall sweep: whatever keeps an item in a PR stage this long,
 		// it gets a ruling (or a person). Parking changes the stage, so the
@@ -584,6 +591,9 @@ func (g *Governor) park(ctx context.Context, b *Bead, is *Issue, pr *PRState, wh
 // applyDecision carries out the decider's ruling. One comment records it on
 // the issue: the maintainer reads rulings, not status updates.
 func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *Decision) error {
+	if b.DecideWhy == triageDecision && d.Decision != "ESCALATE" {
+		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
+	}
 	b.Decisions++
 	what := map[string]string{"DIRECT": "go ahead, as directed", "MERGE": "merge", "CLOSE_ISSUE": "close", "RUN": "run CI and rule on the result", "ESCALATE": "a person is needed"}[d.Decision]
 	body := fmt.Sprintf("🐝 **hive-lite ruled, on the maintainer's behalf: %s.** %s", what, d.Rationale)
@@ -752,6 +762,20 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 	if len(g.jobs) >= g.cfg.Governor.MaxParallel || g.jobs[c.bead.ID] != nil {
 		g.mu.Unlock()
 		return false
+	}
+	if c.role == "decider" {
+		// rulings rank first: a pile of them must not take every slot from
+		// fixes, reviews and merges (80 decisions fed on 2026-12-18)
+		n := 0
+		for _, j := range g.jobs {
+			if j.Role == "decider" {
+				n++
+			}
+		}
+		if n >= max(1, g.cfg.Governor.MaxParallel/2) {
+			g.mu.Unlock()
+			return false
+		}
 	}
 	j := &Job{Bead: c.bead.ID, Role: c.role, Started: time.Now()}
 	if c.fb != nil {
@@ -993,6 +1017,10 @@ func anyReported(checks []CheckRun) bool {
 	}
 	return false
 }
+
+// triageDecision is why the decider takes an issue triage left for a
+// person's decision.
+const triageDecision = "triage found that this issue needs the maintainer's decision before any work (its question is in the Discussion). Make that decision on their behalf: DIRECT the first slice, CLOSE_ISSUE if it is not wanted or already done, RUN if a CI run would settle it, ESCALATE only if it truly needs the person"
 
 // assigned: the login is among the issue's assignees.
 func assigned(is *Issue, login string) bool {

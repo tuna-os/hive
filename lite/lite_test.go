@@ -3228,3 +3228,44 @@ func TestScannerFilesPracticeOnlyWhereItFits(t *testing.T) {
 		}
 	}
 }
+
+// James, 2026-12-18: issues triage marked as needing the maintainer's
+// decision (130 open) are decided by the decider on his behalf; only what
+// it escalates reaches him. A fed issue that carries the decision label
+// goes to the decider before any worker, and its ruling takes the label off.
+func TestDecisionIssueGoesToTheDeciderFirst(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "A or B?", Body: "Which way?", Labels: []Label{{"hive/actionable"}, {"stage/045-needs-decision"}}}
+	r.tick(t)
+	p, _ := os.ReadFile(log)
+	first, _, _ := strings.Cut(string(p), "=====")
+	if !strings.Contains(first, "You decide on behalf of the maintainer") || !strings.Contains(first, "triage") {
+		t.Fatalf("the first run was not the decider's:\n%.400s", first)
+	}
+	b := r.bead(t, 7)
+	if b.Decisions != 1 || b.Direction == "" || hasLabel(r.fk.issues[7].Labels, "stage/045-needs-decision") {
+		t.Fatalf("not ruled, or the label stayed: %+v %v", b, r.fk.issues[7].Labels)
+	}
+	r.tick(t) // the worker, under the ruling
+	if r.fk.onlyPR() == nil {
+		t.Fatalf("no PR after the ruling: %+v", r.bead(t, 7))
+	}
+}
+
+// 80 open decisions were fed at once on 2026-12-18. Rulings rank first, so
+// they would take every slot and stall fixes, reviews and merges. Deciders
+// get at most half of a spoke's slots (at least one).
+func TestDecidersTakeAtMostHalfTheSlots(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.a.cfg.Governor.MaxParallel = 4
+	g := r.a.gov
+	g.mu.Lock()
+	g.jobs["a"] = &Job{Bead: "a", Role: "decider"}
+	g.jobs["b"] = &Job{Bead: "b", Role: "decider"}
+	g.mu.Unlock()
+	b := &Bead{ID: "o/r#9", Repo: "o/r", Issue: 9}
+	if g.dispatch(context.Background(), candidate{bead: b, issue: &Issue{Number: 9}, role: "decider"}) {
+		t.Fatal("a third decider took a slot from delivery")
+	}
+}
