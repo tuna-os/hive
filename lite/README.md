@@ -78,6 +78,15 @@ hive-lite hold|release o/r#N   # the hold label
 hive-lite audit --tail 50
 ```
 
+**Pipeline chart.** The status page (`listen`, at `/`) and `hive-lite status`
+show a pyramid of beads per stage, in pipeline order. The left bar counts beads
+that entered the stage under 6 hours ago (moving); the right bar counts beads
+that have been there 6 hours or more (stuck), with the longest wait. A clog
+shows up as a long right-hand bar. Hover a row on the page to see the stuck
+beads. `/api/status` carries the same data as `pipeline` and `done_24h`. The
+time in a stage comes from `stage_since`, which changes only when the stage
+does, so retries and backoffs in one stage still count as stuck.
+
 ## Measured (karnataka, 2026-12-16)
 
 | Spec target | Bound | Measured |

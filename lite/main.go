@@ -170,6 +170,76 @@ type statusView struct {
 	Beads      []*Bead           `json:"beads"`
 	Runs       []Run             `json:"runs"`
 	API        APIStats          `json:"github_api"`
+	Pipeline   []StageCount      `json:"pipeline"`
+	DoneToday  map[string]int    `json:"done_24h"` // beads that reached merged / closed in the last 24 h
+}
+
+// stageLabels name the pipeline stages for people.
+var stageLabels = map[string]string{
+	StActionable: "queued", StClaimed: "worker running", StPROpen: "PR open, in review",
+	StFixing: "fixing", StMergeReady: "merge queue", StNeedsHuman: "needs a person",
+}
+
+// pipeRow is one row of the pipeline chart, ready to draw.
+type pipeRow struct {
+	Label         string
+	Moving, Stuck int
+	MovPct        float64 // bar width: 75% of the cell for the widest bar
+	StuckPct      float64
+	Oldest        string // how long the longest-waiting bead has been in the stage
+	Tip           string
+}
+
+func pipeRows(p []StageCount) []pipeRow {
+	most := 1
+	for _, c := range p {
+		most = max(most, c.Moving, c.Stuck)
+	}
+	rows := make([]pipeRow, 0, len(p))
+	for _, c := range p {
+		r := pipeRow{Label: stageLabels[c.Stage], Moving: c.Moving, Stuck: c.Stuck,
+			MovPct: 75 * float64(c.Moving) / float64(most), StuckPct: 75 * float64(c.Stuck) / float64(most)} // 75: room for the count and the wait
+		if c.Oldest != 0 {
+			r.Oldest = waited(time.Since(time.Unix(c.Oldest, 0)))
+		}
+		r.Tip = fmt.Sprintf("%s: %d moving, %d stuck", r.Label, c.Moving, c.Stuck)
+		if r.Oldest != "" {
+			r.Tip += "; longest wait " + r.Oldest
+		}
+		if len(c.Beads) > 0 {
+			r.Tip += "\nstuck: " + strings.Join(c.Beads, ", ")
+			if c.Stuck > len(c.Beads) {
+				r.Tip += fmt.Sprintf(" and %d more", c.Stuck-len(c.Beads))
+			}
+		}
+		rows = append(rows, r)
+	}
+	return rows
+}
+
+// printPipeline draws the pipeline as a text pyramid: moving to the left of
+// the stage name, stuck to the right, so a clog shows as a long right bar.
+func printPipeline(p []StageCount, done map[string]int) {
+	if len(p) == 0 {
+		return
+	}
+	const w = 20
+	bar := func(pct float64) string {
+		n := int(pct*w/100 + 0.5)
+		if pct > 0 && n == 0 {
+			n = 1
+		}
+		return strings.Repeat("█", n)
+	}
+	fmt.Printf("\n%-10s%24s  %-18s  %s\n", "pipeline", "moving (<6h)", "stage", "stuck (≥6h)")
+	for _, r := range pipeRows(p) {
+		oldest := ""
+		if r.Stuck > 0 {
+			oldest = "  longest " + r.Oldest
+		}
+		fmt.Printf("          %*s %3d  %-18s  %-3d %s%s\n", w, bar(r.MovPct), r.Moving, r.Label, r.Stuck, bar(r.StuckPct), oldest)
+	}
+	fmt.Printf("          last 24 h: %d merged, %d closed\n", done[StMerged], done[StClosed])
 }
 
 func (a *app) status() statusView {
@@ -177,6 +247,7 @@ func (a *app) status() statusView {
 	v.SpendToday, _ = a.store.SpendSince(startOfDayUTC(time.Now()))
 	v.Beads, _ = a.store.Beads("stage != ? OR updated_at > ?", StMerged, time.Now().Add(-48*time.Hour).Unix())
 	v.Runs, _ = a.store.Runs(20)
+	v.Pipeline, v.DoneToday, _ = a.store.Pipeline(time.Now(), time.Now().Add(-24*time.Hour))
 	if a.gov != nil {
 		a.gov.mu.Lock()
 		v.LastTick, v.TickMS, v.TickErr = a.gov.lastTick, a.gov.tickDur.Milliseconds(), a.gov.tickErr
@@ -239,6 +310,7 @@ func printStatus(v statusView) {
 	if len(v.Cooling) > 0 {
 		fmt.Println("cooling:", strings.Join(v.Cooling, ", "))
 	}
+	printPipeline(v.Pipeline, v.DoneToday)
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "\nBEAD\tSTAGE\tPR\tRETRIES\tVERDICT\tLEASE\tLAST ERROR")
 	for _, b := range v.Beads {
@@ -353,15 +425,27 @@ func (a *app) webhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
-var page = template.Must(template.New("p").Funcs(template.FuncMap{"ago": ago, "pr": prNum, "unix": func(t int64) string { return ago(time.Unix(t, 0)) }}).Parse(`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="10">
+var page = template.Must(template.New("p").Funcs(template.FuncMap{"ago": ago, "pr": prNum, "unix": func(t int64) string { return ago(time.Unix(t, 0)) }, "pipe": pipeRows}).Parse(`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="10">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>hive-lite</title>
 <style>:root{color-scheme:light dark;font:14px/1.45 system-ui,sans-serif}body{max-width:1000px;margin:2rem auto;padding:0 1rem}
 h1{font-size:1.3rem}h2{font-size:1rem;margin-top:1.6rem}table{border-collapse:collapse;width:100%}
-td,th{text-align:left;padding:.3rem .5rem;border-bottom:1px solid #8884;vertical-align:top}.m{opacity:.65}.bad{color:#cf222e}code{font-size:.92em}</style></head><body>
+td,th{text-align:left;padding:.3rem .5rem;border-bottom:1px solid #8884;vertical-align:top}.m{opacity:.65}.bad{color:#cf222e}code{font-size:.92em}
+.pyr{--moving:#257de0;--stuck:#f47230;table-layout:fixed}.pyr td,.pyr th{border:0;padding:3px 0;vertical-align:middle}
+.pyr th{font-weight:500;font-size:.85rem}.pyr .l{text-align:right}.pyr .c{text-align:center;width:11rem;padding:3px .6rem}
+.pyr .cell{display:flex;align-items:center;gap:.4rem}.pyr .l .cell{flex-direction:row-reverse}
+.pyr .bar{height:14px;min-width:0}.pyr .mv{background:var(--moving);border-radius:4px 0 0 4px}.pyr .st{background:var(--stuck);border-radius:0 4px 4px 0}
+.pyr .n{font-variant-numeric:tabular-nums;font-size:.85rem;min-width:1.5em}.pyr .cell span{white-space:nowrap}.pyr .key{display:inline-block;width:.8em;height:.8em;border-radius:2px;vertical-align:-1px;margin:0 .3em}
+.pyr tr:hover td{background:#8881}
+@media (prefers-color-scheme:dark){.pyr{--moving:#338ced;--stuck:#e76624}}</style></head><body>
 <h1>🐝 hive-lite <span class="m">· {{.Mode}} · {{.Engine}}</span></h1>
 <p class="m">last tick {{ago .LastTick}} ({{.TickMS}} ms) · spend today ${{printf "%.2f" .SpendToday}}{{if .Budget}} / ${{printf "%.2f" .Budget}}{{end}}
 {{range $r,$l := .Load}} · <code>{{$r}}</code> {{$l}}{{end}}{{range .Cooling}} · <span class="bad">{{.}} cooling</span>{{end}}</p>
 {{if .TickErr}}<p class="bad">{{.TickErr}}</p>{{end}}
+<h2>Pipeline</h2>{{with pipe .Pipeline}}<table class="pyr" aria-label="Beads per stage: moving (in the stage under 6 hours) and stuck (6 hours or more)">
+<tr><th class="l">moving, under 6 h<span class="key" style="background:var(--moving)"></span></th><th class="c">stage</th><th><span class="key" style="background:var(--stuck)"></span>stuck, 6 h or more</th></tr>
+{{range .}}<tr title="{{.Tip}}"><td class="l"><div class="cell"><div class="bar mv" style="width:{{printf "%.1f" .MovPct}}%"></div><span class="n">{{.Moving}}</span></div></td>
+<td class="c">{{.Label}}</td><td><div class="cell"><div class="bar st" style="width:{{printf "%.1f" .StuckPct}}%"></div><span class="n">{{.Stuck}}</span>{{if .Stuck}}<span class="m">longest {{.Oldest}}</span>{{end}}</div></td></tr>{{end}}
+</table>{{end}}<p class="m">last 24 h: {{index .DoneToday "060-merged"}} merged · {{index .DoneToday "070-closed"}} closed · hover a row for the stuck items</p>
 <h2>Running</h2>{{if .Jobs}}<table>{{range .Jobs}}<tr><td>{{.Bead}}</td><td>{{.Role}} {{.Why}}</td><td>{{ago .Started}}</td></tr>{{end}}</table>{{else}}<p class="m">idle</p>{{end}}
 <h2>Beads</h2>{{if .Beads}}<table><tr><th>bead</th><th>stage</th><th>PR</th><th>retries</th><th>verdict</th><th>last error</th></tr>
 {{range .Beads}}<tr><td>{{.ID}} <span class="m">{{.Title}}</span></td><td>{{.Stage}}</td><td>{{pr .PR}}</td><td>{{.Retries}}</td><td>{{.Verdict}}</td><td class="m">{{.LastError}}</td></tr>{{end}}</table>{{else}}<p class="m">none</p>{{end}}
@@ -444,4 +528,17 @@ func cmdInit(dir string) error {
 		fmt.Println("wrote", p)
 	}
 	return nil
+}
+
+// waited is a wait as people say it: 45m, 22h, 2d 3h.
+func waited(d time.Duration) string {
+	switch {
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		days := int(d.Hours()) / 24
+		return fmt.Sprintf("%dd %dh", days, int(d.Hours())-24*days)
+	}
 }

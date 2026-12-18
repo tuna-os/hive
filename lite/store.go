@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS beads (
     decide_why TEXT NOT NULL DEFAULT '',        -- non-empty: a decision is wanted
     decisions INTEGER NOT NULL DEFAULT 0,       -- rulings made (capped)
     direction TEXT NOT NULL DEFAULT '',         -- the latest ruling, binding on the worker
-    direction_pending INTEGER NOT NULL DEFAULT 0 -- an open PR still has to act on it
+    direction_pending INTEGER NOT NULL DEFAULT 0, -- an open PR still has to act on it
+    stage_since INTEGER NOT NULL DEFAULT 0          -- when the bead entered its stage
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -133,6 +134,10 @@ func openStore(path string) (*Store, error) {
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
+	// beads from before stage_since: the last update is the best guess
+	if _, err := db.Exec(`UPDATE beads SET stage_since = updated_at WHERE stage_since = 0`); err != nil {
+		return nil, fmt.Errorf("store: backfill stage_since: %w", err)
+	}
 	return &Store{db}, nil
 }
 
@@ -145,7 +150,7 @@ func migrate(db *sql.DB) error {
 	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='beads'`).Scan(&ddl); err != nil {
 		return err
 	}
-	if strings.Contains(ddl, "direction_pending") && strings.Contains(ddl, "'decider'") {
+	if strings.Contains(ddl, "stage_since") && strings.Contains(ddl, "'decider'") {
 		return nil
 	}
 	if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
@@ -270,9 +275,10 @@ func (s *Store) Ensure(repo string, issue int, title, ref string) (*Bead, error)
 	if ref == "" {
 		ref = id
 	}
-	_, err := s.db.Exec(`INSERT INTO beads (id, external_ref, title, stage, updated_at, repo, issue)
-		VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title`,
-		id, ref, title, StActionable, time.Now().Unix(), repo, issue)
+	now := time.Now().Unix()
+	_, err := s.db.Exec(`INSERT INTO beads (id, external_ref, title, stage, updated_at, repo, issue, stage_since)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title`,
+		id, ref, title, StActionable, now, repo, issue, now)
 	if err != nil {
 		return nil, err
 	}
@@ -286,10 +292,11 @@ func (s *Store) Save(b *Bead) error {
 	if b.OwnerRole != "" {
 		role = b.OwnerRole
 	}
-	_, err := s.db.Exec(`UPDATE beads SET title=?, stage=?, owner_role=?, lease_expires_at=?, pr_number=?, retries=?, updated_at=?,
+	// stage_since moves only when the stage changes (SET reads the old row)
+	_, err := s.db.Exec(`UPDATE beads SET stage_since = CASE WHEN stage != ? THEN ? ELSE stage_since END, title=?, stage=?, owner_role=?, lease_expires_at=?, pr_number=?, retries=?, updated_at=?,
 		head_sha=?, review_sha=?, verdict=?, verdict_body=?, ci_handled_sha=?, human_review_id=?, author_agent=?, backoff_until=?,
 		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=? WHERE id=?`,
-		b.Title, b.Stage, role, nullZero(b.Lease), nullZero(int64(b.PR)), b.Retries, b.Updated,
+		b.Stage, b.Updated, b.Title, b.Stage, role, nullZero(b.Lease), nullZero(int64(b.PR)), b.Retries, b.Updated,
 		b.HeadSHA, b.ReviewSHA, b.Verdict, b.VerdictBody, b.CIHandledSHA, b.HumanReviewID, b.AuthorAgent, b.BackoffUntil,
 		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.ID)
 	return err
@@ -394,4 +401,64 @@ func (s *Store) AuditTail(n int) ([]AuditRow, error) {
 func startOfDayUTC(t time.Time) time.Time {
 	y, m, d := t.UTC().Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+// StageCount is one row of the pipeline chart: how many beads sit in a stage,
+// split by how long they have been there.
+type StageCount struct {
+	Stage  string   `json:"stage"`
+	Moving int      `json:"moving"` // entered the stage less than staleAfter ago
+	Stuck  int      `json:"stuck"`  // in the stage for staleAfter or longer
+	Oldest int64    `json:"oldest"` // unix time the longest-waiting bead entered it
+	Beads  []string `json:"stuck_beads,omitempty"`
+}
+
+// staleAfter is when a bead counts as stuck in a stage.
+const staleAfter = 6 * time.Hour
+
+// activeStages are the stages work moves through, in pipeline order. The
+// terminal ones (merged, closed) are reported as counts over the last day.
+var activeStages = []string{StActionable, StClaimed, StPROpen, StFixing, StMergeReady, StNeedsHuman}
+
+// Pipeline counts beads per active stage, and the beads that reached a
+// terminal stage since doneSince.
+func (s *Store) Pipeline(now time.Time, doneSince time.Time) ([]StageCount, map[string]int, error) {
+	rows, err := s.db.Query(`SELECT id, stage, stage_since FROM beads ORDER BY stage_since`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	by := map[string]*StageCount{}
+	out := make([]StageCount, len(activeStages))
+	for i, st := range activeStages {
+		out[i].Stage = st
+		by[st] = &out[i]
+	}
+	done := map[string]int{}
+	for rows.Next() {
+		var id, stage string
+		var since int64
+		if err := rows.Scan(&id, &stage, &since); err != nil {
+			return nil, nil, err
+		}
+		c, ok := by[stage]
+		if !ok {
+			if since >= doneSince.Unix() {
+				done[stage]++
+			}
+			continue
+		}
+		if c.Oldest == 0 || since < c.Oldest {
+			c.Oldest = since
+		}
+		if now.Sub(time.Unix(since, 0)) >= staleAfter {
+			c.Stuck++
+			if len(c.Beads) < 8 {
+				c.Beads = append(c.Beads, id)
+			}
+		} else {
+			c.Moving++
+		}
+	}
+	return out, done, rows.Err()
 }

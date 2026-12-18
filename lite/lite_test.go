@@ -1644,3 +1644,84 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		}
 	}
 }
+
+// The pipeline chart counts beads per stage, split by how long each has been
+// in its stage. stage_since moves only when the stage changes, so a bead that
+// keeps retrying in one stage still shows as stuck.
+func TestPipelineCountsTimeInStage(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	st := r.a.store
+	mk := func(n int, stage string) *Bead {
+		b, err := st.Ensure("o/r", n, "t", fmt.Sprintf("o/r#%d", n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Stage = stage
+		if err := st.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	old := mk(1, StPROpen)
+	mk(2, StPROpen)
+	mk(3, StActionable)
+	mk(4, StMerged)
+	// bead 1 entered "PR open" 7 hours ago, then kept being saved there
+	if _, err := st.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-7*time.Hour).Unix(), old.ID); err != nil {
+		t.Fatal(err)
+	}
+	old, _ = st.Bead(old.ID)
+	old.Retries++
+	if err := st.Save(old); err != nil {
+		t.Fatal(err)
+	}
+	p, done, err := st.Pipeline(time.Now(), time.Now().Add(-24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]StageCount{}
+	for _, c := range p {
+		got[c.Stage] = c
+	}
+	if c := got[StPROpen]; c.Stuck != 1 || c.Moving != 1 || len(c.Beads) != 1 || c.Beads[0] != old.ID {
+		t.Errorf("PR open: %+v (a save in the same stage must not reset the clock)", c)
+	}
+	if c := got[StActionable]; c.Moving != 1 || c.Stuck != 0 {
+		t.Errorf("queued: %+v", c)
+	}
+	if done[StMerged] != 1 {
+		t.Errorf("done: %v", done)
+	}
+	// a stage change restarts the clock
+	old.Stage = StFixing
+	if err := st.Save(old); err != nil {
+		t.Fatal(err)
+	}
+	p, _, _ = st.Pipeline(time.Now(), time.Now().Add(-24*time.Hour))
+	for _, c := range p {
+		if c.Stage == StFixing && (c.Moving != 1 || c.Stuck != 0) {
+			t.Errorf("fixing after a stage change: %+v", c)
+		}
+	}
+	// the page and the JSON both carry it
+	srv := httptest.NewServer(r.a.routes())
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for _, want := range []string{"<h2>Pipeline</h2>", "PR open, in review", "stuck, 6 h or more", "1 merged"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("page lacks %q", want)
+		}
+	}
+	resp, _ = http.Get(srv.URL + "/api/status")
+	var v statusView
+	_ = json.NewDecoder(resp.Body).Decode(&v)
+	resp.Body.Close()
+	if len(v.Pipeline) != len(activeStages) {
+		t.Errorf("api pipeline: %+v", v.Pipeline)
+	}
+}
