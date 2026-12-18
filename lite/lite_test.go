@@ -2456,3 +2456,58 @@ func TestLongestWaitingGoesFirst(t *testing.T) {
 		t.Fatalf("order %v, want fix,old,new", got)
 	}
 }
+
+// A queued bead whose issue was closed or lost its actionable label leaves
+// the queue; one a person labelled needs-human is parked, not queued. Both
+// used to count against max_queued forever: tuna-desktop held 13 queued
+// beads (3 of them closed issues) against a cap of 7 and admitted nothing.
+func TestGoneOrParkedIssuesLeaveTheQueue(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Governor.MaxQueued = 2
+	ctx := context.Background()
+	for n := 1; n <= 2; n++ {
+		r.fk.issues[n] = &Issue{Number: n, Title: fmt.Sprint("i", n), Labels: []Label{{"hive/actionable"}}}
+	}
+	if _, err := r.a.gov.reconcile(ctx, "o/r"); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.closed[1] = "completed" // closed by someone else
+	r.fk.issues[2].Labels = append(r.fk.issues[2].Labels, Label{r.a.cfg.Labels.NeedsHuman})
+	r.fk.issues[3] = &Issue{Number: 3, Title: "i3", Labels: []Label{{"hive/actionable"}}}
+	r.fk.issues[4] = &Issue{Number: 4, Title: "i4", Labels: []Label{{"hive/actionable"}}}
+	if _, err := r.a.gov.reconcile(ctx, "o/r"); err != nil {
+		t.Fatal(err)
+	}
+	if b := r.bead(t, 1); b.Stage != StClosed {
+		t.Errorf("closed issue's bead: stage %s", b.Stage)
+	}
+	if b := r.bead(t, 2); b.Stage != StNeedsHuman || !b.Escalated {
+		t.Errorf("needs-human issue's bead: stage %s escalated %v", b.Stage, b.Escalated)
+	}
+	for _, n := range []int{3, 4} {
+		if b, _ := r.a.store.Bead(beadID("o/r", n)); b == nil {
+			t.Errorf("issue %d not admitted", n)
+		}
+	}
+}
+
+// An issue hive-lite closed that a person reopened (and that still carries
+// the actionable label) is worked again: the audit reopened
+// gtk-office-suite#1553 and tuna-desktop#1699, and both sat closed in the
+// store.
+func TestReopenedIssueStartsAgain(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	b, _ := r.a.store.Ensure("o/r", 5, "x", "u")
+	b.Stage, b.Decisions = StClosed, 2
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-time.Hour).Unix(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.issues[5] = &Issue{Number: 5, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	if len(r.fk.prs) != 1 {
+		t.Fatalf("reopened issue not worked: %d PRs, bead %+v", len(r.fk.prs), r.bead(t, 5))
+	}
+}

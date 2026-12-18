@@ -172,11 +172,36 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	// started. The rest stay labelled on the forge and wait outside the
 	// pipeline, so a backlog cannot pile up behind a repo whose PR slots are
 	// full (tunaOS, capped at 3 PRs, once held 10 queued beads).
-	queued, err := g.store.Beads("repo = ? AND stage = ? AND pr_number IS NULL", repo, StActionable)
+	queued, err := g.store.Beads("repo = ? AND stage IN (?, ?) AND pr_number IS NULL", repo, StActionable, StClaimed)
 	if err != nil {
 		return nil, err
 	}
-	room := g.cfg.queueCap(repo) - len(queued)
+	room := g.cfg.queueCap(repo)
+	listed := map[int]*Issue{}
+	for i := range issues {
+		listed[issues[i].Number] = &issues[i]
+	}
+	for _, b := range queued {
+		if g.running(b.ID) {
+			room--
+			continue
+		}
+		is := listed[b.Issue]
+		switch {
+		case is == nil && len(issues) < 100: // closed or unlabelled (the list is one page)
+			b.Stage, b.LastError = StClosed, "the issue is closed or no longer labelled actionable"
+		case is != nil && hasLabel(is.Labels, g.cfg.Labels.NeedsHuman):
+			// a person parked it: it waits on them, not in the queue
+			b.Stage, b.Escalated = StNeedsHuman, true
+		default:
+			room--
+			continue
+		}
+		log.Printf("%s: leaves the queue: %s", b.ID, b.Stage)
+		if err := g.store.Save(b); err != nil {
+			return nil, err
+		}
+	}
 	waiting := 0
 
 	var out []candidate
@@ -296,6 +321,13 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if pr != nil {
 			b.Stage = StPROpen
 		}
+	}
+	if b.Stage == StClosed && !needsHuman && pr == nil && g.store.InStageFor(b.ID) > reopenGrace {
+		// closed, then reopened with the actionable label still on: more
+		// to do, so start again. The grace keeps an issue list read just
+		// before our own close from restarting it.
+		log.Printf("%s: reopened: starting again", b.ID)
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable}
 	}
 	if b.Stage == StMerged && !needsHuman && b.PR != 0 {
 		// The PR merged but the issue is still open (a partial PR, or one
@@ -850,6 +882,9 @@ func anyReported(checks []CheckRun) bool {
 	}
 	return false
 }
+
+// reopenGrace: how old a close must be before a reopened issue restarts.
+const reopenGrace = 10 * time.Minute
 
 // rank orders a tick's candidates: feedback on open PRs first, since it
 // unblocks work already in review; within a kind, whoever has waited

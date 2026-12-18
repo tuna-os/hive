@@ -281,6 +281,15 @@ func (s *Store) Bead(id string) (*Bead, error) {
 	return b, err
 }
 
+// InStageFor is how long a bead has been in its current stage.
+func (s *Store) InStageFor(id string) time.Duration {
+	var at int64
+	if err := s.db.QueryRow(`SELECT stage_since FROM beads WHERE id = ?`, id).Scan(&at); err != nil || at == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(at, 0))
+}
+
 // StageSince maps each bead to when it entered its current stage.
 func (s *Store) StageSince() (map[string]int64, error) {
 	rows, err := s.db.Query(`SELECT id, stage_since FROM beads`)
