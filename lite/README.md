@@ -4,13 +4,82 @@ A small, deterministic AI software factory: the Hive pattern ("code decides,
 agents work") as one Go binary. It follows the *Hive-Lite: Bare-Minimum
 Implementation Specification*; where it deviates, the reason is below.
 
+## How it works
+
+Code moves every item through fixed stages, and agents do the work inside each stage. When an
+item stalls, it gets a ruling, never a silent wait. Square boxes are hive-lite's deterministic
+code; rounded boxes are LLM agents, each run in a sandbox with no forge access.
+
+```mermaid
+flowchart TD
+    subgraph intake [Intake: the top of the funnel]
+        SCAN(["scanner agent<br/>finds work in a repo"]) --> NEW[new issue]
+        TRIAGE(["triager agent"]) -->|ACTIONABLE| LBL[label hive-lite/actionable]
+        NEW --> TRIAGE
+    end
+    LBL --> A["010 actionable<br/>admission: per-repo PR and queue caps"]
+    A --> C[020 claimed]
+    C --> W(["worker agent<br/>edits a fresh worktree"])
+    W -->|daemon commits, pushes, opens the PR| P["030 PR open<br/>forge CI runs"]
+    P -->|CI red, conflict or REQUEST_CHANGES| F[040 fixing]
+    F --> W
+    P -->|CI green| R(["reviewer agent<br/>independent: not the author's agent"])
+    R -->|REQUEST_CHANGES| F
+    R -->|APPROVE on the head sha| M["050 merge-ready<br/>merge gate: green CI + approval, sha-pinned"]
+    M --> D[060 merged]
+    D -->|"partial PR: Refs, next part"| A
+    D -->|"PR closes the issue"| X[070 closed]
+
+    W -. made no change / tries used .-> DEC
+    F -. rounds did not converge .-> DEC
+    P -. stall sweep: over 6 h in a PR stage .-> DEC
+    DEC(["decider agent<br/>rules on the maintainer's behalf<br/>evidence checked by code"])
+    DEC -->|DIRECT: binding direction| A
+    DEC -->|MERGE| M
+    DEC -->|CLOSE_ISSUE| X
+    DEC -->|RUN: a CI run nobody else can start| RUN["RUN<br/>dispatch with publish=false,<br/>or wait for the next run"]
+    RUN -->|conclusion, jobs, log tails, artifacts| DEC
+    DEC -->|ESCALATE, or rulings used up| H["045 needs-human<br/>remove the label to retry"]
+    H --> A
 ```
-issue labelled hive/actionable
-  → governor claims it (SQLite)            010 → 020
+
+Agents per role, as configured on karnataka. Each role tries the least recently used agent first
+and skips any that is resting: a usage limit rests an agent until the reset time its CLI reports.
+
+| Role | Agents | Sees | Answers |
+|---|---|---|---|
+| worker | claude, claude-b, agy, kiro-sonnet, kiro-ergo, muse-spark, agy-gemini; fallback muse-ember, opencode | issue, discussion, ruling, CI logs or review | a summary; the daemon commits |
+| reviewer | the same, never the PR's author | diff, issue, checks that have not passed | APPROVE or REQUEST_CHANGES |
+| decider | opus, opus-b, agy-opus, kiro-opus | issue, discussion, PR, checks, why it is stuck | DIRECT, MERGE, CLOSE_ISSUE, RUN or ESCALATE, with evidence |
+| triager / scanner | the decider's / the reviewer's agents | an issue, or a repo | a verdict, or findings |
+| plumber | the workers, then a reviewer | the last 6 h of clogs | a fix to hive-lite itself |
+
+The plumber keeps the pipeline itself healthy: it fixes the *cause* of a clog in hive-lite's own
+code, so the next item does not hit it.
+
+```mermaid
+flowchart LR
+    LOGS[spoke logs and databases] --> DIG["digest: recurring clogs,<br/>stuck and parked items"]
+    DIG --> PL(["plumber agent<br/>fixes hive-lite's source<br/>with a regression test"])
+    PL --> G["gate, in a no-network container:<br/>inside lite/, at most 400 lines,<br/>new test red without the fix,<br/>race suite green"]
+    G -->|passes| RV(["independent reviewer"])
+    G -->|fails| DROP[dropped, logged]
+    RV -->|APPROVE| PR[PR into feat/hive-lite]
+    PR -->|guardrail file touched| PERSON[a person merges]
+    PR -->|otherwise| MERGE[the App merges]
+    MERGE --> DEP["deployer timer: build, restart,<br/>roll back if a spoke fails"]
+    DEP --> LOGS
+```
+
+The stages as text:
+
+```
+issue labelled hive-lite/actionable
+  → governor claims it (SQLite)                          010 → 020
   → worker runs in a sandbox, daemon pushes + opens PR   → 030
   → forge CI runs
   → independent reviewer runs on the head  (verdict in SQLite)
-  → CI red / REQUEST_CHANGES → worker fix round          → 040 (max_retries → 045 needs-human)
+  → CI red / REQUEST_CHANGES → worker fix round          → 040 (stuck → decider → 045 needs-human)
   → CI green + APPROVE + not draft + no hold             → 050
   → merge gate: one merge per repo per tick              → 060
 ```
