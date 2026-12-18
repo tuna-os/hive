@@ -281,6 +281,25 @@ func (s *Store) Bead(id string) (*Bead, error) {
 	return b, err
 }
 
+// StageSince maps each bead to when it entered its current stage.
+func (s *Store) StageSince() (map[string]int64, error) {
+	rows, err := s.db.Query(`SELECT id, stage_since FROM beads`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var at int64
+		if err := rows.Scan(&id, &at); err != nil {
+			return nil, err
+		}
+		out[id] = at
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) Beads(where string, args ...any) ([]*Bead, error) {
 	q := `SELECT ` + beadCols + ` FROM beads`
 	if where != "" {

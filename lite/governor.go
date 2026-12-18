@@ -109,9 +109,8 @@ func (g *Governor) Tick(ctx context.Context) {
 	if quota {
 		errs = append([]string{"github quota exhausted (shared App installation); waiting for reset"}, errs...)
 	}
-	// Feedback on open PRs first: it unblocks work already in review.
-	order := map[string]int{"decider": 0, "fix": 1, "reviewer": 2, "worker": 3}
-	sortStable(cands, func(a, b candidate) bool { return order[a.kind()] < order[b.kind()] })
+	since, _ := g.store.StageSince()
+	rank(cands, since)
 	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
 	overBudget := g.cfg.Governor.BudgetUSDDaily > 0 && spent >= g.cfg.Governor.BudgetUSDDaily
 	dispatched := 0
@@ -850,4 +849,18 @@ func anyReported(checks []CheckRun) bool {
 		}
 	}
 	return false
+}
+
+// rank orders a tick's candidates: feedback on open PRs first, since it
+// unblocks work already in review; within a kind, whoever has waited
+// longest in its stage, so no repo or old issue starves when slots are
+// short.
+func rank(cands []candidate, since map[string]int64) {
+	order := map[string]int{"decider": 0, "fix": 1, "reviewer": 2, "worker": 3}
+	sortStable(cands, func(a, b candidate) bool {
+		if ka, kb := order[a.kind()], order[b.kind()]; ka != kb {
+			return ka < kb
+		}
+		return since[a.bead.ID] < since[b.bead.ID]
+	})
 }

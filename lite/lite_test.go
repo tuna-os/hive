@@ -2434,3 +2434,25 @@ func TestPerRepoOpenPRCap(t *testing.T) {
 		t.Fatalf("per-repo cap ignored: %d PRs, load %s", len(r.fk.prs), r.a.gov.load["o/r"])
 	}
 }
+
+// With more candidates than slots, the one that has waited longest in its
+// stage goes first. Before, repo order and the forge's newest-first issue
+// order decided, and tuna-desktop#1631, #1601 and #1038 sat queued 32 h
+// while newer issues ran. Kind still comes first: rulings, fixes, reviews,
+// then new work.
+func TestLongestWaitingGoesFirst(t *testing.T) {
+	b := func(id string) *Bead { return &Bead{ID: id} }
+	cands := []candidate{
+		{bead: b("new"), role: "worker"},
+		{bead: b("old"), role: "worker"},
+		{bead: b("fix"), role: "worker", fb: &Feedback{Why: "ci"}},
+	}
+	rank(cands, map[string]int64{"new": 200, "old": 100, "fix": 300})
+	var got []string
+	for _, c := range cands {
+		got = append(got, c.bead.ID)
+	}
+	if strings.Join(got, ",") != "fix,old,new" {
+		t.Fatalf("order %v, want fix,old,new", got)
+	}
+}
