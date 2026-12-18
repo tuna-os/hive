@@ -53,7 +53,7 @@ const (
 	intakeIssue = 0
 )
 
-var trackerTitleRE = regexp.MustCompile(`(?i)\[epic\]|\[owner\]|\bmeta:|\btracker\b|\btracking\b|\bumbrella\b|\broadmap\b`)
+var trackerTitleRE = regexp.MustCompile(`(?i)\[epic\]|\[owner\]|\bmeta:|\btracker\b|\btracking\b|\bumbrella\b|\broadmap\b|^dependency dashboard$`)
 
 func newIntake(cfg *Config, store *Store, forge *Forge, roles *Roles) *Intake {
 	return &Intake{cfg: cfg, store: store, forge: forge, roles: roles, running: map[string]bool{}, lists: map[string]issueList{}}
