@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -342,4 +344,67 @@ func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
 	if _, _, _, adopted, _ := cr.a.store.ContribPR("o/r#7"); !adopted {
 		t.Fatal("not marked adopted")
 	}
+}
+
+// The real thing: the full hive's contributor relay (bin/contributor-relay.js,
+// as shipped in ghcr.io/hivecommons/hive-contributor) against hive-lite. Set
+// HIVE_LITE_RELAY_JS to the relay and NODE_PATH to its node_modules (it needs
+// "ws"); skipped otherwise. A stub agent CLI stands in for the model.
+func TestContributeRealRelay(t *testing.T) {
+	js := os.Getenv("HIVE_LITE_RELAY_JS")
+	node, err := exec.LookPath("node")
+	if js == "" || err != nil {
+		t.Skip("set HIVE_LITE_RELAY_JS (and NODE_PATH) and have node on PATH to run the real relay")
+	}
+	cr := newContribRig(t)
+	cr.contributor(t, "relayuser", "contributor", "tok-relay")
+	cr.ready(t, 7)
+	home, stub := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(stub, "claude"), []byte("#!/bin/sh\necho 'no change needed'\nexit 0\n"), 0o755)
+	hub := strings.TrimSuffix(cr.url, "/api/contribute/ws") + "/contribute"
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, js)
+	cmd.Env = append(os.Environ(), "HIVE_HUB="+hub, "HIVE_REGISTRATION_TOKEN=tok-relay", "AGENT_BACKEND=claude",
+		"AGENT_MODEL=claude-sonnet-5-5", "AGENT_REASONING_EFFORT=high", "CONTRIBUTOR_MODE=headless", "HOME="+home,
+		"PATH="+stub+":"+os.Getenv("PATH"), "HIVE_CONTRIBUTOR_QUOTA_GUARD=off", "HIVE_CONTRIBUTOR_USERNAME=relayuser")
+	out := &lockedBuf{}
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	var state string
+	for time.Now().Before(time.Now().Add(80*time.Second)) && ctx.Err() == nil {
+		_ = cr.a.store.db.QueryRow(`SELECT state FROM contrib_tasks WHERE contributor = 'c_relayuser' ORDER BY assigned_at DESC LIMIT 1`).Scan(&state)
+		if state != "" && state != "leased" {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if state == "" || state == "leased" {
+		t.Fatalf("the relay did not take and finish a task (state %q):\n%s", state, out.String())
+	}
+	if !strings.Contains(out.String(), "Authenticated with") || !strings.Contains(out.String(), "Task assigned") {
+		t.Fatalf("relay log lacks the handshake or the assignment:\n%s", out.String())
+	}
+	t.Logf("real relay: task ended %q", state)
+}
+
+// lockedBuf collects a child's output while the test reads it.
+type lockedBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }

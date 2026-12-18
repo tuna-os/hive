@@ -77,6 +77,17 @@ scan_hours = 24
 - `hive-lite status` shows the 24-hour counts.
 - Babysit: spot-check ACTIONABLE and CLOSE verdicts and scan findings. A wrong verdict is fixed by relabelling and commenting; fix its cause in the prompt or code.
 
+## Contributors (opt-in, built 2026-12-18; not yet turned on)
+
+The `contribute` module serves the full hive's contributor relays; README "Contributors (opt-in)"
+has the details. James's decisions are in the operator's memory (hive-lite-contribute). To turn it on:
+1. On each spoke, set `[contribute] enabled = true`, a `listen` address on karnataka's tailnet IP
+   (school `:3111`, reef `:3112`) and a `hive_name`.
+2. Import that spoke's full-hive profiles, once: `hive-lite contributors import
+   /srv/hives/<spoke>/data/contributors` (copied over from the Spindle VPS).
+3. On Spindle, route `school.tunaos.org/contribute`, `/api/contribute/*` (WebSocket upgrade
+   included) to karnataka `:3111`, and reef's to `:3112`.
+
 ## Safety controls
 
 - **Merge gate:** a merge needs the base branch's required checks green and an APPROVE on the head SHA. The merge is pinned to that SHA and goes through GitHub's native merge queue.
