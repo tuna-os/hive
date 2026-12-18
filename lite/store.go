@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS beads (
     decisions INTEGER NOT NULL DEFAULT 0,       -- rulings made (capped)
     direction TEXT NOT NULL DEFAULT '',         -- the latest ruling, binding on the worker
     direction_pending INTEGER NOT NULL DEFAULT 0, -- an open PR still has to act on it
-    stage_since INTEGER NOT NULL DEFAULT 0          -- when the bead entered its stage
+    stage_since INTEGER NOT NULL DEFAULT 0,         -- when the bead entered its stage
+    plumb TEXT NOT NULL DEFAULT ''                  -- a CI run the decider asked for (RUN), as JSON
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -157,6 +158,7 @@ type Bead struct {
 	DecideWhy, Direction             string
 	Decisions                        int
 	DirectionPending                 bool
+	Plumb                            string // a CI run the decider asked for (RUN), as JSON
 }
 
 func openStore(path string) (*Store, error) {
@@ -187,7 +189,7 @@ func migrate(db *sql.DB) error {
 	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='beads'`).Scan(&ddl); err != nil {
 		return err
 	}
-	if strings.Contains(ddl, "stage_since") && strings.Contains(ddl, "'decider'") {
+	if strings.Contains(ddl, "plumb") && strings.Contains(ddl, "'decider'") {
 		return nil
 	}
 	if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
@@ -263,14 +265,14 @@ func (s *Store) Close() error { return s.db.Close() }
 
 const beadCols = `id, external_ref, title, stage, COALESCE(owner_role,''), COALESCE(lease_expires_at,0), COALESCE(pr_number,0), retries, updated_at,
  repo, issue, head_sha, review_sha, verdict, verdict_body, ci_handled_sha, human_review_id, author_agent, backoff_until, last_error, escalated, posted_review_sha,
- decide_why, decisions, direction, direction_pending`
+ decide_why, decisions, direction, direction_pending, plumb`
 
 func scanBead(r interface{ Scan(...any) error }) (*Bead, error) {
 	b := &Bead{}
 	err := r.Scan(&b.ID, &b.Ref, &b.Title, &b.Stage, &b.OwnerRole, &b.Lease, &b.PR, &b.Retries, &b.Updated,
 		&b.Repo, &b.Issue, &b.HeadSHA, &b.ReviewSHA, &b.Verdict, &b.VerdictBody, &b.CIHandledSHA, &b.HumanReviewID,
 		&b.AuthorAgent, &b.BackoffUntil, &b.LastError, &b.Escalated, &b.PostedReviewSHA,
-		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending)
+		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb)
 	return b, err
 }
 
@@ -385,10 +387,10 @@ func (s *Store) Save(b *Bead) error {
 	// stage_since moves only when the stage changes (SET reads the old row)
 	_, err := s.db.Exec(`UPDATE beads SET stage_since = CASE WHEN stage != ? THEN ? ELSE stage_since END, title=?, stage=?, owner_role=?, lease_expires_at=?, pr_number=?, retries=?, updated_at=?,
 		head_sha=?, review_sha=?, verdict=?, verdict_body=?, ci_handled_sha=?, human_review_id=?, author_agent=?, backoff_until=?,
-		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=? WHERE id=?`,
+		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=? WHERE id=?`,
 		b.Stage, b.Updated, b.Title, b.Stage, role, nullZero(b.Lease), nullZero(int64(b.PR)), b.Retries, b.Updated,
 		b.HeadSHA, b.ReviewSHA, b.Verdict, b.VerdictBody, b.CIHandledSHA, b.HumanReviewID, b.AuthorAgent, b.BackoffUntil,
-		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.ID)
+		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.ID)
 	return err
 }
 

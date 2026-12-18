@@ -48,7 +48,11 @@ var deciderSchema = json.RawMessage(`{
   "type": "object",
   "required": ["decision", "rationale"],
   "properties": {
-    "decision":     {"type": "string", "enum": ["DIRECT", "MERGE", "CLOSE_ISSUE", "ESCALATE"]},
+    "decision":     {"type": "string", "enum": ["DIRECT", "MERGE", "CLOSE_ISSUE", "RUN", "ESCALATE"]},
+    "run":          {"type": "object", "required": ["workflow", "dispatch"],
+                     "properties": {"workflow": {"type": "string"}, "ref": {"type": "string"},
+                                    "inputs": {"type": "object", "additionalProperties": {"type": "string"}},
+                                    "dispatch": {"type": "boolean"}}},
     "direction":    {"type": "string"},
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
     "keep_issue_open": {"type": "boolean"},
@@ -68,6 +72,7 @@ type Decision struct {
 	KeepOpen    bool       `json:"keep_issue_open"` // the open PR must not close the issue
 	Rationale   string     `json:"rationale"`
 	Evidence    []Evidence `json:"evidence"`
+	Run         *RunSpec   `json:"run,omitempty"` // RUN: the CI run to start or wait for
 	Agent       string     `json:"-"`
 	RunID       string     `json:"-"`
 }
@@ -183,6 +188,14 @@ Rule exactly one way:
   fixture leaves amber, a number moves), cite the check that shows it on the default branch;
   code that should make it pass is not enough.
   Never close an issue that a maintainer's comment says is still partly open.
+- RUN: the next step is a CI run that no agent can start or wait for: a workflow_dispatch run
+  (with "dispatch": true), or the next run GitHub starts itself, such as a nightly or the push
+  run on main (with "dispatch": false). Give "run": {"workflow": "<file in .github/workflows>",
+  "ref": "<the default branch or the PR's head branch>", "inputs": {"<name>": "<value>"},
+  "dispatch": true | false}. Every input that publishes, pushes, releases, deploys or uploads
+  must be "false"; hive-lite refuses a run that publishes, since that needs a person. When the
+  run finishes you get its conclusion, jobs, failed-job log tails and artifact names, and rule
+  again. Prefer RUN to ESCALATE whenever a run is all that is missing.
 - ESCALATE: only when no ruling can move it: it needs physical hardware or a person's account,
   secrets hive-lite cannot hold, spending money, or a legal or licensing call. Even then prefer
   DIRECT with the reversible slice that can be done now.
@@ -832,6 +845,12 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			res.Err = errors.New("DIRECT without a direction")
 			infra = false
 		}
+		if res.Err == nil && d.Decision == "RUN" {
+			if why := checkRun(d.Run, wt.Dir, base, pr); why != "" {
+				res.Err = errors.New("run refused: " + why)
+				infra = false
+			}
+		}
 		if res.Err == nil {
 			if err := r.checkEvidence(ctx, b, pr, wt, &d); err != nil {
 				res.Err = err
@@ -1229,6 +1248,9 @@ func notPassedNote(runs []CheckRun) string {
 // rejectedNote repeats why the last ruling's evidence was rejected, so the
 // next ruling does not cite the same thing again.
 func rejectedNote(lastErr string) string {
+	if i := strings.Index(lastErr, "run refused: "); i >= 0 {
+		return "\nYour last ruling was a RUN that hive-lite refused: " + lastErr[i+len("run refused: "):] + ".\n"
+	}
 	if i := strings.Index(lastErr, "evidence does not check out: "); i >= 0 {
 		return "\nYour last ruling was rejected because its evidence did not check out: " + lastErr[i+len("evidence does not check out: "):] + ". Cite only what exists, by its exact name.\n"
 	}

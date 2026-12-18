@@ -50,6 +50,7 @@ type fakeGH struct {
 	headMoved int            // the next merges are refused: 409 "Head branch was modified"
 	queued    []string       // node ids enqueued
 	timeline  map[int]string // issue -> state of a PR that refers to it ("open" | "closed")
+	runs      []WorkflowRun  // Actions runs, newest first
 }
 
 func newFake() *fakeGH {
@@ -78,6 +79,31 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case p == "" && r.Method == "GET":
 		out(map[string]string{"default_branch": "main"})
+	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":
+		f.runs = append([]WorkflowRun{{ID: int64(500 + len(f.runs)), Status: "in_progress", Event: "workflow_dispatch",
+			HTMLURL: "https://example/run", CreatedAt: time.Now().UTC().Format(time.RFC3339)}}, f.runs...)
+		w.WriteHeader(http.StatusNoContent)
+	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "runs":
+		out(map[string]any{"workflow_runs": f.runs})
+	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "jobs" && seg[3] == "logs":
+		_, _ = w.Write([]byte("step 3: assertion failed: wanted green"))
+	case len(seg) >= 3 && seg[0] == "actions" && seg[1] == "runs":
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		for _, run := range f.runs {
+			if run.ID != id {
+				continue
+			}
+			switch {
+			case len(seg) == 3:
+				out(run)
+			case seg[3] == "jobs":
+				out(map[string]any{"jobs": []map[string]any{{"id": 9, "name": "render", "conclusion": run.Conclusion}}})
+			default:
+				out(map[string]any{"artifacts": []map[string]string{{"name": "report"}}})
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
 	case len(seg) == 3 && seg[0] == "rules" && seg[1] == "branches":
 		if f.rulesErr {
 			http.Error(w, `{"message":"boom"}`, 500)
@@ -2755,5 +2781,89 @@ func TestCommitMessageNeverClosesTheIssue(t *testing.T) {
 	msg := sh(t, r.remote, "git", "log", "-1", "--format=%B", "hive-lite/7")
 	if closingRE(7).MatchString(msg) {
 		t.Fatalf("commit message would close #7:\n%s", msg)
+	}
+}
+
+// RUN: the decider asks for a CI run no agent can start; hive-lite checks it
+// publishes nothing, dispatches it, waits, and the decider rules again on its
+// result (20 of 55 escalations on 2026-12-18 needed only a run).
+func TestRunRulingDispatchesAndRulesOnTheResult(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"main","inputs":{"publish":"false"},"dispatch":true},"rationale":"Measure it.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, "DECISION_JSON="+run))
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".github", "workflows", "check.yml"), []byte("on:\n  workflow_dispatch:\n    inputs:\n      publish:\n        default: 'true'\njobs: {}\n"), 0o644)
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "wf")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Measure it", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	r.clearBackoff(t)
+	r.tick(t) // decider: RUN
+	b := r.bead(t, 7)
+	if b.Plumb == "" || len(r.fk.runs) != 1 || !strings.Contains(strings.Join(r.fk.writes, "\n"), "POST /actions/workflows/check.yml/dispatches") {
+		t.Fatalf("no dispatch: %+v writes %v", b, r.fk.writes)
+	}
+	r.clearBackoff(t)
+	r.tick(t) // the run is still going: nothing else moves the item
+	if b := r.bead(t, 7); b.Plumb == "" || b.Decisions != 1 {
+		t.Fatalf("left the run early: %+v", b)
+	}
+	r.fk.mu.Lock()
+	r.fk.runs[0].Status, r.fk.runs[0].Conclusion = "completed", "failure"
+	r.fk.mu.Unlock()
+	r.clearBackoff(t)
+	r.tick(t) // done: the decider rules again, with the result
+	p, _ := os.ReadFile(log)
+	parts := strings.Split(string(p), "=====")
+	var last string
+	for _, x := range parts {
+		if strings.Contains(x, "You decide on behalf of the maintainer") {
+			last = x
+		}
+	}
+	if !strings.Contains(last, "finished: failure") || !strings.Contains(last, "assertion failed") || !strings.Contains(last, "report") {
+		t.Fatalf("the decider did not get the run's result:\n%s", last)
+	}
+	if !strings.Contains(comments(r, 7), "finished: **failure**") {
+		t.Fatal("no comment with the run's result")
+	}
+}
+
+// A RUN that publishes, or runs on a ref other than main or the PR's
+// head, is refused before anything is dispatched.
+func TestRunThatPublishesIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	wf := filepath.Join(dir, ".github", "workflows")
+	os.MkdirAll(wf, 0o755)
+	os.WriteFile(filepath.Join(wf, "gated.yml"), []byte("on:\n  workflow_dispatch:\n    inputs:\n      publish:\n        type: boolean\n      flavor:\n        type: string\njobs:\n  b:\n    steps:\n      - run: podman push x\n"), 0o644)
+	os.WriteFile(filepath.Join(wf, "ungated.yml"), []byte("on:\n  workflow_dispatch:\njobs:\n  b:\n    uses: ./.github/workflows/push.yml\n"), 0o644)
+	os.WriteFile(filepath.Join(wf, "push.yml"), []byte("on: workflow_call\njobs:\n  p:\n    steps:\n      - uses: docker/build-push-action@v6\n        with:\n          push: true\n"), 0o644)
+	os.WriteFile(filepath.Join(wf, "nightly.yml"), []byte("on:\n  schedule:\n    - cron: '0 3 * * *'\njobs: {}\n"), 0o644)
+	pr := &PRState{}
+	pr.Head.Ref = "hive-lite/7"
+	for _, tc := range []struct {
+		spec RunSpec
+		ok   bool
+	}{
+		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"publish": "false", "flavor": "base"}}, true},
+		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"flavor": "base"}}, false},                        // publish left at its default
+		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"publish": "true"}}, false},                       // publishes
+		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"publish": "false", "flavor": "release"}}, false}, // a value that publishes
+		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"publish": "false", "nope": "x"}}, false},         // undeclared input
+		{RunSpec{Workflow: "ungated.yml", Dispatch: true}, false},                                                                   // publishes via a called workflow
+		{RunSpec{Workflow: "nightly.yml", Dispatch: true}, false},                                                                   // no workflow_dispatch
+		{RunSpec{Workflow: "nightly.yml"}, true},                                                                                    // wait for the nightly
+		{RunSpec{Workflow: "nightly.yml", Ref: "hive-lite/7"}, true},                                                                // the PR's head
+		{RunSpec{Workflow: "nightly.yml", Ref: "other"}, false},
+		{RunSpec{Workflow: "../../etc/passwd"}, false},
+		{RunSpec{Workflow: "missing.yml"}, false},
+	} {
+		spec := tc.spec
+		if why := checkRun(&spec, dir, "main", pr); (why == "") != tc.ok {
+			t.Errorf("%+v: ok=%v want %v (%s)", tc.spec, why == "", tc.ok, why)
+		}
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -285,6 +286,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 // step derives one bead's stage from the forge and its own record.
 func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, load string) (candidate, bool) {
 	gc := g.cfg.Governor
+	if b.Plumb != "" {
+		return g.followRun(ctx, b, is, pr) // a RUN in flight: nothing else moves it
+	}
 	needsHuman := hasLabel(is.Labels, g.cfg.Labels.NeedsHuman)
 	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) {
 		// parked for a human before the decider existed (or by an older
@@ -543,13 +547,25 @@ func (g *Governor) park(ctx context.Context, b *Bead, is *Issue, pr *PRState, wh
 // the issue: the maintainer reads rulings, not status updates.
 func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *Decision) error {
 	b.Decisions++
-	what := map[string]string{"DIRECT": "go ahead, as directed", "MERGE": "merge", "CLOSE_ISSUE": "close", "ESCALATE": "a person is needed"}[d.Decision]
+	what := map[string]string{"DIRECT": "go ahead, as directed", "MERGE": "merge", "CLOSE_ISSUE": "close", "RUN": "run CI and rule on the result", "ESCALATE": "a person is needed"}[d.Decision]
 	body := fmt.Sprintf("🐝 **hive-lite ruled, on the maintainer's behalf: %s.** %s", what, d.Rationale)
 	if ev := formatEvidence(d.Evidence); ev != "" {
 		body += "\n\n" + ev
 	}
 	if d.Decision == "DIRECT" {
 		body += "\n\n<details><summary>direction to the worker</summary>\n\n" + d.Direction + "\n</details>"
+	}
+	if d.Decision == "RUN" && d.Run != nil {
+		how := "waits for the next run of"
+		if d.Run.Dispatch {
+			how = "dispatches"
+		}
+		in, _ := json.Marshal(d.Run.Inputs)
+		body += fmt.Sprintf("\n\nhive-lite %s `%s` on `%s`", how, d.Run.Workflow, d.Run.Ref)
+		if len(d.Run.Inputs) > 0 {
+			body += fmt.Sprintf(" with inputs `%s`", in)
+		}
+		body += "."
 	}
 	body += fmt.Sprintf("\n\n<sub>decider `%s` · ruling %d of %d</sub>", d.Agent, b.Decisions, g.cfg.Governor.MaxDecisions)
 	unpark := func() {
@@ -638,6 +654,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		}
 		unpark()
 		b.Stage, b.DecideWhy, b.Direction, b.DirectionPending = StClosed, "", "", false
+	case "RUN":
+		if err := g.startRun(ctx, b, d); err != nil {
+			return err
+		}
+		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		unpark()
 	case "ESCALATE":
 		b.Decisions = g.cfg.Governor.MaxDecisions // the decider's own call: no more rulings
 		b.DecideWhy = ""
