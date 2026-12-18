@@ -40,16 +40,18 @@ type Config struct {
 	} `toml:"labels"`
 
 	Governor struct {
-		AutonomyMode   string  `toml:"autonomy_mode"` // advisory | pr-hold | auto-merge
-		MaxOpenPRs     int     `toml:"max_open_prs"`  // per repo; at or above it the repo drains
-		MaxQueued      int     `toml:"max_queued"`    // per repo: issues admitted but not yet started (default max_open_prs + 2)
-		MaxParallel    int     `toml:"max_parallel"`
-		RunTimeoutSec  int     `toml:"run_timeout_sec"`
-		IdleTimeoutSec int     `toml:"idle_timeout_sec"` // no model traffic for this long kills a run; <0 off
-		MaxRetries     int     `toml:"max_retries"`
-		MaxDecisions   int     `toml:"max_decisions"`    // decider rulings per issue before a human gets it (default 3)
-		BudgetUSDDaily float64 `toml:"budget_usd_daily"` // 0 = unlimited
-		MergeMethod    string  `toml:"merge_method"`
+		AutonomyMode string `toml:"autonomy_mode"` // advisory | pr-hold | auto-merge
+		MaxOpenPRs   int    `toml:"max_open_prs"`  // per repo; at or above it the repo drains
+		// MaxOpenPRsRepo overrides max_open_prs for one repo ("owner/name").
+		MaxOpenPRsRepo map[string]int `toml:"max_open_prs_repo"`
+		MaxQueued      int            `toml:"max_queued"` // per repo: issues admitted but not yet started (default max_open_prs + 2)
+		MaxParallel    int            `toml:"max_parallel"`
+		RunTimeoutSec  int            `toml:"run_timeout_sec"`
+		IdleTimeoutSec int            `toml:"idle_timeout_sec"` // no model traffic for this long kills a run; <0 off
+		MaxRetries     int            `toml:"max_retries"`
+		MaxDecisions   int            `toml:"max_decisions"`    // decider rulings per issue before a human gets it (default 3)
+		BudgetUSDDaily float64        `toml:"budget_usd_daily"` // 0 = unlimited
+		MergeMethod    string         `toml:"merge_method"`
 		// PostReviews: "final" posts the reviewer's verdict once, when it
 		// approves or when the bead escalates; "all" posts every verdict.
 		PostReviews string `toml:"post_reviews"`
@@ -412,3 +414,25 @@ func (c *Config) runTimeout() time.Duration {
 }
 
 func (c *Config) mode() string { return c.Governor.AutonomyMode }
+
+// openPRCap is the PR cap for repo: its own max_open_prs_repo entry, else
+// max_open_prs.
+func (c *Config) openPRCap(repo string) int {
+	for r, n := range c.Governor.MaxOpenPRsRepo {
+		if strings.EqualFold(r, repo) && n > 0 {
+			return n
+		}
+	}
+	return c.Governor.MaxOpenPRs
+}
+
+// queueCap is how many not-yet-started issues repo admits: max_queued, or
+// for a repo with its own PR cap, that cap + 2.
+func (c *Config) queueCap(repo string) int {
+	for r, n := range c.Governor.MaxOpenPRsRepo {
+		if strings.EqualFold(r, repo) && n > 0 {
+			return n + 2
+		}
+	}
+	return c.Governor.MaxQueued
+}

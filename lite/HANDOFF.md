@@ -92,7 +92,7 @@ scan_hours = 24
 - **Full auto mode (James, 2026-12-18):** merges and closes stay unpaused. "I don't care about mistakes, we can catch them quickly." Catch mistakes afterwards with the closed-issue audit (below) and fix their cause in code. Don't recommend pausing. `hive-lite pause` is for emergencies only.
 - The full hive stays **off** until the experiment ends. Do not restart it, the decider, `hive-roster-sync` or `hive-fallback`.
 - tuna-desktop is back on hive-lite (school) since 2026-12-18 03:35 UTC, at James's request. Its old items, frozen while it was held, resume from where they stopped. Older babysit prompts that say to keep it off are out of date.
-- tunaOS's `max_open_prs` stays at 3.
+- tunaOS's `max_open_prs` stays at 3 (set in school's `max_open_prs_repo`; every other repo has 5 since 2026-12-18).
 - Never touch `ublue-os/*`.
 - Never print secrets.
 - Public posts (the RFC, upstream) need James's approval of the exact text. Pushes to `feat/hive-lite` and comments on our tracking issues need no approval.

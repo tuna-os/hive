@@ -163,7 +163,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	}
 	load := "idle"
 	switch {
-	case len(prs) >= g.cfg.Governor.MaxOpenPRs:
+	case len(prs) >= g.cfg.openPRCap(repo):
 		load = "drain"
 	case len(prs) > 0:
 		load = "busy"
@@ -177,7 +177,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	if err != nil {
 		return nil, err
 	}
-	room := g.cfg.Governor.MaxQueued - len(queued)
+	room := g.cfg.queueCap(repo) - len(queued)
 	waiting := 0
 
 	var out []candidate

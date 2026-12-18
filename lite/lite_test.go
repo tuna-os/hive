@@ -2418,3 +2418,19 @@ func TestAgentHomeDirsAreNotCommitted(t *testing.T) {
 		t.Fatal("the real change was lost")
 	}
 }
+
+// One repo can keep a lower PR cap than the rest (tunaOS stays at 3 while
+// other repos take 5): max_open_prs_repo overrides max_open_prs for a repo.
+func TestPerRepoOpenPRCap(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Governor.MaxOpenPRs = 5
+	r.a.cfg.Governor.MaxOpenPRsRepo = map[string]int{"o/r": 1}
+	r.fk.issues[1] = &Issue{Number: 1, Title: "a", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.issues[2] = &Issue{Number: 2, Title: "b", Labels: []Label{{"hive/actionable"}}}
+	r.fk.syncHeads(t, r.remote, "pending")
+	r.tick(t)
+	if len(r.fk.prs) != 1 || r.a.gov.load["o/r"] != "drain" {
+		t.Fatalf("per-repo cap ignored: %d PRs, load %s", len(r.fk.prs), r.a.gov.load["o/r"])
+	}
+}
