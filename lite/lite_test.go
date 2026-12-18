@@ -3107,3 +3107,22 @@ func TestQueueBoardIsCreatedOnce(t *testing.T) {
 		t.Fatalf("%d boards created, want 1", len(r.fk.boards))
 	}
 }
+
+// A checkout killed mid-way (a deploy restart, 2026-12-18 19:11) leaves its
+// worktree locked in the mirror: "worktree prune" skips locked ones, so
+// every later checkout under that name failed ("Preparing worktree", exit
+// 128): the plumber's next pass, and earlier ccleft-151 and remora-222.
+func TestCheckoutAfterAKilledCheckout(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	ctx := context.Background()
+	wt, err := r.a.roles.git.Checkout(ctx, "o/r", "main", "plumber")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh(t, wt.mirror, "git", "worktree", "lock", wt.Dir)
+	os.RemoveAll(wt.Dir) // the kill: a locked registration, a half-made dir
+	os.MkdirAll(filepath.Join(wt.Dir, "half"), 0o755)
+	if _, err := r.a.roles.git.Checkout(ctx, "o/r", "main", "plumber"); err != nil {
+		t.Fatalf("checkout after a killed one: %v", err)
+	}
+}

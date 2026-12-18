@@ -85,6 +85,9 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 	if err := removeTree(dir); err != nil {
 		return nil, fmt.Errorf("clear the old worktree: %w", err)
 	}
+	// a checkout killed mid-way leaves its worktree locked, and prune
+	// skips locked ones: unlock it first
+	_, _ = g.run(ctx, mirror, "worktree", "unlock", dir)
 	_, _ = g.run(ctx, mirror, "worktree", "prune")
 	// Detached, not on a local branch: the mirror's fetch --prune of
 	// refs/heads/* deletes any local branch the remote lacks, so a run
