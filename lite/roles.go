@@ -170,6 +170,9 @@ Rule exactly one way:
   obsolete, a duplicate, or not wanted. Set close_reason: completed or not_planned.
   When the issue is about a deployed system (production, an image, a release), a merged
   fix is not enough: cite evidence that it reached that system, or rule DIRECT or ESCALATE.
+  When the issue is done only once something is measured (a check or CI run turns green, a
+  fixture leaves amber, a number moves), cite the check that shows it on the default branch;
+  code that should make it pass is not enough.
   Never close an issue that a maintainer's comment says is still partly open.
 - ESCALATE: only when no ruling can move it: it needs physical hardware or a person's account,
   secrets hive-lite cannot hold, spending money, or a legal or licensing call. Even then prefer

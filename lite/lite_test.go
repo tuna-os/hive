@@ -2277,3 +2277,14 @@ func TestTriageRevisitsAnsweredDecision(t *testing.T) {
 		t.Fatalf("labels: %v", ls)
 	}
 }
+
+// gtk-office-suite#1553 was closed on code that should turn a render
+// fixture green while the fixture was still amber: a measured outcome needs
+// a check that shows it.
+func TestRulesWantMeasuredOutcomes(t *testing.T) {
+	for name, rules := range map[string]string{"decider": deciderRules, "triage": triageRules} {
+		if !strings.Contains(rules, "fixture leaves amber") {
+			t.Errorf("%s rules do not ask for a check that shows a measured outcome", name)
+		}
+	}
+}
