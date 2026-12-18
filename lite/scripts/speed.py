@@ -16,7 +16,9 @@ For each system and window it reports, over PRs the Apps authored:
   reopened      of those, issues reopened after the merge (closed too early)
   human_touch   merged PRs a person committed to (rescued by hand)
 
-Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json]
+Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--daily]
+--daily prints one row per day and system: the trend. Reopens falling and
+human touches staying near zero is hive-lite getting better.
 --split compares the full hive before it with hive-lite after it, the fair
 reading when one ran instead of the other. Without it, both systems are
 counted over the whole window.
@@ -104,6 +106,7 @@ def main():
     ap.add_argument("--until", default=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
     ap.add_argument("--split")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--daily", action="store_true", help="one row per UTC day, per system: the trend (is quality improving?)")
     a = ap.parse_args()
     since, until = ts(a.since if "T" in a.since else a.since + "T00:00:00Z"), ts(a.until if "T" in a.until else a.until + "T00:00:00Z")
     rows, seen = [], set()
@@ -114,6 +117,18 @@ def main():
                 if k not in seen:
                     seen.add(k)
                     rows.append(p)
+    if a.daily:
+        cols = ["merged", "issues_closed", "reopened", "reopen_rate", "closed_unmerged", "human_touch", "cycle_h_median"]
+        print("day         system     " + "  ".join(cols))
+        day = since
+        while day < until:
+            nxt = min(until, day + timedelta(days=1))
+            for name in ("hive", "hive-lite"):
+                m = measure([p for p in rows if system(p) == name], day, nxt)
+                if m["merged"] or m["closed_unmerged"]:
+                    print(f"{day:%Y-%m-%d}  {name:<10} " + "  ".join(str(m[c]) for c in cols))
+            day = nxt
+        return
     split = ts(a.split) if a.split else None
     res = {}
     for name in ("hive", "hive-lite"):
