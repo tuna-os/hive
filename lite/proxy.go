@@ -78,16 +78,22 @@ func runToken(r *http.Request) string {
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rest, ok := strings.CutPrefix(r.URL.Path, "/p/")
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	provName, path, _ := strings.Cut(rest, "/")
-	path = "/" + path
 	p.mu.Lock()
 	g := p.runs[runToken(r)]
 	p.mu.Unlock()
+	var provName, path string
+	if rest, ok := strings.CutPrefix(r.URL.Path, "/p/"); ok {
+		provName, path, _ = strings.Cut(rest, "/")
+		path = "/" + path
+	} else if g != nil {
+		// A client that resolves some paths against the host root (muse
+		// fetches /muse-code/models there) still carries its run token:
+		// the token names the provider. The allowlist still applies.
+		provName, path = g.prov.Name, r.URL.Path
+	} else {
+		http.NotFound(w, r)
+		return
+	}
 	deny := func(runID, repo, why string) {
 		p.store.Audit(runID, r.Method, "/p/"+provName+path, repo, "DENY", why)
 		http.Error(w, "hive-lite proxy: "+why, http.StatusForbidden)

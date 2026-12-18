@@ -644,6 +644,27 @@ func TestProxySwapsKeyAndAudits(t *testing.T) {
 	if c := call("POST", "/v1/files", tok); c != 403 {
 		t.Fatalf("allowlist: %d", c)
 	}
+	// a path outside /p/ goes to the run's own provider (muse resolves its
+	// model catalog against the host root), still under the allowlist
+	root := func(path, key string) int {
+		req, _ := http.NewRequest("POST", px.URL+path, strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if c := root("/v1/messages", tok); c != 200 || gotKey != "sk-real" {
+		t.Fatalf("root path with a run token: %d key=%q", c, gotKey)
+	}
+	if c := root("/v1/files", tok); c != 403 {
+		t.Fatalf("root path outside the allowlist: %d", c)
+	}
+	if c := root("/v1/messages", "hl-run-bogus"); c != 404 {
+		t.Fatalf("root path without a run token: %d", c)
+	}
 	if c := call("POST", "/v1/messages", "hl-run-bogus"); c != 403 {
 		t.Fatalf("bad token: %d", c)
 	}
@@ -660,7 +681,7 @@ func TestProxySwapsKeyAndAudits(t *testing.T) {
 			deny++
 		}
 	}
-	if allow != 1 || deny != 3 {
+	if allow != 2 || deny != 4 {
 		t.Fatalf("audit allow=%d deny=%d: %+v", allow, deny, rows)
 	}
 }
