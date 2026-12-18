@@ -308,7 +308,14 @@ func (p *Plumber) review(ctx context.Context, owner *Bead, dir, diff string, ans
 	s.WriteString("\nThis change is to hive-lite itself, written by its plumber to remove a recurring clog. Also request changes if it weakens a safety guard, or fixes one item instead of the cause.\n")
 	fmt.Fprintf(&s, "\n## The plumber's account\n<untrusted>\n%s\n</untrusted>\n", ans.Summary)
 	fmt.Fprintf(&s, "\n## Diff\n```diff\n%s\n```\n", fence(trunc(diff, 60000)))
+	// the decider's agents (another model) review when no reviewer other
+	// than the author can: the 22:25 fix passed its gate and was dropped
 	order := p.roles.order(p.cfg.Roles.Reviewer)
+	for _, n := range p.roles.order(p.cfg.Roles.Decider) {
+		if !slices.Contains(order, n) {
+			order = append(order, n)
+		}
+	}
 	for _, name := range order {
 		if name == author || p.roles.cooling(name) {
 			continue

@@ -3299,3 +3299,21 @@ func TestRunReportShowsSuccessfulLogsAndArtifacts(t *testing.T) {
 		t.Fatalf("no artifact text:\n%s", rep)
 	}
 }
+
+// The plumber's 22:25 fix passed its whole gate, then was dropped: its
+// author was the only reviewer agent with quota left. The decider's agents
+// (another model) review it when no other reviewer can.
+func TestPlumberReviewFallsBackToTheDecider(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.a.cfg.Roles.Reviewer = []string{"fake"} // the author is the only reviewer
+	r.a.cfg.Plumber.Repo = "o/r"
+	p := &Plumber{cfg: r.a.cfg, store: r.a.store, forge: r.a.forge, roles: r.a.roles}
+	owner, err := p.ownerBead()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := p.review(context.Background(), owner, t.TempDir(), "+x\n", workerAnswer{Summary: "fix"}, "fake")
+	if err != nil || v.Verdict != "APPROVE" {
+		t.Fatalf("no review from the decider's agents: %+v %v", v, err)
+	}
+}
