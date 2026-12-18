@@ -66,14 +66,16 @@ The resting state lives in memory, so after a restart each exhausted agent fails
   - A claim that a maintainer wrote a comment needs an author with write access.
   - Any claim that cites an agent-signed comment must say an agent wrote it. Agent signatures: the full hive's `-- hive: backend=` footer, `🐝 **Hive Agent**`, `<!-- hive-decider -->`, `<!-- hive:…`, and hive-lite's own marker. The full hive's agents post as hanthor, so this is the only way to tell them apart from James.
   - A close for a merged fix must show the fix reached the deployed system when the issue is about one.
+- **Partial PRs don't close issues:** a PR says `Closes #N` only when the worker did the whole issue. If the worker sets `partial`, or its summary says the issue stays open ("Refs #N", "stays open", "partial", "slice 1 of", "still to come"), the PR says `Refs #N` and closing keywords for that issue are rewritten (507dba5a3).
 - **Denied paths:** `deny_paths` defaults to `.github/workflows/`. The check uses `--no-renames`, so a move out of a denied path counts as a change to it.
 - **Tests first:** the worker writes a failing test before the fix (red, then green). The reviewer proves red-green with `git apply -R` and runs static analysis.
 - **Backpressure:** each repo admits at most `max_open_prs` + 2 queued items. A PR parked on CI is rechecked every 10 minutes and goes back into the pipeline once green.
 
 ## Standing limits
 
+- **Full auto mode (James, 2026-12-18):** merges and closes stay unpaused. "I don't care about mistakes, we can catch them quickly." Catch mistakes afterwards with the closed-issue audit (below) and fix their cause in code. Don't recommend pausing. `hive-lite pause` is for emergencies only.
 - The full hive stays **off** until the experiment ends. Do not restart it, the decider, `hive-roster-sync` or `hive-fallback`.
-- tuna-desktop is back on hive-lite (school) since 2026-12-18 03:35 UTC, at James's request. Its old items, frozen while it was held, resume from where they stopped.
+- tuna-desktop is back on hive-lite (school) since 2026-12-18 03:35 UTC, at James's request. Its old items, frozen while it was held, resume from where they stopped. Older babysit prompts that say to keep it off are out of date.
 - tunaOS's `max_open_prs` stays at 3.
 - Never touch `ublue-os/*`.
 - Never print secrets.
@@ -90,12 +92,30 @@ The resting state lives in memory, so after a restart each exhausted agent fails
   - Reviews from Danathar and clubanderson have been answered, most recently at 03:2x Dec 18.
   - Watch it for new guidance. Draft any reply for James and post it only after he approves it.
 
+## Closed-issue audit
+
+The first audit ran on 2026-12-18 and covered all 72 issues hive-lite closed from Dec 16 to 18 (40 by decider ruling, 32 by a merged `Closes` PR). Summary on tuna-os/hive#367 (issuecomment-7829356247).
+- **Results:** 45 complete; 10 wrongly closed, plus 3 already reopened; 9 with leftover work; 8 whose outcome was never verified.
+- **Causes:**
+  - "Closes #N" on partial PRs (6 cases), fixed in 507dba5a3.
+  - Closes before a deploy, CI run or device check confirmed the outcome. The deploy-evidence rule (2e506e4d2) covers this going forward.
+- **Reopened, each with a done/left comment:** bst-ci#152, gtk-office-suite#1407, #1534 and #2537, remora#222, tunaOS#5089, .github#423, iso-builder#657, tuna-desktop#1699, spindle#796.
+- **Kept out of the feeder** (`~/.local/share/hive-lite/feed-skip.txt`), because they need a person: spindle#796, .github#423, tuna-desktop#1699, gtk-office-suite#1534, tunaOS#5089, and tuna-mail#14 (a tracker).
+- **Follow-ups filed:**
+  - With `stage/010-actionable`: tunaOS#5840, gtk-office-suite#3099, spindle#1188, tunaos-packages#1308.
+  - For a person: tunaOS#5841, tunaOS#5842, spindle#1189, tunaos-packages#1307, compass#556, brussels#425, iso-builder#763.
+- **Hand-off note posted:** tromso#529 (from #532).
+- **How to repeat it:**
+  1. List the merged `hive-lite/*` PRs that closed an issue (`closingIssuesReferences`), plus the decider's CLOSE_ISSUE rulings in the logs.
+  2. Compare each issue's ask and "Done when" with what landed.
+  3. Reopen any issue closed too early, with a done/left comment, and file a follow-up for each leftover.
+
 ## Waiting on James
 
-1. **Full auto mode (decided 2026-12-18).** James keeps merges and closes unpaused: "we can catch them quickly." Mistakes are caught after the fact: audit what hive-lite closed, reopen with a done/left comment, file follow-ups, and fix the cause (the first audit, on tuna-os/hive#367, led to 507dba5a3). `hive-lite pause` stays available for emergencies.
-2. **Claude account B token:** see the inference table.
-3. **Practice issues per repo:** should hive-lite file one issue per repo (about 36) for fuzzing and diff-scoped mutation testing in CI? It's a public write across repos, so it needs his yes. Red-green TDD and static analysis are already in the worker and reviewer rules.
-4. **tunaOS PR #5805:** its required "Unit Tests" check never runs, so it can't pass the gate.
+1. **Claude account B token:** see the inference table.
+2. **Practice issues per repo:** should hive-lite file one issue per repo (about 36) for fuzzing and diff-scoped mutation testing in CI? It's a public write across repos, so it needs his yes. Red-green TDD and static analysis are already in the worker and reviewer rules.
+3. **tunaOS PR #5805:** its required "Unit Tests" check never runs, so it can't pass the gate.
+4. **Uncovered repos:** 8 org repos with open issues are on neither spoke: escape-hatch (24), tuna-remote (23), ci (13), tuna-auth (8), bootables (8) and three small ones. Add them?
 
 ## Open bugs
 
@@ -119,7 +139,7 @@ Next steps:
 
 1. Health: both spokes active; logs since the last run, filtered on date and time; `df -h /var`; node taints.
 2. Stuck work: long stage times, PRs green but not merged, repeated LastError, wrong escalations. Reset an item by removing `hive-lite/needs-human` on GitHub, which is the retry signal.
-3. Rulings audit: read every ruling and its cited comments. Check authors and agent signatures, and whether a close was premature.
+3. Rulings audit: read every ruling and its cited comments. Check authors and agent signatures, and whether a close was premature. Also audit the issues closed since the last run (see Closed-issue audit), and reopen and follow up as needed.
 4. The RFC (above).
 5. Fixes: each with a regression test that fails on the old code, then the suite with `-race`, a signed commit, push and deploy.
 6. Records: the comparison log, and #368 every 3 h.
