@@ -101,6 +101,12 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 			return StepResult{Err: err}
 		}
 	}
+	if err := copyHomeFiles(a, home); err != nil {
+		return StepResult{Err: err}
+	}
+	// a CLI that finds its login under HOME (agy) is told where HOME is: under
+	// podman, HOME itself cannot be passed (podman would read it)
+	env["HIVE_LITE_HOME"] = homeIn
 	if err := s.own(home); err != nil {
 		return StepResult{Err: err}
 	}
@@ -350,4 +356,25 @@ func (s *Sandbox) cacheEnv(repo string, env map[string]string) (string, error) {
 	env["CARGO_HOME"] = filepath.Join(dir, "cargo")
 	env["CARGO_TARGET_DIR"] = target
 	return dir, nil
+}
+
+// copyHomeFiles puts an agent's own login files into the run's HOME, 0600.
+// The copy dies with the run; a CLI's token refresh in the sandbox does not
+// reach the host's copy, which the host CLI keeps fresh.
+func copyHomeFiles(a *Agent, home string) error {
+	for _, hf := range a.HomeFiles {
+		src, dst, _ := strings.Cut(hf, ":")
+		b, err := os.ReadFile(expandHome(src))
+		if err != nil {
+			return fmt.Errorf("agent %s: home file: %w", a.Name, err)
+		}
+		to := filepath.Join(home, filepath.Clean(dst))
+		if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(to, b, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
 }

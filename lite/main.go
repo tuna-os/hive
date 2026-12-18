@@ -173,6 +173,7 @@ type statusView struct {
 	Pipeline   []StageCount      `json:"pipeline"`
 	DoneToday  map[string]int    `json:"done_24h"` // beads that reached merged / closed in the last 24 h
 	Held       map[string]int    `json:"held"`     // open beads of repos not worked now (held or out of the config)
+	Agents     []AgentState      `json:"agents"`
 }
 
 // stageLabels name the pipeline stages for people.
@@ -262,6 +263,7 @@ func (a *app) status() statusView {
 		for n := range a.roles.Cooling() {
 			v.Cooling = append(v.Cooling, n)
 		}
+		v.Agents = a.roles.Agents()
 	}
 	return v
 }
@@ -310,6 +312,24 @@ func printStatus(v statusView) {
 	}
 	if len(v.Cooling) > 0 {
 		fmt.Println("cooling:", strings.Join(v.Cooling, ", "))
+	}
+	if len(v.Agents) > 0 {
+		fmt.Println("\ninference")
+		for _, ag := range v.Agents {
+			st := ag.State
+			if !ag.Until.IsZero() {
+				st += " until " + ag.Until.Local().Format("Mon 15:04")
+			}
+			used := "never used"
+			if !ag.LastUsed.IsZero() {
+				used = "last used " + ago(ag.LastUsed)
+			}
+			fb := ""
+			if ag.Fallback {
+				fb = " (fallback)"
+			}
+			fmt.Printf("  %-12s %-28s %s · %s%s\n", ag.Name, strings.Join(ag.Roles, ", "), st, used, fb)
+		}
 	}
 	printPipeline(v.Pipeline, v.DoneToday)
 	for r, n := range v.Held {
@@ -450,6 +470,8 @@ td,th{text-align:left;padding:.3rem .5rem;border-bottom:1px solid #8884;vertical
 {{range .}}<tr title="{{.Tip}}"><td class="l"><div class="cell"><div class="bar mv" style="width:{{printf "%.1f" .MovPct}}%"></div><span class="n">{{.Moving}}</span></div></td>
 <td class="c">{{.Label}}</td><td><div class="cell"><div class="bar st" style="width:{{printf "%.1f" .StuckPct}}%"></div><span class="n">{{.Stuck}}</span>{{if .Stuck}}<span class="m">longest {{.Oldest}}</span>{{end}}</div></td></tr>{{end}}
 </table>{{end}}<p class="m">last 24 h: {{index .DoneToday "060-merged"}} merged · {{index .DoneToday "070-closed"}} closed · hover a row for the stuck items{{range $r,$n := .Held}}<br>not counted: <code>{{$r}}</code> is held or out of the config ({{$n}} open items, frozen){{end}}</p>
+<h2>Inference</h2><table><tr><th>agent</th><th>roles</th><th>state</th><th>last used</th></tr>
+{{range .Agents}}<tr><td>{{.Name}}{{if .Fallback}} <span class="m">fallback</span>{{end}}</td><td>{{range $i,$r := .Roles}}{{if $i}}, {{end}}{{$r}}{{end}}</td><td{{if ne .State "ready"}} class="bad"{{end}}>{{.State}}{{if not .Until.IsZero}} until {{.Until.Local.Format "Mon 15:04"}}{{end}}</td><td class="m">{{if .LastUsed.IsZero}}never{{else}}{{ago .LastUsed}}{{end}}</td></tr>{{end}}</table>
 <h2>Running</h2>{{if .Jobs}}<table>{{range .Jobs}}<tr><td>{{.Bead}}</td><td>{{.Role}} {{.Why}}</td><td>{{ago .Started}}</td></tr>{{end}}</table>{{else}}<p class="m">idle</p>{{end}}
 <h2>Beads</h2>{{if .Beads}}<table><tr><th>bead</th><th>stage</th><th>PR</th><th>retries</th><th>verdict</th><th>last error</th></tr>
 {{range .Beads}}<tr><td>{{.ID}} <span class="m">{{.Title}}</span></td><td>{{.Stage}}</td><td>{{pr .PR}}</td><td>{{.Retries}}</td><td>{{.Verdict}}</td><td class="m">{{.LastError}}</td></tr>{{end}}</table>{{else}}<p class="m">none</p>{{end}}

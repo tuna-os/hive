@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -113,6 +114,36 @@ type Agent struct {
 	PriceInMTok float64           `toml:"price_in_mtok"`  // USD per 1M input tokens, for the budget
 	PriceOutMTk float64           `toml:"price_out_mtok"` // USD per 1M output tokens
 	Env         map[string]string `toml:"env"`            // fixed, non-secret
+	// HomeFiles are "host path:path under HOME" copied (0600) into each
+	// run's private HOME: the login of a CLI that holds its own credentials
+	// and cannot go through the proxy (agy). The agent can read them.
+	HomeFiles []string `toml:"home_files"`
+	// Fallback agents run only when every other agent of the role is
+	// cooling down or not set up (a free tier, say).
+	Fallback bool `toml:"fallback"`
+}
+
+// ready says whether an agent can run now, and if not, what is missing:
+// the daemon env var of its provider's key, or a home file.
+func (c *Config) ready(a *Agent) (bool, string) {
+	if p := c.Providers[a.Provider]; p != nil && p.KeyEnv != "" && os.Getenv(p.KeyEnv) == "" {
+		return false, "not set up: " + p.KeyEnv + " is not set in the daemon"
+	}
+	for _, hf := range a.HomeFiles {
+		src, _, _ := strings.Cut(hf, ":")
+		if _, err := os.Stat(expandHome(src)); err != nil {
+			return false, "not set up: " + src + " is missing (log in to the CLI on the host)"
+		}
+	}
+	return true, ""
+}
+
+func expandHome(p string) string {
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		h, _ := os.UserHomeDir()
+		return filepath.Join(h, rest)
+	}
+	return p
 }
 
 // Provider is an upstream model API the proxy fronts. Real keys live only in
@@ -310,6 +341,12 @@ func (c *Config) validate() error {
 		}
 		if a.Provider != "" && c.Providers[a.Provider] == nil {
 			return fmt.Errorf("agents.%s: unknown provider %q", n, a.Provider)
+		}
+		for _, hf := range a.HomeFiles {
+			src, dst, ok := strings.Cut(hf, ":")
+			if !ok || src == "" || dst == "" || filepath.IsAbs(dst) || strings.HasPrefix(filepath.Clean(dst), "..") {
+				return fmt.Errorf("agents.%s: home_files %q: want \"host path:path under HOME\"", n, hf)
+			}
 		}
 	}
 	switch c.Sandbox.Engine {

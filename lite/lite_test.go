@@ -1821,3 +1821,79 @@ func TestPipelineLeavesOutHeldRepos(t *testing.T) {
 		t.Fatalf("queued %+v, held %v", p[0], held)
 	}
 }
+
+// Work spreads across agents: least recently used first, cooling and
+// unready agents skipped, fallback agents only when no other can run.
+func TestAgentOrderSpreadsAndFallsBack(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	tok := filepath.Join(t.TempDir(), "tok")
+	os.WriteFile(tok, []byte("x"), 0o600)
+	r.a.cfg.Providers = map[string]*Provider{"b": {Name: "b", KeyEnv: "LITE_TEST_UNSET_KEY"}}
+	r.a.cfg.Agents = map[string]*Agent{
+		"a": {Name: "a"}, "b": {Name: "b", Provider: "b"},
+		"c":    {Name: "c", HomeFiles: []string{tok + ":.c/tok"}},
+		"d":    {Name: "d", HomeFiles: []string{"/nonexistent/tok:.d/tok"}},
+		"free": {Name: "free", Fallback: true},
+	}
+	ro := r.a.roles
+	names := []string{"a", "b", "c", "d", "free"}
+	ro.used = map[string]time.Time{"a": time.Now(), "c": time.Now().Add(-time.Hour)}
+	if got := strings.Join(ro.order(names), ","); got != "c,a" {
+		t.Errorf("order %q, want c,a (b has no key, d no login, free is a fallback)", got)
+	}
+	ro.cool["a"], ro.cool["c"] = time.Now().Add(time.Hour), time.Now().Add(time.Hour)
+	if got := strings.Join(ro.order(names), ","); got != "free" {
+		t.Errorf("all main agents cooling: order %q, want free", got)
+	}
+	t.Setenv("LITE_TEST_UNSET_KEY", "k")
+	if got := strings.Join(ro.order(names), ","); got != "b" {
+		t.Errorf("b set up: order %q, want b", got)
+	}
+	states := map[string]string{}
+	r.a.cfg.Roles.Worker = names
+	for _, s := range ro.Agents() {
+		states[s.Name] = s.State
+	}
+	if states["a"] != "cooling" || !strings.Contains(states["d"], "is missing") || states["b"] != "ready" {
+		t.Errorf("agent states %v", states)
+	}
+}
+
+func TestLimitReset(t *testing.T) {
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	for in, want := range map[string]time.Duration{
+		"Individual quota reached. Resets in 26h23m47s.": 26*time.Hour + 23*time.Minute + 47*time.Second,
+		"limit hit, resets in 2d 3h":                     51 * time.Hour,
+		"Claude AI usage limit reached|1797560000":       time.Unix(1797560000, 0).Sub(now),
+		"resets in 30s":  time.Minute,        // at least a minute
+		"Resets in 400h": 8 * 24 * time.Hour, // at most eight days
+	} {
+		if got := limitReset(in, now).Sub(now); got != want {
+			t.Errorf("%q: %v, want %v", in, got, want)
+		}
+	}
+	if !limitReset("rate limited", now).IsZero() {
+		t.Error("no reset in the message must give zero")
+	}
+}
+
+// An agent's own login is copied into the run's HOME, and only there.
+func TestHomeFilesCopied(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "token")
+	os.WriteFile(src, []byte("secret"), 0o644)
+	home := t.TempDir()
+	if err := copyHomeFiles(&Agent{Name: "agy", HomeFiles: []string{src + ":.gemini/x/token"}}, home); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(home, ".gemini/x/token"))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("copied: %v %v", fi, err)
+	}
+	c := &Config{DataDir: t.TempDir(), Agents: map[string]*Agent{"x": {Name: "x", Cmd: []string{"true"}, HomeFiles: []string{src + ":../escape"}}}}
+	c.Forge.Repos, c.Forge.TokenEnv, c.Sandbox.Engine = []string{"o/r"}, "T", "local"
+	c.Roles.Worker = []string{"x"}
+	c.defaults()
+	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "home_files") {
+		t.Errorf("a home file outside HOME was accepted: %v", err)
+	}
+}

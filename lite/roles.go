@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -221,6 +222,117 @@ type Roles struct {
 
 	coolMu sync.Mutex
 	cool   map[string]time.Time
+	used   map[string]time.Time // when each agent last started a run
+}
+
+// order is the role's agents to try, in turn: ready and not cooling, least
+// recently used first, so work spreads across subscriptions instead of
+// draining the first one. Fallback agents come in only when none of the
+// others can run.
+func (r *Roles) order(names []string) []string {
+	var main, spare []string
+	for _, n := range names {
+		a := r.cfg.Agents[n]
+		if ok, _ := r.cfg.ready(a); !ok || r.cooling(n) {
+			continue
+		}
+		if a.Fallback {
+			spare = append(spare, n)
+		} else {
+			main = append(main, n)
+		}
+	}
+	if len(main) == 0 {
+		main = spare
+	}
+	r.coolMu.Lock()
+	defer r.coolMu.Unlock()
+	sort.SliceStable(main, func(i, j int) bool { return r.used[main[i]].Before(r.used[main[j]]) })
+	return main
+}
+
+// AgentState is one agent as the status page shows it.
+type AgentState struct {
+	Name     string    `json:"name"`
+	Roles    []string  `json:"roles"`
+	State    string    `json:"state"` // ready | cooling | not set up: ...
+	Until    time.Time `json:"cooling_until,omitzero"`
+	LastUsed time.Time `json:"last_used,omitzero"`
+	Fallback bool      `json:"fallback,omitempty"`
+}
+
+// Agents reports every agent a role uses.
+func (r *Roles) Agents() []AgentState {
+	roles := map[string][]string{}
+	for role, names := range map[string][]string{"worker": r.cfg.Roles.Worker, "reviewer": r.cfg.Roles.Reviewer, "decider": r.cfg.Roles.Decider} {
+		for _, n := range names {
+			roles[n] = append(roles[n], role)
+		}
+	}
+	var out []AgentState
+	for n, rs := range roles {
+		a := r.cfg.Agents[n]
+		if a == nil {
+			continue
+		}
+		sort.Strings(rs)
+		st := AgentState{Name: n, Roles: rs, State: "ready", Fallback: a.Fallback}
+		if ok, why := r.cfg.ready(a); !ok {
+			st.State = why
+		}
+		r.coolMu.Lock()
+		st.LastUsed = r.used[n]
+		if t := r.cool[n]; time.Now().Before(t) {
+			st.State, st.Until = "cooling", t
+		}
+		r.coolMu.Unlock()
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+var (
+	resetInRE    = regexp.MustCompile(`(?i)resets? in ((?:\d+\s*[dhms]\s*)+)`)
+	resetEpochRE = regexp.MustCompile(`(?i)limit reached\|(\d{10})`)
+)
+
+// limitReset reads when a usage limit ends from the CLI's message: "Resets
+// in 26h23m47s" (agy), "limit reached|<unix time>" (claude). Zero when it
+// does not say; then the agent cools for the default 30 minutes.
+func limitReset(out string, now time.Time) time.Time {
+	if m := resetInRE.FindStringSubmatch(out); m != nil {
+		s := strings.ReplaceAll(strings.ToLower(m[1]), " ", "")
+		days := 0
+		if d, rest, ok := strings.Cut(s, "d"); ok {
+			days, _ = strconv.Atoi(d)
+			s = rest
+		}
+		var d time.Duration
+		if s != "" {
+			var err error
+			if d, err = time.ParseDuration(s); err != nil {
+				return time.Time{}
+			}
+		}
+		return clampReset(now, now.Add(time.Duration(days)*24*time.Hour+d))
+	}
+	if m := resetEpochRE.FindStringSubmatch(out); m != nil {
+		n, _ := strconv.ParseInt(m[1], 10, 64)
+		return clampReset(now, time.Unix(n, 0))
+	}
+	return time.Time{}
+}
+
+// clampReset keeps a parsed reset between a minute and eight days away.
+func clampReset(now, t time.Time) time.Time {
+	switch {
+	case t.Before(now.Add(time.Minute)):
+		return now.Add(time.Minute)
+	case t.After(now.Add(8 * 24 * time.Hour)):
+		return now.Add(8 * 24 * time.Hour)
+	}
+	return t
 }
 
 func newRunID() string {
@@ -229,7 +341,7 @@ func newRunID() string {
 	return time.Now().UTC().Format("20060102-150405-") + hex.EncodeToString(b)
 }
 
-var quotaRE = regexp.MustCompile(`(?i)rate.?limit|quota|usage limit|\b429\b|insufficient.?balance|credit balance`)
+var quotaRE = regexp.MustCompile(`(?i)rate.?limit|quota|usage limit|\b429\b|insufficient.?balance|credit balance|resource_exhausted|limit reached`)
 
 func (r *Roles) cooling(name string) bool {
 	r.coolMu.Lock()
@@ -256,6 +368,12 @@ func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, p
 		retries = 1
 	}
 	run := &Run{ID: newRunID(), Bead: b.ID, Role: role, Agent: a.Name}
+	r.coolMu.Lock()
+	if r.used == nil {
+		r.used = map[string]time.Time{}
+	}
+	r.used[a.Name] = time.Now()
+	r.coolMu.Unlock()
 	if err := r.store.StartRun(run); err != nil {
 		return StepResult{Err: err}, run.ID
 	}
@@ -265,11 +383,15 @@ func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, p
 	run.TokCacheR, run.TokCacheW = res.Usage.CacheReadTokens, res.Usage.CacheCreationTokens
 	if res.Err != nil {
 		run.Exit, run.Detail = 1, res.Err.Error()+" | "+tail(res.Out, 1200)
-		if quotaRE.MatchString(tail(res.Out, 4000)) {
+		if out := tail(res.Out, 4000) + " " + res.Err.Error(); quotaRE.MatchString(out) {
+			until := limitReset(out, time.Now())
+			if until.IsZero() {
+				until = time.Now().Add(30 * time.Minute)
+			}
 			r.coolMu.Lock()
-			r.cool[a.Name] = time.Now().Add(30 * time.Minute)
+			r.cool[a.Name] = until
 			r.coolMu.Unlock()
-			log.Printf("agent %s: quota hit, cooling 30m", a.Name)
+			log.Printf("agent %s: usage limit, cooling until %s", a.Name, until.UTC().Format(time.RFC3339))
 			res.Err = fmt.Errorf("%w: %w", errLimit, res.Err)
 		}
 	}
@@ -322,7 +444,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	}
 	var errs []string
 	limited := true
-	for _, name := range r.cfg.Roles.Worker {
+	for _, name := range r.order(r.cfg.Roles.Worker) {
 		a := r.cfg.Agents[name]
 		if r.cooling(name) {
 			continue
@@ -531,7 +653,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commits, pr.Base.Ref, fence(trunc(diff, 80000)))
 
 	// Separation of powers: prefer a reviewer agent that did not author it.
-	order := append([]string{}, r.cfg.Roles.Reviewer...)
+	order := r.order(r.cfg.Roles.Reviewer)
 	for i, n := range order {
 		if n != b.AuthorAgent {
 			order[0], order[i] = order[i], order[0]
@@ -613,7 +735,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	var errs []string
 	infra := true // every failure was an outage (cancelled, watchdog, backend), not a bad ruling
-	for _, name := range r.cfg.Roles.Decider {
+	for _, name := range r.order(r.cfg.Roles.Decider) {
 		if r.cooling(name) {
 			continue
 		}

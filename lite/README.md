@@ -87,6 +87,17 @@ beads. `/api/status` carries the same data as `pipeline` and `done_24h`. The
 time in a stage comes from `stage_since`, which changes only when the stage
 does, so retries and backoffs in one stage still count as stuck.
 
+**Inference.** A role lists agents; hive-lite tries them least recently used
+first, so work spreads across every source instead of draining the first.
+- **Usage limits:** an agent that hits one rests until the limit resets, read from the CLI's message ("Resets in 26h23m47s", "limit reached|<unix time>"); otherwise it rests 30 minutes. The item waits without losing a try.
+- **Not set up:** an agent whose provider key is not set in the daemon, or whose `home_files` are missing, is skipped and shown as "not set up".
+- **Fallbacks:** a `fallback = true` agent (a free tier) runs only when no other agent of the role can.
+- **The status page** lists every agent with its state and when it was last used.
+
+Two kinds of agent:
+- **Proxied** (`backend = "claude" | "codex"`): the key stays in the daemon and the run gets a per-run token through the proxy.
+- **Process** (`backend = "process"`, `cmd`): for a CLI that holds its own login (Antigravity's `agy`, opencode). `home_files` copies that login into the run's private HOME, so the agent can read it: it is the subscription's own token, not a forge credential. `$HIVE_LITE_HOME` names that HOME inside the sandbox. The runner image ships `agy` and `opencode` at pinned, checksummed versions.
+
 **Backpressure.** Three rules keep a full repo from backing up the pipeline:
 - **Admission:** a repo takes at most `max_queued` issues that have not started (default `max_open_prs` + 2). Further labelled issues wait on the forge, outside the pipeline, and the status page counts them ("N waiting for a queue slot").
 - **Parked PRs resume:** a parked PR still holds one of its repo's PR slots. If it was parked only because the merge gate could not pass (red CI after the fix rounds, or no CI), hive-lite rechecks it every 10 minutes. Once its required checks pass, hive-lite removes `needs-human`, says so on the issue, and the PR goes back for review and the merge gate. A PR parked for a person's decision stays parked. The status page says when a repo drains because its slots wait on a person.
