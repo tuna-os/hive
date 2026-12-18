@@ -41,6 +41,10 @@ type Mount struct {
 	Source   string
 	Target   string
 	ReadOnly bool
+	// Shared gives the mount the shared SELinux label (:z), for a host path
+	// concurrent workloads read at once; the default (:Z) relabels it
+	// private to the newest container.
+	Shared bool
 }
 
 // SecretSource names one value to read on the host and pass to the workload

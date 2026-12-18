@@ -875,7 +875,10 @@ var (
 
 	commentRefRE = regexp.MustCompile(`(?:issuecomment-|^)(\d{3,})$`)
 	maintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv|decid|decision)`)
-	quoteRE      = regexp.MustCompile(`"([^"]{4,})"`)
+	// agentSigRE spots a comment an agent posted from a person's account:
+	// the full hive's contributor footer, or hive-lite's own marker.
+	agentSigRE = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite`)
+	quoteRE    = regexp.MustCompile(`"([^"]{4,})"`)
 )
 
 func prNumber(pr *PRState) int {
@@ -1012,6 +1015,11 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 		}
 		if maintainerRE.MatchString(e.Claim) && !writer(found.AuthorAssociation) {
 			return fmt.Sprintf("the claim says a maintainer wrote it, but %s is %s", found.User.Login, strings.ToLower(firstNonEmpty(found.AuthorAssociation, "unknown"))), nil
+		}
+		if maintainerRE.MatchString(e.Claim) && agentSigRE.MatchString(found.Body) {
+			// gtk-office-suite#1964: a hive agent's comment, posted as the
+			// maintainer, passed as the maintainer's word
+			return fmt.Sprintf("the claim says a maintainer wrote it, but an agent posted it from %s's account (it carries an agent signature); cite the person's own comment", found.User.Login), nil
 		}
 		for _, q := range quoteRE.FindAllStringSubmatch(e.Claim, -1) {
 			if !strings.Contains(strings.ToLower(found.Body), strings.ToLower(q[1])) {

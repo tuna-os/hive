@@ -239,6 +239,14 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		if l.home != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: l.home, Target: sandboxHome})
 		}
+		// A worktree's .git names its metadata in the repo's mirror by host
+		// path; without the mirror git fails in the run ("not a git
+		// repository") and the agent cannot log, diff or run checks. The
+		// mirror goes in read-only at the same path: the agent reads history,
+		// the daemon alone commits. Concurrent runs share it (:z).
+		if gd := gitCommonDir(spec.Workspace); gd != "" {
+			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: gd, Target: gd, ReadOnly: true, Shared: true})
+		}
 		// crux mounts VenvEntryDir read-write at the same path with the
 		// shared SELinux label (:z), which is what a cache used by
 		// concurrent runs needs; a plain Mount gets :Z, private to the
@@ -377,4 +385,22 @@ func copyHomeFiles(a *Agent, home string) error {
 		}
 	}
 	return nil
+}
+
+// gitCommonDir is the repository a linked worktree at dir belongs to (the
+// mirror), read from its .git file; "" when dir is not a linked worktree.
+func gitCommonDir(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, ".git"))
+	if err != nil {
+		return ""
+	}
+	gd, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir: ")
+	if !ok || !filepath.IsAbs(gd) {
+		return ""
+	}
+	// <common>/worktrees/<name>
+	if wt := filepath.Dir(gd); filepath.Base(wt) == "worktrees" {
+		return filepath.Dir(wt)
+	}
+	return ""
 }

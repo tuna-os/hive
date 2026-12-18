@@ -47,6 +47,7 @@ type fakeGH struct {
 	mq        bool           // repo requires a merge queue
 	conflict  bool           // merges are refused: the PR conflicts with its base
 	baseMoved int            // the next merges are refused: "Base branch was modified"
+	headMoved int            // the next merges are refused: 409 "Head branch was modified"
 	queued    []string       // node ids enqueued
 }
 
@@ -171,6 +172,9 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.baseMoved > 0:
 		f.baseMoved--
 		http.Error(w, `{"message":"Base branch was modified. Review and try the merge again."}`, 405)
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.headMoved > 0:
+		f.headMoved--
+		http.Error(w, `{"message":"Head branch was modified. Review and try the merge again."}`, 409)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.conflict:
 		http.Error(w, `{"message":"Pull Request has merge conflicts"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.mq:
@@ -1543,6 +1547,26 @@ func TestDeciderMergeRetriesWhenBaseMoved(t *testing.T) {
 	}
 }
 
+// GitHub's 409 "Head branch was modified": a fix round pushed while the
+// decider ruled. Not the decider's fault, so no ruling is used up
+// (spindle#1069 was escalated after this); the head is looked at again.
+func TestDeciderMergeRetriesWhenHeadMoved(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound.","evidence":[{"kind":"file","ref":"README.md","claim":"x"}]}`))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	r.fk.headMoved = 1
+	b := r.bead(t, 7)
+	b.Stage, b.DecideWhy = StNeedsHuman, "test: rule on it"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); b.Decisions != 1 || b.Escalated { // the ruling itself, not the refused merge
+		t.Fatalf("a moved head used up a ruling: decisions %d escalated %v (%s)", b.Decisions, b.Escalated, b.LastError)
+	}
+}
+
 // Only the newest run of each check counts: a cancelled attempt that a
 // re-run replaced is not a failure, and a pass that a re-run replaced is not
 // a pass.
@@ -1621,6 +1645,7 @@ func TestDeciderCommentEvidence(t *testing.T) {
 	r.fk.comments[7] = []Comment{
 		{ID: 9001, Body: "/hive approve\nClose this audit as done.", User: User{"owner"}, AuthorAssociation: "OWNER"},
 		{ID: 9002, Body: "I approve, close it", User: User{"drive-by"}, AuthorAssociation: "NONE"},
+		{ID: 9003, Body: "The preview half is merged.\n\n-- hive: backend=claude model=x\n\n---\n🐝 **Hive Agent**: `contributor`", User: User{"owner"}, AuthorAssociation: "OWNER"},
 	}
 	r.tick(t)
 	b := r.bead(t, 7)
@@ -1635,6 +1660,8 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9002", "the maintainer approved closing it", false},
 		{"issuecomment-9002", "a user asked to close it", true},
 		{"issuecomment-4242", "the maintainer approved", false},
+		{"issuecomment-9003", "Maintainer states the preview half is merged", false}, // an agent, as the owner
+		{"issuecomment-9003", "a contributor agent reported the preview half merged", true},
 		{"#7", "x", false},
 	} {
 		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}
@@ -1895,5 +1922,27 @@ func TestHomeFilesCopied(t *testing.T) {
 	c.defaults()
 	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "home_files") {
 		t.Errorf("a home file outside HOME was accepted: %v", err)
+	}
+}
+
+// A run's checkout is a worktree of the mirror; the sandbox must mount the
+// mirror, or git fails inside every run ("not a git repository").
+func TestGitCommonDirFindsTheMirror(t *testing.T) {
+	root := t.TempDir()
+	m := filepath.Join(root, "mirrors", "o", "r.git")
+	for _, c := range [][]string{
+		{"init", "-q", "--bare", m},
+		{"-C", m, "worktree", "add", "-q", "--orphan", filepath.Join(root, "work", "o_r-1")},
+	} {
+		if out, err := exec.Command("git", c...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", c, err, out)
+		}
+	}
+	m, _ = filepath.EvalSymlinks(m) // git records the real path (/home -> /var/home)
+	if got := gitCommonDir(filepath.Join(root, "work", "o_r-1")); got != m {
+		t.Fatalf("gitCommonDir = %q, want the mirror %q", got, m)
+	}
+	if got := gitCommonDir(root); got != "" {
+		t.Fatalf("not a worktree: got %q", got)
 	}
 }

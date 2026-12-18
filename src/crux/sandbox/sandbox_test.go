@@ -83,6 +83,17 @@ func TestPodmanArgsMountOnlyTheVenvEntryWithSharedLabel(t *testing.T) {
 	}
 }
 
+func TestPodmanArgsSharedMountTakesSharedLabel(t *testing.T) {
+	args, err := PodmanArgs(LaunchSpec{Image: "a", Workspace: "/w", Command: []string{"true"},
+		Mounts: []Mount{{Source: "/data/m.git", Target: "/data/m.git", ReadOnly: true, Shared: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := strings.Join(args, " "); !strings.Contains(j, "-v /data/m.git:/data/m.git:ro,z") {
+		t.Fatalf("args %q: want a read-only shared-label mount", j)
+	}
+}
+
 // TestPodmanRunSkippedWhenUnavailable asserts the behavior the name promises:
 // Run must fail fast with a clear error (never hang or panic) when its podman
 // binary can't be found, instead of depending on whichever binary happens to

@@ -258,9 +258,13 @@ func PodmanArgs(spec LaunchSpec) ([]string, error) {
 		if err := validateMount(m); err != nil {
 			return nil, err
 		}
-		option := filepath.Clean(m.Source) + ":" + filepath.Clean(m.Target) + ":Z"
+		label := "Z"
+		if m.Shared {
+			label = "z"
+		}
+		option := filepath.Clean(m.Source) + ":" + filepath.Clean(m.Target) + ":" + label
 		if m.ReadOnly {
-			option = filepath.Clean(m.Source) + ":" + filepath.Clean(m.Target) + ":ro,Z"
+			option = filepath.Clean(m.Source) + ":" + filepath.Clean(m.Target) + ":ro," + label
 		}
 		args = append(args, "-v", option)
 	}

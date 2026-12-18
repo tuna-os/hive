@@ -436,6 +436,11 @@ func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method stri
 		// a verdict on the PR (spindle#1022 was escalated for this)
 		return fmt.Errorf("%w: %w", errInfra, err)
 	}
+	if errors.As(err, &he) && he.Status == 409 && strings.Contains(strings.ToLower(he.Body), "head branch was modified") {
+		// a push landed after the head was read (a fix round): the new head
+		// is reviewed and gated again; not a verdict (spindle#1069)
+		return fmt.Errorf("%w: %w", errInfra, err)
+	}
 	if !errors.As(err, &he) || he.Status != 405 || !strings.Contains(strings.ToLower(he.Body), "merge queue") {
 		return err
 	}
