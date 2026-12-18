@@ -2399,3 +2399,22 @@ func TestConflictedPRWithNoChecksGetsConflictRound(t *testing.T) {
 		t.Fatalf("want the base merged in, got parents %v; bead %+v", ps, r.bead(t, 7))
 	}
 }
+
+// An agent's own state (muse's .local/share/muse, a pip --user install under
+// .local/lib, tool caches under .cache) must never be committed: it reached
+// hive-operator#197 and tunaos-packages#1299. Files the repo already tracks
+// there still count.
+func TestAgentHomeDirsAreNotCommitted(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo more >> README.md; mkdir -p .local/share/muse .cache; echo s > .local/share/muse/s.db; echo c > .cache/c; echo '{"summary":"x"}'`}
+	r.a.cfg.DenyPaths = nil
+	r.fk.issues[9] = &Issue{Number: 9, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	files := sh(t, r.remote, "git", "ls-tree", "-r", "--name-only", "hive-lite/9")
+	if strings.Contains(files, ".local/") || strings.Contains(files, ".cache/") {
+		t.Fatalf("agent home files committed:\n%s", files)
+	}
+	if !strings.Contains(sh(t, r.remote, "git", "show", "hive-lite/9:README.md"), "more") {
+		t.Fatal("the real change was lost")
+	}
+}

@@ -158,7 +158,7 @@ func (w *Worktree) conflictMarkers(ctx context.Context, files []string) []string
 
 // Accept stages the agent's change and enforces the path policy.
 func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, err error) {
-	if _, err := w.g.run(ctx, w.Dir, "add", "-A"); err != nil {
+	if err := w.stage(ctx); err != nil {
 		return nil, err
 	}
 	// --no-renames: a rename lists both paths, so moving a file out of a
@@ -220,7 +220,7 @@ func (w *Worktree) RangeDiff(ctx context.Context, base string) (diff, log string
 // one commit on Base.
 func (w *Worktree) Commit(ctx context.Context, msg string) error {
 	if w.mergeParent != "" {
-		if _, err := w.g.run(ctx, w.Dir, "add", "-A"); err != nil {
+		if err := w.stage(ctx); err != nil {
 			return err
 		}
 		tree, err := w.g.run(ctx, w.Dir, "write-tree")
@@ -258,4 +258,24 @@ func (w *Worktree) Push(ctx context.Context, repo, branch string, force bool) er
 func (w *Worktree) Head(ctx context.Context) string {
 	s, _ := w.g.run(ctx, w.Dir, "rev-parse", "HEAD")
 	return strings.TrimSpace(s)
+}
+
+// stage adds the agent's change. An agent's own state (pip --user under
+// .local, muse's session store, tool caches) is never part of it: files new
+// to the repo there are dropped, while a change to what the repo already
+// tracks there counts.
+func (w *Worktree) stage(ctx context.Context) error {
+	if _, err := w.g.run(ctx, w.Dir, "add", "-A"); err != nil {
+		return err
+	}
+	added, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", w.Base, "--", ".local", ".cache")
+	if err != nil {
+		return err
+	}
+	if names := strings.Fields(added); len(names) > 0 {
+		if _, err := w.g.run(ctx, w.Dir, append([]string{"rm", "--cached", "-q", "--"}, names...)...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
