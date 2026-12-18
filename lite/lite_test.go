@@ -2330,3 +2330,45 @@ func TestTriageOutOfQuotaIsNotAFailure(t *testing.T) {
 		t.Fatalf("verdict %q, want none (retry once an agent is back)", v)
 	}
 }
+
+// muse's base URL is the proxy's /p/meta, which maps to https://api.meta.ai/v1,
+// but it fetches its model catalog at the host root, /muse-code/models, which
+// upstream serves at https://api.meta.ai/muse-code/models (no /v1). A root path
+// is forwarded to the upstream's host root, not under the upstream's path.
+func TestProxyRootPathSkipsUpstreamPath(t *testing.T) {
+	var gotPath string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		io.WriteString(w, `{}`)
+	}))
+	defer up.Close()
+	r := newRig(t, "auto-merge", "META_KEY=mk")
+	prov := &Provider{Name: "meta", Upstream: up.URL + "/v1", KeyEnv: "META_KEY", Auth: "bearer",
+		Allow: []string{"GET /muse-code/models", "POST /responses"}}
+	px := httptest.NewServer(r.a.proxy)
+	defer px.Close()
+	r.a.store.Ensure("o/r", 1, "x", "u")
+	r.a.store.StartRun(&Run{ID: "run1", Bead: "o/r#1", Role: "worker", Agent: "x"})
+	tok, _, revoke := r.a.proxy.Grant("run1", "o/r", prov)
+	defer revoke()
+	do := func(method, path string) {
+		req, _ := http.NewRequest(method, px.URL+path, strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s %s: %d", method, path, resp.StatusCode)
+		}
+	}
+	do("GET", "/muse-code/models")
+	if gotPath != "/muse-code/models" {
+		t.Fatalf("root path forwarded to %q, want /muse-code/models", gotPath)
+	}
+	do("POST", "/p/meta/responses")
+	if gotPath != "/v1/responses" {
+		t.Fatalf("base-URL path forwarded to %q, want /v1/responses", gotPath)
+	}
+}

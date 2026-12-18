@@ -82,14 +82,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g := p.runs[runToken(r)]
 	p.mu.Unlock()
 	var provName, path string
+	root := false
 	if rest, ok := strings.CutPrefix(r.URL.Path, "/p/"); ok {
 		provName, path, _ = strings.Cut(rest, "/")
 		path = "/" + path
 	} else if g != nil {
 		// A client that resolves some paths against the host root (muse
 		// fetches /muse-code/models there) still carries its run token:
-		// the token names the provider. The allowlist still applies.
-		provName, path = g.prov.Name, r.URL.Path
+		// the token names the provider. The allowlist still applies, and
+		// the path goes to the upstream's host root, not under its path
+		// (api.meta.ai serves the catalog at /muse-code/models, not /v1/...).
+		provName, path, root = g.prov.Name, r.URL.Path, true
 	} else {
 		http.NotFound(w, r)
 		return
@@ -127,6 +130,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(up)
 			pr.Out.URL.Path = strings.TrimRight(up.Path, "/") + path
+			if root {
+				pr.Out.URL.Path = path
+			}
 			pr.Out.URL.RawPath = ""
 			pr.Out.Host = up.Host
 			pr.Out.Header.Del("X-Api-Key")
