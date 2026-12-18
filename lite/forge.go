@@ -284,6 +284,9 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 			ci.Failed = append(ci.Failed, c)
 		}
 	}
+	if len(ci.Failed) > 0 && !pending {
+		ci.Failed = f.notOnBase(ctx, repo, ci.Failed)
+	}
 	switch {
 	case len(ci.Failed) > 0 && !pending:
 		ci.State = "failure"
@@ -293,6 +296,34 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 		ci.State = "success"
 	}
 	return ci, nil
+}
+
+// notOnBase drops the failures the default branch has too: with no required
+// checks every check gates the merge, and a check that is red on main
+// (homebrew-tap's "Test casks" since 2026-12-14) is not the PR's to fix.
+// When the base cannot be read, every failure stays.
+func (f *Forge) notOnBase(ctx context.Context, repo string, failed []CheckRun) []CheckRun {
+	base, err := f.DefaultBranch(ctx, repo)
+	if err != nil || base == "" {
+		return failed
+	}
+	runs, err := f.CheckRuns(ctx, repo, base)
+	if err != nil {
+		return failed
+	}
+	red := map[string]bool{}
+	for _, c := range latestRuns(runs) {
+		if c.Status == "completed" && (c.Conclusion == "failure" || c.Conclusion == "timed_out") {
+			red[c.Name] = true
+		}
+	}
+	var out []CheckRun
+	for _, c := range failed {
+		if !red[c.Name] {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // HumanChangesRequest returns the newest CHANGES_REQUESTED review from a

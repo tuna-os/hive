@@ -2583,3 +2583,21 @@ func TestCheckoutClearsReadOnlyLeftovers(t *testing.T) {
 		t.Fatalf("no PR: bead %+v", r.bead(t, 7))
 	}
 }
+
+// With no required checks every check gates the merge, so a check that is
+// red on the default branch too blocked every PR in the repo: homebrew-tap's
+// "Test casks" (Tavern segfaults, main red since 2026-12-14) escalated a
+// sound PR. A failure the default branch has as well is not the PR's.
+func TestFailureAlsoOnDefaultBranchDoesNotBlock(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	ctx := context.Background()
+	r.fk.checks["pr"] = "failure"
+	r.fk.checks["main"] = "failure"
+	if ci, err := r.a.forge.CIState(ctx, "o/r", "pr"); err != nil || ci.State != "success" {
+		t.Fatalf("red on main too: state %q err %v", ci.State, err)
+	}
+	r.fk.checks["main"] = "success"
+	if ci, _ := r.a.forge.CIState(ctx, "o/r", "pr"); ci.State != "failure" {
+		t.Fatalf("green on main, red on the PR: state %q", ci.State)
+	}
+}
