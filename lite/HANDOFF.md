@@ -92,7 +92,7 @@ The resting state lives in memory, so after a restart each exhausted agent fails
 
 ## Waiting on James
 
-1. **Pause closes during the pilot?** Both reviewers ask for it; the command is `hive-lite pause close`. The audit found 4 wrong closes out of 15 checked, so this is recommended.
+1. **Full auto mode (decided 2026-12-18).** James keeps merges and closes unpaused: "we can catch them quickly." Mistakes are caught after the fact: audit what hive-lite closed, reopen with a done/left comment, file follow-ups, and fix the cause (the first audit, on tuna-os/hive#367, led to 507dba5a3). `hive-lite pause` stays available for emergencies.
 2. **Claude account B token:** see the inference table.
 3. **Practice issues per repo:** should hive-lite file one issue per repo (about 36) for fuzzing and diff-scoped mutation testing in CI? It's a public write across repos, so it needs his yes. Red-green TDD and static analysis are already in the worker and reviewer rules.
 4. **tunaOS PR #5805:** its required "Unit Tests" check never runs, so it can't pass the gate.
