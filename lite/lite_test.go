@@ -2601,3 +2601,39 @@ func TestFailureAlsoOnDefaultBranchDoesNotBlock(t *testing.T) {
 		t.Fatalf("green on main, red on the PR: state %q", ci.State)
 	}
 }
+
+// The decider's Discussion labelled an agent's comment posted from the
+// owner's account "(maintainer)", and the evidence check then rejected the
+// ruling for trusting that label: 27 of 35 rejections on 2026-12-18, each a
+// ruling spent. The prompt now says such a comment is an agent's.
+func TestDiscussionMarksAgentComments(t *testing.T) {
+	var s strings.Builder
+	c := Comment{ID: 1234, Body: "Decision: do X.\n\n-- hive: backend=agy", AuthorAssociation: "OWNER"}
+	c.User.Login = "hanthor"
+	h := Comment{ID: 5678, Body: "Yes, ship it.", AuthorAssociation: "OWNER"}
+	h.User.Login = "hanthor"
+	writeComments(&s, []Comment{c, h})
+	out := s.String()
+	if strings.Contains(out, "hanthor (maintainer), issuecomment-1234") || !strings.Contains(out, "issuecomment-1234") || !strings.Contains(out, "an agent") {
+		t.Fatalf("agent comment not marked:\n%s", out)
+	}
+	if !strings.Contains(out, "hanthor (maintainer), issuecomment-5678") {
+		t.Fatalf("the maintainer's own comment lost its label:\n%s", out)
+	}
+}
+
+// GitHub reads closing keywords in commit messages too, and a squash merge
+// carries them. A worker wrote "the PR must say `Refs #1022`, not
+// `Closes #1022`" in its summary, the summary went into the commit message,
+// and the merge closed spindle#1022 that the decider had kept open. The PR
+// description alone decides whether the issue closes.
+func TestCommitMessageNeverClosesTheIssue(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", "cat >/dev/null; echo x >> README.md; echo '{\"summary\":\"Partial. The PR must say Refs #7, not `Closes #7`.\",\"partial\":true}'"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	msg := sh(t, r.remote, "git", "log", "-1", "--format=%B", "hive-lite/7")
+	if closingRE(7).MatchString(msg) {
+		t.Fatalf("commit message would close #7:\n%s", msg)
+	}
+}

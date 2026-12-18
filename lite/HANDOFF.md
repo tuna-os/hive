@@ -34,7 +34,7 @@ Rule from James: add only what an AI co-maintainer cannot do without. Don't slow
 
 ```sh
 cd lite
-GOTMPDIR=~/.cache/gotmp GOWORK=off go test -race ./...
+GOTMPDIR=~/.cache/gotmp GOWORK=off go test -race -timeout 25m ./...
 GOTMPDIR=~/.cache/gotmp GOWORK=off go build -o ~/.local/bin/hive-lite.new . && mv ~/.local/bin/hive-lite.new ~/.local/bin/hive-lite
 systemctl --user restart hive-lite@school hive-lite@reef   # a restart costs no tries
 ```

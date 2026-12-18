@@ -550,7 +550,10 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			subject = fmt.Sprintf("Merge %s into %s", pr.Base.Ref, pr.Head.Ref)
 		}
 	}
-	msg := fmt.Sprintf("%s\n\n%s\n\nRefs: #%d\nHive-Lite-Agent: %s\n", trunc(subject, 72), trunc(ans.Summary, 4000), b.Issue, agent)
+	// GitHub closes issues from commit messages too (a squash merge carries
+	// them): only the PR description may close the issue.
+	keep := func(t string) string { return closingRE(b.Issue).ReplaceAllString(t, "Refs #"+strconv.Itoa(b.Issue)) }
+	msg := fmt.Sprintf("%s\n\n%s\n\nRefs: #%d\nHive-Lite-Agent: %s\n", keep(trunc(subject, 72)), keep(trunc(ans.Summary, 4000)), b.Issue, agent)
 	if err := wt.Commit(ctx, msg); err != nil {
 		return err
 	}
@@ -901,7 +904,12 @@ func writeComments(s *strings.Builder, cs []Comment) {
 	}
 	for _, c := range cs {
 		role := ""
-		if writer(c.AuthorAssociation) {
+		switch {
+		case agentSigRE.MatchString(c.Body):
+			// posted from a person's account, but an agent wrote it: cite it
+			// as an agent's comment, never as the person's word
+			role = " (an agent posting from this account, not the person's own words)"
+		case writer(c.AuthorAssociation):
 			role = " (maintainer)"
 		}
 		fmt.Fprintf(s, "\n%s%s, issuecomment-%d:\n<untrusted>\n%s\n</untrusted>\n", c.User.Login, role, c.ID, trunc(c.Body, 4000))
