@@ -3347,3 +3347,21 @@ func TestPlumberReviewFallsBackToTheDecider(t *testing.T) {
 		t.Fatalf("no review from the decider's agents: %+v %v", v, err)
 	}
 }
+
+// tuna-os/ci#28 (2026-12-18 22:47, 22:54): "git push: unable to access
+// ... Connection timed out" twice, each counted as one of the item's
+// tries. A push that cannot reach the forge is an outage: no try is lost.
+func TestPushOutageIsForgeDown(t *testing.T) {
+	for _, out := range []string{
+		"fatal: unable to access 'https://github.com/tuna-os/ci.git/': Connection timed out after 300041 milliseconds",
+		"fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com",
+		"fatal: unable to access 'https://github.com/o/r.git/': Failed to connect to github.com port 443",
+	} {
+		if !errors.Is(pushErr(errors.New("exit status 128"), out), errForgeDown) {
+			t.Errorf("not an outage: %s", out)
+		}
+	}
+	if errors.Is(pushErr(errors.New("exit status 1"), "! [rejected] main -> main (non-fast-forward)"), errForgeDown) {
+		t.Error("a rejected push is not an outage")
+	}
+}

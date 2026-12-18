@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -39,9 +40,25 @@ func (g *Git) run(ctx context.Context, dir string, args ...string) (string, erro
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	b, err := cmd.CombinedOutput()
 	if err != nil {
-		return string(b), fmt.Errorf("git %s: %v: %s", args[0], err, tail(strings.TrimSpace(string(b)), 400))
+		err = fmt.Errorf("git %s: %v: %s", args[0], err, tail(strings.TrimSpace(string(b)), 400))
+		if args[0] == "fetch" || args[0] == "push" || args[0] == "clone" {
+			err = pushErr(err, string(b))
+		}
+		return string(b), err
 	}
 	return string(b), nil
+}
+
+// netDownRE: git could not reach the forge at all.
+var netDownRE = regexp.MustCompile(`unable to access .*(Connection timed out|Could not resolve host|Failed to connect|Connection refused|Operation timed out)`)
+
+// pushErr marks a git network failure as the forge being down: no agent's
+// work was wrong, so it costs no try (tuna-os/ci#28's pushes timed out).
+func pushErr(err error, out string) error {
+	if err != nil && netDownRE.MatchString(out) {
+		return fmt.Errorf("%w: %w", errForgeDown, err)
+	}
+	return err
 }
 
 func (g *Git) remote(repo string) string { return g.cfg.Forge.GitURL + "/" + repo + ".git" }
