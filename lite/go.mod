@@ -4,6 +4,7 @@ go 1.26.12
 
 require (
 	github.com/BurntSushi/toml v1.6.0
+	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	github.com/hivecommons/hive/crux v0.0.0
 	modernc.org/sqlite v1.64.0
 )

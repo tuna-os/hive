@@ -20,6 +20,8 @@ type Governor struct {
 	forge *Forge
 	roles *Roles
 
+	contrib *ContributeHub // nil unless [contribute] is on
+
 	kick chan struct{}
 	mu   sync.Mutex
 	jobs map[string]*Job // bead id -> running job
@@ -289,6 +291,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.Plumb != "" {
 		return g.followRun(ctx, b, is, pr) // a RUN in flight: nothing else moves it
 	}
+	if g.contrib != nil && g.store.Leased(b.ID) {
+		return candidate{}, false // a contributor holds it
+	}
 	needsHuman := hasLabel(is.Labels, g.cfg.Labels.NeedsHuman)
 	if b.Stage == StNeedsHuman && b.Escalated && needsHuman {
 		// In the maintainer's queue: frozen until they act. Their comment is
@@ -447,6 +452,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
 			}
 			return g.park(ctx, b, is, pr, why)
+		}
+		if g.contrib != nil && g.contrib.fix(ctx, b, pr, fb) {
+			return candidate{}, false // a contributor's PR: its author fixes it
 		}
 		b.Stage = StFixing
 		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true

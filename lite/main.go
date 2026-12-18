@@ -66,6 +66,8 @@ func main() {
 		err = cmdAudit(*cfgPath, *n)
 	case "pause", "resume":
 		err = cmdPause(*cfgPath, cmd == "pause", fs.Args())
+	case "contributors":
+		err = cmdContributors(*cfgPath, fs.Args())
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -83,15 +85,16 @@ func envDefault(k, d string) string {
 }
 
 type app struct {
-	cfg    *Config
-	store  *Store
-	gh     *GH
-	forge  *Forge
-	proxy  *Proxy
-	roles  *Roles
-	gov    *Governor
-	intake *Intake
-	start  time.Time
+	cfg     *Config
+	store   *Store
+	gh      *GH
+	forge   *Forge
+	proxy   *Proxy
+	roles   *Roles
+	gov     *Governor
+	intake  *Intake
+	contrib *ContributeHub
+	start   time.Time
 }
 
 func open(cfgPath string, withForge bool) (*app, error) {
@@ -122,6 +125,11 @@ func (a *app) wire() {
 	a.roles = &Roles{cfg: a.cfg, store: a.store, forge: a.forge, git: &Git{cfg: a.cfg, gh: a.gh}, sb: sb, cool: a.store.Cooling()}
 	a.gov = newGovernor(a.cfg, a.store, a.forge, a.roles)
 	a.intake = newIntake(a.cfg, a.store, a.forge, a.roles)
+	if a.contrib = newContributeHub(a.cfg, a.store, a.forge, a.gh, a.roles.git); a.contrib != nil {
+		a.gov.contrib = a.contrib
+		a.contrib.kick = a.gov.Poke
+		a.contrib.busy = a.gov.running
+	}
 }
 
 func cmdRun(cfgPath string) error {
@@ -141,6 +149,14 @@ func cmdRun(cfgPath string) error {
 	servers := []*http.Server{
 		{Addr: a.cfg.Listen, Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second},
 		{Addr: a.cfg.Proxy.Listen, Handler: a.proxy, ReadHeaderTimeout: 10 * time.Second},
+	}
+	if a.contrib != nil && a.cfg.Contribute.Listen != "" {
+		m := http.NewServeMux()
+		a.contrib.routes(m)
+		servers = append(servers, &http.Server{Addr: a.cfg.Contribute.Listen, Handler: m, ReadHeaderTimeout: 10 * time.Second})
+	}
+	if a.contrib != nil {
+		go a.contrib.Loop(ctx)
 	}
 	for _, s := range servers {
 		go func() {
@@ -473,6 +489,9 @@ func (a *app) routes() http.Handler {
 		_ = json.NewEncoder(w).Encode(a.status())
 	})
 	m.HandleFunc("POST /webhook", a.webhook)
+	if a.contrib != nil && a.cfg.Contribute.Listen == "" {
+		a.contrib.routes(m)
+	}
 	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = page.Execute(w, a.status())

@@ -42,16 +42,18 @@ type fakeGH struct {
 	required  []string          // checks the default branch requires (a ruleset)
 	rulesErr  bool              // reading the rules fails
 	next      int
-	writes    []string       // every non-GET, in order
-	closed    map[int]string // closed issues -> state_reason
-	mq        bool           // repo requires a merge queue
-	conflict  bool           // merges are refused: the PR conflicts with its base
-	baseMoved int            // the next merges are refused: "Base branch was modified"
-	headMoved int            // the next merges are refused: 409 "Head branch was modified"
-	queued    []string       // node ids enqueued
-	timeline  map[int]string // issue -> state of a PR that refers to it ("open" | "closed")
-	runs      []WorkflowRun  // Actions runs, newest first
-	boards    []string       // org project boards (ids)
+	writes    []string         // every non-GET, in order
+	closed    map[int]string   // closed issues -> state_reason
+	mq        bool             // repo requires a merge queue
+	conflict  bool             // merges are refused: the PR conflicts with its base
+	baseMoved int              // the next merges are refused: "Base branch was modified"
+	headMoved int              // the next merges are refused: 409 "Head branch was modified"
+	queued    []string         // node ids enqueued
+	timeline  map[int]string   // issue -> state of a PR that refers to it ("open" | "closed")
+	runs      []WorkflowRun    // Actions runs, newest first
+	boards    []string         // org project boards (ids)
+	prAuthor  map[int]string   // PR number -> author login (default the App)
+	minted    []map[string]any // scoped installation tokens asked for
 }
 
 func newFake() *fakeGH {
@@ -221,11 +223,32 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(201)
 		out(pr.PRState)
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET":
-		p := f.prs[num(1)].PRState
+		fp := f.prs[num(1)]
+		if fp == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		p := fp.PRState
 		if f.conflict {
 			p.MergeableState = "dirty"
 		}
-		out(p)
+		raw, _ := json.Marshal(p)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		login := f.prAuthor[num(1)]
+		if login == "" {
+			login = "hive-lite[bot]"
+		}
+		m["user"] = map[string]any{"login": login}
+		m["state"] = m["State"]
+		if base, ok := m["base"].(map[string]any); ok {
+			base["repo"] = map[string]any{"full_name": "o/r"}
+		}
+		out(m)
+	case len(seg) == 4 && seg[0] == "app" && seg[1] == "installations" && seg[3] == "access_tokens":
+		f.minted = append(f.minted, in)
+		w.WriteHeader(http.StatusCreated)
+		out(map[string]any{"token": "ghs_scoped", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.baseMoved > 0:
 		f.baseMoved--
 		http.Error(w, `{"message":"Base branch was modified. Review and try the merge again."}`, 405)
