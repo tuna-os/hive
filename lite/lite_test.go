@@ -2168,6 +2168,9 @@ func TestTriageMakesIssueActionable(t *testing.T) {
 	if n := strings.Count(string(p), "You triage issue"); n != 1 {
 		t.Fatalf("%d triage runs, want 1", n)
 	}
+	if !strings.Contains(string(p), "may not change these paths, so work that must change them is not ACTIONABLE: .github/workflows/") {
+		t.Fatal("the triager is not told about denied paths")
+	}
 	// Nothing changed: no second run, even with the label gone.
 	r.fk.issues[5].Labels = nil
 	r.intake(t)

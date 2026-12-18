@@ -317,6 +317,9 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue) {
 	var s strings.Builder
 	fmt.Fprintf(&s, triageRules, is.Number, repo)
 	s.WriteString(in.roles.envNote())
+	if len(in.cfg.DenyPaths) > 0 {
+		fmt.Fprintf(&s, "\nhive-lite's agents may not change these paths, so work that must change them is not ACTIONABLE: %s\n", strings.Join(in.cfg.DenyPaths, ", "))
+	}
 	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\nLabels: %s\n\n%s\n</untrusted>\n", is.Number, is.Title, labelNames(is.Labels), trunc(is.Body, 12000))
 	if cs, err := in.forge.IssueComments(ctx, repo, is.Number); err == nil {
 		writeComments(&s, cs)
@@ -517,6 +520,9 @@ func (in *Intake) scan(ctx context.Context, repo string, issues []Issue) {
 	var s strings.Builder
 	fmt.Fprintf(&s, scanRules, repo, in.cfg.Intake.MaxFindings)
 	s.WriteString(in.roles.envNote())
+	if len(in.cfg.DenyPaths) > 0 {
+		fmt.Fprintf(&s, "\nhive-lite's agents may not change these paths, so do not report what needs a change there: %s\n", strings.Join(in.cfg.DenyPaths, ", "))
+	}
 	if ci, err := in.forge.CIState(ctx, repo, wt.Head(ctx)); err == nil {
 		s.WriteString("\n## Checks on the default branch's head\n")
 		s.WriteString(ciNote(ci))
