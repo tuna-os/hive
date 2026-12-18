@@ -190,7 +190,8 @@ Rule exactly one way:
   Never close an issue that a maintainer's comment says is still partly open.
 - RUN: the next step is a CI run that no agent can start or wait for: a workflow_dispatch run
   (with "dispatch": true), or the next run GitHub starts itself, such as a nightly or the push
-  run on main (with "dispatch": false). Give "run": {"workflow": "<file in .github/workflows>",
+  run on main (with "dispatch": false: a run of it still in progress on that ref counts, else the
+  next one; on a PR's head a new run starts only with a new push). Give "run": {"workflow": "<file in .github/workflows>",
   "ref": "<the default branch or the PR's head branch>", "inputs": {"<name>": "<value>"},
   "dispatch": true | false}. Every input that publishes, pushes, releases, deploys or uploads
   must be "false"; hive-lite refuses a run that publishes, since that needs a person. When the

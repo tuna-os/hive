@@ -2943,3 +2943,22 @@ func TestPlumberDigestGroupsClogs(t *testing.T) {
 		t.Fatalf("digest:\n%s", d)
 	}
 }
+
+// tunaOS#5487 and gtk-office-suite#3040, the first waits: the decider waited
+// for a run already in progress on the PR's head, and only runs created
+// after the ruling counted, so it would have waited 26 hours. A wait takes
+// the run still going, or the next one.
+func TestRunWaitTakesTheRunInProgress(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	old := time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+	r.fk.runs = []WorkflowRun{{ID: 7, Status: "in_progress", CreatedAt: old}, {ID: 6, Status: "completed", Conclusion: "failure", CreatedAt: old}}
+	p := plumbing{RunSpec: RunSpec{Workflow: "ci.yml", Ref: "main"}, Since: time.Now().Unix()}
+	run, err := r.a.forge.FindRun(context.Background(), "o/r", p)
+	if err != nil || run == nil || run.ID != 7 {
+		t.Fatalf("want the run in progress, got %+v %v", run, err)
+	}
+	r.fk.runs[0].Status = "completed"
+	if run, _ := r.a.forge.FindRun(context.Background(), "o/r", p); run != nil {
+		t.Fatalf("a run finished before the ruling is not the one waited for: %+v", run)
+	}
+}

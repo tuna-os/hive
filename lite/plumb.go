@@ -193,6 +193,15 @@ func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*Workflow
 	if err := f.gh.Do(ctx, "GET", q, nil, &r); err != nil {
 		return nil, err
 	}
+	if !p.Dispatch {
+		// a wait takes the run still going (the decider saw it running),
+		// else the first one created after the ruling
+		for i := range r.Runs {
+			if r.Runs[i].Status != "completed" {
+				return &r.Runs[i], nil
+			}
+		}
+	}
 	var first *WorkflowRun
 	for i := range r.Runs { // newest first
 		t, err := time.Parse(time.RFC3339, r.Runs[i].CreatedAt)
