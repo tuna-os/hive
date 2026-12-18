@@ -911,8 +911,9 @@ var (
 	// agentSigRE spots a comment an agent posted from a person's account:
 	// the full hive's contributor footer and its <!-- hive-decider -->,
 	// <!-- hive:… --> markers (docs#906), or hive-lite's own marker.
-	agentSigRE = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]`)
-	quoteRE    = regexp.MustCompile(`"([^"]{4,})"`)
+	agentWordRE = regexp.MustCompile(`(?i)\b(agent|bot|hive|decider|automat)`)
+	agentSigRE  = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]`)
+	quoteRE     = regexp.MustCompile(`"([^"]{4,})"`)
 )
 
 func prNumber(pr *PRState) int {
@@ -1050,10 +1051,12 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 		if maintainerRE.MatchString(e.Claim) && !writer(found.AuthorAssociation) {
 			return fmt.Sprintf("the claim says a maintainer wrote it, but %s is %s", found.User.Login, strings.ToLower(firstNonEmpty(found.AuthorAssociation, "unknown"))), nil
 		}
-		if maintainerRE.MatchString(e.Claim) && agentSigRE.MatchString(found.Body) {
-			// gtk-office-suite#1964: a hive agent's comment, posted as the
-			// maintainer, passed as the maintainer's word
-			return fmt.Sprintf("the claim says a maintainer wrote it, but an agent posted it from %s's account (it carries an agent signature); cite the person's own comment", found.User.Login), nil
+		if agentSigRE.MatchString(found.Body) && !agentWordRE.MatchString(e.Claim) {
+			// gtk-office-suite#1964 passed an agent's comment, posted from the
+			// owner's account, as the maintainer's word; tuna-mail#14 passed
+			// one as a "standing ruling" by not saying maintainer at all.
+			// Whatever the claim says, it must say an agent wrote it.
+			return fmt.Sprintf("an agent posted this comment from %s's account (it carries an agent signature), and the claim does not say so; say it is an agent's comment, or cite the person's own", found.User.Login), nil
 		}
 		for _, q := range quoteRE.FindAllStringSubmatch(e.Claim, -1) {
 			if !strings.Contains(strings.ToLower(found.Body), strings.ToLower(q[1])) {

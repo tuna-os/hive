@@ -1685,6 +1685,8 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9003", "Maintainer states the preview half is merged", false}, // an agent, as the owner
 		{"issuecomment-9003", "a contributor agent reported the preview half merged", true},
 		{"issuecomment-9004", `maintainer wrote "Fix landed in #911"`, false}, // the full hive's decider, as the owner
+		{"issuecomment-9004", `Standing ruling reaffirmed: "Fix landed in #911"`, false}, // tuna-mail#14: no "maintainer", still an agent
+		{"issuecomment-9004", `the full hive's decider recorded "Fix landed in #911"`, true},
 		{"#7", "x", false},
 	} {
 		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}
