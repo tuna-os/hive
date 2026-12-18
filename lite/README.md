@@ -214,6 +214,25 @@ Scans skip anything an open issue already names.
 
 `hive-lite status` shows a 24-hour count of verdicts and filed findings.
 
+## RUN and the plumber: the pipeline unclogs itself
+
+**RUN** is a ruling for items whose next step is a CI run no agent can start or wait for. The decider names a workflow, a ref (the default branch or the PR's head) and inputs. hive-lite refuses a run that would publish: an input that publishes and isn't set to "false", a value that publishes, or publish steps in a workflow that has no input to turn them off (local workflows it calls are checked too). It then dispatches the run, or waits for the next one GitHub starts (a nightly, say), and gives the decider the run's conclusion, jobs, failed-job log tails and artifact names to rule on again (`plumb.go`).
+
+**The stall sweep** sends any item that has sat over 6 hours in a PR stage, with nothing running, to the decider (or to a person once its rulings are spent). No item stays in a stage forever.
+
+**The plumber** is hive-lite's self-improvement loop (`plumber.go`), run hourly by one spoke (`[plumber]` in its config):
+1. It reads the clogs of the last 6 hours: recurring failures from every spoke's log (counted once per kind), and items stuck or parked, from every spoke's database.
+2. A worker agent fixes the most important cause in hive-lite's own source, with a regression test.
+3. The fix ships only through a deterministic gate:
+   - it stays inside `lite/` and changes at most 400 lines;
+   - its new tests fail with the fix reverted (red);
+   - the full race suite passes with it (green). Both test runs happen in a container with no network, so agent-written code never runs on the host.
+4. An independent reviewer must approve it. The App then opens a PR into `feat/hive-lite` and merges it.
+5. A fix that touches a guardrail (`proxy.go`, `sandbox.go`, `plumb.go`, `plumber.go`, `github.go`) is opened as a PR but left for a person.
+6. `deploy/hive-lite-deploy.sh` runs every 10 minutes from a user timer. It builds whatever landed, restarts the spokes, and rolls back if one doesn't stay up.
+
+**Measuring it from outside:** `scripts/speed.py` reads GitHub only and compares hive-lite with the full hive. PRs from `hive-lite/*` branches count as hive-lite's, PRs from the Apps' other branches as the full hive's. It reports merges and issues closed per day, PR cycle time, unmerged closes, issues reopened after a merge, and PRs a person had to commit to.
+
 ## Roadmap
 
 hive-lite's aim: lite on tokens, lite on RAM, disk and CPU, lite on options

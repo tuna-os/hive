@@ -290,6 +290,19 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return g.followRun(ctx, b, is, pr) // a RUN in flight: nothing else moves it
 	}
 	needsHuman := hasLabel(is.Labels, g.cfg.Labels.NeedsHuman)
+	if (b.Stage == StPROpen || b.Stage == StFixing || b.Stage == StMergeReady) && pr != nil && !g.running(b.ID) {
+		// The stall sweep: whatever keeps an item in a PR stage this long,
+		// it gets a ruling (or a person). Parking changes the stage, so the
+		// clock restarts and the sweep cannot loop.
+		if d := g.store.InStageFor(b.ID); d > stallAfter {
+			why := fmt.Sprintf("stalled in %s for %s with no progress", b.Stage, d.Round(time.Minute))
+			if b.LastError != "" {
+				why += "; last error: " + b.LastError
+			}
+			log.Printf("%s: %s", b.ID, why)
+			return g.park(ctx, b, is, pr, why)
+		}
+	}
 	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) {
 		// parked for a human before the decider existed (or by an older
 		// build): the decider takes it now
@@ -935,6 +948,10 @@ func anyReported(checks []CheckRun) bool {
 	}
 	return false
 }
+
+// stallAfter: how long an item may sit in a PR stage before the stall sweep
+// takes it.
+const stallAfter = 6 * time.Hour
 
 // reopenGrace: how old a close must be before a reopened issue restarts.
 const reopenGrace = 10 * time.Minute

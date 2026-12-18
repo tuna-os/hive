@@ -26,11 +26,14 @@ Rule from James: add only what an AI co-maintainer cannot do without. Don't slow
 | Status page | school `127.0.0.1:3107`, reef `127.0.0.1:3109`. Or run `hive-lite status -config <hive.toml>`. |
 | Proxy | school `:3108`, reef `:3110`. It holds model keys; each sandboxed run gets only a per-run token. |
 | Runner image | `localhost/hive-lite-runner:fedora`, built from `lite/deploy/Containerfile.runner`. The previous image is tagged `:fedora-prev`. |
-| Feeder | `~/.local/share/hive-lite/feed.py`, run by `hive-lite-feed.timer` at :23 every hour. It keeps 10 items active per spoke. Its local skip list is `~/.local/share/hive-lite/feed-skip.txt`. |
+| Feeder | `~/.local/share/hive-lite/feed.py`, run by `hive-lite-feed.timer` at :23 every hour. It keeps 16 items active per spoke. Its local skip list is `~/.local/share/hive-lite/feed-skip.txt`. |
 | Cleaner | `~/.local/share/hive-lite/clean.sh`, run by `hive-lite-clean.timer` every 15 min. It keeps the build cache at 15 GB or less. Log: `clean.log`. |
 | Comparison log | `~/.local/share/hive-lite/hive-vs-hive-lite.md`, a watch log and gap list |
+| Plumber | runs inside `hive-lite@reef` every hour (`[plumber]` in reef's config). It ships its own fixes to `feat/hive-lite` through its gate; README "RUN and the plumber". Its log lines start with `plumber:`. |
+| Deployer | `~/.local/share/hive-lite/hive-lite-deploy.sh` (from `lite/deploy/`), run by `hive-lite-deploy.timer` every 10 min. It builds `origin/feat/hive-lite` from its own clone in `~/.local/share/hive-lite/deploy/src`, restarts both spokes, and rolls back if one doesn't stay up. The deployed commit is in `deploy/deployed`. |
+| Outside measure | `lite/scripts/speed.py --since … --until …`: hive-lite vs the full hive, from GitHub only |
 
-**Build and deploy:**
+**Build and deploy:** a push to `feat/hive-lite` deploys itself within 10 minutes (the deployer above). Run the suite before pushing. To deploy at once:
 
 ```sh
 cd lite

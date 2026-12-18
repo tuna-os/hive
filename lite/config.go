@@ -84,6 +84,19 @@ type Config struct {
 		SkipLabels  []string `toml:"skip_labels"`
 	} `toml:"intake"`
 
+	// Plumber: hive-lite's self-improvement loop (plumber.go). On one spoke
+	// only, the one whose roster holds hive-lite's own source repo.
+	Plumber struct {
+		Repo     string   `toml:"repo"`      // hive-lite's source repo, e.g. tuna-os/hive
+		Branch   string   `toml:"branch"`    // its branch, e.g. feat/hive-lite; fixes merge into it
+		Dir      string   `toml:"dir"`       // the source dir in it (default lite)
+		Hours    int      `toml:"hours"`     // between passes (default 1)
+		Logs     []string `toml:"logs"`      // every spoke's log, this one's included
+		Stores   []string `toml:"stores"`    // the other spokes' databases, read only
+		Test     []string `toml:"test"`      // go test arguments for the gate (default -race ./...)
+		MaxLines int      `toml:"max_lines"` // the largest change it may ship (default 400)
+	} `toml:"plumber"`
+
 	Agents    map[string]*Agent    `toml:"agents"`
 	Providers map[string]*Provider `toml:"providers"`
 
@@ -191,6 +204,12 @@ func loadConfig(path string) (*Config, error) {
 }
 
 func (c *Config) defaults() {
+	if c.Plumber.Dir == "" {
+		c.Plumber.Dir = "lite"
+	}
+	if c.Plumber.MaxLines == 0 {
+		c.Plumber.MaxLines = 400
+	}
 	f := &c.Forge
 	if f.Type == "" {
 		f.Type = "github"

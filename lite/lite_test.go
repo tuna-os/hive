@@ -2867,3 +2867,79 @@ func TestRunThatPublishesIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// The stall sweep: an item in a PR stage for over 6 hours with nothing
+// running goes to the decider with the reason, whatever kept it there
+// (bst-ci PR #205 sat 3 hours on a required check that never came, and
+// nothing in hive-lite noticed). No item stays in a stage forever.
+func TestStalledPRGoesToTheDecider(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "pending") // CI never finishes
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StPROpen || b.Decisions != 0 {
+		t.Fatalf("want a PR waiting on CI: %+v", b)
+	}
+	b := r.bead(t, 7)
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-7*time.Hour).Unix(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	p, _ := os.ReadFile(log)
+	if b := r.bead(t, 7); b.Decisions != 1 || !strings.Contains(string(p), "stalled in 030-pr-open") {
+		t.Fatalf("a stalled PR was not ruled on: %+v", b)
+	}
+}
+
+// The plumber's gate: a fix ships only with a new test, inside the source
+// dir, small; a guardrail file is flagged for a person.
+func TestPlumberGateRules(t *testing.T) {
+	if got := newTests("+func TestA(t *testing.T) {\n func TestOld(t *testing.T) {\n+func TestB(t *testing.T) {"); strings.Join(got, ",") != "TestA,TestB" {
+		t.Fatalf("new tests: %v", got)
+	}
+	cfg := &Config{}
+	cfg.Plumber.Dir, cfg.Plumber.MaxLines = "lite", 400
+	p := &Plumber{cfg: cfg}
+	ctx := context.Background()
+	if why, _ := p.gate(ctx, t.TempDir(), "HEAD", []string{"README.md"}, ""); !strings.Contains(why, "outside lite/") {
+		t.Errorf("outside the source dir: %q", why)
+	}
+	if why, _ := p.gate(ctx, t.TempDir(), "HEAD", []string{"lite/governor.go"}, "+x\n"); !strings.Contains(why, "no regression test") {
+		t.Errorf("no test: %q", why)
+	}
+	if why, guard := p.gate(ctx, t.TempDir(), "HEAD", []string{"lite/proxy.go"}, "+x\n"); guard != "lite/proxy.go" || why == "" {
+		t.Errorf("guardrail not flagged: %q %q", why, guard)
+	}
+	big := strings.Repeat("+x\n", 401)
+	if why, _ := p.gate(ctx, t.TempDir(), "HEAD", []string{"lite/governor.go"}, big); !strings.Contains(why, "at most 400") {
+		t.Errorf("too big: %q", why)
+	}
+}
+
+// The plumber reads clogs from the logs once per kind, not per item, and
+// leaves usage limits out (agent selection handles those).
+func TestPlumberDigestGroupsClogs(t *testing.T) {
+	dir := t.TempDir()
+	lg := filepath.Join(dir, "spoke.log")
+	now := time.Now().UTC()
+	line := func(d time.Duration, s string) string {
+		return now.Add(-d).Format("2006/01/02 15:04:05") + " " + s + "\n"
+	}
+	os.WriteFile(lg, []byte(line(time.Hour, "o/r#1: worker failed: claude: the agent made no change; the agent said: x")+
+		line(time.Hour, "o/r#2: worker failed: claude: the agent made no change; the agent said: x")+
+		line(time.Hour, "agent kiro: usage limit, cooling until later")+
+		line(9*time.Hour, "o/r#3: decider failed: old")), 0o644)
+	cfg := &Config{DataDir: dir}
+	cfg.Plumber.Logs = []string{lg}
+	st, err := openStore(filepath.Join(dir, "hive.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	d := (&Plumber{cfg: cfg}).Digest(now.Add(-6 * time.Hour))
+	if !strings.Contains(d, "- 2x ") || strings.Contains(d, "usage limit") || strings.Contains(d, "old") {
+		t.Fatalf("digest:\n%s", d)
+	}
+}
