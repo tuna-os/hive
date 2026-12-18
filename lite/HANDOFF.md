@@ -48,7 +48,7 @@ hive-lite tries a role's agents least recently used first. An agent that hits a 
 | Agent | Source | How it runs | State |
 |---|---|---|---|
 | `claude`, `opus` | Claude account A (OAuth) | proxied | working; account at 96% of its usage |
-| `claude-b`, `opus-b` | Claude account B | proxied | **not set up**: James must run `claude setup-token` on B and add `CLAUDE_CODE_OAUTH_TOKEN_B` to both env files |
+| `claude-b`, `opus-b` | Claude account B | proxied | works since 2026-12-18 10:10Z (token in both env files) |
 | `agy`, `agy-opus` | Antigravity (agy), Claude/GPT quota | its login is copied into the run's home (`home_files`) | working; quota draining, resting until 05:48 UTC |
 | `agy-gemini` | Antigravity, Gemini 4 Hydrogen | same | quota out until Dec 19 03:11 UTC |
 | `kiro-sonnet`, `kiro-ergo`, `kiro-opus` | Kiro (`pi` + `pi-kiro-api`, patched to read `KIRO_BASE_URL`) | proxied (`KIRO_API_KEY`) | working; Ergo hits Kiro's per-user request-rate limit at times |
