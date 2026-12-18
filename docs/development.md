@@ -6,7 +6,7 @@ This guide describes the local workflow to change the Hive Go codebase on the `v
 
 - Git and GitHub CLI (`gh`) for normal issue and PR workflows.
 - Go `1.25.6`, as declared by [`src/go.mod`](../src/go.mod).
-- Docker or Podman if you test containerized contributor relay or deployment paths.
+- Docker or Podman if you test the relay or deployment paths of a containerized contributor.
 - `tmux` for local agent/contributor workflows that attach CLIs to terminal sessions.
 - `just` if you use the repository's helper recipes (`brew install just` on macOS, or install from the `just` project for your platform).
 - Optional agent CLIs for the agents you test locally: Claude Code, GitHub Copilot/`gh`, Gemini, Bob, Goose, Codex, Pi, or Antigravity.
@@ -47,10 +47,10 @@ go test ./...
 ```
 
 The `src/test/` package holds the inception e2e/regression suite. Those tests
-talk to a **live hive over the network** and sit behind the `integration` build
-tag, so the command above compiles the package but runs none of them — a plain
-`go test ./...` will never exercise this suite, and a green run says nothing
-about it. To actually run it:
+talk to a **live hive over the network**. They sit behind the `integration`
+build tag, so the command above compiles the package but runs none of them.
+A plain `go test ./...` never runs this suite, and a green run says nothing
+about it. To run it:
 
 ```bash
 cd src
@@ -58,12 +58,12 @@ HIVE_URL=http://<host>:<port> HIVE_TOKEN=<token> go test -tags integration ./tes
 ```
 
 The suite skips itself (exit 0) when `HIVE_URL` is unset or the endpoint does
-not answer a fast TCP dial, so a passing run without those variables means
+not answer a fast TCP dial. A run that passes without those variables means
 "skipped", not "verified". Run it when you touch inception code; the normal
 `go test ./pkg/...` loop is enough otherwise. See `src/test/doc.go` for the
 package's own description.
 
-If a local environment dependency prevents a full run, include the failing package and error summary in the PR and still run the narrower package tests affected by your change.
+If a local environment dependency prevents a full run, include the package that fails and a summary of the error in the PR. Also run the smaller package tests that your change affects.
 
 Useful narrower loops:
 
@@ -101,13 +101,14 @@ go test $PKGS         -short -race -count=1                      # test (rest i/
 
 `pkg/hub` and `pkg/agent` are each sliced across several jobs by test
 *function* (they are single packages too slow to run whole). Everything else
-from `go list ./pkg/... ./cmd/... ./internal/...` is partitioned into balanced
+from `go list ./pkg/... ./cmd/... ./internal/...` goes into balanced
 buckets. The union of the shards is the same package set as the fast lane.
+
 Every test job also runs with `-v` and posts its slowest test functions to the
 job's step summary. Look there before you use a local profile when the gate
-feels slow. The sharded runs add `-shuffle=on` (the seed is in the log); the
-fast lane does not, so an order-dependent test outside `pkg/dashboard` shows
-up as a filed issue rather than as a red PR.
+feels slow. The sharded runs add `-shuffle=on` (the seed is in the log). The
+fast lane does not. An order-dependent test outside `pkg/dashboard` therefore
+shows up as a filed issue, not as a red PR.
 
 What changes between your loop and the gate is the *flags*, not the coverage.
 To reproduce the PR gate locally, run the fast-lane command above.
@@ -115,25 +116,24 @@ To reproduce the PR gate locally, run the fast-lane command above.
 What each flag changes:
 
 - **`-race`** is the one most likely to catch a bug you would otherwise ship. A
-  data race or a lock-ordering mistake usually passes a non-race run every time
-  and only surfaces under load in production. This repository has repeatedly
-  paid for that: see the `writeMu` / `WriteControl` reasoning in
-  [`src/pkg/dashboard/contribute_ws.go`](../src/pkg/dashboard/contribute_ws.go),
-  which exists because concurrent writers to a single WebSocket produced real
-  mutex re-entrancy deadlocks. If you run only one thing before pushing, run
-  the race build of the packages you touched.
+  data race or a lock-order mistake usually passes a non-race run.
+  It shows only under load in production. This repository has paid for that
+  many times. See the `writeMu` / `WriteControl` notes in
+  [`src/pkg/dashboard/contribute_ws.go`](../src/pkg/dashboard/contribute_ws.go).
+  They exist because many writers on one WebSocket at once caused
+  deadlocks from mutex re-entrancy. Before you push, run
+  the race build of the packages you changed.
 - **`-short`** sets `testing.Short()`, so any test guarded by
   `if testing.Short() { t.Skip(...) }` does **not** run in CI. This cuts both
   ways, and both directions bite. A slow test you write without a `Short` guard
   runs in every test job and adds to the gate's wall clock. A test you write
-  *behind* a `Short` guard is never executed by the gate at all — a green
-  required check says nothing about it, exactly as a plain run says nothing
+  *behind* a `Short` guard never runs in the gate. A green
+  check that is required says nothing about it, as a plain run says nothing
   about the `integration` suite above. Guard slow *setup*, not the assertion
   that proves your fix.
 - **`-count=1`** disables the test result cache. Without it, an unchanged
-  package reports its previous verdict instead of re-running, which is
-  precisely what you do not want when you are trying to reproduce a failure or
-  chase a flake.
+  package reports its old verdict and does not run again. You do not want
+  this when you try to reproduce a failure or find a flaky test.
 
 Two flags that appear in CI but are *not* part of the PR gate:
 
@@ -143,12 +143,11 @@ Two flags that appear in CI but are *not* part of the PR gate:
   `-timeout`, so each test binary gets Go's default of 10 minutes. On a pull
   request that bound applies to each whole package, and the fast-lane job
   itself stops after 30 minutes (`timeout-minutes: 30`).
-- **`-coverprofile`** is added by the fast lane and by each shard to feed a per-package coverage
-  report. Coverage is scored, but it is not the required merge gate; a failing
-  test is.
+- **`-coverprofile`** The fast lane and each shard add it to feed a coverage
+  report for each package. The report scores coverage, but it is not the required merge gate. A test that fails is.
 
-Neither the PR gate nor the cron runs `./test/...`: both enumerate
-`./pkg/... ./cmd/... ./internal/...` explicitly, and the integration suite additionally needs
+Neither the PR gate nor the cron runs `./test/...`. Both list
+`./pkg/... ./cmd/... ./internal/...` explicitly. The integration suite also needs
 the `integration` build tag and a live hive, as described above.
 
 ## Test (Node.js proxy and dashboard)
@@ -223,8 +222,8 @@ go vet ./...
 ## If CI says "NOTICE is out of date"
 
 `NOTICE` lists every Go module compiled into the shipped binaries. It is
-**generated**, not hand-edited, so any change to `src/go.mod` or `src/go.sum`
-— including a Dependabot version bump — makes it stale and fails the
+**generated**, not hand-edited. Any change to `src/go.mod` or `src/go.sum`
+(including a Dependabot version bump) makes it stale and fails the
 `notice-drift` job ("NOTICE matches the module graph") in
 `.github/workflows/go-security-analysis.yml`.
 
@@ -236,24 +235,24 @@ bash src/scripts/generate-notice.sh   # writes NOTICE at the repo root
 
 Three things that will otherwise cost you a CI round trip:
 
-- **Commit the output verbatim.** The check is byte-exact. Do not reformat it,
-  do not strip trailing whitespace — several dependency licences contain
-  trailing spaces on their own lines, and removing them produces a permanent
-  diff against what CI generates.
+- **Commit the output verbatim.** The check is byte-exact. Do not reformat it.
+  Do not strip trailing whitespace. Several dependency licences contain
+  trailing spaces on their own lines. If you remove them, the output always
+  differs from what CI generates.
 - **The generator needs the module's Go toolchain.** `src/go.mod` pins a
-  specific version; running under an older `go` makes `go-licenses` fail to
-  resolve stdlib packages and abort before writing anything. Set
+  specific version. With an older `go`, `go-licenses` cannot
+  resolve packages of the standard library and stops before it writes anything. Set
   `GOTOOLCHAIN` to the pinned version if your default `go` is older.
-- **A red `notice-drift` is not always yours.** Because `NOTICE` lives on the
-  branch, a dependency bump merged without regenerating it leaves `v4` itself
-  stale — and then *every* open PR inherits the failure, including docs-only
-  ones. Check whether `v4` is clean before you blame your change.
+- **A red `notice-drift` is not always yours.** `NOTICE` lives on the
+  branch. If someone merges a dependency bump and does not regenerate it, `v4` itself
+  is stale. Then *every* open PR gets the failure, also docs-only
+  ones. Check that `v4` is clean before you blame your change.
 
-A `FORBIDDEN` result is a different problem: the module graph contains a
-licence the project cannot ship (this is how an AGPL-3.0 dependency was caught
-in #5016). That needs the dependency removed or replaced, not a regeneration.
+A `FORBIDDEN` result is a different problem: the module graph has a
+licence the project cannot ship. This is how CI caught an AGPL-3.0 dependency
+in #5016. Remove or replace the dependency. Do not regenerate.
 
-There is no public `just lint` recipe in the current root `Justfile`; use `go vet ./...` for the repository's documented local lint-equivalent check, plus `gofmt`, `go build`, and targeted `go test` for the files you change.
+There is no public `just lint` recipe in the current root `Justfile`; use `go vet ./...` as the documented local check that replaces lint. Also run `gofmt`, `go build`, and `go test` on the files you change.
 
 ## Running Hive locally
 
@@ -279,14 +278,14 @@ The root [`Justfile`](../Justfile) is the discoverable entry point for contribut
 just --list
 ```
 
-Current public recipes focus on the **contribute** workflow:
+The current public recipes are for the **contribute** workflow:
 
 - `just contribute-check <backend>` — read-only preflight for an agent backend CLI.
 - `just contribute-setup <backend>` — one-time setup for GitHub auth, hub registration, and backend readiness.
 - `just contribute-hive [backend] [mode]` — start contribution work for a hive; it uses a container by default, or local mode on request.
 - `just contribute-status`, `just contribute-browse`, and `just contribute-stop` — inspect, discover, or stop contributor relay activity.
-- `just contribute-k8s [namespace] [outfile] [image_tag]` — print Kubernetes manifests for a headless contributor workload; it prints or writes the manifest you request and does not apply it.
-- `just hive-api <endpoint>` and `just hive-api-docs` — inspect hub API endpoints for the configured hive.
+- `just contribute-k8s [namespace] [outfile] [image_tag]` — print Kubernetes manifests for a headless contributor workload. It writes the manifest you request and does not apply it.
+- `just hive-api <endpoint>` and `just hive-api-docs` — look at the API endpoints of the hub for the configured hive.
 
 Deployment and development tasks that `just --list` does not show are not public recipes today. Use the Go, Docker Compose, and Kubernetes commands documented in the README and `src/docs/` for those workflows.
 
