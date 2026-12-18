@@ -234,6 +234,7 @@ type CI struct {
 	State  string // none | pending | success | failure
 	Failed []CheckRun
 	Checks []CheckRun // the checks that gate the merge, newest run of each
+	Idle   bool       // nothing on the sha is still running
 }
 
 func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
@@ -259,8 +260,25 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 		return CI{State: "pending"}, nil
 	}
 	if len(required) > 0 {
-		return gateOnRequired(required, runs.CheckRuns, st.Statuses), nil
+		ci := gateOnRequired(required, runs.CheckRuns, st.Statuses)
+		ci.Idle = idle(runs.CheckRuns, st.Statuses)
+		if ci.State == "pending" && ci.Idle {
+			// A required check is missing and nothing else runs, so it may
+			// never come (a renamed job). A failure the PR caused is worth
+			// a fix round meanwhile; one main shares is not (bst-ci#205).
+			var red []CheckRun
+			for _, c := range runs.CheckRuns {
+				if c.Conclusion == "failure" || c.Conclusion == "timed_out" {
+					red = append(red, c)
+				}
+			}
+			if red = f.notOnBase(ctx, repo, red); len(red) > 0 {
+				ci.State, ci.Failed = "failure", red
+			}
+		}
+		return ci, nil
 	}
+	ci.Idle = idle(runs.CheckRuns, st.Statuses)
 	ci.Checks = runs.CheckRuns
 	for _, s := range st.Statuses {
 		ci.Checks = append(ci.Checks, CheckRun{Name: s.Context, Status: "completed", Conclusion: s.State})
@@ -522,6 +540,21 @@ type commitStatus struct {
 	State       string `json:"state"`
 	Description string `json:"description"`
 	TargetURL   string `json:"target_url"`
+}
+
+// idle: every check run and commit status on the sha has finished.
+func idle(runs []CheckRun, statuses []commitStatus) bool {
+	for _, c := range runs {
+		if c.Status != "completed" {
+			return false
+		}
+	}
+	for _, s := range statuses {
+		if s.State == "pending" {
+			return false
+		}
+	}
+	return true
 }
 
 // gateOnRequired is the CI state as GitHub gates the merge: only required

@@ -43,19 +43,19 @@ Keep Go's temp files out of /tmp, which is near its quota; the `GOTMPDIR` above 
 
 ## Inference sources
 
-hive-lite tries a role's agents least recently used first. An agent that hits a usage limit rests until the reset time its CLI reports, or 30 minutes if it doesn't report one. Fallback agents run only when no other agent can.
+hive-lite tries a role's agents least recently used first. An agent that hits a usage limit rests until the reset time its CLI reports ("resets in 3h", an epoch, or "resets at <RFC 3339 time>"; a monthly quota rests to the 1st, at most 8 days), or 30 minutes if it doesn't report one. Fallback agents run only when no other agent can.
 
 | Agent | Source | How it runs | State |
 |---|---|---|---|
 | `claude`, `opus` | Claude account A (OAuth) | proxied | working; account at 96% of its usage |
 | `claude-b`, `opus-b` | Claude account B | proxied | works since 2026-12-18 10:10Z (token in both env files) |
-| `agy`, `agy-opus` | Antigravity (agy), Claude/GPT quota | its login is copied into the run's home (`home_files`) | working; quota draining, resting until 05:48 UTC |
+| `agy`, `agy-opus` | Antigravity (agy), Claude/GPT quota | its login is copied into the run's home (`home_files`) | quota out until Dec 21 17:56 UTC |
 | `agy-gemini` | Antigravity, Gemini 4 Hydrogen | same | quota out until Dec 19 03:11 UTC |
-| `kiro-sonnet`, `kiro-ergo`, `kiro-opus` | Kiro (`pi` + `pi-kiro-api`, patched to read `KIRO_BASE_URL`) | proxied (`KIRO_API_KEY`) | working; Ergo hits Kiro's per-user request-rate limit at times |
-| `muse-spark`, `muse-ember` (fallback) | Meta muse-code (`MUSE_META_API_KEY`) | proxied, via `-c endpoint_transport=…` | works since 9f2ca8124 (2026-12-18 07:25Z) |
-| `opencode` (fallback) | opencode free Zen models | no key | working |
+| `kiro-sonnet`, `kiro-ergo`, `kiro-opus` | Kiro (`pi` + `pi-kiro-api`, patched to read `KIRO_BASE_URL`) | proxied (`KIRO_API_KEY`) | **monthly quota exhausted** (`MONTHLY_REQUEST_COUNT`, 2026-12-18 ~15:30Z); rests until the 1st |
+| `muse-spark`, `muse-ember` (fallback) | Meta muse-code (`MUSE_META_API_KEY`) | proxied, via `-c endpoint_transport=…` | subscription quota out until Dec 21 00:00 UTC |
+| `opencode` (fallback) | opencode free Zen models | no key | free limit hit at times (no reset time given) |
 
-The resting state lives in memory, so after a restart each exhausted agent fails one run before it rests again. That's cheap, so it was left alone.
+The resting state is kept in SQLite (`cooling` table), so it survives a restart. As of 2026-12-18 16:30Z only the two Claude accounts have quota; expect fewer runs until Dec 19-21.
 
 ## Intake (top of the funnel, since 2026-12-18)
 

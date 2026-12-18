@@ -427,6 +427,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	switch ci.State {
 	case "pending":
 		b.Stage = StPROpen
+		if name := missingRequired(ci); name != "" && g.store.InStageFor(b.ID) > requiredGrace {
+			// Every other check finished an hour ago and this one never
+			// came: the branch rule likely names a job no workflow runs.
+			// Only a person can change the rule, so no ruling is spent.
+			g.escalate(ctx, b, fmt.Sprintf("%s %q never reported on %s while every other check finished; the branch rule may name a check no workflow runs any more", parkNoRequired, name, short(pr.Head.SHA)))
+		}
 		return candidate{}, false
 	case "failure":
 		if b.CIHandledSHA != pr.Head.SHA {
@@ -869,11 +875,32 @@ const parkNoCI = "the reviewer approved, but the repo reports no CI on this PR"
 // gateRecheck is how often a PR parked at the merge gate is checked again.
 var gateRecheck = 10 * time.Minute
 
+// parkNoRequired starts the reason for parking a PR whose required check
+// never reports.
+const parkNoRequired = "the required check"
+
+// requiredGrace: how long a PR waits on a required check that never reports.
+const requiredGrace = time.Hour
+
+// missingRequired names a required check that has not reported while
+// nothing else on the head is running.
+func missingRequired(ci CI) string {
+	if !ci.Idle {
+		return ""
+	}
+	for _, c := range ci.Checks {
+		if c.Status == "expected" {
+			return c.Name
+		}
+	}
+	return ""
+}
+
 // gateParked: the bead was parked only because the merge gate could not
 // pass (CI red after the fix rounds, or no CI at all), not for a person's
 // decision. These reasons are hive-lite's own wording.
 func gateParked(lastErr string) bool {
-	return strings.Contains(lastErr, "(last feedback: ci)") || strings.HasPrefix(lastErr, parkNoCI) ||
+	return strings.Contains(lastErr, "(last feedback: ci)") || strings.HasPrefix(lastErr, parkNoCI) || strings.HasPrefix(lastErr, parkNoRequired+" ") ||
 		strings.Contains(lastErr, "MERGE refused: CI is failing")
 }
 

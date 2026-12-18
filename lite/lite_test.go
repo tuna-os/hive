@@ -243,6 +243,8 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
 		case "matrix-no-lint":
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
+		case "matrix-no-lint-red": // the required check never reports; another check the PR broke failed
+			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
 		case "rerun-red": // passed once, then a re-run failed
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "failure"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "success"})
@@ -1950,6 +1952,10 @@ func TestLimitReset(t *testing.T) {
 		"Claude AI usage limit reached|1797560000":       time.Unix(1797560000, 0).Sub(now),
 		"resets in 30s":  time.Minute,        // at least a minute
 		"Resets in 400h": 8 * 24 * time.Hour, // at most eight days
+		// muse: the window's end as a timestamp.
+		"API error 429: Subscription quota exhausted. Your usage window resets at 2026-12-21T00:00:00Z.": 72 * time.Hour,
+		// Kiro: a monthly quota lasts to the month's end (here past the clamp).
+		`Kiro API error: {"__type":"ServiceQuotaExceededException","message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}`: 8 * 24 * time.Hour,
 	} {
 		if got := limitReset(in, now).Sub(now); got != want {
 			t.Errorf("%q: %v, want %v", in, got, want)
@@ -1957,6 +1963,10 @@ func TestLimitReset(t *testing.T) {
 	}
 	if !limitReset("rate limited", now).IsZero() {
 		t.Error("no reset in the message must give zero")
+	}
+	late := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	if got := limitReset("reason: MONTHLY_REQUEST_COUNT", late); !got.Equal(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("a monthly limit late in the month: %v, want the 1st", got)
 	}
 }
 
@@ -2602,6 +2612,79 @@ func TestFailureAlsoOnDefaultBranchDoesNotBlock(t *testing.T) {
 	}
 }
 
+// bst-ci#205: the branch rule still required "actionlint" after its job was
+// folded into "Test", so the required check never reported and CI read
+// pending forever, while "Test" failed on the PR's own ruff error (green on
+// main). With nothing left running, a failure the PR caused gets a fix
+// round; one that main shares stays a wait.
+func TestMissingRequiredCheckStillSurfacesThePRsFailure(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"Lint"}
+	r.fk.checks["pr"] = "matrix-no-lint-red"
+	r.fk.checks["main"] = "matrix-no-lint"
+	ci, err := r.a.forge.CIState(context.Background(), "o/r", "pr")
+	if err != nil || ci.State != "failure" || len(ci.Failed) != 1 || ci.Failed[0].Name != "sailfin:tuna" {
+		t.Fatalf("PR-caused failure hidden behind a missing required check: %+v err %v", ci, err)
+	}
+	r.fk.checks["main"] = "matrix-no-lint-red"
+	if ci, _ := r.a.forge.CIState(context.Background(), "o/r", "pr"); ci.State != "pending" {
+		t.Fatalf("a failure main shares must not block: %q", ci.State)
+	}
+}
+
+// gtk-office-suite#1875: the PR said its "Render parity" check was the
+// measurement, that check failed ("green -> amber"), and the reviewer, who
+// saw no CI at all, approved; the merge closed the issue. The reviewer now
+// sees every check on the head that has not passed, and the rule.
+func TestReviewerSeesChecksThatHaveNotPassed(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := newRig(t, "auto-merge", "PROMPT_LOG="+log)
+	r.fk.required = []string{"Lint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "matrix") // Lint (required) passed; sailfin:tuna failed
+	r.tick(t)
+	b, _ := os.ReadFile(log)
+	var review string
+	for _, p := range strings.Split(string(b), "=====") {
+		if strings.Contains(p, "independent reviewer") {
+			review = p
+		}
+	}
+	if review == "" || !strings.Contains(review, "- sailfin:tuna: failure") || strings.Contains(review, "- Lint: success") {
+		t.Fatalf("reviewer prompt lacks the checks that have not passed:\n%s", review)
+	}
+	if !strings.Contains(reviewerRules, "names a CI check as its measurement") {
+		t.Fatal("reviewer is not told to hold a PR whose own measurement failed")
+	}
+}
+
+// ...and when nothing failed, a required check that never reports while
+// every other check finished parks the PR with the check's name after an
+// hour, instead of a silent wait; a person must fix the branch rule. Once
+// the gate passes, the PR goes back into the pipeline by itself.
+func TestRequiredCheckThatNeverReportsIsEscalated(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Governor.MaxDecisions = 0
+	r.fk.required = []string{"actionlint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success") // "test" passes; "actionlint" never comes
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StPROpen {
+		t.Fatalf("parked too early: %+v", b)
+	}
+	b := r.bead(t, 7)
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-2*time.Hour).Unix(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	b = r.bead(t, 7)
+	if b.Stage != StNeedsHuman || !strings.Contains(b.LastError, `"actionlint"`) || !gateParked(b.LastError) {
+		t.Fatalf("want a gate park naming the check, got %+v", b)
+	}
+}
+
 // The decider's Discussion labelled an agent's comment posted from the
 // owner's account "(maintainer)", and the evidence check then rejected the
 // ruling for trusting that label: 27 of 35 rejections on 2026-12-18, each a
@@ -2619,6 +2702,12 @@ func TestDiscussionMarksAgentComments(t *testing.T) {
 	}
 	if !strings.Contains(out, "hanthor (maintainer), issuecomment-5678") {
 		t.Fatalf("the maintainer's own comment lost its label:\n%s", out)
+	}
+	// Three rulings were still rejected after that: the claim said "Earlier
+	// ruling: ..." and the check, rightly strict since tuna-mail#14, wants
+	// the word agent. The rules say how to cite one, and that form passes.
+	if !strings.Contains(deciderRules, `begin the claim with "An agent's comment:"`) || !agentWordRE.MatchString("An agent's comment: \"stays open\"") {
+		t.Fatal("the decider is not told how to cite an agent's comment")
 	}
 }
 
