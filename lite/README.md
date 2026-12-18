@@ -367,6 +367,9 @@ Not carried over from the full hive: the leaderboard, evals, standby lanes, repo
 negotiation, quota holds, federation, and dashboard UIs. A relay that asks for them is answered,
 or its frame is ignored.
 
+
+**Registering** needs proof of identity, unlike the full hive: `POST /api/contribute/register` with `{"github_username": "<login>"}` and `Authorization: Bearer <that login's GitHub token>`. hive-lite checks the token's `/user` login and does not keep the token. Otherwise anyone could register as anyone and be handed an App token. Relays never call it; contributors imported from the full hive keep their registration tokens.
+
 ## Roadmap
 
 hive-lite's aim: lite on tokens, lite on RAM, disk and CPU, lite on options

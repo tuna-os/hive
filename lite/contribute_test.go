@@ -287,10 +287,26 @@ func TestContributeRegister(t *testing.T) {
 	cr := newContribRig(t)
 	srv := httptest.NewServer(http.HandlerFunc(cr.h.register))
 	defer srv.Close()
-	resp, err := http.Post(srv.URL, "application/json", strings.NewReader(`{"github_username":"newbie"}`))
-	if err != nil {
-		t.Fatal(err)
+	post := func(login, bearer string) *http.Response {
+		req, _ := http.NewRequest("POST", srv.URL, strings.NewReader(`{"github_username":"`+login+`"}`))
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
 	}
+	// the full hive takes the login on faith: anyone could register as anyone
+	// and get an App token. hive-lite needs the GitHub token of that login.
+	if resp := post("newbie", ""); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("registered without proof of identity: %d", resp.StatusCode)
+	}
+	if resp := post("newbie", "gh-mallory"); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("registered as someone else: %d", resp.StatusCode)
+	}
+	resp := post("newbie", "gh-newbie")
 	var out map[string]string
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	resp.Body.Close()

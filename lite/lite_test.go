@@ -80,6 +80,13 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var in map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&in)
 	switch {
+	case r.URL.Path == "/user" && r.Method == "GET": // a GitHub token's own login: "Bearer gh-<login>"
+		login, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer gh-")
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		out(map[string]string{"login": login})
 	case p == "" && r.Method == "GET":
 		out(map[string]string{"default_branch": "main"})
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":

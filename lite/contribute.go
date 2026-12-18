@@ -12,6 +12,7 @@ package main
 // contribute_ws.go: the WebSocket protocol, leases and PR adoption.
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -20,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -230,14 +232,26 @@ func (h *ContributeHub) routes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/contribute/ws", h.serveWS)
 }
 
-// register is the full hive's: a self-asserted login becomes a newcomer, and
-// the registration token is shown once (only its hash is kept).
+// register makes a login a newcomer and shows its registration token once
+// (only the hash is kept). Unlike the full hive, which takes the login on
+// faith, it needs that login's own GitHub token as the bearer: otherwise
+// anyone could register as anyone and be handed an App token. Relays never
+// call this; imported contributors keep their tokens.
 func (h *ContributeHub) register(w http.ResponseWriter, r *http.Request) {
+	bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || bearer == "" {
+		http.Error(w, `{"error":"send your GitHub token as Authorization: Bearer <token>: it proves the login is yours"}`, http.StatusUnauthorized)
+		return
+	}
 	var in struct {
 		GitHubUsername string `json:"github_username"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil || !loginRE.MatchString(in.GitHubUsername) {
 		http.Error(w, `{"error":"github_username is required"}`, http.StatusBadRequest)
+		return
+	}
+	if login, err := h.githubLogin(r.Context(), bearer); err != nil || !strings.EqualFold(login, in.GitHubUsername) {
+		http.Error(w, `{"error":"that GitHub token is not github_username's"}`, http.StatusForbidden)
 		return
 	}
 	if c, _ := h.store.Contributor(in.GitHubUsername); c != nil {
@@ -253,6 +267,30 @@ func (h *ContributeHub) register(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"contributor_id": c.ID, "registration_token": token,
 		"message": "Registered as a newcomer. Keep the token: it is shown once."})
+}
+
+// githubLogin is the login a GitHub token belongs to. The token is used
+// for this one call and not kept.
+func (h *ContributeHub) githubLogin(ctx context.Context, token string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", h.cfg.Forge.BaseURL+"/user", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("github: HTTP %d", resp.StatusCode)
+	}
+	var u struct {
+		Login string `json:"login"`
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&u)
+	return u.Login, err
 }
 
 // statusEndpoint is what an idle relay polls.
