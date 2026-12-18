@@ -1675,7 +1675,7 @@ func TestPipelineCountsTimeInStage(t *testing.T) {
 	if err := st.Save(old); err != nil {
 		t.Fatal(err)
 	}
-	p, done, err := st.Pipeline(time.Now(), time.Now().Add(-24*time.Hour))
+	p, done, _, err := st.Pipeline(time.Now(), time.Now().Add(-24*time.Hour), []string{"o/r"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1697,7 +1697,7 @@ func TestPipelineCountsTimeInStage(t *testing.T) {
 	if err := st.Save(old); err != nil {
 		t.Fatal(err)
 	}
-	p, _, _ = st.Pipeline(time.Now(), time.Now().Add(-24*time.Hour))
+	p, _, _, _ = st.Pipeline(time.Now(), time.Now().Add(-24*time.Hour), []string{"o/r"})
 	for _, c := range p {
 		if c.Stage == StFixing && (c.Moving != 1 || c.Stuck != 0) {
 			t.Errorf("fixing after a stage change: %+v", c)
@@ -1723,5 +1723,101 @@ func TestPipelineCountsTimeInStage(t *testing.T) {
 	resp.Body.Close()
 	if len(v.Pipeline) != len(activeStages) {
 		t.Errorf("api pipeline: %+v", v.Pipeline)
+	}
+}
+
+// Admission: a repo takes at most max_queued issues that have not started;
+// the rest wait outside the pipeline, labelled, and the status says so.
+func TestAdmissionBoundsTheQueue(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Governor.MaxQueued = 2
+	for n := 1; n <= 6; n++ {
+		r.fk.issues[n] = &Issue{Number: n, Title: fmt.Sprint("i", n), Labels: []Label{{"hive/actionable"}}}
+	}
+	if _, err := r.a.gov.reconcile(context.Background(), "o/r"); err != nil {
+		t.Fatal(err)
+	}
+	bs, _ := r.a.store.Beads("")
+	if len(bs) != 2 {
+		t.Fatalf("admitted %d beads, want 2", len(bs))
+	}
+	if l := r.a.status().Load["o/r"]; !strings.Contains(l, "4 waiting for a queue slot") {
+		t.Errorf("load %q", l)
+	}
+	// once a queued bead starts (has a PR), the next issue is admitted
+	bs[0].PR = 99
+	bs[0].Stage = StPROpen
+	if err := r.a.store.Save(bs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.a.gov.reconcile(context.Background(), "o/r"); err != nil {
+		t.Fatal(err)
+	}
+	if bs, _ = r.a.store.Beads(""); len(bs) != 3 {
+		t.Fatalf("after one started: %d beads, want 3", len(bs))
+	}
+}
+
+// A PR parked only because its CI was red goes back into the pipeline by
+// itself once its required checks pass, freeing the slot it held. A PR
+// parked for a person's decision does not.
+func TestGateParkedPRRecovers(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	park := func(why string) {
+		b := r.bead(t, 7)
+		b.Stage, b.Escalated, b.LastError, b.Retries, b.Decisions, b.BackoffUntil = StNeedsHuman, true, why, 3, 3, 0
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.fk.issues[7].Labels = []Label{{"hive/actionable"}, {r.a.cfg.Labels.NeedsHuman}}
+	}
+	// red: stays parked
+	park("3 fix rounds did not converge (last feedback: ci) (after 3 rulings by the decider)")
+	r.fk.checks[pr.Head.SHA] = "failure"
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman {
+		t.Fatalf("recovered on red CI: %s", b.Stage)
+	}
+	// green: back in the pipeline, label gone, a comment says why
+	r.fk.checks[pr.Head.SHA] = "success"
+	r.clearBackoff(t)
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.Stage == StNeedsHuman || b.Retries != 0 || b.Escalated {
+		t.Fatalf("not recovered on green CI: %+v", b)
+	}
+	if hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
+		t.Error("needs-human label still on the issue")
+	}
+	if !strings.Contains(comments(r, 7), "required checks pass now") {
+		t.Error("no comment saying why it resumed")
+	}
+	// parked for a person's decision: green CI does not unpark it
+	park("the decider escalated: needs a hardware token")
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman {
+		t.Fatalf("a decision escalation was undone: %s", b.Stage)
+	}
+}
+
+// The pipeline counts only the repos hive-lite works on; a held repo's
+// frozen beads are reported apart instead of as a clog.
+func TestPipelineLeavesOutHeldRepos(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	if _, err := r.a.store.Ensure("x/held", 1, "t", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.a.store.Ensure("o/r", 2, "t", ""); err != nil {
+		t.Fatal(err)
+	}
+	p, _, held, err := r.a.store.Pipeline(time.Now(), time.Now().Add(-time.Hour), []string{"o/r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p[0].Moving != 1 || held["x/held"] != 1 {
+		t.Fatalf("queued %+v, held %v", p[0], held)
 	}
 }

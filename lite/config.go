@@ -41,6 +41,7 @@ type Config struct {
 	Governor struct {
 		AutonomyMode   string  `toml:"autonomy_mode"` // advisory | pr-hold | auto-merge
 		MaxOpenPRs     int     `toml:"max_open_prs"`  // per repo; at or above it the repo drains
+		MaxQueued      int     `toml:"max_queued"`    // per repo: issues admitted but not yet started (default max_open_prs + 2)
 		MaxParallel    int     `toml:"max_parallel"`
 		RunTimeoutSec  int     `toml:"run_timeout_sec"`
 		IdleTimeoutSec int     `toml:"idle_timeout_sec"` // no model traffic for this long kills a run; <0 off
@@ -170,6 +171,9 @@ func (c *Config) defaults() {
 	}
 	if g.MaxOpenPRs <= 0 {
 		g.MaxOpenPRs = 3
+	}
+	if g.MaxQueued <= 0 {
+		g.MaxQueued = g.MaxOpenPRs + 2
 	}
 	if g.MaxParallel <= 0 {
 		g.MaxParallel = 2

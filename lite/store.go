@@ -422,26 +422,40 @@ var activeStages = []string{StActionable, StClaimed, StPROpen, StFixing, StMerge
 
 // Pipeline counts beads per active stage, and the beads that reached a
 // terminal stage since doneSince.
-func (s *Store) Pipeline(now time.Time, doneSince time.Time) ([]StageCount, map[string]int, error) {
-	rows, err := s.db.Query(`SELECT id, stage, stage_since FROM beads ORDER BY stage_since`)
+// Only the repos hive-lite works on count. Beads of other repos (held, or
+// taken out of the config) are frozen where they were and would show as a
+// clog that nothing will clear: held returns their open count per repo.
+func (s *Store) Pipeline(now time.Time, doneSince time.Time, repos []string) (out []StageCount, done map[string]int, held map[string]int, err error) {
+	rows, err := s.db.Query(`SELECT id, repo, stage, stage_since FROM beads ORDER BY stage_since`)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer rows.Close()
+	worked := map[string]bool{}
+	for _, r := range repos {
+		worked[r] = true
+	}
+	held = map[string]int{}
 	by := map[string]*StageCount{}
-	out := make([]StageCount, len(activeStages))
+	out = make([]StageCount, len(activeStages))
 	for i, st := range activeStages {
 		out[i].Stage = st
 		by[st] = &out[i]
 	}
-	done := map[string]int{}
+	done = map[string]int{}
 	for rows.Next() {
-		var id, stage string
+		var id, repo, stage string
 		var since int64
-		if err := rows.Scan(&id, &stage, &since); err != nil {
-			return nil, nil, err
+		if err := rows.Scan(&id, &repo, &stage, &since); err != nil {
+			return nil, nil, nil, err
 		}
 		c, ok := by[stage]
+		if !worked[repo] {
+			if ok {
+				held[repo]++
+			}
+			continue
+		}
 		if !ok {
 			if since >= doneSince.Unix() {
 				done[stage]++
@@ -460,5 +474,5 @@ func (s *Store) Pipeline(now time.Time, doneSince time.Time) ([]StageCount, map[
 			c.Moving++
 		}
 	}
-	return out, done, rows.Err()
+	return out, done, held, rows.Err()
 }

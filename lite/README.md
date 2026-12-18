@@ -87,6 +87,11 @@ beads. `/api/status` carries the same data as `pipeline` and `done_24h`. The
 time in a stage comes from `stage_since`, which changes only when the stage
 does, so retries and backoffs in one stage still count as stuck.
 
+**Backpressure.** Three rules keep a full repo from backing up the pipeline:
+- **Admission:** a repo takes at most `max_queued` issues that have not started (default `max_open_prs` + 2). Further labelled issues wait on the forge, outside the pipeline, and the status page counts them ("N waiting for a queue slot").
+- **Parked PRs resume:** a parked PR still holds one of its repo's PR slots. If it was parked only because the merge gate could not pass (red CI after the fix rounds, or no CI), hive-lite rechecks it every 10 minutes. Once its required checks pass, hive-lite removes `needs-human`, says so on the issue, and the PR goes back for review and the merge gate. A PR parked for a person's decision stays parked. The status page says when a repo drains because its slots wait on a person.
+- **Only worked repos are counted:** the chart counts only the repos in `forge.repos`. Beads of a held repo are frozen where they were, so they are listed apart instead of showing as a clog.
+
 ## Measured (karnataka, 2026-12-16)
 
 | Spec target | Bound | Measured |

@@ -172,6 +172,7 @@ type statusView struct {
 	API        APIStats          `json:"github_api"`
 	Pipeline   []StageCount      `json:"pipeline"`
 	DoneToday  map[string]int    `json:"done_24h"` // beads that reached merged / closed in the last 24 h
+	Held       map[string]int    `json:"held"`     // open beads of repos not worked now (held or out of the config)
 }
 
 // stageLabels name the pipeline stages for people.
@@ -247,7 +248,7 @@ func (a *app) status() statusView {
 	v.SpendToday, _ = a.store.SpendSince(startOfDayUTC(time.Now()))
 	v.Beads, _ = a.store.Beads("stage != ? OR updated_at > ?", StMerged, time.Now().Add(-48*time.Hour).Unix())
 	v.Runs, _ = a.store.Runs(20)
-	v.Pipeline, v.DoneToday, _ = a.store.Pipeline(time.Now(), time.Now().Add(-24*time.Hour))
+	v.Pipeline, v.DoneToday, v.Held, _ = a.store.Pipeline(time.Now(), time.Now().Add(-24*time.Hour), a.cfg.Forge.Repos)
 	if a.gov != nil {
 		a.gov.mu.Lock()
 		v.LastTick, v.TickMS, v.TickErr = a.gov.lastTick, a.gov.tickDur.Milliseconds(), a.gov.tickErr
@@ -311,6 +312,9 @@ func printStatus(v statusView) {
 		fmt.Println("cooling:", strings.Join(v.Cooling, ", "))
 	}
 	printPipeline(v.Pipeline, v.DoneToday)
+	for r, n := range v.Held {
+		fmt.Printf("          not counted: %s is held or out of the config (%d open items, frozen)\n", r, n)
+	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "\nBEAD\tSTAGE\tPR\tRETRIES\tVERDICT\tLEASE\tLAST ERROR")
 	for _, b := range v.Beads {
@@ -445,7 +449,7 @@ td,th{text-align:left;padding:.3rem .5rem;border-bottom:1px solid #8884;vertical
 <tr><th class="l">moving, under 6 h<span class="key" style="background:var(--moving)"></span></th><th class="c">stage</th><th><span class="key" style="background:var(--stuck)"></span>stuck, 6 h or more</th></tr>
 {{range .}}<tr title="{{.Tip}}"><td class="l"><div class="cell"><div class="bar mv" style="width:{{printf "%.1f" .MovPct}}%"></div><span class="n">{{.Moving}}</span></div></td>
 <td class="c">{{.Label}}</td><td><div class="cell"><div class="bar st" style="width:{{printf "%.1f" .StuckPct}}%"></div><span class="n">{{.Stuck}}</span>{{if .Stuck}}<span class="m">longest {{.Oldest}}</span>{{end}}</div></td></tr>{{end}}
-</table>{{end}}<p class="m">last 24 h: {{index .DoneToday "060-merged"}} merged · {{index .DoneToday "070-closed"}} closed · hover a row for the stuck items</p>
+</table>{{end}}<p class="m">last 24 h: {{index .DoneToday "060-merged"}} merged · {{index .DoneToday "070-closed"}} closed · hover a row for the stuck items{{range $r,$n := .Held}}<br>not counted: <code>{{$r}}</code> is held or out of the config ({{$n}} open items, frozen){{end}}</p>
 <h2>Running</h2>{{if .Jobs}}<table>{{range .Jobs}}<tr><td>{{.Bead}}</td><td>{{.Role}} {{.Why}}</td><td>{{ago .Started}}</td></tr>{{end}}</table>{{else}}<p class="m">idle</p>{{end}}
 <h2>Beads</h2>{{if .Beads}}<table><tr><th>bead</th><th>stage</th><th>PR</th><th>retries</th><th>verdict</th><th>last error</th></tr>
 {{range .Beads}}<tr><td>{{.ID}} <span class="m">{{.Title}}</span></td><td>{{.Stage}}</td><td>{{pr .PR}}</td><td>{{.Retries}}</td><td>{{.Verdict}}</td><td class="m">{{.LastError}}</td></tr>{{end}}</table>{{else}}<p class="m">none</p>{{end}}

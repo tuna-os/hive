@@ -168,9 +168,17 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	case len(prs) > 0:
 		load = "busy"
 	}
-	g.mu.Lock()
-	g.load[repo] = load
-	g.mu.Unlock()
+
+	// Admission: a repo takes at most max_queued issues that have not
+	// started. The rest stay labelled on the forge and wait outside the
+	// pipeline, so a backlog cannot pile up behind a repo whose PR slots are
+	// full (tunaOS, capped at 3 PRs, once held 10 queued beads).
+	queued, err := g.store.Beads("repo = ? AND stage = ? AND pr_number IS NULL", repo, StActionable)
+	if err != nil {
+		return nil, err
+	}
+	room := g.cfg.Governor.MaxQueued - len(queued)
+	waiting := 0
 
 	var out []candidate
 	seen := map[string]bool{}
@@ -178,6 +186,18 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		is := &issues[i]
 		if hasLabel(is.Labels, g.cfg.Labels.Hold) {
 			continue // hold on the issue: bypass entirely
+		}
+		if known, err := g.store.Bead(beadID(repo, is.Number)); err != nil {
+			return out, err
+		} else if known == nil {
+			if hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) {
+				continue
+			}
+			if room <= 0 {
+				waiting++
+				continue // not admitted yet: no slot in the queue
+			}
+			room--
 		}
 		b, err := g.store.Ensure(repo, is.Number, is.Title, is.HTMLURL)
 		if err != nil {
@@ -195,6 +215,26 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			return out, err
 		}
 	}
+	// What the status page says about the repo: the load, and why it drains.
+	show := load
+	if load == "drain" {
+		parked := 0
+		for issue := range prs {
+			if b, err := g.store.Bead(beadID(repo, issue)); err == nil && b != nil && b.Stage == StNeedsHuman {
+				parked++
+			}
+		}
+		if parked > 0 {
+			show = fmt.Sprintf("drain: %d of %d PR slots wait on a person", parked, len(prs))
+		}
+	}
+	if waiting > 0 {
+		show += fmt.Sprintf(" · %d waiting for a queue slot", waiting)
+	}
+	g.mu.Lock()
+	g.load[repo] = show
+	g.mu.Unlock()
+
 	// Beads whose PR left the open list: merged or closed by a human.
 	open, err := g.store.Beads("repo = ? AND stage IN (?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman)
 	if err != nil {
@@ -232,6 +272,23 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			return candidate{}, false
 		}
 		return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+	}
+	if b.Stage == StNeedsHuman && b.Escalated && needsHuman && pr != nil && gateParked(b.LastError) && time.Now().Unix() >= b.BackoffUntil {
+		// Parked only because the merge gate could not pass. The PR still
+		// holds one of the repo's PR slots, so a parked PR whose gate now
+		// passes goes back into the pipeline by itself instead of holding
+		// the slot until someone notices (tunaOS PR #5820).
+		b.BackoffUntil = time.Now().Add(gateRecheck).Unix()
+		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" {
+			if err := g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman); err == nil {
+				why, _, _ := strings.Cut(b.LastError, "\n")
+				_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf(
+					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why))
+				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
+				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy = 0, false, "", 0, 0, ""
+				b.Stage, needsHuman = StPROpen, false
+			}
+		}
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
@@ -350,7 +407,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if ci.State == "none" {
 		b.Stage = StPROpen
 		if !pr.CreatedAt.IsZero() && time.Since(pr.CreatedAt) > noCIGrace {
-			return g.park(ctx, b, is, pr, "the reviewer approved, but the repo reports no CI on this PR, and hive-lite auto-merges only on green CI: rule whether to merge it")
+			return g.park(ctx, b, is, pr, parkNoCI+", and hive-lite auto-merges only on green CI: rule whether to merge it")
 		}
 		return candidate{}, false
 	}
@@ -740,4 +797,18 @@ func formatEvidence(ev []Evidence) string {
 	}
 	s.WriteString("\n</details>")
 	return s.String()
+}
+
+// parkNoCI starts the reason for parking an approved PR in a repo with no CI.
+const parkNoCI = "the reviewer approved, but the repo reports no CI on this PR"
+
+// gateRecheck is how often a PR parked at the merge gate is checked again.
+var gateRecheck = 10 * time.Minute
+
+// gateParked: the bead was parked only because the merge gate could not
+// pass (CI red after the fix rounds, or no CI at all), not for a person's
+// decision. These reasons are hive-lite's own wording.
+func gateParked(lastErr string) bool {
+	return strings.Contains(lastErr, "(last feedback: ci)") || strings.HasPrefix(lastErr, parkNoCI) ||
+		strings.Contains(lastErr, "MERGE refused: CI is failing")
 }
