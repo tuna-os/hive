@@ -12,6 +12,8 @@ Wants=network-online.target
 [Service]
 EnvironmentFile=%h/.config/hive-lite/%i/env
 Environment=HIVE_LITE_CONFIG=%h/.config/hive-lite/%i/hive.toml
+# go (linuxbrew) for the plumber's gate; podman and git from /usr/bin
+Environment=PATH=/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 ExecStartPre=/usr/bin/mkdir -p %h/.local/state/hive-lite
 ExecStart=%h/.local/bin/hive-lite run
 # hosts without a persistent user journal (karnataka) would drop the logs

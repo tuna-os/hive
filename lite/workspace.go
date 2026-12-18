@@ -76,10 +76,14 @@ type Worktree struct {
 }
 
 // Checkout makes a fresh worktree of ref (a branch in the mirror).
+// errForgeDown: the forge could not be reached for a checkout. No agent ran,
+// so it costs the item no try (GitHub was unreachable 2026-12-18 19:56-20:09).
+var errForgeDown = fmt.Errorf("%w: the forge is unreachable", errInfra)
+
 func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, error) {
 	mirror, err := g.mirror(ctx, repo)
 	if err != nil {
-		return nil, fmt.Errorf("mirror: %w", err)
+		return nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
 	}
 	dir := filepath.Join(g.cfg.DataDir, "work", name)
 	if err := removeTree(dir); err != nil {

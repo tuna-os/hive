@@ -226,15 +226,24 @@ func (p *Plumber) gate(ctx context.Context, dir, base string, files []string, di
 			os.WriteFile(filepath.Join(dir, f), old, 0o644)
 		}
 	}
-	_, redErr := p.test(ctx, dir, "-count=1", "-run", run, ".")
+	redOut, redErr := p.test(ctx, dir, "-count=1", "-run", run, ".")
 	for f, b := range saved {
 		os.WriteFile(filepath.Join(dir, f), b, 0o644)
 	}
-	if redErr == nil {
+	var exit *exec.ExitError
+	switch {
+	case redErr == nil:
 		return "its new tests pass without the fix: " + strings.Join(tests, ", "), guard
+	case !errors.As(redErr, &exit) || !strings.Contains(redOut, "FAIL"):
+		// only a test that ran and failed is red; a runner that did not
+		// start proves nothing
+		return "the gate could not run: " + redErr.Error() + " " + tail(redOut, 500), guard
 	}
 	// green: the whole suite, race detector on
 	if out, err := p.test(ctx, dir, p.testArgs()...); err != nil {
+		if !errors.As(err, &exit) {
+			return "the gate could not run: " + err.Error(), guard
+		}
 		return "the suite fails with the fix: " + tail(out, 1500), guard
 	}
 	return "", guard
@@ -253,11 +262,11 @@ func (p *Plumber) testArgs() []string {
 func (p *Plumber) test(ctx context.Context, dir string, args ...string) (string, error) {
 	goroot, err := exec.Command("go", "env", "GOROOT").Output()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("go env: %w (is go on the service's PATH?)", err)
 	}
 	modcache, err := exec.Command("go", "env", "GOMODCACHE").Output()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("go env: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()

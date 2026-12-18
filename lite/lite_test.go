@@ -3126,3 +3126,33 @@ func TestCheckoutAfterAKilledCheckout(t *testing.T) {
 		t.Fatalf("checkout after a killed one: %v", err)
 	}
 }
+
+// GitHub was unreachable for a few minutes (2026-12-18 19:56-20:09): a
+// worker's or reviewer's checkout failed at "git fetch" and the failure
+// counted as one of the item's tries, as the decider's never did. An
+// outage costs nothing.
+func TestCheckoutOutageCostsNoTry(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Forge.GitURL = filepath.Join(t.TempDir(), "unreachable")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	if b := r.bead(t, 7); b.Retries != 0 || !strings.Contains(b.LastError, "mirror") {
+		t.Fatalf("an outage cost a try: %+v", b)
+	}
+}
+
+// The plumber's third pass (2026-12-18 20:25): go was not on the service's
+// PATH, so the red step could not run either, and "could not run" passed as
+// "fails without the fix". Red needs a real test failure; a gate that
+// cannot run says so.
+func TestPlumberGateNeedsARealRed(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // no go, no podman
+	cfg := &Config{}
+	cfg.Plumber.Dir, cfg.Plumber.MaxLines = "lite", 400
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "lite"), 0o755)
+	why, _ := (&Plumber{cfg: cfg}).gate(context.Background(), dir, "HEAD", []string{"lite/governor.go", "lite/lite_test.go"}, "+func TestX(t *testing.T) {\n+x\n")
+	if !strings.Contains(why, "could not run") {
+		t.Fatalf("want the gate to say it could not run, got %q", why)
+	}
+}

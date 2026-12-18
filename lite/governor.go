@@ -808,6 +808,15 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 				g.escalate(ctx, b, b.LastError)
 			}
 			log.Printf("%s: decider failed: %v", b.ID, err)
+		} else if errors.Is(err, errForgeDown) {
+			// The checkout could not reach the forge; no agent ran.
+			b.LastError, b.BackoffUntil = err.Error(), time.Now().Add(2*time.Minute).Unix()
+			if b.Stage == StClaimed {
+				b.Stage = StActionable
+			} else if c.role == "reviewer" {
+				b.Stage = prevStage
+			}
+			log.Printf("%s: %s waits: %v", b.ID, c.kind(), err)
 		} else if errors.Is(err, errLimit) {
 			// A subscription ran out: wait for it, and do not count a try.
 			b.LastError = err.Error()
