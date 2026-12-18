@@ -2810,7 +2810,7 @@ func TestRunRulingDispatchesAndRulesOnTheResult(t *testing.T) {
 	}
 	r.clearBackoff(t)
 	r.tick(t) // the run is still going: nothing else moves the item
-	if b := r.bead(t, 7); b.Plumb == "" || b.Decisions != 1 {
+	if b := r.bead(t, 7); b.Plumb == "" || b.RunsUsed != 1 || b.Decisions != 0 {
 		t.Fatalf("left the run early: %+v", b)
 	}
 	r.fk.mu.Lock()
@@ -2962,5 +2962,44 @@ func TestRunWaitTakesTheRunInProgress(t *testing.T) {
 	r.fk.runs[0].Status = "completed"
 	if run, _ := r.a.forge.FindRun(context.Background(), "o/r", p); run != nil {
 		t.Fatalf("a run finished before the ruling is not the one waited for: %+v", run)
+	}
+}
+
+// gtk-office-suite#3041: a RUN was the item's third and last ruling, so the
+// run's result went to a person instead of back to the decider. A RUN only
+// gathers facts: it uses no ruling, and an item gets at most two.
+func TestRunUsesNoRuling(t *testing.T) {
+	run := `{"decision":"RUN","run":{"workflow":"check.yml","dispatch":false},"rationale":"Measure it.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "DECISION_JSON="+run))
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".github", "workflows", "check.yml"), []byte("on:\n  schedule:\n    - cron: '0 3 * * *'\njobs: {}\n"), 0o644)
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "wf")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Measure it", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	b := r.bead(t, 7)
+	b.Decisions = r.a.cfg.Governor.MaxDecisions - 1 // one ruling left
+	r.a.store.Save(b)
+	finish := func() {
+		r.fk.mu.Lock()
+		r.fk.runs = []WorkflowRun{{ID: int64(900 + len(r.fk.writes)), Status: "completed", Conclusion: "success", CreatedAt: time.Now().Add(time.Minute).UTC().Format(time.RFC3339)}}
+		r.fk.mu.Unlock()
+	}
+	r.clearBackoff(t)
+	r.tick(t) // decider: RUN, its last ruling left untouched
+	if b := r.bead(t, 7); b.Plumb == "" || b.RunsUsed != 1 || b.Decisions != r.a.cfg.Governor.MaxDecisions-1 {
+		t.Fatalf("RUN used a ruling: %+v", b)
+	}
+	for i := 0; i < 3; i++ {
+		finish()
+		r.clearBackoff(t)
+		r.tick(t) // the result goes back to the decider, which asks for another run
+	}
+	b = r.bead(t, 7)
+	if b.RunsUsed != maxRuns || !strings.Contains(b.LastError, "run refused: this item has had its 2 runs") {
+		t.Fatalf("want two RUNs then a refusal: %+v", b)
 	}
 }

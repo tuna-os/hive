@@ -847,7 +847,11 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			infra = false
 		}
 		if res.Err == nil && d.Decision == "RUN" {
-			if why := checkRun(d.Run, wt.Dir, base, pr); why != "" {
+			why := checkRun(d.Run, wt.Dir, base, pr)
+			if b.RunsUsed >= maxRuns {
+				why = fmt.Sprintf("this item has had its %d runs; rule on what they showed", maxRuns)
+			}
+			if why != "" {
 				res.Err = errors.New("run refused: " + why)
 				infra = false
 			}

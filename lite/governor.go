@@ -326,14 +326,14 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf(
 					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why))
 				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
-				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy = 0, false, "", 0, 0, ""
+				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed = 0, false, "", 0, 0, "", 0
 				b.Stage, needsHuman = StPROpen, false
 			}
 		}
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
-		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions = 0, false, "", 0, 0
+		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, "", 0, 0, 0
 		b.Stage = StActionable
 		if pr != nil {
 			b.Stage = StPROpen
@@ -668,6 +668,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		unpark()
 		b.Stage, b.DecideWhy, b.Direction, b.DirectionPending = StClosed, "", "", false
 	case "RUN":
+		// a RUN gathers facts for the next ruling: it uses none (gtk-office-suite#3041)
+		b.Decisions--
+		b.RunsUsed++
 		if err := g.startRun(ctx, b, d); err != nil {
 			return err
 		}

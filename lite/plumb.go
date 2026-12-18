@@ -54,6 +54,7 @@ var (
 )
 
 const (
+	maxRuns    = 2 // RUNs an item may have before a person (they use no ruling)
 	plumbPoll  = 5 * time.Minute
 	plumbStart = 30 * time.Minute // a dispatch must start a run by then
 	plumbWait  = 26 * time.Hour   // the longest a run, or the wait for the next nightly, may take
