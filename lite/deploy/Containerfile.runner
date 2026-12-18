@@ -61,6 +61,24 @@ RUN set -e; t=$(mktemp -d); \
     tar xzf $t/oc.tgz -C $t; install -m 0755 "$(find $t -type f -name opencode | head -1)" /usr/local/bin/opencode; \
     rm -rf $t; agy --version; opencode --version
 
+# Kiro (Amazon Ergo and Kiro's Claude models) runs as pi + pi-kiro-api, the
+# path the full hive uses: `pi -e /usr/local/lib/node_modules/pi-kiro-api`.
+# The provider hard-codes https://q.<region>.amazonaws.com/; the patch lets
+# KIRO_BASE_URL point it at hive-lite's proxy, so the key stays in the daemon.
+ARG PI_KIRO_API_VERSION=0.3.1
+RUN set -e; npm install -g --no-fund --no-audit "pi-kiro-api@${PI_KIRO_API_VERSION}"; npm cache clean --force; \
+    f=/usr/local/lib/node_modules/pi-kiro-api/extension.ts; \
+    grep -q 'const baseUrl = `https://q.${region}.amazonaws.com/`;' $f; \
+    sed -i 's|const baseUrl = `https://q.${region}.amazonaws.com/`;|const baseUrl = globalThis.process?.env?.KIRO_BASE_URL \|\| `https://q.${region}.amazonaws.com/`;|' $f; \
+    grep -q KIRO_BASE_URL $f
+
+# muse (Meta's muse-code, for muse-spark/muse-ember), pinned to the host's
+# version and its published sha256. hive-lite runs it through the proxy.
+ARG MUSE_URL="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.0-R11039.1&file=muse-x86-linux"
+ARG MUSE_SHA256=7dba01d1065a465f30db9a2042cc257cfd754975f34313e26f4ae8ab5240428d
+RUN set -e; curl -fsSL "$MUSE_URL" -o /usr/local/bin/muse; \
+    echo "$MUSE_SHA256  /usr/local/bin/muse" | sha256sum -c -; chmod 0755 /usr/local/bin/muse; muse --version
+
 ENV NODE_OPTIONS=--use-openssl-ca \
     AGY_CLI_DISABLE_AUTO_UPDATE=true \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
