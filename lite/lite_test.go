@@ -2511,3 +2511,19 @@ func TestReopenedIssueStartsAgain(t *testing.T) {
 		t.Fatalf("reopened issue not worked: %d PRs, bead %+v", len(r.fk.prs), r.bead(t, 5))
 	}
 }
+
+// A usage limit outlives a restart. The cooling map lived in memory only, so
+// each deploy (eight on 2026-12-18) sent agy and agy-gemini, out of quota
+// for days, straight back into runs that failed on the quota.
+func TestCoolingSurvivesRestart(t *testing.T) {
+	r := newRig(t, "auto-merge", "WORKER_FAIL=usage limit reached. Resets in 16h26m44s.")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	if !r.a.roles.cooling("fake") {
+		t.Fatal("the limit did not cool the agent")
+	}
+	again := &Roles{cfg: r.a.cfg, store: r.a.store, cool: r.a.store.Cooling()}
+	if !again.cooling("fake") {
+		t.Fatal("a restart forgot the usage limit")
+	}
+}

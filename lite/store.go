@@ -120,6 +120,10 @@ CREATE TABLE IF NOT EXISTS findings (
     at INTEGER NOT NULL,
     PRIMARY KEY (repo, fp)
 );
+CREATE TABLE IF NOT EXISTS cooling (
+    agent TEXT PRIMARY KEY,
+    until INTEGER NOT NULL           -- unix time the agent's usage limit ends
+);
 CREATE TABLE IF NOT EXISTS scanned (
     repo TEXT PRIMARY KEY,
     at INTEGER NOT NULL,
@@ -279,6 +283,31 @@ func (s *Store) Bead(id string) (*Bead, error) {
 		return nil, nil
 	}
 	return b, err
+}
+
+// SetCooling records that an agent rests until t (a usage limit, or
+// repeated backend failures), so a restart does not forget it.
+func (s *Store) SetCooling(agent string, t time.Time) {
+	_, _ = s.db.Exec(`INSERT INTO cooling (agent, until) VALUES (?, ?)
+		ON CONFLICT(agent) DO UPDATE SET until = excluded.until`, agent, t.Unix())
+}
+
+// Cooling returns the agents still resting.
+func (s *Store) Cooling() map[string]time.Time {
+	out := map[string]time.Time{}
+	rows, err := s.db.Query(`SELECT agent, until FROM cooling WHERE until > ?`, time.Now().Unix())
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var a string
+		var u int64
+		if rows.Scan(&a, &u) == nil {
+			out[a] = time.Unix(u, 0)
+		}
+	}
+	return out
 }
 
 // InStageFor is how long a bead has been in its current stage.

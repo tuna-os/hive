@@ -119,7 +119,7 @@ func open(cfgPath string, withForge bool) (*app, error) {
 func (a *app) wire() {
 	a.proxy = newProxy(a.cfg, a.store)
 	sb := &Sandbox{cfg: a.cfg, proxy: a.proxy}
-	a.roles = &Roles{cfg: a.cfg, store: a.store, forge: a.forge, git: &Git{cfg: a.cfg, gh: a.gh}, sb: sb, cool: map[string]time.Time{}}
+	a.roles = &Roles{cfg: a.cfg, store: a.store, forge: a.forge, git: &Git{cfg: a.cfg, gh: a.gh}, sb: sb, cool: a.store.Cooling()}
 	a.gov = newGovernor(a.cfg, a.store, a.forge, a.roles)
 	a.intake = newIntake(a.cfg, a.store, a.forge, a.roles)
 }

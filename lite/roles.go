@@ -432,6 +432,7 @@ func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, p
 			r.coolMu.Lock()
 			r.cool[a.Name] = until
 			r.coolMu.Unlock()
+			r.store.SetCooling(a.Name, until)
 			log.Printf("agent %s: usage limit, cooling until %s", a.Name, until.UTC().Format(time.RFC3339))
 			res.Err = fmt.Errorf("%w: %w", errLimit, res.Err)
 		} else if res.Status == api.StepBackendError {
@@ -1212,6 +1213,7 @@ func (r *Roles) noteBroken(name string, failed bool) {
 	r.broken[name]++
 	if r.broken[name] >= brokenAfter {
 		r.cool[name] = time.Now().Add(brokenRest)
+		r.store.SetCooling(name, r.cool[name])
 		r.broken[name] = 0
 		log.Printf("agent %s: %d backend failures in a row, resting until %s", name, brokenAfter, r.cool[name].UTC().Format(time.RFC3339))
 	}
