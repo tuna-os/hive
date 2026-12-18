@@ -52,7 +52,7 @@ hive-lite tries a role's agents least recently used first. An agent that hits a 
 | `agy`, `agy-opus` | Antigravity (agy), Claude/GPT quota | its login is copied into the run's home (`home_files`) | working; quota draining, resting until 05:48 UTC |
 | `agy-gemini` | Antigravity, Gemini 4 Hydrogen | same | quota out until Dec 19 03:11 UTC |
 | `kiro-sonnet`, `kiro-ergo`, `kiro-opus` | Kiro (`pi` + `pi-kiro-api`, patched to read `KIRO_BASE_URL`) | proxied (`KIRO_API_KEY`) | working; Ergo hits Kiro's per-user request-rate limit at times |
-| `muse-spark`, `muse-ember` (fallback) | Meta muse-code (`MUSE_META_API_KEY`) | proxied, via `-c endpoint_transport=…` | **broken, see Open bugs** |
+| `muse-spark`, `muse-ember` (fallback) | Meta muse-code (`MUSE_META_API_KEY`) | proxied, via `-c endpoint_transport=…` | works since 9f2ca8124 (2026-12-18 07:25Z) |
 | `opencode` (fallback) | opencode free Zen models | no key | working |
 
 The resting state lives in memory, so after a restart each exhausted agent fails one run before it rests again. That's cheap, so it was left alone.
@@ -135,19 +135,7 @@ The first audit ran on 2026-12-18 and covered all 72 issues hive-lite closed fro
 
 ## Open bugs
 
-**muse fails in production.** Every run ends with "failed to fetch model catalog: API error 404: 404 page not found", and the proxy's audit table has no row for it.
-
-What is known:
-- muse fetches its model list at the host root (`/muse-code/models`) but posts work under the base URL (`/p/meta/responses`).
-- b6abb5cab makes the proxy route a root-path request to the provider granted to that run's token. It is deployed, and covered by `TestProxySwapsKeyAndAudits`.
-- A request with no run token gets exactly this 404, and the proxy doesn't audit a 404, which fits the missing audit row.
-- Reproduced outside hive-lite with the production command, `sh -lc`, `--read-only`, a `/workspace` mount and a 55-character `hl-run-` token. In all of those, muse sends `Authorization: Bearer <token>` with the full token.
-
-So in production the catalog request reaches the proxy without a token the proxy knows, and the cause isn't found yet.
-
-Next steps:
-1. Make the proxy log (not audit) the path and whether a token was present when it returns a 404.
-2. Or run a real grant through `hive-lite` with only muse in a role.
+**muse (fixed 2026-12-18, 9f2ca8124).** muse fetches its catalog at the host root, `/muse-code/models`, and posts work under its base URL, `/p/meta/responses`. b6abb5cab routed root paths to the run's provider, but forwarded them under the upstream path, to `api.meta.ai/v1/muse-code/models`, which is 404. Meta serves the catalog at `api.meta.ai/muse-code/models`. A root path now goes to the upstream host's root (`TestProxyRootPathSkipsUpstreamPath`). The first muse run after the fix posted to `/responses`.
 
 **Restart during jobs:** the store closes before running jobs end, so a cancelled worker tries its other agents, each failing with "sql: database is closed". Nothing is saved, so no try is lost and the item is redispatched. Harmless, so not fixed.
 
