@@ -355,7 +355,7 @@ func (s *Sandbox) cacheEnv(repo string, env map[string]string) (string, error) {
 		return "", nil
 	}
 	target := filepath.Join(dir, "target", strings.NewReplacer("/", "_").Replace(repo))
-	for _, d := range []string{filepath.Join(dir, "rustup"), filepath.Join(dir, "cargo"), target, filepath.Join(dir, "gomod"), filepath.Join(dir, "gobuild")} {
+	for _, d := range []string{filepath.Join(dir, "rustup"), filepath.Join(dir, "cargo"), target, filepath.Join(dir, "gomod"), filepath.Join(dir, "gobuild"), filepath.Join(dir, "gopath")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return "", err
 		}
@@ -368,6 +368,8 @@ func (s *Sandbox) cacheEnv(repo string, env map[string]string) (string, error) {
 	env["GOMODCACHE"] = filepath.Join(dir, "gomod")
 	env["GOCACHE"] = filepath.Join(dir, "gobuild")
 	env["GOFLAGS"] = "-modcacherw"
+	// and GOPATH, or $HOME/go (the worktree, under podman) gets pkg/sumdb
+	env["GOPATH"] = filepath.Join(dir, "gopath")
 	return dir, nil
 }
 

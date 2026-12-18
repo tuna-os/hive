@@ -7,9 +7,12 @@ package main
 // it, and hands the result back to the decider, which rules again.
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"os"
@@ -17,6 +20,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // RunSpec is the run a RUN ruling asks for.
@@ -277,26 +281,60 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 			}
 			fmt.Fprintf(&s, "\n- %s: %s", j.Name, j.Conclusion)
 		}
-		n := 0
-		for _, j := range jobs.Jobs {
-			if n == 3 || (j.Conclusion != "failure" && j.Conclusion != "timed_out") {
-				continue
+		// log tails of up to three jobs, failed ones first: a successful
+		// run's numbers are often only in its log (tuna-desktop#1542)
+		var order []int
+		for i, j := range jobs.Jobs {
+			if j.Conclusion == "failure" || j.Conclusion == "timed_out" {
+				order = append(order, i)
 			}
-			n++
+		}
+		for i, j := range jobs.Jobs {
+			if j.Conclusion == "success" {
+				order = append(order, i)
+			}
+		}
+		for n, i := range order {
+			if n == 3 {
+				break
+			}
+			j := jobs.Jobs[i]
 			if l, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, j.ID), 2500); err == nil {
-				fmt.Fprintf(&s, "\n\nLog tail of %s:\n```\n%s\n```", j.Name, fence(l))
+				fmt.Fprintf(&s, "\n\nLog tail of %s (%s):\n```\n%s\n```", j.Name, j.Conclusion, fence(l))
 			}
 		}
 	}
 	var arts struct {
 		Artifacts []struct {
+			ID   int64  `json:"id"`
 			Name string `json:"name"`
+			Size int64  `json:"size_in_bytes"`
 		} `json:"artifacts"`
 	}
 	if f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs/%d/artifacts?per_page=50", repo, run.ID), nil, &arts) == nil && len(arts.Artifacts) > 0 {
 		s.WriteString("\nArtifacts:")
 		for _, a := range arts.Artifacts {
 			s.WriteString(" " + a.Name)
+		}
+		// the text in small artifacts (a report, a table): what a run
+		// measured is often there and nowhere else
+		left := 6000
+		for _, a := range arts.Artifacts {
+			if a.Size == 0 || a.Size > 256<<10 || left <= 0 {
+				continue
+			}
+			b, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/artifacts/%d/zip", repo, a.ID), 512<<10)
+			if err != nil {
+				continue
+			}
+			for name, text := range zipTexts([]byte(b)) {
+				if left <= 0 {
+					break
+				}
+				t := trunc(text, min(3000, left))
+				left -= len(t)
+				fmt.Fprintf(&s, "\n\n%s / %s:\n```\n%s\n```", a.Name, name, fence(t))
+			}
 		}
 	}
 	return s.String()
@@ -387,6 +425,30 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 	}
 	b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
 	return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+}
+
+// zipTexts is the text files in a zip, by name (binary files skipped).
+func zipTexts(b []byte) map[string]string {
+	out := map[string]string{}
+	zr, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		return out
+	}
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || f.UncompressedSize64 > 1<<20 {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		data, _ := io.ReadAll(io.LimitReader(rc, 1<<20))
+		rc.Close()
+		if utf8.Valid(data) && !bytes.ContainsRune(data, 0) {
+			out[f.Name] = string(data)
+		}
+	}
+	return out
 }
 
 func firstLine(s string) string {

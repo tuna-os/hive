@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -86,6 +88,13 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "runs":
 		out(map[string]any{"workflow_runs": f.runs})
+	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "artifacts" && seg[3] == "zip":
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		fw, _ := zw.Create("bench.txt")
+		fw.Write([]byte("idle wakeups/s: 41\n"))
+		zw.Close()
+		_, _ = w.Write(buf.Bytes())
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "jobs" && seg[3] == "logs":
 		_, _ = w.Write([]byte("step 3: assertion failed: wanted green"))
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "rerun-failed-jobs":
@@ -109,7 +118,7 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case seg[3] == "jobs":
 				out(map[string]any{"jobs": []map[string]any{{"id": 9, "name": "render", "conclusion": run.Conclusion}}})
 			default:
-				out(map[string]any{"artifacts": []map[string]string{{"name": "report"}}})
+				out(map[string]any{"artifacts": []map[string]any{{"id": 5, "name": "report", "size_in_bytes": 200}}})
 			}
 			return
 		}
@@ -1410,6 +1419,9 @@ func TestCacheEnv(t *testing.T) {
 		"CARGO_TARGET_DIR": dir + "/target/tuna-os_compass",
 		"GOMODCACHE":       dir + "/gomod",
 		"GOCACHE":          dir + "/gobuild",
+		// GOPATH too: Go's checksum database (GOPATH/pkg/sumdb) landed in the
+		// plumber's checkout, $HOME being the worktree (2026-12-18 21:42)
+		"GOPATH": dir + "/gopath",
 	}
 	for k, v := range want {
 		if env[k] != v {
@@ -2469,14 +2481,14 @@ func TestConflictedPRWithNoChecksGetsConflictRound(t *testing.T) {
 // there still count.
 func TestAgentHomeDirsAreNotCommitted(t *testing.T) {
 	r := newRig(t, "auto-merge")
-	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo more >> README.md; mkdir -p .local/share/muse .cache .config/go/telemetry/local; echo s > .local/share/muse/s.db; echo c > .cache/c; echo n > .config/go/telemetry/local/asm.count; echo '{"summary":"x"}'`}
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo more >> README.md; mkdir -p .local/share/muse .cache .config/go/telemetry/local go/pkg/sumdb; echo s > .local/share/muse/s.db; echo c > .cache/c; echo n > .config/go/telemetry/local/asm.count; echo l > go/pkg/sumdb/latest; echo '{"summary":"x"}'`}
 	r.a.cfg.DenyPaths = nil
 	r.fk.issues[9] = &Issue{Number: 9, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	files := sh(t, r.remote, "git", "ls-tree", "-r", "--name-only", "hive-lite/9")
 	// .config/go: Go's telemetry counters, written by any go command an agent
 	// runs; they reached the plumber's first fix (2026-12-18 18:44)
-	if strings.Contains(files, ".local/") || strings.Contains(files, ".cache/") || strings.Contains(files, ".config/go/") {
+	if strings.Contains(files, ".local/") || strings.Contains(files, ".cache/") || strings.Contains(files, ".config/go/") || strings.Contains(files, "go/pkg/") {
 		t.Fatalf("agent home files committed:\n%s", files)
 	}
 	if !strings.Contains(sh(t, r.remote, "git", "show", "hive-lite/9:README.md"), "more") {
@@ -3267,5 +3279,23 @@ func TestDecidersTakeAtMostHalfTheSlots(t *testing.T) {
 	b := &Bead{ID: "o/r#9", Repo: "o/r", Issue: 9}
 	if g.dispatch(context.Background(), candidate{bead: b, issue: &Issue{Number: 9}, role: "decider"}) {
 		t.Fatal("a third decider took a slot from delivery")
+	}
+}
+
+// tuna-desktop#1542 (2026-12-18 22:02): a RUN of the benchmark workflow
+// succeeded, and the decider escalated because the numbers were in the job
+// log and an artifact it never saw: a run's report gave log tails only for
+// failed jobs, and artifact names only. It now gives the log tails of
+// successful jobs too, and the text of small artifacts.
+func TestRunReportShowsSuccessfulLogsAndArtifacts(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.runs = []WorkflowRun{{ID: 77, Status: "completed", Conclusion: "success", HTMLURL: "https://example/run"}}
+	run := r.fk.runs[0]
+	rep := r.a.forge.RunReport(context.Background(), "o/r", &run)
+	if !strings.Contains(rep, "assertion failed: wanted green") { // the fake's job log
+		t.Fatalf("no log tail for a successful job:\n%s", rep)
+	}
+	if !strings.Contains(rep, "idle wakeups/s: 41") { // the fake artifact's text
+		t.Fatalf("no artifact text:\n%s", rep)
 	}
 }
