@@ -384,6 +384,15 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if err != nil {
 		return candidate{}, false
 	}
+	// GitHub runs no pull_request workflows on a PR that conflicts with its
+	// base: nothing reports on the head and CI would read pending forever.
+	if (ci.State == "pending" || ci.State == "none") && !anyReported(ci.Checks) {
+		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
+			log.Printf("%s: PR #%d conflicts with its base and has no checks: conflict round", b.ID, pr.Number)
+			b.LastError = conflictMark(pr.Head.SHA)
+			return fix(&Feedback{Why: "conflict"})
+		}
+	}
 	switch ci.State {
 	case "pending":
 		b.Stage = StPROpen
@@ -831,4 +840,14 @@ var gateRecheck = 10 * time.Minute
 func gateParked(lastErr string) bool {
 	return strings.Contains(lastErr, "(last feedback: ci)") || strings.HasPrefix(lastErr, parkNoCI) ||
 		strings.Contains(lastErr, "MERGE refused: CI is failing")
+}
+
+// anyReported: some check has reported on the head, queued or done.
+func anyReported(checks []CheckRun) bool {
+	for _, c := range checks {
+		if c.Status != "expected" {
+			return true
+		}
+	}
+	return false
 }

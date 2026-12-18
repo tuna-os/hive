@@ -185,7 +185,11 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(201)
 		out(pr.PRState)
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET":
-		out(f.prs[num(1)].PRState)
+		p := f.prs[num(1)].PRState
+		if f.conflict {
+			p.MergeableState = "dirty"
+		}
+		out(p)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.baseMoved > 0:
 		f.baseMoved--
 		http.Error(w, `{"message":"Base branch was modified. Review and try the merge again."}`, 405)
@@ -2370,5 +2374,28 @@ func TestProxyRootPathSkipsUpstreamPath(t *testing.T) {
 	do("POST", "/p/meta/responses")
 	if gotPath != "/v1/responses" {
 		t.Fatalf("base-URL path forwarded to %q, want /v1/responses", gotPath)
+	}
+}
+
+// GitHub runs no pull_request workflows on a PR that conflicts with its
+// base, so its required checks never report and CI reads "pending" forever.
+// tunaOS#5835, tunaos-packages#1299 and gtk-office-suite#3093 sat 7-9 h that
+// way. A PR whose head has no check at all and that GitHub calls dirty gets a
+// conflict round.
+func TestConflictedPRWithNoChecksGetsConflictRound(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"Lint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "") // no check reports on the head
+	pr := r.fk.onlyPR()
+	oldHead := pr.Head.SHA
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+		t.Fatalf("want the base merged in, got parents %v; bead %+v", ps, r.bead(t, 7))
 	}
 }

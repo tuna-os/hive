@@ -116,6 +116,9 @@ type PRState struct {
 	Draft  bool `json:"draft"`
 	Merged bool `json:"merged"`
 	State  string
+	// MergeableState is set only by a single-PR GET: "dirty" means the PR
+	// conflicts with its base.
+	MergeableState string `json:"mergeable_state"`
 }
 
 func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in, out any) error {
