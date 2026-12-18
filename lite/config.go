@@ -49,9 +49,15 @@ type Config struct {
 		RunTimeoutSec  int            `toml:"run_timeout_sec"`
 		IdleTimeoutSec int            `toml:"idle_timeout_sec"` // no model traffic for this long kills a run; <0 off
 		MaxRetries     int            `toml:"max_retries"`
-		MaxDecisions   int            `toml:"max_decisions"`    // decider rulings per issue before a human gets it (default 3)
-		BudgetUSDDaily float64        `toml:"budget_usd_daily"` // 0 = unlimited
-		MergeMethod    string         `toml:"merge_method"`
+		MaxDecisions   int            `toml:"max_decisions"` // decider rulings per issue before a human gets it (default 3)
+		// Maintainer: the GitHub login an escalation is assigned to and
+		// @-mentions: their queue. Empty: label and comment only.
+		Maintainer string `toml:"maintainer"`
+		// QueueProject: the title of the org project board that lists every
+		// queued item (created on first use). Empty: no board.
+		QueueProject   string  `toml:"queue_project"`
+		BudgetUSDDaily float64 `toml:"budget_usd_daily"` // 0 = unlimited
+		MergeMethod    string  `toml:"merge_method"`
 		// PostReviews: "final" posts the reviewer's verdict once, when it
 		// approves or when the bead escalates; "all" posts every verdict.
 		PostReviews string `toml:"post_reviews"`

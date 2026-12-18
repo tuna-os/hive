@@ -28,6 +28,8 @@ type Forge struct {
 
 	reqMu sync.Mutex
 	req   map[string]reqEntry // repo -> required checks on its default branch
+
+	queue queueState // the maintainer's queue (queue.go)
 }
 
 type reqEntry struct {

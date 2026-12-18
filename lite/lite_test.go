@@ -1048,9 +1048,10 @@ func TestDeciderEscalates(t *testing.T) {
 	}
 }
 
-// Work parked for a human before the decider existed is ruled on, and the
-// needs-human label comes off.
-func TestDeciderTakesOverParkedWork(t *testing.T) {
+// Work parked for a human stays with the human, even when the decider is
+// turned on later with rulings to spare: no agent revisits the maintainer's
+// queue until they act (James, 2026-12-18). This was once a takeover.
+func TestParkedWorkStaysWithThePerson(t *testing.T) {
 	r := newRig(t, "auto-merge", "WORKER_FAIL=boom")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
 	for i := 0; i < 4; i++ {
@@ -1062,8 +1063,8 @@ func TestDeciderTakesOverParkedWork(t *testing.T) {
 	}
 	withDecider(r).tick(t)
 	b := r.bead(t, 7)
-	if b.Escalated || b.Decisions != 1 || hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) || b.Stage != StActionable {
-		t.Fatalf("not taken over: %+v labels %v", b, r.fk.issues[7].Labels)
+	if !b.Escalated || b.Decisions != 0 || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) || b.Stage != StNeedsHuman {
+		t.Fatalf("an agent took over the person's item: %+v labels %v", b, r.fk.issues[7].Labels)
 	}
 }
 
@@ -1344,23 +1345,20 @@ func TestWorktreeSurvivesMirrorRefresh(t *testing.T) {
 
 // A decider that is out of usage waits for it and keeps all its rulings.
 func TestDeciderWaitsOutUsageLimit(t *testing.T) {
-	r := newRig(t, "auto-merge", "WORKER_FAIL=boom")
-	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
-	for i := 0; i < 4; i++ {
-		r.tick(t)
-		r.clearBackoff(t)
-	}
-	if b := r.bead(t, 7); !b.Escalated {
-		t.Fatalf("not parked: %+v", b)
-	}
-	withDecider(r)
+	r := withDecider(newRig(t, "auto-merge", "WORKER_FAIL=boom"))
 	until := time.Now().Add(2 * time.Hour)
 	r.a.roles.coolMu.Lock()
 	r.a.roles.cool["judge"] = until
 	r.a.roles.coolMu.Unlock()
-	r.tick(t)
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	for i := 0; i < 5; i++ { // the worker fails its tries; then the decider is wanted
+		r.tick(t)
+		if b := r.bead(t, 7); b.DecideWhy == "" {
+			r.clearBackoff(t)
+		}
+	}
 	b := r.bead(t, 7)
-	if b.Decisions != 0 || b.BackoffUntil < until.Unix()-1 {
+	if b.DecideWhy == "" || b.Escalated || b.Decisions != 0 || b.BackoffUntil < until.Unix()-1 {
 		t.Fatalf("a usage limit cost a ruling or did not wait for it: %+v", b)
 	}
 }
@@ -3001,5 +2999,53 @@ func TestRunUsesNoRuling(t *testing.T) {
 	b = r.bead(t, 7)
 	if b.RunsUsed != maxRuns || !strings.Contains(b.LastError, "run refused: this item has had its 2 runs") {
 		t.Fatalf("want two RUNs then a refusal: %+v", b)
+	}
+}
+
+// James, 2026-12-18 on tuna-desktop#1518 (needs runs on a physical
+// laptop): work that truly needs a person goes to a queue that notifies
+// them, and no agent revisits it until they act. An escalation assigns the
+// maintainer and @-mentions them; the item stays frozen through ticks and
+// the stall clock; the maintainer's comment is their answer and goes to
+// the decider, with the item back in the pipeline.
+func TestEscalationQueuesForTheMaintainer(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, `DECISION_JSON={"decision":"ESCALATE","rationale":"It needs runs on the physical laptop."}`))
+	r.a.cfg.Governor.Maintainer = "boss"
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Bench it", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	r.clearBackoff(t)
+	r.tick(t) // decider: ESCALATE
+	b := r.bead(t, 7)
+	if !b.Escalated || !strings.Contains(strings.Join(r.fk.writes, "\n"), "POST /issues/7/assignees") || !strings.Contains(comments(r, 7), "@boss") {
+		t.Fatalf("not queued for the maintainer: %+v\nwrites %v\n%s", b, r.fk.writes, comments(r, 7))
+	}
+	decides := func() int {
+		p, _ := os.ReadFile(log)
+		return strings.Count(string(p), "You decide on behalf of the maintainer")
+	}
+	before := decides()
+	b.Decisions = 0 // even with rulings left (an older park), nothing revisits it
+	r.a.store.Save(b)
+	r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-9*time.Hour).Unix(), b.ID)
+	for i := 0; i < 3; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if n := decides(); n != before {
+		t.Fatalf("an agent revisited a queued item: %d decider runs, want %d", n, before)
+	}
+	r.fk.mu.Lock()
+	r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 77, Body: "Use the numbers from my laptop run; table attached.", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: time.Now()})
+	r.fk.issues[7].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	r.fk.mu.Unlock()
+	r.clearBackoff(t)
+	r.tick(t) // the maintainer answered: the decider rules with the answer
+	p, _ := os.ReadFile(log)
+	if decides() != before+1 || !strings.Contains(string(p), "Use the numbers from my laptop run") {
+		t.Fatalf("the maintainer's answer did not reach the decider")
+	}
+	if !strings.Contains(strings.Join(r.fk.writes, "\n"), "DELETE /issues/7/assignees") {
+		t.Fatalf("not taken out of the maintainer's queue: %v", r.fk.writes)
 	}
 }

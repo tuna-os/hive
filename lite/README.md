@@ -39,8 +39,9 @@ flowchart TD
     DEC -->|CLOSE_ISSUE| X
     DEC -->|RUN: a CI run nobody else can start| RUN["RUN<br/>dispatch with publish=false,<br/>or wait for the next run"]
     RUN -->|conclusion, jobs, log tails, artifacts| DEC
-    DEC -->|ESCALATE, or rulings used up| H["045 needs-human<br/>remove the label to retry"]
-    H --> A
+    DEC -->|ESCALATE, or rulings used up| H["045 needs you<br/>assigned, @-mentioned, on the board;<br/>frozen: no agent touches it"]
+    H -->|your comment: the decider rules on it| DEC
+    H -->|you remove the label: try again| A
 ```
 
 Agents per role, as configured on karnataka. Each role tries the least recently used agent first
@@ -282,6 +283,21 @@ fingerprint is kept in SQLite (`findings`) and in a marker in the issue body.
 Scans skip anything an open issue already names.
 
 `hive-lite status` shows a 24-hour count of verdicts and filed findings.
+
+## The maintainer's queue: what truly needs you
+
+Some work only a person can do: runs on a physical machine, a workflow edit, a publishing run, a
+call that is theirs. When an item escalates, hive-lite (`queue.go`):
+- assigns it to `governor.maintainer` and @-mentions them, so GitHub notifies them;
+- adds it to one org-wide project board, `governor.queue_project` (created on first use), so the
+  queue is a single clear list outside the noise of watched repos;
+- freezes it: no decider, no stall sweep, no triage or scan, no feeder. A parked PR's CI is still
+  checked (no agent runs), and it leaves the queue by itself once the merge gate passes.
+
+The item leaves the queue when the maintainer acts:
+- **They comment on the issue:** their comment is the answer, and the decider rules on it with
+  fresh rulings.
+- **They remove the needs-human label:** hive-lite tries again from the start.
 
 ## RUN and the plumber: the pipeline unclogs itself
 

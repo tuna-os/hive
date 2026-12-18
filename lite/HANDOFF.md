@@ -29,6 +29,7 @@ Rule from James: add only what an AI co-maintainer cannot do without. Don't slow
 | Feeder | `~/.local/share/hive-lite/feed.py`, run by `hive-lite-feed.timer` at :23 every hour. It keeps 16 items active per spoke. Its local skip list is `~/.local/share/hive-lite/feed-skip.txt`. |
 | Cleaner | `~/.local/share/hive-lite/clean.sh`, run by `hive-lite-clean.timer` every 15 min. It keeps the build cache at 15 GB or less. Log: `clean.log`. |
 | Comparison log | `~/.local/share/hive-lite/hive-vs-hive-lite.md`, a watch log and gap list |
+| James's queue | escalations are assigned to `hanthor`, @-mention him, and go on the org board "Needs you (hive-lite)" (school's config names it; reef's gets the title once the board exists). Frozen until he comments or removes the label. Don't reset queue items by removing the label unless the cause is fixed: that is his signal. |
 | Plumber | runs inside `hive-lite@reef` every hour (`[plumber]` in reef's config). It ships its own fixes to `feat/hive-lite` through its gate; README "RUN and the plumber". Its log lines start with `plumber:`. |
 | Deployer | `~/.local/share/hive-lite/hive-lite-deploy.sh` (from `lite/deploy/`), run by `hive-lite-deploy.timer` every 10 min. It builds `origin/feat/hive-lite` from its own clone in `~/.local/share/hive-lite/deploy/src`, restarts both spokes, and rolls back if one doesn't stay up. The deployed commit is in `deploy/deployed`. |
 | Outside measure | `lite/scripts/speed.py --since … --until …`: hive-lite vs the full hive, from GitHub only |

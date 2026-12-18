@@ -290,6 +290,27 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return g.followRun(ctx, b, is, pr) // a RUN in flight: nothing else moves it
 	}
 	needsHuman := hasLabel(is.Labels, g.cfg.Labels.NeedsHuman)
+	if b.Stage == StNeedsHuman && b.Escalated && needsHuman {
+		// In the maintainer's queue: frozen until they act. Their comment is
+		// their answer, and the decider takes it from there.
+		if g.cfg.Governor.Maintainer != "" && !assigned(is, g.cfg.Governor.Maintainer) {
+			g.queue(ctx, b, true) // queued before the queue existed
+		}
+		if c := g.maintainerAnswer(ctx, b, is); c != nil {
+			_ = g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman)
+			g.queue(ctx, b, false)
+			log.Printf("%s: %s answered: out of the queue", b.ID, c.User.Login)
+			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, 0, 0, 0
+			b.DecideWhy = fmt.Sprintf("the maintainer answered on the issue after it was escalated (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
+			b.LastError = b.DecideWhy
+			if g.deciderOn() {
+				return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+			}
+			needsHuman = false
+		} else if !gateParked(b.LastError) || pr == nil {
+			return candidate{}, false
+		}
+	}
 	if (b.Stage == StPROpen || b.Stage == StFixing || b.Stage == StMergeReady) && pr != nil && !g.running(b.ID) {
 		// The stall sweep: whatever keeps an item in a PR stage this long,
 		// it gets a ruling (or a person). Parking changes the stage, so the
@@ -328,12 +349,16 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
 				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed = 0, false, "", 0, 0, "", 0
 				b.Stage, needsHuman = StPROpen, false
+				g.queue(ctx, b, false)
 			}
 		}
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
 		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, "", 0, 0, 0
+		if assigned(is, g.cfg.Governor.Maintainer) {
+			g.queue(ctx, b, false)
+		}
 		b.Stage = StActionable
 		if pr != nil {
 			b.Stage = StPROpen
@@ -699,6 +724,14 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 		return
 	}
 	body := fmt.Sprintf("🐝 hive-lite needs a human here: %s\n\nRemove the `%s` label to let it try again.", why, g.cfg.Labels.NeedsHuman)
+	if m := g.cfg.Governor.Maintainer; m != "" && g.cfg.mode() != "advisory" {
+		board := g.queue(ctx, b, true)
+		body = fmt.Sprintf("@%s 🙋 **hive-lite needs you here.** %s\n\nThis is in your queue", m, why)
+		if board != "" {
+			body += " ([" + g.cfg.Governor.QueueProject + "](" + board + "))"
+		}
+		body += fmt.Sprintf(". No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `%s` label to let hive-lite try again.", g.cfg.Labels.NeedsHuman)
+	}
 	if b.VerdictBody != "" && b.PostedReviewSHA != b.ReviewSHA {
 		body += "\n\n<details><summary>last review</summary>\n\n" + b.VerdictBody + "\n</details>"
 	}
@@ -946,6 +979,16 @@ func gateParked(lastErr string) bool {
 func anyReported(checks []CheckRun) bool {
 	for _, c := range checks {
 		if c.Status != "expected" {
+			return true
+		}
+	}
+	return false
+}
+
+// assigned: the login is among the issue's assignees.
+func assigned(is *Issue, login string) bool {
+	for _, u := range is.Assignees {
+		if login != "" && strings.EqualFold(u.Login, login) {
 			return true
 		}
 	}
