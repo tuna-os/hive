@@ -898,8 +898,13 @@ func TestNoCIEscalatesInsteadOfHanging(t *testing.T) {
 
 // ---- the decider ----
 
+// withDecider adds a decider: its own agent, as in production, running the
+// same fake (sharing its env), so a worker's failures do not rest it.
 func withDecider(r *rig) *rig {
-	r.a.cfg.Roles.Decider = []string{"fake"}
+	judge := *r.a.cfg.Agents["fake"]
+	judge.Name = "judge"
+	r.a.cfg.Agents["judge"] = &judge
+	r.a.cfg.Roles.Decider = []string{"judge"}
 	return r
 }
 
@@ -1319,7 +1324,7 @@ func TestDeciderWaitsOutUsageLimit(t *testing.T) {
 	withDecider(r)
 	until := time.Now().Add(2 * time.Hour)
 	r.a.roles.coolMu.Lock()
-	r.a.roles.cool["fake"] = until
+	r.a.roles.cool["judge"] = until
 	r.a.roles.coolMu.Unlock()
 	r.tick(t)
 	b := r.bead(t, 7)
