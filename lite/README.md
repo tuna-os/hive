@@ -98,6 +98,10 @@ Two kinds of agent:
 - **Proxied** (`backend = "claude" | "codex"`): the key stays in the daemon and the run gets a per-run token through the proxy.
 - **Process** (`backend = "process"`, `cmd`): for a CLI that holds its own login (Antigravity's `agy`, opencode). `home_files` copies that login into the run's private HOME, so the agent can read it: it is the subscription's own token, not a forge credential. `$HIVE_LITE_HOME` names that HOME inside the sandbox. The runner image ships `agy`, `opencode` and `muse` at pinned, checksummed versions, plus `pi-kiro-api` (patched to take `KIRO_BASE_URL`). Kiro and muse take API keys, so they run proxied: the agent gets `$HIVE_LITE_BASE_URL` and a per-run token in `$HIVE_LITE_HOME/hive-lite-token`, and the key stays in the daemon.
 
+**Tests first.** hive-lite is opinionated about tests:
+- The worker writes the failing test before the fix (red, then green), names it in the PR, and runs the repo's static analysis on what it changes.
+- The reviewer proves red-green by reverting the non-test part of the diff and running the new test. It requests changes when no test fails without the fix.
+
 **Pause.** `hive-lite pause merge|close|all [why]` stops that class of write until `hive-lite resume`. While merges are paused, approved PRs wait. While closes are paused, a CLOSE_ISSUE ruling is posted as a proposal for a person. The pause is kept in SQLite, so only a person lifts it; a restart does not. The status view shows it.
 
 **Backpressure.** Three rules keep a full repo from backing up the pipeline:

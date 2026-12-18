@@ -1684,7 +1684,7 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-4242", "the maintainer approved", false},
 		{"issuecomment-9003", "Maintainer states the preview half is merged", false}, // an agent, as the owner
 		{"issuecomment-9003", "a contributor agent reported the preview half merged", true},
-		{"issuecomment-9004", `maintainer wrote "Fix landed in #911"`, false}, // the full hive's decider, as the owner
+		{"issuecomment-9004", `maintainer wrote "Fix landed in #911"`, false},            // the full hive's decider, as the owner
 		{"issuecomment-9004", `Standing ruling reaffirmed: "Fix landed in #911"`, false}, // tuna-mail#14: no "maintainer", still an agent
 		{"issuecomment-9004", `the full hive's decider recorded "Fix landed in #911"`, true},
 		{"#7", "x", false},
@@ -2067,5 +2067,20 @@ func TestDeniedPathCaughtThroughRename(t *testing.T) {
 	}
 	if b := r.bead(t, 9); !strings.Contains(b.LastError, "denied path: .github/workflows/ci.yml") {
 		t.Fatalf("last error %q", b.LastError)
+	}
+}
+
+// hive-lite is opinionated about tests: the worker writes the failing test
+// first, and the reviewer proves red-green before approving.
+func TestRulesAskForRedGreen(t *testing.T) {
+	for name, want := range map[string][]string{
+		"worker":   {workerRules, "red then green", "see it fail", "static analysis"},
+		"reviewer": {reviewerRules, "red-green", "git apply -R", "static analysis"},
+	} {
+		for _, w := range want[1:] {
+			if !strings.Contains(want[0], w) {
+				t.Errorf("%s rules lack %q", name, w)
+			}
+		}
 	}
 }
