@@ -2484,6 +2484,18 @@ func TestGoneOrParkedIssuesLeaveTheQueue(t *testing.T) {
 	if b := r.bead(t, 2); b.Stage != StNeedsHuman || !b.Escalated {
 		t.Errorf("needs-human issue's bead: stage %s escalated %v", b.Stage, b.Escalated)
 	}
+	// the label is a person's (or the decider's own escalation): the
+	// decider does not take it back (tunaOS#5487 got a fourth ruling)
+	withDecider(r)
+	cs, err := r.a.gov.reconcile(ctx, "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cs {
+		if c.bead.Issue == 2 {
+			t.Errorf("parked by its label, yet a %s candidate", c.kind())
+		}
+	}
 	for _, n := range []int{3, 4} {
 		if b, _ := r.a.store.Bead(beadID("o/r", n)); b == nil {
 			t.Errorf("issue %d not admitted", n)
@@ -2525,5 +2537,23 @@ func TestCoolingSurvivesRestart(t *testing.T) {
 	again := &Roles{cfg: r.a.cfg, store: r.a.store, cool: r.a.store.Cooling()}
 	if !again.cooling("fake") {
 		t.Fatal("a restart forgot the usage limit")
+	}
+}
+
+// gtk-office-suite#2537 (a signing feature with UI and certificate
+// management) was closed by a one-file PR whose worker gave no summary:
+// with nothing saying it was done, the PR still said "Closes". A PR with no
+// summary only refs its issue, and the reviewer checks a "Closes" claim.
+func TestNoSummaryDoesNotCloseTheIssue(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo x >> README.md; echo '{"title":"feat: a slice"}'`}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	if pr == nil || strings.Contains(pr.Body, "Closes #7") || !strings.Contains(pr.Body, "Refs #7") {
+		t.Fatalf("PR body: %+v", pr)
+	}
+	if !strings.Contains(reviewerRules, "everything the issue asks") {
+		t.Error("the reviewer is not told to check a Closes claim against the issue")
 	}
 }

@@ -192,7 +192,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			b.Stage, b.LastError = StClosed, "the issue is closed or no longer labelled actionable"
 		case is != nil && hasLabel(is.Labels, g.cfg.Labels.NeedsHuman):
 			// a person parked it: it waits on them, not in the queue
-			b.Stage, b.Escalated = StNeedsHuman, true
+			b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, parkedByLabel
 		default:
 			room--
 			continue
@@ -510,8 +510,12 @@ func (g *Governor) deciderOn() bool {
 
 // decidable: parked beads the decider may take. A PR a person closed, and
 // advisory proposals, are a person's call.
+// parkedByLabel: the issue carries the needs-human label (a person's, or the
+// decider's own escalation): it waits for the label to come off.
+const parkedByLabel = "parked: the issue is labelled needs-human"
+
 func decidable(b *Bead) bool {
-	return b.LastError != "PR closed without merge" && b.LastError != "advisory proposal posted"
+	return b.LastError != "PR closed without merge" && b.LastError != "advisory proposal posted" && b.LastError != parkedByLabel
 }
 
 // park hands a stuck bead to the decider, which rules on the maintainer's
