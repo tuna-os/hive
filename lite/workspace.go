@@ -271,7 +271,7 @@ func (w *Worktree) stage(ctx context.Context) error {
 	if _, err := w.g.run(ctx, w.Dir, "add", "-A"); err != nil {
 		return err
 	}
-	added, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", w.Base, "--", ".local", ".cache")
+	added, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", w.Base, "--", ".local", ".cache", ".config/go")
 	if err != nil {
 		return err
 	}

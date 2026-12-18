@@ -132,7 +132,7 @@ func (p *Plumber) Run(ctx context.Context) error {
 	diff := wt.Diff(ctx)
 	why, guard := p.gate(ctx, wt.Dir, wt.Base, files, diff)
 	if why != "" {
-		log.Printf("plumber: %s's fix refused: %s", author, why)
+		log.Printf("plumber: %s's fix (%s) refused: %s", author, firstLine(ans.Title), why)
 		return nil
 	}
 	verdict, err := p.review(ctx, owner, wt.Dir, diff, ans, author)
@@ -140,7 +140,7 @@ func (p *Plumber) Run(ctx context.Context) error {
 		return err
 	}
 	if verdict.Verdict != "APPROVE" {
-		log.Printf("plumber: the reviewer rejected %s's fix: %s", author, firstLine(verdict.Summary))
+		log.Printf("plumber: the reviewer rejected %s's fix (%s): %s", author, firstLine(ans.Title), firstLine(verdict.Summary))
 		return nil
 	}
 	title := strings.TrimSpace(firstLine(ans.Title))
