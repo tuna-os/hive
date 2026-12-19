@@ -12,8 +12,8 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-hive_image := env("HIVE_CONTRIBUTOR_IMAGE", "ghcr.io/hivecommons/hive-contributor:latest")
-hive_hub := env("HIVE_HUB", "wss://hive.kubestellar.io/contribute")
+hive_image := env("HIVE_CONTRIBUTOR_IMAGE", "ghcr.io/tuna-os/hive-contributor:v4-latest")
+hive_hub := env("HIVE_HUB", "wss://hub.tunaos.org/contribute")
 config_dir := env("HOME") + "/.config/hive"
 # Container runtime for containerized mode. Empty = auto-detect (docker, then
 # podman — Docker wins on discovery order, not isolation posture; see the
@@ -290,13 +290,14 @@ test-hive-open-pr:
 contribute-setup backend="claude": check-version (contribute-check-backend backend)
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ "{{hive_hub}}" == "wss://hive.kubestellar.io/contribute" ]]; then
+    if [[ "{{hive_hub}}" == "wss://hub.tunaos.org/contribute" ]]; then
       echo "HIVE_HUB not set — looking up your hives..."
       echo ""
       _TOKEN=$(gh auth token 2>/dev/null || echo "")
       HIVE_LIST=""
+      HIVES_JSON=""
       if [[ -n "$_TOKEN" ]]; then
-        MY_HIVES=$(curl -sf -H "Authorization: Bearer ${_TOKEN}" "https://hive.kubestellar.io/api/saas/my-hives" 2>/dev/null || echo "")
+        MY_HIVES=$(curl -sf -H "Authorization: Bearer ${_TOKEN}" "https://hub.tunaos.org/api/saas/my-hives" 2>/dev/null || echo "")
         if [[ -n "$MY_HIVES" ]]; then
           # /api/saas/my-hives answers with "hives": null for an account that
           # owns no SaaS-hosted hive — the normal case for a contributor who
@@ -316,8 +317,8 @@ contribute-setup backend="claude": check-version (contribute-check-backend backe
         fi
       fi
       if [[ -z "$HIVE_LIST" ]]; then
-        HIVES_JSON=$(curl -sf "https://hive.kubestellar.io/api/registry" 2>/dev/null) || {
-          echo "ERROR: Could not reach hive.kubestellar.io"
+        HIVES_JSON=$(curl -sf "https://hub.tunaos.org/api/registry" 2>/dev/null) || {
+          echo "ERROR: Could not reach hub.tunaos.org"
           echo "Set HIVE_HUB manually: export HIVE_HUB=wss://<hive>/contribute"
           exit 1
         }
@@ -326,7 +327,7 @@ contribute-setup backend="claude": check-version (contribute-check-backend backe
         HIVE_LIST=$(echo "$HIVES_JSON" | jq -r '(.hives // empty) | select(type == "array") | .[] | select(type == "object" and .online == true) | "\(.id)|\(.name // .id)"' 2>/dev/null || true)
       fi
       if [[ -z "$HIVE_LIST" ]]; then
-        echo "No hives available. Check https://hive.kubestellar.io"
+        echo "No hives available. Check https://hub.tunaos.org"
         echo "Or set the hub directly: export HIVE_HUB=wss://<hive>/contribute"
         exit 1
       fi
@@ -346,16 +347,14 @@ contribute-setup backend="claude": check-version (contribute-check-backend backe
         exit 1
       fi
       SELECTED="${HIVE_IDS[$((CHOICE-1))]}"
-      if [[ "$SELECTED" == hosted-* ]]; then
-        export HIVE_HUB="wss://${SELECTED}.hive.kubestellar.io/contribute"
+      DASH_URL=$(echo "$HIVES_JSON" | jq -r --arg id "$SELECTED" '.hives[] | select(.id==$id) | .dashboardUrl' 2>/dev/null || echo "")
+      if [[ -n "$DASH_URL" ]]; then
+        DASH_URL=$(echo "$DASH_URL" | sed 's|^http://|ws://|;s|^https://|wss://|')
+        export HIVE_HUB="${DASH_URL}/contribute"
       else
-        DASH_URL=$(echo "$HIVES_JSON" | jq -r --arg id "$SELECTED" '.hives[] | select(.id==$id) | .dashboardUrl' 2>/dev/null || echo "")
-        if [[ -n "$DASH_URL" ]]; then
-          DASH_URL=$(echo "$DASH_URL" | sed 's|^http://|ws://|;s|^https://|wss://|')
-          export HIVE_HUB="${DASH_URL}/contribute"
-        else
-          export HIVE_HUB="wss://${SELECTED}.hive.kubestellar.io/contribute"
-        fi
+        echo "ERROR: hive '${SELECTED}' has no dashboard URL in the hub.tunaos.org registry."
+        echo "Set HIVE_HUB manually: export HIVE_HUB=wss://<hive>/contribute"
+        exit 1
       fi
       echo ""
       echo "Selected: ${HIVE_HUB}"
@@ -1721,7 +1720,7 @@ contribute-stop:
 # Usage: just contribute-k8s                          (default namespace: hive-contributor)
 #        just contribute-k8s my-namespace              (custom namespace)
 #        just contribute-k8s my-namespace out.yaml     (write to file instead of stdout)
-#        just contribute-k8s my-namespace "" v4        (pin a specific image tag, #2549)
+#        just contribute-k8s my-namespace "" v4-latest  (pin a specific image tag, #2549)
 #
 # Unlike the earlier config-only generator, this now ALSO emits a Deployment that
 # actually RUNS the contributor relay in HEADLESS mode (kubestellar/hive#2660,
@@ -1730,7 +1729,7 @@ contribute-stop:
 # into). Applying the output results in a running contributor, not three inert
 # config objects. Like before, it PRINTS YAML (or writes a file) and prints an
 # apply instruction — it never invokes kubectl itself.
-contribute-k8s namespace="hive-contributor" outfile="" image_tag="v4":
+contribute-k8s namespace="hive-contributor" outfile="" image_tag="v4-latest":
     #!/usr/bin/env bash
     set -euo pipefail
 
@@ -1741,7 +1740,7 @@ contribute-k8s namespace="hive-contributor" outfile="" image_tag="v4":
     readonly ENV_FILE="{{config_dir}}/contributor.env"
     readonly GH_AUTH_FILE="{{config_dir}}/gh-auth.env"
     # Published multi-arch image (.github/workflows/docker.yml build-contributor).
-    readonly IMAGE_REPO="ghcr.io/hivecommons/hive-contributor"
+    readonly IMAGE_REPO="ghcr.io/tuna-os/hive-contributor"
     # CONTRIBUTOR_MODE selector values — must match bin/contributor-relay.sh.
     readonly MODE_HEADLESS="headless"
     # Where the headless relay writes its coarse lifecycle state as JSON

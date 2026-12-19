@@ -75,13 +75,24 @@ mkdir -p "$FAKE_HOME/.claude"
 printf '%s' '{"claudeAiOauth":{"accessToken":"placeholder-claude-oauth","refreshToken":"placeholder-claude-refresh"}}' \
   > "$FAKE_HOME/.claude/.credentials.json"
 
+# ── Fork contributor defaults (#150): with no env overrides the Justfile
+# must target this fork's hub and contributor image, never the upstream
+# legacy hub/image; explicit overrides must still win. `just --evaluate`
+# prints the parse-time variable values hermetically (no recipe runs).
+DEFAULTS="$(cd "$REPO_ROOT" && env -u HIVE_HUB -u HIVE_CONTRIBUTOR_IMAGE HOME="$FAKE_HOME" just --evaluate 2>/dev/null)"
+contains "default contributor image is the fork's v4-latest (#150)" "$DEFAULTS" "ghcr.io/tuna-os/hive-contributor:v4-latest"
+contains "default hub is this fork's hub (#150)"                 "$DEFAULTS" "wss://hub.tunaos.org/contribute"
+OVERRIDDEN="$(cd "$REPO_ROOT" && HIVE_HUB="wss://hive.example.io/contribute" HIVE_CONTRIBUTOR_IMAGE="ghcr.io/example/hive-contributor:test" HOME="$FAKE_HOME" just --evaluate 2>/dev/null)"
+contains "HIVE_HUB override still wins (#150)"                     "$OVERRIDDEN" "wss://hive.example.io/contribute"
+contains "HIVE_CONTRIBUTOR_IMAGE override still wins (#150)"       "$OVERRIDDEN" "ghcr.io/example/hive-contributor:test"
+
 # ── Supported backend (claude): full workload on stdout ──
 OUT="$(cd "$REPO_ROOT" && HOME="$FAKE_HOME" ANTHROPIC_API_KEY="" just contribute-k8s hive-contributor 2>/dev/null)"
 
 contains "emits a Deployment"                 "$OUT" "kind: Deployment"
 contains "workload runs headless (#2660)"     "$OUT" "CONTRIBUTOR_MODE: \"headless\""
 contains "status file env for the probe"      "$OUT" "HIVE_HEADLESS_STATUS_FILE:"
-contains "uses the published contributor image" "$OUT" "image: ghcr.io/hivecommons/hive-contributor:v4"
+contains "uses the published contributor image" "$OUT" "image: ghcr.io/tuna-os/hive-contributor:v4-latest"
 contains "wires the ConfigMap via envFrom"    "$OUT" "configMapRef:"
 contains "wires the Secret via secretRef"     "$OUT" "secretRef:"
 contains "has a readiness probe"              "$OUT" "readinessProbe:"
@@ -207,7 +218,7 @@ fi
 
 # ── Image pinning via the 3rd argument. ──
 PINNED="$(cd "$REPO_ROOT" && HOME="$FAKE_HOME" just contribute-k8s hive-contributor "" abc1234 2>/dev/null)"
-contains "3rd arg pins the image tag" "$PINNED" "image: ghcr.io/hivecommons/hive-contributor:abc1234"
+contains "3rd arg pins the image tag" "$PINNED" "image: ghcr.io/tuna-os/hive-contributor:abc1234"
 
 echo
 echo "=== $PASS passed, $FAIL failed ==="
