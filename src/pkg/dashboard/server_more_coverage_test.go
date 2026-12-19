@@ -17,18 +17,12 @@ func TestCovH2_IsPublicPath(t *testing.T) {
 		"/snapshot",
 		"/snapshot/foo",
 		"/api/snapshot/x",
-		"/api/style",
-		"/tokens.css",
-		"/api/themes",
-		"/api/theme.css",
-		"/components.css",
 		"/contribute",
 		"/contribute/join",
 		"/api/contribute/ws",
 		"/leaderboard",
 		"/leaderboard/top",
 		"/api/leaderboard",
-		"/api/gh-user-auth/status",
 		"/api/gh-user-auth/start",
 		openRouterCallbackPath,
 		"/sso",
@@ -38,7 +32,7 @@ func TestCovH2_IsPublicPath(t *testing.T) {
 			t.Errorf("expected %q to be public", p)
 		}
 	}
-	privates := []string{"/api/status", "/api/agents", "/", "/dashboard", "/design-system.html", "/api/config/github", "/api/gh-user-auth/logout", "/tokens.css.map", "/components.css.map", "/api/theme.cssx"}
+	privates := []string{"/api/status", "/api/agents", "/", "/dashboard", "/api/config/github", "/api/gh-user-auth/logout"}
 	for _, p := range privates {
 		if isPublicPath(p) {
 			t.Errorf("expected %q to NOT be public", p)

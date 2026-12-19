@@ -60,8 +60,8 @@ type ArtifactRef struct {
 }
 
 var (
-	artifactIssueURLPattern = regexp.MustCompile(`^https?://[^/\s]+/([^/\s]+)/([^/\s]+)/issues/(\d+)/?(?:[?#].*)?$`)
-	releaseTagURLPattern    = regexp.MustCompile(`^https?://[^/\s]+/([^/\s]+)/([^/\s]+)/releases/tag/([^/\s?#]+)/?(?:[?#].*)?$`)
+	issueURLPattern      = regexp.MustCompile(`^https?://[^/\s]+/([^/\s]+)/([^/\s]+)/issues/(\d+)/?(?:[?#].*)?$`)
+	releaseTagURLPattern = regexp.MustCompile(`^https?://[^/\s]+/([^/\s]+)/([^/\s]+)/releases/tag/([^/\s?#]+)/?(?:[?#].*)?$`)
 )
 
 // ParseArtifactURL parses a reported URL as the given kind. It is anchored on
@@ -74,7 +74,7 @@ func ParseArtifactURL(kind ArtifactKind, raw string) (ArtifactRef, error) {
 	}
 	switch kind {
 	case ArtifactIssue:
-		m := artifactIssueURLPattern.FindStringSubmatch(s)
+		m := issueURLPattern.FindStringSubmatch(s)
 		if m == nil {
 			return ArtifactRef{}, fmt.Errorf("not a GitHub issue URL: %q", raw)
 		}

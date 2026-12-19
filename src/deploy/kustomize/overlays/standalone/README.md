@@ -6,7 +6,7 @@ the kubestellar hub**. It layers on the two in-repo bases:
 
 | Base | What it provides |
 |------|------------------|
-| `../../../k8s` | Core Hive workload: namespace, ConfigMap, PVC, RBAC, Deployment, Service. The `hive-secrets` Secret is not included; create it yourself (below). |
+| `../../../k8s` | Core Hive workload: namespace, ConfigMap, Secret, PVC, RBAC, Deployment, Service. |
 | `../../../inference` | An in-cluster OpenAI-compatible inference backend (llama.cpp serving Qwen2.5-0.5B) plus EPP RBAC — so you get a working model endpoint without an external provider. |
 
 The overlay only adds **deltas**; it never edits the bases. A concrete,
@@ -38,12 +38,8 @@ callback leg can derive different `redirect_uri`s and the provider rejects the
 code exchange. Do not use `hub.dashboard_url` for this on a standalone hive;
 see [docs/linear-agent.md](../../../../docs/linear-agent.md#setup).
 
-Also create the `hive-secrets` Secret yourself (keys documented in the
-`src/deploy/k8s/secret.yaml` template; `kubectl apply -k` does not manage it, so
-re-applying the overlay leaves your keys alone) with a GitHub App PEM **or**
-`HIVE_GITHUB_TOKEN` (wired into `hive.yaml` as `github.token:
-${HIVE_GITHUB_TOKEN}`; swap it for `app_id`/`installation_id`/`key_file` when
-using an App), and — if your litellm/inference endpoint needs auth —
+Also populate `hive-secrets` (from the base) with a GitHub App PEM **or**
+`HIVE_GITHUB_TOKEN`, and — if your litellm/inference endpoint needs auth —
 the key named by `governor.litellm.api_key_env` (default `HIVE_LITELLM_API_KEY`)
 or mounted at `api_key_file` (default `/secrets/litellm_api_key`).
 
@@ -66,31 +62,18 @@ token).
   - *Runtime FATAL* — the pod starts but crash-loops with
     `FATAL: refusing to start ... capability model would be advisory-only` and
     **exit code 77** (EX_NOPERM) when the container's bounding set lacks
-    `CAP_NET_ADMIN`. **Remedy** if you cannot grant the capability: start
-    anyway in **advisory-only** mode by uncommenting the `- path: patch-advisory-mode.yaml` line in
+    `CAP_NET_ADMIN` (any other cause of that FATAL exits 1). **Remedy** if you
+    cannot grant the capability: start anyway in **advisory-only** mode by
+    uncommenting the `- path: patch-advisory-mode.yaml` line in
     `kustomization.yaml` (sets `HIVE_PROXY_ADVISORY_OK=true`). **Trade-off:**
     forced proxy egress becomes advisory — best-effort, not enforced — so an
     agent could bypass the proxy. Only do this if you accept that.
-  - *Same exit 77, different cause* - since #6003 the entrypoint also exits 77
-    when the node's kernel is missing a netfilter module the gate needs
-    (`xt_mark` or `xt_REDIRECT`); the FATAL reads `this node's kernel is
-    missing netfilter module(s) ...` and names the module. Neither remedy above
-    helps: the capability is already granted. **Remedy:** load the modules on
-    the node (on OpenShift/RHCOS, a MachineConfig writing an
-    `/etc/modules-load.d/` drop-in) and taint or label the node until then.
-    Any other cause of the FATAL exits 1.
 
 Not sure which case you're in? Run the checks in
 `src/docs/manual-provisioning.md` ("Does your cluster grant NET_ADMIN?"), and
 see `src/docs/net-admin-requirement.md` for the full explanation.
 
 ## Install
-
-The `../../../inference` base ships an `InferencePool`
-(`inference.networking.k8s.io/v1`) for the llm-d endpoint picker. Install the
-Gateway API Inference Extension CRDs first. Without them `kubectl apply -k`
-creates everything else and then fails with
-`no matches for kind "InferencePool"`.
 
 ```bash
 # Review the rendered manifests first:
@@ -106,37 +89,14 @@ kubectl -n hive-inference rollout status deploy/vllm
 
 ## Pinning / upgrading the image
 
-To test a `v6` change, track `:edge` instead of `:stable` — see [Testing v6 changes](../../../../docs/release-channels.md#testing-v6-changes).
-
 The base tracks `ghcr.io/hivecommons/hive:stable`. Pin so that upgrades are
 deliberate — there is no hub to auto-upgrade a standalone hive.
 
 **Which tags actually exist on `ghcr.io/hivecommons/hive`:**
 
-- Channel and rolling tags, plus an immutable 7-character short-SHA tag for
-  every merge to a release line. These are what `docker.yml` publishes, and they
-  are the only tags that are guaranteed to exist. Which line owns which tag
-  matters, because the channels are **not** a single stability ladder:
-
-  | Tag | Release line | Moved by |
-  |---|---|---|
-  | `v5-latest`, `candidate`, `latest` | `v5` | every green merge to `v5` |
-  | `stable` | `v5` | the stable-promotion workflow (`promote-stable.yml`), by digest, after the soak gate |
-  | `v6-latest`, `edge` | `v6` | every green merge to `v6` |
-  | `v4-latest` | `v4` | every green merge to `v4` (maintenance line; publishes **no** channel) |
-
-  `latest` follows `candidate` (both are the newest green `v5` merge); the
-  earlier flapping between lines was fixed by
-  [#6711](https://github.com/hivecommons/hive/issues/6711) / the
-  [#7721](https://github.com/hivecommons/hive/issues/7721) channel ownership
-  cut-over. Prefer naming the channel or a digest anyway.
-
-  So `edge` is an **active-development `v6` build, not a newer `stable`** — see
-  [release-channels.md](../../../../docs/release-channels.md). A standalone hive
-  on the supported line should track `stable` or `candidate` (or better, a
-  digest resolved from one of them). `v4` is feature-frozen maintenance; moving
-  a v4 hive forward is covered by the
-  [v4 → v5 migration guide](../../../../docs/migration-v4-v5.md).
+- Channel tags (`stable`, `candidate`, `edge`, `v4-latest`) and an immutable
+  7-character short-SHA tag for every merge to `v4`. These are what `docker.yml`
+  publishes, and they are the only tags that are guaranteed to exist.
 - `vX.Y.Z` **image** tags are produced only by the automated
   [tagged-release workflow](../../../../docs/releases.md)
   (`.github/workflows/tagged-release.yml`), which retags the just-published short-SHA
@@ -150,7 +110,7 @@ deliberate — there is no hub to auto-upgrade a standalone hive.
   TOKEN=$(curl -s "https://ghcr.io/token?scope=repository:hivecommons/hive:pull" | jq -r .token)
   curl -sI -H "Authorization: Bearer $TOKEN" \
     -H "Accept: application/vnd.oci.image.index.v1+json" \
-    https://ghcr.io/v2/hivecommons/hive/manifests/v5.186.4 | head -1   # 200 = exists, 404 = not published
+    https://ghcr.io/v2/hivecommons/hive/manifests/v4.1.0 | head -1   # 200 = exists, 404 = not published
   ```
 
   Version tags that do exist are listed on the

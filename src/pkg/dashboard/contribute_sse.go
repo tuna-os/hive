@@ -3,17 +3,32 @@ package dashboard
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/worksource"
 )
+
+// ── Operations command center: live SSE broadcast + ready-work queue ──────────
+//
+// This file is PURELY ADDITIVE and READ-ONLY. It exposes the events the hub
+// ALREADY records (ActivityEntry — join/leave/pick-up/complete/fail/promote) as a
+// Server-Sent-Events stream, plus a read-only snapshot of the ready-work QUEUE
+// derived from the SAME ActionableIssues set selectTask offers from. Nothing here
+// changes the contributor WS protocol, assignment, credentials, or any control
+// behaviour: it is a fan-out of information the dashboard could already poll, made
+// live so the Operations tab can render an SRE "command center" (a live queue, a
+// travel animation when work is picked up, a dev-log narration, and army framing).
+//
+// The stream lives under the /api/contribute* path prefix, so isPublicPath
+// (server.go) already makes it PUBLIC — the whole clanker page is viewable with no
+// auth, and this stream is read-only info, so anonymous viewers may subscribe. The
+// gated MUTATION endpoints (trust/revoke/delete) are untouched and still enforced
+// by requireContributorWrite.
 
 // sseReplayCap is how many recent ActivityEntry events a freshly-connected SSE
 // subscriber is replayed so its page is not blank on load. It is bounded by the
@@ -39,47 +54,21 @@ const sseSubscriberBuffer = 32
 // inside its card rather than stretching the page.
 const readyQueueDefaultLimit = 150
 
-// readyQueueMaxPageSize is the largest page a caller of the paginated
-// /api/v1/queue endpoint may request in one call. It bounds a caller-supplied
-// limit so a pathological or malicious ?limit=<huge> query can never force the
-// server to marshal an unbounded JSON payload.
-const readyQueueMaxPageSize = 1000
-
 // sseEvent is one framed message pushed to subscribers. Type distinguishes the
 // initial hydration payload (queue + replay) from subsequent single activity
 // events so the client can render each without guessing.
 type sseEvent struct {
-	Type     string              `json:"type"`               // "activity" | "hello" | "gap"
-	Activity *ActivityEntry      `json:"activity,omitempty"` // set when Type=="activity"
-	WallPost *ContributeWallPost `json:"wall_post,omitempty"`
-	Replay   []ActivityEntry     `json:"replay,omitempty"` // set when Type=="hello"
-	Queue    []ReadyQueueItem    `json:"queue,omitempty"`  // set when Type=="hello"
-	// Seq is the stream position (#6218). It is a monotonic counter over every
-	// event broadcast, assigned once at fan-out so all subscribers see the SAME
-	// number for the same event. On "activity" it is that event's position; on
-	// "hello" it is the position the stream had when this subscriber registered,
-	// so the first activity it receives should be Seq+1; on "gap" it is the
-	// position reached so far.
-	//
-	// A client that tracks it detects loss on its own: a jump from 41 to 45
-	// means three events never arrived. That is the primitive the "gap" frame
-	// below cannot give precisely — see the ordering note in flushGap.
-	//
-	// omitempty, so a stream that has broadcast nothing yet (Seq 0) serialises
-	// exactly as it did before this field existed.
-	Seq uint64 `json:"seq,omitempty"`
-	// Dropped is how many events were discarded for THIS subscriber because its
-	// channel was full. Set only on Type=="gap".
-	Dropped uint64 `json:"dropped,omitempty"`
+	Type     string           `json:"type"`               // "activity" | "hello"
+	Activity *ActivityEntry   `json:"activity,omitempty"` // set when Type=="activity"
+	Replay   []ActivityEntry  `json:"replay,omitempty"`   // set when Type=="hello"
+	Queue    []ReadyQueueItem `json:"queue,omitempty"`    // set when Type=="hello"
 	// Withheld and AdmissionCoverage are the #4246 convergence admission
 	// diagnostics, set on the "hello" frame ONLY when the convergence toggle is
 	// in shadow mode (default off → both absent, payload unchanged). They come
 	// from the SAME sweep that produced Queue, so the two cannot disagree.
 	// Existing SSE clients ignore additive fields.
-	Withheld          []AdmissionWithheldItem        `json:"withheld,omitempty"`
-	AdmissionCoverage *AdmissionCoverage             `json:"admission_coverage,omitempty"`
-	Announcement      *config.ContributeAnnouncement `json:"announcement,omitempty"`
-	HelpLinks         []config.ContributeHelpLink    `json:"help_links,omitempty"`
+	Withheld          []AdmissionWithheldItem `json:"withheld,omitempty"`
+	AdmissionCoverage *AdmissionCoverage      `json:"admission_coverage,omitempty"`
 }
 
 // ReadyQueueItem is one admissible/ready issue in the "queue waiting to be picked
@@ -91,7 +80,6 @@ type ReadyQueueItem struct {
 	Title  string   `json:"title"`
 	URL    string   `json:"url,omitempty"`
 	Labels []string `json:"labels,omitempty"`
-	Lane   string   `json:"lane,omitempty"`
 	// Key, SourceType and ExternalID carry the item's canonical, source-aware
 	// identity (kubestellar/hive#4245). All three are additive and omitempty, so
 	// a GitHub-only hive's payload is byte-for-byte what it was.
@@ -104,10 +92,6 @@ type ReadyQueueItem struct {
 	Key        string `json:"key,omitempty"`
 	SourceType string `json:"source_type,omitempty"`
 	ExternalID string `json:"external_id,omitempty"`
-	// UnparkDecision carries the standing accepted un-park decision from
-	// github.Issue.UnparkDecision (hivecommons/hive#23238) so standby
-	// dispatch passes it into the contributor prompt too.
-	UnparkDecision string `json:"unpark_decision,omitempty"`
 	// MatchesInterest is set true, per VIEWER, when at least one of the issue's
 	// labels exactly matches (case-insensitive) a label the viewing contributor
 	// declared interest in (issue #2637). It is a SOFT signal the Operations tab
@@ -130,16 +114,6 @@ type ReadyQueueItem struct {
 	// Empty when the operator held with no note, so the badge falls back to its
 	// generic text. omitempty so a hold without a reason is byte-for-byte unchanged.
 	HeldReason string `json:"held_reason,omitempty"`
-	// NotOfferedReason, NotOfferedDetail and NotOfferedUntil are set per
-	// VIEWER (hivecommons/hive#23728) on a row the assigner would refuse the
-	// signed-in contributor for a hold of their own: a failure streak, a
-	// fork-push hold, a reclaim cooldown, a contributor cool-off or a yank
-	// self-exclusion. Reason is the code, Detail the plain words, Until the
-	// RFC 3339 end of the hold when known. Such rows sort behind the rows the
-	// viewer can be given. Never set on the shared/anonymous snapshot.
-	NotOfferedReason string `json:"not_offered_reason,omitempty"`
-	NotOfferedDetail string `json:"not_offered_detail,omitempty"`
-	NotOfferedUntil  string `json:"not_offered_until,omitempty"`
 }
 
 // identityKey returns the canonical identity this row is matched by. It prefers
@@ -158,20 +132,6 @@ func (it ReadyQueueItem) identityKey() string {
 // it. Guarded by the hub's sseMu.
 type sseSubscriber struct {
 	events chan sseEvent
-	// startSeq is the stream position when this subscriber registered, captured
-	// under the registry lock so it cannot straddle a concurrent broadcast. The
-	// hello frame reports it, which is what lets a client tell an event it
-	// missed from one that simply had not happened yet.
-	//
-	// It is read at registration and never written again, so the handler reads
-	// it without the lock.
-	startSeq uint64
-	// dropped counts events discarded for this subscriber because its channel
-	// was full. Atomic because broadcast increments it under the REGISTRY lock
-	// while the HTTP writer drains it holding nothing — and the writer must
-	// never take that lock, since the whole point of the non-blocking send is
-	// that a slow client cannot reach the hub's event path (#6218).
-	dropped atomic.Uint64
 }
 
 // sseRegistry holds the live SSE subscribers. It is a small struct on the hub so
@@ -179,9 +139,6 @@ type sseSubscriber struct {
 type sseRegistry struct {
 	mu   sync.Mutex
 	subs map[*sseSubscriber]struct{}
-	// seq is the monotonic stream position, incremented once per broadcast so a
-	// single event carries one number for every subscriber. Guarded by mu.
-	seq uint64
 }
 
 func newSSERegistry() *sseRegistry {
@@ -193,20 +150,9 @@ func newSSERegistry() *sseRegistry {
 func (r *sseRegistry) subscribe() *sseSubscriber {
 	sub := &sseSubscriber{events: make(chan sseEvent, sseSubscriberBuffer)}
 	r.mu.Lock()
-	// Under the same lock as the registration, so the recorded position and the
-	// set of events this subscriber will receive cannot disagree: every event
-	// numbered above startSeq is one it was registered for.
-	sub.startSeq = r.seq
 	r.subs[sub] = struct{}{}
 	r.mu.Unlock()
 	return sub
-}
-
-// currentSeq returns the stream position reached so far.
-func (r *sseRegistry) currentSeq() uint64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.seq
 }
 
 // unsubscribe removes a subscriber and closes its channel. Idempotent: a second
@@ -225,32 +171,15 @@ func (r *sseRegistry) unsubscribe(sub *sseSubscriber) {
 // subscriber whose buffer is full is skipped (its browser will reconnect and
 // replay) — the broadcast must never block the caller, which is the hub's event
 // path. This is the leak-safe, back-pressure-free contract the spec requires.
-//
-// Dropping rather than blocking stays exactly as it was: a slow observer must
-// not stall worker assignment. What changed in #6218 is that the drop is no
-// longer INVISIBLE. Each event carries a monotonic Seq, and a discarded one
-// bumps that subscriber's dropped counter, which the HTTP writer turns into a
-// "gap" frame. Before, a long-lived client could not tell "nothing happened"
-// from "I missed events", so an unattended monitor rendered stale data as
-// current until some unrelated reconnect repaired it.
 func (r *sseRegistry) broadcast(ev sseEvent) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// Numbered here, once, so every subscriber sees the same position for the
-	// same event — a per-subscriber counter would make the numbers unusable for
-	// comparing two clients or for reasoning about the stream as a whole.
-	r.seq++
-	ev.Seq = r.seq
 	for sub := range r.subs {
 		select {
 		case sub.events <- ev:
 		default:
 			// Subscriber is behind; drop this event for it rather than block the
-			// hub. Record the loss so the writer can tell the client about it —
-			// the client's ring-buffer replay on reconnect is still what
-			// RECOVERS the state, but it only gets a chance to if it knows it
-			// needs to.
-			sub.dropped.Add(1)
+			// hub. The client's ring-buffer replay on reconnect recovers state.
 		}
 	}
 }
@@ -286,7 +215,7 @@ func (h *ContributeWSHub) broadcastActivity(entry ActivityEntry) {
 // draws from, minus the per-contributor own-work reshuffle. That is the documented
 // "simple recent/top-N is acceptable" fallback the spec permits.
 func (h *ContributeWSHub) ReadyQueue(limit int) []ReadyQueueItem {
-	return h.admissionQueueSnapshot(limit, withheldNone).queue
+	return h.admissionQueueSnapshot(limit, false).queue
 }
 
 // admissionQueueSnapshot is the single admission pass behind ReadyQueue and the
@@ -296,23 +225,17 @@ func (h *ContributeWSHub) ReadyQueue(limit int) []ReadyQueueItem {
 // Decision each refusal computed rather than re-evaluating it. The snapshot is
 // ephemeral: built per call, never cached, so every request re-observes current
 // authoritative state.
-func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope) queueAdmissionSnapshot {
+func (h *ContributeWSHub) admissionQueueSnapshot(limit int, withDiagnostics bool) queueAdmissionSnapshot {
 	if limit <= 0 {
 		limit = readyQueueDefaultLimit
 	}
 	snap := queueAdmissionSnapshot{queue: []ReadyQueueItem{}}
-	// #6902: one collector for the whole ladder. Every `continue` below records
-	// its reason through it immediately before refusing, so the explanation is
-	// produced BY the refusal rather than reconstructed from it. Out-of-scope
-	// rows are dropped by the collector, so no gate has to know which surface is
-	// asking.
-	withheld := newWithheldCollector(scope, limit)
-	if scope.collects() {
+	if withDiagnostics {
+		snap.withheld = []AdmissionWithheldItem{}
 		snap.coverage.Policy = admissionCoveragePolicy
 	}
 	out := snap.queue
 	if h == nil || h.server == nil {
-		snap.withheld = withheld.items
 		return snap
 	}
 
@@ -320,33 +243,17 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 	status := h.server.status
 	h.server.statusMu.RUnlock()
 	if status == nil {
-		snap.withheld = withheld.items
 		return snap
 	}
-	// candidateRawTotal is the scanner's raw population (the pre-#19078
-	// candidate_items). candidateTotal drops the umbrella and owner-only issues
-	// so it counts only contributor-workable candidates; those two are counted
-	// on their own, from the snapshot, so a disabled repository's umbrellas are
-	// still accounted for even though the per-issue ladder never reaches them.
-	for _, repo := range status.Repos {
-		snap.candidateRawTotal += len(repo.ActionableIssues)
-		u, ho := h.excludedCounts(repo.Full, repo.ActionableIssues)
-		snap.umbrellaTotal += u
-		snap.humanOnlyTotal += ho
-	}
-	snap.candidateTotal = snap.candidateRawTotal - snap.umbrellaTotal - snap.humanOnlyTotal
 
-	// Which issues are held right now: the same holds selectTask skips, read
-	// through the one shared definition (issueHolds, #23609), so a held issue
-	// is withheld here with its hold rather than advertised as ready work.
-	active := h.issueHolds("", status.Repos, time.Now())
+	// Which issues are already being worked right now — exclude them from "ready"
+	// exactly as selectTask does (an in-flight issue is not waiting to be picked).
+	active := h.activeIssueKeys()
 
 	var disabledRepos []string
 	var held map[string]struct{}
 	var holdReasons map[string]string
-	var cfg *config.Config
 	if h.server.deps != nil && h.server.deps.Config != nil {
-		cfg = h.server.deps.Config
 		disabledRepos = h.server.deps.Config.Hub.DisabledRepos
 		held = queueHoldSet(h.server.deps.Config.Hub.ContributeQueueHold)
 		holdReasons = h.server.deps.Config.Hub.ContributeQueueHoldReasons
@@ -364,7 +271,7 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 	// candidate — so the dependency gate stays cheap, and discarded when the pass
 	// ends so the next call re-observes current state.
 	sweep := h.newAdmissionSweep()
-	if scope.collects() {
+	if withDiagnostics {
 		snap.coverage = h.admissionCoverageFromSweep(sweep)
 	}
 
@@ -372,47 +279,29 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 		if len(repo.ActionableIssues) == 0 {
 			continue
 		}
-		if config.RepoMatchesAny(repo.Full, repo.Name, disabledRepos) {
-			// #6902: a disabled repository refuses all its candidates before
-			// the per-issue ladder, so explain them here. Skip decoding when
-			// diagnostics are not being collected.
-			if scope.collects() {
-				for _, raw := range repo.ActionableIssues {
-					issue, ref, ok := decodeActionableIssue(repo.Full, raw)
-					if !ok {
-						continue
-					}
-					withheld.addReason(withheldCandidateFrom(repo.Full, ref, issue), withheldReasonDisabledRepo)
-				}
-			}
+		if config.MatchesAny(repo.Full, disabledRepos) || config.MatchesAny(repo.Name, disabledRepos) {
 			continue
 		}
-		if _, _, _, eligible := contributorRepoIdentity(cfg, repo.Full); !eligible {
-			if scope.collects() {
-				for _, raw := range repo.ActionableIssues {
-					issue, ref, ok := decodeActionableIssue(repo.Full, raw)
-					if ok {
-						withheld.addReason(withheldCandidateFrom(repo.Full, ref, issue), contributorRepoRefusal(cfg, repo.Full))
-					}
-				}
+		for _, raw := range repo.ActionableIssues {
+			b, err := json.Marshal(raw)
+			if err != nil {
+				continue
 			}
-			continue
-		}
-		if until := h.repoUnmintableUntil(repo.Full, time.Now()); !until.IsZero() {
-			// Assignment already discovered this failure. Project its recorded
-			// cooldown without speculative GitHub token minting (#14003).
-			if scope.collects() {
-				for _, raw := range repo.ActionableIssues {
-					issue, ref, ok := decodeActionableIssue(repo.Full, raw)
-					if ok {
-						withheld.add(withheldCooldownItem(withheldCandidateFrom(repo.Full, ref, issue), withheldReasonRepoUnmintable, until))
-					}
-				}
+			var issue map[string]any
+			if err := json.Unmarshal(b, &issue); err != nil {
+				continue
 			}
-			continue
-		}
-		forEachActionableIssue(nil, "", repo.Full, repo.ActionableIssues, func(issue map[string]any, ref worksource.Ref) {
+			// Canonical, source-aware identity (kubestellar/hive#4245). The old
+			// code read only "number" and skipped zero, which dropped every
+			// Linear/Jira item from the queue outright. Now an item is skipped
+			// only when it has NO identity at all — no issue number AND no
+			// external key — because that is the one case where any key we
+			// invented would be a fabrication.
+			ref := refFromIssueMap(repo.Full, issue)
 			itemKey := ref.Key()
+			if itemKey == "" {
+				continue
+			}
 			number := ref.Number
 			// Operator HOLD (#queue-hold): a parked issue is never offered, so it is
 			// kept OUT of the offer-eligible `out` set. It is still collected into
@@ -434,7 +323,7 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 					Held:       true,
 					HeldReason: holdReasons[itemKey], // "" when no note (map miss) — omitempty
 				})
-				return
+				continue
 			}
 			// A tracker/umbrella issue is coordination-only: its children carry the
 			// work and are queued independently, so selectTask refuses to hand the
@@ -454,43 +343,11 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 			// Deliberately NOT logged: unlike selectTask, which runs once per
 			// assignment, this function runs on every queue request and SSE
 			// hydration, so a log line here would be pure noise.
-			// #6902: from here down, every refusal records its reason through the
-			// collector on the line before its own `continue`. Keeping the two
-			// adjacent is the point — a future gate inserted without an
-			// explanation is visible in review as a bare `continue` among
-			// annotated ones, and the shared ladder test fails it.
-			cand := withheldCandidateFrom(repo.Full, ref, issue)
-			// #19078: the same classifier selectTask uses, so a prose or marker
-			// umbrella and an owner-only issue are refused here too; the reason
-			// names which rule class excluded it. A tracker goes through the
-			// tracker rule below, which also holds a parent with open sub-issues.
-			if reason, _ := h.contributorExclusion(repo.Full, issue); reason != "" && reason != withheldReasonTracker {
-				withheld.addReason(cand, reason)
-				return
-			}
-			if hold := contributeTrackerHoldFor(issue); hold.held {
-				withheld.add(withheldTrackerItem(cand, hold))
-				return
-			}
-			// The live assign gate refused this item on a recent read and the
-			// remembered refusal is still in force: selectTask skips it
-			// without another forge read, so this projection of the same
-			// offer pool withholds it with the gate's own reason instead of
-			// advertising ready work nobody will be handed (#23488).
-			if gateReason, until, gateBlocked := h.assignBlockedRefusal(itemKey, time.Now()); gateBlocked {
-				item := withheldCooldownItem(cand, withheldReasonLiveGate, until)
-				if gateReason != "" && !until.IsZero() {
-					item.Detail = fmt.Sprintf("%s until %s — %s", withheldReasonLabel(withheldReasonLiveGate), until.UTC().Format("15:04 MST"), gateReason)
-				}
-				withheld.add(item)
-				return
+			if isTracker, _ := issue["is_tracker"].(bool); isTracker {
+				continue
 			}
 			if h.isTaskInCooldownKey(itemKey) {
-				// When the completion behind the cooldown was a no-PR idle, the
-				// row also says why the relay dropped the issue.
-				idle, hasIdle := h.idleCompletionKey(itemKey)
-				withheld.add(withheldCooldownIdleItem(withheldCooldownItem(cand, withheldReasonCooldown, h.cooldownExpiryKey(itemKey)), idle, hasIdle))
-				return
+				continue
 			}
 			// #3987: a live no_work_needed verdict withholds the issue from the
 			// offer pool, and ReadyQueue is the read-only projection of exactly
@@ -498,101 +355,72 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 			// ledger admission pins). The hive AGENT pipeline does not read
 			// this ledger anywhere.
 			if h.isSuppressedByNoWorkVerdictKey(itemKey, issueUpdatedAtFromMap(issue)) {
-				if rec, ok := h.noWorkVerdictRecordKey(itemKey); ok {
-					withheld.add(withheldNoWorkVerdictItem(cand, rec))
-				} else {
-					withheld.addReason(cand, withheldReasonNoWorkNeeded)
-				}
-				return
+				continue
 			}
 			if h.isTaskInFailureCooldownKey(itemKey) {
-				withheld.add(withheldCooldownItem(cand, withheldReasonFailureCooldown, h.failureCooldownExpiryKey(itemKey)))
-				return
+				continue
 			}
-			if hold, isActive := active[itemKey]; isActive {
-				item := newWithheldItem(cand, withheldReasonInFlight)
-				item.Detail = withheldReasonLabel(withheldReasonInFlight) + ": " + hold
-				withheld.add(item)
-				return
+			if active[itemKey] {
+				continue
 			}
 			labels := stringSliceFromAny(issue["labels"])
-			issueClaim, claimed := h.claimFromIssueMap(issue, time.Now())
-			reporter, reporterHuman, reporterAssociation := reporterFieldsFromIssueMap(issue)
-			closesOnNextRun, authorCommentedAt, waitForRunDecidedAt := closesOnNextRunFromIssueMap(issue)
 			decision := h.evaluateContributorNeutralAdmission(sweep, contributorAdmissionCandidate{
-				repoFull:   repo.Full,
-				repoName:   repo.Name,
-				number:     number,
-				ref:        ref,
-				labels:     labels,
-				dependsOn:  dependenciesFromIssueMap(issue),
-				issueClaim: issueClaim,
-				claimed:    claimed,
-				createdAt:  issueCreatedAtFromMap(issue),
-				// author_trusted rides on the enumerated envelope
-				// (github.Issue.AuthorTrusted); absent reads as untrusted.
-				authorTrusted: issueAuthorTrustedFromMap(issue),
-
-				author:              reporter,
-				authorIsHuman:       reporterHuman,
-				authorAssociation:   reporterAssociation,
-				closesOnNextRun:     closesOnNextRun,
-				authorCommentedAt:   authorCommentedAt,
-				waitForRunDecidedAt: waitForRunDecidedAt,
+				repoFull:  repo.Full,
+				repoName:  repo.Name,
+				number:    number,
+				ref:       ref,
+				labels:    labels,
+				dependsOn: dependenciesFromIssueMap(issue),
 			})
 			if !decision.admitted {
-				// #4246 retained the convergence Decision behind this refusal
-				// instead of discarding it; #6902 keeps that verbatim and adds
-				// the two structured reasons that are NOT convergence judgments
-				// (an open-PR claim short-circuits before the dependency gate
-				// and carries a zero Decision; a `blocked` workflow label never
-				// reaches it either). Which of these a surface keeps is the
-				// collector's scope decision, so the #4246 contract is unchanged
-				// while one collection serves both. Blocked/unknown work stays
-				// OUT of the queue and out of assignment exactly as before.
-				withheld.add(withheldFromAdmissionDecision(cand, decision))
-				return
+				// #4246: retain the convergence Decision behind this refusal
+				// instead of discarding it. Only convergence refusals are
+				// collected (an open-PR claim never reaches the dependency gate
+				// and carries a zero Decision), only in shadow mode, and only up
+				// to the same bound as the queue so a pathological ledger can
+				// never blow out the payload. Blocked/unknown work stays OUT of
+				// the queue and out of assignment exactly as before.
+				if withDiagnostics && decision.reason != contributorAdmissionReasonOpenPRClaim && len(snap.withheld) < limit {
+					title, _ := issue["title"].(string)
+					url, _ := issue["url"].(string)
+					snap.withheld = append(snap.withheld,
+						withheldItemFromDecision(repo.Full, ref, title, url, decision.convergence))
+				}
+				continue
 			}
 			title, _ := issue["title"].(string)
 			url, _ := issue["url"].(string)
 			author, _ := issue["author"].(string)
-			lane, _ := issue["lane"].(string)
 			assignees := stringSliceFromAny(issue["assignees"])
 
 			// Apply the SAME admission filters selectTask enforces so the queue
 			// shows genuinely-admissible work, not items the filters would reject.
 			if h.server.deps != nil && h.server.deps.Config != nil {
 				hub := h.server.deps.Config.Hub
-				// Evaluated one filter at a time rather than as one boolean so
-				// the refusal can name WHICH filter matched (#6902). The
-				// short-circuit order and the outcome are identical to the
-				// single expression this replaces.
-				if decision := rejectingContributorFilter(hub, repo.Full, title, author, labels, issueAuthorTrustedFromMap(issue)); !decision.Admitted() {
-					withheld.add(withheldFilterItem(cand, decision))
-					return
+				if !config.FilterPasses(title, hub.ContributeDenyTitles, hub.ContributeTitlesMode) ||
+					!config.FilterPasses(author, hub.ContributeDenyAuthors, hub.ContributeAuthorsMode) ||
+					!config.LabelsFilterPasses(labels, hub.ContributeDenyLabels, hub.ContributeLabelsMode) {
+					continue
 				}
 				// Own-work is meaningless for an anonymous queue view, so pass an
 				// empty "self" — an issue assigned solely to OTHERS is skipped, one
 				// unassigned stays. This matches selectTask's skip-assigned toggle.
 				if hub.ContributeSkipAssignedToOthers && assignedToOthers(assignees, "") {
-					withheld.add(withheldAssignedItem(cand, assignees))
-					return
+					continue
 				}
 			}
 
 			out = append(out, ReadyQueueItem{
-				Repo:           repo.Full,
-				Number:         number,
-				Key:            itemKey,
-				SourceType:     ref.SourceType,
-				ExternalID:     ref.ExternalID,
-				Title:          title,
-				URL:            url,
-				Labels:         labels,
-				Lane:           lane,
-				UnparkDecision: stringFromAny(issue["unpark_decision"]),
+				Repo:       repo.Full,
+				Number:     number,
+				Key:        itemKey,
+				SourceType: ref.SourceType,
+				ExternalID: ref.ExternalID,
+				Title:      title,
+				URL:        url,
+				Labels:     labels,
 			})
-		})
+		}
 	}
 
 	// Operator priority override (#queue-reorder): if the operator dragged items to
@@ -609,10 +437,6 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 
 	// Cap AFTER ordering so the operator's pinned items are guaranteed to survive the
 	// truncation (they sort to the front), not be dropped by an arbitrary scan cut.
-	// Preserve the totals before truncation: status and queue metadata must describe
-	// the whole population, not merely the bounded rendering window.
-	snap.offerableTotal = len(out)
-	snap.heldTotal = len(heldItems)
 	if len(out) > limit {
 		out = out[:limit]
 	}
@@ -624,7 +448,6 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 	// Resume what they held.
 	out = append(out, heldItems...)
 	snap.queue = out
-	snap.withheld = withheld.items
 	return snap
 }
 
@@ -752,23 +575,14 @@ func (s *Server) handleContributeEvents(w http.ResponseWriter, r *http.Request) 
 	}
 	// One snapshot feeds queue AND (in shadow mode) the #4246 diagnostics, so
 	// the hello frame's queue and withheld collections come from the same sweep.
-	scope := s.convergenceWithheldScope()
-	snap := s.contributeHub.admissionQueueSnapshot(readyQueueDefaultLimit, scope)
-	// #23728: a signed-in contributor's hello marks the rows not offered to them.
-	snap.queue = s.markQueueForViewer(r, snap.queue)
+	diag := s.convergenceDiagnosticsEnabled()
+	snap := s.contributeHub.admissionQueueSnapshot(readyQueueDefaultLimit, diag)
 	hello := sseEvent{
 		Type:   "hello",
 		Replay: replay,
 		Queue:  snap.queue,
-		// The position this subscriber started at (#6218). The first "activity"
-		// frame it receives should be Seq+1; anything higher means events were
-		// lost between hydration and delivery, which a client can see without
-		// waiting for a "gap" frame.
-		Seq:          sub.startSeq,
-		Announcement: s.activeContributeAnnouncement(),
-		HelpLinks:    s.contributeHelpLinks(),
 	}
-	if scope.collects() {
+	if diag {
 		hello.Withheld = snap.withheld
 		cov := snap.coverage
 		hello.AdmissionCoverage = &cov
@@ -784,41 +598,6 @@ func (s *Server) handleContributeEvents(w http.ResponseWriter, r *http.Request) 
 	ticker := time.NewTicker(sseHeartbeatInterval)
 	defer ticker.Stop()
 
-	// flushGap emits a "gap" frame when this subscriber has had events discarded
-	// for a full channel (#6218), and reports whether writing succeeded.
-	//
-	// It runs on BOTH loop branches, and which one fires is worth being precise
-	// about. In practice it is the EVENT branch: a drop can only happen when the
-	// channel is full, so there are ~32 queued events behind it and this check
-	// runs before each of those pops. The heartbeat branch is the guarantee, not
-	// the usual path — it is what makes "reported" unconditional rather than
-	// contingent on another event ever arriving for this subscriber, which is
-	// the property the report asks for (a client that goes quiet must still
-	// learn it is behind, instead of reading heartbeats as health forever).
-	//
-	// Swap-to-zero, so a gap is reported exactly once and a drop that lands
-	// between the read and the write is carried into the next frame rather than
-	// lost.
-	//
-	// Ordering, stated honestly: the frame says "you are missing events", not
-	// "the events after this one are the ones you missed". A full channel means
-	// the DISCARDED event was newer than the ~32 still queued, so this fires
-	// while the client is still draining good ones. That is deliberate — telling
-	// a client early that it is behind is strictly better than telling it late —
-	// and it is exactly why every event carries Seq: the sequence numbers locate
-	// the discontinuity precisely, while this frame is the prompt to go looking.
-	flushGap := func() bool {
-		n := sub.dropped.Swap(0)
-		if n == 0 {
-			return true
-		}
-		return writeSSE(w, sseEvent{
-			Type:    "gap",
-			Dropped: n,
-			Seq:     s.contributeHub.sse.currentSeq(),
-		})
-	}
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -827,17 +606,11 @@ func (s *Server) handleContributeEvents(w http.ResponseWriter, r *http.Request) 
 			if !open {
 				return // registry closed our channel (server shutdown / forced drop)
 			}
-			if !flushGap() {
-				return
-			}
 			if !writeSSE(w, ev) {
 				return
 			}
 			flusher.Flush()
 		case <-ticker.C:
-			if !flushGap() {
-				return
-			}
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
 				return
 			}
@@ -849,13 +622,7 @@ func (s *Server) handleContributeEvents(w http.ResponseWriter, r *http.Request) 
 // sseHeartbeatInterval is how often an idle stream emits an SSE comment ping. It is
 // short enough to keep proxies/load-balancers from closing an idle connection and
 // to detect a dead client promptly, without meaningful overhead.
-//
-// A var rather than a const solely so tests can shorten it (the same seam
-// CACertPath uses in pkg/proxy); production never reassigns it. The heartbeat
-// branch is where a gap gets reported on a stream that has gone quiet — the
-// exact case #6218 describes — so leaving it reachable only by a 25-second wait
-// would mean leaving it untested.
-var sseHeartbeatInterval = 25 * time.Second
+const sseHeartbeatInterval = 25 * time.Second
 
 // writeSSE marshals one event and writes it as a single SSE "data:" frame. Returns
 // false on a write/marshal error so the caller can tear down the subscriber.
@@ -881,6 +648,21 @@ func sortReadyQueue(items []ReadyQueueItem) {
 		return items[i].Number < items[j].Number
 	})
 }
+
+// ── Label-affinity: contributor-declared label interests (#2637) ───────────────
+//
+// A contributor opts in to a set of label names they can help with (e.g. an
+// NVIDIA-machine owner subscribes to "nvidia"). The Operations ready-work queue
+// then, FOR THAT VIEWER ONLY, tags matching issues and floats them to the front.
+// This is a SOFT signal — a personalised VIEW over the same admissible set — never
+// a filter: nothing is removed, so a contributor with no interests, or an issue
+// with no labels, is never starved. The shared/anonymous queue is untouched.
+//
+// Matching rule (chosen for predictability): an issue matches when at least one of
+// its GitHub labels equals — case-insensitively, after trimming surrounding
+// whitespace — a label the viewer declared. Exact NAME match, not substring, so a
+// "gpu" interest does not silently sweep in "gpu-docs" and the contributor gets
+// exactly the labels they asked for.
 
 // normalizeLabelInterest lower-cases and trims one label string so interest
 // matching is case-insensitive and whitespace-insensitive. Empty after trimming
@@ -950,47 +732,4 @@ func personalizeQueueByInterests(items []ReadyQueueItem, interests []string) []R
 		return items[i].MatchesInterest && !items[j].MatchesInterest
 	})
 	return items
-}
-
-// admissionQueueRange returns a page of the offerable ReadyQueueItems along with
-// the total number of offerable items. It honours operator ordering but paginates
-// the offerable set only (held items are never paged in — they are never
-// offerable). Offset < 0 is treated as 0; limit <= 0 uses readyQueueDefaultLimit,
-// and any limit is capped at readyQueueMaxPageSize.
-//
-// This deliberately does NOT re-run the admission sweep: it takes an UNCAPPED
-// admissionQueueSnapshot (the same single sweep behind ReadyQueue/the SSE hello
-// frame) and slices the ordered result. Duplicating the sweep's candidate
-// collection/filtering here previously drifted from admissionQueueSnapshot
-// (hivecommons/hive#6477 was exactly this class of bug), so there must be only
-// one place that decides what is offerable.
-func (h *ContributeWSHub) admissionQueueRange(limit int, offset int, scope withheldScope) (items []ReadyQueueItem, total int) {
-	if limit <= 0 {
-		limit = readyQueueDefaultLimit
-	}
-	if limit > readyQueueMaxPageSize {
-		limit = readyQueueMaxPageSize
-	}
-	if offset < 0 {
-		offset = 0
-	}
-	if h == nil {
-		return []ReadyQueueItem{}, 0
-	}
-
-	// math.MaxInt32 is effectively "no cap": admissionQueueSnapshot truncates
-	// AFTER recording offerableTotal, so requesting a limit far larger than any
-	// realistic backlog yields the full ordered offerable set with an accurate
-	// total, from the exact same sweep every other queue view uses.
-	snap := h.admissionQueueSnapshot(math.MaxInt32, scope)
-	total = snap.offerableTotal
-	if offset >= total {
-		return []ReadyQueueItem{}, total
-	}
-	end := offset + limit
-	if end > total {
-		end = total
-	}
-	items = append([]ReadyQueueItem{}, snap.queue[offset:end]...)
-	return items, total
 }

@@ -11,31 +11,17 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // selfAuthIssue is one issue the fake forge serves.
 type selfAuthIssue struct {
 	Author     string
 	AuthorType string // "Bot" for App/bot accounts; "" means User
-	// Association is GitHub's author_association for the author; "" omits
-	// the field, the way an abbreviated payload would.
-	Association string
-	// State is GitHub's open/closed; "" omits the field. The #9840 parent
-	// check requires an explicit "open".
-	State     string
-	Labels    []string
-	Assignees []string
-	Comments  []selfAuthComment
-	Status    int // non-zero to fail the GET
-	FailList  bool
-	// PullRequest marks the number as a pull request (GitHub serves PRs
-	// from /issues/N too, with a pull_request block); Body is its body.
-	PullRequest bool
-	Body        string
-	// Timeline is the issue's label events for the #11313 label-approval
-	// signal; nil serves an empty timeline.
-	Timeline []unparkWireTimelineEvent
+	Labels     []string
+	Assignees  []string
+	Comments   []selfAuthComment
+	Status     int // non-zero to fail the GET
+	FailList   bool
 }
 
 type selfAuthComment struct {
@@ -48,27 +34,10 @@ type selfAuthComment struct {
 type selfAuthServer struct {
 	issues map[int]*selfAuthIssue
 
-	// roles maps login to the role_name the collaborator permission
-	// endpoint reports (#11313); unknown logins report "read"/"none".
-	roles map[string]string
-
-	// prAuthor is the login the fake records as the opener of a created
-	// PR; "" omits the user, as an abbreviated payload would.
-	prAuthor string
-
 	mu            sync.Mutex
 	labelsApplied []string
 	comments      []string
-	prBodies      []string
 	listCalls     int
-	timelineReads int
-}
-
-// postedPRBodies returns the body of every PR created through the fake.
-func (s *selfAuthServer) postedPRBodies() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]string(nil), s.prBodies...)
 }
 
 func (s *selfAuthServer) start(t *testing.T) *httptest.Server {
@@ -80,48 +49,13 @@ func (s *selfAuthServer) start(t *testing.T) *httptest.Server {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"name":"r","default_branch":"main"}`)
 
-		case r.Method == "GET" && strings.Contains(p, "/issues/") && strings.HasSuffix(p, "/timeline"):
-			num := issueNumFromPath(p, "/timeline")
-			s.mu.Lock()
-			s.timelineReads++
-			s.mu.Unlock()
-			events := []unparkWireTimelineEvent{}
-			if issue := s.issues[num]; issue != nil && issue.Timeline != nil {
-				events = issue.Timeline
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(events)
-
-		case r.Method == "GET" && strings.Contains(p, "/collaborators/") && strings.HasSuffix(p, "/permission"):
-			login := strings.TrimSuffix(p[strings.LastIndex(strings.TrimSuffix(p, "/permission"), "/")+1:], "/permission")
-			out := map[string]any{"permission": "read", "role_name": "read"}
-			if role, ok := s.roles[login]; ok {
-				out["role_name"] = role
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(out)
-
-		case r.Method == "GET" && strings.HasPrefix(p, "/orgs/") && strings.Contains(p, "/members/"):
-			w.WriteHeader(http.StatusNotFound)
-
 		case r.Method == "GET" && strings.Contains(p, "/issues/") && strings.HasSuffix(p, "/comments"):
-			num := issueNumFromPath(p, "/comments")
-			issue := s.issues[num]
-			if issue == nil {
-				s.mu.Lock()
-				out := make([]map[string]any, 0, len(s.comments))
-				for _, body := range s.comments {
-					out = append(out, map[string]any{"body": body, "user": userJSON("kubestellar-hive[bot]", "Bot")})
-				}
-				s.mu.Unlock()
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(out)
-				return
-			}
 			s.mu.Lock()
 			s.listCalls++
 			s.mu.Unlock()
-			if issue.FailList {
+			num := issueNumFromPath(p, "/comments")
+			issue := s.issues[num]
+			if issue == nil || issue.FailList {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
@@ -152,26 +86,13 @@ func (s *selfAuthServer) start(t *testing.T) *httptest.Server {
 				assignees = append(assignees, userJSON(a, ""))
 			}
 			w.Header().Set("Content-Type", "application/json")
-			payload := map[string]any{
+			_ = json.NewEncoder(w).Encode(map[string]any{
 				"number":    num,
 				"user":      userJSON(issue.Author, issue.AuthorType),
 				"labels":    labels,
 				"assignees": assignees,
 				"comments":  len(issue.Comments),
-			}
-			if issue.State != "" {
-				payload["state"] = issue.State
-			}
-			if issue.PullRequest {
-				payload["pull_request"] = map[string]any{"url": fmt.Sprintf("https://api.github.com/repos/o/r/pulls/%d", num)}
-			}
-			if issue.Body != "" {
-				payload["body"] = issue.Body
-			}
-			if issue.Association != "" {
-				payload["author_association"] = issue.Association
-			}
-			_ = json.NewEncoder(w).Encode(payload)
+			})
 
 		case r.Method == "POST" && strings.HasSuffix(p, "/labels"):
 			body, _ := io.ReadAll(r.Body)
@@ -204,19 +125,8 @@ func (s *selfAuthServer) start(t *testing.T) *httptest.Server {
 			_, _ = io.WriteString(w, `[]`)
 
 		case r.Method == "POST" && strings.HasSuffix(p, "/pulls"):
-			var pr struct {
-				Body string `json:"body"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&pr)
-			s.mu.Lock()
-			s.prBodies = append(s.prBodies, pr.Body)
-			s.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			created := map[string]any{"number": 583, "html_url": "https://github.com/o/r/pull/583"}
-			if s.prAuthor != "" {
-				created["user"] = userJSON(s.prAuthor, "")
-			}
-			_ = json.NewEncoder(w).Encode(created)
+			_, _ = io.WriteString(w, `{"number":583,"html_url":"https://github.com/o/r/pull/583"}`)
 
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -404,7 +314,7 @@ func TestEvaluateSelfAuthorization_RecognisesTheAIAuthorAccount(t *testing.T) {
 }
 
 // TestPRRequestWatcher_HoldsSelfAuthorizedPR is the end-to-end shape: the PR is
-// still opened (the work is not thrown away), it carries "decision-needed", and it carries
+// still opened (the work is not thrown away), it carries "hold", and it carries
 // a comment saying what would clear it.
 func TestPRRequestWatcher_HoldsSelfAuthorizedPR(t *testing.T) {
 	const botLogin = "kubestellar-hive[bot]"
@@ -413,7 +323,7 @@ func TestPRRequestWatcher_HoldsSelfAuthorizedPR(t *testing.T) {
 	c.SetAppBotLogin(botLogin)
 	// No hold-gated level: at L6 this gate is the only thing standing between a
 	// self-proposed direction and a merged one.
-	c.prHoldLabel = func(agent, repo string) bool { return false }
+	c.prHoldLabel = func(agent string) bool { return false }
 
 	dir := t.TempDir()
 	prRequestDirForTest = dir
@@ -426,11 +336,10 @@ func TestPRRequestWatcher_HoldsSelfAuthorizedPR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WritePRRequest: %v", err)
 	}
-
 	c.ProcessPRRequestsOnce(context.Background())
 
-	if applied := srv.applied(); len(applied) != 1 || applied[0] != DefaultDecisionNeededLabel {
-		t.Fatalf("labels applied = %v, want [decision-needed]", applied)
+	if applied := srv.applied(); len(applied) != 1 || applied[0] != "hold" {
+		t.Fatalf("labels applied = %v, want [hold]", applied)
 	}
 	comments := srv.postedComments()
 	if len(comments) != 1 {
@@ -462,87 +371,6 @@ func TestPRRequestWatcher_HoldsSelfAuthorizedPR(t *testing.T) {
 	}
 }
 
-func TestPRRequestWatcher_DefaultConfigStillHoldsSelfAuthorizedPR(t *testing.T) {
-	const botLogin = "kubestellar-hive[bot]"
-	srv := &selfAuthServer{issues: map[int]*selfAuthIssue{581: {Author: botLogin, AuthorType: "Bot"}}}
-	c := testClient(t, srv.start(t).URL)
-	c.SetAppBotLogin(botLogin)
-	c.prHoldLabel = func(agent, repo string) bool { return false }
-
-	dir := t.TempDir()
-	prRequestDirForTest = dir
-	t.Cleanup(func() { prRequestDirForTest = "" })
-
-	if _, err := WritePRRequest(dir, PRRequest{
-		Repo: "o/r", Head: "decompose-phase-1", Base: "main",
-		Title: "phase 1 of the decomposition", Body: "Closes #581", Agent: "quality",
-	}); err != nil {
-		t.Fatalf("WritePRRequest: %v", err)
-	}
-	c.ProcessPRRequestsOnce(context.Background())
-
-	if applied := srv.applied(); len(applied) != 1 || applied[0] != DefaultDecisionNeededLabel {
-		t.Fatalf("labels applied = %v, want [decision-needed] by default", applied)
-	}
-	if comments := srv.postedComments(); len(comments) != 1 || !strings.Contains(comments[0], SelfAuthorizationNoticeMarker) {
-		t.Fatalf("comments = %v, want one marked #5117 notice", comments)
-	}
-}
-
-func TestPRRequestWatcher_ConfigDisabledSkipsSelfAuthorizationHold(t *testing.T) {
-	const botLogin = "kubestellar-hive[bot]"
-	srv := &selfAuthServer{issues: map[int]*selfAuthIssue{581: {Author: botLogin, AuthorType: "Bot"}}}
-	c := testClient(t, srv.start(t).URL)
-	c.SetAppBotLogin(botLogin)
-	c.SetSelfAuthorizationHoldEnabled(func(repo string) bool { return false })
-	c.prHoldLabel = func(agent, repo string) bool { return false }
-
-	dir := t.TempDir()
-	prRequestDirForTest = dir
-	t.Cleanup(func() { prRequestDirForTest = "" })
-
-	if _, err := WritePRRequest(dir, PRRequest{
-		Repo: "o/r", Head: "decompose-phase-1", Base: "main",
-		Title: "phase 1 of the decomposition", Body: "Closes #581", Agent: "quality",
-	}); err != nil {
-		t.Fatalf("WritePRRequest: %v", err)
-	}
-	c.ProcessPRRequestsOnce(context.Background())
-
-	if applied := srv.applied(); len(applied) != 0 {
-		t.Fatalf("labels applied = %v, want no #5117 hold when disabled", applied)
-	}
-	if comments := srv.postedComments(); len(comments) != 0 {
-		t.Fatalf("posted %d comments, want no #5117 notice when disabled", len(comments))
-	}
-}
-
-func TestPRRequestWatcher_ConfigCallbackReceivesRepo(t *testing.T) {
-	const botLogin = "kubestellar-hive[bot]"
-	srv := &selfAuthServer{issues: map[int]*selfAuthIssue{581: {Author: botLogin, AuthorType: "Bot"}}}
-	c := testClient(t, srv.start(t).URL)
-	c.SetAppBotLogin(botLogin)
-	c.SetSelfAuthorizationHoldEnabled(func(repo string) bool { return repo != "o/r" })
-	c.prHoldLabel = func(agent, repo string) bool { return false }
-
-	dir := t.TempDir()
-	prRequestDirForTest = dir
-	t.Cleanup(func() { prRequestDirForTest = "" })
-
-	if _, err := WritePRRequest(dir, PRRequest{
-		Repo: "o/r", Head: "decompose-phase-1", Base: "main",
-		Title: "phase 1 of the decomposition", Body: "Closes #581", Agent: "quality",
-	}); err != nil {
-		t.Fatalf("WritePRRequest: %v", err)
-	}
-
-	c.ProcessPRRequestsOnce(context.Background())
-
-	if applied := srv.applied(); len(applied) != 0 {
-		t.Fatalf("labels applied = %v, want repo-specific disabled hold skipped", applied)
-	}
-}
-
 // TestPRRequestWatcher_DoesNotHoldHumanBackedPR is the control. Without it the
 // test above would also pass if the watcher simply held everything.
 func TestPRRequestWatcher_DoesNotHoldHumanBackedPR(t *testing.T) {
@@ -550,7 +378,7 @@ func TestPRRequestWatcher_DoesNotHoldHumanBackedPR(t *testing.T) {
 	srv := &selfAuthServer{issues: map[int]*selfAuthIssue{581: {Author: "hanthor"}}}
 	c := testClient(t, srv.start(t).URL)
 	c.SetAppBotLogin(botLogin)
-	c.prHoldLabel = func(agent, repo string) bool { return false }
+	c.prHoldLabel = func(agent string) bool { return false }
 
 	dir := t.TempDir()
 	prRequestDirForTest = dir
@@ -580,13 +408,7 @@ func TestPRRequestWatcher_HoldGatedLevelSkipsTheLookup(t *testing.T) {
 		Comments: []selfAuthComment{{Author: "someone"}}}}}
 	c := testClient(t, srv.start(t).URL)
 	c.SetAppBotLogin(botLogin)
-	c.prHoldLabel = func(agent, repo string) bool { return true }
-	// The claim-target gate's owner-claim check reads the same comments
-	// (hivecommons/hive#22153). Settle its verdict up front so listCalls
-	// counts only the self-authorization gate's lookups.
-	c.humanClaims.verdicts = map[string]humanClaimCacheEntry{
-		"o/r#581|quality": {expires: time.Now().Add(time.Hour)},
-	}
+	c.prHoldLabel = func(agent string) bool { return true }
 
 	dir := t.TempDir()
 	prRequestDirForTest = dir
@@ -599,41 +421,13 @@ func TestPRRequestWatcher_HoldGatedLevelSkipsTheLookup(t *testing.T) {
 	}
 	c.ProcessPRRequestsOnce(context.Background())
 
-	if applied := srv.applied(); len(applied) != 1 || applied[0] != DefaultReadyForReviewLabel {
-		t.Fatalf("labels applied = %v, want [ready-for-review] from the level alone", applied)
+	if applied := srv.applied(); len(applied) != 1 || applied[0] != "hold" {
+		t.Fatalf("labels applied = %v, want [hold] from the level alone", applied)
 	}
 	srv.mu.Lock()
 	listCalls := srv.listCalls
 	srv.mu.Unlock()
 	if listCalls != 0 {
 		t.Errorf("gate made %d comment lookups at a hold-gated level, want 0", listCalls)
-	}
-}
-
-func TestPRRequestWatcher_HoldGatedLevelPostsAttributableNotice(t *testing.T) {
-	srv := &selfAuthServer{issues: map[int]*selfAuthIssue{}}
-	c := testClient(t, srv.start(t).URL)
-	c.SetAppBotLogin("kubestellar-hive[bot]")
-	c.prHoldLabel = func(agent, repo string) bool { return true }
-
-	dir := t.TempDir()
-	prRequestDirForTest = dir
-	t.Cleanup(func() { prRequestDirForTest = "" })
-
-	if _, err := WritePRRequest(dir, PRRequest{
-		Repo: "o/r", Head: "fix", Base: "main", Title: "fix", Body: "safe change", Agent: "quality",
-	}); err != nil {
-		t.Fatalf("WritePRRequest: %v", err)
-	}
-	c.ProcessPRRequestsOnce(context.Background())
-
-	comments := srv.postedComments()
-	if len(comments) != 1 {
-		t.Fatalf("posted %d comments, want one level-hold notice", len(comments))
-	}
-	for _, want := range []string{levelHoldNoticePrefix, `"agent":"quality"`, "quality", "ACMM L3"} {
-		if !strings.Contains(comments[0], want) {
-			t.Errorf("level-hold notice missing %q:\n%s", want, comments[0])
-		}
 	}
 }

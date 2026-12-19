@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/crux/agentparse"
+	"github.com/hivecommons/hive/pkg/agentparse"
 	"github.com/hivecommons/hive/pkg/beads"
 )
 
@@ -219,9 +219,6 @@ func TestRemoveChild(t *testing.T) {
 	got, _ := store.Get(child.ID)
 	if got.Status != beads.StatusClosed {
 		t.Fatalf("want closed after remove, got %q", got.Status)
-	}
-	if !got.IsHiveClosed() {
-		t.Fatalf("removed child not stamped closed_by=hive: %+v", got.Metadata)
 	}
 
 	// Missing child + non-child bead.

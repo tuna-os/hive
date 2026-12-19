@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
 	ghpkg "github.com/hivecommons/hive/pkg/github"
@@ -45,112 +44,6 @@ func TestCov_HandleCost_NoGateways(t *testing.T) {
 	}
 	if resp.Gateways == nil {
 		t.Error("expected non-nil gateways slice")
-	}
-}
-
-func TestCostUsesPersistedHiveThroughputDivisors(t *testing.T) {
-	s, deps := covServer(t)
-	deps.Config.Project.Org = "kubestellar"
-	deps.Config.Project.Repos = []string{"console"}
-	deps.Config.Project.AIAuthor = "hivecommons-hive[bot]"
-	s.audit = &AuditLog{prCounters: PRThroughputCounters{
-		Since: "2026-07-24T22:36:00Z",
-		ByActor: PRThroughputActorMatrix{
-			prThroughputKindPR: {
-				prThroughputRoleMerged: {
-					prThroughputActorHive:  937,
-					prThroughputActorHuman: 4,
-				},
-			},
-			prThroughputKindIssue: {
-				prThroughputRoleClosed: {
-					prThroughputActorHive: 1182,
-				},
-			},
-		},
-		ByRepo: map[string]PRThroughputRepoCounters{
-			"kubestellar/console": {
-				Since: "2026-07-24T22:36:00Z",
-				ByActor: PRThroughputActorMatrix{
-					prThroughputKindPR: {
-						prThroughputRoleMerged: {prThroughputActorHive: 937},
-					},
-					prThroughputKindIssue: {
-						prThroughputRoleClosed: {prThroughputActorHive: 1182},
-					},
-				},
-			},
-			"kubestellar/docs": {
-				ByActor: PRThroughputActorMatrix{
-					prThroughputKindPR: {
-						prThroughputRoleMerged: {prThroughputActorHive: 9000},
-					},
-				},
-			},
-		},
-	}}
-	deps.MetricsCollector = &MetricsCollector{prIssueCounts: &ghpkg.PRIssueCounts{
-		MergedPRs:    0,
-		ClosedIssues: 0,
-		UpdatedAt:    "2026-10-08T00:00:00Z",
-		Basis:        "hive-attributed",
-	}}
-
-	rec := doGet(s, "/api/cost")
-	var resp costResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatal(err)
-	}
-	if !resp.CountAvailable || resp.MergedPRs != 937 || resp.ClosedIssues != 1182 {
-		t.Fatalf("cost divisors = available %v merged %d closed %d, want persisted 937/1182", resp.CountAvailable, resp.MergedPRs, resp.ClosedIssues)
-	}
-	if resp.CountBasis != "persisted-pr-throughput" || resp.CountStatus != "persisted" || !resp.CountStale {
-		t.Fatalf("count metadata = basis %q status %q stale %v, want persisted stale throughput", resp.CountBasis, resp.CountStatus, resp.CountStale)
-	}
-}
-
-func TestCostPrefersFreshSearchDivisorsOverPersistedFallback(t *testing.T) {
-	s, deps := covServer(t)
-	s.audit = &AuditLog{prCounters: PRThroughputCounters{
-		ByActor: PRThroughputActorMatrix{
-			prThroughputKindPR: {
-				prThroughputRoleMerged: {prThroughputActorHive: 7},
-			},
-			prThroughputKindIssue: {
-				prThroughputRoleClosed: {prThroughputActorHive: 3},
-			},
-		},
-	}}
-	deps.MetricsCollector = &MetricsCollector{prIssueCounts: &ghpkg.PRIssueCounts{
-		MergedPRs:    937,
-		ClosedIssues: 1182,
-		UpdatedAt:    "2026-10-08T00:00:00Z",
-		Basis:        "hive-attributed",
-		Status:       "fresh",
-	}}
-
-	rec := doGet(s, "/api/cost")
-	var resp costResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatal(err)
-	}
-	if resp.MergedPRs != 937 || resp.ClosedIssues != 1182 || resp.CountBasis != "hive-attributed" {
-		t.Fatalf("cost divisors = %+v, want fresh search counts", resp)
-	}
-}
-
-func TestCostReportsUnavailableDivisorsInsteadOfFalseZero(t *testing.T) {
-	s, _ := covServer(t)
-	rec := doGet(s, "/api/cost")
-	var resp costResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatal(err)
-	}
-	if resp.CountAvailable {
-		t.Fatalf("CountAvailable = true with no live or persisted counts: %+v", resp)
-	}
-	if resp.CountStatus != "counts unavailable (GitHub rate-limited)" {
-		t.Fatalf("CountStatus = %q", resp.CountStatus)
 	}
 }
 
@@ -413,10 +306,9 @@ func TestCov_SourceForPriced(t *testing.T) {
 
 func TestCov_HandleCost_WithPRIssueCounts(t *testing.T) {
 	s, deps := covServer(t)
-	window := time.Date(2026, 8, 18, 0, 0, 0, 0, time.UTC)
 	deps.MetricsCollector = &MetricsCollector{
 		metrics:       make(map[string]any),
-		prIssueCounts: &ghpkg.PRIssueCounts{MergedPRs: 9, ClosedIssues: 4, UpdatedAt: "2026-08-18T00:00:00Z", Author: "hive-bot[bot]", Basis: "hive-attributed", WindowStart: window.Format(time.RFC3339)},
+		prIssueCounts: &ghpkg.PRIssueCounts{MergedPRs: 9, ClosedIssues: 4, UpdatedAt: "2026-08-18T00:00:00Z"},
 	}
 
 	rec := doGet(s, "/api/cost")
@@ -433,15 +325,6 @@ func TestCov_HandleCost_WithPRIssueCounts(t *testing.T) {
 	if resp.ClosedIssues != 4 {
 		t.Errorf("ClosedIssues = %d, want 4", resp.ClosedIssues)
 	}
-	if resp.CountAuthor != "hive-bot[bot]" || resp.CountBasis != "hive-attributed" {
-		t.Errorf("count metadata = (%q,%q), want hive author/basis", resp.CountAuthor, resp.CountBasis)
-	}
-	if resp.CountWindowStart != window.UnixMilli() || resp.CountUpdatedAt != "2026-08-18T00:00:00Z" {
-		t.Errorf("count window metadata = (%d,%q), want (%d,updated)", resp.CountWindowStart, resp.CountUpdatedAt, window.UnixMilli())
-	}
-	if !resp.CountAvailable {
-		t.Error("CountAvailable = false with live count snapshot")
-	}
 }
 
 func TestCov_HandleCost_NoPRIssueCounts(t *testing.T) {
@@ -453,12 +336,6 @@ func TestCov_HandleCost_NoPRIssueCounts(t *testing.T) {
 	}
 	if resp.MergedPRs != 0 || resp.ClosedIssues != 0 {
 		t.Errorf("expected zero counts with no MetricsCollector, got merged=%d closed=%d", resp.MergedPRs, resp.ClosedIssues)
-	}
-	if resp.CountAvailable {
-		t.Fatalf("CountAvailable = true with no live or persisted counts: %+v", resp)
-	}
-	if resp.CountStatus != "counts unavailable (GitHub rate-limited)" {
-		t.Fatalf("CountStatus = %q", resp.CountStatus)
 	}
 }
 

@@ -2,8 +2,6 @@ package dashboard
 
 import (
 	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -151,7 +149,7 @@ func TestPeerProtocolCompat_HandlesHostileDeclaredVersion(t *testing.T) {
 // TestRelayProtocolVersionMatchesHub is the drift guard, and the reason this
 // test file exists at all.
 //
-// The hub and bin/contributor-relay.js ship from the same tree, so they speak
+// The hub and bin/contributor-relay.sh ship from the same tree, so they speak
 // the same contributor-protocol version by construction — but that was only ever
 // a comment ("Keep in step with contributorProtocolVersion"), and it drifted:
 // #2600 shipped both at 1.1, #2671 bumped the hub to 1.2 and left the relay at
@@ -159,43 +157,19 @@ func TestPeerProtocolCompat_HandlesHostileDeclaredVersion(t *testing.T) {
 // two versions, no surface said so. A comment cannot enforce this; this can.
 func TestRelayProtocolVersionMatchesHub(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile("../../../bin/contributor-relay.js")
+	raw, err := os.ReadFile("../../../bin/contributor-relay.sh")
 	if err != nil {
-		t.Fatalf("read bin/contributor-relay.js: %v (if the relay moved, re-point this test rather than deleting it)", err)
+		t.Fatalf("read bin/contributor-relay.sh: %v (if the relay moved, re-point this test rather than deleting it)", err)
 	}
-
 	m := regexp.MustCompile(`(?m)^const RELAY_PROTOCOL_VERSION = '([^']*)';`).FindSubmatch(raw)
 	if m == nil {
-		t.Fatal("could not find RELAY_PROTOCOL_VERSION in bin/contributor-relay.js — if it was renamed, re-point this test in the same PR")
+		t.Fatal("could not find RELAY_PROTOCOL_VERSION in bin/contributor-relay.sh — if it was renamed, re-point this test in the same PR")
 	}
 	if got := string(m[1]); got != contributorProtocolVersion {
-		t.Errorf("bin/contributor-relay.js declares protocol %q but the hub speaks %q.\n"+
+		t.Errorf("bin/contributor-relay.sh declares protocol %q but the hub speaks %q.\n"+
 			"They ship from the same tree and must match. Bumping contributorProtocolVersion "+
 			"means bumping RELAY_PROTOCOL_VERSION in the same PR (hivecommons/hive#2547 / #2567).", got, contributorProtocolVersion)
 	}
-}
-
-func TestRunStageCapabilityNegotiation(t *testing.T) {
-	t.Parallel()
-	if !testContainsString(serverCapabilities(), capRunStage) {
-		t.Fatalf("server capabilities do not advertise %q", capRunStage)
-	}
-	if relaySupportsRunStage(&ContributorConnection{}) {
-		t.Fatal("undeclared relay capability must not opt into run stages")
-	}
-	withCap := &ContributorConnection{capabilities: &ContributorCapabilities{RelayCapabilities: []string{capRunStage}}}
-	if !relaySupportsRunStage(withCap) {
-		t.Fatal("relay declaring run-stage was not accepted")
-	}
-}
-
-func testContainsString(items []string, want string) bool {
-	for _, item := range items {
-		if item == want {
-			return true
-		}
-	}
-	return false
 }
 
 // TestRelayComparesHubProtocolVersion asserts the client half of the criterion:
@@ -204,9 +178,9 @@ func testContainsString(items []string, want string) bool {
 // the hub's version but actually compares it — and that it does so advisorily.
 func TestRelayComparesHubProtocolVersion(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile("../../../bin/contributor-relay.js")
+	raw, err := os.ReadFile("../../../bin/contributor-relay.sh")
 	if err != nil {
-		t.Fatalf("read bin/contributor-relay.js: %v", err)
+		t.Fatalf("read bin/contributor-relay.sh: %v", err)
 	}
 	src := string(raw)
 	for _, want := range []string{
@@ -215,7 +189,7 @@ func TestRelayComparesHubProtocolVersion(t *testing.T) {
 		"warnOnProtocolDrift(hub, msg.protocol_version)", // actually wired into auth_ok
 	} {
 		if !strings.Contains(src, want) {
-			t.Errorf("bin/contributor-relay.js missing %q — the client half of peer detection (#2547) is not wired", want)
+			t.Errorf("bin/contributor-relay.sh missing %q — the client half of peer detection (#2547) is not wired", want)
 		}
 	}
 	// The relay must keep working through a mismatch: no exit, no refusal to ask
@@ -265,21 +239,19 @@ func funcSourceJS(t *testing.T, src, name string) string {
 // failure #2547 names ("routing on a value the client controls").
 func TestProtocolCompatIsNotReadBySelection(t *testing.T) {
 	t.Parallel()
-	// The only caller of the comparison is the fleet/ops snapshot, which moved
-	// to contribute_fleet.go in the #7491 god-file split. peerProtocolCompat is
-	// package-level, so a selection body could still call it from anywhere —
-	// this control only asserts the derivation still exists under that name, so
-	// the scan below cannot pass vacuously because it was renamed away.
-	raw, err := os.ReadFile("contribute_fleet.go")
+	raw, err := os.ReadFile("contribute_ws.go")
 	if err != nil {
-		t.Fatalf("read contribute_fleet.go: %v", err)
+		t.Fatalf("read contribute_ws.go: %v", err)
 	}
-	if !strings.Contains(string(raw), "peerProtocolCompat(") {
-		t.Fatal("the hub no longer derives the protocol comparison — if it moved, re-point this test rather than deleting it")
+	src := string(raw)
+	// Positive control: the comparison genuinely lives in this file, so a read
+	// inside a selection body would be visible to the scan below.
+	if !strings.Contains(src, "peerProtocolCompat(") {
+		t.Fatal("contribute_ws.go no longer derives the protocol comparison — if it moved, re-point this test rather than deleting it")
 	}
-	for _, name := range []string{"selectTask", "selectTaskPass", "RequeueContributorTask"} {
-		body := selectionFuncBody(t, selectionSources(t), name)
-		if name == "selectTaskPass" && !strings.Contains(body, "candidates") {
+	for _, name := range []string{"selectTask", "RequeueContributorTask"} {
+		body := selectionFuncBody(t, src, name)
+		if name == "selectTask" && !strings.Contains(body, "candidates") {
 			t.Fatal("extracted selectTask body has no candidate collection — extraction is wrong; fix the test")
 		}
 		for _, forbidden := range []string{"peerProtocolCompat", "classifyPeerProtocol", "ProtocolCompat", "RelayProtocolVersion", "protoPeer"} {
@@ -379,57 +351,6 @@ func TestWS_UnversionedPeerIsQuiet(t *testing.T) {
 	if fc.Protocol.Peer != "" {
 		t.Errorf("Peer = %q, want empty for an unversioned client", fc.Protocol.Peer)
 	}
-	if fc.KnowledgeLoaded != nil {
-		t.Errorf("KnowledgeLoaded = %v, want nil/unknown for an old relay", *fc.KnowledgeLoaded)
-	}
-}
-
-func TestWS_KnowledgeLoadedStateIsStoredAndUpdated(t *testing.T) {
-	s, ts := setupWSTest(t)
-	defer ts.Close()
-	token, cid := registerWSUser(t, s, "knowledge-state-user")
-
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL(ts), nil)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer conn.Close()
-
-	readMsg(t, conn) // challenge
-	loaded := false
-	conn.WriteJSON(WSMessage{
-		Type:              "auth_response",
-		RegistrationToken: token,
-		CLIBackend:        "claude",
-		KnowledgeLoaded:   &loaded,
-		KnowledgeError:    "agent.md missing",
-	})
-	if authOK := readMsg(t, conn); authOK.Type != "auth_ok" {
-		t.Fatalf("expected auth_ok, got %s: %s", authOK.Type, authOK.Reason)
-	}
-
-	fc := waitForClanker(t, s, cid)
-	if fc.KnowledgeLoaded == nil || *fc.KnowledgeLoaded || fc.KnowledgeError != "agent.md missing" {
-		t.Fatalf("fleet knowledge state = loaded:%v err:%q, want false with reason", fc.KnowledgeLoaded, fc.KnowledgeError)
-	}
-	profile, err := loadContributorProfile("knowledge-state-user")
-	if err != nil {
-		t.Fatalf("load profile: %v", err)
-	}
-	if profile.KnowledgeLoaded == nil || *profile.KnowledgeLoaded || profile.KnowledgeError != "agent.md missing" {
-		t.Fatalf("profile knowledge state = loaded:%v err:%q, want false with reason", profile.KnowledgeLoaded, profile.KnowledgeError)
-	}
-
-	loaded = true
-	conn.WriteJSON(WSMessage{Type: "knowledge_state", KnowledgeLoaded: &loaded, KnowledgeError: "stale error"})
-	waitFor(t, func() bool {
-		got := waitForClanker(t, s, cid)
-		return got.KnowledgeLoaded != nil && *got.KnowledgeLoaded && got.KnowledgeError == ""
-	}, "knowledge_state update")
-	fc = waitForClanker(t, s, cid)
-	if fc.KnowledgeLoaded == nil || !*fc.KnowledgeLoaded || fc.KnowledgeError != "" {
-		t.Fatalf("updated fleet knowledge state = loaded:%v err:%q, want true with cleared reason", fc.KnowledgeLoaded, fc.KnowledgeError)
-	}
 }
 
 // TestWS_TopLevelProtocolVersionIsCompared covers the version-only client: a
@@ -481,170 +402,5 @@ func TestOpsPage_ProtocolMismatchIsVisibleAndAdvisory(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("ops page missing %q — an incompatible peer must be visible to the operator, and visibly advisory (#2547)", want)
 		}
-	}
-}
-
-func TestOpsPage_KnowledgeLoadedChipIsVisible(t *testing.T) {
-	body := renderContributePage(t)
-	for _, want := range []string{
-		"function knowledgeLine",
-		"clanker-knowledge",
-		"no knowledge loaded",
-		"knowledge: unknown",
-		"knowledge: not reported",
-		"knowledgeLine(c)",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("ops page missing %q — knowledge-loaded state must be visible on contributor rows (#8343)", want)
-		}
-	}
-}
-
-func TestOpsPage_KnowledgeLineRenderingDecision(t *testing.T) {
-	body := renderContributePage(t)
-	knowledge := funcSourceJS(t, body, "knowledgeLine")
-	for _, tc := range []struct {
-		name string
-		want []string
-	}{
-		{
-			name: "reported valid state keeps existing missing-export badge",
-			want: []string{"knowledge_loaded===true", "knowledge_loaded===false", "no knowledge loaded", "knowledge_error"},
-		},
-		{
-			name: "reported unrecognized state remains the orange unknown warning",
-			want: []string{"knowledge_loaded!=null", "Relay reported an unrecognized knowledge state.", "knowledge: unknown"},
-		},
-		{
-			name: "old relay with no state is neutral not-reported copy",
-			want: []string{"!supports", "clanker-knowledge neutral", "knowledge: not reported — relay too old", "this client is older than this hub"},
-		},
-		{
-			name: "new relay with no state is a warning not an old-relay hint",
-			want: []string{"This relay supports knowledge reporting but did not send a state", "knowledge: not reported"},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, want := range tc.want {
-				if !strings.Contains(knowledge, want) {
-					t.Errorf("knowledgeLine missing %q", want)
-				}
-			}
-		})
-	}
-	for _, want := range []string{
-		"var knowledgeStateProtocolVersion=\"" + knowledgeStateProtocolVersion + "\"",
-		"function protocolAtLeast",
-		"protocolAtLeast(peer,knowledgeStateProtocolVersion)",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("ops page missing %q — the minimum knowledge-reporting protocol must come from the shared protocol constant (#8467)", want)
-		}
-	}
-}
-
-// TestRelayVersionIsDerivedNotHardcoded is the drift guard for relay version
-// reporting (#24713). RELAY_VERSION started life as `const RELAY_VERSION =
-// 'unknown'` with a comment promising build-time injection that no build step
-// ever performed: every relay reported "unknown", which RelayVersionCompare
-// treats as equal to everything, so a configured
-// contribute_min_relay_version floor could never fire. The const must instead
-// be derived at startup (env override, then the nearest release tag in the
-// relay's own checkout), and this test fails the build on a regression to a
-// hard-coded literal — a comment cannot enforce that; this can.
-func TestRelayVersionIsDerivedNotHardcoded(t *testing.T) {
-	t.Parallel()
-	raw, err := os.ReadFile("../../../bin/contributor-relay.js")
-	if err != nil {
-		t.Fatalf("read bin/contributor-relay.js: %v (if the relay moved, re-point this test rather than deleting it)", err)
-	}
-	src := string(raw)
-
-	if regexp.MustCompile(`(?m)^const RELAY_VERSION = '([^']*)';`).MatchString(src) {
-		t.Fatal("bin/contributor-relay.js assigns RELAY_VERSION a string literal.\n" +
-			"A hard-coded version (the original 'unknown') is reported by every relay as-is, " +
-			"the hub treats it as unparseable (never below a floor), and contribute_min_relay_version " +
-			"becomes inert (#24713 review). Derive it via detectRelayVersion() instead.")
-	}
-	for _, want := range []string{
-		"const RELAY_VERSION = detectRelayVersion();", // derived, not hard-coded
-		"function detectRelayVersion",                 // the derivation exists
-		"describe', '--tags', '--abbrev=0",            // from the checkout's nearest release tag
-		"process.env.HIVE_RELAY_VERSION",              // env override first, for wrappers
-		"return 'unknown';",                           // graceful fallback outside a checkout
-	} {
-		if !strings.Contains(src, want) {
-			t.Errorf("bin/contributor-relay.js missing %q — relay version derivation (#24713) is not wired", want)
-		}
-	}
-}
-
-// TestRelayVersionDetectFunction executes the shipped detectRelayVersion()
-// rather than asserting on source strings: in a git repo tagged v9.8.7 it must
-// report that tag, the HIVE_RELAY_VERSION env var must win over the tag, and
-// outside any repo it must fall back to "unknown" without failing.
-func TestRelayVersionDetectFunction(t *testing.T) {
-	t.Parallel()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node unavailable: relay version derivation was not executed")
-	}
-	git, err := exec.LookPath("git")
-	if err != nil {
-		t.Skip("git unavailable: relay version derivation was not executed")
-	}
-	raw, err := os.ReadFile("../../../bin/contributor-relay.js")
-	if err != nil {
-		t.Fatalf("read bin/contributor-relay.js: %v", err)
-	}
-	fn := funcSourceJS(t, string(raw), "detectRelayVersion")
-
-	run := func(dir string, env map[string]string) string {
-		t.Helper()
-		script := "const {execFileSync} = require('child_process');\n" +
-			"const __dirname = " + strconv.Quote(dir) + ";\n" +
-			fn + "\nconsole.log(detectRelayVersion());"
-		cmd := exec.Command(node, "-e", script)
-		cmd.Env = append(os.Environ(), "HIVE_RELAY_VERSION=")
-		for k, v := range env {
-			cmd.Env = append(cmd.Env, k+"="+v)
-		}
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("detectRelayVersion failed in %s: %v\n%s", dir, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-
-	repo := t.TempDir()
-	for _, args := range [][]string{
-		{"init", "-q", "."},
-		{"config", "user.email", "t@example.com"},
-		{"config", "user.name", "t"},
-		{"commit", "-q", "--allow-empty", "-m", "x"},
-		{"tag", "v9.8.7"},
-	} {
-		cmd := exec.Command(git, args...)
-		cmd.Dir = repo
-		cmd.Env = append(os.Environ(),
-			"GIT_CEILING_DIRECTORIES="+repo, // never resolve a repo above the temp dir
-			"GIT_CONFIG_GLOBAL="+filepath.Join(t.TempDir(), "gitconfig"),
-			"GIT_CONFIG_SYSTEM=/dev/null",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v in temp repo: %v\n%s", args, err, out)
-		}
-	}
-
-	if got := run(repo, nil); got != "v9.8.7" {
-		t.Errorf("detectRelayVersion in a repo tagged v9.8.7 = %q, want %q — "+
-			"the relay must report the release its checkout is on, or the hub floor (#24713) can never fire", got, "v9.8.7")
-	}
-	if got := run(repo, map[string]string{"HIVE_RELAY_VERSION": "v1.2.3"}); got != "v1.2.3" {
-		t.Errorf("detectRelayVersion with HIVE_RELAY_VERSION=v1.2.3 = %q, want %q — the env override must win", got, "v1.2.3")
-	}
-	outside := t.TempDir()
-	if got := run(outside, map[string]string{"GIT_CEILING_DIRECTORIES": outside}); got != "unknown" {
-		t.Errorf("detectRelayVersion outside a git repo = %q, want %q — the fallback keeps the relay authenticating", got, "unknown")
 	}
 }

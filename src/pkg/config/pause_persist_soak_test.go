@@ -48,9 +48,7 @@ func TestPausePersist_ConcurrentSoak(t *testing.T) {
 		SourcePath: path,
 		Project:    ProjectConfig{Org: "testorg", Repos: []string{"repo1"}},
 		GitHub:     GitHubConfig{AppID: 3568013},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: agents,
-		},
+		Agents:     agents,
 		// Empty temp dir so Load() can't merge the live host's
 		// /data/agent-configs overlays over the paused flags.
 		Data: DataConfig{AgentsDir: t.TempDir()},
@@ -147,9 +145,7 @@ func TestPausePersist_TwoUnsynchronizedSavers(t *testing.T) {
 		SourcePath: path,
 		Project:    ProjectConfig{Org: "testorg", Repos: []string{"repo1"}},
 		GitHub:     GitHubConfig{AppID: 3568013},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: agents,
-		},
+		Agents:     agents,
 		// Empty temp dir so Load() can't merge the live host's
 		// /data/agent-configs overlays over the paused flags.
 		Data: DataConfig{AgentsDir: t.TempDir()},
@@ -186,7 +182,7 @@ func TestPausePersist_TwoUnsynchronizedSavers(t *testing.T) {
 			wg.Add(1)
 			go func(n string) {
 				defer wg.Done()
-				pathA(n)                        // Path A: this pause
+				pathA(n)                     // Path A: this pause
 				pathB(cloneBoolMap(fullPaused)) // Path B: async full persist
 			}(name)
 		}

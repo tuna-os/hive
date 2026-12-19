@@ -4,12 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
-	"strings"
 	"testing"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
 // minimalValidYAML returns the smallest YAML that passes validate().
@@ -39,50 +35,6 @@ func writeTempConfig(t *testing.T, content string) string {
 	return path
 }
 
-func TestLoadAutoCompactWindowTokens(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		value     int
-		wantError bool
-	}{
-		{"unset", 0, false},
-		{"negative", -1, true},
-		{"below minimum", 99999, true},
-		{"minimum", 100000, false},
-		{"above minimum", 200000, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			content := minimalValidYAML("my-org", "ghp_tok") + fmt.Sprintf("    auto_compact_window_tokens: %d\n", tc.value)
-			cfg, err := Load(writeTempConfig(t, content))
-			if tc.wantError {
-				if err == nil || !strings.Contains(err.Error(), "auto_compact_window_tokens") {
-					t.Fatalf("Load() error = %v, want auto_compact_window_tokens validation error", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("Load() error = %v", err)
-			}
-			if got := cfg.Agents["worker"].AutoCompactWindowTokens; got != tc.value {
-				t.Errorf("auto_compact_window_tokens = %d, want %d", got, tc.value)
-			}
-		})
-	}
-}
-
-func TestValidateAgentOverlayAutoCompactWindowTokens(t *testing.T) {
-	cfg := validatableConfig(nil)
-	for _, tc := range []struct {
-		value     int
-		wantError bool
-	}{{0, false}, {-1, true}, {99999, true}, {100000, false}} {
-		err := cfg.validateAgentOverlay("worker", AgentConfig{Backend: "claude", AutoCompactWindowTokens: tc.value})
-		if (err != nil) != tc.wantError {
-			t.Errorf("auto_compact_window_tokens %d: error = %v, want error %v", tc.value, err, tc.wantError)
-		}
-	}
-}
-
 // ---------------------------------------------------------------------------
 // Load — happy path
 // ---------------------------------------------------------------------------
@@ -105,6 +57,7 @@ agents:
     enabled: true
 dashboard:
   port: 4000
+  snapshot_dir: /tmp/snaps
 `
 	path := writeTempConfig(t, yaml)
 	cfg, err := Load(path)
@@ -141,26 +94,6 @@ func TestLoad_InvalidYAML(t *testing.T) {
 	_, err := Load(path)
 	if err == nil {
 		t.Fatal("Load() expected error for invalid YAML, got nil")
-	}
-}
-
-func TestLoadExampleConfigDoesNotEnableCavemanMode(t *testing.T) {
-	t.Setenv("HIVE_GITHUB_TOKEN", "ghp_test")
-	t.Setenv("HIVE_DASHBOARD_TOKEN", "dashboard-token")
-
-	path := filepath.Join("..", "..", "hive.yaml.example")
-	cfg, err := LoadWithOverrides(path, "-")
-	if err != nil {
-		t.Fatalf("LoadWithOverrides(%q) error = %v", path, err)
-	}
-
-	for name, agent := range cfg.Agents {
-		if agent.CavemanMode != "" {
-			t.Errorf("Agents[%s].CavemanMode = %q, want empty", name, agent.CavemanMode)
-		}
-		if agent.JevEnabled() {
-			t.Errorf("Agents[%s].JevMode = %q, want off: the example must not enable Jev", name, agent.JevMode)
-		}
 	}
 }
 
@@ -276,20 +209,6 @@ func TestApplyDefaults_DataDirs(t *testing.T) {
 	}
 	if cfg.Data.BobSessionsDir != "/data/home/.bob" {
 		t.Errorf("Data.BobSessionsDir = %q, want %q", cfg.Data.BobSessionsDir, "/data/home/.bob")
-	}
-	if cfg.Data.NousDir != "/data/nous" {
-		t.Errorf("Data.NousDir = %q, want %q", cfg.Data.NousDir, "/data/nous")
-	}
-}
-
-func TestApplyDefaults_NousDirNotOverridden(t *testing.T) {
-	path := writeTempConfig(t, minimalValidYAML("my-org", "ghp_tok")+"\ndata:\n  nous_dir: /mnt/nous\n")
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-	if cfg.Data.NousDir != "/mnt/nous" {
-		t.Errorf("Data.NousDir = %q, want explicit /mnt/nous", cfg.Data.NousDir)
 	}
 }
 
@@ -510,11 +429,9 @@ func TestEnabledAgents_FiltersDisabled(t *testing.T) {
 	// After Load(), applyDefaults sets all agents to enabled=true.
 	// Test EnabledAgents() directly on a crafted Config where one is disabled.
 	cfg := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"active":   {Backend: "claude", Enabled: true},
-				"inactive": {Backend: "copilot", Enabled: false},
-			},
+		Agents: map[string]AgentConfig{
+			"active":   {Backend: "claude", Enabled: true},
+			"inactive": {Backend: "copilot", Enabled: false},
 		},
 	}
 	enabled := cfg.EnabledAgents()
@@ -531,11 +448,9 @@ func TestEnabledAgents_FiltersDisabled(t *testing.T) {
 
 func TestEnabledAgents_AllEnabled(t *testing.T) {
 	cfg := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"a": {Backend: "claude", Enabled: true},
-				"b": {Backend: "copilot", Enabled: true},
-			},
+		Agents: map[string]AgentConfig{
+			"a": {Backend: "claude", Enabled: true},
+			"b": {Backend: "copilot", Enabled: true},
 		},
 	}
 	enabled := cfg.EnabledAgents()
@@ -546,10 +461,8 @@ func TestEnabledAgents_AllEnabled(t *testing.T) {
 
 func TestEnabledAgents_NoneEnabled(t *testing.T) {
 	cfg := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"a": {Backend: "claude", Enabled: false},
-			},
+		Agents: map[string]AgentConfig{
+			"a": {Backend: "claude", Enabled: false},
 		},
 	}
 	enabled := cfg.EnabledAgents()
@@ -920,7 +833,6 @@ func TestApplyConfigEnv_AllFields(t *testing.T) {
 	envDir := t.TempDir()
 	envPath := filepath.Join(envDir, "config.env")
 	envContent := `PROJECT_ORG=overridden-org
-PROJECT_NAME=Overridden Project
 PROJECT_REPOS=repo-x repo-y
 PROJECT_AI_AUTHOR=custom-bot
 PROJECT_PRIMARY_REPO=overridden-org/repo-x
@@ -936,9 +848,6 @@ AGENTS_ENABLED=worker
 	}
 	if cfg.Project.Org != "overridden-org" {
 		t.Errorf("org = %q", cfg.Project.Org)
-	}
-	if cfg.Project.Name != "Overridden Project" {
-		t.Errorf("name = %q", cfg.Project.Name)
 	}
 	if len(cfg.Project.Repos) != 2 {
 		t.Errorf("repos = %v", cfg.Project.Repos)
@@ -961,9 +870,7 @@ func TestApplyDefaults_AllGovernorDefaults(t *testing.T) {
 	cfg := &Config{
 		Project: ProjectConfig{Org: "o", Repos: []string{"r"}},
 		GitHub:  GitHubConfig{Token: "t"},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"a": {Backend: "claude"}},
-		},
+		Agents:  map[string]AgentConfig{"a": {Backend: "claude"}},
 	}
 	cfg.applyDefaults()
 
@@ -994,6 +901,12 @@ func TestApplyDefaults_AllGovernorDefaults(t *testing.T) {
 	if cfg.Governor.Sensing.PullbackSeconds != defaultSensingPullbackSeconds {
 		t.Errorf("sensing_pullback = %d", cfg.Governor.Sensing.PullbackSeconds)
 	}
+	if cfg.Governor.Health.HealthcheckInterval != defaultHealthcheckIntervalS {
+		t.Errorf("healthcheck = %d", cfg.Governor.Health.HealthcheckInterval)
+	}
+	if cfg.Governor.Health.RestartCooldown != defaultRestartCooldownS {
+		t.Errorf("restart_cooldown = %d", cfg.Governor.Health.RestartCooldown)
+	}
 	if cfg.Governor.Budget.PeriodDays != defaultBudgetPeriodDays {
 		t.Errorf("budget_period = %d", cfg.Governor.Budget.PeriodDays)
 	}
@@ -1004,11 +917,9 @@ func TestApplyDefaults_AllGovernorDefaults(t *testing.T) {
 
 func TestApplyDefaults_KnowledgeDefaults(t *testing.T) {
 	cfg := &Config{
-		Project: ProjectConfig{Org: "o", Repos: []string{"r"}},
-		GitHub:  GitHubConfig{Token: "t"},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"a": {Backend: "claude"}},
-		},
+		Project:   ProjectConfig{Org: "o", Repos: []string{"r"}},
+		GitHub:    GitHubConfig{Token: "t"},
+		Agents:    map[string]AgentConfig{"a": {Backend: "claude"}},
 		Knowledge: KnowledgeConfig{Enabled: true},
 	}
 	cfg.applyDefaults()
@@ -1018,9 +929,6 @@ func TestApplyDefaults_KnowledgeDefaults(t *testing.T) {
 	}
 	if cfg.Knowledge.Primer.MaxFacts != defaultKnowledgeMaxFacts {
 		t.Errorf("max_facts = %d", cfg.Knowledge.Primer.MaxFacts)
-	}
-	if cfg.Knowledge.Primer.MaxBytes != defaultKnowledgeMaxBytes {
-		t.Errorf("max_bytes = %d", cfg.Knowledge.Primer.MaxBytes)
 	}
 	if cfg.Knowledge.Primer.MergeStrategy != "precedence" {
 		t.Errorf("merge_strategy = %q", cfg.Knowledge.Primer.MergeStrategy)
@@ -1047,31 +955,11 @@ func TestApplyDefaults_KnowledgeDefaults(t *testing.T) {
 	}
 }
 
-func TestDashboardExperimentLabDefaultsHidden(t *testing.T) {
-	cfg := &Config{
-		Project: ProjectConfig{Org: "o", Repos: []string{"r"}},
-		GitHub:  GitHubConfig{Token: "t"},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"a": {Backend: "claude"}},
-		},
-	}
-	cfg.applyDefaults()
-
-	if cfg.Dashboard.ExperimentLab {
-		t.Fatal("dashboard.experiment_lab defaulted on; Experiment Lab must stay hidden unless explicitly enabled")
-	}
-	if cfg.Dashboard.StrategyLab {
-		t.Fatal("deprecated dashboard.strategy_lab alias defaulted on")
-	}
-}
-
 func TestApplyDefaults_ExistingValuesNotOverridden(t *testing.T) {
 	cfg := &Config{
-		Project: ProjectConfig{Org: "o", Repos: []string{"r"}},
-		GitHub:  GitHubConfig{Token: "t"},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"a": {Backend: "claude"}},
-		},
+		Project:   ProjectConfig{Org: "o", Repos: []string{"r"}},
+		GitHub:    GitHubConfig{Token: "t"},
+		Agents:    map[string]AgentConfig{"a": {Backend: "claude"}},
 		Dashboard: DashboardConfig{Port: 8080},
 		Governor: GovernorConfig{
 			EvalIntervalS: 600,
@@ -1179,9 +1067,7 @@ func TestSave_BlocksEmptyOrg(t *testing.T) {
 	cfg := &Config{
 		SourcePath: path,
 		Project:    ProjectConfig{Org: ""}, // missing org
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"w": {Backend: "claude"}},
-		},
+		Agents:     map[string]AgentConfig{"w": {Backend: "claude"}},
 	}
 	err := cfg.Save()
 	if err == nil {
@@ -1203,9 +1089,7 @@ func TestSave_BlocksNoAgents(t *testing.T) {
 	cfg := &Config{
 		SourcePath: path,
 		Project:    ProjectConfig{Org: "my-org", Repos: []string{"r"}},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{},
-		}, // no agents
+		Agents:     map[string]AgentConfig{}, // no agents
 	}
 	err := cfg.Save()
 	if err == nil {
@@ -1226,9 +1110,7 @@ func TestSave_AllowsValidConfig(t *testing.T) {
 	cfg := &Config{
 		SourcePath: path,
 		Project:    ProjectConfig{Org: "my-org", Repos: []string{"r"}},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"w": {Backend: "claude"}},
-		},
+		Agents:     map[string]AgentConfig{"w": {Backend: "claude"}},
 	}
 	if err := cfg.Save(); err != nil {
 		t.Fatalf("Save() should succeed for valid config: %v", err)
@@ -1320,41 +1202,6 @@ func TestSelfAuthoredAutoMergeAllowed(t *testing.T) {
 	}
 }
 
-// TestQueueOnApproveAndUnholdAllowed pins hivecommons/hive#13629: the opt-in
-// is per repo, default off, and applies at ACMM L5 only. It never touches the
-// self-merge floor.
-func TestQueueOnApproveAndUnholdAllowed(t *testing.T) {
-	l4, l5, l6 := 4, 5, 6
-	optedIn := AutoMergeConfig{QueueOnApproveAndUnhold: []string{" Acme/Widget ", "gadget"}}
-	cases := []struct {
-		name  string
-		cfg   AutoMergeConfig
-		repo  string
-		level *int
-		want  bool
-	}{
-		{"default off at L5", AutoMergeConfig{}, "acme/widget", &l5, false},
-		{"opted-in repo at L5", optedIn, "acme/widget", &l5, true},
-		{"opted-in repo matched case-insensitively", optedIn, "ACME/widget", &l5, true},
-		{"bare-name entry matches owner/repo", optedIn, "acme/gadget", &l5, true},
-		{"other repo stays off", optedIn, "acme/other", &l5, false},
-		{"blank repo stays off", optedIn, " ", &l5, false},
-		{"nil level fails closed", optedIn, "acme/widget", nil, false},
-		{"L4 stays off", optedIn, "acme/widget", &l4, false},
-		{"L6 stays off: self-merge already applies there", optedIn, "acme/widget", &l6, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.cfg.QueueOnApproveAndUnholdAllowed(tc.repo, tc.level); got != tc.want {
-				t.Errorf("QueueOnApproveAndUnholdAllowed(%q, %v) = %v, want %v", tc.repo, tc.level, got, tc.want)
-			}
-		})
-	}
-	if SelfMergeMinACMMLevel != 6 {
-		t.Fatalf("SelfMergeMinACMMLevel = %d, want 6: #13629 must not move the self-merge floor", SelfMergeMinACMMLevel)
-	}
-}
-
 func TestAutoMergeConfigRequiredCheckSet(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1368,209 +1215,27 @@ func TestAutoMergeConfigRequiredCheckSet(t *testing.T) {
 		{"single entry", []string{"build-gate"}, map[string]bool{"build-gate": true}, true},
 		{"multiple entries, whitespace trimmed", []string{" build-gate ", "lint"}, map[string]bool{"build-gate": true, "lint": true}, true},
 	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := AutoMergeConfig{RequiredChecks: tc.checks}
-			assertRequiredCheckSet(t, cfg.RequiredCheckSet, tc.wantSet, tc.wantKnow)
-		})
-	}
-}
-
-func TestAutoMergeConfigRequiredCheckSetForRepo(t *testing.T) {
-	cfg := AutoMergeConfig{
-		RequiredChecks: []string{"global-gate"},
-		Repos: map[string]AutoMergeRepoConfig{
-			"console":            {RequiredChecks: []string{"build-gate"}},
-			"kubestellar/docs":   {RequiredChecks: []string{}},
-			"owner/marketplace":  {RequiredChecks: []string{" static-validation ", "validate"}},
-			"fallback-to-global": {},
-		},
-	}
-	cases := []struct {
-		name     string
-		repo     string
-		wantSet  map[string]bool
-		wantKnow bool
-	}{
-		{"bare override", "console", map[string]bool{"build-gate": true}, true},
-		{"owner repo matches bare key", "kubestellar/console", map[string]bool{"build-gate": true}, true},
-		{"owner repo exact key", "kubestellar/docs", map[string]bool{}, true},
-		{"different owner same bare repo key", "other/marketplace", map[string]bool{"static-validation": true, "validate": true}, true},
-		{"repo entry without required_checks falls back", "fallback-to-global", map[string]bool{"global-gate": true}, true},
-		{"unlisted repo uses global", "kubestellar/homebrew-tap", map[string]bool{"global-gate": true}, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			assertRequiredCheckSet(t, func() (map[string]bool, bool) { return cfg.RequiredCheckSetForRepo(tc.repo) }, tc.wantSet, tc.wantKnow)
-		})
-	}
-}
-
-func TestAutoMergeConfigRequiredCheckSetForRepoYAML(t *testing.T) {
-	var cfg struct {
-		AutoMerge AutoMergeConfig `yaml:"auto_merge"`
-	}
-	if err := yaml.Unmarshal([]byte(`
-auto_merge:
-  required_checks: [global-gate]
-  repos:
-    console:
-      required_checks: [build-gate]
-    kubestellar/homebrew-tap:
-      required_checks:
-        - brew-ci gate
-        - unit tests + drift check
-`), &cfg); err != nil {
-		t.Fatalf("yaml.Unmarshal: %v", err)
-	}
-	assertRequiredCheckSet(t, func() (map[string]bool, bool) { return cfg.AutoMerge.RequiredCheckSetForRepo("console") }, map[string]bool{"build-gate": true}, true)
-	assertRequiredCheckSet(t, func() (map[string]bool, bool) {
-		return cfg.AutoMerge.RequiredCheckSetForRepo("kubestellar/homebrew-tap")
-	}, map[string]bool{"brew-ci gate": true, "unit tests + drift check": true}, true)
-}
-
-func TestAutoMergeConfigRequiredChecksOverrideFor(t *testing.T) {
-	cfg := AutoMergeConfig{
-		RequiredChecks: []string{"global-gate"},
-		Repos: map[string]AutoMergeRepoConfig{
-			"console":            {RequiredChecks: []string{"build-gate"}},
-			"kubestellar/docs":   {RequiredChecks: []string{}},
-			"fallback-to-global": {},
-		},
-	}
-	cases := []struct {
-		name   string
-		repo   string
-		want   []string
-		wantOK bool
-	}{
-		{"override by bare key", "kubestellar/console", []string{"build-gate"}, true},
-		{"explicit empty override", "kubestellar/docs", []string{}, true},
-		{"entry without required_checks", "fallback-to-global", nil, false},
-		{"unlisted repo", "kubestellar/homebrew-tap", nil, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := cfg.RequiredChecksOverrideFor(tc.repo)
-			if ok != tc.wantOK {
-				t.Fatalf("RequiredChecksOverrideFor(%q) ok = %v, want %v", tc.repo, ok, tc.wantOK)
+			got, know := cfg.RequiredCheckSet()
+			if know != tc.wantKnow {
+				t.Fatalf("RequiredCheckSet() requiredKnown = %v, want %v", know, tc.wantKnow)
 			}
-			if (got == nil) != (tc.want == nil) || !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("RequiredChecksOverrideFor(%q) = %#v, want %#v", tc.repo, got, tc.want)
+			if !know {
+				if got != nil {
+					t.Fatalf("RequiredCheckSet() set = %v, want nil when not declared", got)
+				}
+				return
 			}
-		})
-	}
-
-	got, _ := cfg.RequiredChecksOverrideFor("console")
-	got[0] = "mutated"
-	if cfg.Repos["console"].RequiredChecks[0] != "build-gate" {
-		t.Fatalf("RequiredChecksOverrideFor returned the config's own slice; mutating it changed the config")
-	}
-}
-
-func assertRequiredCheckSet(t *testing.T, fn func() (map[string]bool, bool), wantSet map[string]bool, wantKnow bool) {
-	t.Helper()
-	got, know := fn()
-	if know != wantKnow {
-		t.Fatalf("requiredKnown = %v, want %v", know, wantKnow)
-	}
-	if !know {
-		if got != nil {
-			t.Fatalf("set = %v, want nil when not declared", got)
-		}
-		return
-	}
-	if len(got) != len(wantSet) {
-		t.Fatalf("set = %v, want %v", got, wantSet)
-	}
-	for k, v := range wantSet {
-		if got[k] != v {
-			t.Errorf("set[%q] = %v, want %v", k, got[k], v)
-		}
-	}
-}
-
-func TestAutoMergeConfigRepoPolicySets(t *testing.T) {
-	cases := []struct {
-		name    string
-		repos   []string
-		wantSet map[string]bool
-	}{
-		{"unset returns nil", nil, nil},
-		{"empty slice returns nil", []string{}, nil},
-		{"all-blank entries return nil", []string{" ", ""}, nil},
-		{"lowercased and trimmed", []string{" Org/Repo ", "BARE"}, map[string]bool{"org/repo": true, "bare": true}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := AutoMergeConfig{AllowUnprotectedBase: tc.repos, NoCIOK: tc.repos}
-			for label, got := range map[string]map[string]bool{"AllowUnprotectedBaseSet": cfg.AllowUnprotectedBaseSet(), "NoCIOKSet": cfg.NoCIOKSet()} {
-				if tc.wantSet == nil {
-					if got != nil {
-						t.Fatalf("%s() = %v, want nil", label, got)
-					}
-					continue
-				}
-				if len(got) != len(tc.wantSet) {
-					t.Fatalf("%s() = %v, want %v", label, got, tc.wantSet)
-				}
-				for k := range tc.wantSet {
-					if !got[k] {
-						t.Errorf("%s()[%q] = false, want true", label, k)
-					}
+			if len(got) != len(tc.wantSet) {
+				t.Fatalf("RequiredCheckSet() set = %v, want %v", got, tc.wantSet)
+			}
+			for k, v := range tc.wantSet {
+				if got[k] != v {
+					t.Errorf("RequiredCheckSet()[%q] = %v, want %v", k, got[k], v)
 				}
 			}
 		})
-	}
-}
-
-func TestHumanMergePathsFor(t *testing.T) {
-	cfg := AutoMergeConfig{HumanMergePaths: map[string][]string{
-		"Danathar/Goodreads-MCP": {".claude/settings.json", ".claude/hooks/**"},
-	}}
-	tests := []struct {
-		name string
-		cfg  AutoMergeConfig
-		repo string
-		want []string
-	}{
-		{"unset map", AutoMergeConfig{}, "o/r", nil},
-		{"repo not listed", cfg, "other/repo", nil},
-		{"exact key", cfg, "Danathar/Goodreads-MCP", []string{".claude/settings.json", ".claude/hooks/**"}},
-		{"case-insensitive", cfg, "danathar/goodreads-mcp", []string{".claude/settings.json", ".claude/hooks/**"}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := tc.cfg.HumanMergePathsFor(tc.repo)
-			if len(got) != len(tc.want) {
-				t.Fatalf("got %v, want %v", got, tc.want)
-			}
-			for i := range got {
-				if got[i] != tc.want[i] {
-					t.Fatalf("got %v, want %v", got, tc.want)
-				}
-			}
-		})
-	}
-}
-
-func TestValidateGitHubAPIBudgetThresholds(t *testing.T) {
-	cfg := &Config{Project: ProjectConfig{Org: "acme", Repos: []string{"widgets"}}, GitHub: GitHubConfig{Token: "ghp_test", APIReserve: 250, APICritical: 250}, AgentRuntimeConfig: AgentRuntimeConfig{Agents: map[string]AgentConfig{"scanner": {Enabled: true, Backend: "claude"}}}}
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "github.api_critical") {
-		t.Fatalf("Validate() error = %v, want github.api_critical", err)
-	}
-}
-
-func TestStageDCOConfigRequiredFor(t *testing.T) {
-	var none StageDCOConfig
-	if _, ok := none.RequiredFor("acme/widget"); ok {
-		t.Fatal("empty map must not match")
-	}
-	c := StageDCOConfig{Required: map[string]bool{"Acme/Widget": true, "docs": false, "*": true}}
-	for display, want := range map[string]bool{"acme/widget": true, "acme/docs": false, "other/thing": true} {
-		if got, ok := c.RequiredFor(display); !ok || got != want {
-			t.Fatalf("%s: got %v ok=%v want %v", display, got, ok, want)
-		}
 	}
 }

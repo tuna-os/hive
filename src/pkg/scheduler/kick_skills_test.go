@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/crux/skillreg"
 	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/skillreg"
 )
 
 // useSkillsDir points the kick-time registry loader at a temp dir for the
@@ -33,10 +33,8 @@ func writeSkill(t *testing.T, dir, file, content string) {
 // schedulerWithSkills builds a Scheduler whose named agent declares skills.
 func schedulerWithSkills(agent string, skills []string) *Scheduler {
 	return New(&config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				agent: {Skills: skills},
-			},
+		Agents: map[string]config.AgentConfig{
+			agent: {Skills: skills},
 		},
 	}, slog.Default())
 }
@@ -90,67 +88,6 @@ func TestPrimeSkills_InjectsDeclaredSkillBody(t *testing.T) {
 	}
 	if !strings.Contains(got, "1.2.0") {
 		t.Errorf("injection %q does not carry the resolved version", got)
-	}
-}
-
-func TestPrimeSkills_UsesAgentSpecDefaultSkills(t *testing.T) {
-	dir := useSkillsDir(t)
-	const body = "Apply the BYO checklist."
-	writeSkill(t, dir, "byo.md", "---\nname: byo-checklist\n---\n"+body+"\n")
-	specPath := filepath.Join(t.TempDir(), "agent.yaml")
-	if err := os.WriteFile(specPath, []byte("name: reviewer\nbackend: copilot\nmodel: auto\nskills:\n  - byo-checklist\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	s := New(&config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"reviewer": {AgentSpec: specPath},
-			},
-		},
-	}, slog.Default())
-
-	got := s.primeSkills("reviewer", "")
-	if !strings.Contains(got, body) {
-		t.Fatalf("primeSkills from agent_spec = %q, want body %q", got, body)
-	}
-}
-
-func TestPrimeSkills_AgentSpecWithoutSkillsRevokesConfiguredSkills(t *testing.T) {
-	dir := useSkillsDir(t)
-	writeSkill(t, dir, "configured.md", "SHOULD NOT APPEAR")
-	specPath := filepath.Join(t.TempDir(), "agent.yaml")
-	if err := os.WriteFile(specPath, []byte("name: reviewer\nbackend: copilot\nmodel: auto\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	s := New(&config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"reviewer": {AgentSpec: specPath, Skills: []string{"configured"}},
-			},
-		},
-	}, slog.Default())
-
-	if got := s.primeSkills("reviewer", ""); got != "" {
-		t.Fatalf("primeSkills with spec omitting skills = %q, want empty", got)
-	}
-}
-
-func TestPrimeSkills_MissingAgentSpecDoesNotFallbackToConfiguredSkills(t *testing.T) {
-	dir := useSkillsDir(t)
-	writeSkill(t, dir, "configured.md", "SHOULD NOT APPEAR")
-	s := New(&config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"reviewer": {
-					AgentSpec: filepath.Join(t.TempDir(), "missing.yaml"),
-					Skills:    []string{"configured"},
-				},
-			},
-		},
-	}, slog.Default())
-
-	if got := s.primeSkills("reviewer", ""); got != "" {
-		t.Fatalf("primeSkills with missing agent_spec = %q, want empty", got)
 	}
 }
 
@@ -240,7 +177,7 @@ func TestSubstituteTemplate_KnowledgeCarriesSkills(t *testing.T) {
 	writeSkill(t, dir, "commits.md", body)
 
 	s := schedulerWithSkills("scanner", []string{"commits"})
-	out, _ := s.substituteTemplateWithPolicy("BEGIN ${KNOWLEDGE} END", nil, "scanner", nil)
+	out := s.substituteTemplate("BEGIN ${KNOWLEDGE} END", nil, "scanner", nil)
 	if !strings.Contains(out, body) {
 		t.Errorf("expanded kick %q does not contain the injected skill body %q", out, body)
 	}
@@ -264,17 +201,15 @@ func TestSubstituteTemplate_KnowledgeCarriesRepoSkillFallback(t *testing.T) {
 	}
 
 	cfg := &config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scanner": {Skills: []string{"verification"}},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scanner": {Skills: []string{"verification"}},
 		},
 	}
 	cfg.Project.PrimaryRepo = "hive"
 	cfg.Project.CheckoutsDir = checkouts
 	s := New(cfg, slog.Default())
 
-	out, _ := s.substituteTemplateWithPolicy("BEGIN ${KNOWLEDGE} END", nil, "scanner", nil)
+	out := s.substituteTemplate("BEGIN ${KNOWLEDGE} END", nil, "scanner", nil)
 	if !strings.Contains(out, body) {
 		t.Errorf("expanded kick %q does not contain repo-local fallback body %q", out, body)
 	}

@@ -11,24 +11,13 @@ import (
 // /data/saas/scale_settings.json or each other's saves.
 func helperRedirectScaleSettings(t *testing.T) {
 	t.Helper()
-	orig := setScaleSettingsPathForTest(filepath.Join(t.TempDir(), "scale_settings.json"))
+	orig := scaleSettingsPath
+	scaleSettingsPath = filepath.Join(t.TempDir(), "scale_settings.json")
 	resetScaleSettingsForTest()
 	t.Cleanup(func() {
-		setScaleSettingsPathForTest(orig)
+		scaleSettingsPath = orig
 		resetScaleSettingsForTest()
 	})
-}
-
-// setScaleSettingsPathForTest swaps scaleSettingsPath under scaleSettingsMu
-// and returns the previous value. Provision-queue workers started by earlier
-// tests outlive them and read the path (via getScaleSettings) under that
-// mutex, so an unlocked assignment here is a data race under -race.
-func setScaleSettingsPathForTest(path string) string {
-	scaleSettingsMu.Lock()
-	defer scaleSettingsMu.Unlock()
-	orig := scaleSettingsPath
-	scaleSettingsPath = path
-	return orig
 }
 
 // TestScaleSettingsPrecedence verifies the resolution chain for every knob:

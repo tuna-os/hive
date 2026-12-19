@@ -1,10 +1,6 @@
 package planning
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"sort"
-	"strings"
 	"time"
 
 	"github.com/hivecommons/hive/pkg/beads"
@@ -27,20 +23,9 @@ const MetaReplanCount = "replan_count"
 // metadata (no in-memory governor state needed).
 const MetaLastReplanAt = "last_replan_at"
 
-// MetaReplanFingerprint on an epic records the plan fingerprint (the plan's
-// unfinished child set plus each child's state) captured at the most recent
-// replan. A later detection that computes the SAME fingerprint proves the
-// replan produced no new plan and no new child state, so spending the rest of
-// the cap on identical kicks cannot change anything and the loop escalates at
-// once instead of hours later. Absent means no replan has been recorded yet.
-const MetaReplanFingerprint = "replan_fingerprint"
-
 // MaxReplans caps how many times a single plan may be replanned before the loop
 // stops and escalates to a human. It mirrors inception's maxKickRetries=5 so a
-// stalled plan cannot thrash the architect indefinitely. Together with the lane
-// interval it bounds the wall-clock budget of a plan that keeps producing a
-// DIFFERENT plan each cycle (MaxReplans * interval); a plan that reproduces the
-// same plan is caught by MetaReplanFingerprint after one interval.
+// stalled plan cannot thrash the architect indefinitely.
 const MaxReplans = 5
 
 // DefaultStallThreshold is the default age (since a plan last made progress)
@@ -84,16 +69,11 @@ func (c StallConfig) maxReplans() int {
 type SnapBead struct {
 	ID          string
 	Title       string
-	ExternalRef string
 	Type        beads.BeadType
 	Status      beads.Status
 	ParentEpic  string // parent_epic metadata ("" for non-children)
 	PlanStatus  string // plan_status metadata (epics only)
-	PlanRef     string // plan_ref metadata (children only, for example "T1")
 	ReplanCount int    // replan_count metadata parsed to int (epics only)
-	// ReplanFingerprint is replan_fingerprint metadata (epics only): the plan
-	// fingerprint recorded at the most recent replan, or "" when none exists.
-	ReplanFingerprint string
 	// UpdatedAt is the bead's last-update time.
 	UpdatedAt time.Time
 	// ClosedAt is the bead's close time, or the zero Time if still open.
@@ -108,9 +88,6 @@ type StalledPlan struct {
 	EpicID string
 	// EpicTitle is the stalled epic's title.
 	EpicTitle string
-	// EpicExternalRef is the epic's source reference, for example
-	// "gh-owner/repo#123" for issue-sourced plans.
-	EpicExternalRef string
 	// Remaining are the epic's children that are still open, in-progress, or
 	// blocked (the unfinished work).
 	Remaining []SnapBead
@@ -122,15 +99,6 @@ type StalledPlan struct {
 	// StalledFor is how long the plan has gone without progress at detection
 	// time (now minus the most recent child activity).
 	StalledFor time.Duration
-	// Fingerprint is a stable digest of the plan's unfinished work (child plan
-	// refs, titles, states and IDs). It excludes timestamps on purpose: touching
-	// a child without changing what the plan asks for is not a new plan.
-	Fingerprint string
-	// NoNewState is true when a previous replan recorded a fingerprint for this
-	// epic and the plan computes the same one now: the replan produced no new
-	// plan and no child moved. The caller must escalate rather than replan
-	// again, however much cap budget remains.
-	NoNewState bool
 }
 
 // SnapshotFromStore extracts a stall-detection snapshot from a live beads store.
@@ -144,21 +112,18 @@ func SnapshotFromStore(store *beads.Store) []SnapBead {
 	out := make([]SnapBead, 0, len(all))
 	for _, b := range all {
 		sb := SnapBead{
-			ID:          b.ID,
-			Title:       b.Title,
-			ExternalRef: b.ExternalRef,
-			Type:        b.Type,
-			Status:      b.Status,
-			ParentEpic:  b.Meta(MetaParentEpic),
-			PlanStatus:  b.Meta(MetaPlanStatus),
-			PlanRef:     b.Meta(MetaPlanRef),
-			UpdatedAt:   b.UpdatedAt.Time,
+			ID:         b.ID,
+			Title:      b.Title,
+			Type:       b.Type,
+			Status:     b.Status,
+			ParentEpic: b.Meta(MetaParentEpic),
+			PlanStatus: b.Meta(MetaPlanStatus),
+			UpdatedAt:  b.UpdatedAt.Time,
 		}
 		if b.ClosedAt != nil {
 			sb.ClosedAt = b.ClosedAt.Time
 		}
 		sb.ReplanCount = parseReplanCount(b.Meta(MetaReplanCount))
-		sb.ReplanFingerprint = b.Meta(MetaReplanFingerprint)
 		out = append(out, sb)
 	}
 	return out
@@ -247,40 +212,19 @@ func DetectStalledPlans(snap []SnapBead, now time.Time, cfg StallConfig) []Stall
 		if stalledFor < threshold {
 			continue // still making progress within the window
 		}
-		fingerprint := planFingerprint(a.active)
 		out = append(out, StalledPlan{
-			EpicID:          epicID,
-			EpicTitle:       epic.Title,
-			EpicExternalRef: epic.ExternalRef,
-			Remaining:       a.active,
-			ReplanCount:     epic.ReplanCount,
-			CapReached:      epic.ReplanCount >= cap,
-			StalledFor:      stalledFor,
-			Fingerprint:     fingerprint,
-			// A recorded fingerprint that matches the plan now proves the last
-			// replan changed nothing: no new plan, no child state moved.
-			NoNewState: epic.ReplanFingerprint != "" && epic.ReplanFingerprint == fingerprint,
+			EpicID:      epicID,
+			EpicTitle:   epic.Title,
+			Remaining:   a.active,
+			ReplanCount: epic.ReplanCount,
+			CapReached:  epic.ReplanCount >= cap,
+			StalledFor:  stalledFor,
 		})
 	}
 
 	// Deterministic order (by epic ID) so callers and tests see a stable list.
 	sortStalledByID(out)
 	return out
-}
-
-// planFingerprint returns a stable digest of a plan's unfinished work: every
-// active child's plan ref, title, state and bead ID, order-independent. Closed
-// children leave the active set, so a child finishing changes the digest; a new
-// child, a re-titled task or a state change likewise. Timestamps are excluded on
-// purpose, so a child that was merely touched does not read as a new plan.
-func planFingerprint(active []SnapBead) string {
-	parts := make([]string, 0, len(active))
-	for _, c := range active {
-		parts = append(parts, c.PlanRef+"\x00"+c.Title+"\x00"+string(c.Status)+"\x00"+c.ID)
-	}
-	sort.Strings(parts)
-	sum := sha256.Sum256([]byte(strings.Join(parts, "\x01")))
-	return hex.EncodeToString(sum[:])
 }
 
 // sortStalledByID sorts stalled plans by epic ID for deterministic output.

@@ -30,13 +30,32 @@ func TestProvisionHiveNFSWithOCI(t *testing.T) {
 	h := &SaaSHive{ID: "hosted-nfs", Owner: "alice", Org: "acme", Repos: []string{"repo"}, PrimaryRepo: "repo", ACMMLevel: 2}
 	req := &CreateHiveRequest{Org: "acme", Repos: "repo", PrimaryRepo: "repo", ACMMLevel: 2, ClusterID: "hive-oke"}
 	// NFS storage triggers the OCI create branch.
-	cluster := &ClusterConfig{ID: "hive-oke", InCluster: true, StorageType: storageTypeNFS, Domain: "hive.hivecommons.dev"}
+	cluster := &ClusterConfig{ID: "hive-oke", InCluster: true, StorageType: storageTypeNFS, Domain: "hive.kubestellar.io"}
 
 	if err := provisionHive(h, req, cluster, nil, slog.Default()); err != nil {
 		t.Fatalf("provisionHive NFS+OCI: %v", err)
 	}
 	if h.OCIFileSystemID == "" || h.OCIExportID == "" {
 		t.Errorf("expected OCI IDs recorded, got fs=%q export=%q", h.OCIFileSystemID, h.OCIExportID)
+	}
+}
+
+// ============================================================
+// cluster_metrics.go — k8sAPIGet with a CA cert present (RootCAs branch)
+// ============================================================
+
+func TestK8sAPIGetWithCACert(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	withFakeK8sAPI(t, srv)
+
+	// Write a valid CA cert so the RootCAs branch runs. It need not validate
+	// against the httptest server's cert because the server is plain HTTP.
+	writeTestK8sCACert(t, k8sCACertPath)
+	if _, err := k8sAPIGet("/api/v1/nodes"); err != nil {
+		t.Fatalf("k8sAPIGet with CA cert: %v", err)
 	}
 }
 

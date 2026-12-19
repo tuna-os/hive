@@ -126,20 +126,12 @@ func (c *Client) DialTerminal(ctx context.Context, session string) (*TerminalSes
 	code := ""
 	if c.token != "" || c.cookie != "" {
 		var err error
-		code, err = c.createTerminalHandoff(ctx, nil)
+		code, err = c.createTerminalHandoff(ctx)
 		if err != nil && c.cookie == "" {
 			return nil, err
 		}
 	}
-	return c.dialTerminalWS(ctx, session, code)
-}
 
-// dialTerminalWS opens the /terminal websocket for one tmux session name with
-// an already-minted handoff code ("" for none). It is the half of the dial
-// that agent terminals (DialTerminal) and Inception sessions (DialSession)
-// share: the credential lanes and the refusal mapping are identical, only how
-// the code is minted differs.
-func (c *Client) dialTerminalWS(ctx context.Context, session, code string) (*TerminalSession, error) {
 	wsURL, err := c.terminalWSURL(session, code)
 	if err != nil {
 		return nil, err
@@ -195,12 +187,9 @@ type terminalHandoffResponse struct {
 	Code string `json:"code"`
 }
 
-// createTerminalHandoff mints a short-lived ?code= for the websocket. body is
-// nil for an agent terminal; an Inception session sends {"session": id}, which
-// binds the code to that one session (see DialSession).
-func (c *Client) createTerminalHandoff(ctx context.Context, body any) (string, error) {
+func (c *Client) createTerminalHandoff(ctx context.Context) (string, error) {
 	var resp terminalHandoffResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/api/terminal/handoff", body, &resp); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, "/api/terminal/handoff", nil, &resp); err != nil {
 		return "", err
 	}
 	if resp.Code == "" {

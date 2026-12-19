@@ -15,6 +15,35 @@ import (
 	"time"
 )
 
+// image_pulls.go tracks external adoption of the hive spoke image by charting
+// how many container-image PULLS (downloads) the public GHCR package receives
+// per day.
+//
+// WHY THIS IS A DAILY-DELTA, NOT A UNIQUE-DOWNLOAD COUNT
+// -----------------------------------------------------
+// GitHub exposes exactly ONE adoption number for a container package: a single
+// CUMULATIVE "Total downloads" counter, rendered on the public package page
+//
+//	https://github.com/hivecommons/hive/pkgs/container/hive
+//
+// as `<h3 title="127576">128K</h3>` under a "Total downloads" label. There is
+// NO public per-day metric and NO unique-IP / unique-puller metric anywhere in
+// the REST, GraphQL, or web surface — the REST Packages API's PackageVersion
+// object (google/go-github v72) carries no download field at all.
+//
+// So we cannot measure "how many distinct people pulled today". What we CAN do
+// is snapshot the cumulative counter once per day and plot the day-over-day
+// DELTA (cumulative[today] - cumulative[yesterday]) = pulls that landed that
+// day. That is what the sparkline shows, and it is labelled honestly as
+// "pulls/day" — never "unique downloads".
+//
+// The counter is scraped from the PUBLIC package HTML page, which needs no
+// authentication (the package is public). We deliberately do not depend on the
+// GitHub App installation token here: the REST Packages API cannot serve this
+// number even with the token, and the public page can, so scraping the public
+// page is both the only option and the more robust one (works even if the app
+// key is missing and the hive is in dashboard-only mode).
+
 const (
 	// pullReleaseWindow is how many recent RELEASES (distinct SHAs) each
 	// release line's series retains. Each release records the cumulative pull
@@ -304,27 +333,13 @@ func (s *HubServer) maybeSnapshotImagePulls(ctx context.Context, now time.Time) 
 //     the runtime source of truth aligned with src/deploy/standalone-images.sh,
 //     which pins standalone deployments to ghcr.io/hivecommons/hive:stable —
 //     when CI promotes v5 to stable, the widget follows with no code change.
-//  2. Stable resolved to a SHA that is no tracked branch's tip (the normal
-//     state once auto-promotion holds stable a soak behind candidate): the
-//     branch of the channel stable is promoted FROM, walking upstream
-//     (stable → candidate → edge) to the first channel that resolves to a
-//     branch. Without this the fallback below picked the highest-numbered
-//     line (v6/edge) and every stable hive measured "796 behind" a branch
-//     it never tracked (#11439 follow-up).
-//  3. Fallback (nothing resolves — GHCR blip, or the channels pinned off any
+//  2. Fallback (stable unresolved — GHCR blip, or the channel pinned off any
 //     tracked branch): the highest-numbered v<N> line that has a resolved SHA.
-//  4. "" when nothing resolves; the caller renders "collecting", never an error.
+//  3. "" when nothing resolves; the caller renders "collecting", never an error.
 func activeReleaseLine(channels []ChannelTarget, branchSHAs map[string]string) string {
-	byChannel := make(map[string]ChannelTarget, len(channels))
 	for _, ch := range channels {
-		byChannel[ch.Channel] = ch
-	}
-	stableResolved := byChannel[ReleaseChannelStable].SHA != "" || byChannel[ReleaseChannelStable].Digest != ""
-	for ch := ReleaseChannelStable; ch != ""; ch = channelUpstream(ch) {
-		if t, ok := byChannel[ch]; ok && t.Branch != "" {
-			if ch == ReleaseChannelStable || stableResolved {
-				return t.Branch
-			}
+		if ch.Channel == ReleaseChannelStable && ch.Branch != "" {
+			return ch.Branch
 		}
 	}
 	best, bestN := "", -1

@@ -12,13 +12,37 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/crux"
+	"github.com/hivecommons/hive/pkg/agent"
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/governor"
 )
 
 // --- Pure function tests ---
+
+func TestMaskToken(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"", ""},
+		{"abc", "abc"},     // <= 4 chars, returned as-is
+		{"abcd", "abcd"},   // exactly 4 chars
+		{"abcde", "•bcde"}, // 5 chars, 1 hidden
+		{"ghp_1234567890", "••••••••••7890"}, // typical token
+	}
+	for _, tt := range tests {
+		got := maskToken(tt.input)
+		// Verify last 4 chars preserved when len > 4
+		if len(tt.input) > 4 {
+			if !strings.HasSuffix(got, tt.input[len(tt.input)-4:]) {
+				t.Errorf("maskToken(%q) = %q, should end with %q", tt.input, got, tt.input[len(tt.input)-4:])
+			}
+		} else if got != tt.input {
+			t.Errorf("maskToken(%q) = %q, want %q", tt.input, got, tt.input)
+		}
+	}
+}
 
 func TestRedactTokensInLine(t *testing.T) {
 	tests := []struct {
@@ -185,10 +209,8 @@ func TestSetProxyViolationsProvider(t *testing.T) {
 
 func TestBuildAgentOnlyStatus(t *testing.T) {
 	cfg := &config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scanner": {Backend: "claude", Model: "sonnet", Enabled: true},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scanner": {Backend: "claude", Model: "sonnet", Enabled: true},
 		},
 		Governor: config.GovernorConfig{
 			Modes: map[string]config.ModeConfig{
@@ -198,8 +220,8 @@ func TestBuildAgentOnlyStatus(t *testing.T) {
 	}
 
 	state := governor.State{Mode: "IDLE"}
-	statuses := map[string]*crux.Process{
-		"scanner": {State: crux.StateRunning},
+	statuses := map[string]*agent.AgentProcess{
+		"scanner": {State: agent.StateRunning},
 	}
 
 	payload := BuildAgentOnlyStatus(state, statuses, cfg)
@@ -263,6 +285,21 @@ func TestHandleRole_WithSessionCookie(t *testing.T) {
 	}
 	if result["role"] != "read" {
 		t.Errorf("role = %q, want read", result["role"])
+	}
+}
+
+func TestRefreshAndPersistSync(t *testing.T) {
+	refreshCalled := false
+	persistCalled := false
+	srv := newFullServer(t)
+	srv.deps.RefreshFunc = func() { refreshCalled = true }
+	srv.deps.PersistFunc = func() { persistCalled = true }
+	srv.refreshAndPersistSync()
+	if !refreshCalled {
+		t.Error("refresh not called")
+	}
+	if !persistCalled {
+		t.Error("persist not called")
 	}
 }
 
@@ -907,12 +944,51 @@ func TestFetchModelsFromEndpoints_Deduplicates(t *testing.T) {
 	}))
 	defer mockSrv.Close()
 
-	models, complete := fetchModelsFromEndpointsDetailed([]string{mockSrv.URL, mockSrv.URL}, "")
-	if !complete {
-		t.Errorf("complete = false, want true when every endpoint answered")
-	}
+	models := fetchModelsFromEndpoints([]string{mockSrv.URL, mockSrv.URL}, "")
 	if len(models) != 1 {
 		t.Errorf("expected 1 deduplicated model, got %d", len(models))
+	}
+}
+
+// --- LoadStatsConfigWithCfg ---
+
+func TestLoadStatsConfigWithCfg_FromDisk(t *testing.T) {
+	dir := t.TempDir()
+	agentDir := filepath.Join(dir, "agents", "scanner")
+	os.MkdirAll(agentDir, 0o755)
+	stats := map[string]any{
+		"stats": []any{
+			map[string]any{"key": "test", "label": "Test"},
+		},
+	}
+	data, _ := json.Marshal(stats)
+	os.WriteFile(filepath.Join(agentDir, "stats.json"), data, 0o644)
+
+	// LoadStatsConfigWithCfg reads from /data/agents/<name>/stats.json
+	// which we can't override. Test the fallback to config.
+	cfg := &config.Config{
+		Agents: map[string]config.AgentConfig{
+			"scanner": {
+				StatsDisplay: []config.StatsDisplayEntry{
+					{Key: "test", Label: "Test Label", Source: "status", Field: "count", Style: "spark"},
+				},
+			},
+		},
+	}
+	// This will fall through to config since /data/agents/scanner doesn't exist
+	result := LoadStatsConfigWithCfg("scanner", cfg)
+	if len(result) == 0 {
+		t.Fatal("expected non-empty stats config")
+	}
+}
+
+func TestLoadStatsConfigWithCfg_DefaultFallback(t *testing.T) {
+	cfg := &config.Config{
+		Agents: map[string]config.AgentConfig{},
+	}
+	result := LoadStatsConfigWithCfg("scanner", cfg)
+	if len(result) == 0 {
+		t.Fatal("expected default stats config for scanner")
 	}
 }
 
@@ -928,11 +1004,9 @@ func TestBuildBeadsFromConfig(t *testing.T) {
 		"supervisor": supStore,
 	}
 	cfg := &config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scanner":    {BeadRole: "worker"},
-				"supervisor": {BeadRole: "supervisor"},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scanner":    {BeadRole: "worker"},
+			"supervisor": {BeadRole: "supervisor"},
 		},
 	}
 
@@ -1260,8 +1334,8 @@ func TestContributeWSHub_AddActivity(t *testing.T) {
 		completedTasks: make(map[string]time.Time),
 		logger:         slog.Default(),
 	}
-	hub.addActivity("user1", "joined", "scanner", "claude", "sonnet", "", "", "")
-	hub.addActivity("user2", "picked up", "", "claude", "sonnet", "", "", "task-1")
+	hub.addActivity("user1", "joined", "scanner", "claude", "sonnet", "", "")
+	hub.addActivity("user2", "picked up", "", "claude", "sonnet", "", "task-1")
 
 	activity := hub.RecentActivity()
 	if len(activity) != 2 {
@@ -1275,8 +1349,8 @@ func TestContributeWSHub_AddActivity_Debounce(t *testing.T) {
 		completedTasks: make(map[string]time.Time),
 		logger:         slog.Default(),
 	}
-	hub.addActivity("user1", "joined", "", "", "", "", "", "")
-	hub.addActivity("user1", "joined", "", "", "", "", "", "")
+	hub.addActivity("user1", "joined", "", "", "", "", "")
+	hub.addActivity("user1", "joined", "", "", "", "", "")
 
 	activity := hub.RecentActivity()
 	if len(activity) != 1 {
@@ -1580,13 +1654,42 @@ func TestCheckModelAllowed_EmptyModelRejected(t *testing.T) {
 	}
 }
 
+// --- handleInceptionStart ---
+
+func TestHandleInceptionStart_NoInception(t *testing.T) {
+	srv := newFullServer(t)
+	srv.deps.Inception = nil
+	req := httptest.NewRequest("POST", "/api/inception/start", strings.NewReader(`{"idea":"test"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	markOwnerRequest(req)
+	srv.handleInceptionStart(w, req)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("code = %d, want 503", w.Code)
+	}
+}
+
+func TestHandleInceptionStart_BadBody(t *testing.T) {
+	srv := newFullServer(t)
+	srv.deps.Inception = nil
+	req := httptest.NewRequest("POST", "/api/inception/start", strings.NewReader("not json"))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	markOwnerRequest(req)
+	srv.handleInceptionStart(w, req)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("code = %d, want 503 (inception nil checked first)", w.Code)
+	}
+}
+
 // --- handleKick edge cases ---
 
 func TestHandleKick_AgentNotFound(t *testing.T) {
 	srv := newFullServer(t)
 	req := httptest.NewRequest("POST", "/api/kick/nonexistent", strings.NewReader(`{}`))
 	req.Header.Set("Content-Type", "application/json")
-	markOwnerRequest(req)
 	req.SetPathValue("agent", "nonexistent")
 	w := httptest.NewRecorder()
 	srv.handleKick(w, req)

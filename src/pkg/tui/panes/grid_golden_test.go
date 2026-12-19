@@ -19,7 +19,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"testing"
 	"time"
 
@@ -29,6 +28,17 @@ import (
 	"github.com/hivecommons/hive/pkg/tui"
 	"github.com/hivecommons/hive/pkg/tui/client"
 )
+
+// splashFrame is the bytes bubbletea's renderer flushes for the bare
+// pre-size line (see pkg/tui.splash: "Hive TUI (q to quit)"): a leading
+// carriage return (written once, for what the renderer sees as the FIRST
+// render), the line itself, and an erase-to-end-of-line. It deliberately
+// excludes the carriage return that follows: that one belongs to the NEXT
+// frame's own repaint — every frame after the very first supplies its own
+// leading \r to return the cursor to column 0 — so leaving it in place
+// means the sized grid frame that follows an extra splash flush keeps
+// exactly the \r it would have wanted to write for itself either way.
+const splashFrame = "\rHive TUI (q to quit)\x1b[K"
 
 // TestGridGolden pins the complete 100x30 frame — header, all four bordered
 // stub panes with the top-left one focused, and the footer — byte for byte.
@@ -43,13 +53,7 @@ func TestGridGolden(t *testing.T) {
 	// change, which is what keeps this frame the same everywhere.
 	t.Setenv(client.BaseURLEnv, "http://127.0.0.1:1")
 
-	// Size the model before bubbletea starts so its first View() is already
-	// the golden frame. NewTestModel also queues the same WindowSizeMsg for the
-	// renderer, but relying on that message left a scheduling race where the
-	// renderer could flush the unsized splash frame first.
-	m := tui.New()
-	m, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	tm := teatest.NewTestModel(t, m, teatest.WithInitialTermSize(100, 30))
+	tm := teatest.NewTestModel(t, tui.New(), teatest.WithInitialTermSize(100, 30))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
 	tm.WaitFinished(t, teatest.WithFinalTimeout(5*time.Second))
@@ -58,52 +62,36 @@ func TestGridGolden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read final output: %v", err)
 	}
-	requireGolden(t, lastFrame(out), filepath.Join("testdata", "grid.golden"))
+	requireGolden(t, stripSplashRace(out), filepath.Join("testdata", "grid.golden"))
 }
 
-// repaintBoundary matches the cursor-up sequence bubbletea's standard renderer
-// emits to rewind over the previous frame before repainting it.
-var repaintBoundary = regexp.MustCompile(`\x1b\[[0-9]+A`)
-
-// terminalPrologue matches the private-mode sequences bubbletea writes once at
-// startup (hide cursor, enable bracketed paste). They precede the first frame
-// and are never re-emitted, so they must be carried across when superseded
-// frames are dropped.
-var terminalPrologue = regexp.MustCompile(`\A(?:\x1b\[\?[0-9]+[hl])+`)
-
-// lastFrame reduces a captured teatest byte stream to the prologue plus the
-// FINAL rendered frame, discarding any earlier frames the renderer repainted
-// over.
+// stripSplashRace removes an extra splash-frame flush from the captured
+// output, if one is present.
 //
-// Why this exists (#7264): the golden used to be compared against the raw
-// stream, whose LENGTH is timing-dependent. The model is pre-sized before
-// bubbletea starts, but teatest.WithInitialTermSize queues a second
-// WindowSizeMsg through the program, and the standard renderer does an
-// unconditional full repaint on a window-size message -- it drops its line
-// cache -- even when the content is byte-identical. Whether the quit key is
-// processed before or after that queued repaint is a scheduling race, so a
-// loaded CI shard captured two copies of the same frame and failed a test on
-// a PR that never touched this package.
+// WHY THIS EXISTS. bubbletea renders the model's pristine (unsized) View()
+// once, synchronously, before its event loop starts draining Send'd
+// messages (see (*tea.Program).Run: renderer.write(model.View()) happens
+// before input is subscribed). This package's View() falls back to the bare
+// splash line until width/height are set (pkg/tui/app.go). The renderer
+// then flushes its buffer on its own ~16ms ticker, independently of when
+// Update actually processes the WindowSizeMsg that NewTestModel queues
+// immediately: if that ticker fires before WindowSizeMsg is processed, the
+// splash gets flushed to the wire as ITS OWN frame before the sized grid
+// frame overwrites it in place.
 //
-// Dropping WithInitialTermSize would be the narrower fix, but it would
-// reintroduce the race it was added to solve (the renderer flushing the
-// unsized splash frame first), so the assertion is made frame-based instead:
-// however many repaints occur, only the frame the user would actually be
-// looking at is compared. The frame CONTENT was never the flaky part.
-//
-// A single-frame stream contains no repaint boundary, so this is a no-op on
-// one -- which keeps the committed golden and this function idempotent with
-// respect to each other.
-func lastFrame(stream []byte) []byte {
-	boundaries := repaintBoundary.FindAllIndex(stream, -1)
-	if len(boundaries) == 0 {
-		return stream
-	}
-	last := boundaries[len(boundaries)-1]
-	prologue := terminalPrologue.Find(stream)
-	out := make([]byte, 0, len(prologue)+len(stream)-last[1])
-	out = append(out, prologue...)
-	return append(out, stream[last[1]:]...)
+// That extra flush cannot be avoided by waiting longer before sending "q":
+// the model's FINAL state is always sized (WindowSizeMsg is queued, and
+// therefore processed, strictly before "q" in every run), but the bytes of
+// an already-flushed transient frame are already committed to the captured
+// stream and no later wait un-writes them. The race is in scheduling
+// between bubbletea's internal renderer goroutine and its event-loop
+// goroutine — outside this test's control — so the fix normalizes the
+// captured stream instead of trying to dodge the race: an extra splash
+// flush is a scheduling artifact of the FIRST frame, never a layout change
+// (a layout change would alter the SIZED frame the golden actually pins),
+// so it is safe to strip and every other byte is compared unchanged.
+func stripSplashRace(out []byte) []byte {
+	return bytes.ReplaceAll(out, []byte(splashFrame), nil)
 }
 
 // requireGolden is golden.RequireEqual with the file name fixed to the path

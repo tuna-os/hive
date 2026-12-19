@@ -59,13 +59,13 @@ func renderProvisionManifestWithAuth(t *testing.T, useApp, useAppFull bool, toke
 		"DashboardToken":    "dt",
 		"AuthorizedUsers":   "alice:owner",
 		"IsNginxIngress":    false,
-		"Host":              "test-hive.hive.hivecommons.dev",
+		"Host":              "test-hive.hive.kubestellar.io",
 		"Owner":             "alice",
 		"Org":               "kubestellar",
 		"Repos":             "[]",
 		"PrimaryRepo":       "hivecommons/hive",
-		"HubPublicURL":      "https://hive.hivecommons.dev",
-		"DashboardURL":      "https://test-hive.hive.hivecommons.dev",
+		"HubPublicURL":      "https://hive.kubestellar.io",
+		"DashboardURL":      "https://test-hive.hive.kubestellar.io",
 		"HiveType":          "hosted",
 		"IsPublic":          false,
 		"ACMMLevel":         3,
@@ -77,13 +77,6 @@ func renderProvisionManifestWithAuth(t *testing.T, useApp, useAppFull bool, toke
 		"AdditionalAppKeys": []provisionAppKey{},
 		"Token":             token,
 		"HasPlaceholderIDs": false,
-
-		"StartupProbeInitialDelaySeconds": hostedStartupProbeInitialDelaySeconds,
-		"StartupProbePeriodSeconds":       hostedStartupProbePeriodSeconds,
-		"StartupProbeFailureThreshold":    hostedStartupProbeFailureThreshold,
-
-		"RolloutMaxSurge":       rolloutMaxSurge,
-		"RolloutMaxUnavailable": rolloutMaxUnavailable,
 	}
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, data); err != nil {
@@ -347,14 +340,5 @@ func TestManifestSecretKeysScopedToHiveSecrets(t *testing.T) {
 	}
 	if len(manifestSecretKeys(manifest, "no-such-secret")) != 0 {
 		t.Error("manifestSecretKeys matched a Secret that does not exist")
-	}
-}
-
-// TestProvisionManifestEnablesFleetReport pins the hosted default: spokes
-// provisioned from the template self-report to hivecommons/hive (#11878).
-func TestProvisionManifestEnablesFleetReport(t *testing.T) {
-	manifest := renderProvisionManifestWithToken(t, true, false, "")
-	if !strings.Contains(manifest, "      fleet_report:\n        enabled: true\n") {
-		t.Fatalf("hosted template must set governor.fleet_report.enabled: true; got:\n%s", manifest)
 	}
 }

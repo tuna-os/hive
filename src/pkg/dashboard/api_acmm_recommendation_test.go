@@ -4,18 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/hivecommons/hive/pkg/acmmadvisor"
-	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/config"
-	"github.com/hivecommons/hive/pkg/dashboard/collect"
 	ghpkg "github.com/hivecommons/hive/pkg/github"
-	"github.com/hivecommons/hive/pkg/retro"
 )
 
 // TestHandleACMMRecommendationEmpty verifies the endpoint is safe with a
@@ -61,10 +55,8 @@ func TestHandleACMMRecommendationWithSignals(t *testing.T) {
 	s.deps = &Dependencies{
 		Config: &config.Config{
 			ACMMLevel: &lvl,
-			AgentRuntimeConfig: config.AgentRuntimeConfig{
-				Agents: map[string]config.AgentConfig{
-					qualityAgentName: {},
-				},
+			Agents: map[string]config.AgentConfig{
+				qualityAgentName: {},
 			},
 		},
 	}
@@ -105,130 +97,6 @@ func TestHandleACMMRecommendationWithSignals(t *testing.T) {
 	}
 }
 
-func TestHandleACMMRecommendationIncludesAutonomySignalFacts(t *testing.T) {
-	s := newTestServer()
-	store, err := beads.NewStore(filepath.Join(t.TempDir(), "retro-beads"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := store.Create("autonomy signal: hivecommons/hive qualifies for L4", beads.TypeAdvisory, beads.PriorityMinor, retro.Actor, "hivecommons/hive#9001")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for k, v := range map[string]string{
-		"retro_pattern":        retro.PatternPlanAcceptedFirstPass,
-		"autonomy_scope_type":  "repo",
-		"autonomy_scope_value": "hivecommons/hive",
-		"autonomy_level":       "L4",
-		"autonomy_direction":   "qualifies",
-		"detail":               "Plan was accepted first pass.",
-		"retro_source_bead":    "run-1",
-		"retro_source_actor":   "alice",
-	} {
-		if err := store.SetMetadata(b.ID, k, v); err != nil {
-			t.Fatal(err)
-		}
-	}
-	s.deps = &Dependencies{BeadStores: map[string]*beads.Store{retro.Actor: store}}
-
-	req := httptest.NewRequest(http.MethodGet, "/api/acmm-recommendation", nil)
-	rr := httptest.NewRecorder()
-	s.handleACMMRecommendation(rr, req)
-
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rr.Code)
-	}
-	var resp struct {
-		AutonomySignals []AutonomySignalFact
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if len(resp.AutonomySignals) != 1 {
-		t.Fatalf("AutonomySignals = %#v, want one fact", resp.AutonomySignals)
-	}
-	fact := resp.AutonomySignals[0]
-	if fact.Scope != "hivecommons/hive" || fact.Direction != "qualifies" || fact.Level != "L4" {
-		t.Fatalf("fact = %#v", fact)
-	}
-}
-
-func TestHandleACMMRecommendationShowsPinnedAutonomyLevel(t *testing.T) {
-	s := newTestServer()
-	level := 4
-	last := config.AutonomyLevelChange{
-		At:          time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC),
-		Direction:   "promote",
-		From:        3,
-		To:          4,
-		Repo:        "hivecommons/hive",
-		EvidenceIDs: []string{"a", "b", "c"},
-	}
-	s.deps = &Dependencies{Config: &config.Config{
-		ACMMLevel: &level,
-		Project: config.ProjectConfig{RepoPolicies: []config.RepoPolicy{{
-			Repo:              "hivecommons/hive",
-			ACMMLevel:         &level,
-			ACMMPinned:        true,
-			ACMMLastAutomatic: &last,
-		}}},
-	}}
-
-	req := httptest.NewRequest(http.MethodGet, "/api/acmm-recommendation", nil)
-	rr := httptest.NewRecorder()
-	s.handleACMMRecommendation(rr, req)
-
-	var resp struct {
-		AutonomyLevels []AutonomyLevelFact
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if len(resp.AutonomyLevels) != 1 {
-		t.Fatalf("AutonomyLevels = %#v, want one", resp.AutonomyLevels)
-	}
-	got := resp.AutonomyLevels[0]
-	if !got.Pinned || got.Level != 4 || got.Direction != "promote" || len(got.EvidenceIDs) != 3 {
-		t.Fatalf("level fact = %#v", got)
-	}
-}
-
-func TestHandleACMMRepoPinPersistsPinnedPolicy(t *testing.T) {
-	s := newTestServer()
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Join(wd, ".dashboard-test", strings.ReplaceAll(t.Name(), "/", "-"))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(wd, ".dashboard-test")) })
-	level := 4
-	s.deps = &Dependencies{Config: &config.Config{
-		Project: config.ProjectConfig{Org: "hivecommons", Repos: []string{"hive"}},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{"scanner": {}},
-		},
-		ACMMLevel:  &level,
-		SourcePath: filepath.Join(dir, "hive.yaml"),
-	}}
-
-	req := httptest.NewRequest(http.MethodPut, "/api/acmm-recommendation/repo-pin", strings.NewReader(`{"repo":"hivecommons/hive","pinned":true}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Hive-Role", "owner")
-	req.Header.Set(ownerRoleVerifiedHeader, "true")
-	rr := httptest.NewRecorder()
-	s.handleACMMRepoPin(rr, req)
-
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, body=%s", rr.Code, rr.Body.String())
-	}
-	if !s.deps.Config.RepoACMMPinned("hivecommons/hive") {
-		t.Fatal("repo policy was not pinned")
-	}
-}
-
 // TestBuildACMMStatusInputs_ReadsLiveSignals unit-tests the signal mapping in
 // isolation, including the coverage extraction and nil-safety.
 func TestBuildACMMStatusInputs_ReadsLiveSignals(t *testing.T) {
@@ -238,9 +106,7 @@ func TestBuildACMMStatusInputs_ReadsLiveSignals(t *testing.T) {
 	s.deps = &Dependencies{
 		Config: &config.Config{
 			ACMMLevel: &lvl,
-			AgentRuntimeConfig: config.AgentRuntimeConfig{
-				Agents: map[string]config.AgentConfig{qualityAgentName: {}},
-			},
+			Agents:    map[string]config.AgentConfig{qualityAgentName: {}},
 		},
 	}
 	status := minimalPayload()
@@ -364,9 +230,7 @@ func TestStatusPayloadCarriesACMMAdvice(t *testing.T) {
 	s.deps = &Dependencies{
 		Config: &config.Config{
 			ACMMLevel: &lvl,
-			AgentRuntimeConfig: config.AgentRuntimeConfig{
-				Agents: map[string]config.AgentConfig{qualityAgentName: {}},
-			},
+			Agents:    map[string]config.AgentConfig{qualityAgentName: {}},
 		},
 	}
 	s.UpdateStatus(minimalPayload())
@@ -403,26 +267,9 @@ func TestStatusPayloadCarriesACMMAdvice(t *testing.T) {
 // and when counts are absent or the window is empty the input stays at the
 // honest, conservative zero instead of a fabricated rate.
 func TestBuildACMMStatusInputs_MergeSuccessRate(t *testing.T) {
-	// seededFleetStats builds a ready collector carrying the given counts
-	// through its public persistence API (the tracker's fields moved to
-	// pkg/dashboard/collect with the collector and are no longer pokeable).
-	seededFleetStats := func(counts ghpkg.FleetContribCounts) *collect.FleetStatsCollector {
-		blob, err := json.Marshal(map[string]any{"counts": counts, "collected_at": time.Now().UTC()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		path := filepath.Join(t.TempDir(), "fleet-stats.json")
-		if err := os.WriteFile(path, blob, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		fc := collect.NewFleetStatsCollector(nil, "bot", "org", nil)
-		fc.EnablePersistence(path)
-		return fc
-	}
-
 	cases := []struct {
 		name string
-		fc   *collect.FleetStatsCollector
+		fc   *FleetStatsCollector
 		want float64
 	}{
 		{
@@ -430,7 +277,7 @@ func TestBuildACMMStatusInputs_MergeSuccessRate(t *testing.T) {
 			// 30 merged / 10 rejected over the window → 0.75. Before #3972
 			// this input was hardcoded to 0, so this case fails against the
 			// unfixed behavior.
-			fc:   seededFleetStats(ghpkg.FleetContribCounts{PRsMerged: 30, PRsRejected: 10}),
+			fc:   &FleetStatsCollector{counts: ghpkg.FleetContribCounts{PRsMerged: 30, PRsRejected: 10}, ready: true},
 			want: 0.75,
 		},
 		{
@@ -440,24 +287,24 @@ func TestBuildACMMStatusInputs_MergeSuccessRate(t *testing.T) {
 		},
 		{
 			name: "collector never collected stays zero",
-			fc:   collect.NewFleetStatsCollector(nil, "bot", "org", nil),
+			fc:   &FleetStatsCollector{},
 			want: 0,
 		},
 		{
 			name: "empty window stays zero, not a fabricated 1.0",
 			// A successful collect that found no resolved PRs: the rate is
 			// unknown, and the advisor must not see a measured value.
-			fc:   seededFleetStats(ghpkg.FleetContribCounts{}),
+			fc:   &FleetStatsCollector{counts: ghpkg.FleetContribCounts{}, ready: true},
 			want: 0,
 		},
 		{
 			name: "all rejected reads as measured zero",
-			fc:   seededFleetStats(ghpkg.FleetContribCounts{PRsRejected: 5}),
+			fc:   &FleetStatsCollector{counts: ghpkg.FleetContribCounts{PRsRejected: 5}, ready: true},
 			want: 0,
 		},
 		{
 			name: "all merged reads as measured 1.0",
-			fc:   seededFleetStats(ghpkg.FleetContribCounts{PRsMerged: 4}),
+			fc:   &FleetStatsCollector{counts: ghpkg.FleetContribCounts{PRsMerged: 4}, ready: true},
 			want: 1.0,
 		},
 	}

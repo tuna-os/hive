@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -44,8 +43,6 @@ type GitHubProjectsConfig struct {
 type githubProjectsSource struct {
 	cfg    GitHubProjectsConfig
 	client *http.Client
-	// nowFn is the clock the reconcile cadence reads; tests inject one.
-	nowFn func() time.Time
 }
 
 // NewGitHubProjectsSource builds a WorkSource backed by GitHub Projects v2.
@@ -53,22 +50,16 @@ func NewGitHubProjectsSource(cfg GitHubProjectsConfig) WorkSource {
 	return &githubProjectsSource{cfg: cfg, client: &http.Client{Timeout: 30 * time.Second}}
 }
 
-func (s *githubProjectsSource) now() time.Time {
-	if s.nowFn != nil {
-		return s.nowFn()
-	}
-	return time.Now()
-}
-
 func (s *githubProjectsSource) SourceType() string { return "github_projects" }
 
-// githubProjectsItemFields is the ProjectV2Item selection both the full
-// listing and the per-item webhook patch read, so a patched item carries
-// exactly what a listed one does.
-const githubProjectsItemFields = `
+const githubProjectsQuery = `query($org: String!, $number: Int!, $cursor: String) {
+  organization(login: $org) {
+    projectV2(number: $number) {
+      items(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
           id
           type
-          isArchived
           fieldValues(first: 20) {
             nodes {
               ... on ProjectV2ItemFieldSingleSelectValue {
@@ -96,28 +87,9 @@ const githubProjectsItemFields = `
               assignees(first: 10) { nodes { login } }
               repository { nameWithOwner }
             }
-          }`
-
-const githubProjectsQuery = `query($org: String!, $number: Int!, $cursor: String) {
-  organization(login: $org) {
-    projectV2(number: $number) {
-      id
-      items(first: 100, after: $cursor) {
-        pageInfo { hasNextPage endCursor }
-        nodes {` + githubProjectsItemFields + `
+          }
         }
       }
-    }
-  }
-}`
-
-// githubProjectsItemQuery reads one project item by node id for the
-// projects_v2_item webhook patch. The project id confirms the item belongs
-// to the configured board.
-const githubProjectsItemQuery = `query($id: ID!) {
-  node(id: $id) {
-    ... on ProjectV2Item {` + githubProjectsItemFields + `
-      project { id }
     }
   }
 }`
@@ -133,12 +105,8 @@ type gqlFieldValue struct {
 }
 
 type gqlItem struct {
-	ID         string `json:"id"`
-	Type       string `json:"type"`
-	IsArchived bool   `json:"isArchived"`
-	Project    struct {
-		ID string `json:"id"`
-	} `json:"project"`
+	ID          string `json:"id"`
+	Type        string `json:"type"`
 	FieldValues struct {
 		Nodes []gqlFieldValue `json:"nodes"`
 	} `json:"fieldValues"`
@@ -172,7 +140,6 @@ type gqlResponse struct {
 	Data struct {
 		Organization struct {
 			ProjectV2 struct {
-				ID    string `json:"id"`
 				Items struct {
 					PageInfo struct {
 						HasNextPage bool   `json:"hasNextPage"`
@@ -188,58 +155,25 @@ type gqlResponse struct {
 	} `json:"errors"`
 }
 
-func (s *githubProjectsSource) endpoint() string {
+func (s *githubProjectsSource) ListIssues(ctx context.Context) ([]Issue, error) {
 	baseURL := s.cfg.BaseURL
 	if baseURL == "" {
 		baseURL = githubProjectsDefaultBaseURL
 	}
-	return strings.TrimSuffix(baseURL, "/") + "/graphql"
-}
+	endpoint := strings.TrimSuffix(baseURL, "/") + "/graphql"
 
-// ListIssues returns the project's issues. The GraphQL listing runs on the
-// reconcile cadence (githubProjectsReconcileInterval), not on every eval
-// cycle: between listings the items come from the process-wide cache,
-// which projects_v2_item webhook deliveries patch (ApplyProjectsV2ItemEvent).
-// Filters (status, iteration, priority) are applied at read time, so the
-// current-iteration window moves without a re-list. A failed re-list serves
-// the last good listing while it is younger than
-// githubProjectsLastGoodMaxAge and returns the error otherwise.
-func (s *githubProjectsSource) ListIssues(ctx context.Context) ([]Issue, error) {
-	entry := s.cacheEntry()
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	now := s.now()
-	if entry.fresh(now) {
-		return s.mapItems(entry.items), nil
-	}
-	items, projectID, err := s.listAllItems(ctx)
-	if err != nil {
-		if entry.serveLastGood(now) {
-			entry.stale = true
-			return s.mapItems(entry.items), nil
-		}
-		return nil, err
-	}
-	entry.replace(items, projectID, now, s)
-	return s.mapItems(entry.items), nil
-}
-
-// listAllItems is the full GraphQL listing: every page of the project's
-// items and the project's node id.
-func (s *githubProjectsSource) listAllItems(ctx context.Context) ([]gqlItem, string, error) {
-	endpoint := s.endpoint()
-	var items []gqlItem
-	var projectID string
+	var issues []Issue
 	var cursor *string
 	for {
 		resp, err := s.queryPage(ctx, endpoint, cursor)
 		if err != nil {
-			return nil, "", err
+			return nil, err
 		}
-		if id := resp.Data.Organization.ProjectV2.ID; id != "" {
-			projectID = id
+		for _, item := range resp.Data.Organization.ProjectV2.Items.Nodes {
+			if issue, ok := s.mapItem(item); ok {
+				issues = append(issues, issue)
+			}
 		}
-		items = append(items, resp.Data.Organization.ProjectV2.Items.Nodes...)
 		pi := resp.Data.Organization.ProjectV2.Items.PageInfo
 		if !pi.HasNextPage {
 			break
@@ -247,33 +181,7 @@ func (s *githubProjectsSource) listAllItems(ctx context.Context) ([]gqlItem, str
 		c := pi.EndCursor
 		cursor = &c
 	}
-	return items, projectID, nil
-}
-
-func (s *githubProjectsSource) mapItems(items []gqlItem) []Issue {
-	var issues []Issue
-	for _, item := range items {
-		if issue, ok := s.mapItem(item); ok {
-			issues = append(issues, issue)
-		}
-	}
-	return issues
-}
-
-// fetchItem reads one project item by node id for a webhook patch.
-func (s *githubProjectsSource) fetchItem(ctx context.Context, nodeID string) (gqlItem, error) {
-	var resp struct {
-		Data struct {
-			Node *gqlItem `json:"node"`
-		} `json:"data"`
-	}
-	if err := s.graphql(ctx, s.endpoint(), githubProjectsItemQuery, map[string]any{"id": nodeID}, &resp); err != nil {
-		return gqlItem{}, err
-	}
-	if resp.Data.Node == nil || resp.Data.Node.ID == "" {
-		return gqlItem{}, errProjectsItemGone
-	}
-	return *resp.Data.Node, nil
+	return issues, nil
 }
 
 func (s *githubProjectsSource) queryPage(ctx context.Context, endpoint string, cursor *string) (*gqlResponse, error) {
@@ -282,158 +190,43 @@ func (s *githubProjectsSource) queryPage(ctx context.Context, endpoint string, c
 		"number": s.cfg.ProjectNumber,
 		"cursor": cursor,
 	}
-	var resp gqlResponse
-	if err := s.graphql(ctx, endpoint, githubProjectsQuery, vars, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
-}
-
-// graphql posts one GraphQL request with the work source's token and decodes
-// the response into out after the HTTP-status and top-level errors checks.
-// Shared by the enumerator and the review backlog column writer.
-func (s *githubProjectsSource) graphql(ctx context.Context, endpoint, query string, vars map[string]any, out any) error {
 	body, err := json.Marshal(map[string]any{
-		"query":     query,
+		"query":     githubProjectsQuery,
 		"variables": vars,
 	})
 	if err != nil {
-		return fmt.Errorf("worksource/github_projects: marshal query: %w", err)
+		return nil, fmt.Errorf("worksource/github_projects: marshal query: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("worksource/github_projects: build request: %w", err)
+		return nil, fmt.Errorf("worksource/github_projects: build request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+s.cfg.Token)
 	req.Header.Set("Content-Type", "application/json")
 
 	httpResp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("worksource/github_projects: request failed: %w", err)
+		return nil, fmt.Errorf("worksource/github_projects: request failed: %w", err)
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 	if httpResp.StatusCode != http.StatusOK {
-		return fmt.Errorf("worksource/github_projects: unexpected status %d", httpResp.StatusCode)
+		return nil, fmt.Errorf("worksource/github_projects: unexpected status %d", httpResp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(httpResp.Body, 16<<20))
-	if err != nil {
-		return fmt.Errorf("worksource/github_projects: decode response: %w", err)
+	var resp gqlResponse
+	if err := json.NewDecoder(httpResp.Body).Decode(&resp); err != nil {
+		return nil, fmt.Errorf("worksource/github_projects: decode response: %w", err)
 	}
-	var envelope struct {
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
+	if len(resp.Errors) > 0 {
+		return nil, fmt.Errorf("worksource/github_projects: graphql error: %s", resp.Errors[0].Message)
 	}
-	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return fmt.Errorf("worksource/github_projects: decode response: %w", err)
-	}
-	if len(envelope.Errors) > 0 {
-		return fmt.Errorf("worksource/github_projects: graphql error: %s", envelope.Errors[0].Message)
-	}
-	if out == nil {
-		return nil
-	}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("worksource/github_projects: decode response: %w", err)
-	}
-	return nil
-}
-
-// githubProjectsColumnLookupQuery resolves the ids addProjectV2ItemById and
-// updateProjectV2ItemFieldValue need: the project, its Status field and the
-// issue's node id.
-const githubProjectsColumnLookupQuery = `query($org: String!, $number: Int!, $owner: String!, $repo: String!, $issue: Int!) {
-  organization(login: $org) {
-    projectV2(number: $number) {
-      id
-      field(name: "Status") { ... on ProjectV2SingleSelectField { id } }
-    }
-  }
-  repository(owner: $owner, name: $repo) { issue(number: $issue) { id } }
-}`
-
-const githubProjectsAddItemMutation = `mutation($project: ID!, $content: ID!) {
-  addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } }
-}`
-
-const githubProjectsSetStatusMutation = `mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
-  updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) {
-    projectV2Item { id }
-  }
-}`
-
-// AddIssueToColumn adds issue owner/repo#number to the configured project
-// and sets its Status to the single-select option optionID (the column). It
-// returns the project item id. Adding an issue that is already on the
-// project returns the existing item, so a retry is safe.
-func (s *githubProjectsSource) AddIssueToColumn(ctx context.Context, owner, repo string, number int, optionID string) (string, error) {
-	optionID = strings.TrimSpace(optionID)
-	if optionID == "" {
-		return "", fmt.Errorf("worksource/github_projects: project column id is required")
-	}
-	endpoint := s.endpoint()
-	var lookup struct {
-		Data struct {
-			Organization struct {
-				ProjectV2 *struct {
-					ID    string `json:"id"`
-					Field *struct {
-						ID string `json:"id"`
-					} `json:"field"`
-				} `json:"projectV2"`
-			} `json:"organization"`
-			Repository struct {
-				Issue *struct {
-					ID string `json:"id"`
-				} `json:"issue"`
-			} `json:"repository"`
-		} `json:"data"`
-	}
-	if err := s.graphql(ctx, endpoint, githubProjectsColumnLookupQuery, map[string]any{
-		"org": s.cfg.Org, "number": s.cfg.ProjectNumber, "owner": owner, "repo": repo, "issue": number,
-	}, &lookup); err != nil {
-		return "", err
-	}
-	project := lookup.Data.Organization.ProjectV2
-	if project == nil || project.ID == "" {
-		return "", fmt.Errorf("worksource/github_projects: project %s/%d not found", s.cfg.Org, s.cfg.ProjectNumber)
-	}
-	if project.Field == nil || project.Field.ID == "" {
-		return "", fmt.Errorf("worksource/github_projects: project %s/%d has no single-select Status field", s.cfg.Org, s.cfg.ProjectNumber)
-	}
-	issue := lookup.Data.Repository.Issue
-	if issue == nil || issue.ID == "" {
-		return "", fmt.Errorf("worksource/github_projects: issue %s/%s#%d not found", owner, repo, number)
-	}
-	var added struct {
-		Data struct {
-			AddProjectV2ItemByID struct {
-				Item struct {
-					ID string `json:"id"`
-				} `json:"item"`
-			} `json:"addProjectV2ItemById"`
-		} `json:"data"`
-	}
-	if err := s.graphql(ctx, endpoint, githubProjectsAddItemMutation, map[string]any{"project": project.ID, "content": issue.ID}, &added); err != nil {
-		return "", err
-	}
-	itemID := added.Data.AddProjectV2ItemByID.Item.ID
-	if itemID == "" {
-		return "", fmt.Errorf("worksource/github_projects: addProjectV2ItemById returned no item")
-	}
-	if err := s.graphql(ctx, endpoint, githubProjectsSetStatusMutation, map[string]any{
-		"project": project.ID, "item": itemID, "field": project.Field.ID, "option": optionID,
-	}, nil); err != nil {
-		return "", err
-	}
-	return itemID, nil
+	return &resp, nil
 }
 
 // mapItem converts a project item into a normalized Issue. It returns false
 // when the item should be skipped (non-issue, filtered out by state, or not
 // in the current iteration).
 func (s *githubProjectsSource) mapItem(item gqlItem) (Issue, bool) {
-	if item.Type != "ISSUE" || item.IsArchived || item.Content.State != "OPEN" {
+	if item.Type != "ISSUE" {
 		return Issue{}, false
 	}
 

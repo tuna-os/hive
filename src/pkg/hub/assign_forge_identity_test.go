@@ -18,7 +18,7 @@ import (
 func TestAssignTimeAppIdentityUnregisteredGHECluster(t *testing.T) {
 	srv := newHubServerForTest(t)
 	srv.clusters = map[string]ClusterConfig{
-		"hive-oke": {ID: "hive-oke", InCluster: true, Domain: "hive.hivecommons.dev"},
+		"hive-oke": {ID: "hive-oke", InCluster: true, Domain: "hive.kubestellar.io"},
 	}
 
 	h := &SaaSHive{
@@ -60,11 +60,9 @@ func TestAssignTimeAppIdentityUnregisteredGHECluster(t *testing.T) {
 	}
 }
 
-// TestAssignTimeAppIdentityPublicForge covers the other build-constant forge.
-// The public case now states its forge URLs EXPLICITLY: the spoke reads an
-// empty URL as "leave mine alone", so an empty public URL could never clear a
-// stale Enterprise api_url/base_url, and the resulting mixed set is refused by
-// the spoke — leaving it on the wrong registry.
+// TestAssignTimeAppIdentityPublicForge covers the other build-constant forge and
+// asserts the public case does NOT pin forge URLs — the spoke already defaults
+// to public github.com, so writing them would state a value as an override.
 func TestAssignTimeAppIdentityPublicForge(t *testing.T) {
 	srv := newHubServerForTest(t)
 	srv.clusters = map[string]ClusterConfig{}
@@ -85,11 +83,8 @@ func TestAssignTimeAppIdentityPublicForge(t *testing.T) {
 	if cfg.AppID != config.PublicGitHubAppID {
 		t.Errorf("AppID = %d, want the public App %d", cfg.AppID, config.PublicGitHubAppID)
 	}
-	if cfg.APIURL != config.DefaultGitHubAPIURL {
-		t.Errorf("APIURL = %q, want %q (explicit, so a stale Enterprise URL can be cleared)", cfg.APIURL, config.DefaultGitHubAPIURL)
-	}
-	if cfg.BaseURL != config.DefaultGitHubBaseURL {
-		t.Errorf("BaseURL = %q, want %q (explicit, so a stale Enterprise URL can be cleared)", cfg.BaseURL, config.DefaultGitHubBaseURL)
+	if cfg.APIURL != "" || cfg.BaseURL != "" {
+		t.Errorf("public forge must not pin URLs, got APIURL=%q BaseURL=%q", cfg.APIURL, cfg.BaseURL)
 	}
 }
 
@@ -158,7 +153,7 @@ func TestAssignTimeAppIdentityRegisteredClusterWins(t *testing.T) {
 func TestAppIdentityForHiveUnregisteredClusterRepairs(t *testing.T) {
 	srv := newHubServerForTest(t)
 	srv.clusters = map[string]ClusterConfig{
-		"hive-oke": {ID: "hive-oke", InCluster: true, Domain: "hive.hivecommons.dev"},
+		"hive-oke": {ID: "hive-oke", InCluster: true, Domain: "hive.kubestellar.io"},
 	}
 
 	h := &SaaSHive{

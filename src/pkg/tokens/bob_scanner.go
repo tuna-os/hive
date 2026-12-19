@@ -91,23 +91,18 @@ const maxBobChatFileSize = 50 * 1024 * 1024 // 50 MB
 // maxBobSessionAge limits how far back to scan.
 const maxBobSessionAge = 30 * 24 * time.Hour
 
-// ScanBobSessionsWithLogger reads bobshell's chat recording files from the
-// given directory (typically /data/home/.bob or ~/.bob) and returns an
+// ScanBobSessions reads bobshell's chat recording files from the given
+// directory (typically /data/home/.bob or ~/.bob) and returns an
 // AggregateSummary. It walks tmp/*/chats/*.json looking for session recordings.
+func ScanBobSessions(bobHomeDir string) (*AggregateSummary, error) {
+	return scanBobSessions(bobHomeDir, nil)
+}
+
 func ScanBobSessionsWithLogger(bobHomeDir string, logger *slog.Logger) (*AggregateSummary, error) {
-	return scanBobSessions(bobHomeDir, "", logger)
+	return scanBobSessions(bobHomeDir, logger)
 }
 
-// ScanBobSessionTree is ScanBobSessionsWithLogger for one tree whose owner is
-// already known: defaultAgent, when non-empty, is the agent whose per-agent
-// HOME holds bobHomeDir (hivecommons/hive#17031) and replaces the generic
-// "bob" fallback for recordings whose project hash is not in that tree's
-// trustedFolders.json.
-func ScanBobSessionTree(bobHomeDir, defaultAgent string, logger *slog.Logger) (*AggregateSummary, error) {
-	return scanBobSessions(bobHomeDir, defaultAgent, logger)
-}
-
-func scanBobSessions(bobHomeDir, defaultAgent string, logger *slog.Logger) (*AggregateSummary, error) {
+func scanBobSessions(bobHomeDir string, logger *slog.Logger) (*AggregateSummary, error) {
 	agg := &AggregateSummary{
 		ByAgent:       make(map[string]int64),
 		ByModel:       make(map[string]int64),
@@ -150,10 +145,6 @@ func scanBobSessions(bobHomeDir, defaultAgent string, logger *slog.Logger) (*Agg
 
 		var inputTokens, outputTokens, cachedTokens int64
 		hasExplicitUsage := false
-		// usageReported: some reply carried a usage block (even all-zero), so
-		// the format records usage and zero means the call got no response.
-		usageReported := false
-		hasReply := false
 		messageCount := 0
 		// Per-message model; use last seen as session model.
 		var sessionModel string
@@ -164,13 +155,6 @@ func scanBobSessions(bobHomeDir, defaultAgent string, logger *slog.Logger) (*Agg
 
 			if msg.Model != "" {
 				sessionModel = msg.Model
-			}
-
-			if msgType == "bob-shell" || msgType == "assistant" {
-				hasReply = true
-				if msg.Tokens != nil || msg.Usage != nil {
-					usageReported = true
-				}
 			}
 
 			in, out, cached := msg.effectiveTokensReal()
@@ -186,10 +170,8 @@ func scanBobSessions(bobHomeDir, defaultAgent string, logger *slog.Logger) (*Agg
 			}
 		}
 
-		// Fall back to estimation only for recordings that never carry usage
-		// and show a model reply; unanswered or zero-usage turns are failed
-		// calls and must not be charged.
-		if !hasExplicitUsage && !usageReported && hasReply {
+		// Fall back to estimation when no explicit usage is recorded.
+		if !hasExplicitUsage {
 			for i := range sess.Messages {
 				msg := &sess.Messages[i]
 				chars := int64(len(msg.Content))
@@ -220,7 +202,7 @@ func scanBobSessions(bobHomeDir, defaultAgent string, logger *slog.Logger) (*Agg
 		if projectHash == "" {
 			projectHash = extractBobProjectHash(path)
 		}
-		agentName := bobAgentName(projectHash, agentsByHash, defaultAgent)
+		agentName := bobAgentName(projectHash, agentsByHash)
 		agg.TotalTokens += total
 		agg.TotalMessages += messageCount
 		agg.SessionCount++
@@ -317,21 +299,9 @@ func bobTrustedAgentsByProjectHash(bobHomeDir string) map[string]string {
 		if folder == "" {
 			continue
 		}
-		agent := strings.TrimSpace(filepath.Base(folder))
-		realFolder := ""
-		if resolved, err := filepath.EvalSymlinks(folder); err == nil && strings.TrimSpace(resolved) != "" && resolved != folder {
-			realFolder = resolved
-			if realAgent := strings.TrimSpace(filepath.Base(resolved)); realAgent != "" && realAgent != "." && realAgent != string(filepath.Separator) {
-				agent = realAgent
-			}
-		}
-		if agent != "" && agent != "." && agent != string(filepath.Separator) {
-			sum := sha256.Sum256([]byte(folder))
+		sum := sha256.Sum256([]byte(folder))
+		if agent := strings.TrimSpace(filepath.Base(folder)); agent != "" && agent != "." && agent != string(filepath.Separator) {
 			out[hexLower(sum[:])] = agent
-			if realFolder != "" {
-				realSum := sha256.Sum256([]byte(realFolder))
-				out[hexLower(realSum[:])] = agent
-			}
 		}
 	}
 	return out
@@ -347,18 +317,11 @@ func hexLower(b []byte) string {
 	return string(out)
 }
 
-// bobUnknownAgent is the attribution for a recording whose project hash is
-// not trusted-folder-mapped and whose tree has no known owner.
-const bobUnknownAgent = "bob"
-
-func bobAgentName(projectHash string, agentsByHash map[string]string, defaultAgent string) string {
+func bobAgentName(projectHash string, agentsByHash map[string]string) string {
 	if agent := agentsByHash[strings.TrimSpace(projectHash)]; agent != "" {
 		return agent
 	}
-	if defaultAgent != "" {
-		return defaultAgent
-	}
-	return bobUnknownAgent
+	return "bob"
 }
 
 func extractBobProjectHash(path string) string {

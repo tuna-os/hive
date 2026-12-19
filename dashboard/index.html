@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>🐝 Hive Dashboard</title>
+  <title>🐝 KubeStellar Hive Dashboard for KubeStellar/Console</title>
   <style>
     :root {
       --bg: #0d1117; --surface: #161b22; --border: #30363d;
@@ -1253,7 +1253,7 @@
       .hive-chat-panel { width: calc(100vw - 32px); right: 16px; bottom: 72px; }
     }
 
-    /* Experiment Lab (Nous) */
+    /* Strategy Lab (Nous) */
     .nous-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
     .nous-card h3 { font-size: 0.85rem; margin: 0 0 8px 0; color: var(--fg); }
     .nous-mode-toggle { display: flex; gap: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin-bottom: 14px; }
@@ -1342,7 +1342,7 @@
     <div class="config-body" id="config-body"></div>
     <div class="config-footer">
       <button class="btn config-cancel" onclick="closeConfigDialog()">Cancel</button>
-      <button class="btn config-save" onclick="saveConfig()">Save &amp; close</button>
+      <button class="btn config-save" onclick="saveConfig()">Save</button>
     </div>
   </div>
 </div>
@@ -1405,7 +1405,7 @@
     <span class="dot-live">●</span> live
   </div>
 
-  <h1><span class="bee">🐝</span> Hive Dashboard&nbsp;<span id="project-name"></span> <span class="timestamp" id="ts"></span>
+  <h1><span class="bee">🐝</span> KubeStellar Hive Dashboard&nbsp;<span id="project-name">for KubeStellar/Console</span> <span class="timestamp" id="ts"></span>
     <span class="git-version" id="git-version"></span>
     <button class="layout-toggle" id="layout-toggle" onclick="toggleLayout()" title="Switch layout">☰ Classic</button>
     <a href="/api/widget" class="widget-dl" title="Download Übersicht widget">⬇ Widget</a>
@@ -1426,7 +1426,7 @@
   </div>
 
   <div id="nous-section" style="margin-top: 16px; margin-bottom: 24px;">
-    <h2 style="font-size: 0.95rem; color: var(--muted); margin-bottom: 8px;">🧪 Experiment Lab <span id="nous-mode-badge" style="font-size:0.75rem;padding:2px 8px;border-radius:9999px;margin-left:8px"></span></h2>
+    <h2 style="font-size: 0.95rem; color: var(--muted); margin-bottom: 8px;">🧪 Strategy Lab <span id="nous-mode-badge" style="font-size:0.75rem;padding:2px 8px;border-radius:9999px;margin-left:8px"></span></h2>
     <div id="nous-panel"></div>
   </div>
 
@@ -1692,7 +1692,7 @@
           <div class="gov-metric"><span class="gm-label">actionable</span><span class="gm-val">${govActionable}</span></div>
           <div class="gov-metric"><span class="gm-label">PRs</span><span class="gm-val">${govPrs}</span></div>
           <div class="gov-metric"><span class="gm-label">MTTR</span><span class="gm-val" style="color:${MTTR_COLOR}">${formatFixTime(itmMedian)}</span></div>
-          <div class="gov-metric" title="${(window._lastStatus?.hold?.items || []).map(h => esc((h.type === 'pr' ? 'PR' : 'Issue') + ' ' + h.repo + '#' + h.number + ': ' + h.title)).join('\n') || 'No items on hold'}"><span class="gm-label">on hold</span><span class="gm-val" style="color:#d29922">${window._lastStatus?.hold?.total || 0}</span></div>
+          <div class="gov-metric" title="${(window._lastStatus?.hold?.items || []).map(h => (h.type === 'pr' ? 'PR' : 'Issue') + ' ' + h.repo + '#' + h.number + ': ' + h.title).join('\n') || 'No items on hold'}"><span class="gm-label">on hold</span><span class="gm-val" style="color:#d29922">${window._lastStatus?.hold?.total || 0}</span></div>
           <div class="oc-gov-gauge">
             <div class="temp-gauge-track" style="background:linear-gradient(to right, #238636 0%, #238636 ${OC_THRESH_QUIET/OC_GAUGE_MAX*100}%, #1f6feb ${OC_THRESH_QUIET/OC_GAUGE_MAX*100}%, #1f6feb ${OC_THRESH_BUSY/OC_GAUGE_MAX*100}%, #d29922 ${OC_THRESH_BUSY/OC_GAUGE_MAX*100}%, #d29922 ${OC_THRESH_SURGE/OC_GAUGE_MAX*100}%, #f85149 ${OC_THRESH_SURGE/OC_GAUGE_MAX*100}%, #f85149 100%)">
               <div class="temp-gauge-glow" style="width:100%"></div>
@@ -2116,7 +2116,7 @@
         }
       }
 
-      html += `<a class="oc-nav-item" data-section="nous-section" onclick="ocNavigate('nous-section')">🧪 Experiment Lab</a>`;
+      html += `<a class="oc-nav-item" data-section="nous-section" onclick="ocNavigate('nous-section')">🧪 Strategy Lab</a>`;
       html += `<div id="nous-sidebar-config" style="padding:2px 8px 6px 24px;font-size:0.65rem;color:var(--muted);line-height:1.5;display:none">`;
       html += `<div><span id="nous-sb-scope" style="font-weight:600"></span> · <span id="nous-sb-mode"></span></div>`;
       html += `<div id="nous-sb-phase" style="opacity:0.8"></div></div>`;
@@ -2531,7 +2531,6 @@
       if (!health || Object.keys(health).length === 0) { setIfChanged(el, '<span style="color:var(--muted);font-size:0.8rem">Loading…</span>'); return; }
       const items = [
         { key: 'ci', label: 'CI Pass Rate', type: 'pct' },
-        { key: 'agent_auth', label: 'Agent Auth' },
         { key: 'brew', label: 'Brew Formula' },
         { key: 'helm', label: 'Helm Chart' },
         { key: 'nightly', label: 'Nightly Tests' },
@@ -2616,7 +2615,7 @@
       const holdTotal = holdData.total || 0;
       const holdItems = holdData.items || [];
       const HOLD_COLOR = '#d29922';
-      const holdTooltip = holdItems.length > 0 ? holdItems.map(h => esc(`${h.type === 'pr' ? 'PR' : 'Issue'} ${h.repo}#${h.number}: ${h.title}`)).join('\n') : 'No items on hold';
+      const holdTooltip = holdItems.length > 0 ? holdItems.map(h => `${h.type === 'pr' ? 'PR' : 'Issue'} ${h.repo}#${h.number}: ${h.title}`).join('\n') : 'No items on hold';
       const holdSpark = sparkSvg(getHistorySeries('govHold'), HOLD_COLOR);
 
       el.innerHTML = `
@@ -3373,7 +3372,7 @@ function burnAreaChart() {
       if (el.innerHTML !== html) el.innerHTML = html;
     }
 
-    // ── Experiment Lab (Nous) rendering ──────────────────────────────────────
+    // ── Strategy Lab (Nous) rendering ──────────────────────────────────────
     let _nousCache = null;
     const NOUS_POLL_MS = 30000;
     const NOUS_CONFIDENCE_THRESHOLD = 0.8;
@@ -3444,7 +3443,7 @@ function burnAreaChart() {
         const titles = {
           observe: 'Data collection only — governor unchanged',
           suggest: 'Experiments require your approval',
-          evolve: 'Autonomous experimentation',
+          evolve: 'Fully autonomous experimentation',
         };
         html += `<button class="nous-mode-btn${active}" title="${titles[m]}" onclick="nousSetMode('${m}')">${m.charAt(0).toUpperCase() + m.slice(1)}</button>`;
       }
@@ -3652,41 +3651,6 @@ function burnAreaChart() {
       setIfChanged(panel, html);
     }
 
-    function nousAuthHeaders(headers) {
-      const h = Object.assign({}, headers || {});
-      const token = localStorage.getItem('hive-token') || localStorage.getItem('hive-dashboard-token') || '';
-      if (token && !h.Authorization) h.Authorization = 'Bearer ' + token;
-      return h;
-    }
-
-    async function nousMutationFetch(url, opts) {
-      const request = Object.assign({}, opts || {});
-      const callerAuth = !!(request.headers && (request.headers.Authorization || request.headers.authorization));
-      request.headers = nousAuthHeaders(request.headers);
-      const usedStoredAuth = !callerAuth && !!request.headers.Authorization;
-      let res = await fetch(url, request);
-      if ((res.status === 401 || res.status === 403) && (!request.headers.Authorization || usedStoredAuth)) {
-        if (usedStoredAuth) localStorage.removeItem('hive-token');
-        const msg = usedStoredAuth
-          ? 'The stored dashboard token was rejected. Paste the current HIVE_DASHBOARD_TOKEN:'
-          : 'This Nous change requires the owner/operator dashboard token. Paste HIVE_DASHBOARD_TOKEN:';
-        const token = prompt(msg);
-        if (token) {
-          const trimmed = token.trim();
-          localStorage.setItem('hive-token', trimmed);
-          request.headers = Object.assign({}, request.headers, { Authorization: 'Bearer ' + trimmed });
-          res = await fetch(url, request);
-        }
-      }
-      return res;
-    }
-
-    async function nousJsonOrThrow(res) {
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      return data;
-    }
-
     async function nousSetMode(mode) {
       const current = (_nousCache && _nousCache.status && _nousCache.status.mode) || 'observe';
       const modeOrder = { observe: 0, suggest: 1, evolve: 2 };
@@ -3696,22 +3660,20 @@ function burnAreaChart() {
         force = true;
       }
       try {
-        const r = await nousMutationFetch('/api/nous/mode', {
+        await fetch('/api/nous/mode', {
           method: 'PUT', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ mode, force }),
         });
-        await nousJsonOrThrow(r);
         fetchNousStatus();
       } catch (e) { showToast('Failed to change mode: ' + e.message, 'error'); }
     }
 
     async function nousSetScope(scope) {
       try {
-        const r = await nousMutationFetch('/api/nous/scope', {
+        await fetch('/api/nous/scope', {
           method: 'PUT', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ scope }),
         });
-        await nousJsonOrThrow(r);
         fetchNousStatus();
         showToast(`Scope set to: ${scope}`, 'success');
       } catch (e) { showToast('Failed to change scope: ' + e.message, 'error'); }
@@ -3719,8 +3681,8 @@ function burnAreaChart() {
 
     async function nousApprove() {
       try {
-        const r = await nousMutationFetch('/api/nous/approve', { method: 'POST' });
-        const j = await nousJsonOrThrow(r);
+        const r = await fetch('/api/nous/approve', { method: 'POST' });
+        const j = await r.json();
         if (j.ok) { showToast('Experiment approved and started', 'success'); fetchNousStatus(); }
         else showToast(j.error || 'Approve failed', 'error');
       } catch (e) { showToast('Approve failed: ' + e.message, 'error'); }
@@ -3729,8 +3691,7 @@ function burnAreaChart() {
     async function nousReject() {
       if (!confirm('Reject this experiment proposal?')) return;
       try {
-        const r = await nousMutationFetch('/api/nous/abort', { method: 'POST' });
-        await nousJsonOrThrow(r);
+        await fetch('/api/nous/abort', { method: 'POST' });
         showToast('Proposal rejected', 'success');
         fetchNousStatus();
       } catch (e) { showToast('Reject failed: ' + e.message, 'error'); }
@@ -3739,8 +3700,8 @@ function burnAreaChart() {
     async function nousAbort() {
       if (!confirm('Abort the active experiment? This will revert governor to default behavior.')) return;
       try {
-        const r = await nousMutationFetch('/api/nous/abort', { method: 'POST' });
-        const j = await nousJsonOrThrow(r);
+        const r = await fetch('/api/nous/abort', { method: 'POST' });
+        const j = await r.json();
         if (j.ok) { showToast('Experiment aborted: ' + j.aborted, 'success'); fetchNousStatus(); }
         else showToast(j.error || 'Abort failed', 'error');
       } catch (e) { showToast('Abort failed: ' + e.message, 'error'); }
@@ -3820,8 +3781,7 @@ function burnAreaChart() {
       ci: 'CI Pass Rate', brew: 'Homebrew', helm: 'Helm', nightly: 'Nightly',
       nightlyCompliance: 'Compliance', nightlyDashboard: 'Dashboard', nightlyGhaw: 'GHAW',
       nightlyPlaywright: 'Playwright', nightlyRel: 'Release', weekly: 'Weekly',
-      weeklyRel: 'Weekly Rel', hourly: 'Hourly', deploy_vllm_d: 'vLLM-d', deploy_pok_prod: 'POK',
-      agent_auth: 'Agent Auth'
+      weeklyRel: 'Weekly Rel', hourly: 'Hourly', deploy_vllm_d: 'vLLM-d', deploy_pok_prod: 'POK'
     };
     function _buildHealthLabels(agents) {
       const labels = { ...HEALTH_LABEL_DEFAULTS };
@@ -5048,7 +5008,6 @@ function burnAreaChart() {
       const dirty = _configState.dirty;
       if (Object.keys(dirty).length === 0) {
         showToast('No changes to save', 'info');
-        closeConfigDialog();
         return;
       }
       const base = _configState.type === 'governor' ? '/api/config/governor' : `/api/config/agent/${_configState.agent}`;

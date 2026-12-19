@@ -57,24 +57,6 @@ func TestBackupResolveKeyFilePrecedesEnv(t *testing.T) {
 	}
 }
 
-// A key file whose 64 hex characters are split across lines — a terminal
-// wrap, an editor hard-wrap, a heredoc — holds the SAME key: all whitespace
-// is stripped, not just the ends (#21215). TrimSpace left the interior
-// newline in place and hex decoding rejected the key.
-func TestBackupResolveKeyJoinsWrappedFile(t *testing.T) {
-	t.Setenv(BackupKeyEnv, "")
-	wrapped := backupCfgTestKey[:32] + "\r\n" + backupCfgTestKey[32:] + "\n"
-	bc := BackupConfig{KeyFile: writeBackupKeyFile(t, wrapped)}
-
-	key, source := bc.ResolveKeyWithSource()
-	if key != backupCfgTestKey {
-		t.Fatalf("key = %q, want the wrapped file's joined value", key)
-	}
-	if source != "file:"+bc.KeyFile {
-		t.Fatalf("source = %q, want file:%s", source, bc.KeyFile)
-	}
-}
-
 // A whitespace-only file is the same hazard as no file at all: it must not
 // look configured, or the hive would claim backups work and then fail.
 func TestBackupResolveKeyIgnoresBlankFile(t *testing.T) {
@@ -122,38 +104,5 @@ func TestBackupResolveKeyNilReceiverIsEnvOnly(t *testing.T) {
 	t.Setenv(BackupKeyEnv, "")
 	if key, source := bc.ResolveKeyWithSource(); key != "" || source != "" {
 		t.Fatalf("nil-receiver with no env = (%q, %q), want empty", key, source)
-	}
-}
-
-func TestBackupResolveKeySourceWithInjectedReaders(t *testing.T) {
-	t.Setenv(BackupKeyEnv, "")
-	const fakeFile = "/nowhere/backup_encryption_key"
-	readFile := func(path string) ([]byte, error) {
-		if path == fakeFile {
-			return []byte(backupCfgTestKey + "\n"), nil
-		}
-		return nil, os.ErrNotExist
-	}
-	getenv := func(name string) string {
-		if name == BackupKeyEnv {
-			return backupCfgTestKey
-		}
-		return ""
-	}
-
-	bc := BackupConfig{KeyFile: fakeFile}
-	if got := bc.ResolveKeySourceWith(getenv, readFile); got != "file:"+fakeFile {
-		t.Fatalf("file source = %q, want file:%s", got, fakeFile)
-	}
-	if got := bc.ResolveKeySourceWith(getenv, func(string) ([]byte, error) { return nil, os.ErrNotExist }); got != "env:"+BackupKeyEnv {
-		t.Fatalf("env fallback source = %q, want env:%s", got, BackupKeyEnv)
-	}
-	// Nil readers fall back to the real environment and filesystem.
-	if got := bc.ResolveKeySourceWith(nil, nil); got != "" {
-		t.Fatalf("nil-reader source = %q, want unconfigured", got)
-	}
-	var nilCfg *BackupConfig
-	if key, source := nilCfg.ResolveKeyWithSourceFunc(getenv, readFile); key != backupCfgTestKey || source != "env:"+BackupKeyEnv {
-		t.Fatalf("nil receiver resolve = (%q, %q), want env fallback", key, source)
 	}
 }

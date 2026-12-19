@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -10,6 +9,43 @@ import (
 	"sync"
 	"time"
 )
+
+// ============================================================================
+// COMMIT ORDER — "has this spoke reached (or surpassed) its armed target?"
+// ============================================================================
+//
+// Every upgrade-completion check in this package used to be an EQUALITY test:
+// the spoke's reported GitHash had to equal either the armed UpgradeTarget or
+// the poller's current branch latest. That test has a hole a floating-tag hive
+// falls straight through: the hub captures a target SHA, the branch advances
+// before the spoke re-pulls its …-latest tag, and the spoke lands on a commit
+// that is AHEAD of the target but — if the branch has advanced again by the
+// time the beat arrives — also behind the poller's current latest. Its
+// reported hash then equals NOTHING the hub compares against, so the upgrade
+// that in fact completed is never recognised:
+//
+//   - the heartbeat completion branch never clears the Upgrading latch,
+//   - the armed s.heartbeatUpgrade fallback never drains, so the hub keeps
+//     re-instructing the same stale, unreachable commit pin on every beat,
+//   - the spoke dutifully re-attempts, re-rolling its pod and re-latching
+//     Upgrading via SendUpgradingHeartbeat, forever.
+//
+// This is the vllmd-13 wedge (the residue of the #2691 class): target 89d4bcc
+// was armed, the spoke pulled v2-latest and came back on be8c36e (3 commits
+// ahead of the target), and the "Upgrading" badge never cleared.
+//
+// The missing primitive is ORDER, not equality: a spoke whose reported commit
+// is a DESCENDANT of the armed target has reached-or-surpassed it, and the
+// upgrade is complete. SHAs carry no order, but GitHub's compare API knows the
+// ancestry, and ancestry is immutable — one answer per (target, reported) pair
+// is correct forever, so a tiny permanent cache makes this effectively free.
+//
+// Concurrency contract: commitAtOrAheadOfTarget is CACHE-ONLY and never blocks
+// — several callers hold s.mu (the heartbeat registry scan, the orphan sweep).
+// An unknown pair kicks one deduplicated background resolve and reports false
+// for now; the next beat (or sweep cycle) sees the cached answer. A wedged
+// hive therefore clears within one heartbeat interval of the single API call
+// resolving, instead of never.
 
 // commitOrderCacheMax bounds the resolved-ancestry cache. Entries are tiny and
 // ancestry never changes, but an unbounded map keyed by attacker-influencable
@@ -48,17 +84,14 @@ var (
 // stub the network round-trip; stub and restore it only while holding
 // commitOrderMu (commitAtOrAheadOfTarget captures it under that mutex).
 var fetchCommitCompareStatus = func(base, head string, logger *slog.Logger) (string, error) {
-	client := hubGitHubHTTPClient()
-	ctx, cancel := context.WithTimeout(hubGitHubCallerContext(context.Background(), "commit_order"), commitCompareTimeout)
-	defer cancel()
+	client := &http.Client{Timeout: commitCompareTimeout}
 	compareURL := fmt.Sprintf("%s/repos/hivecommons/hive/compare/%s...%s",
 		githubAPIBase, url.PathEscape(base), url.PathEscape(head))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, compareURL, nil)
+	req, err := http.NewRequest(http.MethodGet, compareURL, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	authGitHubRequest(req)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -87,63 +120,26 @@ var fetchCommitCompareStatus = func(base, head string, logger *slog.Logger) (str
 // background resolve, so the caller's next pass gets the real answer.
 //
 // Empty inputs are false: an unknown state must never read as "complete".
-// logger may be nil. Callers that must tell "not at or ahead" apart from "not
-// resolved yet" — anything deciding whether to move a hive — use
-// commitOrderKnown instead.
+// logger may be nil.
 func commitAtOrAheadOfTarget(reported, target string, logger *slog.Logger) bool {
-	atOrAhead, _ := commitOrderKnownWithLogger(reported, target, logger)
-	return atOrAhead
-}
-
-// commitOrderProvenNewer reports whether moving a hive from `reported` to
-// `target` is PROVEN not to be a rollback: the ancestry answer is known and says
-// `reported` is neither the same commit as nor a descendant of `target`.
-//
-// This is the predicate upgrade INSTRUCTIONS are gated on. The distinction it
-// draws is the whole point: "not at or ahead" (a real forward move) permits the
-// instruction, while "not resolved yet" does not. Treating those the same is how
-// a channel whose target momentarily resolves to an older commit rolls a hive
-// backwards — the hive is told to reach a commit it has already passed, the
-// hub's own completion check drains the latch, and the roll is only visible
-// afterwards in the dashboard as "rolled externally".
-func commitOrderProvenNewer(reported, target string, logger *slog.Logger) bool {
-	atOrAhead, known := commitOrderKnownWithLogger(reported, target, logger)
-	return known && !atOrAhead
-}
-
-// commitOrderKnown is commitAtOrAheadOfTarget that also reports whether the
-// answer is KNOWN.
-//
-// commitAtOrAheadOfTarget deliberately collapses "no" and "not resolved yet"
-// into a single false, because an unknown state must never read as "complete"
-// on the read paths that gate a badge or a latch. A caller deciding whether to
-// MOVE a hive needs the opposite distinction: "not at or ahead" is permission
-// to upgrade, while "not resolved yet" must not be read as permission to roll a
-// build backwards. This is that door. An unknown pair still starts the same
-// deduplicated background resolve, so the next call gets the real answer.
-func commitOrderKnown(reported, target string) (atOrAhead bool, known bool) {
-	return commitOrderKnownWithLogger(reported, target, nil)
-}
-
-func commitOrderKnownWithLogger(reported, target string, logger *slog.Logger) (atOrAhead bool, known bool) {
 	if sameCommit(reported, target) {
-		return true, true
+		return true
 	}
 	reported = shortSHA(reported)
 	target = shortSHA(target)
 	if reported == "" || target == "" {
-		return false, false
+		return false
 	}
 	key := commitOrderKey{target: target, reported: reported}
 
 	commitOrderMu.Lock()
-	if cached, ok := commitOrderCache[key]; ok {
+	if atOrAhead, ok := commitOrderCache[key]; ok {
 		commitOrderMu.Unlock()
-		return cached, true
+		return atOrAhead
 	}
 	if commitOrderInFlight[key] {
 		commitOrderMu.Unlock()
-		return false, false
+		return false
 	}
 	commitOrderInFlight[key] = true
 	// Capture the fetcher under the same mutex tests use to stub it, so a
@@ -152,7 +148,7 @@ func commitOrderKnownWithLogger(reported, target string, logger *slog.Logger) (a
 	commitOrderMu.Unlock()
 
 	go resolveCommitOrder(key, fetch, logger)
-	return false, false
+	return false
 }
 
 // resolveCommitOrder performs the one compare API call for key and stores the

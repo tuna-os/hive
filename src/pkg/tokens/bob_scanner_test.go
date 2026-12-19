@@ -30,7 +30,7 @@ func TestScanBobSessions_RealSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	agg, err := ScanBobSessionsWithLogger(dir, nil)
+	agg, err := ScanBobSessions(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestScanBobSessions_EstimationFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	agg, err := ScanBobSessionsWithLogger(dir, nil)
+	agg, err := ScanBobSessions(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,44 +89,9 @@ func TestScanBobSessions_EstimationFallback(t *testing.T) {
 	}
 }
 
-func TestScanBobSessions_NoUsageForFailedCalls(t *testing.T) {
-	tests := []struct {
-		name     string
-		messages []bobChatMessage
-	}{
-		{"unanswered user turn", []bobChatMessage{
-			{Type: "user", Content: "do the work please"},
-		}},
-		{"reply recorded zero usage", []bobChatMessage{
-			{Type: "user", Content: "do the work please"},
-			{Type: "bob-shell", Content: "model not found", Tokens: &bobTokens{}},
-		}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			chatDir := filepath.Join(dir, "tmp", "def-456", "chats")
-			if err := os.MkdirAll(chatDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			data, _ := json.Marshal(bobChatSession{SessionID: "failed", Messages: tc.messages})
-			if err := os.WriteFile(filepath.Join(chatDir, "chat.json"), data, 0o644); err != nil {
-				t.Fatal(err)
-			}
-			agg, err := ScanBobSessionsWithLogger(dir, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if agg.TotalTokens != 0 || len(agg.Sessions) != 0 || len(agg.ByAgentDetail) != 0 {
-				t.Errorf("failed call reported usage: total=%d sessions=%d", agg.TotalTokens, len(agg.Sessions))
-			}
-		})
-	}
-}
-
 func TestScanBobSessions_EmptyDir(t *testing.T) {
 	dir := t.TempDir()
-	agg, err := ScanBobSessionsWithLogger(dir, nil)
+	agg, err := ScanBobSessions(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +101,7 @@ func TestScanBobSessions_EmptyDir(t *testing.T) {
 }
 
 func TestScanBobSessions_EmptyString(t *testing.T) {
-	agg, err := ScanBobSessionsWithLogger("", nil)
+	agg, err := ScanBobSessions("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +130,7 @@ func TestScanBobSessions_LegacyUsageFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	agg, err := ScanBobSessionsWithLogger(dir, nil)
+	agg, err := ScanBobSessions(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +162,7 @@ func TestScanBobSessions_PerMessageModel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	agg, err := ScanBobSessionsWithLogger(dir, nil)
+	agg, err := ScanBobSessions(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +200,7 @@ func TestScanBobSessions_AttributesTrustedFolderAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	agg, err := ScanBobSessionsWithLogger(dir, nil)
+	agg, err := ScanBobSessions(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,56 +220,6 @@ func TestScanBobSessions_AttributesTrustedFolderAgent(t *testing.T) {
 	// No StartTime recorded — FirstActive falls back to LastUpdated.
 	if agg.Sessions[0].FirstActive != wantLastActive {
 		t.Fatalf("FirstActive = %d, want fallback to LastUpdated %d", agg.Sessions[0].FirstActive, wantLastActive)
-	}
-}
-
-func TestScanBobSessions_AttributesBobAliasToRealAgent(t *testing.T) {
-	dir := t.TempDir()
-	root := filepath.Join(dir, "agents")
-	realPath := filepath.Join(root, "sec-check")
-	aliasRoot := filepath.Join(root, ".bob-alias")
-	aliasPath := filepath.Join(aliasRoot, "hive-sec-check")
-	if err := os.MkdirAll(realPath, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(aliasRoot, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(realPath, aliasPath); err != nil {
-		t.Fatal(err)
-	}
-	projectHash := sha256.Sum256([]byte(aliasPath))
-	hash := hexLower(projectHash[:])
-
-	trusted, _ := json.Marshal(map[string]string{aliasPath: "TRUST_FOLDER"})
-	if err := os.WriteFile(filepath.Join(dir, "trustedFolders.json"), trusted, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	chatDir := filepath.Join(dir, "tmp", hash, "chats")
-	if err := os.MkdirAll(chatDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sess := bobChatSession{
-		SessionID:   "agent-session",
-		ProjectHash: hash,
-		Messages: []bobChatMessage{
-			{Type: "bob-shell", Content: "done", Model: "premium", Tokens: &bobTokens{Input: 10, Output: 5}},
-		},
-	}
-	data, _ := json.Marshal(sess)
-	if err := os.WriteFile(filepath.Join(chatDir, "session.json"), data, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	agg, err := ScanBobSessionsWithLogger(dir, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if agg.ByAgent["sec-check"] != 15 {
-		t.Fatalf("ByAgent[sec-check] = %d, want 15 (alias must map back to real agent)", agg.ByAgent["sec-check"])
-	}
-	if _, ok := agg.ByAgent["hive-sec-check"]; ok {
-		t.Fatalf("unexpected alias bucket: %+v", agg.ByAgent)
 	}
 }
 

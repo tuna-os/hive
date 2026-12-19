@@ -49,7 +49,7 @@ fi
 
 # N14 (#3842) follow-up: a native/systemd install (kick-agents.sh, no Go
 # AgentManager) never sets HIVE_AGENT_TOKEN_CACHE — that per-agent scoped
-# cache is minted only by the container-hosted model (src/crux/agent/manager.go).
+# cache is minted only by the container-hosted model (src/pkg/agent/manager.go).
 # Without it, neither of this codebase's two SAFE gh-auth mechanisms apply:
 # gh-wrapper.sh isn't installed as `gh` for native installs (install.sh ships
 # it under its own name), and git-credential-hive.sh refuses without a
@@ -77,25 +77,15 @@ fi
 # "raw secret text reaches the agent's own context" exposure without changing
 # who is trusted with what.
 if [[ -z "${HIVE_AGENT_TOKEN_CACHE:-}" && -n "${HIVE_GITHUB_TOKEN:-}" ]] && command -v gh >/dev/null 2>&1; then
-  _gh_auth_args=(auth login --with-token)
-  if [[ -n "${GH_HOST:-}" && "${GH_HOST}" != "github.com" ]]; then
-    _gh_auth_args+=(--hostname "$GH_HOST")
-  fi
-  if printf '%s' "$HIVE_GITHUB_TOKEN" | gh "${_gh_auth_args[@]}" >/dev/null 2>&1; then
+  if printf '%s' "$HIVE_GITHUB_TOKEN" | gh auth login --with-token >/dev/null 2>&1; then
     echo "[agent-launch] gh CLI pre-authenticated from the shared token cache (native install, no per-agent scope available — N14/#3842)"
   else
     echo "[agent-launch] WARN: gh auth login --with-token failed — gh calls in this session may be unauthenticated" >&2
   fi
-  unset _gh_auth_args
 fi
 
-# Keep the sandbox read relay placeholder (not a credential) so plain gh starts.
-_keep_gh_placeholder=""
-[[ "${GH_TOKEN:-}" == hive-relay-placeholder ]] && _keep_gh_placeholder=1
 unset GH_TOKEN
 unset HIVE_GITHUB_TOKEN
-[[ -n "$_keep_gh_placeholder" ]] && export GH_TOKEN=hive-relay-placeholder
-unset _keep_gh_placeholder
 
 # Export agent identity so the gh wrapper can load per-agent restrictions.
 # AGENT_SESSION_NAME is set by the supervisor from the agent's .env file.
@@ -107,7 +97,7 @@ export HIVE_AGENT_ID="${AGENT_SESSION_NAME:-unknown}"
 # NOTE: HIVE_GITHUB_TOKEN (the shared full installation token) is deliberately
 # NOT in this list — agents authenticate with their per-agent SCOPED token via
 # the gh wrapper, never the full token (audit H3 follow-up).
-for var in HIVE_AGENT HIVE_AGENT_DISPLAY_NAME HIVE_PLAIN_TEXT_AGENT_FOOTER HIVE_ACMM_LEVEL HIVE_ID HIVE_SHA HIVE_ADVISORY_ISSUE; do
+for var in HIVE_AGENT HIVE_AGENT_DISPLAY_NAME HIVE_ACMM_LEVEL HIVE_ID HIVE_SHA HIVE_ADVISORY_ISSUE; do
   [[ -n "${!var:-}" ]] && export "$var"
 done
 
@@ -149,11 +139,6 @@ if [[ ${#DIRECT_CMD[@]} -gt 0 ]]; then
   CMD="${DIRECT_CMD[0]}"
   BACKEND="$(basename "$CMD")"
   FULL_CMD=("${DIRECT_CMD[@]}")
-elif [[ "$BACKEND" == "cline" ]]; then
-  CMD="${HIVE_CLINE_RUNNER:-crux}"
-  FULL_CMD=("$CMD" cline-turn --model "$MODEL")
-  if [[ -n "$REASONING_EFFORT" ]]; then FULL_CMD+=(--thinking "$REASONING_EFFORT"); fi
-  FULL_CMD+=("${EXTRA_ARGS[@]}")
 else
   CMD=$(backend_binary "$BACKEND")
   PERM_FLAG=$(backend_perm_flag "$BACKEND")
@@ -182,16 +167,6 @@ else
   if [[ "$BACKEND" == "codex" && -n "$REASONING_EFFORT" ]]; then
     FULL_CMD+=("-c" "model_reasoning_effort=\"${REASONING_EFFORT}\"")
   fi
-  # claude takes `--effort low|medium|high|xhigh|max` (hivecommons/hive#8377).
-  # A value outside that set is dropped rather than passed, like muse on the
-  # relay path, so a codex-only value never turns into a claude launch that
-  # fails to parse its flags. Unset leaves Claude Code at its own default.
-  if [[ "$BACKEND" == "claude" && -n "$REASONING_EFFORT" ]]; then
-    case "$REASONING_EFFORT" in
-      low|medium|high|xhigh|max) FULL_CMD+=("--effort" "$REASONING_EFFORT") ;;
-      *) echo "agent-launch: ignoring reasoning effort '${REASONING_EFFORT}' (claude accepts low|medium|high|xhigh|max)" >&2 ;;
-    esac
-  fi
   if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     FULL_CMD+=("${EXTRA_ARGS[@]}")
   fi
@@ -217,21 +192,6 @@ if [[ "$BACKEND" == "codex" ]]; then
   mkdir -p "$CODEX_HOME" 2>/dev/null || true
 fi
 
-# XDG data/state (#6238): when the manager hands this launch a per-agent HOME
-# (/data/home/agents/<agent>), every backend CLI's session transcripts, run
-# locks and caches under ~/.local/share and ~/.local/state must land in THAT
-# home, never in the shared /data/home/.local that used to be bridged into
-# every agent's home. The manager exports these already (agentEnvPairs); this
-# is the fallback for launches that reach this script with only HOME set, and
-# it mirrors the per-agent CODEX_HOME rule above. Never applied to the legacy
-# shared HOME (HIVE_SHARED_AGENT_HOME=1 layout), where the spec defaults under
-# /data/home remain the intended answer. XDG_CONFIG_HOME is left alone on
-# purpose: ~/.config is the shared credential/config bridge.
-if [[ -n "${HOME:-}" && "$HOME" != "/data/home" && -n "${HIVE_AGENT_ID:-}" ]]; then
-  export XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
-  export XDG_STATE_HOME="${XDG_STATE_HOME:-${HOME}/.local/state}"
-fi
-
 # Copilot CLI: use a fine-grained PAT via env var to bypass /login entirely.
 # The PAT file lives on the persistent /data volume, never in source control.
 if [[ "$BACKEND" == "copilot" ]]; then
@@ -240,24 +200,6 @@ if [[ "$BACKEND" == "copilot" ]]; then
     export COPILOT_GITHUB_TOKEN
     COPILOT_GITHUB_TOKEN="$(cat "$COPILOT_PAT_FILE")"
   fi
-fi
-
-# Hive's read relay trust bundle holds only the relay CA, and SSL_CERT_FILE and
-# friends replace a client's whole trust store: non-GitHub HTTPS (Artifactory,
-# PyPI) would fail as self-signed. Append this image's own roots (which carry
-# any corporate CA) and point the CA variables at the merged file (#24623).
-if [[ "${SSL_CERT_FILE:-}" == */.hive/github-read-ca.pem && -r "$SSL_CERT_FILE" ]]; then
-  for _roots in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
-    if [[ -r "$_roots" ]]; then
-      _merged="${SSL_CERT_FILE%.pem}-merged.pem"
-      if cat "$SSL_CERT_FILE" "$_roots" > "$_merged" 2>/dev/null; then
-        export SSL_CERT_FILE="$_merged" GIT_SSL_CAINFO="$_merged" REQUESTS_CA_BUNDLE="$_merged" \
-          CURL_CA_BUNDLE="$_merged" NODE_EXTRA_CA_CERTS="$_merged"
-      fi
-      break
-    fi
-  done
-  unset _roots _merged
 fi
 
 # SECURITY (#4045): the backend CLI re-exports live GitHub credentials into
@@ -298,8 +240,7 @@ scrub_tokens() {
 }
 
 # Capture stderr so silent failures (e.g. invalid model name) leave a diagnostic.
-STDERR_LOG_DIR="${HIVE_LAUNCH_STDERR_LOG_DIR:-/tmp}"
-STDERR_LOG="${STDERR_LOG_DIR}/.hive-launch-stderr-${HIVE_AGENT:-unknown}.log"
+STDERR_LOG="/tmp/.hive-launch-stderr-${HIVE_AGENT:-unknown}.log"
 "${FULL_CMD[@]}" 2> >(scrub_tokens | tee "$STDERR_LOG" >&2)
 EXIT_CODE=$?
 if [[ $EXIT_CODE -ne 0 ]]; then

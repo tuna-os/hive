@@ -66,8 +66,8 @@ func TestQuadrantColumnWiring(t *testing.T) {
 func TestQuadrantColumnCountConsistent(t *testing.T) {
 	html := dashScript(t)
 	for _, snippet := range []string{
-		"var TOTAL_COLUMNS = 14;",
-		"var TOTAL_COLUMNS_HEADER = 14;",
+		"var TOTAL_COLUMNS = 13;",
+		"var TOTAL_COLUMNS_HEADER = 13;",
 	} {
 		if !strings.Contains(html, snippet) {
 			t.Errorf("dashboardHTML is missing %q — adding the Quadrant column requires bumping both counts", snippet)
@@ -93,8 +93,8 @@ func TestQuadrantSortsReachable(t *testing.T) {
 // empty. The row shape changed, so a v3 cache must be rejected.
 func TestQuadrantCacheVersionBumped(t *testing.T) {
 	html := dashScript(t)
-	if !strings.Contains(html, "var HIVES_CACHE_VERSION = 7;") {
-		t.Error("HIVES_CACHE_VERSION was not bumped — a cached pre-explainer paint would render the per-axis explainers empty")
+	if !strings.Contains(html, "var HIVES_CACHE_VERSION = 6;") {
+		t.Error("HIVES_CACHE_VERSION was not bumped — a cached pre-restart-telemetry paint would render the Quadrant column empty")
 	}
 	// The fleet average must be cached WITH the rows, or a cached paint draws
 	// kites with no reference polygon and every row reads as an absolute.

@@ -33,7 +33,7 @@ func persistHub(t *testing.T, leasesPath string) *ContributeWSHub {
 		persistTaskLedgers: true,
 		taskLeasesFile:     leasesPath,
 		leases: map[string]*taskLease{
-			leaseKey("clanker-7", "task-5681"): {
+			"clanker-7": {
 				identity:  "clanker-7",
 				taskID:    "task-5681",
 				repo:      "hivecommons/hive",
@@ -93,9 +93,6 @@ func TestLeasePersist_FileIsOwnerOnly(t *testing.T) {
 	if len(records) != 1 || records[0].Identity != "clanker-7" || records[0].Gen != 3 {
 		t.Errorf("registry round-trip = %+v, want the single clanker-7 gen-3 lease", records)
 	}
-	if records[0].Stage != "" || strings.Contains(string(data), `"stage"`) {
-		t.Errorf("plain lease persisted a stage field: record=%+v json=%s", records[0], data)
-	}
 }
 
 // TestLeasePersist_ExpiredLeaseNeverWritten pins the skip-at-write half of the
@@ -104,7 +101,7 @@ func TestLeasePersist_FileIsOwnerOnly(t *testing.T) {
 func TestLeasePersist_ExpiredLeaseNeverWritten(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "task-leases.json")
 	h := persistHub(t, path)
-	h.leases[leaseKey("expired-1", "task-old")] = &taskLease{
+	h.leases["expired-1"] = &taskLease{
 		identity:  "expired-1",
 		taskID:    "task-old",
 		repo:      "hivecommons/hive",
@@ -112,7 +109,7 @@ func TestLeasePersist_ExpiredLeaseNeverWritten(t *testing.T) {
 		gen:       1,
 		expiresAt: time.Now().Add(-time.Minute),
 	}
-	h.leases[leaseKey("zero-expiry", "task-zero")] = &taskLease{
+	h.leases["zero-expiry"] = &taskLease{
 		identity: "zero-expiry",
 		taskID:   "task-zero",
 		gen:      2,
@@ -204,11 +201,10 @@ func TestLeasePersist_SaveThenLoadRestoresLease(t *testing.T) {
 		persistTaskLedgers: true,
 		taskLeasesFile:     path,
 	}
-
 	h2.loadLeases()
 
 	h2.leaseMu.Lock()
-	lease := h2.leaseForLocked("clanker-7", "task-5681")
+	lease := h2.leases["clanker-7"]
 	h2.leaseMu.Unlock()
 	if lease == nil {
 		t.Fatal("lease did not survive the save/load round trip")
@@ -221,183 +217,5 @@ func TestLeasePersist_SaveThenLoadRestoresLease(t *testing.T) {
 	}
 	if got := h2.taskGen.Load(); got < 3 {
 		t.Errorf("taskGen = %d after restore, want >= 3 so new assignments cannot alias restored gens", got)
-	}
-}
-
-func TestLeasePersist_StageSurvivesSaveLoad(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "task-leases.json")
-	now := time.Now()
-	h := &ContributeWSHub{
-		logger:             covBLogger(),
-		persistTaskLedgers: true,
-		taskLeasesFile:     path,
-	}
-	if err := h.recordLeaseForKeyStage("clanker-stage", "task-stage", "hivecommons/hive", 8297,
-		"hivecommons/hive#8297", "C4", StageSpec, 8, now); err != nil {
-		t.Fatalf("record staged lease: %v", err)
-	}
-	h.leaseMu.Lock()
-	if l := h.leaseForLocked("clanker-stage", "task-stage"); l != nil {
-		l.mcpTokenID = "lease-token-1"
-		l.mcpTokenHash = "hash-1"
-		l.mcpTokenStage = StageSpec
-	}
-	if err := h.saveLeasesLocked(); err != nil {
-		t.Fatalf("persist staged MCP token claim: %v", err)
-	}
-	h.leaseMu.Unlock()
-
-	h2 := &ContributeWSHub{
-		logger:             covBLogger(),
-		persistTaskLedgers: true,
-		taskLeasesFile:     path,
-	}
-	h2.loadLeases()
-
-	got := h2.lookupLease("clanker-stage", "task-stage", "hivecommons/hive", 8297, 8, now)
-	if got == nil {
-		t.Fatal("staged lease did not load")
-	}
-	if got.stage != StageSpec {
-		t.Fatalf("loaded stage = %q, want %q", got.stage, StageSpec)
-	}
-	if got.mcpTokenID != "lease-token-1" || got.mcpTokenHash != "hash-1" || got.mcpTokenStage != StageSpec {
-		t.Fatalf("loaded MCP token claim = id=%q hash=%q stage=%q", got.mcpTokenID, got.mcpTokenHash, got.mcpTokenStage)
-	}
-}
-
-func TestLeasePersist_AdvanceFailureRestoresMemory(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "task-leases.json")
-	now := time.Now()
-	h := &ContributeWSHub{
-		logger:             covBLogger(),
-		persistTaskLedgers: true,
-		taskLeasesFile:     path,
-	}
-	if err := h.recordLeaseForKeyStage("clanker-stage", "task-stage", "hivecommons/hive", 8297,
-		"hivecommons/hive#8297", "C4", StageSpec, 8, now); err != nil {
-		t.Fatalf("record staged lease: %v", err)
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatalf("remove registry before injecting rename failure: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Join(path, "occupied"), 0o755); err != nil {
-		t.Fatalf("occupy registry path: %v", err)
-	}
-
-	if _, err := h.advanceLeaseStage("clanker-stage", "task-stage", StagePlan, now.Add(time.Minute)); err == nil {
-		t.Fatal("advance reported success despite persist failure")
-	}
-	h.leaseMu.Lock()
-	live := h.leaseForLocked("clanker-stage", "task-stage")
-	h.leaseMu.Unlock()
-	if live == nil {
-		t.Fatal("failed advance removed the live lease")
-	}
-	if live.stage != StageSpec || live.gen != 8 {
-		t.Fatalf("failed advance left live lease mutated: stage=%q gen=%d", live.stage, live.gen)
-	}
-}
-
-// readOnlyLeaseDir returns a lease-registry path inside a directory the test
-// cannot create files in (0500), so os.CreateTemp fails and every save is a
-// write failure. The mode is restored on cleanup so t.TempDir can remove it.
-// Root ignores directory modes, so the caller is skipped under uid 0.
-func readOnlyLeaseDir(t *testing.T) string {
-	t.Helper()
-	if os.Geteuid() == 0 {
-		t.Skip("directory modes do not stop root; cannot inject a write failure")
-	}
-	dir := filepath.Join(t.TempDir(), "ws-state")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("building leases directory: %v", err)
-	}
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatalf("making leases directory read-only: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	return filepath.Join(dir, "task-leases.json")
-}
-
-// TestLeasePersist_WriteFailureRefusesGrant pins #8287: a lease that did not
-// reach disk is not a lease. saveLeasesLocked used to log every failure and
-// return nothing, so recordLeaseForKey reported success for a grant that would
-// be gone on the next restart. Now the save's error propagates, the grant is
-// withdrawn from the live registry, and lookupLease finds nothing for the
-// identity — the same answer a restarted hub would have given.
-func TestLeasePersist_WriteFailureRefusesGrant(t *testing.T) {
-	path := readOnlyLeaseDir(t)
-	now := time.Now()
-	h := &ContributeWSHub{
-		logger:             covBLogger(),
-		persistTaskLedgers: true,
-		taskLeasesFile:     path,
-	}
-
-	err := h.recordLeaseForKey("clanker-8287", "task-8287", "hivecommons/hive", 8287,
-		"hivecommons/hive#8287", "C4", 5, now)
-	if err == nil {
-		t.Fatal("#8287: recordLeaseForKey reported success for a lease that never reached disk")
-	}
-	if got := h.lookupLease("clanker-8287", "task-8287", "hivecommons/hive", 8287, 5, now); got != nil {
-		t.Errorf("#8287: refused grant is still re-adoptable from the live registry: %+v", got)
-	}
-	h.leaseMu.Lock()
-	live := h.leaseForLocked("clanker-8287", "task-8287")
-	h.leaseMu.Unlock()
-	if live != nil {
-		t.Errorf("#8287: refused grant left in the live registry: %+v", live)
-	}
-	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
-		t.Errorf("registry written despite the read-only directory (stat err=%v)", statErr)
-	}
-	if temps := listStaleTemps(t, path); len(temps) != 0 {
-		t.Errorf("failed save left stale temp files beside the registry: %v", temps)
-	}
-
-	// The error is the save's own, not something recordLeaseForKey invented: a
-	// direct save into the same directory fails the same way.
-	h.leaseMu.Lock()
-	saveErr := h.saveLeasesLocked()
-	h.leaseMu.Unlock()
-	if saveErr == nil {
-		t.Error("#8287: saveLeasesLocked returned nil for a write into a read-only directory")
-	}
-}
-
-// TestLeasePersist_WriteFailureKeepsPreviousLease pins the re-record half of
-// the withdrawal: when re-recording a task the identity already holds fails to
-// persist, the task's PREVIOUS (persisted) lease is put back rather than the
-// task being dropped, so the live registry keeps describing what is on disk.
-func TestLeasePersist_WriteFailureKeepsPreviousLease(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("directory modes do not stop root; cannot inject a write failure")
-	}
-	dir := filepath.Join(t.TempDir(), "ws-state")
-	path := filepath.Join(dir, "task-leases.json")
-	now := time.Now()
-	h := &ContributeWSHub{
-		logger:             covBLogger(),
-		persistTaskLedgers: true,
-		taskLeasesFile:     path,
-	}
-	if err := h.recordLease("clanker-7", "task-5681", "hivecommons/hive", 5681, "C4", 3, now); err != nil {
-		t.Fatalf("persisting the first lease: %v", err)
-	}
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatalf("making leases directory read-only: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-
-	if err := h.recordLease("clanker-7", "task-5681", "hivecommons/hive", 5681, "C4", 9, now); err == nil {
-		t.Fatal("#8287: re-record reported success for a lease that never reached disk")
-	}
-	got := h.lookupLease("clanker-7", "task-5681", "hivecommons/hive", 5681, 3, now)
-	if got == nil || got.gen != 3 {
-		t.Fatalf("#8287: the persisted gen-3 lease was not restored after the failed re-record: %+v", got)
-	}
-	if h.lookupLease("clanker-7", "task-5681", "hivecommons/hive", 5681, 9, now) != nil {
-		t.Error("#8287: the unpersisted gen-9 lease is re-adoptable from the live registry")
 	}
 }

@@ -2,9 +2,6 @@ package tui
 
 import (
 	"bytes"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -12,9 +9,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/exp/teatest"
-
-	"github.com/hivecommons/hive/pkg/tui/client"
-	"github.com/hivecommons/hive/pkg/tui/panes"
 )
 
 // finalWait bounds every WaitFinished. Generous enough that a loaded CI runner
@@ -49,98 +43,12 @@ func TestAppQuitsOnCtrlC(t *testing.T) {
 	tm.WaitFinished(t, teatest.WithFinalTimeout(finalWait))
 }
 
-func requireQuitCmd(t *testing.T, cmd tea.Cmd) {
-	t.Helper()
-	if cmd == nil {
-		t.Fatal("command is nil, want tea.Quit")
-	}
-	msg := cmd()
-	if _, ok := msg.(tea.QuitMsg); !ok {
-		t.Fatalf("command returned %T, want tea.QuitMsg", msg)
-	}
-}
-
-func TestHivesOnlyEscAndCtrlCQuit(t *testing.T) {
-	_, escCmd := newHivesOnlyModel().Update(tea.KeyMsg{Type: tea.KeyEsc})
-	requireQuitCmd(t, escCmd)
-
-	nilOverlay := newHivesOnlyModel()
-	nilOverlay.hives = nil
-	_, nilOverlayEscCmd := nilOverlay.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	requireQuitCmd(t, nilOverlayEscCmd)
-
-	_, ctrlCCmd := newHivesOnlyModel().Update(tea.KeyMsg{Type: tea.KeyCtrlC})
-	requireQuitCmd(t, ctrlCCmd)
-}
-
-func TestHivesOnlyViewNeverBlank(t *testing.T) {
-	sized := func(m model) model {
-		m.width, m.height = 100, 30
-		return m
-	}
-
-	afterEsc := sized(newHivesOnlyModel())
-	next, _ := afterEsc.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	afterEsc = next.(model)
-
-	afterShiftH := sized(newHivesOnlyModel())
-	afterShiftH.hives = nil
-	next, _ = afterShiftH.Update(hivesKey)
-	afterShiftH = next.(model)
-
-	tooSmall := newHivesOnlyModel()
-	tooSmall.width, tooSmall.height = minWidth-1, minHeight
-
-	for name, m := range map[string]model{
-		"initial":      sized(newHivesOnlyModel()),
-		"after esc":    afterEsc,
-		"after H":      afterShiftH,
-		"too small":    tooSmall,
-		"closed guard": func() model { m := sized(newHivesOnlyModel()); m.hives = nil; return m }(),
-	} {
-		if got := m.View(); got == "" {
-			t.Fatalf("%s hives-only View() is blank", name)
-		}
-	}
-}
-
-func TestOperatorEscHivesOverlayBehaviorUnchanged(t *testing.T) {
-	m := newModel()
-	m.width, m.height = 100, 30
-
-	next, cmd := m.Update(hivesKey)
-	if cmd == nil {
-		t.Fatal("H did not start loading the Hives overlay")
-	}
-	opened := next.(model)
-	if opened.hives == nil {
-		t.Fatal("H did not open the Hives overlay")
-	}
-
-	next, cmd = opened.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if cmd != nil {
-		t.Fatal("Esc with the operator Hives overlay open returned a command; it must not quit")
-	}
-	if got := next.(model); got.hives != nil {
-		t.Fatal("Esc with the operator Hives overlay open did not close it")
-	}
-
-	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if cmd != nil {
-		t.Fatal("Esc with no operator overlay returned a command; it must be a no-op")
-	}
-	if got := next.(model); got.hives != nil || got.focus != m.focus || got.helpVisible {
-		t.Fatalf("Esc with no operator overlay changed state: hives=%v focus=%d help=%v",
-			got.hives, got.focus, got.helpVisible)
-	}
-}
-
 // TestAppRendersGrid pins what a sized frame draws since T3: all four pane
 // titles, on screen at once. Asserting on the titles rather than a golden
 // file keeps this test stable across layout refinement — the full frame's
 // exact bytes are pinned separately by the golden test in pkg/tui/panes.
 func TestAppRendersGrid(t *testing.T) {
-	tm := teatest.NewTestModel(t, newModel(), teatest.WithInitialTermSize(comfortableWidth, comfortableHeight))
+	tm := teatest.NewTestModel(t, newModel(), teatest.WithInitialTermSize(80, 24))
 
 	teatest.WaitFor(t, tm.Output(), func(b []byte) bool {
 		for _, title := range paneTitles {
@@ -248,7 +156,7 @@ func TestViewBeforeSizeMsg(t *testing.T) {
 // rendered line overflows the width — the remainder-absorbing split, off by
 // one, would do both.
 func TestViewFillsTerminalExactly(t *testing.T) {
-	const w, h = comfortableWidth, comfortableHeight
+	const w, h = 80, 24
 	m, _ := newModel().Update(tea.WindowSizeMsg{Width: w, Height: h})
 
 	view := m.(model).View()
@@ -265,31 +173,6 @@ func TestViewFillsTerminalExactly(t *testing.T) {
 		if !strings.Contains(view, want) {
 			t.Fatalf("sized View() missing %q", want)
 		}
-	}
-}
-
-func TestZoomToggleAndRestore(t *testing.T) {
-	sized, _ := newModel().Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	m := sized.(model)
-	if m.zoomed {
-		t.Fatal("zoom starts enabled")
-	}
-	zoomed, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("z")})
-	z := zoomed.(model)
-	if !z.zoomed {
-		t.Fatal("z did not enable zoom")
-	}
-	if view := z.View(); !strings.Contains(view, "AGENTS") || strings.Contains(view, "GOVERNOR") {
-		t.Fatalf("zoomed frame should show only the focused pane:\n%s", view)
-	}
-	restored, _ := z.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	r := restored.(model)
-	if r.zoomed {
-		t.Fatal("esc did not restore the grid")
-	}
-	toggled, _ := r.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if !toggled.(model).zoomed {
-		t.Fatal("enter did not toggle zoom")
 	}
 }
 
@@ -315,7 +198,7 @@ func TestRunOverPipes(t *testing.T) {
 	var out bytes.Buffer
 
 	done := make(chan error, 1)
-	go func() { done <- run(bytes.NewReader([]byte("q")), &out, runOptions{}) }()
+	go func() { done <- run(bytes.NewReader([]byte("q")), &out) }()
 
 	select {
 	case err := <-done:
@@ -502,256 +385,13 @@ func TestFooterAdvertisesHelp(t *testing.T) {
 	}
 }
 
-func TestFooterAdvertisesZoom(t *testing.T) {
-	if !strings.Contains(footerText, "z zoom") {
-		t.Errorf("footerText = %q, want it to advertise z zoom", footerText)
-	}
-	if !strings.Contains(panes.Help(), "z / enter") {
-		t.Error("help does not advertise the zoom binding")
-	}
-}
-
 func TestFooterAdvertisesAttach(t *testing.T) {
-	if !strings.Contains(footerText, "a act") {
-		t.Errorf("footerText = %q, want it to advertise the a action", footerText)
+	if !strings.Contains(footerText, "a attach") {
+		t.Errorf("footerText = %q, want it to advertise the attach binding", footerText)
 	}
 	m := newModel()
 	m.width, m.height = 100, 30
-	if !strings.Contains(m.View(), "a act") {
-		t.Error("the rendered frame does not advertise a act")
-	}
-}
-
-func TestRunsFocusAndApproveSelectedHumanRun(t *testing.T) {
-	var paths []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		paths = append(paths, r.Method+" "+r.URL.EscapedPath())
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api/role":
-			_, _ = io.WriteString(w, `{"role":"owner"}`)
-		case "/api/runs/hivecommons/hive#8309":
-			_, _ = io.WriteString(w, `{"key":"hivecommons/hive#8309","waiting_on":"human","plan_epic_id":"epic-8309"}`)
-		case "/api/plan/epic-8309/approve":
-			_, _ = io.WriteString(w, `{"ok":true,"status":"approved"}`)
-		case "/api/agents", "/api/status", "/api/config/governor", "/api/hive-id", "/api/tokens", "/api/cost", "/api/audit", "/api/runs":
-			_, _ = io.WriteString(w, `[]`)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer server.Close()
-	pinDashboard(t, server.URL)
-
-	m := newModel()
-	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
-	m = next.(model)
-	if m.focus != paneRunsIndex {
-		t.Fatalf("r focus = %d, want runs pane %d", m.focus, paneRunsIndex)
-	}
-	next, _ = m.Update(panes.RunsMsg{Runs: []client.Run{{Key: "hivecommons/hive#8309", WaitingOn: client.RunWaitingOnHuman, PlanEpicID: "epic-8309"}}})
-	m = next.(model)
-
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
-	m = next.(model)
-	if cmd == nil {
-		t.Fatal("a on a human-waiting run returned no command")
-	}
-	msg := cmd()
-	action, ok := msg.(runActionMsg)
-	if !ok || action.err != nil || !action.approve {
-		t.Fatalf("approve command returned %#v", msg)
-	}
-	next, refresh := m.Update(action)
-	m = next.(model)
-	if !strings.Contains(m.footerStatus, "approved") {
-		t.Fatalf("footer after approve = %q, want approved", m.footerStatus)
-	}
-	if refresh == nil {
-		t.Fatal("successful approve did not trigger a refresh")
-	}
-	want := []string{"GET /api/role", "GET /api/runs/hivecommons%2Fhive%238309", "POST /api/plan/epic-8309/approve"}
-	if strings.Join(paths, ",") != strings.Join(want, ",") {
-		t.Fatalf("paths = %v, want %v", paths, want)
-	}
-}
-
-func TestRunsApproveNoOpsWhenSelectedRunIsNotHuman(t *testing.T) {
-	m := newModel()
-	m.focus = paneRunsIndex
-	next, _ := m.Update(panes.RunsMsg{Runs: []client.Run{{Key: "hivecommons/hive#8299", WaitingOn: client.RunWaitingOnAgent}}})
-	m = next.(model)
-
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
-	m = next.(model)
-	if cmd != nil {
-		t.Fatal("a on a non-human run returned a command; it must be a local no-op")
-	}
-	if !strings.Contains(m.footerStatus, "not human review") {
-		t.Fatalf("footer = %q, want non-human explanation", m.footerStatus)
-	}
-}
-
-func TestRunsRejectUsesRejectRoute(t *testing.T) {
-	var gotPath string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.Method + " " + r.URL.EscapedPath()
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api/role":
-			_, _ = io.WriteString(w, `{"role":"owner"}`)
-		case "/api/runs/hivecommons/hive#8309":
-			_, _ = io.WriteString(w, `{"key":"hivecommons/hive#8309","waiting_on":"human","plan_epic_id":"epic-8309"}`)
-		case "/api/plan/epic-8309/reject":
-			_, _ = io.WriteString(w, `{"ok":true,"status":"draft"}`)
-		default:
-			_, _ = io.WriteString(w, `[]`)
-		}
-	}))
-	defer server.Close()
-	pinDashboard(t, server.URL)
-
-	m := newModel()
-	m.focus = paneRunsIndex
-	next, _ := m.Update(panes.RunsMsg{Runs: []client.Run{{Key: "hivecommons/hive#8309", WaitingOn: client.RunWaitingOnHuman}}})
-	m = next.(model)
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
-	msg := cmd()
-	action, ok := msg.(runActionMsg)
-	if !ok || action.err != nil || action.approve {
-		t.Fatalf("reject command returned %#v", msg)
-	}
-	if gotPath != "POST /api/plan/epic-8309/reject" {
-		t.Fatalf("last path = %q, want reject route", gotPath)
-	}
-}
-
-// ── Contributors overlay (hivecommons/hive#23382) ────────────────────────────
-
-func contributorsDashboard(t *testing.T, status int, body string) {
-	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/contributors" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = io.WriteString(w, body)
-	}))
-	t.Cleanup(server.Close)
-	pinDashboard(t, server.URL)
-}
-
-// openContributors presses C on a sized model and settles the fetch it issues.
-func openContributors(t *testing.T) model {
-	t.Helper()
-	m := newModel()
-	m.width, m.height = 120, 30
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("C")})
-	m = next.(model)
-	if !m.contributorsVisible {
-		t.Fatal("C did not open the Contributors overlay")
-	}
-	if cmd == nil {
-		t.Fatal("opening the overlay issued no roster read")
-	}
-	next, _ = m.Update(cmd())
-	return next.(model)
-}
-
-func TestContributorsOverlayDistinguishesEmptyFromFailedRead(t *testing.T) {
-	t.Run("empty roster", func(t *testing.T) {
-		contributorsDashboard(t, http.StatusOK, `{"contributors":[]}`)
-		view := openContributors(t).View()
-		if !strings.Contains(view, "no contributors registered") {
-			t.Errorf("empty roster not reported as empty:\n%s", view)
-		}
-		if strings.Contains(view, "failed") {
-			t.Errorf("empty roster reported as a failure:\n%s", view)
-		}
-	})
-	t.Run("failed read", func(t *testing.T) {
-		contributorsDashboard(t, http.StatusBadGateway, `upstream down`)
-		view := openContributors(t).View()
-		if !strings.Contains(view, "contributors read failed") {
-			t.Errorf("failed read not reported:\n%s", view)
-		}
-		if strings.Contains(view, "no contributors registered") {
-			t.Errorf("failed read drawn as an empty roster:\n%s", view)
-		}
-	})
-}
-
-func TestContributorsOverlayKeepsSameNameEntriesDistinct(t *testing.T) {
-	contributorsDashboard(t, http.StatusOK, `{"contributors":[
-	  {"contributor_id":"c-laptop","github_username":"octo","active":true},
-	  {"contributor_id":"c-server","github_username":"octo","online":true}]}`)
-	m := openContributors(t)
-	view := m.View()
-	for _, want := range []string{"c-laptop", "c-server", "connected", "online"} {
-		if !strings.Contains(view, want) {
-			t.Errorf("overlay missing %q:\n%s", want, view)
-		}
-	}
-
-	// j moves the overlay's cursor, not the grid's focus.
-	focus := m.focus
-	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
-	m = next.(model)
-	if sel, _ := m.contributors.Selected(); sel.ID != "c-server" {
-		t.Errorf("after j selected %q, want c-server", sel.ID)
-	}
-	if m.focus != focus {
-		t.Error("a key in the overlay reached the grid")
-	}
-}
-
-func TestContributorsOverlayRefreshAndClose(t *testing.T) {
-	contributorsDashboard(t, http.StatusOK, `{"contributors":[{"contributor_id":"c-1","github_username":"alice"}]}`)
-	m := openContributors(t)
-
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
-	m = next.(model)
-	if cmd == nil {
-		t.Fatal("r issued no roster read")
-	}
-	if !strings.Contains(m.View(), "refreshing") {
-		t.Error("refresh in flight is not shown")
-	}
-	if msg, ok := cmd().(panes.ContributorsMsg); !ok || msg.Err != nil || len(msg.Contributors) != 1 {
-		t.Fatalf("refresh produced %#v", msg)
-	}
-
-	// While open, the activity poll refreshes the roster too.
-	found := false
-	for _, msg := range drain(m.pollActivity()) {
-		if _, ok := msg.(panes.ContributorsMsg); ok {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("the activity poll does not refresh an open roster")
-	}
-
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	m = next.(model)
-	if m.contributorsVisible {
-		t.Fatal("esc did not close the overlay")
-	}
-	for _, msg := range drain(m.pollActivity()) {
-		if _, ok := msg.(panes.ContributorsMsg); ok {
-			t.Error("the roster is still polled with the overlay closed")
-		}
-	}
-}
-
-func TestRunsFetchErrorReachesPane(t *testing.T) {
-	m := newModel()
-	next, _ := m.Update(fetchErrMsg{source: "runs", err: &client.APIError{StatusCode: http.StatusNotFound, Method: "GET", Path: "/api/runs", Body: "secret"}})
-	m = next.(model)
-	view := m.panes[paneRunsIndex].View(80, 6)
-	if !strings.Contains(view, "HTTP 404 Not Found") || strings.Contains(view, "secret") || strings.Contains(view, "waiting for data") {
-		t.Fatalf("runs pane did not show the failed read:\n%s", view)
+	if !strings.Contains(m.View(), "a attach") {
+		t.Error("the rendered frame does not advertise a attach")
 	}
 }

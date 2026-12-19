@@ -23,14 +23,13 @@ func TestIsUpwardPromotion(t *testing.T) {
 		{LayerOrg, LayerProject, false},
 		{LayerProject, LayerPersonal, false},
 		{LayerProject, LayerProject, false},
-		{LayerProject, "unknown", false},
 	}
 
 	for _, tt := range tests {
 		t.Run(string(tt.from)+"→"+string(tt.to), func(t *testing.T) {
-			got := IsUpwardPromotion(tt.from, tt.to)
+			got := isUpwardPromotion(tt.from, tt.to)
 			if got != tt.want {
-				t.Errorf("IsUpwardPromotion(%s, %s) = %v, want %v", tt.from, tt.to, got, tt.want)
+				t.Errorf("isUpwardPromotion(%s, %s) = %v, want %v", tt.from, tt.to, got, tt.want)
 			}
 		})
 	}
@@ -132,8 +131,6 @@ func TestAutoPromoteCandidates(t *testing.T) {
 				{Slug: "high-conf", Confidence: 0.95, Status: "verified"},
 				{Slug: "low-conf", Confidence: 0.5, Status: "verified"},
 				{Slug: "high-but-draft", Confidence: 0.95, Status: "draft"},
-				// Drained CLI memory never auto-promotes, however it scores (#17058).
-				{Slug: "auto-memory", Confidence: 0.99, Status: "verified", Tags: []string{"agent:scanner", " CLI-Memory "}},
 			},
 		}
 		w.Header().Set("Content-Type", "application/json")

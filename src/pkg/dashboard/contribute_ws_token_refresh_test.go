@@ -131,7 +131,7 @@ func TestTokenRefreshDue(t *testing.T) {
 
 // TestSendTokenRefreshShape verifies that a token_refresh emitted for an active
 // task carries github_token + token_expires_at with the exact field names the
-// relay's token_refresh handler consumes (bin/contributor-relay.js), and that
+// relay's token_refresh handler consumes (bin/contributor-relay.sh), and that
 // the mint timestamp is advanced so the next refresh is scheduled correctly.
 func TestSendTokenRefreshShape(t *testing.T) {
 	hub := &ContributeWSHub{logger: slog.Default()}
@@ -263,11 +263,10 @@ func TestResumeTaskTokenReArmsRefresh(t *testing.T) {
 	// State exactly as task_progress leaves it on a reconnect resume: currentTask
 	// rebuilt, tokenMintedAt zeroed by the disconnect defer.
 	conn := &ContributorConnection{
-		ws:             serverConn,
-		profile:        &ContributorProfile{TrustTier: "contributor", GitHubUsername: "resume-user"},
-		currentTask:    &WSTaskAssign{TaskID: "t-resume", Repo: "o/r", Number: 7},
-		currentTaskGen: 1,
-		tokenMintedAt:  time.Time{},
+		ws:            serverConn,
+		profile:       &ContributorProfile{TrustTier: "contributor", GitHubUsername: "resume-user"},
+		currentTask:   &WSTaskAssign{TaskID: "t-resume", Repo: "o/r", Number: 7},
+		tokenMintedAt: time.Time{},
 	}
 
 	// Precondition: with a zero mint time, refresh is NOT due — the bug's steady

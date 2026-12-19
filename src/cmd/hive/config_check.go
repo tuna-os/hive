@@ -6,9 +6,7 @@ import (
 	"io"
 	"os"
 	"sort"
-	"strings"
 
-	"github.com/hivecommons/crux/forgejwt"
 	"github.com/hivecommons/hive/pkg/config"
 )
 
@@ -52,36 +50,6 @@ func runConfigCheck(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "config INVALID: %s\n%v\n", *configPath, err)
 		return configCheckExitCode
-	}
-
-	// The loader boots a degraded config rather than crash-looping, so a
-	// dropped base-config launch_cmd loads "successfully"; but this command
-	// answers whether the config boots as written, and it does not.
-	if len(cfg.LaunchCmdDegradations) > 0 {
-		fmt.Fprintf(stderr, "config INVALID: %s\nlaunch_cmd contradicts backend; the hive would boot without it:\n", *configPath)
-		for _, d := range cfg.LaunchCmdDegradations {
-			fmt.Fprintf(stderr, "  %s: backend %q, launch_cmd %q dropped: %s\n", d.Agent, d.Backend, d.LaunchCmd, d.Error)
-		}
-		return configCheckExitCode
-	}
-
-	// Load checks only that forgejo.integration.key_file is an absolute path,
-	// because the signer reads the file at each mint. This command answers
-	// whether the hive can clone and push as configured, so it runs the
-	// mint's key checks now (hivecommons/hive#19919).
-	if in := cfg.Forgejo.Integration; in != nil {
-		if err := forgejwt.CheckKeyFile(strings.TrimSpace(in.KeyFile)); err != nil {
-			fmt.Fprintf(stderr, "config INVALID: %s\nforgejo.integration.key_file: %v\n", *configPath, err)
-			return configCheckExitCode
-		}
-		// The served key list leaves out a previous key it cannot read, so
-		// a token signed with it fails during the rotation; say so here.
-		for i, p := range in.PreviousKeyPaths() {
-			if err := forgejwt.CheckKeyFile(p); err != nil {
-				fmt.Fprintf(stderr, "config INVALID: %s\nforgejo.integration.previous_key_files[%d]: %v\n", *configPath, i, err)
-				return configCheckExitCode
-			}
-		}
 	}
 
 	names := make([]string, 0, len(cfg.Agents))

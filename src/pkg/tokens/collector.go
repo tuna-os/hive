@@ -31,17 +31,6 @@ type SessionEntry struct {
 	// (bare-mode) agents set this so the translator-written usage records
 	// attribute cleanly. Normal Claude/Copilot session files omit it.
 	Agent string `json:"agent,omitempty"`
-	// Backend pins collector-generated session files (for example MITM
-	// Copilot live capture) to their producing backend.
-	Backend string `json:"backend,omitempty"`
-	// Coalesced carries UsageEvent coalescing metadata when the inference sink
-	// rewrites a bounded per-request timeline.
-	Coalesced int `json:"coalesced,omitempty"`
-	// RequestID is the upstream/request identity when the source format carries
-	// one. Transcript session files usually do not, so it is normally empty; a
-	// wire ledger row can join to a transcript event when it is present
-	// (ADR-0027 section 2).
-	RequestID string `json:"request_id,omitempty"`
 }
 
 // UsageEvent is one timestamped slice of token usage inside a session — the
@@ -66,14 +55,6 @@ type UsageEvent struct {
 	Output      int64 `json:"output"`
 	CacheRead   int64 `json:"cache_read"`
 	CacheCreate int64 `json:"cache_create"`
-	// RequestID is the request identity when the source carries one. It is
-	// empty for ordinary CLI transcripts, which is why the wire/transcript join
-	// in ADR-0027 is best effort.
-	RequestID string `json:"request_id,omitempty"`
-	// MeasureSource names who measured this event (wire/transcript/reconciled).
-	// Empty for pre-P2 inputs and omitted from JSON, so a transcript-only scan
-	// serialises exactly as before.
-	MeasureSource string `json:"measure_source,omitempty"`
 }
 
 // Total is the sum of the four token counts, matching how SessionSummary
@@ -92,17 +73,6 @@ type SessionSummary struct {
 	CacheCreate  int64  `json:"cache_create"`
 	TotalTokens  int64  `json:"total_tokens"`
 	Messages     int    `json:"messages"`
-	// MeasureSource names who measured this session (wire/transcript/
-	// reconciled). Empty on the pre-P2 path and omitted from JSON, which keeps a
-	// transcript-only aggregate byte-identical.
-	MeasureSource string `json:"measure_source,omitempty"`
-	// BillingBasis is what the money means (cash/avoided/unknown). P2 never
-	// claims better than unknown; it is omitted unless the session came from
-	// the wire.
-	BillingBasis string `json:"billing_basis,omitempty"`
-	// PriceCatalogPin is the catalog commit/table date the row was priced
-	// against (#21082), when the source recorded one.
-	PriceCatalogPin string `json:"price_catalog_pin,omitempty"`
 	// FirstActive / LastActive bracket the session in time: the earliest and
 	// latest event timestamps seen while parsing, as unix-milliseconds stamps
 	// (0 when the scanner could not determine them).
@@ -115,10 +85,9 @@ type SessionSummary struct {
 	// provenance and must be treated as NOT time-resolved.
 	Backend string `json:"backend,omitempty"`
 
-	// Usage is the time-ordered per-message/per-request usage timeline,
-	// populated only by scanners/sinks that can observe the grain (Claude
-	// sessions and MITM-captured Copilot completions). It is ADDITIVE: the
-	// summed fields above remain the
+	// Usage is the time-ordered per-message usage timeline, populated only by
+	// scanners that can observe the grain (currently Claude — see
+	// BackendClaude). It is ADDITIVE: the summed fields above remain the
 	// authoritative session totals and are unchanged by its presence. When
 	// non-empty its token sums equal the summed fields exactly, so a consumer
 	// may use either but must never add both.
@@ -133,21 +102,6 @@ type SessionSummary struct {
 	// hidden because a silently-degraded timeline would make an interval join
 	// look more precise than it is.
 	UsageCoalesced int `json:"usage_coalesced,omitempty"`
-
-	// Subagent is set when this session IS a subagent transcript, naming the
-	// subagent and the session that spawned it. Nil for a normal session and
-	// for a transcript whose format carries no reliable subagent identity.
-	// Additive only: this session's token fields are unchanged.
-	Subagent *SubagentAttribution `json:"subagent,omitempty"`
-
-	// Subagents holds one token and cost row per subagent whose usage belongs
-	// to this session: linked subagent transcripts plus subagent records
-	// inlined in this transcript. It is ADDITIVE attribution, never a second
-	// total — the tokens are already in this session's summed fields or in the
-	// linked subagent session's fields. A consumer must never add these rows to
-	// TotalTokens. Empty for a session with no attributable subagents, so such
-	// a session serialises exactly as it did before this field existed.
-	Subagents []SubagentUsage `json:"subagents,omitempty"`
 }
 
 // stripUsageTimelines returns a shallow copy of agg whose sessions carry no
@@ -168,8 +122,7 @@ type SessionSummary struct {
 // complete as it was before the timeline existed. A restored session therefore
 // has Backend set but Usage empty, which the repo-cost join treats as
 // not-time-resolved and reports under backend_unsupported rather than
-// silently dropping or misattributing its tokens unless its source can
-// rebuild the timeline again (as live Copilot capture does).
+// silently dropping or misattributing its tokens.
 func stripUsageTimelines(agg *AggregateSummary) *AggregateSummary {
 	if agg == nil {
 		return nil
@@ -203,10 +156,6 @@ type AgentModelBucket struct {
 	CacheCreate int64 `json:"cache_create"`
 	Messages    int   `json:"messages"`
 	Sessions    int   `json:"sessions"`
-	// MeasureSource names who measured the rows in this bucket. It is empty on
-	// the pre-P2 path (omitted from JSON) and "mixed" when the bucket spans
-	// more than one source.
-	MeasureSource string `json:"measure_source,omitempty"`
 }
 
 type AggregateSummary struct {
@@ -222,21 +171,6 @@ type AggregateSummary struct {
 	ByModelDetail    map[string]*AgentModelBucket `json:"by_model_detail"`
 	Sessions         []SessionSummary             `json:"sessions"`
 	SessionCount     int                          `json:"session_count"`
-	// MeasureSource names the winning source of the total: wire, transcript,
-	// reconciled, or mixed when the total spans more than one source. All P2
-	// provenance fields are empty on the pre-P2 (transcript-only or ledger-off)
-	// path and omitted from JSON, so existing totals are byte-identical.
-	MeasureSource string `json:"measure_source,omitempty"`
-	// MeasureSources is the set of sources a mixed total spans, ascending.
-	MeasureSources []string `json:"measure_sources,omitempty"`
-	// Mixed marks a total that sums rows measured by more than one source, so
-	// the dashboard can show a mixed chip instead of a single-source claim.
-	Mixed bool `json:"measure_mixed,omitempty"`
-	// ByMeasureSource is the per-source token split behind a mixed total.
-	ByMeasureSource map[string]int64 `json:"by_measure_source,omitempty"`
-	// BillingBasis is unknown in P2: the proxy cannot observe whether a
-	// request was metered or subscription-covered.
-	BillingBasis string `json:"billing_basis,omitempty"`
 }
 
 // Diagnostics is the collector's non-secret explanation channel for consumers
@@ -247,9 +181,6 @@ type Diagnostics struct {
 	LastClaudeScanError  string `json:"last_claude_scan_error,omitempty"`
 	LastCopilotScanError string `json:"last_copilot_scan_error,omitempty"`
 	LastBobScanError     string `json:"last_bob_scan_error,omitempty"`
-	LastGeminiScanError  string `json:"last_gemini_scan_error,omitempty"`
-	LastCodexScanError   string `json:"last_codex_scan_error,omitempty"`
-	LastSandboxScanError string `json:"last_sandbox_scan_error,omitempty"`
 	LiveCaptureEnabled   bool   `json:"live_capture_enabled,omitempty"`
 }
 
@@ -267,45 +198,18 @@ type Collector struct {
 	claudeSessionsDir         string
 	copilotSessionsDir        string
 	bobSessionsDir            string
-	geminiSessionsDir         string
-	clineHomesRoot            string
-	codexHomesRoot            string
-	sandboxRunHistoryPath     string
 	copilotLiveCaptureSinceMs int64
-	// wireLedgerPath, when non-empty, is the ADR-0027 P2 wire ledger to read.
-	// Production sets it only when tokens.wire_ledger.enabled is on; empty
-	// leaves the cumulative sink scan byte-identical.
-	wireLedgerPath string
-	persistPath    string
-	detector       func(string) string
-	logger         *slog.Logger
-	mu             sync.RWMutex
-	latest         *AggregateSummary
-	// wireReport is the last scan's ADR-0027 P4 reconciliation report (read-only,
-	// diagnostic). nil unless the wire ledger was active for that scan.
-	wireReport   *WireReconcileReport
-	errorStreaks map[string]int
-	// claudeTreeErrs is the last error logged per Claude session tree, so a
-	// persistent failure (an unreadable per-UID tree, #19307) is logged once
-	// when it starts and once when it clears, not on every 30s scan.
-	claudeTreeErrs map[string]string
-	// codexScanErr is the last codex rollout scan error logged, and
-	// codexSinceMs the cached codex metering start (codex_scanner.go). Both
-	// are used only by the scan goroutine.
-	codexScanErr     string
-	codexSinceMs     int64
-	diagnostics      Diagnostics
-	scanInterval     time.Duration
-	prevSessionCount int
-	prevTotalTokens  int64
-	prevByAgent      map[string]int64
-	// launchLog, when attached, records which issue/PR/head SHA each delivered
-	// kick was launched for (see launch.go). Attribution only — never a gate.
-	launchLog *LaunchLog
-
-	// geminiCache keeps parsed Gemini recordings between scans, keyed on
-	// (path, size, mtime); only the scan goroutine uses it.
-	geminiCache *geminiScanCache
+	persistPath               string
+	detector                  func(string) string
+	logger                    *slog.Logger
+	mu                        sync.RWMutex
+	latest                    *AggregateSummary
+	errorStreaks              map[string]int
+	diagnostics               Diagnostics
+	scanInterval              time.Duration
+	prevSessionCount          int
+	prevTotalTokens           int64
+	prevByAgent               map[string]int64
 
 	// loadOnce guards the one-time restore of the persisted snapshot. The
 	// load is deferred until first read (see Summary) instead of happening in
@@ -350,45 +254,8 @@ func (c *Collector) SetCopilotSessionsDir(dir string) {
 	c.copilotSessionsDir = dir
 }
 
-// SetSandboxRunHistoryPath points the collector at the sandbox run history
-// (crux/agent sandbox-runs/runs.jsonl) so usage reported by podman and Job
-// sandbox kicks is attributed to their agents like any other session.
-func (c *Collector) SetSandboxRunHistoryPath(path string) {
-	c.sandboxRunHistoryPath = path
-}
-
-// SetWireLedgerPath tells the collector to source wire usage from the
-// append-only ledger at path instead of the cumulative inference/copilot sink
-// files (ADR-0027 phase P2, #21094). An empty path (the default) disables the
-// read and leaves the sink scan unchanged. The caller sets a path only when
-// tokens.wire_ledger.enabled is on; the file must also exist for the read to
-// become active, so enabling the knob before any traffic changes no total.
-func (c *Collector) SetWireLedgerPath(path string) {
-	c.mu.Lock()
-	c.wireLedgerPath = path
-	c.mu.Unlock()
-}
-
-// wireLedger returns the configured ledger path ("" when disabled).
-func (c *Collector) wireLedger() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.wireLedgerPath
-}
-
 func (c *Collector) SetBobSessionsDir(dir string) {
 	c.bobSessionsDir = dir
-}
-
-// SetGeminiSessionsDir points the collector at the shared Gemini CLI home
-// (typically /data/home/.gemini). Its tmp/*/chats recordings, and those under
-// every per-agent <home>/agents/<name>/.gemini beside it, are scanned for
-// per-message token usage.
-func (c *Collector) SetGeminiSessionsDir(dir string) {
-	c.geminiSessionsDir = dir
-	if c.geminiCache == nil {
-		c.geminiCache = newGeminiScanCache()
-	}
 }
 
 // SetCopilotLiveCapture tells the collector that the MITM proxy began recording
@@ -447,133 +314,44 @@ func (c *Collector) scan() {
 		return
 	}
 	diag := Diagnostics{LiveCaptureEnabled: c.copilotLiveCaptureSince() > 0}
-	c.mergeClineUsage(agg)
-	c.mergeCodexUsage(agg, &diag)
-
-	// ADR-0027 phase P2 (#21094): when the wire ledger is enabled AND the file
-	// exists, it is the wire source. Drop the cumulative inference/copilot sink
-	// sessions first so the same requests are not counted twice; the default
-	// path (knob off, or no ledger yet) leaves the sink scan untouched.
-	wireRows, wireActive := readWireLedger(c.wireLedger(), c.logger)
-	if wireActive {
-		stripWireSinkSessions(agg)
-	}
 
 	if c.claudeSessionsDir != "" {
-		// Shared tree plus every per-agent ~/.claude/projects: since
-		// hivecommons/hive#17031 each agent's transcripts live under its own
-		// HOME, so the shared path alone would miss every new session.
-		for _, tree := range ClaudeSessionTrees(c.claudeSessionsDir) {
-			claudeAgg, err := ScanClaudeSessionTree(tree.Dir, tree.Agent)
-			c.noteClaudeTreeErr(tree.Dir, err)
-			if err != nil {
-				diag.LastClaudeScanError = err.Error()
-			} else if claudeAgg != nil && claudeAgg.SessionCount > 0 {
-				MergeAggregates(agg, claudeAgg)
-			}
+		claudeAgg, err := ScanClaudeSessionsWithPathDetection(c.claudeSessionsDir)
+		if err != nil {
+			c.logger.Warn("claude session scan failed", "error", err)
+			diag.LastClaudeScanError = err.Error()
+		} else if claudeAgg != nil && claudeAgg.SessionCount > 0 {
+			MergeAggregates(agg, claudeAgg)
 		}
 	}
 
 	if c.copilotSessionsDir != "" {
-		// The live sink's copilot-live-* files were just scanned into agg, so
-		// the deferral predicate knows exactly which (agent, model) pairs the
-		// proxy really captured; every other model keeps its shutdown totals.
-		captured := copilotLiveCapturedFromAggregate(agg)
-		if wireActive {
-			// The sink sessions were just removed, so derive the same predicate
-			// from the ledger. Skipping this would count a session observed from
-			// its start from BOTH the ledger and its shutdown totals (the
-			// $18k -> $394 regression).
-			captured = wireLiveCapturedFromRows(wireRows)
-		}
-		since := c.copilotLiveCaptureSince()
-		for _, tree := range CopilotSessionTrees(c.copilotSessionsDir) {
-			copilotAgg, err := ScanCopilotSessionTree(tree.Dir, CopilotScanOptions{
-				LiveCaptureSinceMs: since,
-				LiveCaptured:       captured,
-				DefaultAgent:       tree.Agent,
-			})
-			if err != nil {
-				c.logger.Warn("copilot session scan failed", "dir", tree.Dir, "error", err)
-				diag.LastCopilotScanError = err.Error()
-			} else if copilotAgg != nil && copilotAgg.SessionCount > 0 {
-				MergeAggregates(agg, copilotAgg)
-			}
+		copilotAgg, err := ScanCopilotSessions(c.copilotSessionsDir, c.copilotLiveCaptureSince())
+		if err != nil {
+			c.logger.Warn("copilot session scan failed", "error", err)
+			diag.LastCopilotScanError = err.Error()
+		} else if copilotAgg != nil && copilotAgg.SessionCount > 0 {
+			MergeAggregates(agg, copilotAgg)
 		}
 	}
 
 	if c.bobSessionsDir != "" {
-		// Per-agent consecutive model-call failure streaks (#5577/#5338),
-		// derived from the same recordings this scan walks. Always stored
-		// non-nil after a scan, so AgentErrorStreaks can distinguish
-		// "measured, none failing" (empty) from "never scanned" (nil).
-		streaks := make(map[string]int)
-		now := time.Now()
-		for _, tree := range BobSessionTrees(c.bobSessionsDir) {
-			bobAgg, err := ScanBobSessionTree(tree.Dir, tree.Agent, c.logger)
-			if err != nil {
-				c.logger.Warn("bob session scan failed", "dir", tree.Dir, "error", err)
-				diag.LastBobScanError = err.Error()
-			} else if bobAgg != nil && bobAgg.SessionCount > 0 {
-				MergeAggregates(agg, bobAgg)
-			}
-			for agent, n := range BobAgentErrorStreaksForTree(tree.Dir, tree.Agent, now) {
-				if n > streaks[agent] {
-					streaks[agent] = n
-				}
-			}
+		bobAgg, err := ScanBobSessionsWithLogger(c.bobSessionsDir, c.logger)
+		if err != nil {
+			c.logger.Warn("bob session scan failed", "error", err)
+			diag.LastBobScanError = err.Error()
+		} else if bobAgg != nil && bobAgg.SessionCount > 0 {
+			MergeAggregates(agg, bobAgg)
 		}
+		// Per-agent consecutive model-call failure streaks (#5577/#5338),
+		// derived from the same recordings this scan just walked. Always
+		// stored non-nil after a scan, so AgentErrorStreaks can distinguish
+		// "measured, none failing" (empty) from "never scanned" (nil).
+		streaks := BobAgentErrorStreaks(c.bobSessionsDir, time.Now())
 		c.mu.Lock()
 		c.errorStreaks = streaks
 		c.mu.Unlock()
 	}
-
-	if c.geminiSessionsDir != "" {
-		c.geminiCache.begin()
-		for _, tree := range GeminiSessionTrees(c.geminiSessionsDir) {
-			geminiAgg, err := scanGeminiSessionTree(tree.Dir, tree.Agent, c.logger, c.geminiCache)
-			if err != nil {
-				c.logger.Warn("gemini session scan failed", "dir", tree.Dir, "error", err)
-				diag.LastGeminiScanError = err.Error()
-			} else if geminiAgg != nil && geminiAgg.SessionCount > 0 {
-				MergeAggregates(agg, geminiAgg)
-			}
-		}
-		// Forget files no tree listed this scan (deleted, aged out, moved).
-		c.geminiCache.prune()
-	}
-
-	if c.sandboxRunHistoryPath != "" {
-		sandboxAgg, err := ScanSandboxRuns(c.sandboxRunHistoryPath)
-		if err != nil {
-			c.logger.Warn("sandbox run history scan failed", "error", err)
-			diag.LastSandboxScanError = err.Error()
-		} else if sandboxAgg != nil && sandboxAgg.SessionCount > 0 {
-			MergeAggregates(agg, sandboxAgg)
-		}
-	}
-
-	// Merge the wire ledger last: every transcript tree is in agg, so the
-	// per-agent precedence rule sees the complete transcript side.
-	if wireActive {
-		// ADR-0027 phase P4 (#21096): snapshot the transcript side and build the
-		// read-only reconciliation report BEFORE the merge mutates agg. The
-		// report changes no total and gates nothing; it is diagnostic only.
-		report := buildWireReconcileReport(agg, wireRows)
-		c.mu.Lock()
-		c.wireReport = report
-		c.mu.Unlock()
-		mergeWireLedger(agg, wireRows, c.logger)
-	} else {
-		c.mu.Lock()
-		c.wireReport = nil
-		c.mu.Unlock()
-	}
-
-	// Link subagent sessions merged from different trees (a parent in the
-	// shared tree and its subagent in a per-agent tree). Rows already linked
-	// inside one tree are kept, never duplicated.
-	linkSubagentSessions(agg)
 
 	sessionDelta := agg.SessionCount - c.prevSessionCount
 	tokenDelta := agg.TotalTokens - c.prevTotalTokens
@@ -612,27 +390,6 @@ func (c *Collector) scan() {
 	c.saveSnapshot(agg)
 }
 
-// noteClaudeTreeErr logs a Claude session tree's scan error when it differs
-// from the last one logged for that tree, and logs recovery once. Only the
-// scan goroutine calls it.
-func (c *Collector) noteClaudeTreeErr(dir string, err error) {
-	if c.claudeTreeErrs == nil {
-		c.claudeTreeErrs = make(map[string]string)
-	}
-	prev, had := c.claudeTreeErrs[dir]
-	if err == nil {
-		if had {
-			delete(c.claudeTreeErrs, dir)
-			c.logger.Info("claude session scan recovered", "dir", dir)
-		}
-		return
-	}
-	if msg := err.Error(); !had || msg != prev {
-		c.claudeTreeErrs[dir] = msg
-		c.logger.Warn("claude session scan failed", "dir", dir, "error", err)
-	}
-}
-
 func (c *Collector) Diagnostics() Diagnostics {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -651,16 +408,6 @@ func (c *Collector) Summary() *AggregateSummary {
 	return c.latest
 }
 
-// WireReconcileReport returns the last scan's ADR-0027 phase P4 reconciliation
-// report, or nil when the wire ledger was not active (the knob is off, or no
-// ledger file exists yet). The report is read-only and diagnostic: it never
-// changes a total and gates nothing. Callers must not mutate the returned value.
-func (c *Collector) WireReconcileReport() *WireReconcileReport {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.wireReport
-}
-
 // AgentErrorStreaks returns the per-agent consecutive model-call failure
 // streaks computed on the last scan (see BobAgentErrorStreaks). nil until a
 // scan of a configured bob sessions dir has completed — callers (the
@@ -677,38 +424,6 @@ func (c *Collector) AgentErrorStreaks() map[string]int {
 		out[k] = v
 	}
 	return out
-}
-
-// copilotLiveCapturedFromAggregate derives the live-capture predicate for the
-// Copilot session scanner from the metrics-dir scan: an (agent, model) pair is
-// "captured" when the MITM proxy's sink wrote a BackendCopilot session for that
-// agent carrying usage for that model. Returns a predicate that is false for
-// everything when agg holds no live Copilot sessions.
-func copilotLiveCapturedFromAggregate(agg *AggregateSummary) func(agent, model string) bool {
-	seen := map[string]map[string]bool{}
-	if agg != nil {
-		for _, sess := range agg.Sessions {
-			if sess.Backend != BackendCopilot {
-				continue
-			}
-			models := seen[sess.Agent]
-			if models == nil {
-				models = map[string]bool{}
-				seen[sess.Agent] = models
-			}
-			if sess.Model != "" {
-				models[sess.Model] = true
-			}
-			for _, u := range sess.Usage {
-				if u.Model != "" {
-					models[u.Model] = true
-				}
-			}
-		}
-	}
-	return func(agent, model string) bool {
-		return seen[agent][model]
-	}
 }
 
 func CollectFromDir(sessionsDir string, agentDetector func(firstMsg string) string) (*AggregateSummary, error) {
@@ -794,8 +509,6 @@ func parseSessionFile(path string, agentDetector func(string) string) (*SessionS
 
 	firstUserMsg := ""
 	explicitAgent := ""
-	explicitBackend := ""
-	var timeline usageTimeline
 	// FirstActive/LastActive are the min/max parseable entry timestamps, not
 	// the first/last line seen: flat-format files are append-mostly but not
 	// guaranteed ordered (atomic rewrites and merged records can interleave),
@@ -820,9 +533,6 @@ func parseSessionFile(path string, agentDetector func(string) string) (*SessionS
 		if entry.Agent != "" && explicitAgent == "" {
 			explicitAgent = entry.Agent
 		}
-		if entry.Backend != "" && explicitBackend == "" {
-			explicitBackend = entry.Backend
-		}
 
 		if entry.Role == "user" && firstUserMsg == "" {
 			firstUserMsg = entry.Message
@@ -836,18 +546,6 @@ func parseSessionFile(path string, agentDetector func(string) string) (*SessionS
 		summary.OutputTokens += entry.OutputTokens
 		summary.CacheRead += entry.CacheRead
 		summary.CacheCreate += entry.CacheCreation
-		if entry.InputTokens > 0 || entry.OutputTokens > 0 || entry.CacheRead > 0 || entry.CacheCreation > 0 {
-			timeline.add(UsageEvent{
-				TimestampMs: parseTimestampToUnixMilli(entry.Timestamp),
-				Model:       entry.Model,
-				Coalesced:   entry.Coalesced,
-				RequestID:   entry.RequestID,
-				Input:       entry.InputTokens,
-				Output:      entry.OutputTokens,
-				CacheRead:   entry.CacheRead,
-				CacheCreate: entry.CacheCreation,
-			})
-		}
 
 		if entry.Role == "user" || entry.Role == "assistant" {
 			summary.Messages++
@@ -857,18 +555,6 @@ func parseSessionFile(path string, agentDetector func(string) string) (*SessionS
 	summary.TotalTokens = summary.InputTokens + summary.OutputTokens + summary.CacheRead + summary.CacheCreate
 	summary.FirstActive = firstTimestamp
 	summary.LastActive = lastTimestamp
-	summary.Usage, summary.UsageCoalesced = timeline.finish()
-	if explicitBackend != "" {
-		summary.Backend = explicitBackend
-	} else {
-		base := filepath.Base(path)
-		switch {
-		case strings.HasPrefix(base, inferenceSessionFilePrefix):
-			summary.Backend = BackendInference
-		case strings.HasPrefix(base, copilotLiveSessionFilePrefix):
-			summary.Backend = BackendCopilot
-		}
-	}
 
 	if explicitAgent != "" {
 		summary.Agent = explicitAgent
@@ -929,12 +615,30 @@ func (c *Collector) saveSnapshot(agg *AggregateSummary) {
 
 var detectMu sync.RWMutex
 var configuredDetectKeywords map[string][]string
+var configuredAgentNames []string
 
 // SetDetectKeywords sets the agent detection keyword map from config.
 func SetDetectKeywords(keywords map[string][]string) {
 	detectMu.Lock()
 	defer detectMu.Unlock()
 	configuredDetectKeywords = keywords
+}
+
+// SetAgentNames sets the list of known agent names from config.
+func SetAgentNames(names []string) {
+	detectMu.Lock()
+	defer detectMu.Unlock()
+	configuredAgentNames = names
+}
+
+// ConfiguredAgentNames returns the list of configured agent names.
+func ConfiguredAgentNames() []string {
+	detectMu.RLock()
+	defer detectMu.RUnlock()
+	if len(configuredAgentNames) > 0 {
+		return configuredAgentNames
+	}
+	return []string{"scanner", "ci-maintainer", "architect", "outreach", "supervisor", "sec-check", "quality", "analyst"}
 }
 
 var defaultDetectKeywords = map[string][]string{

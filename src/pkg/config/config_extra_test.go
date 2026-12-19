@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -136,10 +135,8 @@ func TestLoadAgentOverridesNonExistent(t *testing.T) {
 
 func TestApplyAgentDefaultsExtended(t *testing.T) {
 	cfg := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"scanner": {Backend: "claude"},
-			},
+		Agents: map[string]AgentConfig{
+			"scanner": {Backend: "claude"},
 		},
 	}
 	cfg.ApplyAgentDefaults("scanner")
@@ -157,9 +154,7 @@ func TestApplyAgentDefaultsExtended(t *testing.T) {
 
 func TestApplyAgentDefaultsMissing(t *testing.T) {
 	cfg := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{},
-		},
+		Agents: map[string]AgentConfig{},
 	}
 	cfg.ApplyAgentDefaults("nonexistent")
 }
@@ -179,7 +174,7 @@ func TestMergeAgentOverridesExtended(t *testing.T) {
 }
 
 func TestMergeAgentOverridesNilMap(t *testing.T) {
-	cfg := &Config{AgentRuntimeConfig: AgentRuntimeConfig{Agents: nil}}
+	cfg := &Config{Agents: nil}
 	cfg.MergeAgentOverrides(map[string]AgentConfig{
 		"test": {Backend: "claude"},
 	})
@@ -258,10 +253,8 @@ func TestSave_SuccessRoundTrip(t *testing.T) {
 	cfg := &Config{
 		SourcePath: path,
 		Project:    ProjectConfig{Org: "testorg", Repos: []string{"repo1"}},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"scanner": {Backend: "claude"},
-			},
+		Agents: map[string]AgentConfig{
+			"scanner": {Backend: "claude"},
 		},
 	}
 
@@ -282,9 +275,7 @@ func TestSave_NoSourcePath(t *testing.T) {
 	cfg := &Config{
 		SourcePath: "",
 		Project:    ProjectConfig{Org: "org"},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"x": {}},
-		},
+		Agents:     map[string]AgentConfig{"x": {}},
 	}
 	if err := cfg.Save(); err == nil {
 		t.Error("expected error with no source path")
@@ -295,9 +286,7 @@ func TestSave_EmptyOrg(t *testing.T) {
 	cfg := &Config{
 		SourcePath: "/tmp/test.yaml",
 		Project:    ProjectConfig{Org: ""},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"x": {}},
-		},
+		Agents:     map[string]AgentConfig{"x": {}},
 	}
 	if err := cfg.Save(); err == nil {
 		t.Error("expected error with empty org (save guard)")
@@ -308,9 +297,7 @@ func TestSave_NoAgents(t *testing.T) {
 	cfg := &Config{
 		SourcePath: "/tmp/test.yaml",
 		Project:    ProjectConfig{Org: "org"},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{},
-		},
+		Agents:     map[string]AgentConfig{},
 	}
 	if err := cfg.Save(); err == nil {
 		t.Error("expected error with no agents (save guard)")
@@ -422,7 +409,7 @@ DASHBOARD_PORT=9999
 DASHBOARD_AUTH_TOKEN=secret123
 `), 0o644)
 
-	cfg := &Config{AgentRuntimeConfig: AgentRuntimeConfig{Agents: map[string]AgentConfig{}}}
+	cfg := &Config{Agents: map[string]AgentConfig{}}
 	if err := cfg.applyConfigEnv(envFile); err != nil {
 		t.Fatal(err)
 	}
@@ -460,11 +447,9 @@ func TestApplyConfigEnvAgentsEnabled(t *testing.T) {
 	os.WriteFile(envFile, []byte("AGENTS_ENABLED=scanner quality\n"), 0o644)
 
 	cfg := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"scanner": {Enabled: false},
-				"quality": {Enabled: false},
-			},
+		Agents: map[string]AgentConfig{
+			"scanner": {Enabled: false},
+			"quality": {Enabled: false},
 		},
 	}
 	if err := cfg.applyConfigEnv(envFile); err != nil {
@@ -546,11 +531,9 @@ func TestSaveAgentFileRoundTrip(t *testing.T) {
 
 func TestResolveAgent_ByName(t *testing.T) {
 	cfg := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"scanner": {Backend: "claude", ID: "scan-001"},
-				"fixer":   {Backend: "copilot", ID: "fix-001"},
-			},
+		Agents: map[string]AgentConfig{
+			"scanner": {Backend: "claude", ID: "scan-001"},
+			"fixer":   {Backend: "copilot", ID: "fix-001"},
 		},
 	}
 
@@ -562,10 +545,8 @@ func TestResolveAgent_ByName(t *testing.T) {
 
 func TestResolveAgent_ByID(t *testing.T) {
 	cfg := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"scanner": {Backend: "claude", ID: "scan-001"},
-			},
+		Agents: map[string]AgentConfig{
+			"scanner": {Backend: "claude", ID: "scan-001"},
 		},
 	}
 
@@ -577,10 +558,8 @@ func TestResolveAgent_ByID(t *testing.T) {
 
 func TestResolveAgent_NotFound(t *testing.T) {
 	cfg := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"scanner": {Backend: "claude", ID: "scan-001"},
-			},
+		Agents: map[string]AgentConfig{
+			"scanner": {Backend: "claude", ID: "scan-001"},
 		},
 	}
 
@@ -592,10 +571,8 @@ func TestResolveAgent_NotFound(t *testing.T) {
 
 func TestAgentByID_Found(t *testing.T) {
 	cfg := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"scanner": {Backend: "claude", ID: "scan-001", Model: "sonnet"},
-			},
+		Agents: map[string]AgentConfig{
+			"scanner": {Backend: "claude", ID: "scan-001", Model: "sonnet"},
 		},
 	}
 
@@ -610,10 +587,8 @@ func TestAgentByID_Found(t *testing.T) {
 
 func TestAgentByID_NotFound(t *testing.T) {
 	cfg := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"scanner": {Backend: "claude", ID: "scan-001"},
-			},
+		Agents: map[string]AgentConfig{
+			"scanner": {Backend: "claude", ID: "scan-001"},
 		},
 	}
 
@@ -623,16 +598,14 @@ func TestAgentByID_NotFound(t *testing.T) {
 	}
 }
 
-// SkipNext is a no-op since hivecommons/hive#19561: it must not arm
-// anything that could swallow the next operator edit.
-func TestWatcherSkipNextIsNoOp(t *testing.T) {
+func TestWatcherSkipNext(t *testing.T) {
 	w := NewWatcher("/tmp/test.yaml", func(c *Config) {}, nil)
 	w.SkipNext()
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.timer != nil || w.stopped {
-		t.Error("SkipNext changed watcher state")
+	if !w.skipNext {
+		t.Error("skipNext should be true after SkipNext()")
 	}
+	w.mu.Unlock()
 }
 
 func TestEnabledExplicitlySet_Default(t *testing.T) {
@@ -724,222 +697,6 @@ func TestAppAuthoredPRsEnabled_DefaultsOn(t *testing.T) {
 	tr := true
 	if !(GitHubConfig{AppAuthoredPRs: &tr}).AppAuthoredPRsEnabled() {
 		t.Error("AppAuthoredPRsEnabled() with explicit true = false, want true")
-	}
-}
-
-func TestSelfAuthorizationHoldEnabled_DefaultsOn(t *testing.T) {
-	if !(GitHubConfig{}).SelfAuthorizationHoldEnabled() {
-		t.Error("SelfAuthorizationHoldEnabled() with unset flag = false, want true (default on)")
-	}
-	f := false
-	if (GitHubConfig{SelfAuthorizationHold: &f}).SelfAuthorizationHoldEnabled() {
-		t.Error("SelfAuthorizationHoldEnabled() with explicit false = true, want false")
-	}
-	tr := true
-	if !(GitHubConfig{SelfAuthorizationHold: &tr}).SelfAuthorizationHoldEnabled() {
-		t.Error("SelfAuthorizationHoldEnabled() with explicit true = false, want true")
-	}
-}
-
-func TestSelfAuthorizationHoldEnabledForRepoAtLevel(t *testing.T) {
-	f := false
-	tr := true
-	cfg := &Config{Project: ProjectConfig{
-		Org: "acme",
-		RepoPolicies: []RepoPolicy{
-			{Repo: "explicit-on", SelfAuthorizationHold: &tr},
-			{Repo: "explicit-off", SelfAuthorizationHold: &f},
-		},
-	}}
-
-	if !cfg.SelfAuthorizationHoldEnabledForRepoAtLevel("plain", MaxACMMLevel-1) {
-		t.Fatal("unset policy at L5 should default the hold on")
-	}
-	if cfg.SelfAuthorizationHoldEnabledForRepoAtLevel("plain", MaxACMMLevel) {
-		t.Fatal("unset policy at L6 should default the hold off")
-	}
-	if !cfg.SelfAuthorizationHoldEnabledForRepoAtLevel("explicit-on", MaxACMMLevel) {
-		t.Fatal("repo explicit true should keep the hold on at L6")
-	}
-	if cfg.SelfAuthorizationHoldEnabledForRepoAtLevel("explicit-off", MaxACMMLevel-1) {
-		t.Fatal("repo explicit false should turn the hold off below L6")
-	}
-
-	cfg.GitHub.SelfAuthorizationHold = &tr
-	if !cfg.SelfAuthorizationHoldEnabledForRepoAtLevel("plain", MaxACMMLevel) {
-		t.Fatal("hive-wide explicit true should keep the hold on at L6")
-	}
-	cfg.GitHub.SelfAuthorizationHold = &f
-	if cfg.SelfAuthorizationHoldEnabledForRepoAtLevel("plain", MaxACMMLevel-1) {
-		t.Fatal("hive-wide explicit false should turn the hold off below L6")
-	}
-}
-
-func TestSelfAuthorizationHoldEnvOverride(t *testing.T) {
-	t.Setenv("HIVE_SELF_AUTHORIZATION_HOLD", "false")
-	yaml := `
-project:
-  org: my-org
-  repos: [repo-a]
-github:
-  token: ghp_tok
-  self_authorization_hold: true
-agents:
-  w:
-    backend: claude
-`
-	cfg, err := Load(writeTempConfig(t, yaml))
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-	if cfg.GitHub.SelfAuthorizationHold == nil || *cfg.GitHub.SelfAuthorizationHold {
-		t.Fatalf("HIVE_SELF_AUTHORIZATION_HOLD=false did not override config: %+v", cfg.GitHub.SelfAuthorizationHold)
-	}
-	tr := true
-	cfg.GitHub.SelfAuthorizationHold = &tr
-	if cfg.GitHub.SelfAuthorizationHoldEnabled() {
-		t.Fatal("HIVE_SELF_AUTHORIZATION_HOLD=false must remain the effective override after live config mutation")
-	}
-}
-
-func TestSelfAuthorizationHoldEnvOverrideWinsAtLevel(t *testing.T) {
-	t.Setenv("HIVE_SELF_AUTHORIZATION_HOLD", "true")
-	cfg, err := Load(writeTempConfig(t, `
-project:
-  org: acme
-  repos: [api]
-github:
-  token: ghp_tok
-  self_authorization_hold: false
-agents:
-  w:
-    backend: claude
-`))
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-	if !cfg.SelfAuthorizationHoldEnabledForRepoAtLevel("api", MaxACMMLevel) {
-		t.Fatal("env override true should keep the hold on at L6")
-	}
-}
-
-func TestSelfAuthorizationHoldForRepoResolution(t *testing.T) {
-	f := false
-	tr := true
-	cfg := &Config{
-		Project: ProjectConfig{
-			Org:   "acme",
-			Repos: []string{"api", "web"},
-			RepoPolicies: []RepoPolicy{
-				{Repo: "api", SelfAuthorizationHold: &f},
-				{Repo: "web", SelfAuthorizationHold: &tr},
-			},
-		},
-	}
-
-	if cfg.SelfAuthorizationHoldEnabledForRepo("api") {
-		t.Fatal("repo override false should disable the hold")
-	}
-	if !cfg.SelfAuthorizationHoldEnabledForRepo("acme/web") {
-		t.Fatal("repo override true should enable the hold for org-qualified repo")
-	}
-	if !cfg.SelfAuthorizationHoldEnabledForRepo("other") {
-		t.Fatal("repo with no override should inherit default true")
-	}
-
-	cfg.GitHub.SelfAuthorizationHold = &f
-	if cfg.SelfAuthorizationHoldEnabledForRepo("other") {
-		t.Fatal("repo with nil override should inherit hive-wide false")
-	}
-	if !cfg.SelfAuthorizationHoldEnabledForRepo("web") {
-		t.Fatal("repo override true should win over hive-wide false")
-	}
-}
-
-func TestRepoAutoMergeEnabledResolution(t *testing.T) {
-	f := false
-	tr := true
-	level := SelfMergeMinACMMLevel
-	cfg := &Config{ACMMLevel: &level, Project: ProjectConfig{
-		Org: "acme",
-		RepoPolicies: []RepoPolicy{
-			{Repo: "api", AutoMerge: &f},
-			{Repo: "web", AutoMerge: &tr},
-		},
-	}}
-	if cfg.RepoAutoMergeEnabled("api") {
-		t.Fatal("auto_merge=false should disable repo auto-merge")
-	}
-	if cfg.RepoAutoMergeEnabled("ACME/API") {
-		t.Fatal("owner/repo match should be case-insensitive")
-	}
-	if !cfg.RepoAutoMergeEnabled("acme/web") {
-		t.Fatal("auto_merge=true should enable repo auto-merge")
-	}
-	if !cfg.RepoAutoMergeEnabled("other") {
-		t.Fatal("missing auto_merge override should default to enabled")
-	}
-	if (*Config)(nil).RepoAutoMergeEnabled("acme/api") {
-		t.Fatal("nil config should default to disabled")
-	}
-}
-
-func TestRepoAutoMergeEnabledFailsClosedBelowL6(t *testing.T) {
-	tr := true
-	level := SelfMergeMinACMMLevel - 1
-	cfg := &Config{ACMMLevel: &level, Project: ProjectConfig{
-		Org:          "acme",
-		RepoPolicies: []RepoPolicy{{Repo: "api", AutoMerge: &tr}},
-	}}
-	if cfg.RepoAutoMergeEnabled("api") {
-		t.Fatal("stored auto_merge=true must resolve false below L6")
-	}
-}
-
-func TestRepoAutoMergeSwitchedOffIsL6ExplicitOffOnly(t *testing.T) {
-	f := false
-	tr := true
-	level := SelfMergeMinACMMLevel
-	cfg := &Config{ACMMLevel: &level, Project: ProjectConfig{
-		Org: "acme",
-		RepoPolicies: []RepoPolicy{
-			{Repo: "api", AutoMerge: &f},
-			{Repo: "web", AutoMerge: &tr},
-		},
-	}}
-	if !cfg.RepoAutoMergeSwitchedOff("api") || !cfg.RepoAutoMergeSwitchedOff("ACME/API") {
-		t.Fatal("auto_merge=false at L6 is switched off")
-	}
-	if cfg.RepoAutoMergeSwitchedOff("acme/web") || cfg.RepoAutoMergeSwitchedOff("other") {
-		t.Fatal("auto_merge=true or no override is not switched off")
-	}
-	below := SelfMergeMinACMMLevel - 1
-	cfg.ACMMLevel = &below
-	if cfg.RepoAutoMergeEnabled("api") || cfg.RepoAutoMergeSwitchedOff("api") {
-		t.Fatal("below L6 auto-merge is off everywhere but no repo counts as switched off")
-	}
-	if (*Config)(nil).RepoAutoMergeSwitchedOff("acme/api") {
-		t.Fatal("nil config is not switched off")
-	}
-}
-
-func TestSetSelfAuthorizationHoldForRepos(t *testing.T) {
-	cfg := &Config{
-		SourcePath: writeTempConfig(t, "project:\n  org: acme\n  repos: [api]\ngithub:\n  token: ghp_tok\nagents:\n  bot:\n    backend: claude\n"),
-		Project:    ProjectConfig{Org: "acme", Repos: []string{"api"}},
-	}
-	f := false
-	if !cfg.SetSelfAuthorizationHoldForRepos(map[string]*bool{"acme/api": &f}) {
-		t.Fatal("setting repo override should report changed")
-	}
-	if cfg.SelfAuthorizationHoldEnabledForRepo("api") {
-		t.Fatal("saved repo override false should disable the hold")
-	}
-	if !cfg.SetSelfAuthorizationHoldForRepos(map[string]*bool{"api": nil}) {
-		t.Fatal("clearing repo override should report changed")
-	}
-	if !cfg.SelfAuthorizationHoldEnabledForRepo("api") {
-		t.Fatal("cleared repo override should inherit default true")
 	}
 }
 
@@ -1051,18 +808,10 @@ func TestHostLabel_PrefersGHEFromAPIURLWhenBaseEmpty(t *testing.T) {
 // A hive with no USABLE App (placeholder app_id, or a real app_id that was never
 // installed) has no bot and must yield an empty author, so the UI shows "—".
 func TestBotLogin_RequiresUsableApp(t *testing.T) {
-	// Real, installed App → bot login. The forge URLs are stated because an
-	// App ID alone does not name a registry — the slug migration follows the
-	// resolved forge, exactly as normalizePublicSlug does.
-	real := GitHubConfig{
-		AppID:          5686,
-		InstallationID: 42980,
-		AppSlug:        LegacyEnterpriseGitHubAppSlug,
-		APIURL:         EnterpriseGitHubAPIURL,
-		BaseURL:        EnterpriseGitHubBaseURL,
-	}
-	if got := real.BotLogin(); got != "hivecommons-hive-ghe[bot]" {
-		t.Errorf("installed App BotLogin() = %q, want hivecommons-hive-ghe[bot]", got)
+	// Real, installed App → bot login.
+	real := GitHubConfig{AppID: 5686, InstallationID: 42980, AppSlug: "kubestellar-hive-ghe"}
+	if got := real.BotLogin(); got != "kubestellar-hive-ghe[bot]" {
+		t.Errorf("installed App BotLogin() = %q, want kubestellar-hive-ghe[bot]", got)
 	}
 	// Placeholder sentinel app_id → no bot.
 	if got := (GitHubConfig{AppID: PlaceholderAppID, InstallationID: 42980}).BotLogin(); got != "" {
@@ -1080,100 +829,5 @@ func TestBotLogin_RequiresUsableApp(t *testing.T) {
 	c := &Config{GitHub: GitHubConfig{AppID: PlaceholderAppID}}
 	if got := c.EffectiveAIAuthor(); got != "" {
 		t.Errorf("App-less EffectiveAIAuthor() = %q, want empty (UI shows —)", got)
-	}
-}
-
-func TestGitHubPRDetailTTLDefaultConfigAndEnv(t *testing.T) {
-	if got := (GitHubConfig{}).PRDetailTTL(); got != DefaultGitHubPRDetailTTL {
-		t.Fatalf("default PRDetailTTL = %v, want %v", got, DefaultGitHubPRDetailTTL)
-	}
-	if got := (GitHubConfig{PRDetailTTLS: 42}).PRDetailTTL(); got != 42*time.Second {
-		t.Fatalf("configured PRDetailTTL = %v, want 42s", got)
-	}
-	t.Setenv(GitHubPRDetailTTLEnv, "250ms")
-	if got := (GitHubConfig{PRDetailTTLS: 42}).PRDetailTTL(); got != 250*time.Millisecond {
-		t.Fatalf("env duration PRDetailTTL = %v, want 250ms", got)
-	}
-	t.Setenv(GitHubPRDetailTTLEnv, "7")
-	if got := (GitHubConfig{}).PRDetailTTL(); got != 7*time.Second {
-		t.Fatalf("env seconds PRDetailTTL = %v, want 7s", got)
-	}
-}
-
-func TestGitHubGraphQLPRBatchEnabledDefaultsOn(t *testing.T) {
-	if !(GitHubConfig{}).GraphQLPRBatchEnabled() {
-		t.Fatalf("unset graphql_pr_batch should default to enabled")
-	}
-	on, off := true, false
-	if !(GitHubConfig{GraphQLPRBatch: &on}).GraphQLPRBatchEnabled() {
-		t.Fatalf("graphql_pr_batch: true reported disabled")
-	}
-	if (GitHubConfig{GraphQLPRBatch: &off}).GraphQLPRBatchEnabled() {
-		t.Fatalf("graphql_pr_batch: false reported enabled")
-	}
-}
-
-func TestGitHubGraphQLPRBatchPageSizeNormalization(t *testing.T) {
-	for _, tt := range []struct{ in, want int }{
-		{in: -5, want: DefaultGraphQLPRBatchPageSize},
-		{in: 0, want: DefaultGraphQLPRBatchPageSize},
-		{in: 1, want: 1},
-		{in: 37, want: 37},
-		{in: 100, want: 100},
-		{in: 101, want: 100},
-		{in: 5000, want: 100},
-	} {
-		if got := NormalizeGraphQLPRBatchPageSize(tt.in); got != tt.want {
-			t.Fatalf("NormalizeGraphQLPRBatchPageSize(%d) = %d, want %d", tt.in, got, tt.want)
-		}
-		if got := (GitHubConfig{GraphQLPRBatchPageSize: tt.in}).EffectiveGraphQLPRBatchPageSize(); got != tt.want {
-			t.Fatalf("EffectiveGraphQLPRBatchPageSize(%d) = %d, want %d", tt.in, got, tt.want)
-		}
-	}
-}
-
-func TestGitHubGraphQLPRBatchYAMLRoundTrip(t *testing.T) {
-	var cfg GitHubConfig
-	if err := yaml.Unmarshal([]byte("graphql_pr_batch: false\ngraphql_pr_batch_page_size: 25\n"), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	if cfg.GraphQLPRBatchEnabled() {
-		t.Fatalf("yaml graphql_pr_batch: false not honoured")
-	}
-	if got := cfg.EffectiveGraphQLPRBatchPageSize(); got != 25 {
-		t.Fatalf("yaml page size = %d, want 25", got)
-	}
-}
-
-func TestSaveSeq_CountsStartedWrites(t *testing.T) {
-	dir := t.TempDir()
-	cfg := &Config{
-		SourcePath: filepath.Join(dir, "hive.yaml"),
-		Project:    ProjectConfig{Org: "testorg", Repos: []string{"repo1"}},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"scanner": {Backend: "claude", Paused: false}},
-		},
-	}
-
-	before := SaveSeq()
-	if err := cfg.Save(); err != nil {
-		t.Fatalf("Save() error: %v", err)
-	}
-	if got := SaveSeq(); got != before+1 {
-		t.Fatalf("SaveSeq after Save = %d, want %d", got, before+1)
-	}
-	if _, err := cfg.SetAgentPausedAndSave("scanner", true); err != nil {
-		t.Fatalf("SetAgentPausedAndSave() error: %v", err)
-	}
-	if got := SaveSeq(); got != before+2 {
-		t.Fatalf("SaveSeq after SetAgentPausedAndSave = %d, want %d", got, before+2)
-	}
-
-	noPath := &Config{Project: ProjectConfig{Org: "org"}, AgentRuntimeConfig: AgentRuntimeConfig{Agents: map[string]AgentConfig{"x": {}}}}
-	if err := noPath.Save(); err == nil {
-		t.Fatal("expected error with no source path")
-	}
-	if got := SaveSeq(); got != before+2 {
-		t.Fatalf("SaveSeq after rejected save = %d, want unchanged %d", got, before+2)
 	}
 }

@@ -34,33 +34,6 @@ else. The instance label is the contract's default (`default`); a second Hive
 deployment on the same host needs its own unit files with their own instance
 value.
 
-## Upgrading an existing install for dashboard upgrades
-
-From a current `v5` checkout containing the host upgrade request bridge, run
-one command for your install's manager:
-
-```sh
-# Rootless, as the installing user (no sudo):
-bin/hive-podman-update.sh reconcile migrate --rootless
-
-# Rootful, using the system manager through sudo:
-bin/hive-podman-update.sh reconcile migrate --rootful
-```
-
-This repairs deployment metadata without changing tokens or unrelated env
-lines, reconciles repo-owned files, installs the host bridge and its helpers,
-sets the request directory's ownership/mode, enables only `hive-upgrade.path`,
-and recreates Hive to activate the new environment and mount. **Expect a brief
-service interruption on the first run.** Repeating it is a no-op with exit 0;
-failed activation is retried by the same command. `hive.yaml` and `secrets/`
-are never rewritten. Setup owns fresh provisioning; the update script owns
-this in-place migration, reusing `reconcile apply` for file reconciliation.
-The image must separately have dashboard request-bridge support; migration
-does not change the image pin. See
-[dashboard-standalone-upgrades.md](dashboard-standalone-upgrades.md#upgrading-an-existing-podman-install)
-for the full contract. Ordinary `reconcile apply` still does not recreate Hive
-or rewrite `hive.env`.
-
 ## The published-port boundary
 
 This is the property the gateway unit exists for, and it is the one thing in
@@ -94,10 +67,9 @@ both hold rather than relying on either:
 
 1. **Nothing publishes it.** The only `--publish` in the generated units is the
    gateway's `3001:3001`.
-2. **ttyd is unreachable inside the container.** `src/deploy/entrypoint.sh`
-   starts ttyd on a Unix socket in a `0700` directory by default (and
-   `HIVE_TTYD_BIND` keeps the older loopback-TCP mode), so 7681 is not even
-   reachable from the gateway.
+2. **ttyd binds loopback inside the container.** `src/deploy/entrypoint.sh`
+   defaults `HIVE_TTYD_BIND` to `127.0.0.1`, so 7681 is not even reachable from
+   the gateway.
 
 Both were measured rather than assumed — see
 [What was verified](#what-was-verified) for the commands and their output.
@@ -305,7 +277,7 @@ dashboard was refusing connections (#4476 — see the trap below). Podman runs a
 shell's and either half failing is unhealthy.
 
 3002 is where the Go default puts the API
-(`defaultDashboardPort` in `src/pkg/config/defaults.go`), where the `hive`
+(`defaultDashboardPort` in `src/pkg/config/config.go`), where the `hive`
 service's healthcheck in `src/docker-compose.yaml` looks for it, and what
 `src/deploy/hive.yaml` sets. Deleting the `port:` line outright works too, since
 3002 is what the default gives you. What does not work is keeping the example's
@@ -345,8 +317,8 @@ Hive **refuses to start** without it unless the hive is hub-hosted:
 
 ```
 [SECURITY] HIVE_DASHBOARD_TOKEN is not set and this hive is not hub-hosted
-(no HIVE_SESSION_PUBLIC_KEY / HIVE_SESSION_KEY / HIVE_HUB_SECRET) — all
-mutation endpoints would be unauthenticated. Refusing to start. Set HIVE_DASHBOARD_TOKEN.
+(no HIVE_SESSION_KEY / HIVE_HUB_SECRET) — all mutation endpoints would be
+unauthenticated. Refusing to start. Set HIVE_DASHBOARD_TOKEN.
 ```
 
 With `Notify=healthy` that refusal surfaces the way it should: the unit stays
@@ -616,20 +588,6 @@ recorded**, so `ausearch` says nothing. Measured, with the restore, in
 Exactly one container uses these paths. See the
 [SELinux release qualification](podman-selinux-release-qualification.md) for
 the measured difference.
-
-**The setup script tells Hive which image the Quadlet runs.** During
-`bin/hive-podman-setup.sh`, `hive.env` receives
-`HIVE_SELF_IMAGE=<Image= value>` and
-`HIVE_SELF_IMAGE_TRACKING=registry|pinned`; `hive.container` loads that file
-through its shipped `EnvironmentFile=` line and is still installed byte-for-byte.
-`registry` means the unit is using Podman registry auto-update for a non-digest
-image; digest pins and non-auto-updating images are reported as `pinned`. The
-spoke dashboard uses those variables because a standalone Quadlet has no
-Kubernetes Deployment to inspect: release status can show `Channel: candidate`
-and `tracking registry` for `Image=ghcr.io/hivecommons/hive:candidate`, while
-digest pins show pinned tracking and the digest. Channel selection remains
-unavailable on Podman; edit `Image=` in `hive.container` (and reload/restart
-through the lifecycle) to change channels.
 
 ## Docker-free: the quick start run with Docker scrubbed
 

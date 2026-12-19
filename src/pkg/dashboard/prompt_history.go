@@ -3,7 +3,6 @@ package dashboard
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,6 +17,27 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
+// Agent prompt (kick) history.
+//
+// Before this store existed, the fully-expanded prompt text sent to an agent
+// was retained in exactly two places, neither of which could answer "what was
+// my agent asked to do, and when?":
+//
+//   - agent.AgentProcess.LastKickMessage — the MOST RECENT kick only, in
+//     memory, replaced on every subsequent kick and lost on restart. This is
+//     what the dashboard's "Last Prompt" tab renders.
+//   - agent.KickRecord.Snippet — persisted across restarts via the snapshot,
+//     but truncated to 120 characters (200 for startup bootstraps), which is
+//     far too short to diagnose why an agent behaved the way it did.
+//
+// The structured audit log (audit.go) records that a kick HAPPENED
+// (action=agent_start / kick, detail=trigger=governor-eval) but never the
+// prompt text. This file adds the missing durable, full-text store.
+//
+// Storage shape deliberately mirrors audit.go: newline-delimited JSON on the
+// spoke's /data PVC, rotated and gzipped by lumberjack, with an in-memory ring
+// serving reads so the hot path never touches the disk.
+
 const (
 	// promptHistoryPath is the JSONL file on the spoke's PVC. Rotated backups
 	// land alongside it as promptHistory-<timestamp>.jsonl.gz, matching the
@@ -30,27 +50,13 @@ const (
 	//   template body      ~3.0 KiB (mean of the 30 shipped policy templates
 	//                                in pkg/policies/defaults; largest is
 	//                                scanner-automerge.md at 10.5 KiB)
-	//   issue list         up to 12.7 KiB (governor.kick_limits.max_issues,
-	//                                default 100 issues x ~127 B per
-	//                                formatIssueList line: age, repo, number,
-	//                                labels, 60-rune title)
-	//   PR list            up to ~6 KiB (governor.kick_limits.max_prs, default
-	//                                50 open PRs x ~120 B per line; ~3.5 KiB
-	//                                at a typical 30). The cap is load-bearing:
-	//                                before it existed a spoke with 302 open
-	//                                PRs delivered a 69.5 KiB kick, ~36 KiB of
-	//                                it this list (hivecommons/hive#7368).
+	//   issue list         up to 12.7 KiB (maxIssuesPerKick=100 issues x ~127 B
+	//                                per formatIssueList line: age, repo,
+	//                                number, labels, 60-rune title)
+	//   PR list            ~3.5 KiB at 30 open PRs x ~120 B per line
 	//   knowledge section  ~3.0 KiB (knowledge_max_facts default 25)
 	//   repos section      ~0.4 KiB
-	// giving ~25 KiB for a worst-case prompt and ~8 KiB for a typical one.
-	//
-	// Those template figures predate the ACMM L6 scanner-automerge.md growing
-	// to ~28 KiB. Re-measured for hivecommons/hive#12133 (pkg/scheduler
-	// TestKickSizeMeasurement): fixed cost 32.9 KiB with empty lists, 56.8 KiB
-	// with every list at the default caps, 63.4 KiB against the 302-PR
-	// backlog. The store is unaffected because promptHistoryMaxPromptBytes
-	// truncates each stored body at 32 KiB; see "Kick size and the list caps"
-	// in docs/operator-reference.md for the full table.
+	// giving ~22 KiB for a worst-case prompt and ~8 KiB for a typical one.
 	//
 	// At the most aggressive shipped cadence pack (level-6 "busy": supervisor
 	// 2m, scanner/ci-maintainer 10m, quality 15m, architect/sec-check 30m,
@@ -87,30 +93,11 @@ const (
 	// rather than dropping it, so a pathological kick still shows up in the
 	// history with an explicit marker instead of vanishing. Set above the
 	// ~22 KiB measured worst case so normal prompts are never touched.
-	//
-	// A kick that is truncated keeps its head and its tail, not its head
-	// alone (hivecommons/hive#25196): the actionable issue list, the work
-	// packages in it and the PR list are rendered at the END of every kick
-	// template, so a head-only cut of a ~98 KiB kick kept 32 KiB of template
-	// boilerplate and made every stored entry read as "the prompt listed no
-	// issues". The budget is split tail-heavy for the same reason.
 	promptHistoryMaxPromptBytes = 32768
 
-	// promptHistoryTruncationHeadBytes is how much of the start of an
-	// oversized prompt survives truncation: enough for the canary line, the
-	// template's opening instructions and the GH_AUTH block.
-	promptHistoryTruncationHeadBytes = 8192
-
-	// promptHistoryTruncationTailBytes is how much of the end survives: the
-	// issue and PR lists plus the knowledge block and the template's closing
-	// instructions. It is the remainder of promptHistoryMaxPromptBytes.
-	promptHistoryTruncationTailBytes = promptHistoryMaxPromptBytes - promptHistoryTruncationHeadBytes
-
-	// promptHistoryTruncationMarker is spliced into a prompt clipped at
-	// promptHistoryMaxPromptBytes, between the kept head and the kept tail,
-	// so the UI never implies it has the full text. The byte count omitted
-	// is appended after this prefix.
-	promptHistoryTruncationMarker = "\n\n[... prompt truncated by hive: exceeded 32768 bytes"
+	// promptHistoryTruncationMarker is appended to a prompt clipped at
+	// promptHistoryMaxPromptBytes so the UI never implies it has the full text.
+	promptHistoryTruncationMarker = "\n\n[... prompt truncated by hive: exceeded 32768 bytes ...]"
 
 	// promptHistoryDefaultWindowHours is the window used when a request does
 	// not specify one: the "last day" the feature request asked for.
@@ -133,8 +120,7 @@ type PromptEntry struct {
 	Trigger   string `json:"trigger"`
 	Prompt    string `json:"prompt"`
 	// Truncated reports that Prompt was clipped at
-	// promptHistoryMaxPromptBytes: its head and tail are kept around the
-	// truncation marker, so the work list at the end of a kick survives.
+	// promptHistoryMaxPromptBytes and carries the truncation marker.
 	Truncated bool `json:"truncated,omitempty"`
 }
 
@@ -251,26 +237,18 @@ func redactPromptSecrets(s string) string {
 	return s
 }
 
-// truncatePrompt clips an oversized prompt, keeping its head and its tail
-// around an explicit marker that names the bytes omitted. The tail is kept
-// because that is where a kick's work list lives (#25196). Truncation is
-// byte-based but backs off to UTF-8 boundaries so the stored text is always
-// valid UTF-8 and survives JSON round-tripping.
+// truncatePrompt clips an oversized prompt, appending an explicit marker.
+// Truncation is byte-based but backs off to a UTF-8 boundary so the stored
+// text is always valid UTF-8 and survives JSON round-tripping.
 func truncatePrompt(s string) (string, bool) {
 	if len(s) <= promptHistoryMaxPromptBytes {
 		return s, false
 	}
-	headEnd := promptHistoryTruncationHeadBytes
-	for headEnd > 0 && !utf8Boundary(s[headEnd]) {
-		headEnd--
+	cut := promptHistoryMaxPromptBytes
+	for cut > 0 && !utf8Boundary(s[cut]) {
+		cut--
 	}
-	tailStart := len(s) - promptHistoryTruncationTailBytes
-	for tailStart < len(s) && !utf8Boundary(s[tailStart]) {
-		tailStart++
-	}
-	omitted := tailStart - headEnd
-	return s[:headEnd] + promptHistoryTruncationMarker +
-		fmt.Sprintf("; %d bytes omitted here, head and tail kept ...]\n\n", omitted) + s[tailStart:], true
+	return s[:cut] + promptHistoryTruncationMarker, true
 }
 
 // utf8Boundary reports whether b can start a UTF-8 sequence (i.e. it is not a

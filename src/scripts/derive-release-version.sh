@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# derive-release-version.sh — decide whether a merge to a release line warrants a tagged
+# derive-release-version.sh — decide whether a merge to v4 warrants a tagged
 # release, and if so, what version.
 #
 # WHY CHANGELOG.md AND NOT COMMIT-MESSAGE EMOJI:
@@ -41,12 +41,10 @@
 #     Unreleased heading and are never scanned) => NO RELEASE. Exit 0,
 #     release=false. This is the common case: most merges are docs, tests, CI,
 #     or refactors and must silently produce nothing.
-#   - `### Security` present under Unreleased => MAJOR bump. Security changes
-#     in this changelog have historically included breaking auth/permission
-#     changes (e.g. the metrics-token fail-closed change), so this errs
-#     toward the more disruptive bump rather than assuming safe.
-#   - Else `### Added` present => MINOR bump.
+#   - `### Added` present => MINOR bump.
 #   - Else (`### Changed` / `### Fixed` / `### Deprecated` only) => PATCH bump.
+#     `### Security` also maps to PATCH unless an explicit marker says
+#     otherwise, because a major version is this repository's release line.
 #   - An explicit HTML-comment marker anywhere in the Unreleased section
 #     overrides the above, and is the human escape hatch:
 #       <!-- release: none -->            never release this merge
@@ -86,10 +84,13 @@ if [[ ! -f "$CHANGELOG" ]]; then
 fi
 
 # Extract the body of the `## Unreleased` section: everything between that
-# heading and the next `## ` heading (or end of file), via the shared
-# fence-aware scanner (single source of truth, #5939).
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-unreleased="$(awk -v mode=body -f "${script_dir}/lib/changelog-unreleased.awk" "$CHANGELOG")"
+# heading and the next `## ` heading (or end of file).
+unreleased="$(awk '
+  /^[[:space:]]*(```|~~~)/ { in_fence = !in_fence }
+  !in_fence && /^## Unreleased[[:space:]]*$/ { capture=1; next }
+  !in_fence && /^## / && capture { exit }
+  capture { print }
+' "$CHANGELOG")"
 
 # Strip blank lines for the emptiness check so a section with only whitespace
 # still counts as empty.
@@ -115,26 +116,7 @@ if [[ ${#markers[@]} -eq 1 ]]; then
 fi
 
 if [[ "$override" == "none" ]]; then
-  # A ::warning:: rather than a plain echo: this skip is a human-placed
-  # freeze, and a freeze nobody remembers placing looks exactly like a
-  # healthy no-op run (#12928 held releases for three weeks that way). Once
-  # the freeze has outlived RELEASE_FREEZE_MAX_DAYS (default 7) since the
-  # newest tag, fail the decide job outright so the stall turns red.
-  echo "::warning::CHANGELOG.md Unreleased section carries <!-- release: none -->; releases are frozen until that marker is removed."
   echo "Unreleased section carries <!-- release: none -->; skipping this merge by explicit human override."
-  max_days="${RELEASE_FREEZE_MAX_DAYS:-7}"
-  newest_tag="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null | sort -V | tail -1 || true)"
-  if [[ -n "$newest_tag" && "$max_days" -gt 0 ]]; then
-    tag_epoch="$(git log -1 --format=%ct "${newest_tag}^{commit}" 2>/dev/null || echo 0)"
-    if [[ "$tag_epoch" -gt 0 ]]; then
-      age_days=$(( ( $(date +%s) - tag_epoch ) / 86400 ))
-      if [[ "$age_days" -gt "$max_days" ]]; then
-        echo "::error::<!-- release: none --> has suppressed releases for ${age_days} days (newest tag ${newest_tag}; limit RELEASE_FREEZE_MAX_DAYS=${max_days}). Remove the marker from CHANGELOG.md's Unreleased section, or raise RELEASE_FREEZE_MAX_DAYS if the freeze is deliberate." >&2
-        emit release false
-        exit 1
-      fi
-    fi
-  fi
   emit release false
   exit 0
 fi
@@ -170,12 +152,7 @@ else
   # declared with the explicit `<!-- release: major -->` marker. Crossing a
   # release line stays a human decision, which is what it already is
   # everywhere else in this repo.
-  # No `grep -q` here: under `set -o pipefail` a -q grep exits on the first
-  # match and the printf feeding it dies of SIGPIPE once the body outgrows
-  # the pipe buffer (~64 KiB), turning a found `### Added` into pipeline
-  # failure => a silent patch. Seen live on the 1,369-fragment backlog
-  # compiled after #12928. Let grep read to EOF instead.
-  if printf '%s\n' "$unreleased" | grep -E '^### Added[[:space:]]*$' >/dev/null; then
+  if printf '%s\n' "$unreleased" | grep -qE '^### Added[[:space:]]*$'; then
     bump=minor
   else
     bump=patch
@@ -197,20 +174,7 @@ fi
 # Cutting a new line stays a deliberate, human, multi-step operation. If that
 # is genuinely what you want, tag it by hand on the correct branch.
 # ---------------------------------------------------------------------------
-# The release line comes from RELEASE_LINE when set (the workflow passes the
-# branch it is pinned to), else from the checked-out branch name. A detached
-# checkout — which is what actions/checkout@<sha> produces — reports "HEAD",
-# and that case MUST fail rather than fall through to the global latest tag:
-# that fall-through is exactly how the first v5 tagged-release run minted
-# v4.73.3 from the v5 branch (#7721 Phase 4 incident, 2026-09-21).
-branch_line="${RELEASE_LINE:-}"
-if [[ -z "$branch_line" ]]; then
-  branch_line="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-  if [[ "$branch_line" == "HEAD" ]]; then
-    echo "::error::cannot determine the release line: HEAD is detached and RELEASE_LINE is not set. Refusing to derive a version from the global latest tag — set RELEASE_LINE=vN (the workflow does) so only that line's tags seed the version." >&2
-    exit 1
-  fi
-fi
+branch_line="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
 if [[ "$branch_line" =~ ^v([0-9]+)$ ]]; then
   line_major="${BASH_REMATCH[1]}"
   if [[ "$bump" == "major" ]]; then
@@ -223,23 +187,8 @@ fi
 # Base version: latest vX.Y.Z tag, sorted as versions (not tag creation date,
 # which a re-tag or annotated/lightweight mix could get wrong).
 # ---------------------------------------------------------------------------
-# On a release line `vN`, only that line's own tags are the base: v4.65.0 must
-# never seed a v5 release (or the reverse). The FIRST tag on a line is always
-# vN.0.0 regardless of the inferred bump — the human chose N when they cut the
-# line, and this script never invents a major on its own authority.
-first_of_line=false
-if [[ -n "${line_major:-}" ]]; then
-  latest_tag="$(git tag -l "v${line_major}.[0-9]*.[0-9]*" | sort -V | tail -1 || true)"
-  if [[ -z "$latest_tag" ]]; then
-    first_of_line=true
-    echo "No existing v${line_major}.Y.Z tag on release line ${branch_line}; the first release of a line is v${line_major}.0.0."
-  fi
-else
-  latest_tag="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -1 || true)"
-fi
-if [[ "$first_of_line" == true ]]; then
-  base="${line_major}.0.0"
-elif [[ -z "$latest_tag" ]]; then
+latest_tag="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -1 || true)"
+if [[ -z "$latest_tag" ]]; then
   base="0.0.0"
   echo "No existing vX.Y.Z tag found; treating base version as ${base}."
 else
@@ -253,12 +202,7 @@ if ! [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ && "$patch" =~ ^[0-9]+$ ]];
   exit 1
 fi
 
-if [[ "$first_of_line" == true ]]; then
-  bump=first
-fi
 case "$bump" in
-  first)
-    ;;
   major)
     major=$((major + 1)); minor=0; patch=0
     ;;

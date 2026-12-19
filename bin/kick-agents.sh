@@ -788,21 +788,12 @@ fi
 _FAILING_FILE="/var/run/hive-metrics/ci-failing.json"
 _FAILING_INLINE=""
 _ESCALATED_INLINE=""
-_DEFERRED_INLINE=""
 if [ -f "$_FAILING_FILE" ]; then
   _FAILING_INLINE=$(python3 -c "
 import json
 d = json.load(open('$_FAILING_FILE'))
 for p in d.get('ci_failing', []):
-    # held: a held red PR is its author's to repair via the Go scheduler's
-    # FIX-BEFORE-NEW block (hivecommons/hive#7438); this shared list must not
-    # offer it to anyone else.
-    if p.get('escalated') or p.get('held'):
-        continue
-    # deferred_incident: already deferred to a still-open shared-CI incident
-    # (hivecommons/hive#10528) — nothing to repair until it closes; listed
-    # under its own heading below, never as a repair target.
-    if p.get('deferred_incident'):
+    if p.get('escalated'):
         continue
     checks = ','.join(p.get('failing_checks', [])[:4])
     print(f\"  {p['repo']}#{p['number']} [{checks}] {p['title'][:60]}\")
@@ -810,14 +801,6 @@ for p in d.get('ci_failing', []):
     if ex:
         for line in ex.split(chr(10))[:3]:
             print(f\"      ERROR: {line[:180]}\")
-" 2>/dev/null || echo "")
-  _DEFERRED_INLINE=$(python3 -c "
-import json
-d = json.load(open('$_FAILING_FILE'))
-for p in d.get('ci_failing', []):
-    if p.get('escalated') or p.get('held') or not p.get('deferred_incident'):
-        continue
-    print(f\"  {p['repo']}#{p['number']} → incident #{p['deferred_incident']} {p['title'][:60]}\")
 " 2>/dev/null || echo "")
   _ESCALATED_INLINE=$(python3 -c "
 import json
@@ -857,7 +840,7 @@ fi
 # startup, using a value it reads directly — never typed by the agent — so
 # every `gh` call the agent runs is already authenticated with NO env var and
 # NO token handling required. Do not reintroduce the cat/prefix pattern.
-_GH_AUTH_INSTR="⚙ GH AUTH: gh is already authenticated — just run gh commands directly (e.g. gh issue list, gh pr view); use hive-open-pr, not raw gh pr create, when opening PRs. Do NOT read, cat, echo, or set GH_TOKEN yourself; do NOT hardcode a token or use a PAT. If a gh command fails with an auth error, report it — do not try to work around it by fetching a token."
+_GH_AUTH_INSTR="⚙ GH AUTH: gh is already authenticated — just run gh commands directly (e.g. gh issue list, gh pr create). Do NOT read, cat, echo, or set GH_TOKEN yourself; do NOT hardcode a token or use a PAT. If a gh command fails with an auth error, report it — do not try to work around it by fetching a token."
 
 _CLUSTER_SECTION=""
 if [ -n "$_CLUSTERS_INLINE" ]; then
@@ -868,12 +851,12 @@ fi
 SCANNER_MSG="[agent:scanner] [KICK] git pull /tmp/hive. ${_SCANNER_POLICY_INSTR}
 ${_GH_AUTH_INSTR}
 YOUR WORK LIST (pre-filtered — hold/ADOPTERS/drafts excluded, classified):
-${_WORK_LIST}${_CLUSTER_SECTION}${_MERGE_INLINE}$([ -n "$_FAILING_INLINE" ] && printf '\nCI-FAILING PRs (fix these — the ERROR lines are the RAW CI evidence, start from them, do NOT guess):\n%s' "$_FAILING_INLINE")$([ -n "$_DEFERRED_INLINE" ] && printf '\n⏸ DEFERRED TO OPEN SHARED-CI INCIDENTS (no repair — do not push, retry, or comment again; each returns to CI-FAILING when its incident closes):\n%s' "$_DEFERRED_INLINE")$([ -n "$_ESCALATED_INLINE" ] && printf '\n🛑 ESCALATED (fix loop breaker tripped — do NOT open or push more fix PRs for these; a human owns them until the needs-human label is removed):\n%s' "$_ESCALATED_INLINE")
-⛔ NEVER run gh issue list, gh pr list, gh search issues, or gh search prs — the work list above is your ONLY source. You may use gh issue view, gh pr view, gh pr merge, and hive-open-pr on individual items.
+${_WORK_LIST}${_CLUSTER_SECTION}${_MERGE_INLINE}$([ -n "$_FAILING_INLINE" ] && printf '\nCI-FAILING PRs (fix these — the ERROR lines are the RAW CI evidence, start from them, do NOT guess):\n%s' "$_FAILING_INLINE")$([ -n "$_ESCALATED_INLINE" ] && printf '\n🛑 ESCALATED (fix loop breaker tripped — do NOT open or push more fix PRs for these; a human owns them until the needs-human label is removed):\n%s' "$_ESCALATED_INLINE")
+⛔ NEVER run gh issue list, gh pr list, gh search issues, or gh search prs — the work list above is your ONLY source. You may use gh issue view, gh pr view, gh pr merge, gh pr create on individual items.
 ⛔ NEVER post @copilot or @claude comments on issues. NEVER use gh issue comment to dispatch work. NEVER assign copilot-swe-agent[bot]. Posting @copilot comments does nothing and wastes cycles.
 ⛔ MERGE DISCIPLINE: You may ONLY merge PRs listed in the MERGE-READY section above. If no MERGE-READY section exists, merge NOTHING. NEVER merge a PR you created in this session — it must pass CI first and appear in a future kick's MERGE-READY list. Before merging, run 'gh pr checks <number> --repo <repo>' and verify every line shows 'pass' (ignore 'tide'). If ANY check is 'fail' or 'pending', do NOT merge — wait for the next kick.
 ⛔ MERGE METHOD: ALWAYS use 'gh pr merge <number> --squash --repo <repo>' (or 'hive-merge' where installed) for ALL repos (console, docs, console-kb, etc.). Do NOT rely on Tide or Prow to merge — Prow jobs may not trigger for bot-authored PRs. ⛔ NEVER pass --admin: bypassing branch protection caused the 2026-06-12 merge-loop incident (19 build breaks in 12h — see console .github/SCANNER-GUARDRAILS.md). If GitHub refuses the merge because required checks are pending or failing, WAIT for the next kick. Never use /lgtm or /approve as a merge strategy.
-WORKFLOW: Dispatch a sub-agent for each issue (use the Agent tool). Each agent does: 1) git worktree add /tmp/fix-NNNN -b fix/NNNN from the repo checkout, 2) cd into worktree, read the issue with its comments (gh issue view NNNN --comments), make the fix, 3) git add + git commit -s, 4) run src/scripts/issue-coauthor.sh --amend NNNN if the PR will use 'Fixes #NNNN' (exit 0 with empty output means no human to credit; if resolution fails, warn and continue), 5) git push origin fix/NNNN, 6) run hive-open-pr --body 'Fixes #NNNN'. hive-open-pr checks the trailer seam but never force-pushes; issue-coauthor.sh is the single source of truth for bot/self skips and must NEVER add Signed-off-by for anyone else. Dispatch 4-6 agents IN PARALLEL — do not work issues one-at-a-time. Use the model_recommendation for each issue (S=haiku, M=sonnet, C=opus). Bundle clustered issues into 1 agent per cluster. Skip issues with lane!=scanner. Do NOT stand by — if issues exist, work them. NEVER run vitest, npm test, npm run build, tsc, or any test/build locally. Beads: ~/scanner-beads"
+WORKFLOW: Dispatch a sub-agent for each issue (use the Agent tool). Each agent does: 1) git worktree add /tmp/fix-NNNN -b fix/NNNN from the repo checkout, 2) cd into worktree, read the issue with gh issue view, make the fix, 3) git add + git commit -s, 4) git push origin fix/NNNN, 5) gh pr create --body 'Fixes #NNNN'. Dispatch 4-6 agents IN PARALLEL — do not work issues one-at-a-time. Use the model_recommendation for each issue (S=haiku, M=sonnet, C=opus). Bundle clustered issues into 1 agent per cluster. Skip issues with lane!=scanner. Do NOT stand by — if issues exist, work them. NEVER run vitest, npm test, npm run build, tsc, or any test/build locally. Beads: ~/scanner-beads"
 
 # Build live health preamble for ci-maintainer — tells it exactly what's red RIGHT NOW
 _rh_json=$(/tmp/hive/dashboard/health-check.sh 2>/dev/null || echo '{}')

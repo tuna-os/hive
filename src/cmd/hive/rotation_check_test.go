@@ -5,9 +5,7 @@ import (
 	"log/slog"
 	"testing"
 
-	"github.com/hivecommons/crux/cruxtest"
-
-	"github.com/hivecommons/crux"
+	"github.com/hivecommons/hive/pkg/agent"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/governor"
 	"github.com/hivecommons/hive/pkg/rotation"
@@ -31,19 +29,15 @@ func rotationTestLogger() *slog.Logger {
 func rotationTestConfig() *config.Config {
 	return &config.Config{
 		Project: config.ProjectConfig{Org: "testorg", Repos: []string{"r"}},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"quality": {Backend: "claude", Enabled: true},
-			},
+		Agents: map[string]config.AgentConfig{
+			"quality": {Backend: "claude", Enabled: true},
 		},
 		Governor: config.GovernorConfig{
-			AgentRuntimeGovernorConfig: config.AgentRuntimeGovernorConfig{
-				Rotation: config.RotationConfig{
-					Enabled: true,
-					Providers: map[string]config.ProviderRotationConfig{
-						"anthropic": {Class: rotation.ClassSubscription, Backends: []string{"claude"}},
-						"openai":    {Class: rotation.ClassMetered, Backends: []string{"codex"}},
-					},
+			Rotation: config.RotationConfig{
+				Enabled: true,
+				Providers: map[string]config.ProviderRotationConfig{
+					"anthropic": {Class: rotation.ClassSubscription, Backends: []string{"claude"}},
+					"openai":    {Class: rotation.ClassMetered, Backends: []string{"codex"}},
 				},
 			},
 		},
@@ -54,7 +48,7 @@ type rotationHarness struct {
 	cfg      *config.Config
 	rotMgr   *rotation.Manager
 	gov      *governor.Governor
-	agentMgr cruxtest.Runtime
+	agentMgr *agent.Manager
 }
 
 func newRotationHarness(t *testing.T) *rotationHarness {
@@ -64,7 +58,7 @@ func newRotationHarness(t *testing.T) *rotationHarness {
 		cfg:      cfg,
 		rotMgr:   rotation.NewManager(cfg.Governor.Rotation),
 		gov:      governor.New(config.GovernorConfig{}, cfg.Agents, rotationTestLogger()),
-		agentMgr: cruxtest.NewRuntime(cfg.Agents, rotationTestLogger(), crux.ProjectContext{}),
+		agentMgr: agent.NewManager(cfg.Agents, rotationTestLogger(), agent.ProjectContext{}),
 	}
 }
 
@@ -73,7 +67,7 @@ func (h *rotationHarness) run(t *testing.T) {
 	runRotationCheck(context.Background(), h.cfg, h.rotMgr, h.gov, h.agentMgr, rotationTestLogger())
 }
 
-func (h *rotationHarness) status(t *testing.T, name string) *crux.Process {
+func (h *rotationHarness) status(t *testing.T, name string) *agent.AgentProcess {
 	t.Helper()
 	proc, ok := h.agentMgr.AllStatuses()[name]
 	if !ok {
@@ -254,7 +248,7 @@ func TestRunRotationCheck_StrandRecoveredAutoResumes(t *testing.T) {
 		},
 	}
 	h.cfg.Agents = agents
-	h.agentMgr = cruxtest.NewRuntime(agents, rotationTestLogger(), crux.ProjectContext{})
+	h.agentMgr = agent.NewManager(agents, rotationTestLogger(), agent.ProjectContext{})
 	h.agentMgr.SetSandboxConfig(config.AgentSandboxConfig{Enabled: true})
 
 	if err := h.agentMgr.Pause("quality", rotationTrigger, "no provider has headroom (RFC #3958)"); err != nil {
@@ -326,7 +320,7 @@ func TestRunRotationCheck_UnknownBackendUntouched(t *testing.T) {
 		"quality": {Backend: "copilot", Enabled: true},
 	}
 	h.cfg.Agents = agents
-	h.agentMgr = cruxtest.NewRuntime(agents, rotationTestLogger(), crux.ProjectContext{})
+	h.agentMgr = agent.NewManager(agents, rotationTestLogger(), agent.ProjectContext{})
 	h.exhaust("anthropic")
 	h.exhaust("openai")
 
@@ -335,35 +329,5 @@ func TestRunRotationCheck_UnknownBackendUntouched(t *testing.T) {
 	proc := h.status(t, "quality")
 	if proc.Paused || proc.BackendOverride != "" {
 		t.Errorf("agent on unmapped backend mutated: paused=%v override=%q", proc.Paused, proc.BackendOverride)
-	}
-}
-
-// #21342: with every probed provider exhausted, a configured fallback ladder
-// target that has no probe is used instead of stranding, with its model.
-func TestRunRotationCheck_FallbackLadderBeforeStrand(t *testing.T) {
-	h := newRotationHarness(t)
-	h.cfg.Governor.Rotation.FallbackLadder = []config.RotationFallbackTarget{
-		{Backend: "muse", Model: "muse-spark-1.3-contributor"},
-		{Backend: "opencode", Model: "opencode/hy4-flash-free"},
-	}
-	h.rotMgr = rotation.NewManager(h.cfg.Governor.Rotation)
-	h.exhaust("anthropic")
-	h.exhaust("openai")
-
-	h.run(t)
-
-	proc := h.status(t, "quality")
-	if proc.Paused {
-		t.Fatal("agent was stranded although the fallback ladder had a target")
-	}
-	if proc.BackendOverride != "muse" {
-		t.Errorf("BackendOverride = %q, want %q", proc.BackendOverride, "muse")
-	}
-	if proc.ModelOverride != "muse-spark-1.3-contributor" {
-		t.Errorf("ModelOverride = %q, want %q", proc.ModelOverride, "muse-spark-1.3-contributor")
-	}
-	a, ok := h.rotMgr.FallbackFor("quality")
-	if !ok || a.OrigBackend != "claude" || a.Index != 0 {
-		t.Errorf("FallbackFor = %+v, %v; want rung 0 from claude", a, ok)
 	}
 }

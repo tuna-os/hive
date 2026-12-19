@@ -22,7 +22,7 @@ import (
 // Justfile (and, for the container entrypoint below, contributor-agent.sh)
 // rather than restating them, so neither spawn site can regress quietly.
 //
-// The Justfile's local-mode recipe and contributor-relay.js's relaunchCLI() were
+// The Justfile's local-mode recipe and contributor-relay.sh's relaunchCLI() were
 // fixed first; contributor-agent.sh — the DEFAULT docker/container-mode
 // entrypoint (`just contribute-hive` defaults to mode="docker") — launches the
 // CLI the identical way and is just as exposed, so it gets the identical fix and
@@ -91,8 +91,8 @@ func requireCdBeforeCmd(t *testing.T, block, label string) {
 	if sendKeys == "" {
 		t.Fatalf("%s: no send-keys line launching the CLI found in the block", label)
 	}
-	if !strings.Contains(sendKeys, `contributor_agent_pane_command "$HIVE_AGENT_CWD"`) {
-		t.Errorf("%s: the CLI launch must use the pane helper with a durable cwd — a tmux server can hand the pane a "+
+	if !strings.Contains(sendKeys, "cd ") {
+		t.Errorf("%s: the CLI launch must cd into a durable directory first — a tmux server can hand the pane a "+
 			"DELETED cwd, and a backend that needs a resolvable one then dies seconds into its first task: %s",
 			label, strings.TrimSpace(sendKeys))
 	}
@@ -138,6 +138,11 @@ func TestContributorAgentPinsPaneWorkingDirectory(t *testing.T) {
 
 	requireCdBeforeCmd(t, block, "contributor-agent.sh")
 
+	if strings.Contains(block, `cd $(printf %q "$HIVE_WORKSPACE_DIR")`) {
+		t.Error("the launch must not cd into $HIVE_WORKSPACE_DIR itself — that is the per-task clone directory " +
+			"the task lifecycle can delete and recreate, which would reintroduce the #4046 trap")
+	}
+
 	// Defense in depth, correct on a healthy server (but not sufficient alone).
 	if !strings.Contains(block, "new-session") || !strings.Contains(block, "-c ") {
 		t.Error("new-session should also pass -c so a healthy server starts the pane in the right directory")
@@ -147,7 +152,7 @@ func TestContributorAgentPinsPaneWorkingDirectory(t *testing.T) {
 func TestContributeHiveExportsLaunchCommandForRelayRelaunch(t *testing.T) {
 	block := contributeHiveLaunchBlock(t)
 	if !strings.Contains(block, "export AGENT_LAUNCH_CMD=") {
-		t.Fatal("local contribute-hive must export the exact launch command for contributor-relay.js relaunches")
+		t.Fatal("local contribute-hive must export the exact launch command for contributor-relay.sh relaunches")
 	}
 	if !strings.Contains(block, "$AGENT_LAUNCH_CMD") {
 		t.Fatal("the first local launch must use the same AGENT_LAUNCH_CMD value the relay will reuse")

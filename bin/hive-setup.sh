@@ -25,7 +25,7 @@
 #   L1: (local tooling only — no hive needed)
 #   L2: supervisor scanner reviewer (analysis + issue filing, NO PRs)
 #   L3: supervisor scanner reviewer architect (opens PRs)
-#   L4: supervisor scanner reviewer architect outreach sec-check (autonomous)
+#   L4: supervisor scanner reviewer architect outreach sec-check (full autonomy)
 #   L5+: supervisor scanner reviewer architect outreach sec-check strategist quality
 
 set -euo pipefail
@@ -191,7 +191,7 @@ project:
   name: ${TARGET_REPO_NAME}
   repos:
     - ${TARGET_REPO_NAME}
-  # ai_author: <bot-login>   # leave unset to author as the App bot; never a maintainer's own login
+  ai_author: clubanderson
   primary_repo: ${TARGET_REPO_NAME}
   acmm_level: ${ACMM_LEVEL}
   open_prs: ${PR_ENABLED}
@@ -243,6 +243,7 @@ notifications:
 
 dashboard:
   port: 3001
+  snapshot_dir: /data/snapshots
   auth_token: \${HIVE_DASHBOARD_TOKEN}
 
 data:
@@ -296,20 +297,13 @@ log "  Compose: ${COMPOSE_OUT}"
 log "Phase 7/8: Writing .env file..."
 
 ENV_FILE="${HIVE_DIR}/.env"
-# Contains live credentials. Remove any stale copy (an older run may have left
-# it 0644) and create the new one under umask 077 so it is 0600 from the first
-# byte — no touch-then-chmod window where another local user could open it.
-rm -f "$ENV_FILE"
-(
-  umask 077
-  cat > "$ENV_FILE" << ENVEOF
+cat > "$ENV_FILE" << ENVEOF
 HIVE_GITHUB_TOKEN=${GH_TOKEN}
 HIVE_DASHBOARD_TOKEN=${DASHBOARD_TOKEN}
 ANTHROPIC_API_KEY=${ANTHROPIC_KEY}
 NTFY_SERVER=
 NTFY_TOPIC=hive-${TARGET_REPO_NAME}
 ENVEOF
-)
 
 log "  .env: ${ENV_FILE}"
 

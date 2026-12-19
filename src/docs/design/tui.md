@@ -219,7 +219,7 @@ target for T3 (grid) and T5/T7/T9/T11 (pane contents); it is not a golden file.
 │  ─────────────────────────────────    │  11:57:03  bead bd-1042 closed       │
 │  total         1.7M     131.5k $5.80  │  11:55:44  governor QUIET → BUSY     │
 ├───────────────────────────────────────┴──────────────────────────────────────┤
-│tab focus  p pause  m model  A acmm  K kick  a attach  H hives  ? help  q quit│
+│ tab focus  j/k move  p pause  m model  K kick  A acmm  a attach  ? help  q quit│
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -243,29 +243,19 @@ Notes the sketch encodes, for the tasks that implement it:
 | Key | Action | Scope | Task |
 |---|---|---|---|
 | `tab` / `shift+tab` | Cycle pane focus forward / backward | global | T3 |
-| `j` / `k`, `↓` / `↑` | Move the selection within the focused pane | focused pane | T3, T11, #8309 |
+| `j` / `k`, `↓` / `↑` | Move the selection within the focused pane | focused pane | T3, T11 |
 | `p` | Pause or resume the selected agent | Agents pane | T15 |
 | `m` | Open the model picker for the selected agent | Agents pane | T17 |
 | `K` | Kick the selected agent now | Agents pane | T21 |
-| `i` | Open the read-only agent detail view: live output (`GET /api/pane/{agent}`) and recent kick outcomes (`GET /api/kick-outcomes?agent=`) for the selected agent; `j` / `k` step to the next agent, `r` refreshes, `esc` or `i` closes | Agents pane | [#23376](https://github.com/hivecommons/hive/issues/23376) |
-| `c` | Open the agent controls: restart, reset restarts, reasoning effort, backend switch and pin/unpin for the selected agent, each behind a y/n question naming the agent and the change | Agents pane | [#23375](https://github.com/hivecommons/hive/issues/23375) |
-| `r` | Focus the Runs pane | global | [#8309](https://github.com/hivecommons/hive/issues/8309) |
 | `A` | Open the ACMM level overlay | global | T19 |
-| `a` | Attach to the selected agent, or approve the selected run checkpoint | Agents / Runs panes | T22, [#8309](https://github.com/hivecommons/hive/issues/8309) |
-| `x` | Reject the selected run checkpoint | Runs pane | [#8309](https://github.com/hivecommons/hive/issues/8309) |
-| `H` | Open the Hives overlay: the contributor profiles this machine can lend a CLI to, with `enter` to switch, `a` add, `d` remove, `r` rename | global | [#8128](https://github.com/hivecommons/hive/issues/8128) |
-| `C` | Open the read-only Contributors roster: list `GET /api/contributors`, `r` refreshes, `esc` closes | global | [#23382](https://github.com/hivecommons/hive/issues/23382) |
-| `S` | Open the Inception sessions overlay: list `GET /api/sessions`, `enter` attaches to the selected session by id through the remote-terminal path | global | [#23380](https://github.com/hivecommons/hive/issues/23380) |
-| `F` | Open the fleet controls overlay: circuit breaker, Drain mode and governor boost | global | [#23374](https://github.com/hivecommons/hive/issues/23374) |
-| `D` | Open the approvals desk: list `GET /api/approvals`, `a` / `x` approve or deny the selection or the cursor's request after a y/n confirmation, through `POST /api/approvals/resolve` or `/bulk` | global | [#23378](https://github.com/hivecommons/hive/issues/23378) |
-| `Q` | Open the read-only review queue: list `GET /api/review/queue` in the server's order with each item's reference, the action it needs and why; `j` / `k` move, `r` refreshes, an empty queue and an unavailable one read differently | global | [#23377](https://github.com/hivecommons/hive/issues/23377) |
+| `a` | Attach to the selected agent's tmux session (**local only**) | Agents pane | T22 |
 | `?` | Toggle the help overlay | global | T23 |
 | `q` / `ctrl+c` | Quit | global | T1 |
 
 Conventions these bindings assume:
 
 - **Case is meaningful.** `K` kicks and `A` opens ACMM, while `k` moves the
-  cursor up and `a` attaches or approves only in the pane where that action applies. The destructive-ish member of each pair is the
+  cursor up and `a` attaches. The destructive-ish member of each pair is the
   shifted one, deliberately: `k` is pressed constantly during navigation and
   must never be one missed shift away from an action.
 - **Actions apply to the selection in the focused pane**, never to a global
@@ -277,12 +267,6 @@ Conventions these bindings assume:
   the same screen.
 - `q` quits from the top level only once overlays exist; an open overlay should
   consume it (T23).
-- **One overlay is not about this hive.** `H` lists the hives the MACHINE can
-  lend a CLI to — the contributor profiles in `~/.config/hive/profiles.yml`, not
-  anything the dashboard API knows about — so it is global rather than addressed
-  at a pane, and it reads and writes through `pkg/hivectl`, the same functions
-  `hivectl hives` uses. It is also the only overlay with text fields: while one
-  is composing, ordinary letters are characters, not bindings.
 
 ---
 

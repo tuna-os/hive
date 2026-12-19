@@ -50,7 +50,7 @@ func TestLinearAgentUIHasNoUndefinedCallees(t *testing.T) {
 		"showToast",
 	} {
 		defined := regexp.MustCompile(`(?:function\s+` + regexp.QuoteMeta(fn) + `\s*\(|(?:const|let|var)\s+` + regexp.QuoteMeta(fn) + `\s*=)`)
-		if !jsDeclaredNear(html, fn, defined) {
+		if !defined.MatchString(html) {
 			t.Errorf("index.html calls %s() from the Linear agent UI but never defines it", fn)
 		}
 	}

@@ -8,8 +8,27 @@ import (
 	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
-	"github.com/hivecommons/hive/pkg/imageref"
 )
+
+// Config-drift detection.
+//
+// Every incident this exists for was silent: the hub already RECEIVED the data
+// that would have flagged it (a spoke reporting a branch nobody else runs, a
+// GitHub App that was never installed, a health check failing for hours, an
+// upgrade wedged since last week) but nothing in the UI ever compared a hive
+// against its fleet or against itself a minute ago. Drift signals do that
+// comparison server-side, once per My Hives request, and ride back on the same
+// payload so the table can render them without a second call.
+//
+// Two rules shape the whole model:
+//
+//  1. Derive the norm, don't hardcode it. "Behind" and "wrong branch" are
+//     relative to what the rest of the fleet is actually running (the modal
+//     branch/version across online hives), so the model stays correct when the
+//     fleet moves to a new branch without anyone editing this file.
+//  2. Never flag a placeholder for a claimed-hive concern. An unassigned pool
+//     slot legitimately has no GitHub App, no tokens, no agents and ACMM 0;
+//     flagging those would bury the real signals under pool noise.
 
 // DriftSeverity ranks a signal so a row can show its worst one and the fleet
 // summary can sort by urgency.
@@ -330,7 +349,20 @@ func imageTagOf(ref string) string {
 // Returns false (no signal) for: an empty ref, and a ref with no tag separator
 // at all — both are "unknown", not "pinned".
 func imageRefIsPinned(ref string) bool {
-	return imageref.IsPinned(ref)
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return false // unknown image: old spoke, or not running in-cluster
+	}
+	// A digest pin ("...@sha256:...") is unambiguous positive evidence.
+	if strings.Contains(ref, "@") {
+		return true
+	}
+	// Otherwise a tag must be parseable before any claim can be made. Only a
+	// colon AFTER the last '/' is a tag; an earlier one is a registry port.
+	if imageTagOf(ref) == "" {
+		return false // malformed or untagged — unknown, so stay silent
+	}
+	return !imageTagIsMutable(ref)
 }
 
 // healthFailingChecks returns the names of checks that are not passing, with
@@ -437,7 +469,7 @@ func computeDrift(h MyHiveEntry, norm fleetNorm, latestSHAs map[string]string, n
 		if !ok || started.IsZero() {
 			add(DriftKindUpgradeStuck, DriftWarn,
 				"Upgrade in flight with no recorded start time — the hub cannot tell how long it has been running")
-		} else if age := now.Sub(started); age > staleUpgradeTimeout && !upgradeDrainActive(h.UpgradeDrainUntil, now) {
+		} else if age := now.Sub(started); age > staleUpgradeTimeout {
 			target := h.UpgradeTarget
 			if target == "" {
 				target = "an unrecorded target"
@@ -472,18 +504,7 @@ func computeDrift(h MyHiveEntry, norm fleetNorm, latestSHAs map[string]string, n
 	// difference between reporting a real pin and telling an operator eleven
 	// healthy rolling hives can never be upgraded. A genuine pin (SHA tag,
 	// release tag, or digest) still fires, and still fires critical.
-	if h.DigestPin != nil && h.DigestPin.Digest != "" {
-		// A hub-recorded pin is an operator's deliberate rollback, not a hive
-		// that quietly fell off the train: report it at info with its
-		// provenance so the row still says "outside the upgrade train" without
-		// paging anyone about a decision they made on purpose (#6290).
-		who := h.DigestPin.By
-		if who == "" {
-			who = "an operator"
-		}
-		add(DriftKindPinnedImage, DriftInfo,
-			fmt.Sprintf("Image pinned to %s by %s - outside the upgrade train until unpinned", h.DigestPin.Digest, who))
-	} else if imageRefIsPinned(h.ImageRef) {
+	if imageRefIsPinned(h.ImageRef) {
 		label := imageTagOf(h.ImageRef)
 		if label == "" {
 			label = h.ImageRef

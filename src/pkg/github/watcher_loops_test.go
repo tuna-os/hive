@@ -39,13 +39,6 @@ func countingServer(t *testing.T, hits *atomic.Int64, match func(*http.Request) 
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		// The person's-PR base gate (#20634) resolves the default branch
-		// with GET /repos/{owner}/{repo}; a list body there fails the lookup
-		// and the PR request is retried forever.
-		if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/repos/o/r") {
-			_, _ = io.WriteString(w, `{"default_branch":"main"}`)
-			return
-		}
 		if strings.Contains(r.URL.Path, "/compare/") {
 			_, _ = io.WriteString(w, `{"files":[]}`)
 			return
@@ -255,15 +248,10 @@ func TestStartPRRequestWatcher_DispatchesQueuedRequest(t *testing.T) {
 	done := c.StartPRRequestWatcher(ctx, func(string, int) error { return nil }, nil, nil)
 	drainAfter(t, cancel, done)
 
-	if _, err := WritePRRequest(dir, PRRequest{Repo: "o/r", Head: "f", Base: "main", Title: "t", Body: "a change", Agent: "a"}); err != nil {
+	if _, err := WritePRRequest(dir, PRRequest{Repo: "o/r", Head: "f", Base: "main", Title: "t", Agent: "a"}); err != nil {
 		t.Fatal(err)
 	}
-	// One PR-open attempt runs the whole gate chain (claims, content scan,
-	// dedupe lookups) as sequential HTTP round trips before the POST this
-	// counts, so under -race on a loaded runner the first attempt can outlast
-	// the 5s the lighter merge/review loops get. Poll to a generous deadline;
-	// a passing run still returns on the first observation.
-	if !waitFor(t, 30*time.Second, func() bool { return created.Load() > 0 }) {
+	if !waitFor(t, 5*time.Second, func() bool { return created.Load() > 0 }) {
 		t.Fatal("the ticker loop never picked up a queued PR request")
 	}
 }
@@ -282,7 +270,7 @@ func TestStartPRRequestWatcher_StopsOnContextCancel(t *testing.T) {
 	cancel()
 	<-done
 
-	if _, err := WritePRRequest(dir, PRRequest{Repo: "o/r", Head: "g", Base: "main", Title: "t", Body: "a change", Agent: "a"}); err != nil {
+	if _, err := WritePRRequest(dir, PRRequest{Repo: "o/r", Head: "g", Base: "main", Title: "t", Agent: "a"}); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)

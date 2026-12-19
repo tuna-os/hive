@@ -252,12 +252,14 @@ func TestCovD_SweepWorkspaces(t *testing.T) {
 	logger := testLoggerCovD()
 
 	// missing root → early Debug+return (default macOS path has no /data/agents).
-	setAgentWorkspaceRootForTest(t, filepath.Join(t.TempDir(), "does-not-exist"))
+	oldRoot := agentWorkspaceRoot
+	agentWorkspaceRoot = filepath.Join(t.TempDir(), "does-not-exist")
 	sweepWorkspaces(logger, nil)
 
 	// Build a real temp workspace tree.
 	root := t.TempDir()
-	setAgentWorkspaceRootForTest(t, root)
+	agentWorkspaceRoot = root
+	defer func() { agentWorkspaceRoot = oldRoot }()
 
 	agentDir := filepath.Join(root, "scanner")
 	if err := os.MkdirAll(agentDir, 0o755); err != nil {

@@ -22,10 +22,8 @@ import (
 func gateCfg(t *testing.T, globalEnabled bool, globalImage string, agents map[string]AgentConfig) *Config {
 	t.Helper()
 	return &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			AgentSandbox: AgentSandboxConfig{Enabled: globalEnabled, Image: globalImage},
-			Agents:       agents,
-		},
+		AgentSandbox: AgentSandboxConfig{Enabled: globalEnabled, Image: globalImage},
+		Agents:       agents,
 	}
 }
 

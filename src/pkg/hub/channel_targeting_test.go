@@ -29,9 +29,6 @@ func resetChannelRevisionCache(t *testing.T) {
 func stubChannelRevisions(t *testing.T, byTag map[string]string) *int32 {
 	t.Helper()
 	resetChannelRevisionCache(t)
-	// Any floor remembered from a previous test's channel→SHA table is stale by
-	// construction; drop it with the table it was derived from.
-	resetChannelTargetFloorsForTest()
 	var calls int32
 	orig := ghcrTagRevision
 	ghcrTagRevision = func(repo, tag string, _ *slog.Logger) string {
@@ -42,7 +39,6 @@ func stubChannelRevisions(t *testing.T, byTag map[string]string) *int32 {
 		return byTag[tag]
 	}
 	t.Cleanup(func() {
-		waitChannelTargetRefreshes(t)
 		ghcrTagRevision = orig
 		resetChannelRevisionCache(t)
 	})
@@ -63,37 +59,6 @@ func stubBranchHead(t *testing.T, branch, sha string) {
 	})
 }
 
-func stubChannelImageSelection(t *testing.T, commits []branchSHAInfo, exists map[string]bool, verified bool) {
-	t.Helper()
-	// The monotonic target floor is package state keyed by branch|channel, so a
-	// target remembered under one test's stubbed commit list would otherwise
-	// constrain the next test's.
-	resetChannelTargetFloorsForTest()
-	origList := listChannelBranchCommits
-	origExists := channelSpokeImageTagExists
-	listChannelBranchCommits = func(string, *slog.Logger) []branchSHAInfo {
-		return commits
-	}
-	channelSpokeImageTagExists = func(tag string, _ *slog.Logger) (bool, bool) {
-		if !verified {
-			return false, false
-		}
-		return exists[shortSHA(tag)], true
-	}
-	t.Cleanup(func() {
-		listChannelBranchCommits = origList
-		channelSpokeImageTagExists = origExists
-	})
-}
-
-func stubChannelImageVerificationUnavailable(t *testing.T) {
-	t.Helper()
-	resetChannelTargetFloorsForTest()
-	origList := listChannelBranchCommits
-	listChannelBranchCommits = func(string, *slog.Logger) []branchSHAInfo { return nil }
-	t.Cleanup(func() { listChannelBranchCommits = origList })
-}
-
 func TestSpokeReleaseChannel(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -111,7 +76,6 @@ func TestSpokeReleaseChannel(t *testing.T) {
 		// targeting stable there aims at a channel it is not on yet.
 		{"reported tag wins over intent", "ghcr.io/hivecommons/hive:v4-latest", "stable", ""},
 		{"reported channel wins over a different intent", "ghcr.io/hivecommons/hive:candidate", "stable", "candidate"},
-		{"immutable sha tag keeps tracked channel", "ghcr.io/hivecommons/hive:526ef71", "stable", "stable"},
 		// Spokes too old to report an image ref fall back to intent.
 		{"no image ref falls back to tracked channel", "", "stable", "stable"},
 		{"no image ref, no channel", "", "", ""},
@@ -127,50 +91,12 @@ func TestSpokeReleaseChannel(t *testing.T) {
 	}
 }
 
-// TestResolveSpokeReleaseChannel pins the exported, read-only companion the
-// spoke dashboard uses (#7092): it must agree with spokeReleaseChannel on the
-// resolved name, AND additionally report the resolved flag and the observed
-// image tag so the dashboard can render an honest "unknown (tag: …)" instead of
-// a fabricated default.
-func TestResolveSpokeReleaseChannel(t *testing.T) {
-	cases := []struct {
-		name         string
-		imageRef     string
-		tracked      string
-		wantChannel  string
-		wantResolved bool
-		wantTag      string
-	}{
-		{"channel tag", "ghcr.io/hivecommons/hive:stable", "", "stable", true, "stable"},
-		{"branch tag resolves unknown, tag preserved", "ghcr.io/hivecommons/hive:v4-latest", "", "", false, "v4-latest"},
-		{"sha pin resolves unknown, tag preserved", "ghcr.io/hivecommons/hive:526ef71", "", "", false, "526ef71"},
-		{"no image ref falls back to tracked channel", "", "candidate", "candidate", true, ""},
-		{"no image ref, no channel resolves unknown", "", "", "", false, ""},
-		{"reported tag wins over intent, unknown with tag", "ghcr.io/hivecommons/hive:v4-latest", "stable", "", false, "v4-latest"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ch, resolved, tag := ResolveSpokeReleaseChannel(tc.imageRef, tc.tracked)
-			if ch != tc.wantChannel || resolved != tc.wantResolved || tag != tc.wantTag {
-				t.Errorf("ResolveSpokeReleaseChannel(%q, %q) = (%q, %v, %q), want (%q, %v, %q)",
-					tc.imageRef, tc.tracked, ch, resolved, tag, tc.wantChannel, tc.wantResolved, tc.wantTag)
-			}
-			// The exported wrapper and the internal helper must never disagree
-			// on the resolved name.
-			if got := spokeReleaseChannel(tc.imageRef, tc.tracked); got != ch {
-				t.Errorf("ResolveSpokeReleaseChannel channel %q disagrees with spokeReleaseChannel %q", ch, got)
-			}
-		})
-	}
-}
-
 // TestReachableUpgradeTargetPrefersChannelOverBranchHead is the regression test
 // for #5994: a spoke tracking :stable must be targeted at the commit :stable
 // carries, never at the newer branch head the soak policy is withholding.
 func TestReachableUpgradeTargetPrefersChannelOverBranchHead(t *testing.T) {
 	stubBranchHead(t, "v4", "526ef71")
 	stubChannelRevisions(t, map[string]string{"stable": "77ba848"})
-	stubChannelImageVerificationUnavailable(t)
 	s := &HubServer{logger: targetingLogger()}
 
 	got := s.reachableUpgradeTarget("v4", "ghcr.io/hivecommons/hive:stable", "stable")
@@ -206,7 +132,6 @@ func TestReachableUpgradeTargetBranchSpokeUsesBranchHead(t *testing.T) {
 func TestReachableUpgradeTargetUnresolvedChannelSuppresses(t *testing.T) {
 	stubBranchHead(t, "v4", "526ef71")
 	stubChannelRevisions(t, map[string]string{}) // nothing resolves
-	stubChannelImageVerificationUnavailable(t)
 	s := &HubServer{logger: targetingLogger()}
 
 	got := s.reachableUpgradeTarget("v4", "ghcr.io/hivecommons/hive:stable", "stable")
@@ -218,97 +143,6 @@ func TestReachableUpgradeTargetUnresolvedChannelSuppresses(t *testing.T) {
 	}
 	if got.Channel != ReleaseChannelStable {
 		t.Errorf("Channel = %q, want %q so the refusal can name the channel", got.Channel, ReleaseChannelStable)
-	}
-}
-
-func TestReachableUpgradeTargetWalksChannelBranchForNewestPublishedImage(t *testing.T) {
-	stubBranchHead(t, "v5", "head999")
-	stubChannelRevisions(t, map[string]string{ReleaseChannelCandidate: "old1111"})
-	stubChannelImageSelection(t, []branchSHAInfo{
-		{SHA: "head999"},
-		{SHA: "gap8888"},
-		{SHA: "new7777"},
-		{SHA: "old1111"},
-	}, map[string]bool{"new7777": true, "old1111": true}, true)
-	s := &HubServer{logger: targetingLogger()}
-
-	got := s.reachableUpgradeTarget("v5", "ghcr.io/hivecommons/hive:candidate", ReleaseChannelCandidate)
-	if !got.Resolved || got.SHA != "new7777" || got.Channel != ReleaseChannelCandidate {
-		t.Fatalf("reachable target = %+v, want newest published per-SHA image new7777 on candidate", got)
-	}
-}
-
-func TestChannelPublishedImageTargetReportsFloatingLagAndPendingImages(t *testing.T) {
-	stubChannelImageSelection(t, []branchSHAInfo{
-		{SHA: "head999"},
-		{SHA: "new7777"},
-		{SHA: "old1111"},
-	}, map[string]bool{"new7777": true, "old1111": true}, true)
-
-	got := channelPublishedImageTarget("v5", ReleaseChannelCandidate, "old1111", targetingLogger())
-	if got.SHA != "new7777" || got.FloatingSHA != "old1111" || got.PendingImageCommits != 1 || got.VerificationUnavailable {
-		t.Fatalf("channel target = %+v, want SHA new7777, floating old1111, one pending image commit", got)
-	}
-}
-
-func TestChannelPublishedImageTargetFallsBackWhenNoNewerImageExists(t *testing.T) {
-	stubChannelImageSelection(t, []branchSHAInfo{
-		{SHA: "head999"},
-		{SHA: "old1111"},
-	}, map[string]bool{"old1111": true}, true)
-
-	got := channelPublishedImageTarget("v5", ReleaseChannelCandidate, "old1111", targetingLogger())
-	if got.SHA != "old1111" || got.PendingImageCommits != 1 || got.VerificationUnavailable {
-		t.Fatalf("channel target = %+v, want floating SHA old1111 with one newer commit awaiting image", got)
-	}
-}
-
-func TestChannelPublishedImageTargetSkipsUnpublishedFloatingSHA(t *testing.T) {
-	stubChannelImageSelection(t, []branchSHAInfo{
-		{SHA: "head999"},
-		{SHA: "tip2222"},
-		{SHA: "old1111"},
-	}, map[string]bool{"old1111": true}, true)
-
-	got := channelPublishedImageTarget("v5", ReleaseChannelCandidate, "tip2222", targetingLogger())
-	if got.SHA != "old1111" || got.PendingImageCommits != 2 || got.VerificationUnavailable {
-		t.Fatalf("channel target = %+v, want newest published ancestor old1111 when floating tip image is unpublished", got)
-	}
-}
-
-func TestChannelPublishedImageTargetSuppressesWhenNoPublishedImageExists(t *testing.T) {
-	stubChannelImageSelection(t, []branchSHAInfo{
-		{SHA: "head999"},
-		{SHA: "tip2222"},
-	}, map[string]bool{}, true)
-
-	got := channelPublishedImageTarget("v5", ReleaseChannelCandidate, "tip2222", targetingLogger())
-	if got.SHA != "" || got.FloatingSHA != "tip2222" || got.VerificationUnavailable {
-		t.Fatalf("channel target = %+v, want no reachable SHA while tip image is unpublished", got)
-	}
-}
-
-func TestChannelPublishedImageTargetFallsBackWhenVerificationUnavailable(t *testing.T) {
-	stubChannelImageSelection(t, []branchSHAInfo{
-		{SHA: "head999"},
-		{SHA: "old1111"},
-	}, nil, false)
-
-	got := channelPublishedImageTarget("v5", ReleaseChannelCandidate, "old1111", targetingLogger())
-	if got.SHA != "old1111" || !got.VerificationUnavailable {
-		t.Fatalf("channel target = %+v, want floating SHA with verification-unavailable hint", got)
-	}
-}
-
-func TestChannelPublishedImageTargetDoesNotUseBranchUnlessFloatingSHAIsInHistory(t *testing.T) {
-	stubChannelImageSelection(t, []branchSHAInfo{
-		{SHA: "new7777"},
-		{SHA: "head999"},
-	}, map[string]bool{"new7777": true}, true)
-
-	got := channelPublishedImageTarget("old-line", ReleaseChannelCandidate, "old1111", targetingLogger())
-	if got.SHA != "old1111" || !got.VerificationUnavailable {
-		t.Fatalf("channel target = %+v, want floating SHA and unavailable hint when branch history does not contain it", got)
 	}
 }
 
@@ -365,7 +199,6 @@ func TestChannelRevisionSHARetriesAfterFailure(t *testing.T) {
 		return answer
 	}
 	t.Cleanup(func() {
-		waitChannelTargetRefreshes(t)
 		ghcrTagRevision = orig
 		resetChannelRevisionCache(t)
 	})
@@ -415,7 +248,7 @@ func TestGhcrTagRevisionWalksIndexToRevisionLabel(t *testing.T) {
 
 	savedBase := ghcrBase
 	ghcrBase = srv.URL
-	t.Cleanup(func() { waitChannelTargetRefreshes(t); ghcrBase = savedBase })
+	t.Cleanup(func() { ghcrBase = savedBase })
 
 	got := ghcrTagRevision(ghcrRepoSpoke, ReleaseChannelStable, targetingLogger())
 	if got != shortSHA(fullSHA) {
@@ -444,7 +277,7 @@ func TestGhcrTagRevisionHandlesSinglePlatformManifest(t *testing.T) {
 
 	savedBase := ghcrBase
 	ghcrBase = srv.URL
-	t.Cleanup(func() { waitChannelTargetRefreshes(t); ghcrBase = savedBase })
+	t.Cleanup(func() { ghcrBase = savedBase })
 
 	if got := ghcrTagRevision(ghcrRepoSpoke, ReleaseChannelCandidate, targetingLogger()); got != shortSHA(fullSHA) {
 		t.Errorf("ghcrTagRevision = %q, want %q", got, shortSHA(fullSHA))
@@ -469,7 +302,7 @@ func TestGhcrTagRevisionMissingLabelResolvesEmpty(t *testing.T) {
 
 	savedBase := ghcrBase
 	ghcrBase = srv.URL
-	t.Cleanup(func() { waitChannelTargetRefreshes(t); ghcrBase = savedBase })
+	t.Cleanup(func() { ghcrBase = savedBase })
 
 	if got := ghcrTagRevision(ghcrRepoSpoke, ReleaseChannelStable, targetingLogger()); got != "" {
 		t.Errorf("ghcrTagRevision = %q, want \"\" when the revision label is absent", got)
@@ -498,7 +331,7 @@ func TestGhcrManifestBodyFailureModes(t *testing.T) {
 
 			savedBase := ghcrBase
 			ghcrBase = srv.URL
-			t.Cleanup(func() { waitChannelTargetRefreshes(t); ghcrBase = savedBase })
+			t.Cleanup(func() { ghcrBase = savedBase })
 
 			if got := ghcrManifestBody(srv.Client(), "t", ghcrRepoSpoke, ReleaseChannelStable, targetingLogger()); got != nil {
 				t.Errorf("ghcrManifestBody() = %+v, want nil", got)
@@ -537,7 +370,7 @@ func TestGhcrTagRevisionBlobFailureModes(t *testing.T) {
 
 			savedBase := ghcrBase
 			ghcrBase = srv.URL
-			t.Cleanup(func() { waitChannelTargetRefreshes(t); ghcrBase = savedBase })
+			t.Cleanup(func() { ghcrBase = savedBase })
 
 			if got := ghcrTagRevision(ghcrRepoSpoke, ReleaseChannelStable, targetingLogger()); got != "" {
 				t.Errorf("ghcrTagRevision = %q, want \"\" when config blob cannot be read", got)
@@ -573,9 +406,6 @@ func TestHeartbeatTargetsTheSpokesChannelNotBranchHead(t *testing.T) {
 	resetCommitOrderState(t)
 	stubBranchHead(t, "v2", "526ef71")
 	stubChannelRevisions(t, map[string]string{"stable": "77ba848"})
-	// An instruction is gated on the target being PROVEN newer than the running
-	// build, so the ancestry answer has to be known for the beat to deliver.
-	seedCommitOrder("old1111", "77ba848", false)
 	srv := newHubServerForTest(t)
 	srv.setHubSecret("")
 
@@ -720,251 +550,11 @@ func TestGhcrTagRevisionFailsClosed(t *testing.T) {
 			t.Cleanup(srv.Close)
 			savedBase := ghcrBase
 			ghcrBase = srv.URL
-			t.Cleanup(func() { waitChannelTargetRefreshes(t); ghcrBase = savedBase })
+			t.Cleanup(func() { ghcrBase = savedBase })
 
 			if got := ghcrTagRevision(ghcrRepoSpoke, ReleaseChannelStable, targetingLogger()); got != "" {
 				t.Errorf("ghcrTagRevision = %q, want \"\" — an unresolvable channel must never produce a target", got)
 			}
 		})
-	}
-}
-
-// ============================================================
-// Hub-managed fallback: the armed target must be reachable too
-// ============================================================
-
-// armHubManagedUpgrade registers hive id (via one heartbeat) and then arms the
-// hub-managed heartbeat fallback at target, the way manual/bulk/stale-recovery
-// arming did before they became channel-aware.
-func armHubManagedUpgrade(t *testing.T, srv *HubServer, id, gitHash, target string) {
-	t.Helper()
-	postChannelHeartbeat(t, srv,
-		`{"hive_id":"`+id+`","git_hash":"`+gitHash+`","git_branch":"v2","auto_upgrade":false,`+
-			`"image_ref":"ghcr.io/hivecommons/hive:stable"}`)
-	srv.mu.Lock()
-	if srv.heartbeatUpgrade == nil {
-		srv.heartbeatUpgrade = map[string]string{}
-	}
-	srv.heartbeatUpgrade[id] = target
-	for i := range srv.registry.Hives {
-		if srv.registry.Hives[i].ID == id {
-			srv.beginUpgrade(i, target)
-		}
-	}
-	srv.mu.Unlock()
-}
-
-// The 2026-09-09 wedge: 12 :stable spokes were armed at the v4 tip. Each one
-// re-pulled :stable, came back on the channel's commit, and was told again on
-// every beat to reach a commit its tag does not carry — "Upgrading" forever
-// with a ✓ on the SHA. A spoke already at its channel's commit must drain the
-// fallback and clear the latch, whatever was armed.
-func TestHeartbeatDrainsHubManagedTargetWhenSpokeIsAtItsChannel(t *testing.T) {
-	resetCommitOrderState(t)
-	stubBranchHead(t, "v2", "0056109")
-	stubChannelRevisions(t, map[string]string{"stable": "55bd2bc"})
-	srv := newHubServerForTest(t)
-	srv.setHubSecret("")
-	armHubManagedUpgrade(t, srv, "wedged", "55bd2bc", "0056109")
-
-	resp := postChannelHeartbeat(t, srv,
-		`{"hive_id":"wedged","git_hash":"55bd2bc","git_branch":"v2","auto_upgrade":false,`+
-			`"image_ref":"ghcr.io/hivecommons/hive:stable"}`)
-
-	if resp.UpgradeTo != "" {
-		t.Errorf("upgrade_to = %q, want empty — the spoke is at everything :stable carries", resp.UpgradeTo)
-	}
-	srv.mu.RLock()
-	_, armed := srv.heartbeatUpgrade["wedged"]
-	var latched bool
-	for _, h := range srv.registry.Hives {
-		if h.ID == "wedged" {
-			latched = h.Upgrading || h.UpgradeTarget != ""
-		}
-	}
-	srv.mu.RUnlock()
-	if armed {
-		t.Error("heartbeat fallback still armed for a spoke at its channel's commit")
-	}
-	if latched {
-		t.Error("Upgrading latch still set for a spoke at its channel's commit")
-	}
-}
-
-// A hub-managed :stable spoke that is genuinely behind its channel but was
-// armed at the branch tip must be re-aimed at the channel's commit, not told
-// to reach the tip.
-func TestHeartbeatReaimsHubManagedTargetAtTheSpokesChannel(t *testing.T) {
-	resetCommitOrderState(t)
-	stubBranchHead(t, "v2", "0056109")
-	stubChannelRevisions(t, map[string]string{"stable": "55bd2bc"})
-	// The re-aim is gated on the channel's commit being proven newer than what
-	// the hive runs, so seed that answer.
-	seedCommitOrder("df9b867", "55bd2bc", false)
-	srv := newHubServerForTest(t)
-	srv.setHubSecret("")
-	armHubManagedUpgrade(t, srv, "behind", "df9b867", "0056109")
-
-	resp := postChannelHeartbeat(t, srv,
-		`{"hive_id":"behind","git_hash":"df9b867","git_branch":"v2","auto_upgrade":false,`+
-			`"image_ref":"ghcr.io/hivecommons/hive:stable"}`)
-
-	if resp.UpgradeTo != "55bd2bc" {
-		t.Errorf("upgrade_to = %q, want the channel's commit 55bd2bc, not the armed tip 0056109", resp.UpgradeTo)
-	}
-	srv.mu.RLock()
-	got := srv.heartbeatUpgrade["behind"]
-	var target string
-	for _, h := range srv.registry.Hives {
-		if h.ID == "behind" {
-			target = h.UpgradeTarget
-		}
-	}
-	srv.mu.RUnlock()
-	if got != "55bd2bc" || target != "55bd2bc" {
-		t.Errorf("armed = %q, registry target = %q, want both re-aimed to 55bd2bc", got, target)
-	}
-}
-
-// A branch-tracking hub-managed spoke is unaffected by the guard: the armed
-// branch tip IS reachable for it.
-func TestHeartbeatHubManagedBranchSpokeKeepsArmedTip(t *testing.T) {
-	resetCommitOrderState(t)
-	stubBranchHead(t, "v2", "0056109")
-	stubChannelRevisions(t, map[string]string{"stable": "55bd2bc"})
-	srv := newHubServerForTest(t)
-	srv.setHubSecret("")
-	postChannelHeartbeat(t, srv,
-		`{"hive_id":"br","git_hash":"df9b867","git_branch":"v2","auto_upgrade":false,`+
-			`"image_ref":"ghcr.io/hivecommons/hive:v2-latest"}`)
-	srv.mu.Lock()
-	if srv.heartbeatUpgrade == nil {
-		srv.heartbeatUpgrade = map[string]string{}
-	}
-	srv.heartbeatUpgrade["br"] = "0056109"
-	srv.mu.Unlock()
-
-	resp := postChannelHeartbeat(t, srv,
-		`{"hive_id":"br","git_hash":"df9b867","git_branch":"v2","auto_upgrade":false,`+
-			`"image_ref":"ghcr.io/hivecommons/hive:v2-latest"}`)
-
-	if resp.UpgradeTo != "0056109" {
-		t.Errorf("upgrade_to = %q, want the armed branch tip 0056109 for a branch-tracking spoke", resp.UpgradeTo)
-	}
-}
-
-// An unresolvable channel withholds the hub-managed target rather than
-// delivering one the hub cannot vouch for.
-func TestHeartbeatWithholdsHubManagedTargetWhenChannelDoesNotResolve(t *testing.T) {
-	resetCommitOrderState(t)
-	stubBranchHead(t, "v2", "0056109")
-	stubChannelRevisions(t, map[string]string{})
-	srv := newHubServerForTest(t)
-	srv.setHubSecret("")
-	armHubManagedUpgrade(t, srv, "dark", "df9b867", "0056109")
-
-	resp := postChannelHeartbeat(t, srv,
-		`{"hive_id":"dark","git_hash":"df9b867","git_branch":"v2","auto_upgrade":false,`+
-			`"image_ref":"ghcr.io/hivecommons/hive:stable"}`)
-
-	if resp.UpgradeTo != "" {
-		t.Errorf("upgrade_to = %q, want empty when the channel cannot be resolved", resp.UpgradeTo)
-	}
-}
-
-func TestCachedListChannelBranchCommitsCoalescesConcurrentCalls(t *testing.T) {
-	resetChannelBranchCommitsCacheForTest()
-	origFetch := fetchChannelBranchCommits
-	defer func() {
-		fetchChannelBranchCommits = origFetch
-		resetChannelBranchCommitsCacheForTest()
-	}()
-
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	var calls int32
-	want := []branchSHAInfo{{SHA: "abc1234", Message: "tip"}}
-	fetchChannelBranchCommits = func(branch string, _ *slog.Logger) []branchSHAInfo {
-		if branch != "v5" {
-			t.Errorf("branch = %q, want v5", branch)
-		}
-		atomic.AddInt32(&calls, 1)
-		started <- struct{}{}
-		<-release
-		return want
-	}
-
-	const waiters = 6
-	results := make(chan []branchSHAInfo, waiters)
-	for i := 0; i < waiters; i++ {
-		go func() { results <- cachedListChannelBranchCommits("v5", targetingLogger()) }()
-	}
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("fetch did not start")
-	}
-	close(release)
-	for i := 0; i < waiters; i++ {
-		select {
-		case got := <-results:
-			if len(got) != 1 || got[0].SHA != want[0].SHA {
-				t.Fatalf("result = %#v, want %#v", got, want)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for coalesced result")
-		}
-	}
-	if got := atomic.LoadInt32(&calls); got != 1 {
-		t.Fatalf("fetch calls = %d, want 1", got)
-	}
-}
-
-func TestCachedListChannelBranchCommitsUsesPositiveTTL(t *testing.T) {
-	resetChannelBranchCommitsCacheForTest()
-	origFetch := fetchChannelBranchCommits
-	defer func() {
-		fetchChannelBranchCommits = origFetch
-		resetChannelBranchCommitsCacheForTest()
-	}()
-
-	var calls int32
-	fetchChannelBranchCommits = func(branch string, _ *slog.Logger) []branchSHAInfo {
-		atomic.AddInt32(&calls, 1)
-		return []branchSHAInfo{{SHA: "abc1234", Message: branch}}
-	}
-	first := cachedListChannelBranchCommits("v5", targetingLogger())
-	second := cachedListChannelBranchCommits("v5", targetingLogger())
-	if len(first) != 1 || len(second) != 1 || first[0].SHA != second[0].SHA {
-		t.Fatalf("cached results differ: first=%#v second=%#v", first, second)
-	}
-	if got := atomic.LoadInt32(&calls); got != 1 {
-		t.Fatalf("fetch calls = %d, want 1", got)
-	}
-}
-
-func TestCachedListChannelBranchCommitsDoesNotCacheNil(t *testing.T) {
-	resetChannelBranchCommitsCacheForTest()
-	origFetch := fetchChannelBranchCommits
-	defer func() {
-		fetchChannelBranchCommits = origFetch
-		resetChannelBranchCommitsCacheForTest()
-	}()
-
-	var calls int32
-	fetchChannelBranchCommits = func(branch string, _ *slog.Logger) []branchSHAInfo {
-		if atomic.AddInt32(&calls, 1) == 1 {
-			return nil
-		}
-		return []branchSHAInfo{{SHA: "def5678", Message: branch}}
-	}
-	if got := cachedListChannelBranchCommits("v5", targetingLogger()); got != nil {
-		t.Fatalf("first result = %#v, want nil", got)
-	}
-	if got := cachedListChannelBranchCommits("v5", targetingLogger()); len(got) != 1 || got[0].SHA != "def5678" {
-		t.Fatalf("second result = %#v, want fetched commit", got)
-	}
-	if got := atomic.LoadInt32(&calls); got != 2 {
-		t.Fatalf("fetch calls = %d, want 2", got)
 	}
 }

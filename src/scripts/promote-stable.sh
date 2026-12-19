@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Evaluate and publish v5 soaked-build -> stable promotions by manifest digest.
+# Evaluate and publish v4 candidate -> stable promotions by manifest digest.
 set -euo pipefail
 
 SOAK_HOURS_DEFAULT=24
-RELEASE_BRANCH_DEFAULT=v5
+RELEASE_BRANCH_DEFAULT=v4
 CANDIDATE_CHANNEL_DEFAULT=candidate
 STABLE_CHANNEL_DEFAULT=stable
 IMAGE_NAMES_DEFAULT="hive hive-contributor hive-hub"
@@ -13,8 +13,6 @@ RUN_LABEL=io.kubestellar.hive.github-actions-run-number
 REVISION_LABEL=org.opencontainers.image.revision
 DOCKER_WORKFLOW_DEFAULT=docker.yml
 REQUIRED_WORKFLOWS_DEFAULT="v2-ci.yml v2-tests.yml"
-STABLE_PROMOTION_URL_DEFAULT="https://hive.hivecommons.dev/api/hub/release/stable-promotion"
-DOCKER_RUN_LOOKBACK_DEFAULT=500
 
 usage() {
   cat >&2 <<USAGE
@@ -24,6 +22,7 @@ Subcommands:
   decide          Evaluate env-provided gate facts and print decision=<promote|hold>.
   promote         Resolve GHCR/GitHub evidence, evaluate, and optionally move stable.
   publish-stable  Move one IMAGE:stable to DIGEST after the monotonic guard passes.
+  mirror-stable   Move TARGET_IMAGE:stable from SOURCE_REF after the same guard passes.
 USAGE
 }
 
@@ -77,7 +76,7 @@ normalized_decision() {
   local stable_digest=${STABLE_DIGEST:-}
   local candidate_age_seconds=${CANDIDATE_AGE_SECONDS:-0}
   local soak_hours=${SOAK_HOURS:-$SOAK_HOURS_DEFAULT}
-  local current_candidate=${CURRENT_CANDIDATE:-true}
+  local current_candidate=${CURRENT_CANDIDATE:-false}
   local green_evidence=${GREEN_EVIDENCE:-false}
   local blocker_count=${BLOCKER_COUNT:-0}
   local smoke_evidence=${SMOKE_EVIDENCE:-}
@@ -114,7 +113,9 @@ normalized_decision() {
       reason="emergency exception recorded: $emergency_reason"
     fi
   elif (( candidate_age_seconds < soak_seconds )); then
-    reason="build age ${candidate_age_seconds}s < required ${soak_seconds}s (${soak_hours}h)"
+    reason="candidate age ${candidate_age_seconds}s < required ${soak_seconds}s (${soak_hours}h)"
+  elif [[ $current_candidate != true ]]; then
+    reason="newer candidate superseded this digest before the soak window completed"
   elif [[ $green_evidence != true ]]; then
     reason="required v2 CI / v2 Tests evidence is not green"
   elif (( blocker_count != 0 )); then
@@ -123,21 +124,11 @@ normalized_decision() {
     reason="operator smoke signal is missing"
   else
     decision=promote
-    reason="all stable chases-candidate promotion gates passed"
+    reason="all stable soak promotion conditions passed"
   fi
 
   printf 'decision=%s\nreason=%s\n' "$decision" "$reason"
   write_output decision "$decision"
-  write_output reason "$reason"
-}
-
-# hold_with_reason emits a hold decision in the same shape as
-# normalized_decision for conditions the gate learns about before it has a full
-# set of facts (for example a candidate whose publishing run is still running).
-hold_with_reason() {
-  local reason=$1
-  printf 'decision=hold\nreason=%s\n' "$reason"
-  write_output decision hold
   write_output reason "$reason"
 }
 
@@ -147,14 +138,10 @@ inspect_raw() {
 
 manifest_digest() {
   local ref=$1 digest
-  if ! digest=$(inspect_raw --format '{{.Manifest.Digest}}' "$ref" 2>&1); then
+  if ! digest=$(inspect_raw "$ref" --format '{{.Manifest.Digest}}' 2>&1); then
     echo "$digest" >&2
     return 1
   fi
-  if ! [[ $digest == sha256:* ]]; then
-    digest=$(sed -n 's/^Digest:[[:space:]]*//p' <<<"$digest" | head -n 1)
-  fi
-  [[ $digest == sha256:* ]] || return 1
   echo "$digest"
 }
 
@@ -173,7 +160,7 @@ platform_json() {
 
 label_value() {
   local ref=$1 label=$2 value
-  value=$(platform_json "$ref" | jq -r --arg label "$label" '(.config.Labels // .Config.Labels // {})[$label] // empty')
+  value=$(platform_json "$ref" | jq -r --arg label "$label" '.config.Labels[$label] // empty')
   [[ -n $value ]] || return 1
   echo "$value"
 }
@@ -192,7 +179,7 @@ generation_for_ref() {
     echo "$inspect" >&2
     return 1
   fi
-  value=$(jq -r --arg label "$RUN_LABEL" '(.config.Labels // .Config.Labels // {})[$label] // "0"' <<<"$inspect")
+  value=$(jq -r --arg label "$RUN_LABEL" '.config.Labels[$label] // "0"' <<<"$inspect")
   if [[ $value =~ ^[0-9]+$ ]]; then
     echo "$value"
   else
@@ -292,149 +279,17 @@ workflow_success() {
   return 1
 }
 
-# workflow_run_completed_at is when the candidate's docker.yml run FINISHED,
-# which is when that build became a soakable candidate. The run's createdAt is
-# when it was queued: a multi-arch build takes tens of minutes, so measuring the
-# soak from createdAt credits the candidate with time before its digest existed
-# and promotes it short of the full window (#10042).
-workflow_run_completed_at() {
+workflow_run_created_at() {
   local repo=$1 run_number=$2 result
   result=$(unset GITHUB_TOKEN && gh run list -R "$repo" --workflow "${DOCKER_WORKFLOW:-$DOCKER_WORKFLOW_DEFAULT}" \
-    --branch "${RELEASE_BRANCH:-$RELEASE_BRANCH_DEFAULT}" --json number,createdAt,updatedAt,status,conclusion --limit 100 \
-    --jq ".[] | select(.number == ${run_number}) | select(.status == \"completed\") | if (.updatedAt // \"\") == \"\" then .createdAt else .updatedAt end" | head -n 1)
+    --branch "${RELEASE_BRANCH:-$RELEASE_BRANCH_DEFAULT}" --json number,createdAt,status,conclusion --limit 100 \
+    --jq ".[] | select(.number == ${run_number}) | select(.status == \"completed\") | .createdAt" | head -n 1)
   [[ -n $result ]] || return 1
   echo "$result"
 }
 
-docker_success_runs() {
-  local repo=$1 branch=${RELEASE_BRANCH:-$RELEASE_BRANCH_DEFAULT}
-  local lookback=${DOCKER_RUN_LOOKBACK:-$DOCKER_RUN_LOOKBACK_DEFAULT}
-  local page pages
-  pages=$(( (lookback + 99) / 100 ))
-  {
-    gh run list -R "$repo" --workflow "${DOCKER_WORKFLOW:-$DOCKER_WORKFLOW_DEFAULT}" \
-      --branch "$branch" --json number,headSha,updatedAt,status,conclusion --limit "$lookback" \
-      --jq '.[] | select(.status == "completed" and .conclusion == "success") | [.number, .headSha, .updatedAt] | @tsv' || true
-    for (( page = 1; page <= pages; page++ )); do
-      gh api -H "Accept: application/vnd.github+json" \
-        "/repos/${repo}/actions/workflows/${DOCKER_WORKFLOW:-$DOCKER_WORKFLOW_DEFAULT}/runs?branch=${branch}&per_page=100&page=${page}" \
-        --jq '.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | [.run_number, .head_sha, (.updated_at // .created_at)] | @tsv' || true
-      curl -fsSL "https://api.github.com/repos/${repo}/actions/workflows/${DOCKER_WORKFLOW:-$DOCKER_WORKFLOW_DEFAULT}/runs?branch=${branch}&per_page=100&page=${page}" \
-        | jq -r '.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | [.run_number, .head_sha, (.updated_at // .created_at)] | @tsv' || true
-    done
-  } | awk -F '\t' 'NF >= 3 && !seen[$1]++ { print }' | sort -t $'\t' -k1,1nr
-}
-
-# duplicate_run_owns_tag <sha> <generation> <runs-tsv>: true when <generation>
-# is another successful docker.yml run on the same commit.
-duplicate_run_owns_tag() {
-  local sha=$1 generation=$2 runs=$3
-  awk -F '\t' -v g="$generation" -v s="$sha" '$1 == g && $2 == s { found = 1 } END { exit !found }' <<<"$runs"
-}
-
-# tag_consistent_for <prefix> <sha> <generation> <image>...: true when every
-# image's short-SHA tag resolves to <sha> and carries <generation>.
-tag_consistent_for() {
-  local prefix=$1 sha=$2 generation=$3 image digest revision
-  shift 3
-  for image in "$@"; do
-    digest=$(manifest_digest "${prefix}/${image}:${sha:0:7}" 2>/dev/null) || return 1
-    revision=$(revision_for_ref "${prefix}/${image}@${digest}" 2>/dev/null || true)
-    [[ $revision == "$sha" || $revision == "${sha:0:7}" ]] || return 1
-    [[ $(generation_for_ref "${prefix}/${image}@${digest}" 2>/dev/null || echo 0) == "$generation" ]] || return 1
-  done
-}
-
 blocker_count() {
   unset GITHUB_TOKEN && gh issue list -R "$1" --state open --label "${BLOCKER_LABEL:-$BLOCKER_LABEL_DEFAULT}" --json number --limit 100 --jq 'length'
-}
-
-fetch_stable_promotion_state() {
-  local url=${STABLE_PROMOTION_URL:-${STABLE_PROMOTION_URL_DEFAULT:-https://hive.hivecommons.dev/api/hub/release/stable-promotion}}
-  curl -fsS --connect-timeout 5 --max-time 20 --retry 2 "$url"
-}
-
-stable_promotion_preflight() {
-  local state
-  if [[ -n ${STABLE_PROMOTION_STATE_JSON:-} ]]; then
-    state=$STABLE_PROMOTION_STATE_JSON
-  elif ! state=$(fetch_stable_promotion_state 2>/dev/null); then
-    echo "::warning::could not reach stable auto-promotion state at ${STABLE_PROMOTION_URL:-${STABLE_PROMOTION_URL_DEFAULT:-https://hive.hivecommons.dev/api/hub/release/stable-promotion}}; skipping promotion fail-closed"
-    return 1
-  fi
-  if ! jq -e 'type == "object" and has("auto_promote")' <<<"$state" >/dev/null 2>&1; then
-    echo "::warning::could not read valid stable auto-promotion state at ${STABLE_PROMOTION_URL:-${STABLE_PROMOTION_URL_DEFAULT:-https://hive.hivecommons.dev/api/hub/release/stable-promotion}}; skipping promotion fail-closed"
-    return 1
-  fi
-  local auto paused_by paused_at
-  auto=$(jq -r '.auto_promote // false' <<<"$state")
-  if [[ $auto != true ]]; then
-    paused_by=$(jq -r '.paused_by // ""' <<<"$state")
-    paused_at=$(jq -r '.paused_at // ""' <<<"$state")
-    echo "::notice::stable auto-promotion paused by ${paused_by:-operator} at ${paused_at:-unknown}; skipping"
-    return 1
-  fi
-  STABLE_PROMOTION_STATE_JSON=$state
-  export STABLE_PROMOTION_STATE_JSON
-  return 0
-}
-
-# stable_smoke_from_hub <sha> <digest> <soak_hours> [min_generation]
-# A maintained hive is smoke evidence for the build when it runs that exact
-# build, or — when min_generation is given and the hub reports the hive's
-# build generation — any build at or after it in the same monotonic v5
-# lineage (#10042: candidate moves faster than spokes update on busy days).
-stable_smoke_from_hub() {
-  local candidate_sha=$1 candidate_digest=$2 soak_hours=${3:-$SOAK_HOURS_DEFAULT} min_generation=${4:-0}
-  local state=${STABLE_PROMOTION_STATE_JSON:-}
-  [[ -n $state ]] || return 1
-  STABLE_PROMOTION_STATE_JSON="$state" python3 - "$candidate_sha" "$candidate_digest" "$soak_hours" "$min_generation" <<'PY'
-import json
-import os
-import sys
-from datetime import datetime, timezone, timedelta
-
-sha, digest, soak_hours = sys.argv[1], sys.argv[2], float(sys.argv[3])
-min_generation = int(sys.argv[4] or 0)
-try:
-    state = json.loads(os.environ["STABLE_PROMOTION_STATE_JSON"])
-except Exception:
-    raise SystemExit(1)
-
-now = datetime.now(timezone.utc)
-window = timedelta(hours=soak_hours)
-matches = []
-for hive in state.get("maintained_hives") or []:
-    hsha = str(hive.get("git_hash") or "")
-    image = str(hive.get("image_ref") or "")
-    generation = int(hive.get("generation") or 0)
-    exact = bool(sha and hsha and (hsha.startswith(sha) or sha.startswith(hsha)))
-    later = min_generation > 0 and generation >= min_generation
-    if sha and hsha and not (exact or later):
-        continue
-    if not hsha and digest and digest not in image:
-        continue
-    if not hive.get("healthy"):
-        continue
-    if int(hive.get("crash_restarts_24h") or 0) != 0:
-        continue
-    hb = str(hive.get("last_heartbeat_at") or "").replace("Z", "+00:00")
-    try:
-        seen = datetime.fromisoformat(hb).astimezone(timezone.utc)
-    except Exception:
-        continue
-    if now - seen > window:
-        continue
-    matches.append((hive.get("id") or "unknown", seen.isoformat().replace("+00:00", "Z"), hsha or image, exact, generation))
-
-if not matches:
-    raise SystemExit(1)
-# Prefer a hive on the exact build; otherwise the oldest later build.
-matches.sort(key=lambda m: (not m[3], m[4]))
-hid, seen, ref, exact, generation = matches[0]
-lineage = "" if exact else f" (later candidate generation {generation} >= {min_generation})"
-print(f"hub candidate smoke: maintained hive {hid} healthy on {ref}{lineage} with heartbeat {seen}, 0 crash restarts/{int(soak_hours)}h")
-PY
 }
 
 collect_required_workflows() {
@@ -486,237 +341,120 @@ promote() {
   local dry_run=${DRY_RUN:-true}
   local candidate_channel=${CANDIDATE_CHANNEL:-$CANDIDATE_CHANNEL_DEFAULT}
   local stable_channel=${STABLE_CHANNEL:-$STABLE_CHANNEL_DEFAULT}
-  local image_names=${IMAGE_NAMES:-$IMAGE_NAMES_DEFAULT}
-  local images
-  read -r -a images <<< "$image_names"
-  local soak_seconds now blockers current_candidate_digest current_candidate_revision current_candidate_generation current_smoke
-  local max_stable_generation=0 min_stable_generation="" stable_all_chosen=true stable_digest="mixed-or-not-promoted"
-  local best_digest="" best_revision="" best_generation="" best_completed="" best_age="" best_smoke="" best_evidence="" best_reason=""
-  local next_unsoaked_at="" next_unsoaked_sha="" next_unsoaked_generation="" next_unsoaked_completed=""
-  local decision reason image run_number run_sha run_completed run_epoch age green evidence_text smoke digest revision generation stable_generation image_stable_digest
-  declare -A chosen_digests stable_generations
-
-  if ! stable_promotion_preflight; then
-    write_output promoted false
-    return 0
-  fi
-
-  now=$(now_epoch)
-  soak_seconds=$(hours_to_seconds "${SOAK_HOURS:-$SOAK_HOURS_DEFAULT}")
-  blockers=$(blocker_count "$repo")
-  [[ $blockers =~ ^[0-9]+$ ]] || blockers=0
+  local images=( ${IMAGE_NAMES:-$IMAGE_NAMES_DEFAULT} )
+  local candidate_digest stable_digest candidate_generation stable_generation revision run_created run_epoch age now
+  local first_digest= first_revision= first_generation= evidence_text green=true blockers smoke decision reason image image_stable_digest
+  local max_stable_generation=0 min_stable_generation= stable_all_candidate=true newer_stable=false
+  declare -A candidate_digests
 
   for image in "${images[@]}"; do
+    local ref="${image_prefix}/${image}:${candidate_channel}"
+    candidate_digest=$(manifest_digest "$ref")
+    revision=$(revision_for_ref "${image_prefix}/${image}@${candidate_digest}")
+    candidate_generation=$(generation_for_ref "${image_prefix}/${image}@${candidate_digest}")
+    candidate_digests[$image]=$candidate_digest
+    image_stable_digest=$(manifest_digest "${image_prefix}/${image}:${stable_channel}" 2>/dev/null || true)
+    if [[ $image_stable_digest != "$candidate_digest" ]]; then
+      stable_all_candidate=false
+    fi
     stable_generation=$(generation_for_ref "${image_prefix}/${image}:${stable_channel}")
-    stable_generations[$image]=$stable_generation
+    if (( stable_generation > candidate_generation )); then
+      newer_stable=true
+    fi
     if (( stable_generation > max_stable_generation )); then
       max_stable_generation=$stable_generation
     fi
     if [[ -z $min_stable_generation || stable_generation -lt min_stable_generation ]]; then
       min_stable_generation=$stable_generation
     fi
-  done
-  stable_generation=${min_stable_generation:-0}
-
-  # Rule 5 smoke evidence may be attached to the exact build or to the current
-  # candidate when it is a later build in the same v5 line. A maintained hive
-  # surviving a later candidate is conservative evidence for older builds in the
-  # same monotonic docker.yml lineage; it is never used for a younger build.
-  if current_candidate_digest=$(manifest_digest "${image_prefix}/${images[0]}:${candidate_channel}" 2>/dev/null); then
-    current_candidate_revision=$(revision_for_ref "${image_prefix}/${images[0]}@${current_candidate_digest}" 2>/dev/null || true)
-    current_candidate_generation=$(generation_for_ref "${image_prefix}/${images[0]}@${current_candidate_digest}" 2>/dev/null || echo 0)
-    if [[ -z ${SMOKE_EVIDENCE:-} ]]; then
-      current_smoke=$(stable_smoke_from_hub "$current_candidate_revision" "$current_candidate_digest" "${SOAK_HOURS:-$SOAK_HOURS_DEFAULT}" 2>/dev/null || true)
-    fi
-  fi
-
-  local docker_runs
-  docker_runs=$(docker_success_runs "$repo")
-  while IFS=$'\t' read -r run_number run_sha run_completed; do
-    [[ $run_number =~ ^[0-9]+$ ]] || continue
-    (( run_number > max_stable_generation )) || continue
-    run_epoch=$(iso_to_epoch "$run_completed")
-    age=$((now - run_epoch))
-    (( age >= 0 )) || age=0
-    if (( age < soak_seconds )); then
-      local eligible
-      eligible=$(python3 - "$run_completed" "${SOAK_HOURS:-$SOAK_HOURS_DEFAULT}" <<'PYEOF'
-from datetime import datetime, timezone, timedelta
-import sys
-built = datetime.fromisoformat(sys.argv[1].replace('Z', '+00:00')).astimezone(timezone.utc)
-print((built + timedelta(hours=float(sys.argv[2]))).isoformat().replace('+00:00', 'Z'))
-PYEOF
-)
-      if [[ -z $next_unsoaked_at || $eligible < $next_unsoaked_at ]]; then
-        next_unsoaked_at=$eligible
-        next_unsoaked_sha=${run_sha:0:7}
-        next_unsoaked_generation=$run_number
-        next_unsoaked_completed=$run_completed
-      fi
-      continue
-    fi
-
-    local same=true missing=false first_digest="" first_revision="" first_generation=""
-    for image in "${images[@]}"; do
-      local ref="${image_prefix}/${image}:${run_sha:0:7}"
-      if ! digest=$(manifest_digest "$ref" 2>/dev/null); then
-        missing=true
-        break
-      fi
-      revision=$(revision_for_ref "${image_prefix}/${image}@${digest}" 2>/dev/null || true)
-      generation=$(generation_for_ref "${image_prefix}/${image}@${digest}" 2>/dev/null || echo 0)
-      if [[ $revision != "$run_sha" && $revision != "${run_sha:0:7}" ]]; then
-        same=false
-      fi
-      if (( generation != run_number )); then
-        same=false
-      fi
-      chosen_digests[$image]=$digest
-      if [[ -z $first_digest ]]; then
-        first_digest=$digest; first_revision=$revision; first_generation=$generation
-      elif [[ $revision != "$first_revision" || $generation != "$first_generation" ]]; then
-        same=false
-      fi
-    done
-    # Two successful docker.yml runs on the same commit (a concurrent push pair,
-    # or push + workflow_dispatch) publish the same short-SHA tag; it can only
-    # carry one run's generation. When the tag consistently belongs to a sibling
-    # successful run of this SHA, this run is a superseded duplicate, not an
-    # integrity failure: skip it so the sibling is evaluated as its own build
-    # (#11196).
-    if [[ $missing != true && $same != true && $first_generation =~ ^[0-9]+$ ]] && (( first_generation != run_number )) \
-      && duplicate_run_owns_tag "$run_sha" "$first_generation" "$docker_runs" \
-      && tag_consistent_for "$image_prefix" "$run_sha" "$first_generation" "${images[@]}"; then
-      echo "::notice::docker.yml run ${run_number} on ${run_sha:0:7} is a duplicate; its short-SHA tags carry sibling run ${first_generation}, which is evaluated as its own build" >&2
-      continue
-    fi
-    if [[ $missing == true || $same != true ]]; then
-      best_reason="digest integrity gate is holding build ${run_sha:0:7} generation ${run_number}: image digests are missing or metadata does not match"
-      break
-    fi
-
-    evidence_text=$(collect_required_workflows "$repo" "$run_sha" 2>&1) && green=true || green=false
-    if [[ $green != true ]]; then
-      best_reason="green evidence gate is holding build ${run_sha:0:7} generation ${run_number}: required v2 CI / v2 Tests evidence is not green"
-      break
-    fi
-    if (( blockers != 0 )); then
-      best_reason="release-blocker gate is holding build ${run_sha:0:7} generation ${run_number}: ${blockers} open issue(s) labelled ${BLOCKER_LABEL:-$BLOCKER_LABEL_DEFAULT}"
-      break
-    fi
-
-    smoke=${SMOKE_EVIDENCE:-}
-    if [[ -z $smoke ]]; then
-      smoke=${!SMOKE_VAR_DEFAULT:-}
-    fi
-    if [[ -z $smoke ]]; then
-      smoke=$(stable_smoke_from_hub "$run_sha" "$first_digest" "${SOAK_HOURS:-$SOAK_HOURS_DEFAULT}" "$run_number" 2>/dev/null || true)
-    fi
-    if [[ -z $smoke && -n ${current_smoke:-} && ${current_candidate_generation:-0} =~ ^[0-9]+$ ]] && (( current_candidate_generation >= run_number )); then
-      smoke="hub later-candidate smoke: ${current_smoke}"
-    fi
-    if [[ -z $smoke ]]; then
-      best_reason="smoke signal gate is holding build ${run_sha:0:7} generation ${run_number}: operator smoke signal is missing"
-      break
-    fi
-
-    best_digest=$first_digest
-    best_revision=$run_sha
-    best_generation=$run_number
-    best_completed=$run_completed
-    best_age=$age
-    best_smoke=$smoke
-    best_evidence=$evidence_text
-    break
-  done <<< "$docker_runs"
-
-  if [[ -z $best_digest ]]; then
-    if [[ -n $best_reason ]]; then
-      hold_with_reason "$best_reason"
-    elif [[ -n $next_unsoaked_at ]]; then
-      hold_with_reason "no eligible build has completed the ${SOAK_HOURS:-$SOAK_HOURS_DEFAULT}h soak yet; next unsoaked build ${next_unsoaked_sha} generation ${next_unsoaked_generation} completed ${next_unsoaked_completed} and is eligible_at ${next_unsoaked_at}"
-    else
-      hold_with_reason "no docker.yml build newer than stable generation ${max_stable_generation} has crossed the ${SOAK_HOURS:-$SOAK_HOURS_DEFAULT}h line"
-    fi
-    write_output promoted false
-    return 0
-  fi
-
-  stable_all_chosen=true
-  for image in "${images[@]}"; do
-    image_stable_digest=$(manifest_digest "${image_prefix}/${image}:${stable_channel}" 2>/dev/null || true)
-    if [[ $image_stable_digest != "${chosen_digests[$image]}" ]]; then
-      stable_all_chosen=false
+    if [[ -z $first_digest ]]; then
+      first_digest=$candidate_digest; first_revision=$revision; first_generation=$candidate_generation
+    elif [[ $revision != "$first_revision" || $candidate_generation != "$first_generation" ]]; then
+      CANDIDATE_DIGEST=$candidate_digest STABLE_DIGEST= CANDIDATE_AGE_SECONDS=0 CURRENT_CANDIDATE=false \
+        GREEN_EVIDENCE=false BLOCKER_COUNT=0 SMOKE_EVIDENCE= CANDIDATE_GENERATION=$candidate_generation STABLE_GENERATION=0 normalized_decision
+      return 0
     fi
   done
-  if [[ $stable_all_chosen == true ]]; then
-    stable_digest=$best_digest
+
+  if [[ $stable_all_candidate == true ]]; then
+    stable_digest=$first_digest
+  else
+    stable_digest="mixed-or-not-promoted"
+  fi
+  if [[ $newer_stable == true ]]; then
+    stable_generation=$max_stable_generation
+  else
+    stable_generation=${min_stable_generation:-0}
+  fi
+  run_created=$(workflow_run_created_at "$repo" "$first_generation")
+  run_epoch=$(iso_to_epoch "$run_created")
+  now=$(now_epoch)
+  age=$((now - run_epoch))
+  (( age >= 0 )) || age=0
+
+  evidence_text=$(collect_required_workflows "$repo" "$first_revision" 2>&1) || green=false
+  # Echo the per-workflow verdicts to the LOG, not only the job summary. A hold
+  # on "missing green release evidence" is otherwise undiagnosable from the run
+  # output: it names the category and never which workflow, on which revision,
+  # concluded what. That cost several blind promotion attempts during the
+  # 2026-09-04 fleet recovery.
+  echo "evidence_revision=${first_revision}"
+  echo "evidence_green=${green}"
+  printf '%s\n' "$evidence_text" | sed 's/^/evidence: /'
+  blockers=$(blocker_count "$repo")
+  smoke=${SMOKE_EVIDENCE:-}
+  if [[ -z $smoke ]]; then
+    smoke=${!SMOKE_VAR_DEFAULT:-}
   fi
 
   local out
-  out=$(CANDIDATE_DIGEST="$best_digest" STABLE_DIGEST="$stable_digest" CANDIDATE_AGE_SECONDS="$best_age" \
-    CURRENT_CANDIDATE=true GREEN_EVIDENCE=true BLOCKER_COUNT="$blockers" SMOKE_EVIDENCE="$best_smoke" \
-    CANDIDATE_GENERATION="$best_generation" STABLE_GENERATION="$stable_generation" \
+  out=$(CANDIDATE_DIGEST="$first_digest" STABLE_DIGEST="$stable_digest" CANDIDATE_AGE_SECONDS="$age" \
+    CURRENT_CANDIDATE=true GREEN_EVIDENCE="$green" BLOCKER_COUNT="$blockers" SMOKE_EVIDENCE="$smoke" \
+    CANDIDATE_GENERATION="$first_generation" STABLE_GENERATION="$stable_generation" \
     EMERGENCY_EXCEPTION_REASON="${EMERGENCY_EXCEPTION_REASON:-}" EMERGENCY_FOLLOWUP_ISSUE="${EMERGENCY_FOLLOWUP_ISSUE:-}" normalized_decision)
   decision=$(awk -F= '/^decision=/{print $2}' <<<"$out")
   reason=$(awk -F= '/^reason=/{sub(/^reason=/,""); print}' <<<"$out")
-
-  if [[ $decision == promote ]]; then
-    for image in "${images[@]}"; do
-      local recheck_generation
-      recheck_generation=$(generation_for_ref "${image_prefix}/${image}:${stable_channel}")
-      if [[ $recheck_generation != "${stable_generations[$image]}" ]]; then
-        decision=hold
-        reason="stable generation changed for ${image} from ${stable_generations[$image]} to ${recheck_generation} before the tag move; re-evaluate on the next schedule"
-        write_output decision "$decision"
-        write_output reason "$reason"
-        break
-      fi
-      if (( recheck_generation >= best_generation )); then
-        decision=hold
-        reason="stable generation ${recheck_generation} is already >= selected build generation ${best_generation}; re-evaluate on the next schedule"
-        write_output decision "$decision"
-        write_output reason "$reason"
-        break
-      fi
-    done
-  fi
-
-  printf 'decision=%s\nreason=%s\n' "$decision" "$reason"
+  echo "$out"
   local promoted=false
   if [[ $decision == promote ]] && ! bool "$dry_run"; then
     promoted=true
   fi
   write_output promoted "$promoted"
-  write_output candidate_digest "$best_digest"
-  write_output candidate_sha "$best_revision"
+  write_output candidate_digest "$first_digest"
+  write_output candidate_sha "$first_revision"
 
   {
     echo "## Stable promotion decision"
     echo
     echo "- Decision: ${decision}"
     echo "- Reason: ${reason}"
-    echo "- Selected build digest: ${best_digest}"
-    echo "- Selected build SHA: ${best_revision}"
-    echo "- Selected build generation: ${best_generation}"
-    echo "- Selected build completed: ${best_completed}"
-    echo "- Selected build age: ${best_age}s"
+    echo "- Candidate digest: ${first_digest}"
+    echo "- Candidate SHA: ${first_revision}"
+    echo "- Candidate generation: ${first_generation}"
+    echo "- Candidate first seen: ${run_created}"
+    echo "- Candidate age: ${age}s"
     echo "- Required soak: ${SOAK_HOURS:-$SOAK_HOURS_DEFAULT}h"
-    echo "- Stable generation at decision: ${stable_generation}"
+    echo "- Stable digest: ${stable_digest:-missing}"
+    echo "- Stable generation: ${stable_generation}"
     echo "- Open ${BLOCKER_LABEL:-$BLOCKER_LABEL_DEFAULT} blockers: ${blockers}"
-    echo "- Smoke evidence: ${best_smoke:-missing}"
+    echo "- Smoke evidence: ${smoke:-missing}"
     if [[ -n ${EMERGENCY_EXCEPTION_REASON:-} ]]; then
       echo "- Emergency exception reason: ${EMERGENCY_EXCEPTION_REASON}"
       echo "- Emergency follow-up issue: ${EMERGENCY_FOLLOWUP_ISSUE:-missing}"
     fi
     echo
     echo "### Checks consulted"
-    echo "$best_evidence"
+    echo "$evidence_text"
   } | append_summary
 
   if [[ $decision == promote ]]; then
     for image in "${images[@]}"; do
-      publish_stable "${image_prefix}/${image}" "${chosen_digests[$image]}" "$dry_run"
+      candidate_digest=$(manifest_digest "${image_prefix}/${image}:${candidate_channel}")
+      if [[ $candidate_digest != "${candidate_digests[$image]}" ]]; then
+        echo "::error::${image_prefix}/${image}:${candidate_channel} changed during evaluation; refusing to promote a superseded candidate" >&2
+        exit 1
+      fi
+      publish_stable "${image_prefix}/${image}" "$candidate_digest" "$dry_run"
     done
   fi
 }
@@ -725,5 +463,6 @@ case ${1:-} in
   decide) normalized_decision ;;
   promote) promote ;;
   publish-stable) shift; [[ $# -eq 3 ]] || { usage; exit 2; }; publish_stable "$@" ;;
+  mirror-stable) shift; [[ $# -eq 3 ]] || { usage; exit 2; }; publish_stable_from_source "$@" ;;
   *) usage; exit 2 ;;
 esac

@@ -27,10 +27,8 @@ Examples in the current packs:
 
 - `guide-issues.md` is the L4 guide policy: documentation issues are allowed, PRs are not.
 - `scanner-issues.md` is the L4 scanner policy: issue filing only.
-- `dedupe-issues.md` is the L5/L6 `dedupe` lane: a daily sweep over every open issue and PR that files and then updates in place one consolidation checklist issue per repository (hivecommons/hive#11582); it never closes or edits anyone else's items.
-- `redteam-holdgated.md` is the opt-in L5/L6 `redteam` lane (hivecommons/hive#17420), at both levels: it plays a malicious contributor and adds measured attack cases to the `ioscan` red-team corpus in `hold`-labelled PRs, never posting attack text anywhere else.
 - `supervisor-nogithub.md` is the supervisor policy from L2 through L6; it keeps orchestration separate from GitHub mutation.
-- `brainstorm-advisory.md` is the only brainstorm template referenced by v4. It is ideation only: the inception workflow it used to drive was retired in favour of Inception (spek) sessions. `brainstorm-inception.md` is mentioned only by stale documentation from the retired v2 line, so operators should not create or rely on that filename unless they also set `kick_template` to it.
+- `brainstorm-advisory.md` is the only brainstorm template referenced by v4, including L1 inception. `brainstorm-inception.md` is mentioned only by stale documentation from the retired v2 line, so operators should not create or rely on that filename unless they also set `kick_template` to it.
 
 ## Customizing prompts
 
@@ -42,18 +40,6 @@ Use one of these supported paths:
 4. **Portable agent definition** — import an `AgentDefinition` with `spec.promptTemplate`; Hive stores a baked copy and can keep selected safe fields linked to an allowlisted source.
 
 Do not put secrets in policy Markdown. Prompts are shown in logs, dashboard history, and agent panes.
-
-### Crediting the issue author on agent-written commits
-
-Every shipped policy that opens PRs tells its agent that "attribution belongs ONLY in the issue or PR body and the DCO commit trailer". A `Co-authored-by:` trailer is a commit trailer, so it belongs there — and when an agent's PR resolves an issue a human filed, that trailer is what records the filer as a contributor rather than leaving them with a closed issue ([#6588](https://github.com/hivecommons/hive/issues/6588)).
-
-The shipped templates do **not** instruct this yet; a prompt change reaches every hive that has not overridden its policies, so it is a fleet-visible decision rather than a docs edit. If you are customising prompts for your own hive and want it, `src/scripts/issue-coauthor.sh` produces the trailer from the issue number:
-
-```
-src/scripts/issue-coauthor.sh --amend <issue-number>
-```
-
-It emits nothing when there is nobody to credit (a bot filed the issue, or the committer did), and fails rather than emitting a half-right line — so an agent that runs it unconditionally after `git commit -s` cannot produce a malformed trailer. See [Crediting issue authors](../../CONTRIBUTING.md#crediting-issue-authors) for why the address form matters and why co-authorship never substitutes for sign-off.
 
 ### Debugging an agent: do not edit out "Output Rules — Terse Mode"
 
@@ -94,33 +80,20 @@ The complete built-in scheduler set in v4 is:
 | `${ENABLED_AGENTS}` | Formatted enabled-agent list. | Alias of `${AGENT_LIST}`. |
 | `${AGENT_ROLES}` | Formatted role/metadata summary for configured agents. | Built from current config. |
 | `${KNOWLEDGE}` | Knowledge priming section for relevant issues. | Populated by configured knowledge layers; otherwise renders the scheduler's empty/none text. |
-| `${INCEPTION_IDEA}` | Deprecated: the inception workflow was retired. | Always empty; kept for one release so custom templates still render. |
-| `${INCEPTION_PHASE}` | Deprecated. | Always empty. |
-| `${INCEPTION_MODE}` | Deprecated. | Always empty. |
-| `${INCEPTION_ANSWERS}` | Deprecated. | Always empty. |
-| `${INCEPTION_SLUG}` | Deprecated. | Always empty. |
-| `${INCEPTION_REPO_URL}` | Deprecated. | Always empty. |
+| `${INCEPTION_IDEA}` | Current inception idea text. | Empty when no inception run is active. |
+| `${INCEPTION_PHASE}` | Current inception phase. | Empty when inactive. |
+| `${INCEPTION_MODE}` | Current inception mode. | Empty when inactive. |
+| `${INCEPTION_ANSWERS}` | Collected inception answers. | Empty when inactive. |
+| `${INCEPTION_SLUG}` | Inception slug. | Empty when inactive. |
+| `${INCEPTION_REPO_URL}` | Inception repository URL. | Empty when inactive. |
 | `${MERGE_ELIGIBLE}` | Formatted merge-eligible PR list from `/var/run/hive-metrics/merge-eligible.json`. | Renders `(none)` when the file is absent, invalid, or empty. |
-| `${CI_FAILING}` | Formatted failing-CI PR list from `/var/run/hive-metrics/ci-failing.json`. Held red PRs (`hold` label) are counted but not listed here: a held PR is repaired only by the agent that opened it, via the FIX-BEFORE-NEW block the scheduler prepends to that agent's kick, which marks it `held for human review — fix CI, do not remove the hold, do not merge or rebase the base into it` ([#7438](https://github.com/hivecommons/hive/issues/7438)). Red PRs already deferred to a still-open shared-CI incident (`deferred_incident`) are listed under a separate `DEFERRED TO OPEN SHARED-CI INCIDENTS` heading with no repair instructions, and the FIX-BEFORE-NEW block omits them ([#10528](https://github.com/hivecommons/hive/issues/10528)). Red PRs whose every failing check was triaged as failing upstream at the current head (`deferred_external`) are listed the same way under `DEFERRED AS FAILING UPSTREAM` ([#11609](https://github.com/hivecommons/hive/issues/11609)). | Renders `(none)` when the file is absent, invalid, or empty. |
+| `${CI_FAILING}` | Formatted failing-CI PR list from `/var/run/hive-metrics/ci-failing.json`. | Renders `(none)` when the file is absent, invalid, or empty. |
 
 Dashboard prompt previews substitute only the config-only subset that does not require a live GitHub scan: `${AGENT_NAME}`, `${AGENT_DISPLAY_NAME}`, `${PROJECT_NAME}`, `${PROJECT_ORG}`, `${PROJECT_PRIMARY_REPO}`, `${PROJECT_AI_AUTHOR}`, `${PROJECT_REPOS_LIST}`, `${HIVE_REPO}`, and `${HIVE_ID}`. Live-only variables such as `${ISSUE_LIST}`, `${PR_LIST}`, `${QUEUE_ISSUES}`, `${KNOWLEDGE}`, `${MERGE_ELIGIBLE}`, and `${CI_FAILING}` are resolved when the scheduler sends an actual kick.
 
 ### Custom variables
 
 Custom variables are declared under `variables.defs` in `hive.yaml` and use the same `${NAME}` syntax. Names must match letters/digits/underscore and not start with a digit. `static` and `env` variables can be managed from the dashboard; `script` and `http` variables are seed/GitOps-only and require their corresponding security gates. Scope controls where a custom variable resolves: `template`, `config`, or `both`. Unresolved custom variables remain literal, matching built-in unknown-variable behavior.
-
-An agent can also declare its own `variables:` map (same entry shape as `variables.defs`) for substitutions that differ per agent — a per-repo path, a per-lane goal — without duplicating its prompt template. Per-agent variables are merged over the hive-level `variables.defs` when that agent's kick prompt (and its dashboard preview) is built; the agent wins on a name clash, and every other agent keeps the hive-level value. Only `static` and `env` are allowed per agent and the scope must be `template` or `both`; `script`/`http` and `variables.security` stay hive-level and seed-only, so an agent entry (which the dashboard overlay can write) can never introduce a resolver that runs commands or reaches the network. Owners manage them from the agent editor's **Variables** tab, which also lists the inherited hive-level variables read-only.
-
-```yaml
-variables:
-  defs:
-    DEPLOY_ENV: { type: static, value: production }
-agents:
-  scanner:
-    variables:
-      DEPLOY_ENV: { type: static, value: staging }   # scanner sees "staging"
-      REPO_PATH:  { type: env, env: SCANNER_REPO_PATH }
-```
 
 ## Operator checklist
 

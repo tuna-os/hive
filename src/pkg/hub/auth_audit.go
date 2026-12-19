@@ -8,9 +8,15 @@ import (
 	"os"
 	"strings"
 	"time"
-
-	"github.com/hivecommons/hive/pkg/prosefilter"
 )
+
+// Auth audit: the hub periodically probes hub-fronted spokes'
+// UNAUTHENTICATED /api/status and flags any hive that answers 200 as WIDE OPEN.
+// A protected spoke redirects to login (30x) or returns 401 for an
+// unauthenticated request; a 200 means the dashboard is served to anyone with
+// the URL — the exact drift we've hit when a spoke was provisioned with an empty
+// auth_token or lost its hub-nginx gating. This is a safety net that catches
+// that drift automatically instead of relying on someone noticing.
 
 const (
 	// authAuditInterval is how often the full fleet is probed. Security drift is
@@ -86,14 +92,10 @@ func (s *HubServer) runAuthAudit(ctx context.Context, client *http.Client) {
 	for _, h := range hives {
 		// Only probe hives that report a real dashboard URL (heartbeating spokes).
 		base := strings.TrimRight(h.DashboardURL, "/")
-		if base == "" || strings.Contains(base, "localhost") || !s.hubFrontedDashboardURL(base) {
-			// Not part of the wide-open audit, but if /contribute advertises
-			// this hive the hub still checks that its portal answers from
-			// here (#23490): a fresh heartbeat proves the pod is alive, not
-			// that its public ingress is.
-			if s.probeContributeLandingReachability(ctx, client, h) {
-				known[h.ID] = true
-			}
+		if base == "" || strings.Contains(base, "localhost") {
+			continue
+		}
+		if !s.hubFrontedDashboardURL(base) {
 			continue
 		}
 		probed++
@@ -161,41 +163,6 @@ func probeWideOpen(ctx context.Context, client *http.Client, base string) (statu
 	return resp.StatusCode, resp.StatusCode == http.StatusOK, true
 }
 
-// landingProbeTransport builds the transport for landing probes. It is a var so
-// tests can route the dial to a local server.
-var landingProbeTransport = func() http.RoundTripper { return pinnedFetchTransport(isPrivateURL) }
-
-// probeContributeLandingReachability records, in the shared urlHealth state, a
-// reachability probe of the public URL the /contribute landing links to for a
-// hive the wide-open audit does not cover (its dashboard is not hub-fronted,
-// e.g. a spoke behind its own cluster ingress). It only probes hives that pass
-// the landing's heartbeat gate and reports whether it probed, so the caller
-// keeps the result from being forgotten. These observations never raise
-// url-unreachable alerts: urlUnreachableAlerts skips non-hub-fronted URLs
-// before it reads the failure counts; they only gate the public listing.
-func (s *HubServer) probeContributeLandingReachability(ctx context.Context, client *http.Client, h RegistryEntry) bool {
-	if s.urlHealth == nil || !contributeLandingEligible(h) {
-		return false
-	}
-	base := strings.TrimSuffix(registryEntryContributeURL(h), "/contribute")
-	if base == "" {
-		return false
-	}
-	// The URL is self-reported by the spoke: refuse private targets and dial
-	// through the pinned transport so a rebinding name cannot reach one.
-	if isPrivateURL(ctx, base) {
-		return false
-	}
-	guarded := &http.Client{
-		Timeout:       client.Timeout,
-		CheckRedirect: client.CheckRedirect,
-		Transport:     landingProbeTransport(),
-	}
-	status, _, reachable := probeWideOpen(ctx, guarded, base)
-	s.urlHealth.observe(h.ID, urlProbeResult{Status: status, Healthy: reachable && urlHealthyStatus(status)})
-	return true
-}
-
 // reportURLHealth logs the outcome of the reachability side of the audit,
 // rolling whole-cluster failures up into a single line. The per-hive alerts
 // themselves are built later by urlUnreachableAlerts, from the same state, so
@@ -220,41 +187,24 @@ func (s *HubServer) reportURLHealth(hives []RegistryEntry, clusterProbed, cluste
 // best-effort: failure to alert is logged but never fatal. The log Warn above
 // is always emitted regardless, so an external log-based alert still fires.
 func (s *HubServer) pushAuthAuditAlert(message string) {
-	s.pushNtfy("auth audit", "Hive: WIDE-OPEN spoke detected", "warning,lock", message)
-}
-
-// pushNtfy posts a high-priority ntfy notification when HIVE_NTFY_SERVER and
-// HIVE_NTFY_TOPIC are configured, and reports whether it was accepted.
-func (s *HubServer) pushNtfy(logPrefix, title, tags, message string) bool {
 	server := strings.TrimRight(os.Getenv("HIVE_NTFY_SERVER"), "/")
 	topic := os.Getenv("HIVE_NTFY_TOPIC")
 	if server == "" || topic == "" {
-		return false
+		return // no ntfy configured — the Warn log is the alert channel
 	}
-	message = prosefilter.Sanitize(message)
 	req, err := http.NewRequest(http.MethodPost, server+"/"+topic, strings.NewReader(message))
 	if err != nil {
-		s.logger.Warn(logPrefix+": failed to build ntfy request", "error", err)
-		return false
+		s.logger.Warn("auth audit: failed to build ntfy request", "error", err)
+		return
 	}
-	req.Header.Set("Title", title)
+	req.Header.Set("Title", "Hive: WIDE-OPEN spoke detected")
 	req.Header.Set("Priority", "high")
-	if tags != "" {
-		req.Header.Set("Tags", tags)
-	}
-	client := &http.Client{Timeout: ntfyPushTimeout}
+	req.Header.Set("Tags", "warning,lock")
+	client := &http.Client{Timeout: authAuditProbeTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		s.logger.Warn(logPrefix+": ntfy push failed", "error", err)
-		return false
+		s.logger.Warn("auth audit: ntfy push failed", "error", err)
+		return
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		s.logger.Warn(logPrefix+": ntfy rejected notification", "status", resp.StatusCode)
-		return false
-	}
-	return true
 }
-
-// ntfyPushTimeout bounds one ntfy notification request.
-const ntfyPushTimeout = 8 * time.Second

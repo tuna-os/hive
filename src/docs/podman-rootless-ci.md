@@ -27,12 +27,9 @@ seam has run long enough to be trusted, per the reporter's own downstream experi
 The parts of Hive that change behavior specifically for Podman, all in the `contribute-hive`
 recipe of `Justfile`:
 
-1. `--userns=keep-id:uid=1000,gid=1000` — rootless UID mapping pinned to the image's
-   `dev` user (UID/GID 1000), so the container's `dev` user can read bind-mounted host
-   config (`~/.config/hive`, `~/.claude`, `~/.config/gh`, etc.) regardless of the
-   contributor's host UID. Bare `keep-id` maps the host UID straight through and broke
-   any host whose contributor UID isn't 1000 — e.g. Fedora CoreOS, where `core` occupies
-   1000 so the first Ignition user is always 1001 (#6771).
+1. `--userns=keep-id` — rootless UID mapping, so the container's `dev` user can read
+   bind-mounted host config (`~/.config/hive`, `~/.claude`, `~/.config/gh`, etc.) without
+   a UID mismatch.
 2. `:Z` / `:ro,Z` volume-mount suffixes — SELinux relabeling so the container can actually
    access those same bind mounts on an SELinux-enforcing host.
 3. The macOS carve-out — `podman machine`'s "host" is the Podman VM, not the Mac itself, so
@@ -88,9 +85,8 @@ lightweight CI job or a documented test-intent" is the bar for Option C. What's 
 ## Non-goals (explicitly, per #2535)
 
 - **No default flip.** `contribute-hive`'s runtime auto-detect still tries `docker` before
-  `podman`. `HIVE_CONTAINER_RUNTIME` and the dashboard runtime selector force Podman; krun
-  mode (`HIVE_CONTAINER_OCI_RUNTIME=krun`, #12199) also selects rootless Podman, because
-  krun runs only there. Without either, detection is unchanged.
+  `podman`. `HIVE_CONTAINER_RUNTIME` and the dashboard runtime selector remain the only way
+  to force Podman.
 - **No `--network host` change.** #2535 flags this as "a separate, smaller question rather
   than an ask" — out of scope here.
 - **No full SELinux CI matrix.** #2535 explicitly says a lightweight seam is sufficient for

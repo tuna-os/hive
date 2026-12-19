@@ -42,7 +42,7 @@ func TestBudgetHistoryChartWiredIntoDashboard(t *testing.T) {
 	// which is exactly the event the chart exists to record).
 	for _, snippet := range []string{
 		"${budgetHistoryChart()}",
-		"() => fetchBudgetHistory().then(() => { dashboardSetInterval('budget-history', fetchBudgetHistory, HISTORY_REFRESH_MS); })",
+		"() => fetchBudgetHistory().then(() => { setInterval(fetchBudgetHistory, HISTORY_REFRESH_MS); })",
 		"fetchBudgetHistory(); // a reset closes a window",
 	} {
 		if !strings.Contains(html, snippet) {
@@ -67,9 +67,9 @@ func TestBudgetHistoryChartWiredIntoDashboard(t *testing.T) {
 
 // The cost-section trend graphs in the issue's screenshot "lack horizontal
 // and vertical axes, making them impossible to understand". Pin that the
-// 30-day cost chart renders through the axis-labeled helper, while compact
-// stat-tile sparklines carry a scale tooltip (they are too small for drawn
-// axes).
+// 30-day fact/cost charts render through the axis-labeled helper and that
+// the tiny inline sparklines carry a scale tooltip (they are too small for
+// drawn axes).
 func TestSparklinesCarryAxesOrScaleTooltips(t *testing.T) {
 	b, err := staticFS.ReadFile("static/index.html")
 	if err != nil {
@@ -78,18 +78,10 @@ func TestSparklinesCarryAxesOrScaleTooltips(t *testing.T) {
 	html := string(b)
 
 	for _, snippet := range []string{
-		"const total = costAllTimeEstimate",
-		"const hist = total.series",
-		"axisSparkSvg(hist",
-		"sparkSvg(values, 'var(--blue)', times)",
+		"axisSparkSvg(_factHistory",
+		"axisSparkSvg(_costHistory",
 		// sparkSvg + miniSparkSvg embed an SVG <title> stating the range.
 		"<title>range ${fmtSparkVal(min)}",
-		// The sparkSvg tooltip states the real time span when the caller has
-		// aligned timestamps (#6768: "oldest → newest" told the viewer nothing
-		// about the horizontal range of the ON HOLD / issues / PRs graphs).
-		"sparkSpanLabel(times, values.length)",
-		"function fmtSparkTime",
-		"getHistoryTimes()",
 	} {
 		if !strings.Contains(html, snippet) {
 			t.Errorf("index.html is missing %q", snippet)

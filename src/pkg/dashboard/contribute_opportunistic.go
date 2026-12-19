@@ -3,12 +3,22 @@ package dashboard
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 
 	"github.com/hivecommons/hive/pkg/config"
 )
+
+// ── Opportunistic Work (#2592) ────────────────────────────────────────────────
+// A light, CHILL discovery list for the Operations tab: a small set of admissible
+// issues NOT already at the front of the ready queue, surfaced by a deliberately
+// simple "heat" proxy so an operator can spot fresh, interesting work and pin it
+// into the queue. Per the issue's explicit guidance ("Don't overdo the discovery
+// — we want a nice chill experience") this is NOT a recommender: no crawler, no
+// external heat API, no extra GitHub calls. It reuses the SAME ActionableIssues
+// candidate set + admission exclusions the ready queue already computes, and ranks
+// them with data the hub already holds on each issue (recency + a small label
+// bump). Read-only; it assigns nothing and pins nothing on its own.
 
 // opportunisticDefaultLimit caps how many opportunistic candidates we surface.
 // Kept small on purpose — the issue asks for a "nice chill experience", a short
@@ -65,11 +75,10 @@ func (h *ContributeWSHub) OpportunisticWork(limit int) []OpportunisticItem {
 		return out
 	}
 
-	// ReadyQueue includes held rows for the operator's queue card. Remove them
-	// before identifying the offerable issues that are already up next.
-	ready := slices.DeleteFunc(h.ReadyQueue(readyQueueDefaultLimit), func(it ReadyQueueItem) bool {
-		return it.Held
-	})
+	// Start from the admissible ready set (a generous slice so we can rank a real
+	// pool, then trim). Reusing ReadyQueue guarantees identical admission semantics
+	// — nothing appears here that would not appear as ready work.
+	ready := h.ReadyQueue(readyQueueDefaultLimit)
 	if len(ready) == 0 {
 		return out
 	}
@@ -205,7 +214,7 @@ func (h *ContributeWSHub) actionableAgeMinutes() map[string]int {
 		disabledRepos = h.server.deps.Config.Hub.DisabledRepos
 	}
 	for _, repo := range status.Repos {
-		if config.RepoMatchesAny(repo.Full, repo.Name, disabledRepos) {
+		if config.MatchesAny(repo.Full, disabledRepos) || config.MatchesAny(repo.Name, disabledRepos) {
 			continue
 		}
 		for _, raw := range repo.ActionableIssues {

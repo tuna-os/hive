@@ -8,10 +8,6 @@ metadata:
     app.kubernetes.io/component: controller
 spec:
   replicas: 1
-  # Keep two old ReplicaSets (enough for kubectl rollout undo) instead of the
-  # apps/v1 default of ten; retired ReplicaSets keep stale image references
-  # visible to cluster security scanners.
-  revisionHistoryLimit: 2
   strategy:
     type: Recreate
   selector:
@@ -37,22 +33,6 @@ spec:
       # same reasoning the C6 su-exec fix used for `chmod 4750 root:hive-launch`.
       securityContext:
         fsGroup: 1002
-        # fsGroupChangePolicy caps the blast radius of the fsGroup above.
-        #
-        # The default, `Always`, makes kubelet recursively re-group the WHOLE
-        # /data PVC to 1002 on EVERY mount. The permissions watcher wants those
-        # trees in `node` (GID 1000, agent.NodeGID) and runs as uid 1001 with no
-        # CAP_CHOWN after the entrypoint's privilege drop, so it cannot chgrp
-        # anything an agent UID owns. It then retries every PermissionFixInterval
-        # (10s) and warns per path — on a pod with one ~27k-path agent checkout
-        # that measured ~1,300 WARN lines/s, ~58 GB/day of log volume (#7087).
-        #
-        # `OnRootMismatch` re-groups only when the volume ROOT's ownership is
-        # already wrong, which is exactly the "first mount / freshly provisioned
-        # PVC" case the fsGroup is there for. The secrets projection still gets
-        # its group via `defaultMode: 0440` + fsGroup on that volume, so the
-        # CWE-732/522 property above is unchanged.
-        fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: hive
           # Tracks the "stable" release channel rather than the mutable
@@ -66,11 +46,6 @@ spec:
           # ghcr.io/hivecommons/hive@sha256:<digest> of a release they've
           # reviewed and are willing to manage upgrades for manually.
           image: ghcr.io/hivecommons/hive:stable
-          # `stable` is a moving tag: without Always, Kubernetes defaults to
-          # IfNotPresent and a node with the tag cached keeps the old build on
-          # restart. Spoke self-upgrade (pkg/hub/spoke/self_upgrade.go) relies
-          # on the re-pull (#9332).
-          imagePullPolicy: Always
           # SECURITY: drop the ambient root capability set down to only what the
           # runtime actually needs, and pin the default seccomp profile. This
           # container CANNOT run fully unprivileged: it starts as root to set up
@@ -171,29 +146,8 @@ spec:
                   name: hive-secrets
                   key: HIVE_DASHBOARD_TOKEN
                   optional: true
-            - name: DASHBOARD_AUTH_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: hive-secrets
-                  key: dashboard-token
-                  optional: true
-            - name: HIVE_METRICS_ENABLED
-              valueFrom:
-                secretKeyRef:
-                  name: hive-secrets
-                  key: HIVE_METRICS_ENABLED
-                  optional: true
-            # Dedicated Secret so the scraper (ServiceMonitor) can be granted read
-            # access to the token alone, never to hive-secrets. Optional: a missing
-            # Secret makes /metrics fail closed with 403 instead of crash-looping.
-            - name: HIVE_METRICS_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: hive-metrics-token
-                  key: HIVE_METRICS_TOKEN
-                  optional: true
             - name: HIVE_LLMD_ENDPOINT
-              value: "http://hive-llm-d-epp.hive-inference.svc.cluster.local:8000"
+              value: "http://llm-d-epp.hive-inference.svc.cluster.local:8000"
             - name: HIVE_VLLM_MODELS
               value: "qwen2.5-0.5b-instruct"
             - name: HIVE_LLMD_MODELS
@@ -210,15 +164,14 @@ spec:
           # startupProbe holds the liveness clock off until the process has
           # finished booting, so a slow start can never race the liveness
           # timer into a restart loop. failureThreshold x periodSeconds
-          # plus initialDelaySeconds (10s + 118 x 5s = 600s) matches
-          # spoke.HostedStartupBudget; keep in sync with its probe constants.
+          # (30 x 5s = 150s) is the boot budget.
           startupProbe:
             httpGet:
               path: /api/health
               port: dashboard
             initialDelaySeconds: 10
             periodSeconds: 5
-            failureThreshold: 118
+            failureThreshold: 30
           livenessProbe:
             # /api/livez checks that the HTTP server responds AND that the
             # heartbeat loop is still *attempting* sends — i.e. it only fails
@@ -234,13 +187,8 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 5
           readinessProbe:
-            # /api/readyz, NOT /api/health: health answers as soon as the
-            # HTTP server is wired, which is mid-boot. Readiness must report
-            # whether the hive can serve real requests, or a rolling update
-            # retires the old pod while the new one is still starting up.
-            # See pkg/dashboard/readiness.go.
             httpGet:
-              path: /api/readyz
+              path: /api/health
               port: dashboard
             initialDelaySeconds: 10
             periodSeconds: 10

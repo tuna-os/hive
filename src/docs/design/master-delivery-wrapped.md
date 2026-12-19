@@ -1,4 +1,4 @@
-# Wrapped master delivery to push-reported spokes
+# Wrapped master delivery to pull-only spokes
 
 Status: DESIGN ONLY. No implementation. This document extends
 `master-key-rotation.md` and should be read after it.
@@ -23,7 +23,7 @@ hub and delivers nothing to two thirds of the fleet.
 
 Every reconciled per-hive value is a pure function of the master plus the hive
 ID. A spoke holding `HIVE_HUB_SECRET` and `HIVE_ID` self-derives all of them:
-the heartbeat bearer (`SpokeHeartbeatKey`, `src/pkg/hub/hub_keys.go:504-515`), the invite
+the heartbeat bearer (`SpokeHeartbeatKey`, `src/pkg/hub/hub_keys.go:485-496`), the invite
 key (`SpokeInviteKey`, `:535-544`), the session key (`spokeDomainKey`,
 `:443-448`), and even the SSO public key — because it holds the master, it
 regenerates the hub's *private* seed via `SSOSigningSeedFromMaster`
@@ -31,19 +31,19 @@ regenerates the hub's *private* seed via `SSOSigningSeedFromMaster`
 
 The reconcile lane is therefore an optimisation, not a dependency. It
 pre-computes what the spoke would compute anyway. That is why the fleet ran
-normally while the lane was dead, and why the 44 push-reported spokes work today.
+normally while the lane was dead, and why the 44 pull-only spokes work today.
 
 **The master is the one value a spoke cannot self-derive.** Delivering a *new*
 master after rotation is the lane's only irreplaceable job, and on 44 of 66
 spokes there is no delivery path.
 
-`KubectlReachable()` (`src/pkg/hub/saas_provision.go:424-432`) tests `PullOnly` first and
+`KubectlReachable()` (`src/pkg/hub/saas_provision.go:368-376`) tests `PullOnly` first and
 returns false unconditionally. Per the operator correction of 2026-08-14,
 `pull_only` is an **intentional architectural boundary on both clusters** — the
 hub is not meant to hold write credentials into the heartbeat-only clusters. The
-field's own doc comment already says this plainly: a push-reported cluster's spokes
+field's own doc comment already says this plainly: a pull-only cluster's spokes
 "connect outbound over the heartbeat and nothing here can kubectl into them"
-(`src/pkg/hub/saas_provision.go:255-256`).
+(`src/pkg/hub/saas_provision.go:207-208`).
 
 | Cluster | Spokes | `pull_only` | Reconcile reach |
 |---|---:|---|---|
@@ -90,7 +90,7 @@ migration step, and it does not appear anywhere below.
 is rejected** for the reason recorded in the options paper: it makes the
 heartbeat bearer a master-exfiltration primitive. The bearer is
 `derivePerHiveKey(master, infoHeartbeatKey, hiveID)`
-(`src/pkg/hub/hub_keys.go:325`) — master-derived. An attacker holding a leaked master
+(`src/pkg/hub/hub_keys.go:350`) — master-derived. An attacker holding a leaked master
 derives any hive's bearer, heartbeats as that hive, and is handed each new
 master as the operator rotates. Rotation stops evicting them, which is the
 property rotation exists to provide. B closes F19 by making RESIDUAL-1
@@ -118,13 +118,13 @@ age-style sealed box:
 
 | Component | Choice | Justification |
 |---|---|---|
-| KEM | X25519 (`crypto/ecdh`, `X25519()`) | Stdlib since Go 1.20; the module's `go` directive (`src/go.mod`) is well past that. No new dependency. 32-byte keys, hex-encodable like every existing env value. |
+| KEM | X25519 (`crypto/ecdh`, `X25519()`) | Stdlib since Go 1.20; module is on Go 1.25.6 (`src/go.mod`). No new dependency. 32-byte keys, hex-encodable like every existing env value. |
 | Ephemeral | Fresh sender keypair per wrap | Gives forward secrecy against later compromise of the hub's state and makes each ciphertext independently sealed. |
 | KDF | HKDF-SHA256 over the shared secret, both public keys, and a context label | Binds the ciphertext to both parties. |
 | AEAD | AES-256-GCM, 96-bit nonce | Stdlib, constant-time on the relevant hardware, and the repo already uses AES-256-GCM for `hubbackup` (`src/pkg/hubbackup/backup.go`). Precedent, not novelty. |
 
 `x/crypto/hkdf` is deliberately **not** a direct module dependency today — the
-comment at `src/pkg/hub/hub_keys.go:30-32` records that as a considered choice, with
+comment at `src/pkg/hub/hub_keys.go:31-33` records that as a considered choice, with
 HMAC-SHA256 single-block expansion used instead. This design should follow that
 precedent rather than reverse it: a single-block HMAC-SHA256 expansion is
 sufficient here for the same reason it is sufficient there (fixed, unique
@@ -145,17 +145,17 @@ ambiguous (`master-key-rotation.md:461-463`).
 
 This mirrors an established pattern rather than inventing one. The spoke
 already persists private key material on the same PVC at the same mode:
-`appkey.DefaultDataKeyPath = "/data/gh-app-key.pem"` and
-`appkey.DefaultDataDir = "/data"`, with `appkey.DefaultFileMode = 0o600`
-and the comment "signing material must never be readable by anything
-else sharing the PVC or the pod" (`src/pkg/appkey/appkey.go`). `/data` is the PVC mount in the spoke template
-(`src/pkg/hub/saas_provision.go:2585`), and `/data/hive-id` (`src/cmd/hive/main.go:5329`)
+`spokeAppKeyPath = "/data/gh-app-key.pem"` (`src/cmd/hive/main.go:99`) and
+`spokeAppKeyDir = "/data"` (`:104`), with `spokeAppKeyFileMode = 0o600`
+(`:116`) and the comment "signing material must never be readable by anything
+else sharing the PVC or the pod" (`:114-115`). `/data` is the PVC mount in the spoke template
+(`src/pkg/hub/saas_provision.go:2585`), and `/data/hive-id` (`src/cmd/hive/main.go:5297`)
 already establishes that identity-critical state persists there across
 restarts.
 
 Following that precedent, the path should be a `var` not a `const`, so tests
 can redirect it and exercise the real resolution order — the reason given at
-`src/cmd/hive/main.go:204-205`.
+`src/cmd/hive/main.go:95-97`.
 
 ### First boot, pod roll, PVC loss
 
@@ -212,13 +212,13 @@ and not to an attacker who heartbeated first.
 ### What the heartbeat bearer already proves
 
 The bearer is verified by `verifyHeartbeatBearerAcrossGenerations`
-(`src/pkg/hub/hub_keys.go:314-341`). Every candidate is
+(`src/pkg/hub/hub_keys.go:339-366`). Every candidate is
 `derivePerHiveKey(g.Secret, infoHeartbeatKey, hiveID)` (`:350`), and the
 function's banner states the invariant: "identity-bound under EVERY generation
 ... There is deliberately no code path here that derives without hiveID; if one
 ever appears, F2 is re-opened" (`:322-327`). `handleHeartbeat` verifies the
 bearer against the *claimed* `hive_id` after parsing the body
-(`src/pkg/hub/server.go:1645`; the N1 comment at `:1395-1405` explains why the check must
+(`src/pkg/hub/server.go:1406`; the N1 comment at `:1395-1405` explains why the check must
 follow the parse — the per-hive bearer is derived from the claimed ID, so the
 ID must be parsed and validated first).
 
@@ -308,7 +308,7 @@ heartbeat. For any hive that is not, there is no race at all — **the attacker
 pins by default, unopposed, with no timing requirement whatsoever.** The
 categories are not hypothetical:
 
-- **Not yet rolled to the new image.** Migration step 1 reaches push-reported
+- **Not yet rolled to the new image.** Migration step 1 reaches pull-only
   spokes via self-upgrade, which is not instantaneous or simultaneous. Between
   the hub gaining the pin store and the last spoke rolling, every unrolled hive
   is unopposed.
@@ -343,7 +343,7 @@ the estimate of how much of the fleet the rule protects on day one.
 **This is unavoidable given the constraints, and it should be stated as a
 residual rather than engineered around.** The hub cannot reach in to seed a
 key. There is no out-of-band channel from the hub. The only pre-existing shared
-secret with a push-reported spoke *is* the master. Bootstrapping trust from
+secret with a pull-only spoke *is* the master. Bootstrapping trust from
 something that is not the master requires something the spoke or the
 provisioning process supplies — which is §5.
 
@@ -358,14 +358,14 @@ This is the only candidate for a non-master anchor, since the hub cannot reach
 in and there is no out-of-band hub channel.
 
 Provisioning is the moment a spoke is created, and the hub controls the
-manifest even for push-reported clusters — the manifest is applied by an operator
+manifest even for pull-only clusters — the manifest is applied by an operator
 context, not by the hub. The template already injects per-hive secret material
-(`src/pkg/hub/saas_provision.go:2567-2589`: `HeartbeatKey`, `SessionPublicKey`, `SSOPublicKey`,
+(`src/pkg/hub/saas_provision.go:1966-1986`: `HeartbeatKey`, `SessionKey`, `SSOPublicKey`,
 `TerminalKey`, `InviteKey`), and the `/secrets` read-only projected mount
 (`src/pkg/hub/saas_provision.go:2763`) already carries private key material at provision
-time — `appkey.DefaultProvisionedKeyPath = "/secrets/gh-app-key.pem"`
-(`src/pkg/appkey/appkey.go`), and per-app-id keys in that mount are available
-"from [a hive's] very first boot — before any heartbeat has run."
+time — `spokeProvisionedAppKeyPath = "/secrets/gh-app-key.pem"`
+(`src/cmd/hive/main.go:98`), which the spoke holds "from its very first boot —
+before any heartbeat has run" (`:108`).
 
 So there is an existing, precedented channel for giving a spoke a secret at
 birth that the hub does not have to reach in to deliver.
@@ -418,17 +418,17 @@ initiate a connection to a spoke.**
 | 6 | Enrolment value added to provisioning template for new hives (§5) | operator applies manifest | new hives only | **no** |
 
 Step 1 is the only one needing a spoke image roll, and it needs **no hub
-action at all** — which is precisely why it works for push-reported clusters. The
+action at all** — which is precisely why it works for pull-only clusters. The
 spoke's image is updated by its existing self-upgrade path
-(`HeartbeatResponse.SwitchToTag`, `src/pkg/hub/spoke/heartbeat.go:2133-2137` (field at `:1698`)), whose doc comment
+(`HeartbeatResponse.SwitchToTag`, `src/pkg/hub/heartbeat.go:1694-1698` (field at `:1698`)), whose doc comment
 records that this exists for exactly this reason: "Used for branch switches on
 clusters the hub can't reach over kubectl — the spoke has in-cluster RBAC
 (hive-self-upgrade role) to patch its own deployment." The delivery mechanism
-for the fix is one the push-reported boundary already accommodates.
+for the fix is one the pull-only boundary already accommodates.
 
 Step 4's carrier has direct precedent. `HeartbeatResponse.PendingGateway`
-(`src/pkg/hub/spoke/heartbeat.go:2167-2172`) is a **secret** delivered on the heartbeat response,
-queued hub-side (`src/pkg/hub/openrouter.go:213`), drained on delivery, and its doc
+(`src/pkg/hub/heartbeat.go:1728-1733`) is a **secret** delivered on the heartbeat response,
+queued hub-side (`src/pkg/hub/openrouter.go:217`), drained on delivery, and its doc
 comment states its purpose: "the delivery channel for firewalled/heartbeat-only
 spokes (on a heartbeat-only cluster) the hub cannot POST to directly ... The hub sends it once
 (drained on delivery) rather than every beat, since it carries a secret key
@@ -441,7 +441,7 @@ structure rather than invent one. The "send once, drained" property should
 
 `42dd2cce` already built the interlock and it is exactly the right shape.
 `PerHiveEnvStatus` carries `UnreachableHives`, `UnreachableClusters` and
-`FleetFullyObserved` (`src/pkg/hub/perhive_env_reconcile.go:592-620`), with
+`FleetFullyObserved` (`src/pkg/hub/perhive_env_reconcile.go:552-580`), with
 `FleetFullyObserved = out.ConsideredHives > 0 && out.UnreachableHives == 0`
 (`:673`) — failing closed on a zero-considered sweep, because "I looked at
 nothing" is not "I looked at everything". `SafeToRetirePrevious` is gated on it
@@ -459,7 +459,7 @@ SafeToRetirePrevious = hasPrevious
 ```
 
 One critical adjustment. `FleetFullyObserved` is defined in terms of
-*Deployment-read* observation, and push-reported spokes are unreachable by
+*Deployment-read* observation, and pull-only spokes are unreachable by
 definition — so under Option D the 44 must become observable by a different
 route: **their heartbeat publication is the observation.** A hive that is
 publishing a pinned wrapping key and receiving wrapped masters is converged,
@@ -475,7 +475,7 @@ here.
 
 The resolution is that the **denominator must stay registry-sourced** while
 only the **numerator** becomes heartbeat-sourced. A paused or vanished
-push-reported spoke then keeps its place in the denominator, never publishes, and
+pull-only spoke then keeps its place in the denominator, never publishes, and
 correctly blocks retirement. What must never be built is a denominator of
 "hives that heartbeated recently". → this is the single most likely place for
 a test to pass for the wrong reason; see §10.
@@ -492,16 +492,16 @@ instructive and because a future reader may otherwise re-derive it.
 hives that survived a status filter:
 
 ```go
-// src/pkg/hub/perhive_env_reconcile.go:473-475
+// src/pkg/hub/perhive_env_reconcile.go:427-429
 func perHiveEnvSweepEligible(status string) bool {
 	return strings.TrimSpace(status) != "provisioning"
 }
 ```
 
 It is incremented only after that filter passes
-(`src/pkg/hub/perhive_env_reconcile.go:851-856`) and published as
+(`src/pkg/hub/perhive_env_reconcile.go:811-816`) and published as
 `out.ConsideredHives = s.perHiveEnvConsidered`
-(`src/pkg/hub/perhive_env_reconcile.go:705`). A hive in `provisioning` is
+(`src/pkg/hub/perhive_env_reconcile.go:665`). A hive in `provisioning` is
 therefore absent from **both** sides of the equality, and `0 == 0` is true.
 That is exactly the paused-spoke-leaves-the-denominator failure that
 `master-key-rotation.md:216-227` warns about and that this section claimed to
@@ -509,11 +509,11 @@ have avoided.
 
 And a `provisioning` hive *can* already hold master-derived material: the
 template injects it at provision time
-(`src/pkg/hub/saas_provision.go:2567-2589`), i.e. before the status leaves
+(`src/pkg/hub/saas_provision.go:1966-1986`), i.e. before the status leaves
 `provisioning`. So the exclusion is not harmless here.
 
 Note *why* the exclusion is safe for the existing counters and not for this
-one. The doc comment at `src/pkg/hub/perhive_env_reconcile.go:421-466` justifies
+one. The doc comment at `src/pkg/hub/perhive_env_reconcile.go:381-426` justifies
 it as "a cheap-cycle optimisation, not a safety gate", and that is correct **for
 a Deployment-read numerator**: a hive the sweep never reads records no
 observation, so it can never count as converged. A pin-store numerator does not
@@ -532,7 +532,7 @@ equality goes **true** while a *different* hive is unpinned. The existing code
 is deliberate about this hazard: `perHiveEnvGeneration` takes its attribution
 "from the SAME read that produced the drift list, so the two can never describe
 different moments"
-(`src/pkg/hub/perhive_env_reconcile.go:917-919`).
+(`src/pkg/hub/perhive_env_reconcile.go:877-879`).
 
 **The corrected clause.** Do not compare counts. Carry unpinned hives the way
 `UnreachableHives` is carried — a counter incremented **inside the same sweep
@@ -551,13 +551,13 @@ SafeToRetirePrevious = hasPrevious
 
 This preserves the pattern every existing clause already uses — a `== 0` floor
 or a `> 0` liveness check, never an equality between two separately-sourced
-totals (`src/pkg/hub/perhive_env_reconcile.go:792-797`, and `FleetFullyObserved
+totals (`src/pkg/hub/perhive_env_reconcile.go:752-757`, and `FleetFullyObserved
 = out.ConsideredHives > 0 && out.UnreachableHives == 0` at `:673`). It cannot go
 true on a zero sweep, and a hive present in the registry with no pin is
 *counted* rather than silently absent.
 
 Increment it at the same point `noteUnreachable` is
-(`src/pkg/hub/perhive_env_reconcile.go:843-849`).
+(`src/pkg/hub/perhive_env_reconcile.go:803-809`).
 
 **And count it before the status filter, not after.** `HivesWithoutPinnedWrapKey`
 must be incremented for every hive returned by `listSaaSHives()`, including
@@ -592,11 +592,11 @@ Trace what reads `HIVE_HUB_SECRET` on a spoke at boot:
 
 | Reader | Location | Still needed once a wrapped master arrives? |
 |---|---|---|
-| `spokeDomainKey` (session key) | `src/pkg/hub/hub_keys.go:418-423` | No — dedicated var, or the delivered master |
-| `SpokeHeartbeatKey` lane 2 | `src/pkg/hub/hub_keys.go:459-465` | **Yes at first boot** — see below |
-| `SpokeInviteKey` lane 2 | `src/pkg/hub/hub_keys.go:509-513` | No |
-| `SpokeSSOPublicKey` lane 2 | `src/pkg/hub/hub_keys.go:537` | No |
-| `provisionMasterSecret` | `src/pkg/hub/hub_keys.go:554-562` | Hub-side only; not a spoke reader |
+| `spokeDomainKey` (session key) | `src/pkg/hub/hub_keys.go:443-448` | No — dedicated var, or the delivered master |
+| `SpokeHeartbeatKey` lane 2 | `src/pkg/hub/hub_keys.go:489-495` | **Yes at first boot** — see below |
+| `SpokeInviteKey` lane 2 | `src/pkg/hub/hub_keys.go:539-543` | No |
+| `SpokeSSOPublicKey` lane 2 | `src/pkg/hub/hub_keys.go:567` | No |
+| `provisionMasterSecret` | `src/pkg/hub/hub_keys.go:584-592` | Hub-side only; not a spoke reader |
 
 The blocker is the second row and it is circular in exactly the way the brief
 anticipates:
@@ -605,9 +605,9 @@ anticipates:
 > master.**
 
 If `HIVE_HUB_SECRET` is stripped and `HIVE_HEARTBEAT_KEY` is present, the spoke
-authenticates on lane 1 (`src/pkg/hub/hub_keys.go:456-458`) and never needs the master —
+authenticates on lane 1 (`src/pkg/hub/hub_keys.go:486-488`) and never needs the master —
 fine. But after a rotation, `HIVE_HEARTBEAT_KEY` is stale. On a reachable spoke
-the reconcile lane patches it. **On a push-reported spoke nothing patches it**, and
+the reconcile lane patches it. **On a pull-only spoke nothing patches it**, and
 the spoke cannot self-derive a fresh one without the master. So it must
 authenticate with the *old* bearer, which works only while the previous
 generation is still acceptable (`acceptableGenerations`,
@@ -615,7 +615,7 @@ generation is still acceptable (`acceptableGenerations`,
 
 This yields a workable but strictly bounded property:
 
-- **A push-reported spoke can have `HIVE_HUB_SECRET` stripped** once it holds a
+- **A pull-only spoke can have `HIVE_HUB_SECRET` stripped** once it holds a
   pinned wrapping key and a valid `HIVE_HEARTBEAT_KEY`.
 - **It must then receive and apply each wrapped master within
   `defaultVerifyWindow`** (7 days, `src/pkg/hub/hub_generations.go:118`), because after that
@@ -624,8 +624,8 @@ This yields a workable but strictly bounded property:
   verify window is permanently stranded** and requires operator intervention on
   its own cluster.
 
-That last bullet is the cost of closing RESIDUAL-1 on push-reported spokes, and it
-is not small. Today a stranded push-reported spoke self-heals the moment it comes
+That last bullet is the cost of closing RESIDUAL-1 on pull-only spokes, and it
+is not small. Today a stranded pull-only spoke self-heals the moment it comes
 back, because it holds the master and re-derives everything. After stripping,
 it does not.
 
@@ -758,7 +758,7 @@ resolved-looking sentence this document elsewhere refuses to write. Precisely:
 
 | | Timeline |
 |---|---|
-| **Evicted immediately at rotation** | All *future* masters. The bearer for N+1 is derived from master N+1 (`src/pkg/hub/hub_keys.go:504-515`), which is sealed to a pinned key the attacker does not hold. They cannot obtain N+1 or anything after it. |
+| **Evicted immediately at rotation** | All *future* masters. The bearer for N+1 is derived from master N+1 (`src/pkg/hub/hub_keys.go:485-496`), which is sealed to a pinned key the attacker does not hold. They cannot obtain N+1 or anything after it. |
 | **Retained for `defaultVerifyWindow` (7 days)** | Everything master N itself derives, **fleet-wide**, until generation N leaves `acceptableGenerations`. |
 
 Generation N remains live for verification for 7 days after rotation
@@ -768,16 +768,16 @@ attacker holding master N retains, for **every hive in the fleet**:
 
 - **Heartbeat impersonation of any hive.**
   `verifyHeartbeatBearerAcrossGenerations` accepts any live generation
-  (`src/pkg/hub/hub_keys.go:314-341`, loop at `:348`).
-- **Invite signing.** `SpokeInviteKey` (`src/pkg/hub/hub_keys.go:554-563`) is
+  (`src/pkg/hub/hub_keys.go:339-366`, loop at `:348`).
+- **Invite signing.** `SpokeInviteKey` (`src/pkg/hub/hub_keys.go:535-544`) is
   symmetric and both minted and verified spoke-side.
 - **Session and terminal cookies.** `spokeDomainKey`
-  (`src/pkg/hub/hub_keys.go:418-423`) is the verify key. Cookie lifetime is
+  (`src/pkg/hub/hub_keys.go:443-448`) is the verify key. Cookie lifetime is
   `cookieMaxAgeDays` = 7 days, which is exactly why `defaultVerifyWindow` is 7
   days (`src/pkg/hub/hub_generations.go:109-118`).
 - **Fleet-wide SSO minting.** The sharpest one.
-  `SSOSigningSeedFromMaster` (`src/pkg/hub/hub_keys.go:595-597`) yields the
-  Ed25519 **private** seed; its own doc comment at `:589-594` states "This is
+  `SSOSigningSeedFromMaster` (`src/pkg/hub/hub_keys.go:576-578`) yields the
+  Ed25519 **private** seed; its own doc comment at `:570-575` states "This is
   PRIVATE-key material: it can mint SSO tokens".
 
 So the honest statement is:
@@ -890,7 +890,7 @@ Ranked, because these are where I would expect the failure:
 ### Regression replays
 
 - **F2 replay.** Assert no code path derives a wrapping-key trust decision
-  without `hiveID`, mirroring the banner at `src/pkg/hub/hub_keys.go:249-268`. If a
+  without `hiveID`, mirroring the banner at `src/pkg/hub/hub_keys.go:314-327`. If a
   publication can be accepted without an identity-bound bearer, F2 is re-opened
   through a new door.
 - **F19 replay.** Assert the wrap path reads the hub's *live* generation set,
@@ -967,7 +967,7 @@ assessment: (c). **Operator's call**, since it trades availability against
 exposure.
 
 **OQ-3 — HKDF as a module dependency, or single-block HMAC-SHA256 expansion?**
-(§3). `src/pkg/hub/hub_keys.go:30-32` deliberately avoided the dependency. Following
+(§3). `src/pkg/hub/hub_keys.go:31-33` deliberately avoided the dependency. Following
 precedent is defensible and so is deviating; it should be decided explicitly.
 
 **OQ-4 — Wrapping-key max age and overlap window.** Suggested 90 days / 24
@@ -986,7 +986,7 @@ access (§6). Steps 1–5 need nothing from them.
   (`src/pkg/hub/hub_generations_retire.go:238-244`).
 - It does not change `maxLiveGenerations`, `VerifyUntil` semantics, or the
   heartbeat bearer format — the last of which is a contract with deployed
-  Deployments (`src/pkg/hub/hub_keys.go:275-281`).
+  Deployments (`src/pkg/hub/hub_keys.go:300-306`).
 - It does not fix F19 or F20. Those remain prerequisites; this design describes
   what F19's convergence should *deliver to* once it works.
 
@@ -994,7 +994,7 @@ access (§6). Steps 1–5 need nothing from them.
 
 1. F20 (fail closed on unreadable generations file) — independent, small.
 2. Spoke keypair generation + publication (§3, migration step 1). Ships in the
-   spoke image, needs no hub action, reaches push-reported clusters via
+   spoke image, needs no hub action, reaches pull-only clusters via
    self-upgrade.
 3. Hub-side pin store + coverage counter folded into `FleetFullyObserved` (§6).
 4. F19 (wire `provisionGenerationSet()` to the live set).

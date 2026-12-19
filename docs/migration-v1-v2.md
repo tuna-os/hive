@@ -4,8 +4,8 @@
 > This page remains for operators who still use v1. They will reach the retired
 > v2 release and should continue with
 > [`src/docs/migration-v2-v4.md`](../src/docs/migration-v2-v4.md). For the
-> current line (branch `v5`; code under `src/`), start with the
-> [`src/docs/documentation-map.md`](../src/docs/documentation-map.md).
+> current line (branch `v4`; code under `src/`), start with the
+> [`src/docs/README.md`](../src/docs/README.md) index.
 
 This guide describes a manual migration. In v2, the runtime layout, config model, and policies for agents differ from v1.
 

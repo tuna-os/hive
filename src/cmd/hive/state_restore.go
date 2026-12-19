@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hivecommons/crux"
+	"github.com/hivecommons/hive/pkg/agent"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/snapshot"
 )
@@ -44,7 +44,7 @@ import (
 // statuses carries the manager's post-restore pause provenance; agents
 // missing from it (not yet registered) count under the "unknown" trigger
 // rather than being dropped — the total must always add up.
-func pausedRestoreDetail(enabled map[string]config.AgentConfig, onDemandFromPack map[string]bool, statuses map[string]*crux.Process) string {
+func pausedRestoreDetail(enabled map[string]config.AgentConfig, onDemandFromPack map[string]bool, statuses map[string]*agent.AgentProcess) string {
 	restored := 0
 	byDesign := 0
 	byTrigger := map[string]int{}
@@ -83,7 +83,7 @@ func pausedRestoreDetail(enabled map[string]config.AgentConfig, onDemandFromPack
 	return detail
 }
 
-func restoreAgentRuntimeState(saved *snapshot.PersistedState, cfg *config.Config, agentMgr crux.Runtime, logger *slog.Logger) {
+func restoreAgentRuntimeState(saved *snapshot.PersistedState, cfg *config.Config, agentMgr *agent.Manager, logger *slog.Logger) {
 	for name, as := range saved.Agents {
 		if _, inConfig := cfg.Agents[name]; !inConfig {
 			logger.Info("skipping saved state for agent not in config", "agent", name)
@@ -96,7 +96,7 @@ func restoreAgentRuntimeState(saved *snapshot.PersistedState, cfg *config.Config
 			}
 			trigger := as.PausedTrigger
 			if trigger == "" {
-				trigger = stateRestorePauseTrigger
+				trigger = "state-restore"
 			}
 			// Replay the acting user too (#4041): without it, every restart
 			// downgraded an owner-attributed pause to an anonymous one, and a
@@ -104,23 +104,6 @@ func restoreAgentRuntimeState(saved *snapshot.PersistedState, cfg *config.Config
 			_ = agentMgr.PauseBy(name, trigger, reason, as.PausedBy)
 			if as.PausedAt != nil {
 				agentMgr.SeedPauseState(name, *as.PausedAt, trigger, reason, as.PausedBy)
-			}
-		}
-		// The backend override is replayed BEFORE the model pin and override:
-		// SetModelOverride spells the model for the agent's effective backend,
-		// so replaying the model first spelled it for the CONFIG backend. An
-		// agent configured as copilot but overridden to claude had its saved
-		// claude-sonnet-5-5 rewritten to the Copilot spelling
-		// claude-sonnet-5.5 on every boot, which the Claude CLI then refused.
-		if as.BackendOverride != "" {
-			if err := agentMgr.SetBackendOverride(name, as.BackendOverride); err != nil {
-				// The one legitimate path here is a gateway that was deleted
-				// from the config after the override was saved. Anything else
-				// is a wiring-order regression (see the doc comment above).
-				logger.Warn("backend override NOT restored — agent will run on its config backend",
-					"agent", name, "backend", as.BackendOverride, "error", err)
-			} else {
-				logger.Info("backend override restored", "agent", name, "backend", as.BackendOverride)
 			}
 		}
 		if as.PinnedCLI != "" {
@@ -134,6 +117,17 @@ func restoreAgentRuntimeState(saved *snapshot.PersistedState, cfg *config.Config
 				logger.Warn("model override NOT restored", "agent", name, "model", as.ModelOverride, "error", err)
 			} else {
 				logger.Info("model override restored", "agent", name, "model", as.ModelOverride)
+			}
+		}
+		if as.BackendOverride != "" {
+			if err := agentMgr.SetBackendOverride(name, as.BackendOverride); err != nil {
+				// The one legitimate path here is a gateway that was deleted
+				// from the config after the override was saved. Anything else
+				// is a wiring-order regression (see the doc comment above).
+				logger.Warn("backend override NOT restored — agent will run on its config backend",
+					"agent", name, "backend", as.BackendOverride, "error", err)
+			} else {
+				logger.Info("backend override restored", "agent", name, "backend", as.BackendOverride)
 			}
 		}
 		if as.RestartCount > 0 || len(as.RestartEvents) > 0 || as.LastRestartReason != "" {
@@ -150,9 +144,9 @@ func restoreAgentRuntimeState(saved *snapshot.PersistedState, cfg *config.Config
 			agentMgr.SeedLastKick(name, *as.LastKick)
 		}
 		if len(as.KickHistory) > 0 {
-			records := make([]crux.KickRecord, len(as.KickHistory))
+			records := make([]agent.KickRecord, len(as.KickHistory))
 			for i, ke := range as.KickHistory {
-				records[i] = crux.KickRecord{Timestamp: ke.Timestamp, Agent: ke.Agent, Snippet: ke.Snippet}
+				records[i] = agent.KickRecord{Timestamp: ke.Timestamp, Agent: ke.Agent, Snippet: ke.Snippet}
 			}
 			agentMgr.SeedKickHistory(name, records)
 		}
@@ -181,68 +175,20 @@ func restoreAgentRuntimeState(saved *snapshot.PersistedState, cfg *config.Config
 	}
 }
 
-// agentFilePauseTrigger is the pause trigger shown for an agent held paused
-// by `paused: true` in its per-agent config file.
-const agentFilePauseTrigger = "agent-config-file"
-
-// stateRestorePauseTrigger is the placeholder trigger restoreAgentRuntimeState
-// gives a persisted pause whose real cause was never recorded.
-const stateRestorePauseTrigger = "state-restore"
-
-// attributeAgentFilePauses names the per-agent config file as the cause of
-// every boot pause it imposed and nothing more specific explains
-// (hivecommons/hive#20628). Without it such an agent showed only
-// "state-restore: persisted pause state", or no reason at all, so an owner
-// who resumed it and watched it come back paused after the next restart had
-// no way to see why. A pause with a real recorded trigger (a dashboard pause,
-// the fleet breaker) keeps its own provenance.
-func attributeAgentFilePauses(cfg *config.Config, agentMgr crux.Runtime, logger *slog.Logger) {
-	if cfg == nil || agentMgr == nil {
-		return
-	}
-	// A pause attributed to the file on an earlier boot, whose file no
-	// longer holds it, must not keep naming that file.
-	for name, proc := range agentMgr.AllStatuses() {
-		if proc == nil || !proc.Paused || proc.PausedTrigger != agentFilePauseTrigger {
-			continue
-		}
-		if _, held := cfg.AgentFilePauses[name]; held {
-			continue
-		}
-		agentMgr.SeedPauseState(name, proc.PausedAt, stateRestorePauseTrigger, "persisted pause state", proc.PausedBy)
-	}
-	for name, path := range cfg.AgentFilePauses {
-		proc, err := agentMgr.GetStatusFast(name)
-		if err != nil || proc == nil || !proc.Paused {
-			continue
-		}
-		if t := strings.TrimSpace(proc.PausedTrigger); t != "" && t != stateRestorePauseTrigger {
-			continue
-		}
-		reason := fmt.Sprintf("paused: true in %s; resume it from the dashboard to clear it", path)
-		at := proc.PausedAt
-		if at.IsZero() {
-			at = time.Now()
-		}
-		agentMgr.SeedPauseState(name, at, agentFilePauseTrigger, reason, proc.PausedBy)
-		logger.Warn("agent held paused by its per-agent config file", "agent", name, "file", path)
-	}
-}
-
 // turnLossFromSnapshot converts the persisted turn-loss record back into the
 // manager's in-memory form. The inverse of turnLossToSnapshot in main.go.
-func turnLossFromSnapshot(in *snapshot.AgentTurnLoss) crux.TurnLoss {
+func turnLossFromSnapshot(in *snapshot.AgentTurnLoss) agent.TurnLoss {
 	if in == nil {
-		return crux.TurnLoss{}
+		return agent.TurnLoss{}
 	}
-	out := crux.TurnLoss{
+	out := agent.TurnLoss{
 		Interruptions: in.Interruptions,
 		Producing:     in.Producing,
 		UpperBound:    time.Duration(in.UpperBoundS * float64(time.Second)),
 		Bytes:         in.Bytes,
 	}
 	for _, r := range in.Recent {
-		rec := crux.TurnInterruption{
+		rec := agent.TurnInterruption{
 			At:        r.At,
 			Reason:    r.Reason,
 			SinceKick: time.Duration(r.SinceKickS * float64(time.Second)),

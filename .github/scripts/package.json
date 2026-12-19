@@ -7,9 +7,5 @@
   "devDependencies": {
     "eslint": "10.9.1",
     "globals": "17.12.0"
-  },
-  "overrides": {
-    "minimatch": "^11.0.8",
-    "cross-spawn": "^7.1.0"
   }
 }

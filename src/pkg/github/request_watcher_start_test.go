@@ -62,7 +62,7 @@ func TestPRRequestWatcher_StartWiresAuthzAndHold(t *testing.T) {
 	done := c.StartPRRequestWatcher(ctx, func(agent string, uid int) error {
 		authzCalled = true
 		return nil
-	}, func(string, string) bool { return true }, nil)
+	}, func(string) bool { return true }, nil)
 	drainAfter(t, cancel, done)
 
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
@@ -72,7 +72,7 @@ func TestPRRequestWatcher_StartWiresAuthzAndHold(t *testing.T) {
 	// The stored hooks must drive processing: the request is authorized by the
 	// authorizer passed to Start and the PR gets the hold label because the
 	// hold hook passed to Start returned true.
-	if _, err := WritePRRequest(dir, PRRequest{Repo: "o/r", Head: "b", Title: "t", Body: "a change", Agent: "quality"}); err != nil {
+	if _, err := WritePRRequest(dir, PRRequest{Repo: "o/r", Head: "b", Title: "t", Agent: "quality"}); err != nil {
 		t.Fatal(err)
 	}
 	c.ProcessPRRequestsOnce(context.Background())
@@ -83,7 +83,7 @@ func TestPRRequestWatcher_StartWiresAuthzAndHold(t *testing.T) {
 	if created != 1 {
 		t.Fatalf("expected 1 PR created, got %d", created)
 	}
-	if !strings.Contains(strings.Join(addedLabels, ","), DefaultReadyForReviewLabel) {
+	if !strings.Contains(strings.Join(addedLabels, ","), "hold") {
 		t.Errorf("hold-label hook passed to Start was ignored, labels=%v", addedLabels)
 	}
 }

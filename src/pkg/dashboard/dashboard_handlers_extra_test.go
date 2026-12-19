@@ -6,23 +6,16 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/hivecommons/crux"
-	"github.com/hivecommons/crux/cruxtest"
+	"github.com/hivecommons/hive/pkg/agent"
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/governor"
 )
 
 func newFullServer(t *testing.T) *Server {
-	return newFullServerWithUIDMapPath(t, filepath.Join(t.TempDir(), "uid-map.json"))
-}
-
-func newFullServerWithUIDMapPath(t *testing.T, uidMapPath string) *Server {
 	t.Helper()
 	orig := privateURLResolver
 	privateURLResolver = func(_ context.Context, _ string) ([]string, error) {
@@ -37,17 +30,15 @@ func newFullServerWithUIDMapPath(t *testing.T, uidMapPath string) *Server {
 			Repos: []string{"testrepo"},
 		},
 		Data: config.DataConfig{AgentsDir: t.TempDir()},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				// Enabled must be set explicitly. This literal skips
-				// ApplyAgentDefaults, which is what gives a real config
-				// `enabled: true` unless the operator wrote `enabled: false`
-				// (config/agent_overlay.go). Leaving it at the zero value
-				// described a state production cannot produce — an agent in the
-				// runtime roster that is switched OFF — and the health checks now
-				// read that as a deliberate off-state rather than a down agent.
-				"scanner": {ID: "scan-001", Role: "scanner", Backend: "claude", Model: "sonnet", DisplayName: "Scanner", Enabled: true},
-			},
+		Agents: map[string]config.AgentConfig{
+			// Enabled must be set explicitly. This literal skips
+			// ApplyAgentDefaults, which is what gives a real config
+			// `enabled: true` unless the operator wrote `enabled: false`
+			// (config/agent_overlay.go). Leaving it at the zero value
+			// described a state production cannot produce — an agent in the
+			// runtime roster that is switched OFF — and the health checks now
+			// read that as a deliberate off-state rather than a down agent.
+			"scanner": {ID: "scan-001", Role: "scanner", Backend: "claude", Model: "sonnet", DisplayName: "Scanner", Enabled: true},
 		},
 		GitHub:     config.GitHubConfig{Token: "ghp_test123456789"},
 		SourcePath: t.TempDir() + "/hive.yaml",
@@ -57,28 +48,23 @@ func newFullServerWithUIDMapPath(t *testing.T, uidMapPath string) *Server {
 	scannerStore, _ := beads.NewStore(dir + "/scanner")
 	logger := slog.Default()
 	gov := governor.New(cfg.Governor, cfg.Agents, logger)
-	mgr := cruxtest.NewRuntime(cfg.Agents, logger, crux.ProjectContext{
+	mgr := agent.NewManager(cfg.Agents, logger, agent.ProjectContext{
 		Org: "testorg", Repos: []string{"testrepo"}, ACMMLevel: *cfg.ACMMLevel, PRsAllowed: true,
-	}, cruxtest.WithUIDMapPath(uidMapPath))
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	t.Cleanup(cancel)
+	})
 
 	srv := NewServer(0, logger)
 	srv.deps = &Dependencies{
 		Config:         cfg,
 		AgentMgr:       mgr,
 		Governor:       gov,
-		Watsonx:        testWatsonxGateway{},
-		OpenRouter:     testOpenRouterGateway{},
 		BeadStores:     map[string]*beads.Store{"scanner": scannerStore},
 		Logger:         logger,
-		Ctx:            ctx,
+		Ctx:            context.Background(),
 		RefreshFunc:    func() {},
 		PersistFunc:    func() {},
 		SkipReloadFunc: func() {},
 	}
 	srv.RegisterAPI(srv.deps)
-	t.Cleanup(srv.CloseContributeHub)
 	return srv
 }
 
@@ -203,7 +189,6 @@ func TestHandleKickUnknownAgent(t *testing.T) {
 	body := `{"agent":"nonexistent"}`
 	req := httptest.NewRequest("POST", "/api/agents/nonexistent/kick", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	markOwnerRequest(req)
 	w := httptest.NewRecorder()
 	srv.handleKick(w, req)
 
@@ -271,7 +256,6 @@ func TestHandleGovernorReposValid(t *testing.T) {
 func TestHandleContributorsListWithHubExtra(t *testing.T) {
 	srv := newFullServer(t)
 	srv.contributeHub = NewContributeWSHub(slog.Default(), nil)
-	t.Cleanup(srv.contributeHub.Close)
 
 	req := httptest.NewRequest("GET", "/api/contributors", nil)
 	w := httptest.NewRecorder()
@@ -334,7 +318,6 @@ func TestHandleHivesOnboardBadJSON(t *testing.T) {
 func TestLeaderboardForHubEmpty(t *testing.T) {
 	srv := newFullServer(t)
 	srv.contributeHub = NewContributeWSHub(slog.Default(), nil)
-	t.Cleanup(srv.contributeHub.Close)
 
 	lb := srv.LeaderboardForHub()
 	if lb == nil {
@@ -630,7 +613,6 @@ func TestHandleKnowledgeListNoFilter(t *testing.T) {
 func TestHandleKnowledgeExportMarkdown(t *testing.T) {
 	srv := newMinimalServer(t)
 	req := httptest.NewRequest("GET", "/api/knowledge/export", nil)
-	markOwnerRequest(req)
 	w := httptest.NewRecorder()
 	srv.handleKnowledgeExport(w, req)
 
@@ -646,7 +628,6 @@ func TestHandleKnowledgeExportMarkdown(t *testing.T) {
 func TestHandleRestartUnknownAgent(t *testing.T) {
 	srv := newFullServer(t)
 	req := httptest.NewRequest("POST", "/api/restart/nonexistent", nil)
-	markOwnerRequest(req)
 	w := httptest.NewRecorder()
 	srv.mux.ServeHTTP(w, req)
 
@@ -659,7 +640,6 @@ func TestHandleRestartUnknownAgent(t *testing.T) {
 func TestHandleRestartKnownAgent(t *testing.T) {
 	srv := newFullServer(t)
 	req := httptest.NewRequest("POST", "/api/restart/scanner", nil)
-	markOwnerRequest(req)
 	w := httptest.NewRecorder()
 	srv.mux.ServeHTTP(w, req)
 
@@ -892,8 +872,7 @@ func TestHandleContributeActivityNilHub(t *testing.T) {
 func TestHandleContributeActivityWithHubExtra(t *testing.T) {
 	srv := newFullServer(t)
 	srv.contributeHub = NewContributeWSHub(slog.Default(), nil)
-	t.Cleanup(srv.contributeHub.Close)
-	srv.contributeHub.addActivity("user1", "joined", "newcomer", "claude", "sonnet", "", "", "")
+	srv.contributeHub.addActivity("user1", "joined", "newcomer", "claude", "sonnet", "", "")
 
 	req := httptest.NewRequest("GET", "/api/contribute/activity", nil)
 	w := httptest.NewRecorder()
@@ -1020,8 +999,6 @@ func TestHandleKickPromptTooLong(t *testing.T) {
 	body := `{"prompt":"` + longPrompt + `"}`
 	req := httptest.NewRequest("POST", "/api/kick/scanner", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Hive-Role", "owner")
-	req.Header.Set(ownerRoleVerifiedHeader, "true")
 	w := httptest.NewRecorder()
 	srv.mux.ServeHTTP(w, req)
 
@@ -1175,7 +1152,7 @@ func TestHandleBeadsCreateSpoofedRoleRejected(t *testing.T) {
 // call from handleBeadsCreate must fail here even if the HTTP tests are
 // reshuffled.
 func TestBeadsCreateOwnerGateInSource(t *testing.T) {
-	body := f16HandlerBody(t, f16ReadSource(t, "api_beads.go"), "handleBeadsCreate")
+	body := f16HandlerBody(t, f16ReadSource(t, "api.go"), "handleBeadsCreate")
 	if !strings.Contains(body, "requireOwnerRole(w, r)") {
 		t.Error("handleBeadsCreate must call requireOwnerRole — bead creation writes into an agent's store (#3914)")
 	}

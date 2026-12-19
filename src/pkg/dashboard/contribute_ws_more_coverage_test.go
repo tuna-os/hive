@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/hivecommons/hive/pkg/config"
 )
 
 func covK2Hub(t *testing.T) (*ContributeWSHub, *Server) {
@@ -25,9 +24,7 @@ func covK2Hub(t *testing.T) (*ContributeWSHub, *Server) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 	s := NewServer(0, logger)
 	s.RegisterAPI(testDeps(t))
-	t.Cleanup(s.CloseContributeHub)
 	hub := NewContributeWSHub(logger, s)
-	t.Cleanup(hub.Close)
 	return hub, s
 }
 
@@ -50,14 +47,14 @@ func TestCovK2_AddActivityAndRecent(t *testing.T) {
 	hub, _ := covK2Hub(t)
 
 	// A normal activity entry.
-	hub.addActivity("alice", "task_complete", "scanner", "claude", "sonnet", "", "", "repo#1")
+	hub.addActivity("alice", "task_complete", "scanner", "claude", "sonnet", "", "repo#1")
 
 	// joined/left dedup: a second identical joined within the debounce window is dropped.
-	hub.addActivity("bob", "joined", "reviewer", "copilot", "gpt", "", "", "")
-	hub.addActivity("bob", "joined", "reviewer", "copilot", "gpt", "", "", "")
+	hub.addActivity("bob", "joined", "reviewer", "copilot", "gpt", "", "")
+	hub.addActivity("bob", "joined", "reviewer", "copilot", "gpt", "", "")
 
 	// A left action for the same user still records.
-	hub.addActivity("bob", "left", "reviewer", "copilot", "gpt", "", "", "")
+	hub.addActivity("bob", "left", "reviewer", "copilot", "gpt", "", "")
 
 	recent := hub.RecentActivity()
 	if len(recent) == 0 {
@@ -75,7 +72,7 @@ func TestCovK2_AddActivityCap(t *testing.T) {
 	hub, _ := covK2Hub(t)
 	// Push beyond the cap; the ring buffer keeps only the tail.
 	for i := 0; i < maxActivityEntries+10; i++ {
-		hub.addActivity("u", "task_complete", "scanner", "claude", "sonnet", "", "", "t")
+		hub.addActivity("u", "task_complete", "scanner", "claude", "sonnet", "", "t")
 	}
 	if got := len(hub.RecentActivity()); got != maxActivityEntries {
 		t.Fatalf("expected activity capped at %d, got %d", maxActivityEntries, got)
@@ -137,72 +134,6 @@ func TestConditionalCooldownByPRURL(t *testing.T) {
 	}
 }
 
-func TestSelectTaskDispatchesExternalOnlyInReportOnlyMode(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		mode         string
-		wantDispatch bool
-		wantType     string
-		wantReason   string
-	}{
-		{name: "shadow", mode: config.FlueBindingModeShadow, wantType: "task_unavailable", wantReason: taskUnavailableCapabilityMismatch},
-		{name: "report-only", mode: config.FlueBindingModeReportOnly, wantDispatch: true, wantType: "task_assign_external"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			hub, s := covK2Hub(t)
-			fake := &fakeExternalExec{engines: map[string]bool{extExecEngineFlue: true}}
-			s.deps.ExternalExec = fake
-			s.deps.Config.Runs.External.Flue.Enabled = true
-			s.deps.Config.Runs.External.Flue.Mode = tc.mode
-			s.deps.Config.Runs.External.Flue.WorkflowVersion = "flue-fixture/1.0.0"
-			conn := &ContributorConnection{
-				profile:      &ContributorProfile{GitHubUsername: "alice", ContributorID: "c-alice", TrustTier: "contributor"},
-				lastPong:     time.Now(),
-				capabilities: &ContributorCapabilities{RelayCapabilities: []string{capRunStage, capExtExecFlue}},
-			}
-			s.statusMu.Lock()
-			s.status = &StatusPayload{Repos: []FrontendRepo{{
-				Name: "repo1",
-				Full: "myorg/repo1",
-				ActionableIssues: []any{map[string]any{
-					"number":          float64(61),
-					"title":           "External stage",
-					"url":             "https://github.com/myorg/repo1/issues/61",
-					"author":          "someone",
-					"stage":           StageImplement,
-					"external_engine": extExecEngineFlue,
-				}},
-			}}}
-			s.statusMu.Unlock()
-
-			msg := hub.selectTask(conn)
-			if msg == nil {
-				t.Fatal("selectTask returned nil")
-			}
-			if msg.Type != tc.wantType {
-				t.Fatalf("message type = %q, want %q (%+v)", msg.Type, tc.wantType, msg)
-			}
-			if tc.wantReason != "" && msg.Reason != tc.wantReason {
-				t.Fatalf("reason = %q, want %q", msg.Reason, tc.wantReason)
-			}
-			if msg.Type == "task_assign_external" {
-				hub.dispatchExternalAssignment(conn, *msg)
-			}
-			if got := len(fake.dispatches); (got == 1) != tc.wantDispatch {
-				t.Fatalf("dispatch count = %d, wantDispatch=%v", got, tc.wantDispatch)
-			}
-			if tc.wantDispatch {
-				task := fake.dispatches[0]
-				if task.Engine != extExecEngineFlue || task.Mode != config.FlueBindingModeReportOnly ||
-					task.Capability != capExtExecFlue || task.WorkflowVersion != "flue-fixture/1.0.0" ||
-					task.WorkKey != "myorg/repo1#61" || task.TaskGen == 0 || task.InputRevision == "" {
-					t.Fatalf("dispatch task = %+v", task)
-				}
-			}
-		})
-	}
-}
-
 // selectTask covers: nil status → nil, suspended → nil, and a real pick when the
 // status carries an actionable issue.
 func TestCovK2_SelectTask(t *testing.T) {
@@ -259,9 +190,6 @@ func TestCovK2_SelectTask(t *testing.T) {
 	// The sole candidate is now in cooldown → empty candidate set → no_matching_work (#2546).
 	if msg := hub.selectTask(conn); msg == nil || msg.Reason != taskUnavailableNoMatchingWork {
 		t.Fatalf("expected task_unavailable/%s (cooldown) but got %+v", taskUnavailableNoMatchingWork, msg)
-	} else if msg.Filtered["cooldown"] != 1 {
-		// #19052: work existed but was dropped, so the wire names the filter.
-		t.Fatalf("expected filtered cooldown=1, got %v", msg.Filtered)
 	}
 }
 

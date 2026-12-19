@@ -19,12 +19,12 @@ git_sha=$4
 run_number=$5
 release_branch=$6
 include_latest=$7
-# CHANNELS: comma-separated release-channel tags this branch's builds own.
-# Channel ownership is per-branch: v5 owns stable+candidate (+ :latest), the
-# v6 line owns edge, v4 owns none — without the split, one release line can silently re-point another
-# line's channel tags minutes after any deliberate promotion.
-# No default: a lane that owns no channel passes '' explicitly (v4).
-channels=${8-}
+# CHANNELS: comma-separated release-channel tags this branch's builds own
+# (default is fail-closed and never moves stable). Channel ownership is
+# per-branch: v4 merge builds own candidate, the v5 line owns edge — without the
+# split, every v4 merge silently re-pointed edge back onto v4 minutes after
+# any deliberate promotion of edge to v5.
+channels=${8:-candidate}
 run_label=io.kubestellar.hive.github-actions-run-number
 
 if [[ ! $run_number =~ ^[0-9]+$ ]]; then
@@ -56,40 +56,12 @@ if [[ $branch == "$release_branch" && -n $channels ]]; then
   done
 fi
 
-# Registry reads occasionally fail on transient network errors (e.g. GHCR blob
-# "connection reset by peer", run 33949672991). Retry those a bounded number of
-# times; a definitive "manifest unknown" answer is never retried.
-inspect_retry_attempts=${PUBLISH_INSPECT_RETRY_ATTEMPTS:-3}
-inspect_retry_delay=${PUBLISH_INSPECT_RETRY_DELAY:-5}
-inspect_ok=
-inspect_output=
-missing_manifest_pattern='manifest unknown|manifest.*not found|not found.*manifest|no such manifest|(^|[[:space:]:])not found$'
-run_inspect() {
-  local attempt
-  for ((attempt = 1; attempt <= inspect_retry_attempts; attempt++)); do
-    if inspect_output=$(docker buildx imagetools inspect "$@" 2>&1); then
-      inspect_ok=true
-      return 0
-    fi
-    inspect_ok=false
-    if grep -Eqi "$missing_manifest_pattern" <<<"$inspect_output"; then
-      return 0
-    fi
-    if (( attempt < inspect_retry_attempts )); then
-      echo "::warning::transient inspect failure (attempt $attempt/$inspect_retry_attempts) for ${*: -1}; retrying in ${inspect_retry_delay}s" >&2
-      sleep "$inspect_retry_delay"
-    fi
-  done
-  return 0
-}
-
 inspect_status=
 inspect_generation=
 read_generation() {
   local ref=$1 inspect value
-  run_inspect --format '{{json (index .Image "linux/amd64")}}' "$ref"
-  inspect=$inspect_output
-  if [[ $inspect_ok == true ]]; then
+  if inspect=$(docker buildx imagetools inspect \
+      --format '{{json (index .Image "linux/amd64")}}' "$ref" 2>&1); then
     value=$(jq -r --arg label "$run_label" '.config.Labels[$label] // "0"' <<<"$inspect")
     if [[ ! $value =~ ^[0-9]+$ ]]; then
       echo "::error::tag $ref has invalid $run_label label: $value" >&2
@@ -97,7 +69,7 @@ read_generation() {
     fi
     inspect_status=found
     inspect_generation=$value
-  elif grep -Eqi "$missing_manifest_pattern" <<<"$inspect"; then
+  elif grep -Eqi 'manifest unknown|manifest.*not found|not found.*manifest|no such manifest|(^|[[:space:]:])not found$' <<<"$inspect"; then
     inspect_status=missing
     inspect_generation=0
   else
@@ -152,9 +124,8 @@ docker buildx imagetools create "${tag_args[@]}" "${source_args[@]}"
 assert_linux_platforms() {
   local ref=$1 platform inspect
   for platform in linux/amd64 linux/arm64; do
-    run_inspect --format "{{json (index .Image \"$platform\")}}" "$ref"
-    inspect=$inspect_output
-    if [[ $inspect_ok != true ]]; then
+    if ! inspect=$(docker buildx imagetools inspect \
+        --format "{{json (index .Image \"$platform\")}}" "$ref" 2>&1); then
       echo "::error::could not inspect $ref after publishing; refusing to leave an unverified moving tag" >&2
       echo "$inspect" >&2
       exit 1

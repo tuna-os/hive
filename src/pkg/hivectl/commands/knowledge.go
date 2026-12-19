@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -41,46 +40,22 @@ func newKnowledgeCommand(env *commandEnv) *cobra.Command {
 	knowledge.AddCommand(knowledgeWriteCommand(env, "create"))
 	knowledge.AddCommand(knowledgeWriteCommand(env, "update"))
 	knowledge.AddCommand(knowledgeDeleteCommand(env))
-	knowledge.AddCommand(knowledgeStateCommand(env))
-	knowledge.AddCommand(knowledgeDrainMemoryCommand(env))
 	knowledge.AddCommand(knowledgeImportCommand(env))
 	knowledge.AddCommand(knowledgeExportCommand(env))
 	knowledge.AddCommand(knowledgeGraphCommand(env))
-	knowledge.AddCommand(knowledgeSuggestCommand(env))
 	return knowledge
 }
 
 func knowledgeListCommand(env *commandEnv) *cobra.Command {
-	var layer, factType, state string
-	var tags []string
-	var limit, offset int
+	var layer, factType string
 	command := &cobra.Command{
-		Use:   "list",
-		Short: "List a page of knowledge facts (50 by default without --layer)",
-		Long: "List knowledge facts. Without --layer, returns 50 facts by default (maximum 200). " +
-			"Use --limit and --offset to page through results; has_more indicates another page. " +
-			"With --layer, lists all facts in that layer and pagination flags are not supported.\n" +
-			"--tag lists only facts carrying every given tag. --state lists only facts in the given " +
-			"lifecycle states; any state other than approved needs the owner role.",
-		Args: argsNone(),
-		Example: "  hivectl knowledge list --limit 200 --offset 200 --output json\n" +
-			"  hivectl knowledge list --layer project --type regression --output json\n" +
-			"  hivectl knowledge list --state draft --tag review-feedback",
+		Use:     "list",
+		Short:   "List knowledge facts",
+		Args:    argsNone(),
+		Example: "  hivectl knowledge list --layer project --type regression --output json",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if layer != "" && !validKnowledgeLayer(layer) {
 				return &usageError{message: "--layer must be one of personal, project, org, or community"}
-			}
-			if limit < 1 || limit > 200 {
-				return &usageError{message: "--limit must be between 1 and 200"}
-			}
-			if offset < 0 {
-				return &usageError{message: "--offset cannot be negative"}
-			}
-			if layer != "" && (cmd.Flags().Changed("limit") || cmd.Flags().Changed("offset")) {
-				return &usageError{message: "--limit and --offset cannot be combined with --layer"}
-			}
-			if layer != "" && (state != "" || len(tags) > 0) {
-				return &usageError{message: "--state and --tag cannot be combined with --layer"}
 			}
 			client, err := env.client()
 			if err != nil {
@@ -91,18 +66,8 @@ func knowledgeListCommand(env *commandEnv) *cobra.Command {
 				path += "/" + url.PathEscape(layer)
 			}
 			query := url.Values{}
-			if layer == "" {
-				query.Set("limit", strconv.Itoa(limit))
-				query.Set("offset", strconv.Itoa(offset))
-			}
 			if factType != "" {
 				query.Set("type", factType)
-			}
-			if state != "" {
-				query.Set("state", state)
-			}
-			if len(tags) > 0 {
-				query.Set("tag", strings.Join(tags, ","))
 			}
 			result, err := client.Do(cmd.Context(), http.MethodGet, path, query, nil)
 			if err != nil {
@@ -113,10 +78,6 @@ func knowledgeListCommand(env *commandEnv) *cobra.Command {
 	}
 	command.Flags().StringVar(&layer, "layer", "", "knowledge layer such as project, org, personal, or community")
 	command.Flags().StringVar(&factType, "type", "", "fact type filter")
-	command.Flags().StringVar(&state, "state", "", "lifecycle states to list: draft, approved, deprecated, superseded or all (non-approved needs owner; without --layer)")
-	command.Flags().StringSliceVar(&tags, "tag", nil, "list only facts carrying every given tag (without --layer)")
-	command.Flags().IntVar(&limit, "limit", 50, "page size, 1–200 (without --layer)")
-	command.Flags().IntVar(&offset, "offset", 0, "number of facts to skip (without --layer)")
 	return command
 }
 
@@ -233,59 +194,6 @@ func knowledgeDeleteCommand(env *commandEnv) *cobra.Command {
 		},
 	}
 	command.Flags().BoolVar(&yes, "yes", false, "confirm deletion without an interactive prompt")
-	return command
-}
-
-func knowledgeStateCommand(env *commandEnv) *cobra.Command {
-	var supersededBy, reason string
-	command := &cobra.Command{
-		Use:   "state <id> <state>",
-		Short: "Change a knowledge entry's lifecycle state (owner only, audited)",
-		Long: "Sets an entry's lifecycle state to draft, approved, deprecated or superseded.\n" +
-			"Superseded requires --superseded-by naming the replacement entry in the same channel.\n" +
-			"The change and --reason are recorded in the audit log.",
-		Args: argsExact(2),
-		Example: "  hivectl knowledge state old-relay deprecated --reason \"relay removed\"\n" +
-			"  hivectl knowledge state old-relay superseded --superseded-by relay-v2 --reason \"relay rewritten\"",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			body := map[string]any{"state": args[1]}
-			if supersededBy != "" {
-				body["superseded_by"] = supersededBy
-			}
-			if reason != "" {
-				body["reason"] = reason
-			}
-			return env.do(cmd, http.MethodPut, "/api/knowledge/entry/"+url.PathEscape(args[0])+"/state", body)
-		},
-	}
-	command.Flags().StringVar(&supersededBy, "superseded-by", "", "replacement entry id (required for state superseded)")
-	command.Flags().StringVar(&reason, "reason", "", "why the state is changing, recorded in the audit log")
-	return command
-}
-
-func knowledgeDrainMemoryCommand(env *commandEnv) *cobra.Command {
-	var legacy, truncate bool
-	command := &cobra.Command{
-		Use:   "drain-memory --legacy [--truncate]",
-		Short: "Drain the shared home's legacy Claude memory into draft knowledge (owner only, audited)",
-		Long: "Drains every /data/home/.claude/projects/*/memory store left behind by per-agent CLI homes\n" +
-			"into draft entries in the bead-synth-wiki vault, tagged cli-memory and agent:shared and\n" +
-			"deduplicated by content hash. Drafts reach no agent until approved with\n" +
-			"'hivectl knowledge state <id> approved'. Memory files are emptied only with --truncate,\n" +
-			"and only files whose every fact is now stored. Per-agent stores drain at kick time\n" +
-			"(agents.cli_memory.drain_to_knowledge), so --legacy is required.",
-		Args: argsNone(),
-		Example: "  hivectl knowledge drain-memory --legacy\n" +
-			"  hivectl knowledge drain-memory --legacy --truncate --output json",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if !legacy {
-				return &usageError{message: "--legacy is required: per-agent CLI memory drains at kick time (agents.cli_memory.drain_to_knowledge)"}
-			}
-			return env.do(cmd, http.MethodPost, "/api/knowledge/cli-memory/drain-legacy", map[string]any{"truncate": truncate})
-		},
-	}
-	command.Flags().BoolVar(&legacy, "legacy", false, "drain the shared /data/home Claude memory store (required)")
-	command.Flags().BoolVar(&truncate, "truncate", false, "empty each memory file whose facts are all stored")
 	return command
 }
 

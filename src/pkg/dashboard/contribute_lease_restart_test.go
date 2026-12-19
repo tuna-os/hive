@@ -27,31 +27,6 @@ import (
 // SOCKET drop and passes throughout, because that reconnect is to a live hub. These
 // tests exercise the same contract across a PROCESS boundary, which had no coverage.
 
-// waitContribDisconnect blocks until the hub's read-loop disconnect defer for
-// username has fully run, using the defer's own last observable act — the "left"
-// activity row — as the signal.
-//
-// It exists because this file's headline test is the one place ledger persistence
-// stays ON while real websocket handlers run: httptest.Server.Close does not wait
-// for hijacked connections, so a handler's disconnect defer (which books a release
-// cooldown and writes failed-tasks.json under ws-state/) can still be running when
-// the test returns — and t.TempDir's RemoveAll then races the write, failing the
-// test with "ws-state: directory not empty". Waiting for the "left" row orders the
-// defer's disk writes strictly before cleanup.
-func waitContribDisconnect(t *testing.T, h *ContributeWSHub, username string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		for _, e := range h.RecentActivity() {
-			if e.Username == username && e.Action == "left" {
-				return
-			}
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Errorf("timed out waiting for %s's disconnect defer to finish", username)
-}
-
 // restartedHub returns a second hub built over the same on-disk state as the first,
 // which is what a hub restart is: a new process, an empty connection table, and
 // whatever the previous process persisted. covK2Hub reuses HIVE_CONTRIBUTORS_DIR once
@@ -63,6 +38,30 @@ func restartedHub(t *testing.T) *ContributeWSHub {
 }
 
 // --- 1. The headline contract, end to end --------------------------------------
+
+// waitContribDisconnect blocks until the hub read-loop disconnect defer for
+// username has fully run, using the defer last observable act (the "left"
+// activity row) as the signal.
+//
+// httptest.Server.Close does not wait for hijacked connections, so a handler
+// disconnect defer (which books a release cooldown and writes failed-tasks.json
+// under ws-state/) can still be running when the test returns, and the
+// t.TempDir RemoveAll then fails with "ws-state: directory not empty". Waiting
+// for the "left" row orders the defer disk writes before cleanup. Port of
+// hivecommons/hive#6158 / #6316.
+func waitContribDisconnect(t *testing.T, h *ContributeWSHub, username string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, e := range h.RecentActivity() {
+			if e.Username == username && e.Action == "left" {
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Errorf("timed out waiting for %s disconnect defer to finish", username)
+}
 
 // TestLeaseRestart_ResumeSurvivesHubRestart is the incident itself, driven through
 // the real protocol: assign a task, replace the hub with a freshly constructed one
@@ -104,9 +103,8 @@ func TestLeaseRestart_ResumeSurvivesHubRestart(t *testing.T) {
 	ts1.Close()
 	// ts1.Close does not wait for the hijacked websocket handler; its disconnect
 	// defer writes the release-cooldown ledger under ws-state/. Let it finish
-	// before the "restarted" hub boots over the same files.
+	// before the restarted hub boots over the same files.
 	waitContribDisconnect(t, s1.contributeHub, "restart-resume-user")
-	s1.contributeHub.Close()
 
 	s2 := NewServer(0, slog.Default())
 	s2.registerContributeRoutes()
@@ -130,13 +128,9 @@ func TestLeaseRestart_ResumeSurvivesHubRestart(t *testing.T) {
 		t.Fatalf("reconnect dial: %v", err)
 	}
 	defer conn2.Close()
-	// Run after the deferred conn2.Close, before t.TempDir's RemoveAll: s2's
-	// handler defer must finish its ws-state/ writes before cleanup deletes the
-	// tree (the "directory not empty" TempDir flake).
-	t.Cleanup(func() {
-		waitContribDisconnect(t, s2.contributeHub, "restart-resume-user")
-		s2.contributeHub.Close()
-	})
+	// Runs after the deferred conn2.Close and before t.TempDir RemoveAll: the s2
+	// handler defer must finish its ws-state/ writes before cleanup.
+	t.Cleanup(func() { waitContribDisconnect(t, s2.contributeHub, "restart-resume-user") })
 	readMsg(t, conn2) // auth_challenge
 	conn2.WriteJSON(WSMessage{Type: "auth_response", RegistrationToken: reg["registration_token"], CLIBackend: "claude"})
 	readMsg(t, conn2) // auth_ok
@@ -194,7 +188,6 @@ func TestLeaseRestart_UnexpiredLeaseIsReAdoptable(t *testing.T) {
 	if l == nil {
 		t.Fatalf("#5681: a lease recorded before the restart was not re-adoptable after it")
 	}
-
 	if l.repo != "myorg/repo1" || l.number != 5617 || l.gen != 42 {
 		t.Fatalf("restored lease lost its match tuple: %+v", l)
 	}
@@ -215,25 +208,6 @@ func TestLeaseRestart_UnexpiredLeaseIsReAdoptable(t *testing.T) {
 	}
 }
 
-func TestLeaseRestart_StageSurvivesRestart(t *testing.T) {
-	hub1, _ := covK2Hub(t)
-	const identity = "c-stage-restart"
-	now := time.Now()
-	if err := hub1.recordLeaseForKeyStage(identity, "ct-stage", "myorg/repo1", 8297,
-		"myorg/repo1#8297", "contributor", StagePlan, 77, now); err != nil {
-		t.Fatalf("record staged lease: %v", err)
-	}
-
-	hub2 := restartedHub(t)
-	l := hub2.lookupLease(identity, "ct-stage", "myorg/repo1", 8297, 77, now)
-	if l == nil {
-		t.Fatal("staged lease was not re-adoptable after restart")
-	}
-	if l.stage != StagePlan {
-		t.Fatalf("stage after restart = %q, want %q", l.stage, StagePlan)
-	}
-}
-
 // TestLeaseRestart_ExpiredLeaseIsNotRestored: persistence must not resurrect a task
 // that was already past its re-adoption window. A stale file is not authority.
 func TestLeaseRestart_ExpiredLeaseIsNotRestored(t *testing.T) {
@@ -243,7 +217,7 @@ func TestLeaseRestart_ExpiredLeaseIsNotRestored(t *testing.T) {
 	// Rewind past the window and force a rewrite so the file itself holds the
 	// expired record (saveLeasesLocked skips expired leases, so write it directly).
 	hub1.leaseMu.Lock()
-	hub1.leaseForLocked(identity, "ct-stale").expiresAt = time.Now().Add(-time.Minute)
+	hub1.leases[identity].expiresAt = time.Now().Add(-time.Minute)
 	hub1.leaseMu.Unlock()
 	writeRawLeaseFile(t, []persistedLease{{
 		Identity: identity, TaskID: "ct-stale", Repo: "myorg/repo1", Number: 11,
@@ -330,50 +304,34 @@ func TestLeaseRestart_RestoredLeaseHoldsItsIssue(t *testing.T) {
 	}
 }
 
-// TestLeaseRestart_HoldLastsWhileResumable pins what #7773 changed. #5681 made a
-// RESTORED lease a hold only for a two-minute post-restart grace, reasoning that in
-// steady state a dropped socket's item should merely cool down (#2356) rather than
-// be parked for the lease's length. That left the item offerable between the
-// ten-minute hedge lapsing and the thirty-minute lease expiring, while the
-// disconnected relay could still resume it — the double assignment #7773 reproduces.
-// A lease is now a hold for exactly as long as it is re-adoptable: restored or
-// minted here, until it is released or expires.
-func TestLeaseRestart_HoldLastsWhileResumable(t *testing.T) {
+// TestLeaseRestart_HoldLapsesAfterGrace pins that this is a restart measure, NOT a
+// change to what a lease means in steady state. A dropped socket keeps its lease so
+// the relay can resume (#4260) while its item merely cools down (#2356); honouring
+// leases as holds for the full TTL would silently replace that hedge with a
+// 30-minute park on every disconnect.
+func TestLeaseRestart_HoldLapsesAfterGrace(t *testing.T) {
 	hub, _ := covK2Hub(t)
-	now := time.Now()
-	hub.recordLease("c-holder", "ct-held", "myorg/repo1", 10, "contributor", 12, now)
+	hub.recordLease("c-holder", "ct-held", "myorg/repo1", 10, "contributor", 12, time.Now())
 	hub.leaseMu.Lock()
-	hub.leaseForLocked("c-holder", "ct-held").restored = true // as if loaded at boot
+	hub.leases["c-holder"].restored = true // as if loaded at boot
 	hub.leaseMu.Unlock()
 
-	if len(hub.leasedIssueKeys("c-other", now)) != 1 {
-		t.Fatalf("a restored lease must hold its item")
+	if len(hub.leasedIssueKeys("c-other", time.Now())) != 1 {
+		t.Fatalf("a restored lease must hold its item during the post-restart grace window")
 	}
-	// Well past the old two-minute grace, well inside the lease: still held.
-	if got := hub.leasedIssueKeys("c-other", now.Add(15*time.Minute)); len(got) != 1 {
-		t.Fatalf("#7773: fifteen minutes after a disconnect the lease is still re-adoptable, "+
-			"so its item must still be held; got %v", got)
-	}
-	// Past expiry: nothing.
-	if got := hub.leasedIssueKeys("c-other", now.Add(leaseTTL+time.Second)); len(got) != 0 {
-		t.Fatalf("an expired lease must contribute no hold, got %v", got)
+	past := hub.startedAt.Add(leaseHoldGraceAfterStart + time.Second)
+	if got := hub.leasedIssueKeys("c-other", past); len(got) != 0 {
+		t.Fatalf("after the grace window the live-connection guard is back in sole "+
+			"charge; leases must contribute no holds, got %v", got)
 	}
 
-	// A lease minted by THIS process holds its item exactly the same way: the
-	// live-connection guard covers it while the holder is connected, and this
-	// covers it after the holder drops.
-	hub.recordLease("c-fresh", "ct-fresh", "myorg/repo1", 77, "contributor", 13, now)
-	if !hub.leasedIssueKeys("c-other", now.Add(15*time.Minute))["myorg/repo1#77"] {
-		t.Fatalf("a lease minted in this process must hold its item while it is re-adoptable")
-	}
-	// Releasing it clears the hold at once.
-	hub.revokeLease("c-fresh", "ct-fresh")
-	if hub.leasedIssueKeys("c-other", now)["myorg/repo1#77"] {
-		t.Fatalf("a revoked lease must not hold its item")
-	}
-	// The holder itself is never blocked by its own lease.
-	if len(hub.leasedIssueKeys("c-holder", now)) != 0 {
-		t.Fatalf("a contributor's own lease must not lock it out of work")
+	// A lease minted by THIS process is never a hold: its holder has a live
+	// connection, which the existing guard already covers.
+	hub.recordLease("c-fresh", "ct-fresh", "myorg/repo1", 77, "contributor", 13, time.Now())
+	for key := range hub.leasedIssueKeys("c-other", time.Now()) {
+		if key == "myorg/repo1#77" {
+			t.Fatalf("a lease minted in this process must not act as a restart hold")
+		}
 	}
 }
 
@@ -438,7 +396,7 @@ func TestLeaseRestart_ExpiredLeasesArePruned(t *testing.T) {
 	hub, _ := covK2Hub(t)
 	hub.recordLease("c-gone", "ct-gone", "myorg/repo1", 4, "contributor", 5, time.Now())
 	hub.leaseMu.Lock()
-	hub.leaseForLocked("c-gone", "ct-gone").expiresAt = time.Now().Add(-time.Second)
+	hub.leases["c-gone"].expiresAt = time.Now().Add(-time.Second)
 	hub.leaseMu.Unlock()
 
 	if n := hub.pruneExpiredLeases(time.Now()); n != 1 {
@@ -492,82 +450,4 @@ func seedTwoIssues(s *Server, a, b int) {
 		}},
 	}
 	s.statusMu.Unlock()
-}
-
-// --- 5. #8287: a failed save never leaves memory and disk disagreeing ----------
-
-// TestLeaseRestart_FailedThenSuccessfulSaveMatchesLive pins the invariant #8287
-// exists for: whatever a save's outcome, the live registry and the file agree.
-// One grant is refused because its save fails (the directory is read-only), the
-// next succeeds once the directory is writable again, and a hub restarted over
-// the file restores EXACTLY the live registry — the refused grant is absent from
-// both, the persisted one is present in both, and nothing else differs.
-func TestLeaseRestart_FailedThenSuccessfulSaveMatchesLive(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("directory modes do not stop root; cannot inject a write failure")
-	}
-	dir := filepath.Join(t.TempDir(), "ws-state")
-	path := filepath.Join(dir, "task-leases.json")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("building leases directory: %v", err)
-	}
-	now := time.Now()
-	hub1 := &ContributeWSHub{
-		logger:             covBLogger(),
-		persistTaskLedgers: true,
-		taskLeasesFile:     path,
-	}
-
-	// A save that fails: the grant is refused and withdrawn.
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatalf("making leases directory read-only: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	if err := hub1.recordLease("c-refused", "ct-refused", "myorg/repo1", 1, "contributor", 11, now); err == nil {
-		t.Fatal("#8287: the grant whose save failed was reported as issued")
-	}
-
-	// A save that succeeds: the grant is issued and durable.
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatalf("making leases directory writable: %v", err)
-	}
-	if err := hub1.recordLease("c-issued", "ct-issued", "myorg/repo1", 2, "contributor", 12, now); err != nil {
-		t.Fatalf("the grant whose save succeeded was refused: %v", err)
-	}
-
-	hub2 := &ContributeWSHub{
-		logger:             covBLogger(),
-		persistTaskLedgers: true,
-		taskLeasesFile:     path,
-	}
-	hub2.loadLeases()
-
-	hub1.leaseMu.Lock()
-	live := hub1.leases
-	hub1.leaseMu.Unlock()
-	hub2.leaseMu.Lock()
-	restored := hub2.leases
-	hub2.leaseMu.Unlock()
-
-	if len(restored) != len(live) {
-		t.Fatalf("#8287: restarted hub restored %d leases, live registry holds %d", len(restored), len(live))
-	}
-	for k, want := range live {
-		got, ok := restored[k]
-		if !ok || got == nil {
-			t.Errorf("#8287: live lease %s is missing after the restart", k)
-			continue
-		}
-		if got.identity != want.identity || got.taskID != want.taskID || got.repo != want.repo ||
-			got.number != want.number || got.key != want.key || got.tier != want.tier ||
-			got.gen != want.gen || !got.expiresAt.Equal(want.expiresAt) {
-			t.Errorf("#8287: restored lease %s = %+v, live = %+v", k, got, want)
-		}
-	}
-	if _, ok := restored[leaseKey("c-refused", "ct-refused")]; ok {
-		t.Error("#8287: the refused grant came back from disk")
-	}
-	if hub2.lookupLease("c-issued", "ct-issued", "myorg/repo1", 2, 12, now) == nil {
-		t.Error("the persisted grant is not re-adoptable after the restart")
-	}
 }

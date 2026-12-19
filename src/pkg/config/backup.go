@@ -1,11 +1,8 @@
 package config
 
 import (
-	"context"
 	"os"
 	"strings"
-
-	"github.com/hivecommons/crux/keystore"
 )
 
 // Backup encryption-key resolution.
@@ -78,37 +75,13 @@ func (c *BackupConfig) ResolveKeySource() string {
 // nil-receiver safe so callers without a config (the hub cron backup) can
 // resolve the environment fallback through the same code path.
 func (c *BackupConfig) ResolveKeyWithSource() (string, string) {
-	return c.ResolveKeyWithSourceFunc(os.Getenv, os.ReadFile)
-}
-
-// ResolveKeySourceWith is ResolveKeySource with the environment and file
-// reads injected, so callers that already thread a getenv (the compliance
-// evaluator) report the same effective source the backup path will use.
-func (c *BackupConfig) ResolveKeySourceWith(getenv func(string) string, readFile func(string) ([]byte, error)) string {
-	_, source := c.ResolveKeyWithSourceFunc(getenv, readFile)
-	return source
-}
-
-// ResolveKeyWithSourceFunc is ResolveKeyWithSource with the environment and
-// file reads injected. Nil arguments fall back to the process environment
-// and filesystem.
-func (c *BackupConfig) ResolveKeyWithSourceFunc(getenv func(string) string, readFile func(string) ([]byte, error)) (string, string) {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	if readFile == nil {
-		// Through the keystore (hive#18214): the PVC key file is sealed at
-		// rest once a provider is active; the read-only /secrets mount is
-		// passed through untouched.
-		readFile = func(path string) ([]byte, error) { return keystore.ReadFile(context.Background(), path) }
-	}
 	if c == nil {
 		// No config in hand means no governor-config path to honour: this is
 		// the hub cron backup and the hive-backup CLI, whose key is the
 		// escrowed env var. Probing the well-known spoke key files here would
 		// let a stray PVC file silently outrank the escrowed key and seal an
 		// archive nobody can decrypt at restore time.
-		if key := normalizeBackupKey(getenv(BackupKeyEnv)); key != "" {
+		if key := strings.TrimSpace(os.Getenv(BackupKeyEnv)); key != "" {
 			return key, "env:" + BackupKeyEnv
 		}
 		return "", ""
@@ -121,30 +94,19 @@ func (c *BackupConfig) ResolveKeyWithSourceFunc(getenv func(string) string, read
 			continue
 		}
 		seen[f] = true
-		if data, err := readFile(f); err == nil {
-			if key := normalizeBackupKey(string(data)); key != "" {
+		if data, err := os.ReadFile(f); err == nil {
+			if key := strings.TrimSpace(string(data)); key != "" {
 				return key, "file:" + f
 			}
 		}
 	}
 	if envName != "" {
-		if key := normalizeBackupKey(getenv(envName)); key != "" {
+		if key := strings.TrimSpace(os.Getenv(envName)); key != "" {
 			return key, "env:" + envName
 		}
 	}
-	if key := normalizeBackupKey(getenv(BackupKeyEnv)); key != "" {
+	if key := strings.TrimSpace(os.Getenv(BackupKeyEnv)); key != "" {
 		return key, "env:" + BackupKeyEnv
 	}
 	return "", ""
-}
-
-// normalizeBackupKey strips ALL whitespace from a resolved backup key, not
-// just the ends. `openssl rand -hex 32` output that passed through a terminal
-// wrap, an editor hard-wrap or a multi-line heredoc carries interior
-// newlines, which TrimSpace leaves in place and hex decoding then rejects
-// (#21215). A hex key never legitimately contains whitespace, so removing it
-// recovers exactly the wrapped value and cannot turn a wrong key into a right
-// one: the 64-hex-character AES-256 shape is still enforced downstream.
-func normalizeBackupKey(raw string) string {
-	return strings.Join(strings.Fields(raw), "")
 }

@@ -2,35 +2,55 @@ package github
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 
 	gh "github.com/google/go-github/v72/github"
 )
 
+// Diagnosing a missing head ref (#5343).
+//
+// THE PROBLEM THIS SOLVES. Every gate on the PR-open path starts by comparing
+// base...head. When the agent's branch was never pushed, GitHub answers 404 and
+// the request failed with a message shaped like:
+//
+//	validating PR content metadata in o/r diff main...fix/x: GET .../compare/...: 404 Not Found
+//
+// which an operator reasonably reads as "the branch doesn't exist on the remote
+// repository" — and then goes to investigate branch creation. That is the wrong
+// place. The branch is missing because the PUSH failed, and on the hive the
+// overwhelmingly likely reason a push failed is that the agent could not
+// authenticate: the git credential helper was unreachable from the agent's UID
+// (the #5343 defect), or the per-agent scoped token was absent or unreadable.
+//
+// Reported live on a hosted GHE spoke: the quality agent committed a branch,
+// could not push it, and the only surface anyone saw was the downstream
+// "missing branch" error. The work was done and then lost.
+//
+// WHAT THIS ADDS. A missing head ref is confirmed against the refs API and then
+// reported as what it is — an unpushed branch — together with the credential
+// causes that actually produce it. The repository is probed too, so a 404 that
+// really means "no such repo" (or "the App installation cannot see it") is not
+// mislabelled as a push failure.
+//
+// This deliberately does NOT try to read the agent's git state or test the
+// credential helper: the watcher runs in the hive process, not in the agent's
+// UID, so any such check would be answering a different question than the one
+// that failed. It names the causes an operator should check, in order.
+
 // errMissingHead reports that the PR request named a head ref that does not
 // exist on the remote. It stays an ordinary (retryable) error rather than a
 // policy rejection: the agent pushing its branch makes the same request valid,
-// which is exactly what the bounded retry is for. The wrapped compare 404 is
-// deliberately exposed through Unwrap so that signedAPIRefusal on the
-// signed-reconciler path can classify it as a bounded refusal.
+// which is exactly what the bounded retry is for.
 type errMissingHead struct {
 	repo string
 	head string
 	// repoVisible distinguishes "the branch is missing" from "the whole
 	// repository is invisible to this App installation" — different remedies.
 	repoVisible bool
-	// cause is the compare error that triggered the diagnosis; Unwrap exposes
-	// it so the 404 keeps its identity for errors.As classification.
-	cause error
 }
-
-func (e *errMissingHead) Unwrap() error { return e.cause }
 
 func (e *errMissingHead) Error() string {
 	if !e.repoVisible {
@@ -39,33 +59,8 @@ func (e *errMissingHead) Error() string {
 			e.repo, e.head)
 	}
 	return fmt.Sprintf(
-		"branch %q is not on %s — the commits exist only in the agent's working copy, or were pushed under another name or to another remote. Check, in order: (1) the push's own outcome (hive-push-branch writes <request>.result.json under %s; a direct `git push` prints it in the agent's pane), (2) that the git credential helper is reachable from the agent's UID (`su -s /bin/sh hive-<agent> -c 'git config --get-regexp credential'` must list /usr/local/bin/git-credential-hive.sh; it is wired system-wide in /etc/gitconfig because agents do not share the dev user's $HOME — see hivecommons/hive#5343), and (3) that the agent's scoped token file ($HIVE_AGENT_TOKEN_CACHE) exists and is readable by that UID. Push the branch and this request succeeds on retry",
-		e.head, e.repo, PushBranchRequestDir)
-}
-
-// errMissingBase reports that the PR request's base branch does not exist on
-// the remote while the head does. Unlike a missing head, no push can fix it, so
-// the watcher rejects the request instead of retrying with backoff.
-type errMissingBase struct {
-	repo  string
-	base  string
-	cause error
-}
-
-func (e *errMissingBase) Unwrap() error { return e.cause }
-
-func (e *errMissingBase) Error() string {
-	return fmt.Sprintf(
-		"base branch %q does not exist on %s; re-submit the PR request with the repository's real target branch as base",
-		e.base, e.repo)
-}
-
-func missingBaseReason(err error) (string, bool) {
-	var missing *errMissingBase
-	if !errors.As(err, &missing) {
-		return "", false
-	}
-	return missing.Error(), true
+		"branch %q was never pushed to %s — the commits exist only in the agent's working copy. This is almost always a PUSH AUTHENTICATION failure, not a branch-creation problem: check (1) that the git credential helper is reachable from the agent's UID (`su -s /bin/sh hive-<agent> -c 'git config --get-regexp credential'` must list /usr/local/bin/git-credential-hive.sh; it is wired system-wide in /etc/gitconfig because agents do not share the dev user's $HOME — see hivecommons/hive#5343), and (2) that the agent's scoped token file ($HIVE_AGENT_TOKEN_CACHE) exists and is readable by that UID. Re-push the branch and this request succeeds on retry",
+		e.head, e.repo)
 }
 
 // missingHeadReason renders an errMissingHead for the operator-facing surfaces
@@ -76,74 +71,6 @@ func missingHeadReason(err error) (string, bool) {
 		return "", false
 	}
 	return missing.Error(), true
-}
-
-// missingHeadRemoteRef names exactly what the watcher asked GitHub for when it
-// concluded the head is absent: the ref, on the repository, as the App sees it.
-// The agent may have pushed somewhere else (a fork, a differently named
-// branch); naming the ref checked lets an operator compare it with the push.
-func missingHeadRemoteRef(repo, head string) string {
-	return "refs/heads/" + strings.TrimPrefix(strings.TrimSpace(head), "refs/heads/") + " on github.com/" + strings.TrimSpace(repo)
-}
-
-// pushRelayOutcomeNone is the push outcome reported when the push relay
-// (hive-push-branch, PushBranchRequestDir) has no record of the branch: the
-// agent either ran `git push` itself — whose result the hive never saw — or
-// never pushed at all.
-const pushRelayOutcomeNone = "no push-relay record for this branch: the agent pushed directly (result not visible to the hive) or did not push"
-
-// pushRelayOutcome reports what the hive's own push relay saw for branch, so
-// the missing-head report states the push outcome rather than asserting one
-// (#16969 reported "the agent's push did not authenticate" for a branch that
-// arrived hours later). It reads only the relay's drop box: a queued request
-// still waiting for its tick, or the newest result file naming the branch.
-func pushRelayOutcome(dir, branch string) string {
-	branch = strings.TrimPrefix(strings.TrimSpace(branch), "refs/heads/")
-	if branch == "" {
-		return pushRelayOutcomeNone
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return pushRelayOutcomeNone
-	}
-	var (
-		queued  bool
-		newest  PushBranchResponse
-		haveRes bool
-	)
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		data, _, err := readUntrustedFile(filepath.Join(dir, name), requestMaxBytes)
-		if err != nil {
-			continue
-		}
-		if strings.HasSuffix(name, ".result.json") {
-			var res PushBranchResponse
-			if json.Unmarshal(data, &res) != nil || res.Branch != branch {
-				continue
-			}
-			if !haveRes || res.At > newest.At {
-				newest, haveRes = res, true
-			}
-			continue
-		}
-		var req PushBranchRequest
-		if json.Unmarshal(data, &req) == nil && strings.TrimPrefix(req.Branch, "refs/heads/") == branch {
-			queued = true
-		}
-	}
-	switch {
-	case queued:
-		return "push-relay request for this branch is still queued (not yet pushed)"
-	case haveRes && newest.OK:
-		return fmt.Sprintf("push-relay pushed %s as %s at %s", branch, newest.SHA, newest.At)
-	case haveRes:
-		return fmt.Sprintf("push-relay FAILED after %d attempt(s) at %s: %s", newest.Attempts, newest.At, newest.Error)
-	}
-	return pushRelayOutcomeNone
 }
 
 // diagnoseCompareFailure turns a base...head comparison failure into an
@@ -173,7 +100,7 @@ func (c *Client) diagnoseCompareFailure(ctx context.Context, owner, repo, base, 
 	if _, _, err := c.client.Repositories.Get(ctx, owner, repo); err != nil {
 		if errors.As(err, &ghErr) && ghErr.Response != nil &&
 			ghErr.Response.StatusCode == http.StatusNotFound {
-			return &errMissingHead{repo: owner + "/" + repo, head: head, repoVisible: false, cause: cause}
+			return &errMissingHead{repo: owner + "/" + repo, head: head, repoVisible: false}
 		}
 		return wrapped
 	}
@@ -183,36 +110,14 @@ func (c *Client) diagnoseCompareFailure(ctx context.Context, owner, repo, base, 
 	if _, _, err := c.client.Git.GetRef(ctx, owner, repo, ref); err != nil {
 		if errors.As(err, &ghErr) && ghErr.Response != nil &&
 			ghErr.Response.StatusCode == http.StatusNotFound {
-			return &errMissingHead{repo: owner + "/" + repo, head: head, repoVisible: true, cause: cause}
+			return &errMissingHead{repo: owner + "/" + repo, head: head, repoVisible: true}
 		}
 		return wrapped
 	}
 
 	// The head ref DOES exist, so the 404 was about something else — most
-	// likely the base. Confirm it: a base branch that is absent is permanent
-	// (only a corrected request can fix it), so it must not retry forever.
-	baseRef := "refs/heads/" + strings.TrimPrefix(strings.TrimSpace(base), "refs/heads/")
-	if _, _, err := c.client.Git.GetRef(ctx, owner, repo, baseRef); err != nil &&
-		errors.As(err, &ghErr) && ghErr.Response != nil &&
-		ghErr.Response.StatusCode == http.StatusNotFound {
-		return &errMissingBase{repo: owner + "/" + repo, base: base, cause: cause}
-	}
-	return &errCompareNotFound{repo: owner + "/" + repo, base: base, head: head, cause: cause}
-}
-
-// errCompareNotFound reports a compare 404 where both the head and the base
-// branch exist (for example unrelated histories). It is retried like any other
-// failure, but is classified so the watcher reports it once per request with
-// its own message instead of an unclassified WARN on every tick.
-type errCompareNotFound struct {
-	repo, base, head string
-	cause            error
-}
-
-func (e *errCompareNotFound) Unwrap() error { return e.cause }
-
-func (e *errCompareNotFound) Error() string {
-	return fmt.Sprintf(
-		"comparing %s %s...%s: GitHub returned 404 although branch %q exists — check that the base branch %q exists on the remote: %v",
-		e.repo, e.base, e.head, e.head, e.base, e.cause)
+	// likely the base. Say that rather than inventing a push failure.
+	return fmt.Errorf(
+		"comparing %s/%s %s...%s: GitHub returned 404 although branch %q exists — check that the base branch %q exists on the remote: %w",
+		owner, repo, base, head, head, base, cause)
 }

@@ -9,6 +9,16 @@ import (
 	"time"
 )
 
+// Admin-editable scale settings.
+//
+// Every fleet-scale tunable the hub grew (upgrade wave size, provisioning
+// queue bounds, kubectl concurrency, per-cluster capacity/pool watermarks)
+// is edited from the hub dashboard's admin Scale Controls card and persisted
+// here — env vars and clusters.json remain only as INITIAL DEFAULTS, never
+// the only way to change a knob. Reads go through the effective* helpers so
+// a saved value takes effect live (no hub restart) wherever the machinery
+// can honor it.
+
 var scaleSettingsPath = "/data/saas/scale_settings.json"
 
 // ClusterScaleOverride is a per-cluster overlay on clusters.json. Pointers
@@ -27,10 +37,6 @@ type ScaleSettings struct {
 	ProvisionWorkers    int `json:"provision_workers,omitempty"`
 	ProvisionPerCluster int `json:"provision_per_cluster,omitempty"`
 	KubectlPerCluster   int `json:"kubectl_per_cluster,omitempty"`
-	// UpgradeSpreadMinutes is how wide the per-hive stagger of scheduled
-	// (daily/weekly) auto-upgrades is (#20919). Zero means "not set" and falls
-	// through to HIVE_UPGRADE_SPREAD_MINUTES and defaultUpgradeSpreadMinutes.
-	UpgradeSpreadMinutes int `json:"upgrade_spread_minutes,omitempty"`
 	// UpgradeDebounceSeconds is the merge-driven upgrade quiet period (#5391).
 	// Zero means "not set" — every existing settings document omits the field —
 	// and falls through to HIVE_UPGRADE_DEBOUNCE_SECONDS and then
@@ -184,17 +190,13 @@ func (s *HubServer) handleGetScaleSettings(w http.ResponseWriter, r *http.Reques
 	_ = json.NewEncoder(w).Encode(scaleSettingsView{
 		Saved: saved,
 		Effective: map[string]any{
-			"upgrade_wave_size":      upgradeWaveSize(),
-			"provision_workers":      provisionWorkerCount(),
-			"provision_per_cluster":  provisionPerClusterCap(),
-			"kubectl_per_cluster":    kubectlMaxPerCluster(),
-			"upgrade_spread_minutes": int(upgradeSpread() / time.Minute),
+			"upgrade_wave_size":     upgradeWaveSize(),
+			"provision_workers":     provisionWorkerCount(),
+			"provision_per_cluster": provisionPerClusterCap(),
+			"kubectl_per_cluster":   kubectlMaxPerCluster(),
 			// Reported in seconds to match the input's unit, so the card shows
 			// the same number the operator typed. 0 = debouncing disabled.
 			"upgrade_debounce_seconds": int(autoUpgradeDebounceInterval() / time.Second),
-			"customers_share_enabled":  customersShareEnabled(),
-			// Ask AI help (#19181): on only when switched on AND configured.
-			"ask_enabled": s.ask != nil,
 		},
 		Clusters: rows,
 		Defaults: map[string]int{
@@ -202,7 +204,6 @@ func (s *HubServer) handleGetScaleSettings(w http.ResponseWriter, r *http.Reques
 			"provision_workers":        defaultProvisionWorkers,
 			"provision_per_cluster":    defaultProvisionPerCluster,
 			"kubectl_per_cluster":      defaultKubectlMaxPerCluster,
-			"upgrade_spread_minutes":   defaultUpgradeSpreadMinutes,
 			"upgrade_debounce_seconds": int(defaultAutoUpgradeDebounceInterval / time.Second),
 		},
 	})
@@ -227,7 +228,7 @@ func (s *HubServer) handleSetScaleSettings(w http.ResponseWriter, r *http.Reques
 		http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
 		return
 	}
-	for _, v := range []int{in.UpgradeWaveSize, in.ProvisionWorkers, in.ProvisionPerCluster, in.KubectlPerCluster, in.UpgradeSpreadMinutes} {
+	for _, v := range []int{in.UpgradeWaveSize, in.ProvisionWorkers, in.ProvisionPerCluster, in.KubectlPerCluster} {
 		if v < 0 || v > maxScaleSettingValue {
 			http.Error(w, `{"error":"values must be 0..10000 (0 = use default)"}`, http.StatusBadRequest)
 			return
@@ -265,7 +266,6 @@ func (s *HubServer) handleSetScaleSettings(w http.ResponseWriter, r *http.Reques
 	provisionQueue.ensureWorkers()
 	s.logger.Info("scale settings updated",
 		"wave", upgradeWaveSize(), "provision_workers", provisionWorkerCount(),
-		"provision_per_cluster", provisionPerClusterCap(), "kubectl_per_cluster", kubectlMaxPerCluster(),
-		"upgrade_spread", upgradeSpread())
+		"provision_per_cluster", provisionPerClusterCap(), "kubectl_per_cluster", kubectlMaxPerCluster())
 	s.handleGetScaleSettings(w, r)
 }

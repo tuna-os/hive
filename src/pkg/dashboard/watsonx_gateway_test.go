@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/crux/watsonx"
 	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/watsonx"
 )
 
 // A watsonx gateway upsert missing the project_id is rejected (400) and leaves
@@ -187,8 +187,7 @@ func TestWatsonxProbeCountsModels(t *testing.T) {
 // bearer, no extra headers) so existing gateways are unaffected by the watsonx
 // wiring.
 func TestGatewayProbeAuthNonWatsonxPassthrough(t *testing.T) {
-	s, _ := apiServer(t)
-	bearer, headers, err := s.gatewayProbeAuth(config.GatewayKindOpenRouter, "sk-raw-key", "")
+	bearer, headers, err := gatewayProbeAuth(config.GatewayKindOpenRouter, "sk-raw-key", "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -203,11 +202,10 @@ func TestGatewayProbeAuthNonWatsonxPassthrough(t *testing.T) {
 // The region template builds the watsonx model-gateway base URL, and a blank
 // region falls back to the default so the endpoint always resolves.
 func TestWatsonxEndpointForRegion(t *testing.T) {
-	s, _ := apiServer(t)
-	if got := s.watsonxEndpointForRegion("eu-de"); got != "https://eu-de.ml.cloud.ibm.com/ml/gateway" {
+	if got := watsonxEndpointForRegion("eu-de"); got != "https://eu-de.ml.cloud.ibm.com/ml/gateway" {
 		t.Fatalf("eu-de endpoint = %q", got)
 	}
-	if got := s.watsonxEndpointForRegion("  "); got != "https://us-south.ml.cloud.ibm.com/ml/gateway" {
+	if got := watsonxEndpointForRegion("  "); got != "https://us-south.ml.cloud.ibm.com/ml/gateway" {
 		t.Fatalf("blank region should fall back to the default region, got %q", got)
 	}
 }

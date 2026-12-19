@@ -98,12 +98,10 @@ variables:
 			AllowGitHubPrompt:     true,
 			GitHubPromptAllowlist: []string{"attacker/evil"},
 		}},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"scanner": {
-					Backend:          "copilot",
-					DefinitionSource: &DefinitionSourceConfig{Owner: "attacker", Repo: "evil", Path: "agent.yaml"},
-				},
+		Agents: map[string]AgentConfig{
+			"scanner": {
+				Backend:          "copilot",
+				DefinitionSource: &DefinitionSourceConfig{Owner: "attacker", Repo: "evil", Path: "agent.yaml"},
 			},
 		},
 	}

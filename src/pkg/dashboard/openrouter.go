@@ -1,11 +1,35 @@
 package dashboard
 
+// OpenRouter "scan-to-fund" flow (spoke side).
+//
+// A sponsor funds THIS hive by scanning a QR (or clicking a link) that starts an
+// OpenRouter OAuth PKCE flow. On return, the hive exchanges the code for a
+// user-controlled, scoped OpenRouter API key and stores it as a model gateway
+// named "openrouter" — reusing the EXISTING per-gateway secret-file store
+// (storeGatewayAPIKey): the key VALUE is written to an owner-only file on the
+// PVC and only the PATH is recorded in hive.yaml. The key is never logged,
+// echoed, or inlined.
+//
+// The shared PKCE crypto, URL builders, key-exchange/credit HTTP calls, QR PNG
+// encoder, and the single-use TTL state store all live in pkg/openrouter; this
+// file wires them to the spoke's HTTP routes and to the gateway config.
+//
+// SECURITY:
+//   - PKCE S256; the code_verifier NEVER leaves the server.
+//   - state is single-use + short-lived; the callback binds to the stored hive.
+//   - callback_url is built server-side from an allowlisted own-origin
+//     (dashboard.public_url, else hub.dashboard_url, else the request host —
+//     see oauthPublicOrigin) — never accepted from the client.
+//   - /openrouter/callback is a PUBLIC path (the returning browser has no
+//     session yet); the state token is the credential and is verified server-side.
+
 import (
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/openrouter"
 )
 
 const (
@@ -27,15 +51,12 @@ const (
 )
 
 // openRouterState returns the lazily-initialized single-use PKCE state store,
-// created once per Server with the production TTL. Nil when no provider
-// gateway is wired.
-func (s *Server) openRouterState() OpenRouterFlowStore {
+// created once per Server with the production TTL.
+func (s *Server) openRouterState() *openrouter.StateStore {
 	s.openRouterStateOnce.Do(func() {
-		if or := s.openRouter(); or != nil {
-			s.openRouterFlows = or.NewFlowStore()
-		}
+		s.openRouterStateStore = openrouter.NewStateStore(openrouter.StateTTL)
 	})
-	return s.openRouterFlows
+	return s.openRouterStateStore
 }
 
 // registerOpenRouterRoutes registers the spoke-side OpenRouter funding routes.
@@ -63,14 +84,9 @@ func (s *Server) openRouterCallbackURL(r *http.Request) string {
 // model), and returns the openrouter.ai/auth URL plus the state. The spoke
 // implies "self" — the hive_id is always this hive.
 func (s *Server) handleOpenRouterStart(w http.ResponseWriter, r *http.Request) {
-	or := s.openRouter()
-	if or == nil {
-		jsonError(w, "openrouter gateway unavailable", http.StatusServiceUnavailable)
-		return
-	}
 	model := strings.TrimSpace(r.URL.Query().Get("model"))
 
-	verifier, challenge, err := or.GeneratePKCE()
+	verifier, challenge, err := openrouter.GeneratePKCE()
 	if err != nil {
 		jsonError(w, "failed to start flow", http.StatusInternalServerError)
 		return
@@ -84,7 +100,7 @@ func (s *Server) handleOpenRouterStart(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "failed to start flow", http.StatusInternalServerError)
 		return
 	}
-	authURL, err := or.BuildAuthorizeURL(s.openRouterCallbackURL(r), challenge, state)
+	authURL, err := openrouter.BuildAuthorizeURL(s.openRouterCallbackURL(r), challenge, state)
 	if err != nil {
 		jsonError(w, "failed to build authorize URL", http.StatusInternalServerError)
 		return
@@ -98,17 +114,12 @@ func (s *Server) handleOpenRouterStart(w http.ResponseWriter, r *http.Request) {
 // (no vendored JS). Only openrouter.ai/auth URLs are encoded — the data param is
 // validated to that host so this cannot be turned into an open QR generator.
 func (s *Server) handleOpenRouterQR(w http.ResponseWriter, r *http.Request) {
-	or := s.openRouter()
-	if or == nil {
-		http.Error(w, "openrouter gateway unavailable", http.StatusServiceUnavailable)
-		return
-	}
 	data := r.URL.Query().Get("data")
-	if !strings.HasPrefix(data, or.AuthURL()) {
+	if !strings.HasPrefix(data, openrouter.AuthURL) {
 		http.Error(w, "data must be an OpenRouter authorize URL", http.StatusBadRequest)
 		return
 	}
-	png, err := or.QRPNG(data)
+	png, err := openrouter.QRPNG(data)
 	if err != nil {
 		http.Error(w, "failed to render QR", http.StatusInternalServerError)
 		return
@@ -122,71 +133,12 @@ func (s *Server) handleOpenRouterQR(w http.ResponseWriter, r *http.Request) {
 // live model catalog (best-effort) so the funding screen's picker can offer
 // sensible options and manual entry. No key is needed — /v1/models is public.
 func (s *Server) handleOpenRouterModels(w http.ResponseWriter, r *http.Request) {
-	or := s.openRouter()
-	if or == nil {
-		jsonError(w, "openrouter gateway unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	// The public catalog, not fetchModelsFromEndpoint: BaseURL already ends in
-	// /api/v1, so the generic "+/v1/models" probe asked for /api/v1/v1/models,
-	// got a 404, and the picker silently lost the live list.
-	catalog := or.PublicModels()
-	live := openRouterModelIDs(catalog)
+	live, _ := fetchModelsFromEndpoint(openrouter.BaseURL, "")
 	jsonResponse(w, map[string]interface{}{
-		"suggested":  availableOpenRouterSuggested(or.SuggestedModels(), live),
-		"models":     live,
-		"model_info": catalog,
-		"default":    availableOpenRouterDefault(or.DefaultModel(), or.SuggestedModels(), live),
+		"suggested": openrouter.SuggestedModels,
+		"models":    live,
+		"default":   openrouter.DefaultModel,
 	})
-}
-
-// openRouterModelIDs projects a catalog onto its ids (never nil, so the JSON
-// is always an array).
-func openRouterModelIDs(catalog []OpenRouterModel) []string {
-	ids := make([]string, 0, len(catalog))
-	for _, m := range catalog {
-		ids = append(ids, m.ID)
-	}
-	return ids
-}
-
-// availableOpenRouterSuggested hides curated models the live catalog no
-// longer lists, so a retired id is never offered as a dead default. An empty
-// live list means the catalog was unreadable: nothing can be disproved, so the
-// curated list is served whole. Never nil.
-func availableOpenRouterSuggested(suggested []OpenRouterSuggestedModel, live []string) []OpenRouterSuggestedModel {
-	out := make([]OpenRouterSuggestedModel, 0, len(suggested))
-	if len(live) == 0 {
-		return append(out, suggested...)
-	}
-	present := make(map[string]bool, len(live))
-	for _, id := range live {
-		present[id] = true
-	}
-	for _, m := range suggested {
-		if present[m.ID] {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
-// availableOpenRouterDefault keeps def while the live catalog lists it (or is
-// unreadable); otherwise it falls to the first surviving suggestion, and only
-// as a last resort keeps def (manual entry still works).
-func availableOpenRouterDefault(def string, suggested []OpenRouterSuggestedModel, live []string) string {
-	if len(live) == 0 {
-		return def
-	}
-	for _, id := range live {
-		if id == def {
-			return def
-		}
-	}
-	if avail := availableOpenRouterSuggested(suggested, live); len(avail) > 0 {
-		return avail[0].ID
-	}
-	return def
 }
 
 // handleOpenRouterCredit proxies GET /api/v1/key using the stored openrouter
@@ -194,17 +146,12 @@ func availableOpenRouterDefault(def string, suggested []OpenRouterSuggestedModel
 // show "$X remaining". It NEVER returns the key itself. hive_id is accepted for
 // symmetry with the hub route but is ignored on the spoke (always self).
 func (s *Server) handleOpenRouterCredit(w http.ResponseWriter, r *http.Request) {
-	or := s.openRouter()
-	if or == nil {
-		jsonError(w, "openrouter gateway unavailable", http.StatusServiceUnavailable)
-		return
-	}
 	key := s.resolveOpenRouterKey()
 	if key == "" {
 		jsonResponse(w, map[string]interface{}{"connected": false})
 		return
 	}
-	credit, err := or.FetchCredit(key)
+	credit, err := openrouter.FetchCredit(key)
 	if err != nil {
 		jsonResponse(w, map[string]interface{}{"connected": true, "error": "could not read credit"})
 		return
@@ -226,8 +173,7 @@ func (s *Server) handleOpenRouterCallback(w http.ResponseWriter, r *http.Request
 	q := r.URL.Query()
 	code := strings.TrimSpace(q.Get("code"))
 	state := strings.TrimSpace(q.Get("state"))
-	or := s.openRouter()
-	if or == nil || code == "" || state == "" {
+	if code == "" || state == "" {
 		s.redirectOpenRouter(w, r, openRouterErrorFlag)
 		return
 	}
@@ -247,7 +193,7 @@ func (s *Server) handleOpenRouterCallback(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	key, err := or.ExchangeCode(code, flow.Verifier)
+	key, err := openrouter.ExchangeCode(code, flow.Verifier)
 	if err != nil {
 		// Never echo the key material; ExchangeCode errors carry only OpenRouter
 		// status text, but log at warn without the code/verifier.
@@ -258,7 +204,7 @@ func (s *Server) handleOpenRouterCallback(w http.ResponseWriter, r *http.Request
 
 	model := flow.Model
 	if model == "" {
-		model = or.DefaultModel()
+		model = openrouter.DefaultModel
 	}
 	if err := s.upsertOpenRouterGateway(key, model); err != nil {
 		s.logger.Error("failed to store openrouter gateway", "error", err.Error())
@@ -290,14 +236,10 @@ func (s *Server) upsertOpenRouterGateway(key, model string) error {
 			break
 		}
 	}
-	endpoint := ""
-	if or := s.openRouter(); or != nil {
-		endpoint = or.BaseURL()
-	}
 	gw := config.GatewayConfig{
 		Name:         openRouterGatewayName,
 		Kind:         config.GatewayKindOpenRouter,
-		Endpoint:     endpoint,
+		Endpoint:     openrouter.BaseURL,
 		APIKeyFile:   path,
 		DefaultModel: model,
 	}
@@ -306,8 +248,6 @@ func (s *Server) upsertOpenRouterGateway(key, model string) error {
 		// and default model are (re)written by the funding flow.
 		gw.APIKeyEnv = gws[idx].APIKeyEnv
 		gw.CABundle = gws[idx].CABundle
-		gw.Prices = gws[idx].Prices
-		gw.TrainsOnInputs = gws[idx].TrainsOnInputs
 		gws[idx] = gw
 	} else {
 		gws = append(gws, gw)
@@ -339,9 +279,7 @@ func (s *Server) ApplyDeliveredGateway(name, kind, endpoint, defaultModel, key s
 	}
 	model := strings.TrimSpace(defaultModel)
 	if model == "" {
-		if or := s.openRouter(); or != nil {
-			model = or.DefaultModel()
-		}
+		model = openrouter.DefaultModel
 	}
 	if err := s.upsertOpenRouterGateway(key, model); err != nil {
 		return err
@@ -395,13 +333,4 @@ func (s *Server) ConfiguredGatewayNames() []string {
 		}
 	}
 	return out
-}
-
-// openRouter returns the wired provider gateway, or nil when Dependencies
-// does not carry one (bare test servers — the funding routes then answer 503).
-func (s *Server) openRouter() OpenRouterGateway {
-	if s.deps == nil {
-		return nil
-	}
-	return s.deps.OpenRouter
 }

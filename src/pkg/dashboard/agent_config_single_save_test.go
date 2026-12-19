@@ -23,7 +23,7 @@ func TestPromptTemplateSaveButtonRemoved(t *testing.T) {
 			`the footer Save must be the only save in the agent config dialog`)
 	}
 	// The tab should instead tell the operator where the save lives.
-	if !strings.Contains(html, `Edits are saved by the <strong class="text-default">Save</strong> button below.`) {
+	if !strings.Contains(html, `Edits are saved by the <strong style="color:var(--text)">Save</strong> button below.`) {
 		t.Error("index.html is missing the Prompt Template hint pointing at the footer Save button")
 	}
 }
@@ -41,8 +41,7 @@ func TestFooterSavePersistsPromptTemplate(t *testing.T) {
 		// ...and awaits the template persistence, failing the save if it fails.
 		"if (templateDirty && !(await savePromptTemplate())) success = false;",
 		// Create mode has no agent to PUT to; the template rides the payload.
-		// It goes in prompt_template, never kick_template (a file name, #20205).
-		"agent.prompt_template = _configState.promptTemplateValue;",
+		"agent.kick_template = _configState.promptTemplateValue;",
 	} {
 		if !strings.Contains(html, snippet) {
 			t.Errorf("index.html is missing %q — the footer Save no longer persists the prompt template (#2766)", snippet)
@@ -129,7 +128,7 @@ func TestModalScrollContainment(t *testing.T) {
 		"resize:vertical;white-space:pre;tab-size:2;overscroll-behavior:contain;overscroll-behavior-y:contain",
 		"display:none;flex:1;min-height:300px;overflow-y:auto;overscroll-behavior:contain;overscroll-behavior-y:contain",
 		"max-height:120px;overflow-y:auto;overscroll-behavior:contain;overscroll-behavior-y:contain",
-		`id="import-paste-input" rows="20" style="width:100%;font-family:var(--font-mono);font-size:var(--fs-sm);resize:vertical;min-height:300px;overscroll-behavior:contain;overscroll-behavior-y:contain`,
+		`id="import-paste-input" rows="20" style="width:100%;font-family:var(--font-mono);font-size:0.75rem;resize:vertical;min-height:300px;overscroll-behavior:contain;overscroll-behavior-y:contain`,
 		`tab-size:2;overscroll-behavior:contain;overscroll-behavior-y:contain">Loading...</textarea>`,
 	} {
 		if !strings.Contains(html, snippet) {
@@ -171,11 +170,7 @@ func TestModalBodyScrollLockReused(t *testing.T) {
 	html := indexHTML(t)
 	for _, snippet := range []string{
 		"(function installModalScrollLock() {",
-		// sync() locks the root element as well as the body (#7250) — with
-		// `html { overflow-x: hidden }` in force the root is the viewport
-		// scroll container, so a body-only toggle locks nothing.
-		"document.documentElement.classList.toggle('modal-open', open);",
-		"document.body.classList.toggle('modal-open', open);",
+		"function sync() { document.body.classList.toggle('modal-open', anyOverlayOpen()); }",
 		"body.modal-open { overflow: hidden; }",
 		// The config overlay is one of the observed overlays.
 		"var OVERLAY_SELECTOR = '.config-overlay,",

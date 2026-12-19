@@ -6,9 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/hivecommons/crux/cruxtest"
-
-	"github.com/hivecommons/crux"
+	"github.com/hivecommons/hive/pkg/agent"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/snapshot"
 )
@@ -29,7 +27,7 @@ func restoreTestLogger() *slog.Logger {
 
 // wireGatewayChecker mirrors main()'s (post-fix) wiring: the predicate is
 // attached right after the manager is built, BEFORE any state replay.
-func wireGatewayChecker(m crux.Host, cfg *config.Config) {
+func wireGatewayChecker(m *agent.Manager, cfg *config.Config) {
 	m.SetGatewayBackendChecker(func(backend string) bool {
 		return cfg.Governor.ResolveGateway(backend) != nil && backend != ""
 	})
@@ -43,16 +41,12 @@ func wireGatewayChecker(m crux.Host, cfg *config.Config) {
 func TestRestoreAgentRuntimeState_SurvivesRestart(t *testing.T) {
 	cfg := &config.Config{
 		Project: config.ProjectConfig{Org: "testorg", Repos: []string{"r"}},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scanner": {Backend: "claude", Model: "sonnet", Enabled: true},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scanner": {Backend: "claude", Model: "sonnet", Enabled: true},
 		},
 		Governor: config.GovernorConfig{
-			AgentRuntimeGovernorConfig: config.AgentRuntimeGovernorConfig{
-				Gateways: []config.GatewayConfig{
-					{Name: "corp-litellm", Kind: "litellm", Endpoint: "http://litellm.example:4000"},
-				},
+			Gateways: []config.GatewayConfig{
+				{Name: "corp-litellm", Kind: "litellm", Endpoint: "http://litellm.example:4000"},
 			},
 		},
 	}
@@ -78,7 +72,7 @@ func TestRestoreAgentRuntimeState_SurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadState: %v", err)
 	}
-	m := cruxtest.NewRuntime(cfg.Agents, restoreTestLogger(), crux.ProjectContext{})
+	m := agent.NewManager(cfg.Agents, restoreTestLogger(), agent.ProjectContext{})
 	wireGatewayChecker(m, cfg)
 
 	restoreAgentRuntimeState(saved, cfg, m, restoreTestLogger())
@@ -109,13 +103,11 @@ func TestRestoreAgentRuntimeState_SurvivesRestart(t *testing.T) {
 // must keep restoring exactly as before.
 func TestRestoreAgentRuntimeState_CLIBackendOverride(t *testing.T) {
 	cfg := &config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scanner": {Backend: "claude", Enabled: true},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scanner": {Backend: "claude", Enabled: true},
 		},
 	}
-	m := cruxtest.NewRuntime(cfg.Agents, restoreTestLogger(), crux.ProjectContext{})
+	m := agent.NewManager(cfg.Agents, restoreTestLogger(), agent.ProjectContext{})
 	wireGatewayChecker(m, cfg)
 
 	restoreAgentRuntimeState(&snapshot.PersistedState{
@@ -137,15 +129,13 @@ func TestRestoreAgentRuntimeState_CLIBackendOverride(t *testing.T) {
 // agent's state down with it.
 func TestRestoreAgentRuntimeState_DeletedGatewayNotRestored(t *testing.T) {
 	cfg := &config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scanner": {Backend: "claude", Enabled: true},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scanner": {Backend: "claude", Enabled: true},
 		},
 		// No gateways configured: "corp-litellm" is unresolvable. (Deliberately
 		// NOT a CLI backend name — those pass validation without any gateway.)
 	}
-	m := cruxtest.NewRuntime(cfg.Agents, restoreTestLogger(), crux.ProjectContext{})
+	m := agent.NewManager(cfg.Agents, restoreTestLogger(), agent.ProjectContext{})
 	wireGatewayChecker(m, cfg)
 
 	restoreAgentRuntimeState(&snapshot.PersistedState{

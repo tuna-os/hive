@@ -42,14 +42,6 @@ func verifyDepsFor(t *testing.T, owner, repo, author string) *Dependencies {
 			},
 		})
 	})
-	// selectTask reads the chosen issue live before assigning it; serve every
-	// issue as open and unlabelled so assignment proceeds.
-	issuesPrefix := "/repos/" + full + "/issues/"
-	mux.HandleFunc(issuesPrefix, func(w http.ResponseWriter, r *http.Request) {
-		n, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, issuesPrefix))
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"number": n, "state": "open", "labels": []any{}})
-	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	return &Dependencies{
@@ -94,10 +86,7 @@ func prVerifyHub(t *testing.T, status int, authorLogin string, prNum int) *Contr
 	deps := testDeps(t)
 	deps.GHClient = ghpkg.NewClientForTest(ts.URL, "myorg", []string{"repo1"}, logger)
 	s.RegisterAPI(deps)
-	t.Cleanup(s.CloseContributeHub)
-	hub := NewContributeWSHub(logger, s)
-	t.Cleanup(hub.Close)
-	return hub
+	return NewContributeWSHub(logger, s)
 }
 
 const prVerifyURL = "https://github.com/myorg/repo1/pull/7"
@@ -176,9 +165,7 @@ func TestVerifyReportedPR_HubNoClient(t *testing.T) {
 	deps := testDeps(t)
 	deps.GHClient = nil
 	s.RegisterAPI(deps)
-	t.Cleanup(s.CloseContributeHub)
 	hub := NewContributeWSHub(logger, s)
-	t.Cleanup(hub.Close)
 
 	if hub.verifyReportedPR("repo1", prVerifyURL, "alice") {
 		t.Fatalf("no-client hub must not verify")

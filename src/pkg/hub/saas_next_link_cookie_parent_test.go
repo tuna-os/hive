@@ -66,9 +66,9 @@ func TestSessionCookieParentDomain(t *testing.T) {
 		want   string
 	}{
 		{
-			name:   "default hub host",
+			name:   "historical default hub host",
 			hubURL: "",
-			want:   "hivecommons.dev",
+			want:   "kubestellar.io",
 		},
 		{
 			name:   "configured hub host uses its registrable parent",

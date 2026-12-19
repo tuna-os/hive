@@ -195,9 +195,7 @@ func TestCompileEmptyListIsValidAndNeverFires(t *testing.T) {
 func TestCatalogAndActionsAreClosedSets(t *testing.T) {
 	wantTransitions := []Transition{
 		TransitionACMMLevelChange, TransitionAgentPaused, TransitionAgentResumed,
-		TransitionEscalationRed, TransitionGovernorModeChange, TransitionIssueClaimed,
-		TransitionIssueReleased, TransitionPRClosed, TransitionPRMerged,
-		TransitionPRStageChanged, TransitionReviewRejected, TransitionStageCompleted,
+		TransitionEscalationRed, TransitionGovernorModeChange, TransitionReviewRejected,
 		TransitionSweepCompleted, TransitionUpgradePause,
 	}
 	got := KnownTransitions()
@@ -210,64 +208,14 @@ func TestCatalogAndActionsAreClosedSets(t *testing.T) {
 		}
 	}
 
-	// The action set must remain exactly the five vetted actions. In
+	// The action set must remain exactly the four vetted actions. In
 	// particular there must be no exec.
-	if len(KnownActions()) != 5 {
+	if len(KnownActions()) != 4 {
 		t.Errorf("action set changed: %v — this is a security review, not a refactor", KnownActions())
 	}
 	for _, forbidden := range []Action{"exec", "script", "shell", "run"} {
 		if IsVettedAction(forbidden) {
 			t.Errorf("%q must never be a vetted action in this slice", forbidden)
-		}
-	}
-}
-
-// TestPRTransitionsAreConfigurable proves the config loader accepts each PR
-// transition, so `on: pr_stage_changed`, `on: pr_merged` and `on: pr_closed`
-// are usable from operator config rather than only from in-package tests.
-func TestPRTransitionsAreConfigurable(t *testing.T) {
-	cfg := &config.Config{Hooks: []config.HookRule{
-		{Name: "pr-stage", On: string(TransitionPRStageChanged), Action: string(ActionNotify)},
-		{Name: "pr-merged", On: string(TransitionPRMerged), Action: string(ActionNotify)},
-		{Name: "pr-closed", On: string(TransitionPRClosed), Action: string(ActionNotify)},
-	}}
-	reg, err := CompileFromConfig(cfg)
-	if err != nil {
-		t.Fatalf("PR transitions should be accepted from config: %v", err)
-	}
-	for _, on := range []Transition{TransitionPRStageChanged, TransitionPRMerged, TransitionPRClosed} {
-		if got := reg.For(on); len(got) != 1 {
-			t.Errorf("%q: expected 1 compiled hook, got %d", on, len(got))
-		}
-	}
-}
-
-// TestPRTransitionCatalogFields pins the attribute contract the docs table and
-// the CEL examples share. Changing these rows is a deliberate review of what
-// operators may write predicates against, not a refactor.
-func TestPRTransitionCatalogFields(t *testing.T) {
-	want := map[Transition][]string{
-		TransitionPRStageChanged: {
-			"repo", "attrs.number", "attrs.title", "attrs.url", "attrs.author",
-			"attrs.author_kind", "attrs.from_stage", "attrs.to_stage", "attrs.observed_at",
-			"attrs.entered_at",
-		},
-		TransitionPRMerged: {
-			"repo", "attrs.number", "attrs.title", "attrs.url", "attrs.author",
-			"attrs.author_kind", "attrs.observed_at", "attrs.merged_by", "attrs.merge_path",
-		},
-		TransitionPRClosed: {
-			"repo", "attrs.number", "attrs.title", "attrs.url", "attrs.author",
-			"attrs.author_kind", "attrs.observed_at", "attrs.closed_by",
-		},
-	}
-	for transition, fields := range want {
-		entry, ok := Describe(transition)
-		if !ok {
-			t.Fatalf("%q missing from the catalog", transition)
-		}
-		if strings.Join(entry.Fields, ",") != strings.Join(fields, ",") {
-			t.Errorf("%q fields = %v, want %v", transition, entry.Fields, fields)
 		}
 	}
 }
@@ -432,43 +380,5 @@ func TestFromConfigNilAndEmpty(t *testing.T) {
 	reg, err := CompileFromConfig(&config.Config{})
 	if err != nil || reg.Len() != 0 {
 		t.Errorf("empty config should compile to an empty registry: %v, %d", err, reg.Len())
-	}
-}
-
-func TestCompileRejectsKickWithoutAgent(t *testing.T) {
-	_, err := Compile([]Hook{{
-		Name: "kick", On: TransitionStageCompleted, Action: ActionKick,
-	}})
-	if err == nil || !strings.Contains(err.Error(), "params.agent is required") {
-		t.Fatalf("expected missing kick agent rejection, got: %v", err)
-	}
-}
-
-func TestCompileFromConfigRejectsKickUnknownAgent(t *testing.T) {
-	cfg := &config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{"architect": {}},
-		},
-		Hooks: []config.HookRule{{
-			Name: "kick-missing", On: string(TransitionStageCompleted), Action: string(ActionKick),
-			Params: map[string]string{"agent": "quality"},
-		}},
-	}
-	_, err := CompileFromConfig(cfg)
-	if err == nil || !strings.Contains(err.Error(), "unknown agent") {
-		t.Fatalf("expected unknown agent rejection, got: %v", err)
-	}
-}
-
-func TestCompileAcceptsStageCompletedAnnotateRule(t *testing.T) {
-	reg, err := Compile([]Hook{{
-		Name: "run-stage-status", On: TransitionStageCompleted, Action: ActionAnnotate,
-		When: `t.run != "" && t.stage_to != ""`,
-	}})
-	if err != nil {
-		t.Fatalf("stage_completed annotate hook rejected: %v", err)
-	}
-	if got := len(reg.For(TransitionStageCompleted)); got != 1 {
-		t.Fatalf("stage_completed hooks = %d, want 1", got)
 	}
 }

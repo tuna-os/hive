@@ -24,7 +24,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SETUP="${ROOT}/bin/hive-podman-setup.sh"
-TEST_TMP="$(mktemp -d -p "$ROOT" .test-hive-podman-setup.XXXXXX)"
+TEST_TMP="$(mktemp -d)"
 trap 'rm -rf "$TEST_TMP"' EXIT
 
 FAKE_BIN="${TEST_TMP}/fakebin"
@@ -220,8 +220,6 @@ build_fixture() {
      "${FIXTURE}/src/deploy/quadlet/"
   cp "${ROOT}"/src/deploy/systemd/hive-boot.target \
      "${ROOT}"/src/deploy/systemd/hive-boot-gate.service \
-     "${ROOT}"/src/deploy/systemd/hive-upgrade.service \
-     "${ROOT}"/src/deploy/systemd/hive-upgrade.path \
      "${FIXTURE}/src/deploy/systemd/"
 
   # Preflight stubs. Each records the runtime selector it was invoked with —
@@ -323,7 +321,7 @@ done
 # The boot decoupling pair (#4478): plain units, installed into the systemd
 # unit directory rather than the Quadlet one, and the gate enabled — it is the
 # only Hive unit wanted by default.target.
-for unit in hive-boot.target hive-boot-gate.service hive-upgrade.service hive-upgrade.path; do
+for unit in hive-boot.target hive-boot-gate.service; do
   if [[ -f "${SYSTEMD_UNITS_DIR}/${unit}" ]]; then pass "installed ${unit}"; else fail "did not install ${unit}"; fi
 done
 # Installed VERBATIM: the rationale in the unit headers has to travel to the
@@ -341,8 +339,6 @@ done
 if [[ -d "${CONF}/secrets" ]]; then pass "created secrets/"; else fail "did not create secrets/"; fi
 assert_eq "750" "$(stat -c '%a' "${CONF}/secrets")" "secrets/ is mode 750 (#4359)"
 assert_eq "600" "$(stat -c '%a' "${CONF}/hive.env")" "hive.env is mode 600"
-assert_file_contains "${CONF}/hive.env" "HIVE_SELF_IMAGE=ghcr.io/hivecommons/hive:stable" "hive.env carries the spoke self image (#8066)"
-assert_file_contains "${CONF}/hive.env" "HIVE_SELF_IMAGE_TRACKING=pinned" "hive.env carries the spoke self-image tracking mode (#8066)"
 
 calls="$(cat "$CALL_LOG")"
 assert_contains "$calls" "systemctl --user daemon-reload" "ran daemon-reload on the user manager"

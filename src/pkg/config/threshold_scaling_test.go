@@ -117,23 +117,6 @@ func TestThresholdScalingMode_DefaultsToLinear(t *testing.T) {
 	}
 }
 
-func TestCadenceScopeMode_DefaultsToAggregate(t *testing.T) {
-	tests := map[string]string{
-		"":          CadenceScopeAggregate,
-		"aggregate": CadenceScopeAggregate,
-		"per_repo":  CadenceScopePerRepo,
-		// Config load rejects these; reaching here means validation was
-		// bypassed, so fail-safe to the historical aggregate behavior.
-		"nonsense": CadenceScopeAggregate,
-	}
-	for in, want := range tests {
-		g := GovernorConfig{CadenceScope: in}
-		if got := g.CadenceScopeMode(); got != want {
-			t.Errorf("CadenceScopeMode(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 // THE core guarantee of #3498: a hand-tuned threshold is returned verbatim.
 // Scaling an operator's explicit 300 by a 39-repo hive would produce 11700 and
 // silently break every hive that already worked around this bug by hand.
@@ -275,11 +258,9 @@ func TestValidateThresholdScaling(t *testing.T) {
 
 func TestValidate_RejectsBadThresholdScaling(t *testing.T) {
 	c := &Config{
-		Project: ProjectConfig{Org: "my-org"},
-		GitHub:  GitHubConfig{Token: "t"},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"scanner": {Backend: "claude"}},
-		},
+		Project:  ProjectConfig{Org: "my-org"},
+		GitHub:   GitHubConfig{Token: "t"},
+		Agents:   map[string]AgentConfig{"scanner": {Backend: "claude"}},
 		Governor: GovernorConfig{ThresholdScaling: "logarithmic"},
 	}
 	err := c.validate()
@@ -296,119 +277,13 @@ func TestValidate_RejectsBadThresholdScaling(t *testing.T) {
 func TestValidate_AcceptsEveryThresholdScaling(t *testing.T) {
 	for _, v := range []string{"", "linear", "sqrt", "none"} {
 		c := &Config{
-			Project: ProjectConfig{Org: "my-org"},
-			GitHub:  GitHubConfig{Token: "t"},
-			AgentRuntimeConfig: AgentRuntimeConfig{
-				Agents: map[string]AgentConfig{"scanner": {Backend: "claude"}},
-			},
+			Project:  ProjectConfig{Org: "my-org"},
+			GitHub:   GitHubConfig{Token: "t"},
+			Agents:   map[string]AgentConfig{"scanner": {Backend: "claude"}},
 			Governor: GovernorConfig{ThresholdScaling: v},
 		}
 		if err := c.validate(); err != nil {
 			t.Errorf("validate() rejected threshold_scaling %q: %v", v, err)
-		}
-	}
-}
-
-func TestValidateCadenceScope(t *testing.T) {
-	for _, v := range []string{"", "aggregate", "per_repo"} {
-		if !ValidateCadenceScope(v) {
-			t.Errorf("ValidateCadenceScope(%q) = false, want true", v)
-		}
-	}
-	for _, v := range []string{"Aggregate", "PER_REPO", "repo", "true", "off", "1"} {
-		if ValidateCadenceScope(v) {
-			t.Errorf("ValidateCadenceScope(%q) = true, want false", v)
-		}
-	}
-}
-
-func TestValidate_RejectsBadCadenceScope(t *testing.T) {
-	c := &Config{
-		Project: ProjectConfig{Org: "my-org"},
-		GitHub:  GitHubConfig{Token: "t"},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"scanner": {Backend: "claude"}},
-		},
-		Governor: GovernorConfig{CadenceScope: "repo"},
-	}
-	err := c.validate()
-	if err == nil {
-		t.Fatal("validate() accepted an invalid cadence_scope")
-	}
-	for _, want := range []string{"cadence_scope", "repo"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q does not mention %q", err, want)
-		}
-	}
-}
-
-func TestValidate_AcceptsEveryCadenceScope(t *testing.T) {
-	for _, v := range []string{"", "aggregate", "per_repo"} {
-		c := &Config{
-			Project: ProjectConfig{Org: "my-org"},
-			GitHub:  GitHubConfig{Token: "t"},
-			AgentRuntimeConfig: AgentRuntimeConfig{
-				Agents: map[string]AgentConfig{"scanner": {Backend: "claude"}},
-			},
-			Governor: GovernorConfig{CadenceScope: v},
-		}
-		if err := c.validate(); err != nil {
-			t.Errorf("validate() rejected cadence_scope %q: %v", v, err)
-		}
-	}
-}
-
-func TestEffectiveCoverageTarget(t *testing.T) {
-	if got := (GovernorConfig{}).EffectiveCoverageTarget(); got != DefaultCoverageTarget || DefaultCoverageTarget != 91 {
-		t.Fatalf("default coverage target = %d, want 91", got)
-	}
-	if got := (GovernorConfig{CoverageTarget: 75}).EffectiveCoverageTarget(); got != 75 {
-		t.Fatalf("override coverage target = %d, want 75", got)
-	}
-	if got := (GovernorConfig{CoverageTarget: 101}).EffectiveCoverageTarget(); got != DefaultCoverageTarget {
-		t.Fatalf("out-of-range coverage target = %d, want default", got)
-	}
-}
-
-func TestValidateCoverageTarget(t *testing.T) {
-	for _, v := range []int{0, 1, 91, 100} {
-		if !ValidateCoverageTarget(v) {
-			t.Errorf("ValidateCoverageTarget(%d) = false, want true", v)
-		}
-	}
-	for _, v := range []int{-1, 101} {
-		if ValidateCoverageTarget(v) {
-			t.Errorf("ValidateCoverageTarget(%d) = true, want false", v)
-		}
-	}
-}
-
-func TestValidate_CoverageTarget(t *testing.T) {
-	for _, v := range []int{101, -1} {
-		c := &Config{
-			Project: ProjectConfig{Org: "my-org"},
-			GitHub:  GitHubConfig{Token: "t"},
-			AgentRuntimeConfig: AgentRuntimeConfig{
-				Agents: map[string]AgentConfig{"scanner": {Backend: "claude"}},
-			},
-			Governor: GovernorConfig{CoverageTarget: v},
-		}
-		err := c.validate()
-		if err == nil || !strings.Contains(err.Error(), "coverage_target") {
-			t.Errorf("validate() with coverage_target=%d: err = %v, want coverage_target error", v, err)
-		}
-	}
-	for _, v := range []int{0, 1, 80, 100} {
-		c := &Config{
-			Project: ProjectConfig{Org: "my-org"},
-			GitHub:  GitHubConfig{Token: "t"},
-			AgentRuntimeConfig: AgentRuntimeConfig{
-				Agents: map[string]AgentConfig{"scanner": {Backend: "claude"}},
-			},
-			Governor: GovernorConfig{CoverageTarget: v},
-		}
-		if err := c.validate(); err != nil {
-			t.Errorf("validate() with coverage_target=%d: unexpected error %v", v, err)
 		}
 	}
 }

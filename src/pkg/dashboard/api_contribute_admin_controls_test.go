@@ -69,9 +69,6 @@ func TestOpsTabHasAdminControlsMarkup(t *testing.T) {
 		`contribute_deny_authors`,
 		`contribute_deny_labels`,
 		`contribute_allow_models`,
-		`data-repo-filter-add`,
-		`contribute_repo_filters`,
-		`Applied after hive-wide filters`,
 		// Filters persist through the SAME endpoint the Governor dialog uses, and
 		// read the same source the Governor dialog reads.
 		`/api/config/governor/hub`,
@@ -529,83 +526,6 @@ func TestGovernorHubAcceptsSkipAssigned(t *testing.T) {
 	}
 }
 
-func TestGovernorHubRoundTripsRepoFilters(t *testing.T) {
-	s, deps := apiServer(t)
-
-	req := httptest.NewRequest(http.MethodPut, "/api/governor/hub",
-		strings.NewReader(`{"contribute_repo_filters":{"org/a":{"labels_mode":"allow","deny_labels":["3-clanker-queue"],"titles_mode":"bogus","deny_titles":["WIP"]}}}`))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	markOwnerRequest(req)
-	s.handleGovernorHub(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("governor hub update got %d, want 200 (body: %s)", w.Code, w.Body.String())
-	}
-	filter, ok := deps.Config.Hub.ContributeRepoFilterFor("org/a")
-	if !ok {
-		t.Fatal("repo filter was not persisted")
-	}
-	if filter.LabelsMode != config.FilterModeAllow || filter.TitlesMode != config.FilterModeDeny {
-		t.Fatalf("normalized filter modes = labels %q titles %q", filter.LabelsMode, filter.TitlesMode)
-	}
-
-	rec := doGet(s, "/api/config/governor")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /api/config/governor got %d", rec.Code)
-	}
-	var cfg struct {
-		Hub struct {
-			ContributeRepoFilters map[string]config.ContributeRepoFilter `json:"contribute_repo_filters"`
-		} `json:"hub"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
-		t.Fatalf("config json: %v", err)
-	}
-	if got := cfg.Hub.ContributeRepoFilters["org/a"].DenyLabels; len(got) != 1 || got[0] != "3-clanker-queue" {
-		t.Fatalf("round-tripped repo labels = %v", got)
-	}
-}
-
-func TestGovernorHubDecisionLabelReplacesImplicitSkipFloor(t *testing.T) {
-	s, deps := apiServer(t)
-	deps.Config.Hub.ContributeSkipLabels = (config.HubConfig{}).ContributeSkipLabelPatterns()
-
-	req := httptest.NewRequest(http.MethodPut, "/api/governor/hub",
-		strings.NewReader(`{"contribute_needs_decision_label":"2-discussing"}`))
-	req.Header.Set("Content-Type", "application/json")
-	markOwnerRequest(req)
-	w := httptest.NewRecorder()
-	s.handleGovernorHub(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("governor hub update got %d, want 200 (body: %s)", w.Code, w.Body.String())
-	}
-	if got := deps.Config.Hub.ContributeNeedsDecisionLabelOrDefault(); got != "2-discussing" {
-		t.Fatalf("decision label = %q, want 2-discussing", got)
-	}
-	if label, ok := deps.Config.Hub.MatchContributeSkipLabel([]string{"2-discussing"}); !ok || label != "2-discussing" {
-		t.Fatalf("custom decision label not skipped: (%q,%v)", label, ok)
-	}
-	if label, ok := deps.Config.Hub.MatchContributeSkipLabel([]string{"needs-decision"}); ok {
-		t.Fatalf("old implicit decision label still skipped as %q", label)
-	}
-
-	req = httptest.NewRequest(http.MethodPut, "/api/governor/hub",
-		strings.NewReader(`{"contribute_needs_decision_label":""}`))
-	req.Header.Set("Content-Type", "application/json")
-	markOwnerRequest(req)
-	w = httptest.NewRecorder()
-	s.handleGovernorHub(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("clearing decision label got %d, want 200 (body: %s)", w.Code, w.Body.String())
-	}
-	if got := deps.Config.Hub.ContributeNeedsDecisionLabelOrDefault(); got != "" {
-		t.Fatalf("decision label after clear = %q, want empty", got)
-	}
-	if label, ok := deps.Config.Hub.MatchContributeSkipLabel([]string{"2-discussing"}); ok {
-		t.Fatalf("old custom decision label still skipped as %q", label)
-	}
-}
-
 // TestGovernorHubSave_ReadViewerForbidden proves the Management-tab filter-save
 // boundary: a "read" viewer's PUT /api/config/governor/hub is 403'd by the
 // roleEnforcement middleware, independent of the UI hiding. This is the server
@@ -712,104 +632,5 @@ func TestLeaderboardTabPublic_ControlsStayGated(t *testing.T) {
 	h.ServeHTTP(ghW, ghReq)
 	if ghW.Code != http.StatusForbidden {
 		t.Errorf("read viewer PUT /api/config/governor/hub got %d, want 403", ghW.Code)
-	}
-}
-
-func putGovernorHub(t *testing.T, s *Server, body string) {
-	t.Helper()
-	req := httptest.NewRequest(http.MethodPut, "/api/config/governor/hub", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	markOwnerRequest(req)
-	w := httptest.NewRecorder()
-	s.handleGovernorHub(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("governor hub update got %d, want 200 (body: %s)", w.Code, w.Body.String())
-	}
-}
-
-func TestGovernorHubPartialPutKeepsSnapshotURL(t *testing.T) {
-	s, deps := apiServer(t)
-	deps.Config.Hub.SnapshotURL = "https://snap.example.com"
-
-	putGovernorHub(t, s, `{"contribute_skip_assigned_to_others":true}`)
-	if got := deps.Config.Hub.SnapshotURL; got != "https://snap.example.com" {
-		t.Errorf("snapshot_url = %q, want preserved when omitted", got)
-	}
-}
-
-func TestGovernorHubExplicitEmptySnapshotURLClears(t *testing.T) {
-	s, deps := apiServer(t)
-	deps.Config.Hub.SnapshotURL = "https://snap.example.com"
-
-	putGovernorHub(t, s, `{"snapshot_url":""}`)
-	if got := deps.Config.Hub.SnapshotURL; got != "" {
-		t.Errorf("snapshot_url = %q, want cleared by explicit empty string", got)
-	}
-}
-
-func TestGovernorHubSnapshotURLValidation(t *testing.T) {
-	s, deps := apiServer(t)
-	deps.Config.Hub.SnapshotURL = "https://snap.example.com"
-
-	// Valid URL with trailing slash is normalized
-	putGovernorHub(t, s, `{"snapshot_url":"https://preview.example.com/snapshot/"}`)
-	if got := deps.Config.Hub.SnapshotURL; got != "https://preview.example.com/snapshot" {
-		t.Errorf("snapshot_url = %q, want trailing slash trimmed", got)
-	}
-
-	// Invalid URL is rejected with 400 and does not mutate existing value
-	req := httptest.NewRequest(http.MethodPut, "/api/config/governor/hub", strings.NewReader(`{"snapshot_url":"ftp://bad.example.com"}`))
-	req.Header.Set("Content-Type", "application/json")
-	markOwnerRequest(req)
-	w := httptest.NewRecorder()
-	s.handleGovernorHub(w, req)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("governor hub update got %d, want 400 (body: %s)", w.Code, w.Body.String())
-	}
-	if got := deps.Config.Hub.SnapshotURL; got != "https://preview.example.com/snapshot" {
-		t.Errorf("snapshot_url = %q, want unchanged after failed validation", got)
-	}
-}
-
-// A PUT mixing valid fields with an invalid snapshot_url or
-// snapshot_frame_ancestors must reject the whole save: nothing is applied
-// before every field has been validated.
-func TestGovernorHubInvalidSnapshotFieldsRejectWholeSave(t *testing.T) {
-	cases := []struct {
-		name string
-		body string
-	}{
-		{name: "bad snapshot_url", body: `{"enabled":true,"url":"https://hub.example.com","dashboard_url":"https://dash.example.com","snapshot_url":"ftp://bad.example.com"}`},
-		{name: "bad snapshot_frame_ancestors", body: `{"enabled":true,"url":"https://hub.example.com","dashboard_url":"https://dash.example.com","snapshot_frame_ancestors":["not a url"]}`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s, deps := apiServer(t)
-			deps.Config.Hub.Enabled = false
-			deps.Config.Hub.URL = "https://old-hub.example.com"
-			deps.Config.Hub.DashboardURL = "https://old-dash.example.com"
-			deps.Config.Hub.SnapshotURL = "https://snap.example.com"
-
-			req := httptest.NewRequest(http.MethodPut, "/api/config/governor/hub", strings.NewReader(tc.body))
-			req.Header.Set("Content-Type", "application/json")
-			markOwnerRequest(req)
-			w := httptest.NewRecorder()
-			s.handleGovernorHub(w, req)
-			if w.Code != http.StatusBadRequest {
-				t.Fatalf("governor hub update got %d, want 400 (body: %s)", w.Code, w.Body.String())
-			}
-			if deps.Config.Hub.Enabled {
-				t.Error("hub.enabled was applied despite the 400")
-			}
-			if got := deps.Config.Hub.URL; got != "https://old-hub.example.com" {
-				t.Errorf("hub.url = %q, want unchanged", got)
-			}
-			if got := deps.Config.Hub.DashboardURL; got != "https://old-dash.example.com" {
-				t.Errorf("hub.dashboard_url = %q, want unchanged", got)
-			}
-			if got := deps.Config.Hub.SnapshotURL; got != "https://snap.example.com" {
-				t.Errorf("hub.snapshot_url = %q, want unchanged", got)
-			}
-		})
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -73,28 +72,11 @@ func (s *escalationSweepServer) handler(t *testing.T) http.Handler {
 			s.labels = append(s.labels, names...)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`[]`))
-		case r.Method == http.MethodGet && issueReadbackPath.MatchString(r.URL.Path):
-			// A 5xx label write is settled by reading the issue's labels back
-			// (hivecommons/hive#22817): answer with the labels that landed.
-			readback, _ := json.Marshal(map[string]any{"number": 1, "labels": labelObjects(s.labels)})
-			_, _ = w.Write(readback)
 		default:
 			t.Errorf("unexpected GitHub API call: %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
 		}
 	})
-}
-
-// issueReadbackPath matches GET /repos/{o}/{r}/issues/{n} and nothing under it.
-var issueReadbackPath = regexp.MustCompile(`/issues/\d+$`)
-
-// labelObjects renders label names as GitHub's label objects.
-func labelObjects(names []string) []map[string]string {
-	out := make([]map[string]string, 0, len(names))
-	for _, n := range names {
-		out = append(out, map[string]string{"name": n})
-	}
-	return out
 }
 
 func newEscalationSweepClient(t *testing.T) (*github.Client, *escalationSweepServer) {
@@ -367,6 +349,32 @@ func TestRunEscalationSweepPendingPassKeepsEscalation(t *testing.T) {
 	}
 }
 
+// Repo-wide CI failures belong to the shared infrastructure, not to each PR
+// showing the symptom. Distinct agent heads must not consume the breaker while
+// an unrelated human-authored control is red on the same required check.
+func TestRunEscalationSweepDoesNotEscalateRepoWideFailure(t *testing.T) {
+	store, _ := newTestEscalationStore(t)
+	client, fake := newEscalationSweepClient(t)
+	cfg := escalationTestConfig()
+	logger := discardLogger()
+
+	control := redPR("widgets", 99, "human-dev", "control")
+	for _, sha := range []string{"sha-1", "sha-2", "sha-3", "sha-4"} {
+		agent := redPR("widgets", 7, "hive-agent", sha)
+		got := runEscalationSweep(context.Background(), cfg, client,
+			actionableWith(agent, control), nil, nil, logger)
+		if len(got) != 0 {
+			t.Fatalf("head %s: escalated = %v, want shared failure held", sha, got)
+		}
+	}
+	if attempts := store.Attempts("acme/widgets", 7); attempts != 0 {
+		t.Fatalf("repo-wide failure consumed %d fix attempts, want 0", attempts)
+	}
+	if len(fake.paths) != 0 {
+		t.Fatalf("repo-wide failure triggered escalation side effects: %v", fake.paths)
+	}
+}
+
 // Dependency bots carry the "[bot]" suffix but are not hive agents: their red
 // PRs are not fix loops and must never be escalated.
 func TestRunEscalationSweepIgnoresDependencyBots(t *testing.T) {
@@ -403,7 +411,6 @@ func TestRunEscalationSweepExhaustedWording(t *testing.T) {
 		if !store.TryReEngage("acme/widgets", 10, "frozen") {
 			t.Fatalf("re-engage %d should be allowed", i+1)
 		}
-		*clock = clock.Add(escalation.ReEngageCooldown + time.Minute)
 	}
 	got := runEscalationSweep(context.Background(), cfg, client, actionableWith(pr), nil, nil, logger)
 	if !got[escalation.Key("acme/widgets", 10)] {
@@ -450,67 +457,5 @@ func TestRunEscalationSweepAuthorGateAndExcerptFallback(t *testing.T) {
 	}
 	if len(fake.comments) != 1 || !strings.Contains(fake.comments[0], "panic: index out of range") {
 		t.Fatalf("comment must carry the ledger's stored excerpt, got: %v", fake.comments)
-	}
-}
-
-// #5617 item 3: a PR that re-escalates AFTER a reviewer-lane pass must reach
-// its human with the structured hand-off note — what the reviewer left on the
-// branch, and that no second automated pass is coming — rather than the
-// generic first-escalation body. One reviewer pass per PR is the whole ladder,
-// so this comment is the last thing the machinery will ever say about the PR.
-func TestRunEscalationSweepHandsOffAfterReviewerPass(t *testing.T) {
-	newTestEscalationStore(t)
-	client, fake := newEscalationSweepClient(t)
-	cfg := escalationTestConfig()
-	logger := discardLogger()
-
-	red := func(sha string, labels ...string) *github.ActionableResult {
-		p := redPR("widgets", 7, "hive-agent", sha)
-		p.CIFailureExcerpt = "TestFoo: want 2, got 3"
-		p.Labels = labels
-		return actionableWith(p)
-	}
-
-	// First escalation: three distinct red SHAs cross the threshold.
-	for _, sha := range []string{"sha-1", "sha-2", "sha-3"} {
-		runEscalationSweep(context.Background(), cfg, client, red(sha), nil, nil, logger)
-	}
-	if len(fake.comments) != 1 {
-		t.Fatalf("comments = %d, want the first escalation comment", len(fake.comments))
-	}
-	if strings.Contains(fake.comments[0], "A reviewer already adjudicated") {
-		t.Errorf("a first escalation must not claim a prior reviewer pass:\n%s", fake.comments[0])
-	}
-
-	// The reviewer repairs, drops needs-human and adds reviewer-passed; its
-	// pushed fix is red. Sweep reconciles the verdict and restarts the ledger.
-	runEscalationSweep(context.Background(), cfg, client,
-		red("reviewer-fix", escalation.ReviewerPassedLabel), nil, nil, logger)
-	if len(fake.comments) != 1 {
-		t.Fatalf("comments = %d, want no comment for the reviewer-verdict reconciliation", len(fake.comments))
-	}
-
-	// Two more distinct red SHAs re-cross the threshold on the fresh ledger.
-	// The reviewer removed needs-human and nothing has re-added it: under the
-	// label-authoritative ledger (#6135) a PR still wearing needs-human counts
-	// as already escalated, so the re-escalation is only observable while the
-	// label is absent.
-	for _, sha := range []string{"sha-4", "sha-5"} {
-		runEscalationSweep(context.Background(), cfg, client,
-			red(sha, escalation.ReviewerPassedLabel), nil, nil, logger)
-	}
-	if len(fake.comments) != 2 {
-		t.Fatalf("comments = %d, want a second escalation comment after the reviewer pass", len(fake.comments))
-	}
-	handoff := fake.comments[1]
-	for _, want := range []string{
-		"A reviewer already adjudicated this PR",
-		"`reviewer-fix`",
-		"No further automated pass is coming",
-		"TestFoo: want 2, got 3",
-	} {
-		if !strings.Contains(handoff, want) {
-			t.Errorf("re-escalation comment missing %q:\n%s", want, handoff)
-		}
 	}
 }

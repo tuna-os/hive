@@ -12,8 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/hivecommons/hive/pkg/netguard"
 )
 
 const (
@@ -123,7 +121,6 @@ func (ds *DocumentSource) Import(ctx context.Context) (*DocMetadata, error) {
 		if fetchErr != nil {
 			return nil, fmt.Errorf("fetching Context7 docs: %w", fetchErr)
 		}
-		logContext7Omitted(ds.logger, ds.config.Context7ID, result.Omitted)
 		content = []byte(result.Content)
 		contentType = "text/plain"
 	} else if ds.config.URL != "" {
@@ -323,30 +320,6 @@ func knowledgeNoRedirectToPrivate(req *http.Request, via []*http.Request) error 
 	return nil
 }
 
-// docFetchRefuse decides, at dial time, whether a document fetch may connect
-// to an already-resolved "ip:port". Nil means the netguard classifier. A
-// package var only so tests can reach a loopback httptest server; production
-// never sets it.
-var docFetchRefuse func(ctx context.Context, target string) bool
-
-// docFetchTransport pins every document fetch connection to an address it
-// checked (#18992). The dashboard's pre-fetch isPrivateURL check and the
-// redirect check above each resolve the name, and a default http.Client
-// resolves it a further time when it dials, so a name that rebinds between
-// those lookups was validated as public and connected to as private. This
-// transport resolves each dial once through docRedirectResolver, refuses it
-// when any answer is not globally routable, and dials the checked address,
-// for the first request and every redirect hop.
-var docFetchTransport = netguard.PinnedDialer{
-	Resolve: func(ctx context.Context, host string) ([]string, error) { return docRedirectResolver(ctx, host) },
-	Refuse: func(ctx context.Context, target string) bool {
-		if docFetchRefuse != nil {
-			return docFetchRefuse(ctx, target)
-		}
-		return netguard.IsPrivateURL(ctx, "http://"+target, nil)
-	},
-}.Transport()
-
 func (ds *DocumentSource) fetchURL(ctx context.Context, url string) ([]byte, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, docFetchTimeout)
 	defer cancel()
@@ -357,7 +330,7 @@ func (ds *DocumentSource) fetchURL(ctx context.Context, url string) ([]byte, str
 	}
 	req.Header.Set("User-Agent", docUserAgent)
 
-	client := &http.Client{CheckRedirect: docNoRedirectToPrivate, Transport: docFetchTransport}
+	client := &http.Client{CheckRedirect: docNoRedirectToPrivate}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, "", fmt.Errorf("HTTP GET: %w", err)
@@ -386,7 +359,7 @@ func (ds *DocumentSource) fetchURL(ctx context.Context, url string) ([]byte, str
 // (e.g. /data/hive.yaml, /secrets/*, /etc/passwd).
 // Tests that use a DocumentSource with a file outside the knowledge dir must
 // override this variable for the duration of the test.
-var allowedFilePrefixes = []string{knowledgeBaseDir + string(filepath.Separator)}
+var allowedFilePrefixes = []string{localKnowledgeDir + "/"}
 
 // validateLocalFilePath rejects any file_path that falls outside the
 // allowed knowledge directory. The path is cleaned before comparison to
@@ -398,7 +371,7 @@ func validateLocalFilePath(path string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("file_path %q is outside the allowed knowledge directory (%s)", path, knowledgeBaseDir)
+	return fmt.Errorf("file_path %q is outside the allowed knowledge directory (%s)", path, localKnowledgeDir)
 }
 
 // validateFilePath checks the file_path on this DocumentSource. Uses the
@@ -444,16 +417,16 @@ func (ds *DocumentSource) writeFactsToVault(facts []ExtractedFact, synthesized t
 
 		var buf strings.Builder
 		buf.WriteString("---\n")
-		fmt.Fprintf(&buf, "title: %s\n", sanitizeFrontmatterValue(fact.Title))
-		fmt.Fprintf(&buf, "type: %s\n", sanitizeFrontmatterValue(string(fact.Type)))
-		fmt.Fprintf(&buf, "layer: %s\n", sanitizeFrontmatterValue(string(ds.config.Layer)))
+		fmt.Fprintf(&buf, "title: %s\n", fact.Title)
+		fmt.Fprintf(&buf, "type: %s\n", string(fact.Type))
+		fmt.Fprintf(&buf, "layer: %s\n", string(ds.config.Layer))
 		fmt.Fprintf(&buf, "confidence: %.2f\n", fact.Confidence)
 		if len(fact.Tags) > 0 {
-			fmt.Fprintf(&buf, "tags: [%s]\n", sanitizeFrontmatterList(fact.Tags))
+			fmt.Fprintf(&buf, "tags: [%s]\n", strings.Join(fact.Tags, ", "))
 		}
-		fmt.Fprintf(&buf, "source: %s\n", sanitizeFrontmatterValue(fact.SourcePR))
+		fmt.Fprintf(&buf, "source: %s\n", fact.SourcePR)
 		if ds.config.URL != "" {
-			fmt.Fprintf(&buf, "source_url: %s\n", sanitizeFrontmatterValue(ds.config.URL))
+			fmt.Fprintf(&buf, "source_url: %s\n", ds.config.URL)
 		}
 		fmt.Fprintf(&buf, "synthesized: %s\n", synthesized.Format(time.RFC3339))
 		buf.WriteString("---\n\n")

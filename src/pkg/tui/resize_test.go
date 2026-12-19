@@ -13,7 +13,7 @@ import (
 // paneTitles is what a drawn grid always shows, at any size at or above the
 // minimum. The too-small frame shows none of them, which is what makes this
 // list usable as the "grid or message?" discriminator below.
-var paneTitles = []string{"AGENTS", "GOVERNOR", "TOKENS", "EVENTS", "RUNS"}
+var paneTitles = []string{"AGENTS", "GOVERNOR", "TOKENS", "EVENTS"}
 
 // TestResizeRendersGridOrMessageBySize is T24's central contract, driven
 // through the real program at three sizes the issue names: comfortably large,
@@ -58,47 +58,13 @@ func TestResizeRendersGridOrMessageBySize(t *testing.T) {
 			assertFrameFits(t, final.View(), tc.w, tc.h)
 
 			view := final.View()
-			if tc.wantGrid && !strings.Contains(view, paneTitles[0]) {
-				t.Fatalf("%dx%d: grid frame does not contain the focused pane title %q", tc.w, tc.h, paneTitles[0])
-			}
-			if tc.wantGrid && selectGridShape(tc.w, tc.h) == gridShapeTwoByTwo {
-				for _, title := range paneTitles {
-					if !strings.Contains(view, title) {
-						t.Fatalf("%dx%d: 2x2 frame is missing %q", tc.w, tc.h, title)
-					}
+			for _, title := range paneTitles {
+				if got := strings.Contains(view, title); got != tc.wantGrid {
+					t.Fatalf("%dx%d: frame contains %q = %v, want %v", tc.w, tc.h, title, got, tc.wantGrid)
 				}
 			}
 			if got := strings.Contains(view, tooSmallText); got == tc.wantGrid {
 				t.Fatalf("%dx%d: frame contains the too-small message = %v, want %v", tc.w, tc.h, got, !tc.wantGrid)
-			}
-		})
-	}
-}
-
-func TestSelectGridShape(t *testing.T) {
-	cases := []struct {
-		name       string
-		w, h       int
-		want       gridShape
-		wantPanes  int
-		secondPane int
-	}{
-		{"comfortable shows all panes", comfortableWidth, comfortableHeight, gridShapeTwoByTwo, 5, 1},
-		{"wide but short uses two columns", comfortableWidth, minHeight, gridShapeTwoColumns, 2, 1},
-		{"narrow uses one column", 80, 24, gridShapeColumn, 1, -1},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := selectGridShape(tc.w, tc.h); got != tc.want {
-				t.Fatalf("selectGridShape(%d,%d) = %v, want %v", tc.w, tc.h, got, tc.want)
-			}
-			m := newModel()
-			gotPanes := m.visiblePaneIndexes(tc.want)
-			if len(gotPanes) != tc.wantPanes {
-				t.Fatalf("visible panes = %v, want %d panes", gotPanes, tc.wantPanes)
-			}
-			if tc.secondPane >= 0 && gotPanes[1] != tc.secondPane {
-				t.Fatalf("visible panes = %v, want second pane %d", gotPanes, tc.secondPane)
 			}
 		})
 	}

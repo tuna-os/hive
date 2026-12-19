@@ -12,8 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hivecommons/crux"
-	"github.com/hivecommons/hive/pkg/keystore"
+	"github.com/hivecommons/hive/pkg/agent"
 )
 
 const (
@@ -54,16 +53,10 @@ var (
 	// copilotAccessTokenURL is polled until the user enters the code.
 	copilotAccessTokenURL = "https://github.com/login/oauth/access_token"
 
-	// copilotUserTokenPath mirrors crux.CopilotUserTokenPath; kept as an
-	// overridable var (test-only seam) rather than referencing the crux
-	// constant directly everywhere below.
-	copilotUserTokenPath = crux.CopilotUserTokenPath
-
-	// activateCopilotToken is a test seam around the manager operation that
-	// updates both its injected token and the shared Copilot CLI identity.
-	activateCopilotToken = func(m crux.Runtime, token string) error {
-		return m.ActivateCopilotToken(token)
-	}
+	// copilotUserTokenPath mirrors agent.CopilotUserTokenPath; kept as an
+	// overridable var (test-only seam) rather than referencing the agent
+	// package constant directly everywhere below.
+	copilotUserTokenPath = agent.CopilotUserTokenPath
 )
 
 // copilotAuthFlow holds server-side state for an in-progress device-flow login.
@@ -84,18 +77,7 @@ type copilotAuthFlow struct {
 func (s *Server) registerCopilotAuthRoutes() {
 	s.mux.HandleFunc("GET /api/copilot-auth/status", s.handleCopilotAuthStatus)
 	s.mux.HandleFunc("POST /api/copilot-auth/start", s.handleCopilotAuthStart)
-	s.mux.HandleFunc("POST /api/copilot-auth/verify", s.handleCopilotAuthVerify)
 	s.mux.HandleFunc("POST /api/copilot-auth/logout", s.handleCopilotAuthLogout)
-}
-
-// handleCopilotAuthVerify re-runs seat verification on demand and returns the
-// fresh verdict. Separate from the status endpoint because it costs a network
-// round trip and status is polled every few seconds during a login.
-func (s *Server) handleCopilotAuthVerify(w http.ResponseWriter, r *http.Request) {
-	if !requireOwnerRole(w, r) {
-		return
-	}
-	jsonResponse(w, map[string]interface{}{"seat": s.copilotSeatStatus(true)})
 }
 
 // handleCopilotAuthStatus reports whether a Copilot token is present and
@@ -107,7 +89,7 @@ func (s *Server) handleCopilotAuthStatus(w http.ResponseWriter, r *http.Request)
 	s.copilotAuthFlow.mu.Unlock()
 
 	loggedIn := false
-	if tok, err := keystore.ReadString(context.Background(), copilotUserTokenPath); err == nil && tok != "" {
+	if data, err := os.ReadFile(copilotUserTokenPath); err == nil && strings.TrimSpace(string(data)) != "" {
 		loggedIn = true
 	} else if os.Getenv("COPILOT_GITHUB_TOKEN") != "" {
 		loggedIn = true
@@ -117,12 +99,6 @@ func (s *Server) handleCopilotAuthStatus(w http.ResponseWriter, r *http.Request)
 		"logged_in": loggedIn,
 		"pending":   polling,
 		"error":     lastError,
-		// seat is the verdict from the last verification (#7309). logged_in
-		// means only "a token is stored" — it is NOT evidence the account can
-		// run inference, which is precisely how the #7302 failures stayed
-		// invisible. Read from cache; the login path and the verify endpoint
-		// are what refresh it.
-		"seat": s.copilotSeatStatus(false),
 	})
 }
 
@@ -300,24 +276,7 @@ func (s *Server) pollCopilotToken(ctx context.Context, deviceCode string, interv
 				return
 			}
 			setDone("")
-			// Verify before the dialog reports success. A saved token is not
-			// an entitlement (#7309): activation can fail server-side, or org
-			// policy can refuse the integration, and both leave a token behind
-			// that looks like a working login until every agent goes quiet.
-			seat := s.copilotSeatStatus(true)
-			switch seat.State {
-			case copilotSeatActive:
-				s.deps.Logger.Info("Copilot CLI authenticated via device flow",
-					"seat", seat.State, "credential", seat.Credential)
-			case copilotSeatUnknown:
-				s.deps.Logger.Info("Copilot CLI authenticated via device flow", "seat", seat.State)
-			default:
-				// Warn, not Info: the login "succeeded" but this backend
-				// cannot serve inference, and this line is what an operator
-				// greps when the fleet goes quiet.
-				s.deps.Logger.Warn("Copilot CLI authenticated via device flow but seat verification failed",
-					"seat", seat.State, "credential", seat.Credential, "detail", seat.Detail)
-			}
+			s.deps.Logger.Info("Copilot CLI authenticated via device flow")
 			return
 		case "authorization_pending":
 			continue
@@ -337,20 +296,17 @@ func (s *Server) pollCopilotToken(ctx context.Context, deviceCode string, interv
 	setDone("device code expired — click Login again")
 }
 
-// saveCopilotToken persists the token and makes it the active shared CLI
-// identity. Updating both stores here prevents the periodic reconciler from
-// reversing a fresh dashboard login with an older CLI account.
+// saveCopilotToken persists the token and hands it to the agent manager.
 func (s *Server) saveCopilotToken(token string) error {
-	// The same sealed, atomic write the agent manager's promote path uses
-	// (copilottoken.WriteDurableToken, hive#18214), so both writers of the
-	// durable file agree on its shape.
-	if err := keystore.WriteFile(context.Background(), copilotUserTokenPath, []byte(token)); err != nil {
+	tmpPath := copilotUserTokenPath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(token), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, copilotUserTokenPath); err != nil {
 		return err
 	}
 	if s.deps != nil && s.deps.AgentMgr != nil {
-		if err := activateCopilotToken(s.deps.AgentMgr, token); err != nil {
-			return err
-		}
+		s.deps.AgentMgr.SetCopilotToken(token)
 	}
 	return nil
 }

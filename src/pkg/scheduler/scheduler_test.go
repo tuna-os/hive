@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -198,7 +197,7 @@ func TestScannerMessage_IssueCount(t *testing.T) {
 		makeIssue("org/a", 2, "Issue two", "scanner", 20, nil, false),
 	}
 	msg := s.buildScannerMessage(issues, emptyActionable())
-	if !strings.Contains(msg, "ACTIONABLE ISSUES (2, human/priority first)") {
+	if !strings.Contains(msg, "ACTIONABLE ISSUES (2, oldest first)") {
 		t.Errorf("expected issue count 2, message:\n%s", msg)
 	}
 }
@@ -468,8 +467,8 @@ func TestScannerMessage_EmptyLabels(t *testing.T) {
 func TestScannerMessage_TierFirstCharUsed(t *testing.T) {
 	s := newScheduler()
 	cases := []struct {
-		tier     string
-		wantChar string
+		tier      string
+		wantChar  string
 	}{
 		{"Simple", "S"},
 		{"Medium", "M"},
@@ -613,17 +612,6 @@ func TestSupervisorMessage_SweepInstructions(t *testing.T) {
 	msg := s.buildSupervisorMessage(emptyActionable())
 	if !strings.Contains(msg, "MONITORING PASS") {
 		t.Errorf("missing monitoring pass header")
-	}
-}
-
-// The fallback supervisor message must not send the supervisor to look at
-// other agents' tmux panes: it never types into or inspects another agent's
-// session (hivecommons/hive#19945).
-func TestSupervisorMessage_NoTmuxInstruction(t *testing.T) {
-	s := newScheduler()
-	msg := s.buildSupervisorMessage(emptyActionable())
-	if strings.Contains(strings.ToLower(msg), "tmux") {
-		t.Errorf("supervisor message still mentions tmux:\n%s", msg)
 	}
 }
 
@@ -800,32 +788,6 @@ func TestFilterByLane_AllMatchingLane(t *testing.T) {
 	}
 }
 
-func TestSchedulerLaneDepthsTrackLastActionable(t *testing.T) {
-	cfg := &config.Config{AgentRuntimeConfig: config.AgentRuntimeConfig{
-		Agents: map[string]config.AgentConfig{
-			"scanner": {},
-			"quality": {},
-		},
-	}}
-	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	s.SetLastActionable(&github.ActionableResult{Issues: github.IssueResult{Items: []github.Issue{
-		{Number: 1, Lane: "quality"},
-		{Number: 2, Lane: ""},
-		{Number: 3, Lane: "scanner"},
-	}}})
-	depths := s.GetLaneDepths()
-	if depths["scanner"] != 3 {
-		t.Fatalf("scanner depth = %d, want all 3 issues", depths["scanner"])
-	}
-	if depths["quality"] != 2 {
-		t.Fatalf("quality depth = %d, want quality plus unrouted issue", depths["quality"])
-	}
-	depths["quality"] = 99
-	if got := s.GetLaneDepths()["quality"]; got != 2 {
-		t.Fatalf("GetLaneDepths returned mutable state, got %d", got)
-	}
-}
-
 // ---------------------------------------------------------------------------
 // Empty inputs (no issues, no PRs, no agents due)
 // ---------------------------------------------------------------------------
@@ -850,7 +812,7 @@ func TestScannerMessage_NoPRs(t *testing.T) {
 func TestScannerMessage_NoIssues(t *testing.T) {
 	s := newScheduler()
 	msg := s.buildScannerMessage(nil, emptyActionable())
-	if !strings.Contains(msg, "ACTIONABLE ISSUES (0, human/priority first)") {
+	if !strings.Contains(msg, "ACTIONABLE ISSUES (0, oldest first)") {
 		t.Errorf("expected ACTIONABLE ISSUES (0, ...) line, message:\n%s", msg)
 	}
 }
@@ -936,17 +898,12 @@ func TestBuildKickMessages_ReviewerHasAuthorizedRepos(t *testing.T) {
 	}
 }
 
-// The supervisor has no GitHub access, so the AUTHORIZED REPOS block (clone,
-// implement as the issue scopes it) is never rendered for it, even when an
-// older hive.yaml still says include_repos: true (hivecommons/hive#20038).
-func TestBuildKickMessages_SupervisorHasNoAuthorizedRepos(t *testing.T) {
+func TestBuildKickMessages_SupervisorHasAuthorizedRepos(t *testing.T) {
 	s := newScheduler()
-	yes := true
-	s.cfg.Agents = map[string]config.AgentConfig{"supervisor": {Mode: "ADVISORY", IncludeRepos: &yes}}
 	messages := s.BuildKickMessages(emptyActionable(), []string{"supervisor"})
 	msg := messages[0].Message
-	if strings.Contains(msg, "AUTHORIZED REPOS") {
-		t.Errorf("supervisor kick must not carry AUTHORIZED REPOS:\n%s", msg)
+	if !strings.Contains(msg, "AUTHORIZED REPOS") {
+		t.Error("supervisor kick missing AUTHORIZED REPOS section")
 	}
 }
 
@@ -1059,7 +1016,7 @@ func TestPrimeKnowledge_NilPrimer(t *testing.T) {
 	issues := []github.Issue{
 		makeIssue("org/repo", 1, "test", "", 5, []string{"react"}, false),
 	}
-	result := s.primeKnowledge("", issues)
+	result := s.primeKnowledge(issues)
 	if result != "" {
 		t.Errorf("expected empty result with nil primer, got: %s", result)
 	}
@@ -1067,7 +1024,7 @@ func TestPrimeKnowledge_NilPrimer(t *testing.T) {
 
 func TestPrimeKnowledge_EmptyIssues(t *testing.T) {
 	s := newScheduler()
-	result := s.primeKnowledge("", nil)
+	result := s.primeKnowledge(nil)
 	if result != "" {
 		t.Errorf("expected empty result with nil issues, got: %s", result)
 	}
@@ -1133,7 +1090,7 @@ func TestPrimeKnowledge_WithMockWiki(t *testing.T) {
 		makeIssue("org/repo", 1, "Fix hook crash", "", 5, []string{"typescript", "hooks"}, false),
 	}
 
-	result := s.primeKnowledge("", issues)
+	result := s.primeKnowledge(issues)
 	if result == "" {
 		t.Fatal("expected non-empty knowledge section")
 	}
@@ -1150,22 +1107,22 @@ func TestScannerMessage_IncludesKnowledgeWhenPrimerSet(t *testing.T) {
 		resp := struct {
 			Total   int `json:"total"`
 			Results []struct {
-				Slug       string  `json:"slug"`
-				Title      string  `json:"title"`
-				Score      float64 `json:"score"`
-				Type       string  `json:"type"`
-				Confidence float64 `json:"confidence"`
-				Snippet    string  `json:"snippet"`
+				Slug       string   `json:"slug"`
+				Title      string   `json:"title"`
+				Score      float64  `json:"score"`
+				Type       string   `json:"type"`
+				Confidence float64  `json:"confidence"`
+				Snippet    string   `json:"snippet"`
 			} `json:"results"`
 		}{
 			Total: 1,
 			Results: []struct {
-				Slug       string  `json:"slug"`
-				Title      string  `json:"title"`
-				Score      float64 `json:"score"`
-				Type       string  `json:"type"`
-				Confidence float64 `json:"confidence"`
-				Snippet    string  `json:"snippet"`
+				Slug       string   `json:"slug"`
+				Title      string   `json:"title"`
+				Score      float64  `json:"score"`
+				Type       string   `json:"type"`
+				Confidence float64  `json:"confidence"`
+				Snippet    string   `json:"snippet"`
 			}{
 				{Slug: "test-fact", Title: "Test fact", Type: "pattern", Confidence: 0.9, Snippet: "Use test factories"},
 			},

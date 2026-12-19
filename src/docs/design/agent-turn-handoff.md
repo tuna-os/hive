@@ -21,25 +21,13 @@ than as a stale paragraph nobody re-reads.
 
 ## Summary of findings
 
-1. **Hive has already built handoff's two hard mechanisms — twice — and one is
-   now wired.** `pkg/convergence/mutation` (accepted on #4255) implements a
+1. **Hive has already built handoff's two hard mechanisms — twice — and wired
+   neither.** `pkg/convergence/mutation` (accepted on #4255) implements a
    durable, epoch-fenced claim ledger *and* an idempotent operation journal.
    `pkg/turn` (step 2 of this RFC, #4933) implements a second operation journal
-   with its own idempotency-key derivation. #6056 wires the mutation vertical
-   through `cmd/hive/mutationwire.go` and the `pkg/effects` seam around PR
-   create, issue create/comment, merge, label, review, and sandbox branch-push
-   effects. Step 3's most consequential finding is no longer complete
-   reachability absence; it is the remaining duplication between a live
-   mutation boundary and the still-independent turn journal.
-
-   Runtime mode semantics are the shared #4246/#4263 convergence semantics:
-   `off` installs a nil/no-op boundary and preserves legacy behavior; `shadow`
-   acquires and journals mutation attempts but logs overlap/epoch conflicts as
-   "would have denied" without blocking the external effect; `enforce` requires
-   the durable claim acquisition to succeed and returns a typed denied error
-   before the PR/issue/comment/merge/label/review/push effect when the
-   (repo, kind, target) claim overlaps an active writer. The ledger and journal
-   live under the spoke data directory at `/data/convergence/mutation/`.
+   with its own idempotency-key derivation. **Nothing in the repository imports
+   either package.** Step 3's most consequential finding is not a missing
+   mechanism; it is duplication between two unwired prototypes.
 2. **No existing store has all three properties handoff needs.** Atomic
    compare-and-set on claim, cross-process serialization, and a
    corruption-resistant persist are spread across three implementations, each
@@ -78,8 +66,8 @@ than as a stale paragraph nobody re-reads.
   `logscrub` on the way out. This closes residual item 3 from the stage-2 report
   on the issue, which listed atomic persistence as assumed rather than done.
 - **The motivating problem now has an instrument.** `TurnLoss`
-  (`src/crux/agent/turn_loss.go:96`), recorded by `noteTurnInterruptedLocked`
-  (`:117`) through the single teardown funnel `tearDownTurnLocked` (`:185`).
+  (`src/pkg/agent/turn_loss.go:96`), recorded by `noteTurnInterruptedLocked`
+  (`:117`) through the single teardown funnel `tearDownTurnLocked` (`:178`).
 
 What steps 1 and 2 explicitly did **not** settle is concurrency: the stage-2
 report's residual item 5 says the journal makes re-entry safe, not concurrency
@@ -94,12 +82,12 @@ This is the finding that should shape step 4, so it comes before the answers.
 
 ### 2.1 `pkg/convergence/mutation` — the fenced lease, already built
 
-`Ledger` (`src/pkg/convergence/mutation/ledger.go:82`) is a durable claim ledger
+`Ledger` (`src/pkg/convergence/mutation/ledger.go:81`) is a durable claim ledger
 whose every transition is a compare-and-set on `{key, expected epoch, expected
-state}`. `Acquire` (`:167`) grants at `prev+1` and persists before returning, so
+state}`. `Acquire` (`:166`) grants at `prev+1` and persists before returning, so
 an epoch is never handed out that a restart could forget. `ValidateEpoch`
-(`:258`) is the fence, checked at the mutation boundary. Expiry reconciles an
-`ActiveMutation` entry to `Waiting` rather than `Released` (`:135`), so a crashed
+(`:257`) is the fence, checked at the mutation boundary. Expiry reconciles an
+`ActiveMutation` entry to `Waiting` rather than `Released` (`:134`), so a crashed
 holder is fenced without its ownership being silently discarded.
 
 Alongside it, `Journal` (`journal.go:166`) records each logical operation with an
@@ -131,14 +119,14 @@ prototypes.
 
 | | atomic CAS on claim | cross-process serialization | corruption-resistant persist |
 |---|---|---|---|
-| `beads.Store` | **no** — `Claim` (`beads.go:443`) sets `in_progress` unconditionally through `Update` (`:421`) | **yes** — `lockAndRefresh` takes an exclusive `flock` and re-reads (`xproc_lock.go:32`) | **yes** — unique temp name per writer (`beads.go:828`), fixed in #4742 |
-| `mutation.Ledger` | **yes** — every transition is a CAS (`ledger.go:221`) with a monotonic epoch | **no** — serialized by an in-process `sync.Mutex` only (`ledger.go:82`) | **no** — fixed `path + ".tmp"`, no fsync (`ledger.go:286`) |
+| `beads.Store` | **no** — `Claim` (`beads.go:441`) sets `in_progress` unconditionally through `Update` (`:419`) | **yes** — `lockAndRefresh` takes an exclusive `flock` and re-reads (`xproc_lock.go:32`) | **yes** — unique temp name per writer (`beads.go:773`), fixed in #4742 |
+| `mutation.Ledger` | **yes** — every transition is a CAS (`ledger.go:220`) with a monotonic epoch | **no** — serialized by an in-process `sync.Mutex` only (`ledger.go:81`) | **no** — fixed `path + ".tmp"`, no fsync (`ledger.go:285`) |
 | `turn.FileStore` | **no** — `SessionEnvelope` carries no owner, epoch or lease at all | **no** | **yes** — `CreateTemp` + `Sync` + rename + dir fsync (`store.go:17`) |
 
 Each implementation holds two of the three properties, and a different two. The
 `mutation.Ledger` persist gap is the *same* fixed-temp-name pattern that #4742
 removed from beads — the beads code carries the explanatory comment
-(`beads.go:844-849`) and the ledger, written later and independently, does not.
+(`beads.go:789-794`) and the ledger, written later and independently, does not.
 
 **Pinned by test.** `TestTwoOpenLedgersBothAcquireTheSameClaim` and
 `TestReopeningAfterAConcurrentAcquireSeesOnlyTheLastWriter`
@@ -169,17 +157,17 @@ blocking.
 The issue's hard problem 2 is explicit: cross-process handoff "must go through
 the existing atomic offer→claim path". The path exists. The atomicity does not:
 
-- `Store.Claim` (`beads.go:443`) sets `StatusInProgress` unconditionally via
-  `Update` (`:421`). The cross-process `flock` (`xproc_lock.go:32`) serializes
+- `Store.Claim` (`beads.go:441`) sets `StatusInProgress` unconditionally via
+  `Update` (`:419`). The cross-process `flock` (`xproc_lock.go:32`) serializes
   the two *writes*; nothing compares against the prior status, so the second
-  caller is told it succeeded. `bd update --claim` (`src/cmd/bd/main.go:169`)
+  caller is told it succeeded. `bd update --claim` (`src/cmd/bd/main.go:243`)
   prints "Claimed" either way.
-- A claim records **no claimant**. `Bead.Actor` (`beads.go:113`) is set at
+- A claim records **no claimant**. `Bead.Actor` (`beads.go:111`) is set at
   `Create` and means *addressee*, not *holder*, and `Claim` never touches it. So
   re-entry cannot distinguish "I already hold this, resume it" from "somebody
   else holds this, leave it alone" — the one distinction a lease exists to make.
-- `Ready` (`beads.go:580`) is a pure read with no reservation, consumed only by
-  `bd ready` (`src/cmd/bd/main.go:243`). Offer→claim is therefore a
+- `Ready` (`beads.go:578`) is a pure read with no reservation, consumed only by
+  `bd ready` (`src/cmd/bd/main.go:169`). Offer→claim is therefore a
   read-then-write across two separate short-lived CLI processes.
 
 **Pinned by test.** `TestClaimDoesNotRejectAnAlreadyClaimedBead`,
@@ -206,10 +194,7 @@ two unwired journals. The next thing built here should reduce that number.
    journal answer the same question with the same rule. Converging them — most
    plausibly by having `turn` depend on `mutation` rather than the reverse,
    since `mutation` already carries the epoch — is the cheapest possible step
-   and removes a whole class of future divergence. Phase 1 is done for identity
-   derivation: `turn.DeriveIdempotencyKey` is now a deprecated wrapper around
-   `mutation.DeriveLogicalID`, so new operation-key changes have one canonical
-   helper while the unwired `SessionEnvelope` compatibility shape still exists.
+   and removes a whole class of future divergence.
 2. **Give the chosen ledger cross-process serialization**, using the pattern
    beads already proved: `flock` plus re-read-under-lock (`xproc_lock.go:32`),
    plus the unique-temp-name persist beads adopted in #4742.
@@ -235,8 +220,8 @@ version field that makes the format evolvable.
 | field | why |
 |---|---|
 | `Owner` | who holds this envelope now. `TaskRef` names the work, not the holder; §3.2 shows the bead cannot supply it. |
-| `Epoch` | the fencing token. Must be minted by the ledger, not by the envelope, so it is monotonic across processes. `mutation.Entry.Epoch` (`ledger.go:59`) is that value. |
-| `LeaseExpiry` | so a crashed holder's work becomes adoptable without a human. `mutation.Ledger` already reconciles expiry to `Waiting` (`ledger.go:135`). |
+| `Epoch` | the fencing token. Must be minted by the ledger, not by the envelope, so it is monotonic across processes. `mutation.Entry.Epoch` (`ledger.go:58`) is that value. |
+| `LeaseExpiry` | so a crashed holder's work becomes adoptable without a human. `mutation.Ledger` already reconciles expiry to `Waiting` (`ledger.go:134`). |
 
 And one behaviour change: `Persist` must become a **compare-and-set on
 `Epoch`**, refusing a write from a holder the ledger has already fenced.
@@ -285,7 +270,7 @@ the whole decision reduces to: **does resuming mid-turn context save enough to
 justify hive owning the conversation?**
 
 **And the instrument cannot answer it yet.** `TurnLoss`
-(`src/crux/agent/turn_loss.go:96`) is honest about what it measures: `UpperBound`
+(`src/pkg/agent/turn_loss.go:96`) is honest about what it measures: `UpperBound`
 is explicitly the most a restart *could* have cost, `Producing` is the
 threshold-free count of interruptions that certainly hit a working agent. Both
 are collected on the **tmux path** — the path where, by §4, hive cannot own the

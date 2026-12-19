@@ -4,22 +4,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/crux/cruxtest"
-
-	"github.com/hivecommons/crux"
+	"github.com/hivecommons/hive/pkg/agent"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/governor"
-	spoke "github.com/hivecommons/hive/pkg/hub/spoke"
 )
 
 // activityTestConfig builds the minimal config agentActivityFor needs: one
 // enabled scanner agent scheduled on a kicking cadence in the "busy" mode.
 func activityTestConfig() *config.Config {
 	return &config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scanner": {Backend: "claude", Enabled: true},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scanner": {Backend: "claude", Enabled: true},
 		},
 		Governor: config.GovernorConfig{
 			Modes: map[string]config.ModeConfig{
@@ -34,10 +29,10 @@ func activityTestConfig() *config.Config {
 // quiesce into a multi-day incident investigation.
 func TestAgentActivityForRidesPauseProvenance(t *testing.T) {
 	cfg := activityTestConfig()
-	mgr := cruxtest.NewRuntime(cfg.Agents, restoreTestLogger(), crux.ProjectContext{})
+	mgr := agent.NewManager(cfg.Agents, restoreTestLogger(), agent.ProjectContext{})
 	pausedAt := time.Date(2026, 8, 20, 9, 0, 0, 0, time.UTC)
 	lastPane := time.Date(2026, 8, 20, 8, 55, 0, 0, time.UTC)
-	proc := &crux.Process{
+	proc := &agent.AgentProcess{
 		Paused:         true,
 		PausedTrigger:  "dashboard-api",
 		PausedReason:   "manual pause",
@@ -48,7 +43,7 @@ func TestAgentActivityForRidesPauseProvenance(t *testing.T) {
 		LastPaneChange: lastPane,
 	}
 
-	act := spoke.AgentActivityFor(mgr, cfg, governor.State{}, "busy", "scanner", proc, nil)
+	act := agentActivityFor(mgr, cfg, governor.State{}, "busy", "scanner", proc, nil)
 
 	if !act.Paused || act.PausedTrigger != "dashboard-api" || act.PausedReason != "manual pause" ||
 		act.PausedBy != "owner" || !act.PausedAt.Equal(pausedAt) {
@@ -77,10 +72,10 @@ func TestAgentActivityForRidesPauseProvenance(t *testing.T) {
 // would make every idle on-demand agent read as divergent fleet-side.
 func TestAgentActivityForExpectedActiveHonorsOnDemandPack(t *testing.T) {
 	cfg := activityTestConfig()
-	mgr := cruxtest.NewRuntime(cfg.Agents, restoreTestLogger(), crux.ProjectContext{})
-	proc := &crux.Process{}
+	mgr := agent.NewManager(cfg.Agents, restoreTestLogger(), agent.ProjectContext{})
+	proc := &agent.AgentProcess{}
 
-	scheduled := spoke.AgentActivityFor(mgr, cfg, governor.State{}, "busy", "scanner", proc, nil)
+	scheduled := agentActivityFor(mgr, cfg, governor.State{}, "busy", "scanner", proc, nil)
 	if !scheduled.ExpectedActive {
 		t.Error("cadence-scheduled agent in the current mode should report ExpectedActive")
 	}
@@ -88,13 +83,13 @@ func TestAgentActivityForExpectedActiveHonorsOnDemandPack(t *testing.T) {
 		t.Error("enabled agent should report Enabled")
 	}
 
-	packOnDemand := spoke.AgentActivityFor(mgr, cfg, governor.State{}, "busy", "scanner", proc,
+	packOnDemand := agentActivityFor(mgr, cfg, governor.State{}, "busy", "scanner", proc,
 		map[string]bool{"scanner": true})
 	if packOnDemand.ExpectedActive {
 		t.Error("pack-on-demand agent must never report ExpectedActive")
 	}
 
-	otherMode := spoke.AgentActivityFor(mgr, cfg, governor.State{}, "idle", "scanner", proc, nil)
+	otherMode := agentActivityFor(mgr, cfg, governor.State{}, "idle", "scanner", proc, nil)
 	if otherMode.ExpectedActive {
 		t.Error("agent with no cadence in the current mode must not report ExpectedActive")
 	}
@@ -104,8 +99,8 @@ func TestAgentActivityForExpectedActiveHonorsOnDemandPack(t *testing.T) {
 // panicking or guessing — the hub reads all-false as UNKNOWN, never as a
 // divergence verdict.
 func TestAgentActivityForNilConfig(t *testing.T) {
-	mgr := cruxtest.NewRuntime(map[string]config.AgentConfig{}, restoreTestLogger(), crux.ProjectContext{})
-	act := spoke.AgentActivityFor(mgr, nil, governor.State{}, "busy", "scanner", &crux.Process{}, nil)
+	mgr := agent.NewManager(map[string]config.AgentConfig{}, restoreTestLogger(), agent.ProjectContext{})
+	act := agentActivityFor(mgr, nil, governor.State{}, "busy", "scanner", &agent.AgentProcess{}, nil)
 	if act.ExpectedActive || act.Enabled {
 		t.Errorf("nil config: ExpectedActive=%v Enabled=%v, want both false", act.ExpectedActive, act.Enabled)
 	}
@@ -116,8 +111,8 @@ func TestAgentActivityForNilConfig(t *testing.T) {
 // capabilities for an unknown agent would fabricate a divergence signal.
 func TestAgentActivityForUnknownAgentCapabilitiesStayFalse(t *testing.T) {
 	cfg := activityTestConfig()
-	mgr := cruxtest.NewRuntime(cfg.Agents, restoreTestLogger(), crux.ProjectContext{})
-	act := spoke.AgentActivityFor(mgr, cfg, governor.State{}, "busy", "ghost", &crux.Process{}, nil)
+	mgr := agent.NewManager(cfg.Agents, restoreTestLogger(), agent.ProjectContext{})
+	act := agentActivityFor(mgr, cfg, governor.State{}, "busy", "ghost", &agent.AgentProcess{}, nil)
 	if act.CanOpenIssue || act.CanOpenPR || act.CanMerge {
 		t.Errorf("unknown agent capabilities = (%v, %v, %v), want all false (UNKNOWN)",
 			act.CanOpenIssue, act.CanOpenPR, act.CanMerge)

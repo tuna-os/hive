@@ -57,7 +57,6 @@ func pageJSON(hasNext bool, cursor string, items ...string) string {
 
 func stubServer(t *testing.T, pages []string) *httptest.Server {
 	t.Helper()
-	ResetGitHubProjectsCacheForTest()
 	call := 0
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/graphql" {
@@ -167,12 +166,6 @@ func TestGitHubProjectsStateFiltering(t *testing.T) {
 			itemJSON("ISSUE", 1, "Keep", "Todo", "", "my-org/repo"),
 			itemJSON("ISSUE", 2, "Skip", "Done", "", "my-org/repo"),
 			itemJSON("ISSUE", 3, "Also keep", "Todo", "", "my-org/repo"),
-			`{
-				"id": "item-4",
-				"type": "ISSUE",
-				"fieldValues": {"nodes": [{"name": "Todo", "field": {"name": "Status"}}]},
-				"content": {"number": 4, "title": "Closed", "state": "CLOSED", "repository": {"nameWithOwner": "my-org/repo"}}
-			}`,
 		),
 	})
 	defer srv.Close()

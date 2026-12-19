@@ -108,17 +108,6 @@ function modelTier(model) {
 }
 
 const PORT = process.env.HIVE_DASHBOARD_PORT || ((projectConfig.dashboard || {}).port) || 3001;
-// SECURITY: this legacy server has NO authentication on its control endpoints
-// (/api/kick, /api/switch, /api/model, config writes via sudo), so it must not
-// listen beyond loopback by default — the same posture as ttyd
-// (systemd/ttyd-hive.service, TTYD_BIND=127.0.0.1 in src/deploy/entrypoint.sh).
-// Operators fronting it with an authenticated proxy may set
-// HIVE_DASHBOARD_BIND=0.0.0.0 explicitly.
-const BIND_HOST = process.env.HIVE_DASHBOARD_BIND || ((projectConfig.dashboard || {}).bind) || '127.0.0.1';
-const LEGACY_DASHBOARD_AUTH_TOKEN = process.env.HIVE_DASHBOARD_TOKEN
-  || ((projectConfig.dashboard || {}).auth_token)
-  || ((runtimeConfig.dashboard || {}).auth_token)
-  || '';
 const REFRESH_MS = 5000;
 const METRICS_DIR = '/var/run/hive-metrics';
 const HISTORY_DIR = path.join(METRICS_DIR, 'history');
@@ -802,7 +791,6 @@ app.get('/api/events', (req, res) => {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
     'Connection': 'keep-alive',
-    'X-Accel-Buffering': 'no',
   });
 
   const send = () => {
@@ -992,7 +980,7 @@ const GOVERNOR_CADENCE_DIR = '/var/run/kick-governor';
 // 0 means off in that mode (governor rule — agent doesn't run).
 const CADENCE_MATRIX = {
   scanner:    { surge: 900, busy: 900,  quiet: 900,  idle: 900  },
-  'ci-maintainer':   { surge: 0,   busy: 3600, quiet: 2700, idle: 900  },
+  ci-maintainer:   { surge: 0,   busy: 3600, quiet: 2700, idle: 900  },
   architect:  { surge: 0,   busy: 0,    quiet: 0,    idle: 7200 },
   outreach:   { surge: 0,   busy: 0,    quiet: 0,    idle: 7200 },
   supervisor: { surge: 300, busy: 600,  quiet: 900,  idle: 1800 },
@@ -1343,32 +1331,6 @@ function shellQuote(s) {
   return "'" + s.replace(/'/g, "'\\''" ) + "'";
 }
 
-function secureCompare(a, b) {
-  const left = Buffer.from(String(a || ''));
-  const right = Buffer.from(String(b || ''));
-  return left.length > 0 && left.length === right.length && crypto.timingSafeEqual(left, right);
-}
-
-function bearerMatchesToken(headerValue, token) {
-  const value = String(headerValue || '').trim();
-  return secureCompare(value, `Bearer ${token}`) || secureCompare(value, token);
-}
-
-function requireLegacyOwnerRole(req, res) {
-  const token = String(LEGACY_DASHBOARD_AUTH_TOKEN || '').trim();
-  const role = String(req.get('X-Hive-Role') || '').trim().toLowerCase();
-  const proxyProof = req.get('X-Hive-Proxy-Auth');
-  const internal = req.get('X-Hive-Internal');
-  const bearer = req.get('Authorization');
-
-  if (token && (bearerMatchesToken(bearer, token) || secureCompare(internal, token) || (role === 'owner' && secureCompare(proxyProof, token)))) {
-    return true;
-  }
-
-  res.status(403).json({ error: 'owner access required' });
-  return false;
-}
-
 function parseEnvFile(filePath) {
   if (!fs.existsSync(filePath)) return {};
   const content = fs.readFileSync(filePath, 'utf8');
@@ -1447,7 +1409,7 @@ function getDefaultStats(agentName) {
       { key: 'openPrs', label: 'Open PRs', source: 'status', field: 'openPrCount', style: 'spark', trendField: 'openPrs' },
       { key: 'mergeable', label: 'Mergeable', source: 'status', field: 'mergeableCount', style: 'spark', trendField: 'mergeable' },
     ],
-    'ci-maintainer': [
+    ci-maintainer: [
       { key: 'coverage', label: 'Coverage', source: 'agentMetrics', field: 'coverage', style: 'pct-bar', target: 91 },
       { key: 'brew', label: 'Brew', source: 'health', field: 'brew', style: 'dot' },
       { key: 'helm', label: 'Helm', source: 'health', field: 'helm', style: 'dot' },
@@ -2243,7 +2205,7 @@ app.post('/api/chat', async (req, res) => {
       return res.json(rawResponse);
     }
 
-    let prompt = 'You are a concise assistant for the Hive dashboard. Answer in 2-4 sentences. Be specific with numbers, names, and URLs when available.';
+    let prompt = 'You are a concise assistant for the KubeStellar Hive dashboard. Answer in 2-4 sentences. Be specific with numbers, names, and URLs when available.';
     if (hasHistory) prompt += `\n\nConversation so far:\n${historyText}`;
     if (hasContext) prompt += `\n\nSearch results:\n${context}`;
     prompt += `\n\nUser: ${query}`;
@@ -2275,7 +2237,7 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-// ── Nous (Experiment Lab) API endpoints ──────────────────────────────────────
+// ── Nous (Strategy Lab) API endpoints ──────────────────────────────────────
 const NOUS_CAMPAIGN_PATH = process.env.NOUS_CAMPAIGN_PATH || '/etc/hive/nous-campaign.yaml';
 const NOUS_OVERLAY_PATH = '/etc/hive/governor-experiment.env';
 const NOUS_STATE_DIR = '/var/run/nous';
@@ -2412,8 +2374,7 @@ app.get('/api/nous/principles', (_req, res) => {
 });
 
 // POST /api/nous/approve — approve pending experiment (suggest mode only)
-app.post('/api/nous/approve', (req, res) => {
-  if (!requireLegacyOwnerRole(req, res)) return;
+app.post('/api/nous/approve', (_req, res) => {
   const campaign = readNousCampaign();
   const mode = (campaign.campaign && campaign.campaign.mode) || 'observe';
   if (mode !== 'suggest') {
@@ -2453,8 +2414,7 @@ app.post('/api/nous/approve', (req, res) => {
 });
 
 // POST /api/nous/abort — emergency stop
-app.post('/api/nous/abort', (req, res) => {
-  if (!requireLegacyOwnerRole(req, res)) return;
+app.post('/api/nous/abort', (_req, res) => {
   try {
     let experimentId = 'unknown';
     if (fs.existsSync(NOUS_OVERLAY_PATH)) {
@@ -2478,7 +2438,6 @@ app.post('/api/nous/abort', (req, res) => {
 
 // PUT /api/nous/mode — change campaign mode
 app.put('/api/nous/mode', (req, res) => {
-  if (!requireLegacyOwnerRole(req, res)) return;
   const { mode, force } = req.body;
   const VALID_MODES = ['observe', 'suggest', 'evolve'];
   if (!VALID_MODES.includes(mode)) {
@@ -2518,7 +2477,6 @@ app.put('/api/nous/mode', (req, res) => {
 // PUT /api/nous/scope — change experiment scope (governor | repo | both)
 const VALID_SCOPES = ['governor', 'repo', 'both'];
 app.put('/api/nous/scope', (req, res) => {
-  if (!requireLegacyOwnerRole(req, res)) return;
   const { scope } = req.body;
   if (!VALID_SCOPES.includes(scope)) {
     return res.status(400).json({ error: `Invalid scope: ${scope}. Must be one of: ${VALID_SCOPES.join(', ')}` });
@@ -2560,7 +2518,6 @@ app.get('/api/nous/phase', (_req, res) => {
 let _pendingGateDecision = null;
 let _gateResponseResolve = null;
 app.put('/api/nous/gate-decision', (req, res) => {
-  if (!requireLegacyOwnerRole(req, res)) return;
   _pendingGateDecision = {
     ...req.body,
     received_at: new Date().toISOString(),
@@ -2578,7 +2535,6 @@ app.get('/api/nous/gate-pending', (_req, res) => {
 
 // POST /api/nous/gate-respond — operator approves/rejects gate decision
 app.post('/api/nous/gate-respond', (req, res) => {
-  if (!requireLegacyOwnerRole(req, res)) return;
   const { decision } = req.body;
   if (!['approve', 'reject', 'abort'].includes(decision)) {
     return res.status(400).json({ error: 'decision must be approve, reject, or abort' });
@@ -2746,23 +2702,13 @@ function selectAdvisorTask(profile) {
 }
 
 // REST API for contributor management
-
-// SECURITY (#8165): stored profiles carry registration_token_plain (the live
-// credential the relay authenticates with). These GET endpoints are
-// unauthenticated, so the plaintext token must never leave the process —
-// mirror the Go dashboard, which blanks TokenPlain before every response.
-function publicContributorView(profile) {
-  const { registration_token_plain, ...rest } = profile;
-  return rest;
-}
-
 app.get('/api/contributors', (_req, res) => {
   const profiles = listContributors();
   const active = [];
   for (const [id, conn] of contributorConnections) {
     active.push(id);
   }
-  res.json({ contributors: profiles.map(p => ({ ...publicContributorView(p), active: active.includes(p.contributor_id) })) });
+  res.json({ contributors: profiles.map(p => ({ ...p, active: active.includes(p.contributor_id) })) });
 });
 
 app.get('/api/contributors/:id', (req, res) => {
@@ -2770,11 +2716,10 @@ app.get('/api/contributors/:id', (req, res) => {
   const profile = profiles.find(p => p.contributor_id === req.params.id || p.github_username === req.params.id);
   if (!profile) return res.status(404).json({ error: 'Contributor not found' });
   const conn = contributorConnections.get(profile.contributor_id);
-  res.json({ ...publicContributorView(profile), active: !!conn, currentTask: conn ? conn.currentTask : null, lastTmuxOutput: conn ? conn.lastTmuxOutput : [] });
+  res.json({ ...profile, active: !!conn, currentTask: conn ? conn.currentTask : null, lastTmuxOutput: conn ? conn.lastTmuxOutput : [] });
 });
 
 app.put('/api/contributors/:id/trust', (req, res) => {
-  if (!requireLegacyOwnerRole(req, res)) return; // #8165 — parity with Go requireContributorWrite
   const profiles = listContributors();
   const profile = profiles.find(p => p.contributor_id === req.params.id || p.github_username === req.params.id);
   if (!profile) return res.status(404).json({ error: 'Contributor not found' });
@@ -2787,7 +2732,6 @@ app.put('/api/contributors/:id/trust', (req, res) => {
 });
 
 app.post('/api/contributors/:id/revoke', (req, res) => {
-  if (!requireLegacyOwnerRole(req, res)) return; // #8165 — parity with Go requireContributorWrite
   const profiles = listContributors();
   const profile = profiles.find(p => p.contributor_id === req.params.id || p.github_username === req.params.id);
   if (!profile) return res.status(404).json({ error: 'Contributor not found' });
@@ -2909,10 +2853,10 @@ app.get('/contribute/register', (_req, res) => {
       <h2>Hive Contributor Registration</h2>
       <p>GitHub OAuth is not configured on this hub.</p>
       <p>Use the API endpoint instead:</p>
-      <pre style="background:#161b22;padding:16px;border-radius:8px">curl -X POST ${esc(`${_req.protocol}://${_req.get('host')}`)}/api/contribute/register \\
+      <pre style="background:#161b22;padding:16px;border-radius:8px">curl -X POST ${_req.protocol}://${_req.get('host')}/api/contribute/register \\
   -H "Content-Type: application/json" \\
   -d '{"github_username": "your-github-username"}'</pre>
-      <p>Or run: <code>just contribute-setup</code></p>
+      <p>Or run: <code>just contribute-register</code></p>
     </body></html>`);
   }
   const state = crypto.randomBytes(16).toString('hex');
@@ -3022,18 +2966,7 @@ app.post('/api/contribute/register', (req, res) => {
   }
   const existing = loadContributor(github_username);
   if (existing) {
-    if (existing.trust_tier === 'revoked') {
-      return res.status(403).json({ error: 'Account revoked — contact the hive administrator to reinstate' });
-    }
-    // SECURITY: this endpoint is unauthenticated (username is self-asserted),
-    // so it must NEVER reissue and return an existing contributor's token —
-    // that is an account-takeover primitive (POST any known username →
-    // receive their live token). Re-showing the token requires proving you
-    // own the GitHub account, which the OAuth flow at /contribute does.
-    return res.json({
-      contributor_id: existing.contributor_id,
-      message: 'Already registered — to retrieve your token, sign in via the GitHub OAuth flow at /contribute to prove account ownership',
-    });
+    return res.json({ contributor_id: existing.contributor_id, registration_token: existing.registration_token_plain, message: 'Already registered' });
   }
   const { profile, registrationToken } = createContributorProfile(github_username);
   res.json({ contributor_id: profile.contributor_id, registration_token: registrationToken, message: 'Registered successfully' });
@@ -3185,9 +3118,6 @@ services:
       - /etc/hive:/etc/hive:ro
     environment:
       - HIVE_PUBLIC_HOST=your-server.example.com
-      # Legacy dashboard/server.js binds loopback by default; expose it only
-      # when this container is protected by an authenticated front door.
-      - HIVE_DASHBOARD_BIND=0.0.0.0
 
 volumes:
   hive-data:
@@ -3197,13 +3127,13 @@ volumes:
     hive_project_yaml: yamlContent,
     docker_compose_yaml: dockerCompose,
     next_steps: [
-      '1. Install the Hive GitHub App on your org: https://github.com/apps/hivecommons-hive',
+      '1. Install the Hive GitHub App on your org: https://github.com/apps/kubestellar-hive-bot',
       '2. Note the App ID and Installation ID from the app settings',
       '3. Save the private key as /etc/hive/gh-app-key.pem on your server',
       '4. Save the hive-project.yaml as /etc/hive/hive-project.yaml',
       '5. Save the docker-compose.yaml and run: docker compose up -d',
-      '6. Register your hive: curl -X POST https://hive.hivecommons.dev/api/hives/register -d \'{"project_name":"...", "org":"...", "hub_url":"wss://your-server:3001/contribute"}\'',
-      '7. Contributors can now find your hive at https://hive.hivecommons.dev and run: just contribute-hive',
+      '6. Register your hive: curl -X POST https://hive.kubestellar.io/api/hives/register -d \'{"project_name":"...", "org":"...", "hub_url":"wss://your-server:3001/contribute"}\'',
+      '7. Contributors can now find your hive at https://hive.kubestellar.io and run: just contribute-hive',
     ],
   });
 });
@@ -3235,8 +3165,8 @@ app.get('/api-docs', (_req, res) => {
 });
 
 // WebSocket server for contributor agents
-const server = app.listen(PORT, BIND_HOST, () => {
-  console.log(`🐝 Hive Dashboard running at http://${BIND_HOST}:${PORT}`);
+const server = app.listen(PORT, () => {
+  console.log(`🐝 Hive Dashboard running at http://localhost:${PORT}`);
 });
 
 const wss = new WebSocketServer({ server, path: '/contribute' });

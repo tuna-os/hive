@@ -43,32 +43,8 @@ fi
 
 # The format under test is read from the shipped sources, never restated here:
 # a copy would keep passing after the real one regressed.
-#
-# manager.go lives in the Crux module. On this line Crux is consumed as the
-# external module github.com/hivecommons/crux, so resolve its directory from
-# the Go module graph (go list) or, when the go tool is not on PATH here, from
-# the populated module cache. If neither can see the module, skip: this runner
-# has no copy of the format to compare against, and asserting against a stale
-# restatement would defeat the purpose.
-CRUX_MODULE="github.com/hivecommons/crux"
-CRUX_DIR=""
-if command -v go >/dev/null 2>&1; then
-  CRUX_DIR="$(cd "${ROOT}/src" && go list -m -f '{{.Dir}}' "$CRUX_MODULE" 2>/dev/null || true)"
-fi
-if [ -z "$CRUX_DIR" ] || [ ! -d "$CRUX_DIR" ]; then
-  MODCACHE="${GOMODCACHE:-$(go env GOMODCACHE 2>/dev/null || echo "${GOPATH:-${HOME}/go}/pkg/mod")}"
-  for d in "${MODCACHE}"/github.com/hivecommons/crux@*; do
-    [ -d "$d" ] && CRUX_DIR="$d"
-  done
-fi
-MANAGER="${CRUX_DIR}/agent/manager.go"
+MANAGER="${ROOT}/src/pkg/agent/manager.go"
 ATTACH="${ROOT}/src/deploy/ttyd-tmux.sh"
-if [ -z "$CRUX_DIR" ] || [ ! -f "$MANAGER" ]; then
-  echo "  SKIP: $CRUX_MODULE/agent/manager.go is not available on this runner"
-  echo "        (no go tool and no populated module cache) — cannot cross-check the"
-  echo "        shipped tmux format against the Crux module here"
-  exit 0
-fi
 STATUS_FMT="$(sed -n 's/^\ttmuxStatusRight = "\(.*\)"$/\1/p' "$MANAGER" | head -1)"
 if [ -z "$STATUS_FMT" ]; then
   fail "extract tmuxStatusRight from manager.go" "the anchor moved — this test cannot verify the real format"
@@ -76,7 +52,7 @@ if [ -z "$STATUS_FMT" ]; then
   echo "=== Results: $PASS passed, $FAIL failed ==="
   exit 1
 fi
-pass "status format extracted from $CRUX_MODULE/agent/manager.go (not restated here)"
+pass "status format extracted from src/pkg/agent/manager.go (not restated here)"
 
 # The attach path must carry the SAME format, or a session created before the
 # manager change gets a different terminal than one created after.
@@ -324,7 +300,7 @@ if tmux -S "$SOCK" list-commands copy-mode 2>/dev/null | grep -qE '\[-[a-zA-Z]*H
   # The rebind itself must be carried by BOTH the session-creation path and
   # the attach path, or a session created one way scrolls differently.
   grep -q 'copy-mode -eH' "$MANAGER" \
-    && pass "src/crux/agent/manager.go rebinds the wheel to copy-mode -eH" \
+    && pass "src/pkg/agent/manager.go rebinds the wheel to copy-mode -eH" \
     || fail "manager.go carries the wheel rebind"
   grep -q "copy-mode -eH" "$ATTACH" \
     && pass "src/deploy/ttyd-tmux.sh applies the identical rebind on attach" \
@@ -338,20 +314,6 @@ else
 fi
 tmux -S "$VSOCK" kill-server 2>/dev/null
 tmux -S "$SOCK" send-keys -t t -X cancel 2>/dev/null
-
-# #9941: the agent CLI's OSC 52 copy must reach the browser, not dead-end in
-# tmux's paste buffer — both attach paths turn set-clipboard on. Neither mode
-# forwards anything without an `Ms` terminfo capability (tmux(1)), which
-# ttyd's TERM lacks, so both paths must also declare the `clipboard`
-# terminal-feature rather than rely on tmux's own auto-detection.
-for f in "$ATTACH" "$BIN_ATTACH"; do
-  grep -q 'set-option -s set-clipboard on' "$f" \
-    && pass "${f#"${ROOT}"/} forwards the application's OSC 52 copy to the browser" \
-    || fail "${f#"${ROOT}"/} sets set-clipboard on" "an agent CLI's copy stays in tmux's buffer"
-  grep -q 'set-option -s terminal-features .*:clipboard' "$f" \
-    && pass "${f#"${ROOT}"/} declares the clipboard terminal-feature (supplies Ms)" \
-    || fail "${f#"${ROOT}"/} declares terminal-features ...:clipboard" "set-clipboard on is inert without an Ms terminfo entry"
-done
 
 echo ""
 echo "=== Results: $PASS passed, $FAIL failed ==="

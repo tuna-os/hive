@@ -1,7 +1,6 @@
 package classify
 
 import (
-	"context"
 	"testing"
 
 	"github.com/hivecommons/hive/pkg/github"
@@ -377,7 +376,7 @@ func TestClassifyAll_MutatesSlice(t *testing.T) {
 		makeIssue("Update error message wording"),
 	}
 
-	result := ClassifyAll(context.Background(), issues)
+	result := ClassifyAll(issues)
 
 	// ClassifyAll returns the same (mutated) slice. The underlying array
 	// might differ due to slice semantics, so the mutation is verified by
@@ -413,7 +412,7 @@ func TestClassifyAll_LaneFieldSet(t *testing.T) {
 		makeIssue("Handle nil pointer in parser"),
 	}
 
-	result := ClassifyAll(context.Background(), issues)
+	result := ClassifyAll(issues)
 
 	wantLanes := []string{
 		string(LaneArchitect),
@@ -430,7 +429,7 @@ func TestClassifyAll_LaneFieldSet(t *testing.T) {
 }
 
 func TestClassifyAll_EmptySlice(t *testing.T) {
-	result := ClassifyAll(context.Background(), []github.Issue{})
+	result := ClassifyAll([]github.Issue{})
 	if len(result) != 0 {
 		t.Errorf("want empty result, got len=%d", len(result))
 	}
@@ -440,7 +439,7 @@ func TestClassifyAll_OriginalSliceIsMutated(t *testing.T) {
 	issues := []github.Issue{
 		makeIssue("Fix typo"),
 	}
-	ClassifyAll(context.Background(), issues)
+	ClassifyAll(issues)
 	// ClassifyAll mutates via index range, so issues[0] itself should be updated
 	if issues[0].ComplexityTier != string(TierSimple) {
 		t.Errorf("original slice not mutated: want %q, got %q", TierSimple, issues[0].ComplexityTier)
@@ -499,21 +498,6 @@ func TestTierToModel(t *testing.T) {
 		got := tierToModel(tc.tier)
 		if got != tc.model {
 			t.Errorf("tierToModel(%q): want %q, got %q", tc.tier, tc.model, got)
-		}
-	}
-}
-
-func TestKeywordLane_MatchesClassifyAllKeywordLane(t *testing.T) {
-	for _, issue := range []github.Issue{
-		makeIssue("RFC: redesign storage layer"),
-		makeIssue("Nightly build failed on main"),
-		makeIssue("Fix typo in help text"),
-		makeIssue("Investigate race condition in cache layer", "bug"),
-		makeIssue("[scanner] stale finding"),
-	} {
-		want := ClassifyAll(context.Background(), []github.Issue{issue})[0].Lane
-		if got := KeywordLane(issue); got != want {
-			t.Errorf("KeywordLane(%q) = %q, ClassifyAll lane = %q", issue.Title, got, want)
 		}
 	}
 }

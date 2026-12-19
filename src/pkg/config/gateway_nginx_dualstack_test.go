@@ -3,7 +3,6 @@ package config
 import (
 	"os"
 	"regexp"
-	"strings"
 	"testing"
 
 	"github.com/hivecommons/hive/internal/testutil"
@@ -33,45 +32,51 @@ func readNginxConf(t *testing.T) string {
 	return string(src)
 }
 
-// TestGatewayDoesNotHardcodeIPv6Listen pins the fix for issue #11622.
+// TestGatewayListensDualStack pins the fix for issue #2774.
 //
-// nginx exits at startup if it cannot open a `listen [::]:PORT;` socket, so a
-// hardcoded IPv6 listen put hive-gateway in a restart loop on hosts whose
-// kernel has no IPv6. The gateway healthcheck dials 127.0.0.1, so the IPv4
-// listen is sufficient.
-func TestGatewayDoesNotHardcodeIPv6Listen(t *testing.T) {
+// The gateway healthcheck (and any IPv6 client) resolves "localhost" to ::1 on
+// a dual-stack host. This file is mounted over /etc/nginx/nginx.conf and does
+// NOT include /etc/nginx/conf.d/*.conf, so the nginx:alpine
+// 10-listen-on-ipv6-by-default.sh fixup never applies to these server blocks.
+// If the `listen [::]:PORT;` directives are dropped, nothing binds the IPv6
+// loopback and the probe gets ECONNREFUSED forever.
+func TestGatewayListensDualStack(t *testing.T) {
 	conf := readNginxConf(t)
 
 	for _, port := range []string{gatewayAPIPort} {
 		t.Run("port_"+port, func(t *testing.T) {
+			// IPv4 bind must remain.
 			v4 := regexp.MustCompile(`(?m)^\s*listen\s+` + port + `\s*;`)
 			if !v4.MatchString(conf) {
 				t.Errorf("nginx.conf lost the IPv4 `listen %s;` directive", port)
 			}
-			v6 := regexp.MustCompile(`(?m)^\s*listen\s+\[::\]:` + port)
-			if v6.MatchString(conf) {
-				t.Errorf("nginx.conf hardcodes `listen [::]:%s;` -- nginx fails to "+
-					"start on hosts without IPv6 (issue #11622)", port)
+			// IPv6 bind must be present alongside it.
+			v6 := regexp.MustCompile(`(?m)^\s*listen\s+\[::\]:` + port + `\s*;`)
+			if !v6.MatchString(conf) {
+				t.Errorf("nginx.conf is missing `listen [::]:%s;` -- IPv6 loopback "+
+					"is unbound, so healthchecks resolving localhost to ::1 will "+
+					"fail forever (issue #2774)", port)
 			}
 		})
 	}
 }
 
 // TestGatewayConfDoesNotRelyOnConfD guards the reason the upstream nginx:alpine
-// IPv6 fixup does not apply: that script only patches conf.d/default.conf. If
-// someone later adds an `include /etc/nginx/conf.d/*.conf;` here, the IPv6
-// listen rationale in TestGatewayDoesNotHardcodeIPv6Listen should be revisited.
+// IPv6 fixup does not save us: that script only patches conf.d/default.conf. If
+// someone later adds an `include /etc/nginx/conf.d/*.conf;` here, the explicit
+// listen directives above stop being the only thing standing between us and a
+// silent regression, and this test's rationale should be revisited.
 func TestGatewayConfDoesNotRelyOnConfD(t *testing.T) {
 	conf := readNginxConf(t)
 	includeConfD := regexp.MustCompile(`(?m)^\s*include\s+/etc/nginx/conf\.d/`)
 	if includeConfD.MatchString(conf) {
 		// Fail rather than skip (#5388): nginx.conf is repo content, identical
 		// everywhere, so a skip here could never mean "unsuitable environment"
-		// — it means the premise TestGatewayDoesNotHardcodeIPv6Listen rests on moved.
+		// — it means the premise TestGatewayListensDualStack rests on moved.
 		// If including conf.d is deliberate, revisit that test's rationale in
 		// the same PR rather than letting this guard disarm itself silently.
 		t.Fatal("nginx.conf now includes /etc/nginx/conf.d; the upstream IPv6 fixup may " +
-			"apply and the dual-stack rationale in TestGatewayDoesNotHardcodeIPv6Listen needs review " +
+			"apply and the dual-stack rationale in TestGatewayListensDualStack needs review " +
 			"in the PR that added the include")
 	}
 }
@@ -213,54 +218,5 @@ func TestGatewayAuthRateLimiting(t *testing.T) {
 				t.Errorf("nginx.conf auth location %q must carry its own proxy_pass (nested locations do not inherit it; omitting it 404s the auth path)", tc.path)
 			}
 		})
-	}
-}
-
-// Permissions-Policy values the gateway emits. The dashboard document allows
-// the microphone (Sessions voice notes, Inbox ● Record) and display capture
-// (● Record's meeting tab audio) for its own origin only; the ttyd terminal
-// iframe and /api/ responses keep the fully closed policy.
-const (
-	gatewayDocumentPermissionsPolicy = `geolocation=(), camera=(), microphone=(self), display-capture=(self)`
-	gatewayClosedPermissionsPolicy   = `geolocation=(), camera=(), microphone=(), display-capture=()`
-)
-
-// TestGatewayPermissionsPolicyMicrophoneScope pins the microphone scope of
-// the gateway's Permissions-Policy: microphone=(self) only for documents
-// served by `location /` outside /terminal/, never a wildcard origin list.
-func TestGatewayPermissionsPolicyMicrophoneScope(t *testing.T) {
-	conf := readNginxConf(t)
-
-	mapBlock := regexp.MustCompile(`(?ms)^\s*map\s+\$uri\s+\$hive_document_permissions_policy\s*\{([^}]*)\}`).FindStringSubmatch(conf)
-	if mapBlock == nil {
-		t.Fatal("nginx.conf must define `map $uri $hive_document_permissions_policy` for the dashboard document")
-	}
-	body := mapBlock[1]
-	if !regexp.MustCompile(`(?m)^\s*default\s+"` + regexp.QuoteMeta(gatewayDocumentPermissionsPolicy) + `";`).MatchString(body) {
-		t.Errorf("dashboard document Permissions-Policy default must be %q", gatewayDocumentPermissionsPolicy)
-	}
-	if !regexp.MustCompile(`(?m)^\s*~\^/terminal/\s+"` + regexp.QuoteMeta(gatewayClosedPermissionsPolicy) + `";`).MatchString(body) {
-		t.Errorf("the ttyd terminal iframe (/terminal/) must keep %q", gatewayClosedPermissionsPolicy)
-	}
-
-	if regexp.MustCompile(`microphone=\*|microphone=\(\s*\*`).MatchString(conf) {
-		t.Error("nginx.conf must never allow the microphone for every origin")
-	}
-	if regexp.MustCompile(`display-capture=\*|display-capture=\(\s*\*`).MatchString(conf) {
-		t.Error("nginx.conf must never allow display capture for every origin")
-	}
-	// display-capture=(self) appears only in the dashboard document default.
-	if n := strings.Count(conf, "display-capture=(self)"); n != 1 {
-		t.Errorf("display-capture=(self) must appear exactly once (the dashboard document), found %d", n)
-	}
-
-	apiBlock := regexp.MustCompile(`(?ms)^\s*location\s+/api/\s*\{.*?add_header\s+Permissions-Policy\s+"([^"]+)"\s+always;`).FindStringSubmatch(conf)
-	if apiBlock == nil || apiBlock[1] != gatewayClosedPermissionsPolicy {
-		t.Errorf("/api/ responses must keep Permissions-Policy %q", gatewayClosedPermissionsPolicy)
-	}
-
-	rootBlock := regexp.MustCompile(`(?ms)^\s*location\s+/\s*\{.*?add_header\s+Permissions-Policy\s+"([^"]+)"\s+always;`).FindStringSubmatch(conf)
-	if rootBlock == nil || rootBlock[1] != `$hive_document_permissions_policy` {
-		t.Error("`location /` must emit Permissions-Policy from $hive_document_permissions_policy")
 	}
 }

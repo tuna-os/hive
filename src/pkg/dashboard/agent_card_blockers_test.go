@@ -5,8 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/crux"
-	"github.com/hivecommons/crux/cruxtest"
+	"github.com/hivecommons/hive/pkg/agent"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/governor"
 )
@@ -19,7 +18,7 @@ import (
 
 func TestBuildAgents_NoCadence(t *testing.T) {
 	kicked := time.Now().Add(-time.Hour)
-	statuses := map[string]*crux.Process{
+	statuses := map[string]*agent.AgentProcess{
 		"scheduled":   newBlockerProc("scheduled", config.AgentConfig{Backend: "claude", Enabled: true}, nil),
 		"unscheduled": newBlockerProc("unscheduled", config.AgentConfig{Backend: "claude", Enabled: true}, nil),
 		"kickedonce":  newBlockerProc("kickedonce", config.AgentConfig{Backend: "claude", Enabled: true}, &kicked),
@@ -27,14 +26,12 @@ func TestBuildAgents_NoCadence(t *testing.T) {
 		"manual":      newBlockerProc("manual", config.AgentConfig{Backend: "claude", Enabled: true, OnDemand: true}, nil),
 	}
 	cfg := &config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scheduled":   {Backend: "claude", Enabled: true},
-				"unscheduled": {Backend: "claude", Enabled: true},
-				"kickedonce":  {Backend: "claude", Enabled: true},
-				"switchedoff": {Backend: "claude"},
-				"manual":      {Backend: "claude", Enabled: true, OnDemand: true},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scheduled":   {Backend: "claude", Enabled: true},
+			"unscheduled": {Backend: "claude", Enabled: true},
+			"kickedonce":  {Backend: "claude", Enabled: true},
+			"switchedoff": {Backend: "claude"},
+			"manual":      {Backend: "claude", Enabled: true, OnDemand: true},
 		},
 		Governor: config.GovernorConfig{Modes: map[string]config.ModeConfig{
 			"idle": {Cadences: map[string]config.Cadence{"scheduled": "30m"}},
@@ -64,28 +61,26 @@ func TestBuildAgents_NoCadence(t *testing.T) {
 	}
 }
 
-func newBlockerProc(name string, cfg config.AgentConfig, lastKick *time.Time) *crux.Process {
-	return &crux.Process{
+func newBlockerProc(name string, cfg config.AgentConfig, lastKick *time.Time) *agent.AgentProcess {
+	return &agent.AgentProcess{
 		Name:         name,
 		Config:       cfg,
-		State:        crux.StateRunning,
+		State:        agent.StateRunning,
 		LastKick:     lastKick,
-		OutputBuffer: cruxtest.NewRingBuffer(10),
+		OutputBuffer: agent.NewRingBuffer(10),
 	}
 }
 
 func TestBuildAgents_NextKickIn(t *testing.T) {
 	last := time.Now().Add(-20 * time.Minute)
-	statuses := map[string]*crux.Process{
+	statuses := map[string]*agent.AgentProcess{
 		"scheduled": newBlockerProc("scheduled", config.AgentConfig{Backend: "claude", Enabled: true}, &last),
 		"stopped":   newBlockerProc("stopped", config.AgentConfig{Backend: "claude", Enabled: true}, &last),
 	}
 	cfg := &config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scheduled": {Backend: "claude", Enabled: true},
-				"stopped":   {Backend: "claude", Enabled: true},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scheduled": {Backend: "claude", Enabled: true},
+			"stopped":   {Backend: "claude", Enabled: true},
 		},
 		Governor: config.GovernorConfig{Modes: map[string]config.ModeConfig{
 			"idle": {Cadences: map[string]config.Cadence{"scheduled": "30m", "stopped": "pause"}},
@@ -136,14 +131,10 @@ func TestAgentCardRendersAllBlockersAtOnce(t *testing.T) {
 
 func TestAgentCardResumeLeads(t *testing.T) {
 	html := indexHTML(t)
-	// The disabled gate ("is this agent switched on at all?") sits OUTSIDE the
-	// ordering this test guards: it suppresses the whole scheduling toggle,
-	// rather than competing with paused for the slot. Resume must still lead
-	// among the states that remain.
-	if !strings.Contains(html, "const toggleBtn = (canToggle && !agentIsDisabled(a)) ? (isPaused && canPauseToggle") {
+	if !strings.Contains(html, "const toggleBtn = canToggle ? (isPaused && canPauseToggle") {
 		t.Error("a paused agent's card must offer resume FIRST — the cadence gear must not take the slot")
 	}
-	if strings.Contains(html, "const toggleBtn = (canToggle && !agentIsDisabled(a)) ? (isOff") {
+	if strings.Contains(html, "const toggleBtn = canToggle ? (isOff") {
 		t.Error("isOff still leads the card toggle, so a pause can hide behind it")
 	}
 	if !strings.Contains(html, "return `${base}. Resuming alone is NOT enough: ${rest.join('; ')}.`;") {

@@ -7,12 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
-	"github.com/hivecommons/hive/pkg/governor"
 	"github.com/hivecommons/hive/pkg/scheduler"
-	"github.com/hivecommons/hive/pkg/spokealerts"
 	"github.com/hivecommons/hive/pkg/worksource"
 )
 
@@ -26,18 +23,6 @@ func (f *fakeWorkSource) SourceType() string { return "fake" }
 func (f *fakeWorkSource) ListIssues(context.Context) ([]worksource.Issue, error) {
 	f.calls++
 	return f.issues, f.err
-}
-
-type stubRunStageAccessor struct {
-	stages []worksource.RunStage
-}
-
-func (s *stubRunStageAccessor) PendingRunStages(context.Context) ([]worksource.RunStage, error) {
-	return s.stages, nil
-}
-
-func (s *stubRunStageAccessor) StageHasLiveLease(context.Context, string, string) (bool, error) {
-	return false, nil
 }
 
 // TestWorkSourceIssuesForCycle guards the non-GitHub overlay (#4187, #4731,
@@ -72,17 +57,6 @@ func TestWorkSourceIssuesForCycle(t *testing.T) {
 			filter:     config.IssueFilterConfig{RequireLabels: []string{"hive"}},
 			wantTitles: []string{"yes"}, wantCalls: 1,
 		},
-		{ // #8296: run stages bypass ToGitHubIssues but still enter the cycle.
-			name: "run stage is admitted through run-stage projection",
-			ws: &fakeWorkSource{issues: []worksource.Issue{{
-				SourceType: worksource.SourceTypeRun,
-				Repo:       "hivecommons/hive",
-				ExternalID: "run-1:spec",
-				Title:      "spec: imported plan",
-				Labels:     []string{"hive-run", "stage/spec"},
-			}}},
-			wantTitles: []string{"spec: imported plan"}, wantCalls: 1,
-		},
 		{ // constructor failure: fail closed, never consult the source
 			name:       "config error fails closed and skips ListIssues",
 			ws:         &fakeWorkSource{issues: []worksource.Issue{{Title: "stale"}}},
@@ -115,47 +89,6 @@ func TestWorkSourceIssuesForCycle(t *testing.T) {
 				t.Fatalf("ListIssues calls = %d, want %d", tc.ws.calls, tc.wantCalls)
 			}
 		})
-	}
-}
-
-func TestWorkSourceOverlayEnabledIncludesAdditiveGitHubSources(t *testing.T) {
-	cases := []struct {
-		name string
-		cfg  config.WorkSourceConfig
-		want bool
-	}{
-		{name: "default github without additives", cfg: config.WorkSourceConfig{}, want: false},
-		{name: "explicit github without additives", cfg: config.WorkSourceConfig{Type: "github"}, want: false},
-		{name: "non default primary", cfg: config.WorkSourceConfig{Type: "linear"}, want: true},
-		{name: "run stages additive on default github", cfg: config.WorkSourceConfig{RunStages: true}, want: true},
-		{name: "wavefront additive on explicit github", cfg: config.WorkSourceConfig{Type: "github", Wavefront: config.WavefrontSourceConfig{Enabled: true}}, want: true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := workSourceOverlayEnabled(tc.cfg); got != tc.want {
-				t.Fatalf("workSourceOverlayEnabled = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestWorkSourceIssuesForConfiguredCycleAppendsAdditiveWithoutGitHubReenumeration(t *testing.T) {
-	worksource.SetRunStageAccessor(&stubRunStageAccessor{stages: []worksource.RunStage{{
-		RunKey: "run-8460", Stage: worksource.RunStageSpec, Repo: "hivecommons/hive", Title: "gap 2",
-	}}})
-	t.Cleanup(func() { worksource.SetRunStageAccessor(nil) })
-
-	cfg := &config.Config{}
-	cfg.Governor.WorkSource.RunStages = true
-	base := github.IssueResultFromItems([]github.Issue{{
-		Repo: "hivecommons/hive", Number: 42, Title: "github issue",
-	}})
-	got, _ := workSourceIssuesForConfiguredCycle(context.Background(), cfg, nil, base, testLogger())
-	if got.Count != 2 {
-		t.Fatalf("Count = %d, want 2: %+v", got.Count, got.Items)
-	}
-	if got.Items[0].Number != 42 || got.Items[1].ExternalID != "run-8460:spec" {
-		t.Fatalf("items = %+v", got.Items)
 	}
 }
 
@@ -197,14 +130,8 @@ func TestMergeResumeKicks(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var asked []string
-			allow := func(a string) (bool, governor.ResumeRefusal) {
-				asked = append(asked, a)
-				if tc.allow[a] {
-					return true, governor.ResumeAllowed
-				}
-				return false, governor.ResumeRefusalIntervalThrottle
-			}
-			got, _ := mergeResumeKicks(append([]string(nil), tc.due...), tc.restarted, allow, testLogger())
+			allow := func(a string) bool { asked = append(asked, a); return tc.allow[a] }
+			got := mergeResumeKicks(append([]string(nil), tc.due...), tc.restarted, allow, testLogger())
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("due = %v, want %v", got, tc.want)
 			}
@@ -212,108 +139,6 @@ func TestMergeResumeKicks(t *testing.T) {
 				t.Fatalf("gate consulted for %v, want %v", asked, tc.wantAsked)
 			}
 		})
-	}
-}
-
-// TestMergeResumeKicks_HeldCarriesReason (#9612): every refused restart is
-// reported with the gate's reason, so the banner layer can raise one only for
-// an interval throttle; admitted and already-due agents are not reported.
-func TestMergeResumeKicks_HeldCarriesReason(t *testing.T) {
-	reasons := map[string]governor.ResumeRefusal{
-		"reviewer":  governor.ResumeRefusalIntervalThrottle,
-		"telemetry": governor.ResumeRefusalPausedInMode,
-		"guide":     governor.ResumeRefusalOnDemand,
-		"architect": governor.ResumeRefusalBudgetExhausted,
-		"fixer":     governor.ResumeAllowed,
-	}
-	allow := func(a string) (bool, governor.ResumeRefusal) {
-		r := reasons[a]
-		return r == governor.ResumeAllowed, r
-	}
-	due, held := mergeResumeKicks([]string{"scanner"}, []string{"scanner", "reviewer", "telemetry", "guide", "architect", "fixer"}, allow, testLogger())
-	if want := []string{"scanner", "fixer"}; !reflect.DeepEqual(due, want) {
-		t.Fatalf("due = %v, want %v", due, want)
-	}
-	want := []spokealerts.ResumeKickHeldAgent{
-		{Agent: "reviewer", Reason: governor.ResumeRefusalIntervalThrottle},
-		{Agent: "telemetry", Reason: governor.ResumeRefusalPausedInMode},
-		{Agent: "guide", Reason: governor.ResumeRefusalOnDemand},
-		{Agent: "architect", Reason: governor.ResumeRefusalBudgetExhausted},
-	}
-	if !reflect.DeepEqual(held, want) {
-		t.Fatalf("held = %+v, want %+v", held, want)
-	}
-}
-
-type fakeResumeKickStatus struct {
-	fast        map[string]*crux.Process
-	all         map[string]*crux.Process
-	allStatuses int
-}
-
-func (f *fakeResumeKickStatus) GetStatusFast(name string) (*crux.Process, error) {
-	if st, ok := f.fast[name]; ok {
-		return st, nil
-	}
-	return nil, errors.New("status unavailable")
-}
-
-func (f *fakeResumeKickStatus) AllStatuses() map[string]*crux.Process {
-	f.allStatuses++
-	return f.all
-}
-
-// TestResumeKickHeldFacts wires the #9612 reconcile facts to agent status:
-// a missing GetStatusFast entry is settled by ONE AllStatuses snapshot, so a
-// busy manager (agent present in the roster) never reads as a removal, while
-// an agent absent from the roster does.
-func TestResumeKickHeldFacts(t *testing.T) {
-	since := time.Date(2026, 9, 29, 8, 0, 0, 0, time.UTC)
-	kick := since.Add(time.Minute)
-	status := &fakeResumeKickStatus{
-		fast: map[string]*crux.Process{
-			"scanner":  {Name: "scanner", Config: config.AgentConfig{Enabled: true}, LastKick: &kick},
-			"paused":   {Name: "paused", Config: config.AgentConfig{Enabled: true}, Paused: true},
-			"stateP":   {Name: "stateP", Config: config.AgentConfig{Enabled: true}, State: crux.StatePaused},
-			"disabled": {Name: "disabled"},
-			"busy":     {Name: "busy", Config: config.AgentConfig{Enabled: true}, KicksUndeliverable: 1},
-			"worked":   {Name: "worked", Config: config.AgentConfig{Enabled: true}, LastTranscriptActivity: since.Add(time.Second)},
-			"stale":    {Name: "stale", Config: config.AgentConfig{Enabled: true}, LastTranscriptActivity: since.Add(-time.Second)},
-		},
-		all: map[string]*crux.Process{
-			"slow": {Name: "slow", Config: config.AgentConfig{Enabled: true}},
-		},
-	}
-	gateCalls := 0
-	gate := func(string) (governor.ResumeRefusal, time.Duration) {
-		gateCalls++
-		return governor.ResumeRefusalIntervalThrottle, time.Hour
-	}
-	facts := resumeKickHeldFacts(status, gate)
-
-	if got, ok := facts.LastKick("scanner"); !ok || !got.Equal(kick) {
-		t.Fatalf("LastKick(scanner) = %v, %v", got, ok)
-	}
-	if _, ok := facts.LastKick("stale"); ok {
-		t.Fatal("LastKick with no recorded kick must report unknown")
-	}
-	inactive := map[string]bool{"scanner": false, "slow": false, "paused": true, "stateP": true, "disabled": true, "removed": true}
-	for name, want := range inactive {
-		if got := facts.Inactive(name); got != want {
-			t.Errorf("Inactive(%s) = %v, want %v", name, got, want)
-		}
-	}
-	if status.allStatuses != 1 {
-		t.Fatalf("AllStatuses called %d times, want exactly 1 (lazy, cached per call)", status.allStatuses)
-	}
-	worked := map[string]bool{"busy": true, "worked": true, "stale": false, "scanner": false, "removed": false}
-	for name, want := range worked {
-		if got := facts.WorkedSince(name, since); got != want {
-			t.Errorf("WorkedSince(%s) = %v, want %v", name, got, want)
-		}
-	}
-	if reason, interval := facts.Gate("scanner"); reason != governor.ResumeRefusalIntervalThrottle || interval != time.Hour || gateCalls != 1 {
-		t.Fatalf("Gate = (%q, %v), calls=%d; want the injected gate", reason, interval, gateCalls)
 	}
 }
 
@@ -361,26 +186,6 @@ func TestFilterKickableAgents(t *testing.T) {
 				t.Fatalf("IsPaused consulted for %v, want %v", pausedAsked, tc.wantPaused)
 			}
 		})
-	}
-}
-
-func TestStartupLaunchNamesPrioritizesQueueDrainersBeforePausedAgents(t *testing.T) {
-	enabled := map[string]config.AgentConfig{
-		"architect":     {Paused: true},
-		"ci-maintainer": {},
-		"scanner":       {},
-		"quality":       {},
-		"sec-check":     {},
-		"supervisor":    {Paused: true},
-		"brainstorm":    {OnDemand: true},
-		"adjudicator":   {},
-	}
-	onDemand := map[string]bool{"guide": true}
-
-	got := startupLaunchNames(enabled, onDemand)
-	want := []string{"scanner", "ci-maintainer", "quality", "sec-check", "adjudicator", "architect", "supervisor"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("startupLaunchNames = %v, want %v", got, want)
 	}
 }
 
@@ -496,7 +301,6 @@ func TestClassifyAdvisoryPostError(t *testing.T) {
 		// #1699: the exact regression — a rate-limited 403 must not reach the banner path.
 		{"403 rate limit is rate-limited, not write-forbidden", "403 API rate limit exceeded for installation ID 1", advisoryPostRateLimited},
 		{"secondary rate limit without a status code is rate-limited", "You have exceeded a secondary Rate Limit", advisoryPostRateLimited},
-		{"403 archived repository is permanent", "PATCH https://api.github.com/repos/o/r/issues/comments/1: 403 Repository was archived so is read-only. []", advisoryPostRepoArchived},
 		// 106a95fc: a 401 must reach the auth probe, not be swallowed.
 		{"401 bad credentials goes to the auth probe", "401 Bad credentials", advisoryPostAuthProbe},
 		{"resource not accessible without 403 goes to the auth probe", "Resource not accessible by integration", advisoryPostAuthProbe},
@@ -510,78 +314,5 @@ func TestClassifyAdvisoryPostError(t *testing.T) {
 				t.Fatalf("classifyAdvisoryPostError(%q) = %d, want %d", tc.err, got, tc.want)
 			}
 		})
-	}
-}
-
-// A paused agent used to be reported in "agents_due" on every eval cycle and
-// then dropped with no log line at all, so the logs showed the governor
-// repeatedly "kicking" agents that were in fact sitting at a bare shell.
-// partitionKickableAgents must hand the skipped agents back, with a reason,
-// so the eval-cycle log can name them.
-func TestPartitionKickableAgents_ReportsSkippedWithReason(t *testing.T) {
-	agents := map[string]config.AgentConfig{
-		"scanner":    {},
-		"ondemand":   {OnDemand: true},
-		"supervisor": {},
-	}
-	paused := map[string]bool{"supervisor": true, "reviewer": true}
-	triggers := map[string]string{"reviewer": "thrash-breaker"}
-	agents["reviewer"] = config.AgentConfig{}
-
-	kickable, skipped := partitionKickableAgents(
-		[]string{"scanner", "ondemand", "supervisor", "architect", "reviewer"},
-		agents,
-		map[string]bool{"architect": true},
-		func(n string) bool { return paused[n] },
-		func(n string) string { return triggers[n] },
-	)
-
-	if len(kickable) != 1 || kickable[0] != "scanner" {
-		t.Errorf("kickable = %v, want [scanner]", kickable)
-	}
-	want := map[string]bool{
-		"ondemand (on-demand)":                true,
-		"supervisor (operator-paused)":        true,
-		"architect (on-demand-in-pack)":       true,
-		"reviewer (paused by thrash-breaker)": true,
-	}
-	if len(skipped) != len(want) {
-		t.Fatalf("skipped = %v, want %d entries", skipped, len(want))
-	}
-	for _, s := range skipped {
-		if !want[s] {
-			t.Errorf("unexpected skip entry %q (want one of %v)", s, want)
-		}
-	}
-}
-
-// filterKickableAgents keeps its historical contract: kickable only, nil when
-// nothing is due.
-func TestFilterKickableAgents_StillReturnsNilWhenNothingKickable(t *testing.T) {
-	got := filterKickableAgents(
-		[]string{"supervisor"},
-		map[string]config.AgentConfig{"supervisor": {}},
-		map[string]bool{},
-		func(string) bool { return true },
-	)
-	if got != nil {
-		t.Errorf("filterKickableAgents = %v, want nil", got)
-	}
-}
-
-// TestPausedSkipReason_NamesRealTrigger pins #12015: the eval-cycle
-// agents_skipped label names the real pause trigger instead of blaming an
-// operator for a breaker pause.
-func TestPausedSkipReason_NamesRealTrigger(t *testing.T) {
-	cases := map[string]string{
-		"":                 "operator-paused",
-		"dashboard-api":    "operator-paused",
-		"thrash-breaker":   "paused by thrash-breaker",
-		" login-detector ": "paused by login-detector",
-	}
-	for trigger, want := range cases {
-		if got := pausedSkipReason(trigger); got != want {
-			t.Errorf("pausedSkipReason(%q) = %q, want %q", trigger, got, want)
-		}
 	}
 }

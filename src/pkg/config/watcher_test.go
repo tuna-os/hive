@@ -1,15 +1,12 @@
 package config
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 )
 
@@ -77,62 +74,6 @@ func TestWatcher_ReloadsOnChange(t *testing.T) {
 	}
 }
 
-func TestSaveObserverSkipsProgrammaticSaveAndAllowsNextExternalReload(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "hive.yaml")
-	if err := os.WriteFile(path, []byte(minimalValidYAML("initial-org", "ghp_tok")), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	origRuntime := RuntimeConfigFile
-	RuntimeConfigFile = filepath.Join(dir, "hive.yaml.runtime")
-	t.Cleanup(func() { RuntimeConfigFile = origRuntime })
-	t.Setenv("KUBERNETES_SERVICE_HOST", "")
-	restoreSAToken := SetSATokenFileForTest(filepath.Join(dir, "no-such-sa-token"))
-	t.Cleanup(restoreSAToken)
-
-	reloaded := make(chan string, 1)
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	w := NewWatcher(path, func(cfg *Config) {
-		reloaded <- cfg.Project.Org
-	}, logger)
-
-	SetSaveObserver(w.SkipNext)
-	t.Cleanup(func() { SetSaveObserver(nil) })
-
-	cfg := &Config{
-		SourcePath: path,
-		Project:    ProjectConfig{Org: "programmatic-org", Repos: []string{"repo-a"}},
-		GitHub:     GitHubConfig{Token: "ghp_tok"},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{"worker": {Backend: "claude", Enabled: true}},
-		},
-	}
-	if err := cfg.Save(); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	w.reload()
-	select {
-	case org := <-reloaded:
-		t.Fatalf("programmatic save reloaded %q, want skip", org)
-	default:
-	}
-
-	if err := os.WriteFile(path, []byte(minimalValidYAML("external-org", "ghp_tok")), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	w.reload()
-	select {
-	case org := <-reloaded:
-		if org != "external-org" {
-			t.Fatalf("external reload org = %q, want external-org", org)
-		}
-	default:
-		t.Fatal("external edit did not reload after the one skipped save")
-	}
-}
-
 func TestWatcher_CancelStops(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hive.yaml")
@@ -162,58 +103,35 @@ func TestWatcher_CancelStops(t *testing.T) {
 }
 
 func TestWatcher_Debounce(t *testing.T) {
-	dir := isolateDiskStateLayers(t)
+	dir := t.TempDir()
 	path := filepath.Join(dir, "hive.yaml")
 	if err := os.WriteFile(path, []byte(minimalValidYAML("o", "ghp_tok")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	synctest.Test(t, func(t *testing.T) {
-		var reloads atomic.Int32
-		var logs syncBuffer
-		logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-		w := NewWatcher(path, func(*Config) {
-			reloads.Add(1)
-		}, logger)
-		defer w.cancelTimer()
+	var reloadCount atomic.Int32
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	w := NewWatcher(path, func(cfg *Config) {
+		reloadCount.Add(1)
+	}, logger)
 
-		// Trigger twice within the original debounce window: the second
-		// trigger must push the reload out to a full debounceDelay after it.
-		w.Trigger()
-		time.Sleep(debounceDelay / 2)
-		w.Trigger()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Start(ctx)
+	time.Sleep(100 * time.Millisecond)
 
-		// Just past the first trigger's deadline: nothing may have fired.
-		time.Sleep(debounceDelay/2 + time.Millisecond)
-		synctest.Wait()
-		if got := reloads.Load(); got != 0 {
-			t.Fatalf("reloads past the original deadline = %d, want 0\nwatcher log:\n%s", got, logs.String())
-		}
+	// Write multiple times in quick succession — should debounce to one reload
+	const rapidWrites = 5
+	for i := 0; i < rapidWrites; i++ {
+		os.WriteFile(path, []byte(minimalValidYAML("o", "ghp_tok")), 0o600)
+		time.Sleep(50 * time.Millisecond)
+	}
 
-		// Just past the second trigger's deadline: exactly one reload.
-		time.Sleep(debounceDelay / 2)
-		synctest.Wait()
-		if got := reloads.Load(); got != 1 {
-			t.Fatalf("reloads after the debounce window = %d, want 1\nwatcher log:\n%s", got, logs.String())
-		}
-	})
-}
+	// Wait for debounce to settle
+	time.Sleep(time.Second)
 
-// syncBuffer is a bytes.Buffer safe for the watcher's timer goroutine to
-// write while the test reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
+	count := reloadCount.Load()
+	if count > 2 {
+		t.Errorf("expected debouncing to reduce reloads, got %d reloads for %d writes", count, rapidWrites)
+	}
 }

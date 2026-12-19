@@ -27,7 +27,7 @@ const externalKeySeparator = "!"
 // treat that as "not identifiable", never as a key.
 type Ref struct {
 	// SourceType is the work source that produced the item ("github",
-	// "github_projects", "linear", "jira", "run"). Empty is treated as GitHub for
+	// "github_projects", "linear", "jira"). Empty is treated as GitHub for
 	// backward compatibility with envelopes written before this field existed.
 	SourceType string
 	// Repo is the GitHub repository (owner/name) work happens against. It scopes
@@ -86,12 +86,6 @@ func (r Ref) IsGitHubIssue() bool {
 	return r.Repo != "" && r.Number > 0
 }
 
-// IsRunStage reports whether this reference is one run-stage work item rather
-// than a GitHub issue or external tracker item.
-func (r Ref) IsRunStage() bool {
-	return r.SourceType == SourceTypeRun && r.Repo != "" && r.Number == 0 && r.ExternalID != ""
-}
-
 // Display returns the short human form used in kick messages and prompts:
 // "#42" for GitHub-backed work, the native key ("ENG-123") otherwise. It never
 // renders "#0".
@@ -132,17 +126,13 @@ func TaskKey(issue Issue) string {
 // malformed or hand-edited entry is skipped rather than silently matching
 // nothing (or, worse, matching the wrong item).
 //
-// The external "!" form is tried first only when it appears before any "#".
-// That keeps "owner/repo#12" GitHub-backed while allowing run-stage lease keys
-// such as "owner/repo!owner/repo#12:spec" to round-trip as external run stages.
+// The "#" form is tried FIRST and its number must parse as a positive integer,
+// which keeps "owner/repo#12" GitHub-backed and refuses "owner/repo#0" —
+// exactly the fabricated identity that must never be admitted.
 func ParseKey(raw string) (Ref, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return Ref{}, false
-	}
-	if strings.Index(raw, externalKeySeparator) >= 0 &&
-		(strings.Index(raw, "#") < 0 || strings.Index(raw, externalKeySeparator) < strings.Index(raw, "#")) {
-		return parseExternalKey(raw)
 	}
 	if repo, num, found := strings.Cut(raw, "#"); found {
 		repo = strings.TrimSpace(repo)
@@ -152,91 +142,13 @@ func ParseKey(raw string) (Ref, bool) {
 		}
 		return Ref{Repo: repo, Number: n, ExternalID: strconv.Itoa(n)}, true
 	}
-	return parseExternalKey(raw)
-}
-
-func parseExternalKey(raw string) (Ref, bool) {
 	if repo, ext, found := strings.Cut(raw, externalKeySeparator); found {
 		repo = strings.TrimSpace(repo)
 		ext = strings.TrimSpace(ext)
 		if repo == "" || ext == "" {
 			return Ref{}, false
 		}
-		ref := Ref{Repo: repo, ExternalID: ext}
-		if isRunStageExternalID(ext) {
-			ref.SourceType = SourceTypeRun
-		}
-		return ref, true
+		return Ref{Repo: repo, ExternalID: ext}, true
 	}
 	return Ref{}, false
-}
-
-func isRunStageExternalID(ext string) bool {
-	i := strings.LastIndex(ext, ":")
-	if i <= 0 || i == len(ext)-1 {
-		return false
-	}
-	runKey, stage := ext[:i], ext[i+1:]
-	if strings.TrimSpace(runKey) == "" {
-		return false
-	}
-	switch stage {
-	case RunStageSpec, RunStagePlan, RunStageImplement:
-		return true
-	default:
-		return false
-	}
-}
-
-// ArtifactSlug renders the ref as a filesystem- and Spektacular-safe slug:
-// the lowercased repository and identifier joined by "-", with every run of
-// non-alphanumeric characters collapsed to a single dash. "owner/repo#42"
-// becomes "owner-repo-42". It is the canonical artifact spelling for
-// issue-numbered runs, shared by Spektacular's run directory naming and the
-// dashboard's campaign ids so the two never disagree (hivecommons/hive#10091).
-// An empty result (no repo, no id) yields "run".
-func (r Ref) ArtifactSlug() string {
-	return CapArtifactSlug(r.uncappedArtifactSlug())
-}
-
-// MaxArtifactSlugLen is Spektacular's artifact name limit (schema maxLength).
-const MaxArtifactSlugLen = 64
-
-// CapArtifactSlug bounds a slug to MaxArtifactSlugLen, keeping the trailing
-// characters so the run number or external id stays distinguishing.
-func CapArtifactSlug(s string) string {
-	if len(s) <= MaxArtifactSlugLen {
-		return s
-	}
-	out := strings.TrimLeft(s[len(s)-MaxArtifactSlugLen:], "-")
-	if out == "" {
-		return "run"
-	}
-	return out
-}
-
-func (r Ref) uncappedArtifactSlug() string {
-	id := r.ExternalID
-	if r.Number > 0 {
-		id = strconv.Itoa(r.Number)
-	}
-	raw := strings.ToLower(r.Repo + "-" + id)
-	var b strings.Builder
-	lastDash := false
-	for _, c := range raw {
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
-			b.WriteRune(c)
-			lastDash = false
-			continue
-		}
-		if !lastDash {
-			b.WriteByte('-')
-			lastDash = true
-		}
-	}
-	out := strings.Trim(b.String(), "-")
-	if out == "" {
-		return "run"
-	}
-	return out
 }

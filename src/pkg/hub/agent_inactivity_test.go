@@ -108,33 +108,6 @@ func TestIdleAgentNotReportedWithoutQueuedWork(t *testing.T) {
 	}
 }
 
-func TestIdleRuleUsesLaneScopedQueueWhenReported(t *testing.T) {
-	now := time.Now()
-	intPtr := func(n int) *int { return &n }
-	tests := []struct {
-		name string
-		lane *int
-		want agentInactivityKind
-	}{
-		{"unreported falls back to hive-wide queue", nil, agentInactiveIdleWithWork},
-		{"empty lane is intentionally idle", intPtr(0), agentInactiveNone},
-		{"lane with work is flagged", intPtr(2), agentInactiveIdleWithWork},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := AgentSummary{
-				Name: "adjudicator", State: "running",
-				StartedAt:      settled(now),
-				LastActivityAt: activeAt(now, inactiveAgentIdleThreshold+time.Hour),
-				LaneQueuedWork: tt.lane,
-			}
-			if got := classifyInactiveAgent(a, 9, now); got != tt.want {
-				t.Fatalf("classified %v; want %v", got.label(), tt.want.label())
-			}
-		})
-	}
-}
-
 func TestIdleRuleRespectsThresholdAndOnDemand(t *testing.T) {
 	now := time.Now()
 	base := AgentSummary{Name: "sec-check", State: "running", StartedAt: settled(now)}
@@ -185,27 +158,6 @@ func TestIdleRuleRespectsKickCadence(t *testing.T) {
 	legacy.KickIntervalSec = 0
 	if got := classifyInactiveAgent(legacy, inactiveAgentMinQueued, now); got != agentInactiveIdleWithWork {
 		t.Fatalf("legacy agent classified %v; want historical idle-with-work", got.label())
-	}
-}
-
-func TestIdleRuleSkipsOffCadenceAgents(t *testing.T) {
-	now := time.Now()
-	a := AgentSummary{
-		Name: "redteam", State: "running", Backend: "copilot",
-		Enabled: true, CanOpenIssue: true, CanOpenPR: true,
-		StartedAt: settled(now), LastActivityAt: activeAt(now, 6*time.Hour),
-	}
-
-	// Off-cadence in the governor's current mode (projectbluefin redteam in
-	// quiet mode): the governor never kicks it, so idleness is by design.
-	if got := classifyInactiveAgent(a, 19, now); got != agentInactiveNone {
-		t.Fatalf("off-cadence agent classified %v; want none", got.label())
-	}
-
-	// Same agent once the mode gives it a cadence is held to the idle rule.
-	a.ExpectedActive = true
-	if got := classifyInactiveAgent(a, 19, now); got != agentInactiveIdleWithWork {
-		t.Fatalf("expected-active idle agent classified %v; want idle-with-work", got.label())
 	}
 }
 

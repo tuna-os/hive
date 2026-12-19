@@ -58,10 +58,8 @@ These defaults match the loader in `src/pkg/config`: an omitted `enabled` defaul
 | `stale_timeout` | int | 28800 | Seconds before an agent is considered stale |
 | `restart_strategy` | string | `"immediate"` | How to restart after crash |
 | `launch_cmd` | string | — | Override the auto-generated launch command |
-| `agent_spec` | string | — | BYO-agent spec file or directory; applies its backend, model, mode, launch command, prompt, tools, and skills at launch |
 | `cli_pinned` | bool | false | Pin the CLI binary version |
-| `caveman_mode` | string | empty (disabled) | Optional output compression: `lite`, `full`, `ultra`, `wenyan`; omit to disable |
-| `jev_mode` | string | empty (off) | Optional Jev typed-decision tool: `off`, `assist`; omit to install nothing and make no Jev calls |
+| `caveman_mode` | string | — | Output compression: `lite`, `full`, `ultra`, `wenyan` |
 | `beads_dir` | string | — | Directory for bead storage |
 | `bead_role` | string | `"worker"` | `"supervisor"` or `"worker"` |
 
@@ -88,12 +86,11 @@ Each `StatsEntry`:
 stats_display:
   - key: actionable
     label: Actionable
-    source: status           # status, agentMetrics, tokens, or resolver-backed sources
+    source: status           # status, health, agentMetrics, tokens
     field: actionableCount
     style: spark             # number, dot, pct, pct-bar, spark
-    icon: 📈                 # optional
     trend_field: actionable
-    target: 0                # optional numeric goal for pct-bar
+    target: 0
 ```
 
 ---
@@ -285,8 +282,6 @@ spec:
     surge: 15m
 ```
 
-Importing a definition writes these into `governor.modes.<mode>` for the new agent, marks each one operator-owned so a pack apply does not reset it, and saves them with the agent. Each key must be a governor mode the hive defines, and each value must be a positive duration, `continuous`, a pause value (`pause`, `off`) or a valid time-of-day or cron schedule. Otherwise the preview and the import answer 400 and nothing is written. Approving a repo-discovered definition does not apply its cadences: the owner sets that agent's schedule, as with its backend and model.
-
 ---
 
 ## Schema Versioning
@@ -324,7 +319,7 @@ All three features are configurable through the per-agent config dialog (⚙️ 
 | `PUT` | `/api/config/agent/{name}/connections` | Update connections |
 | `GET` | `/api/config/agent/{name}/export` | Export as portable YAML |
 | `POST` | `/api/agents/import` | Import from YAML (URL or paste) |
-| `POST` | `/api/webhook/github` | GitHub App webhook receiver (HMAC-verified; invalidates cached PR state and tracks webhook health) |
+| `POST` | `/api/webhook/github` | GitHub webhook receiver for channel triggers |
 
 ---
 
@@ -345,7 +340,7 @@ agents:
     clear_on_kick: true
     beads_dir: /data/beads/scanner
     bead_role: worker
-    # caveman_mode: lite                  # optional, experimental: lite | full | ultra | wenyan; omit to disable
+    caveman_mode: full
     lane_keywords: ["bug", "triage", "fix"]
     detect_keywords: ["scanner", "triage"]
     kick_template: scanner-CLAUDE.md

@@ -12,11 +12,6 @@ import (
 
 const promoteRequestTimeout = 15 * time.Second
 
-// PromotedSourcePrefix starts the provenance (`source`) of every fact written
-// by Promoter.Promote. The knowledge publish mirror uses it to recognise
-// curator-promoted facts.
-const PromotedSourcePrefix = "promoted from "
-
 // PromoteRequest describes a fact to promote from one wiki layer to another.
 type PromoteRequest struct {
 	Slug      string    `json:"slug"`
@@ -67,25 +62,19 @@ func NewPromoter(layers []LayerConfig, config CuratorConfig, logger *slog.Logger
 // Promotion only flows upward (project → org → community); attempting to
 // promote downward returns an error.
 func (p *Promoter) Promote(ctx context.Context, req PromoteRequest) PromoteResult {
-	return p.promoteFrom(ctx, req, req.FromLayer, p.layers[req.FromLayer])
-}
-
-func (p *Promoter) promoteFrom(ctx context.Context, req PromoteRequest, from LayerType, sourceClient *Client) PromoteResult {
 	result := PromoteResult{
 		Slug:      req.Slug,
 		FromLayer: req.FromLayer,
 		ToLayer:   req.ToLayer,
 	}
 
-	if from == "" {
-		from = req.FromLayer
-	}
-	if !IsUpwardPromotion(from, req.ToLayer) {
-		result.Error = fmt.Sprintf("cannot promote from %s to %s: promotion only flows upward", from, req.ToLayer)
+	if !isUpwardPromotion(req.FromLayer, req.ToLayer) {
+		result.Error = fmt.Sprintf("cannot promote from %s to %s: promotion only flows upward", req.FromLayer, req.ToLayer)
 		return result
 	}
 
-	if sourceClient == nil {
+	sourceClient, ok := p.layers[req.FromLayer]
+	if !ok {
 		result.Error = fmt.Sprintf("source layer %s has no configured endpoint", req.FromLayer)
 		return result
 	}
@@ -108,7 +97,7 @@ func (p *Promoter) promoteFrom(ctx context.Context, req PromoteRequest, from Lay
 		Type:       FactType(page.Type),
 		Confidence: page.Confidence,
 		Tags:       page.Tags,
-		SourcePR:   fmt.Sprintf("%s%s by %s: %s", PromotedSourcePrefix, from, req.Promoter, req.Reason),
+		SourcePR:   fmt.Sprintf("promoted from %s by %s: %s", req.FromLayer, req.Promoter, req.Reason),
 		SourceDate: time.Now(),
 	}
 
@@ -129,16 +118,14 @@ func (p *Promoter) promoteFrom(ctx context.Context, req PromoteRequest, from Lay
 
 // AutoPromoteCandidates scans the source layer for facts with confidence above
 // the configured threshold and returns them as promotion candidates. This is
-// used by the curator's scheduled auto-promote flow. A page tagged
-// AutoMemoryTag is never a candidate (#17058): drained CLI memory is
-// agent-written text that moves only when an operator promotes it by hand.
+// used by the curator's scheduled auto-promote flow.
 func (p *Promoter) AutoPromoteCandidates(ctx context.Context, fromLayer, toLayer LayerType) ([]PromoteRequest, error) {
 	client, ok := p.layers[fromLayer]
 	if !ok {
 		return nil, fmt.Errorf("layer %s has no configured endpoint", fromLayer)
 	}
 
-	if !IsUpwardPromotion(fromLayer, toLayer) {
+	if !isUpwardPromotion(fromLayer, toLayer) {
 		return nil, fmt.Errorf("cannot promote from %s to %s: not upward", fromLayer, toLayer)
 	}
 
@@ -150,7 +137,7 @@ func (p *Promoter) AutoPromoteCandidates(ctx context.Context, fromLayer, toLayer
 	threshold := p.config.AutoPromoteThreshold
 	var candidates []PromoteRequest
 	for _, page := range pages {
-		if page.Confidence >= threshold && page.Status == "verified" && !hasTagFold(page.Tags, AutoMemoryTag) {
+		if page.Confidence >= threshold && page.Status == "verified" {
 			candidates = append(candidates, PromoteRequest{
 				Slug:      page.Slug,
 				FromLayer: fromLayer,
@@ -170,9 +157,11 @@ func (p *Promoter) AutoPromoteCandidates(ctx context.Context, fromLayer, toLayer
 	return candidates, nil
 }
 
-// IsUpwardPromotion reports whether the target is a broader knowledge layer.
-func IsUpwardPromotion(from, to LayerType) bool {
-	return from.Precedence() < to.Precedence() && to.Precedence() <= LayerCommunity.Precedence()
+// isUpwardPromotion returns true if promoting from→to moves the fact to a
+// broader scope (lower precedence number = narrower scope).
+// Valid: personal→project, project→org, org→community
+func isUpwardPromotion(from, to LayerType) bool {
+	return from.Precedence() < to.Precedence()
 }
 
 func (p *Promoter) ingestToLayer(ctx context.Context, client *Client, facts []ExtractedFact) error {

@@ -59,7 +59,7 @@ func TestMetricsCollector_CollectCoverage_NoBadgeURL(t *testing.T) {
 	mc := &MetricsCollector{
 		metrics: make(map[string]any),
 	}
-	result := mc.collectCoverage(context.Background())
+	result := mc.collectCoverage()
 	if result["coverage"] != 0 {
 		t.Errorf("coverage = %v", result["coverage"])
 	}
@@ -250,7 +250,7 @@ func TestMetricsCollector_CollectCoverage_ParsesBadgePct(t *testing.T) {
 		badgeURL: srv.URL,
 		metrics:  make(map[string]any),
 	}
-	result := mc.collectCoverage(context.Background())
+	result := mc.collectCoverage()
 	if result["coverage"] != 85 {
 		t.Errorf("coverage = %v, want 85", result["coverage"])
 	}
@@ -266,7 +266,7 @@ func TestMetricsCollector_CollectCoverage_MalformedBody(t *testing.T) {
 		badgeURL: srv.URL,
 		metrics:  make(map[string]any),
 	}
-	result := mc.collectCoverage(context.Background())
+	result := mc.collectCoverage()
 	if result["coverage"] != 0 {
 		t.Errorf("coverage = %v, want 0", result["coverage"])
 	}
@@ -404,19 +404,12 @@ func TestMetricsCollector_CollectPRIssueCounts_WithMock(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/search/issues", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("q")
-		if !strings.Contains(q, "author:app/hive-bot") && !strings.Contains(q, "author:hive-bot[bot]") {
-			t.Fatalf("query missing hive author qualifier: %q", q)
-		}
-		// Both configured repos travel in one batched query per kind.
-		if !strings.Contains(q, "repo:myorg/repo1 repo:myorg/repo2") {
-			t.Fatalf("query must batch both repos: %q", q)
-		}
 		total := 0
 		switch {
 		case strings.Contains(q, "type:pr"):
-			total = 21
+			total = 8
 		case strings.Contains(q, "type:issue"):
-			total = 26
+			total = 5
 		}
 		json.NewEncoder(w).Encode(map[string]any{"total_count": total, "items": []any{}})
 	})
@@ -428,8 +421,6 @@ func TestMetricsCollector_CollectPRIssueCounts_WithMock(t *testing.T) {
 		ghClient: ghpkg.NewClientForTest(srv.URL, "myorg", []string{"repo1"}, logger),
 		org:      "myorg",
 		repo:     "repo1",
-		repos:    []string{"repo1", "repo2"},
-		aiAuthor: "hive-bot[bot]",
 		logger:   logger,
 		metrics:  make(map[string]any),
 	}
@@ -439,11 +430,11 @@ func TestMetricsCollector_CollectPRIssueCounts_WithMock(t *testing.T) {
 	if got == nil {
 		t.Fatal("expected non-nil PR/issue counts")
 	}
-	if got.MergedPRs != 21 {
-		t.Errorf("MergedPRs = %d, want 21", got.MergedPRs)
+	if got.MergedPRs != 8 {
+		t.Errorf("MergedPRs = %d, want 8", got.MergedPRs)
 	}
-	if got.ClosedIssues != 26 {
-		t.Errorf("ClosedIssues = %d, want 26", got.ClosedIssues)
+	if got.ClosedIssues != 5 {
+		t.Errorf("ClosedIssues = %d, want 5", got.ClosedIssues)
 	}
 }
 
@@ -458,137 +449,4 @@ func TestMetricsCollector_PRIssueCounts_SaveAndLoadDisk(t *testing.T) {
 	mc.savePRIssueCountsToDisk(&ghpkg.PRIssueCounts{MergedPRs: 3, ClosedIssues: 2, UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
 	// loadPRIssueCountsFromDisk on a missing/inaccessible file should also not panic.
 	mc.loadPRIssueCountsFromDisk()
-}
-
-// An SVG badge (octocov's default, shields.io) carries its number in a <text>
-// element, so it is usable directly — no JSON endpoint needed.
-func TestMetricsCollector_CollectCoverage_SVGBadge(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/svg+xml")
-		fmt.Fprint(w, octocovBadgeSVG)
-	}))
-	defer srv.Close()
-
-	mc := &MetricsCollector{badgeURL: srv.URL, metrics: make(map[string]any), logger: covBLogger()}
-	result := mc.collectCoverage(context.Background())
-	if result["coverage"] != 98 {
-		t.Errorf("coverage = %v, want 98 (98.5%% truncated)", result["coverage"])
-	}
-}
-
-// repo://<ref>/<path> reads the badge from the hive's own primary repo through
-// the GitHub client — the only route that works for a private repo, whose
-// raw.githubusercontent.com URLs 404 without a token.
-func TestMetricsCollector_CollectCoverage_RepoScheme(t *testing.T) {
-	var gotPath, gotRef string
-	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath, gotRef = r.URL.Path, r.URL.Query().Get("ref")
-		svg := strings.ReplaceAll(octocovBadgeSVG, "98.5%", "85.0%")
-		json.NewEncoder(w).Encode(map[string]any{
-			"type": "file", "encoding": "base64", "name": "coverage.svg", "path": "coverage.svg",
-			"content": base64.StdEncoding.EncodeToString([]byte(svg)),
-		})
-	}))
-	defer gh.Close()
-
-	mc := &MetricsCollector{
-		ghClient: ghpkg.NewClientForTest(gh.URL, "myorg", []string{"repo1"}, covBLogger()),
-		org:      "myorg",
-		repo:     "repo1",
-		badgeURL: "repo://badges/coverage.svg",
-		metrics:  make(map[string]any),
-		logger:   covBLogger(),
-	}
-	result := mc.collectCoverage(context.Background())
-	if result["coverage"] != 85 {
-		t.Errorf("coverage = %v, want 85", result["coverage"])
-	}
-	if gotPath != "/repos/myorg/repo1/contents/coverage.svg" || gotRef != "badges" {
-		t.Errorf("fetched %s?ref=%s, want /repos/myorg/repo1/contents/coverage.svg?ref=badges", gotPath, gotRef)
-	}
-}
-
-// Without a GitHub client the repo:// form has nothing to read with and must
-// report 0 rather than fall back to fetching "repo://..." over HTTP.
-func TestMetricsCollector_CollectCoverage_RepoScheme_NoClient(t *testing.T) {
-	mc := &MetricsCollector{badgeURL: "repo://badges/coverage.svg", metrics: make(map[string]any), logger: covBLogger()}
-	if result := mc.collectCoverage(context.Background()); result["coverage"] != 0 {
-		t.Errorf("coverage = %v, want 0", result["coverage"])
-	}
-	mc.badgeURL = "repo://no-path"
-	if result := mc.collectCoverage(context.Background()); result["coverage"] != 0 {
-		t.Errorf("malformed repo:// form: coverage = %v, want 0", result["coverage"])
-	}
-}
-
-func TestParseCoverageBadge(t *testing.T) {
-	cases := []struct {
-		body string
-		want int
-		ok   bool
-	}{
-		{`{"schemaVersion":1,"label":"coverage","message":"85%","color":"green"}`, 85, true},
-		{`{"message":"85.7%"}`, 85, true},
-		{`{"message":"0%"}`, 0, true},
-		{`{"message":"n/a"}`, 0, false},
-		{`<svg><text>coverage</text><text>98.5%</text></svg>`, 98, true},
-		// The real shape: the gradient's y2="100%" attribute comes before the
-		// text. Read the raw markup and a 98.5% repo reports 100 (observed).
-		{octocovBadgeSVG, 98, true},
-		{`<svg><linearGradient y2="100%"/><text>coverage</text><text>0%</text></svg>`, 0, true},
-		{`<svg><linearGradient y2="100%"/><text>coverage</text><text>unknown</text></svg>`, 0, false},
-		{`coverage: 100%`, 100, true},
-		{`coverage: 250%`, 0, false},
-		{`not a badge`, 0, false},
-		{``, 0, false},
-	}
-	for _, c := range cases {
-		got, ok := parseCoverageBadge(c.body)
-		if got != c.want || ok != c.ok {
-			t.Errorf("parseCoverageBadge(%q) = %d,%v want %d,%v", c.body, got, ok, c.want, c.ok)
-		}
-	}
-}
-
-// octocovBadgeSVG is the badge octocov (and shields.io) actually publishes:
-// a linearGradient whose y2="100%" attribute precedes the <text> nodes that
-// carry the rendered percentage.
-const octocovBadgeSVG = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="133.5" height="20" role="img" aria-label="octocov::badge">
-    <title>octocov::badge</title>
-    <linearGradient id="s" x2="0" y2="100%">
-        <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
-        <stop offset="1" stop-opacity=".1"/>
-    </linearGradient>
-    <clipPath id="r"><rect width="133.5" height="20" rx="3" fill="#fff"/></clipPath>
-    <g clip-path="url(#r)">
-        <rect width="83.5" height="20" fill="#24292E"/>
-        <rect x="83.5" width="50" height="20" fill="#97CA00"/>
-        <rect width="133.5" height="20" fill="url(#s)"/>
-    </g>
-    <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="110">
-        <text aria-hidden="true" x="495" y="150" fill="#010101" fill-opacity=".3" transform="scale(.1)">coverage</text>
-        <text x="495" y="140" transform="scale(.1)" fill="#fff">coverage</text>
-        <text aria-hidden="true" x="1085" y="150" fill="#010101" fill-opacity=".3" transform="scale(.1)">98.5%</text>
-        <text x="1085" y="140" transform="scale(.1)" fill="#fff">98.5%</text>
-    </g>
-</svg>`
-
-func TestMetricsCollector_CoverageTargetConfigurable(t *testing.T) {
-	mc := &MetricsCollector{metrics: make(map[string]any)}
-	if got := mc.collectCoverage(context.Background())["coverageTarget"]; got != 91 {
-		t.Errorf("default coverageTarget = %v, want 91", got)
-	}
-
-	mc.SetCoverageTargetProvider(func() int { return 75 })
-	if got := mc.collectCoverage(context.Background())["coverageTarget"]; got != 75 {
-		t.Errorf("configured coverageTarget = %v, want 75", got)
-	}
-	if got := qualityCoverageMetrics(50, true, mc.effectiveCoverageTarget())["coverageTarget"]; got != 75 {
-		t.Errorf("quality coverageTarget = %v, want 75", got)
-	}
-
-	mc.SetCoverageTargetProvider(func() int { return 0 })
-	if got := mc.collectCoverage(context.Background())["coverageTarget"]; got != 91 {
-		t.Errorf("zero provider coverageTarget = %v, want 91", got)
-	}
 }

@@ -31,17 +31,15 @@ func TestResolveLiteLLMInferenceKeyMatchesEntitlement(t *testing.T) {
 
 	g := GovernorConfig{
 		// Legacy block points at the STALE file B.
-		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
-			LiteLLM: LiteLLMConfig{
-				Endpoint:   "https://litellm.example.com",
-				APIKeyFile: legacyKeyFile,
-			},
-			Gateways: []GatewayConfig{
-				{Name: "litellm", Kind: GatewayKindLiteLLM, Endpoint: "https://litellm.example.com", APIKeyFile: gatewayKeyFile},
-			},
+		LiteLLM: LiteLLMConfig{
+			Endpoint:   "https://litellm.example.com",
+			APIKeyFile: legacyKeyFile,
 		},
 		// Explicit gateway named "litellm" points at the FRESH file A — this is
 		// what the entitlement/probe path resolves and validates.
+		Gateways: []GatewayConfig{
+			{Name: "litellm", Kind: GatewayKindLiteLLM, Endpoint: "https://litellm.example.com", APIKeyFile: gatewayKeyFile},
+		},
 	}
 
 	// Entitlement path (dashboard) resolves the gateway's key.
@@ -75,11 +73,9 @@ func TestResolveLiteLLMInferenceKeyLegacyFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := GovernorConfig{
-		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
-			LiteLLM: LiteLLMConfig{
-				Endpoint:   "https://litellm.example.com",
-				APIKeyFile: legacyKeyFile,
-			},
+		LiteLLM: LiteLLMConfig{
+			Endpoint:   "https://litellm.example.com",
+			APIKeyFile: legacyKeyFile,
 		},
 		// No Gateways configured.
 	}
@@ -92,20 +88,18 @@ func TestResolveLiteLLMInferenceKeyLegacyFallback(t *testing.T) {
 // single implicit gateway named "litellm" so existing agents route unchanged.
 func TestResolvedGatewaysBackCompat(t *testing.T) {
 	g := GovernorConfig{
-		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
-			LiteLLM: LiteLLMConfig{
-				Endpoint:     "https://litellm.example.com",
-				APIKeyEnv:    "HIVE_LITELLM_API_KEY",
-				DefaultModel: "gpt-4o",
-			},
+		LiteLLM: LiteLLMConfig{
+			Endpoint:     "https://litellm.example.com",
+			APIKeyEnv:    "HIVE_LITELLM_API_KEY",
+			DefaultModel: "gpt-4o",
 		},
 	}
 	gws := g.ResolvedGateways()
 	if len(gws) != 1 {
 		t.Fatalf("expected 1 synthesized gateway, got %d", len(gws))
 	}
-	if gws[0].Name != LegacyLiteLLMGatewayName {
-		t.Fatalf("synthesized gateway name = %q, want %q", gws[0].Name, LegacyLiteLLMGatewayName)
+	if gws[0].Name != legacyLiteLLMGatewayName {
+		t.Fatalf("synthesized gateway name = %q, want %q", gws[0].Name, legacyLiteLLMGatewayName)
 	}
 	if gws[0].Endpoint != "https://litellm.example.com" || gws[0].DefaultModel != "gpt-4o" {
 		t.Fatalf("synthesized gateway did not carry legacy fields: %+v", gws[0])
@@ -132,13 +126,11 @@ func TestResolvedGatewaysEmpty(t *testing.T) {
 // case-insensitive; empty name returns the first (default).
 func TestResolveGatewayExplicit(t *testing.T) {
 	g := GovernorConfig{
-		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
-			LiteLLM: LiteLLMConfig{Endpoint: "https://legacy.example.com"},
-			Gateways: []GatewayConfig{
-				{Name: "openrouter", Kind: GatewayKindOpenRouter, Endpoint: "https://openrouter.ai/api/v1", DefaultModel: "anthropic/claude-opus-4.8"},
-				{Name: "corp", Kind: GatewayKindLiteLLM, Endpoint: "https://litellm.internal:4000"},
-			},
-		}, // must be IGNORED when gateways present
+		LiteLLM: LiteLLMConfig{Endpoint: "https://legacy.example.com"}, // must be IGNORED when gateways present
+		Gateways: []GatewayConfig{
+			{Name: "openrouter", Kind: GatewayKindOpenRouter, Endpoint: "https://openrouter.ai/api/v1", DefaultModel: "anthropic/claude-opus-4.8"},
+			{Name: "corp", Kind: GatewayKindLiteLLM, Endpoint: "https://litellm.internal:4000"},
+		},
 	}
 	if got := g.ResolveGateway(""); got == nil || got.Name != "openrouter" {
 		t.Fatalf("empty name must return first gateway (openrouter), got %+v", got)
@@ -162,16 +154,12 @@ func TestGatewayNameValidAsBackend(t *testing.T) {
 	c := &Config{
 		Project: ProjectConfig{Org: "acme"},
 		GitHub:  GitHubConfig{Token: "x"},
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"scanner": {Backend: "openrouter"},
-			},
+		Agents: map[string]AgentConfig{
+			"scanner": {Backend: "openrouter"},
 		},
 		Governor: GovernorConfig{
-			AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
-				Gateways: []GatewayConfig{
-					{Name: "openrouter", Endpoint: "https://openrouter.ai/api/v1"},
-				},
+			Gateways: []GatewayConfig{
+				{Name: "openrouter", Endpoint: "https://openrouter.ai/api/v1"},
 			},
 		},
 	}

@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/hivecommons/crux"
 )
 
 // copilotDeviceMock serves fake /login/device/code and /login/oauth/access_token
@@ -132,20 +130,11 @@ func (p *backgroundPoll) await(t *testing.T, budget time.Duration) {
 // file inside t.TempDir(), restoring the real path afterward.
 func withCopilotTokenPath(t *testing.T) string {
 	t.Helper()
-	origPath := copilotUserTokenPath
-	origActivate := activateCopilotToken
+	orig := copilotUserTokenPath
 	path := filepath.Join(t.TempDir(), "copilot-user-token")
 	copilotUserTokenPath = path
-	// Manager activation normally writes /data/home/.copilot/config.json.
-	// Agent-package tests cover that write; dashboard tests isolate their
-	// package-global paths and verify the handoff through this seam.
-	activateCopilotToken = func(m crux.Runtime, token string) error {
-		m.SetCopilotToken(token)
-		return nil
-	}
 	t.Cleanup(func() {
-		copilotUserTokenPath = origPath
-		activateCopilotToken = origActivate
+		copilotUserTokenPath = orig
 	})
 	return path
 }
@@ -459,12 +448,6 @@ func TestPollCopilotToken_AccessDeniedStopsImmediately(t *testing.T) {
 
 func TestSaveCopilotToken_WritesAtomicallyWithPermissions(t *testing.T) {
 	tokenPath := withCopilotTokenPath(t)
-	var activated string
-	activateCopilotToken = func(m crux.Runtime, token string) error {
-		activated = token
-		m.SetCopilotToken(token)
-		return nil
-	}
 	s := NewServer(0, covBLogger())
 	s.RegisterAPI(testDeps(t))
 
@@ -486,9 +469,6 @@ func TestSaveCopilotToken_WritesAtomicallyWithPermissions(t *testing.T) {
 	}
 	if string(data) != "gho_savedtoken" {
 		t.Fatalf("token contents = %q, want gho_savedtoken", string(data))
-	}
-	if activated != "gho_savedtoken" {
-		t.Fatalf("activated token = %q, want gho_savedtoken", activated)
 	}
 
 	// The temp file used for the atomic rename should not be left behind.

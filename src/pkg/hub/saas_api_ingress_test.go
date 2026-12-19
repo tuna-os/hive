@@ -6,9 +6,7 @@ import (
 )
 
 func TestHostedNginxIngressBypassesBrowserAuthOnlyForAPIV1(t *testing.T) {
-	// Exact name: hive-api-xhr (the session-gated dashboard XHR prefix, #7405)
-	// sits right before this Ingress and shares the prefix.
-	apiStart := strings.Index(k8sManifestTemplate, "name: hive-api\n")
+	apiStart := strings.Index(k8sManifestTemplate, "name: hive-api")
 	if apiStart < 0 {
 		t.Fatal("hosted manifest is missing a dedicated hive-api ingress")
 	}

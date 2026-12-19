@@ -2,9 +2,7 @@ package knowledge
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -20,17 +18,6 @@ const localKnowledgeDir = "/data/knowledge"
 // vaults. Production uses localKnowledgeDir; tests override it for hermetic
 // temp-dir-backed ingestion.
 var knowledgeBaseDir = localKnowledgeDir
-
-// SetBaseDirForTest redirects package storage to dir for the lifetime of t.
-func SetBaseDirForTest(t interface {
-	Helper()
-	Cleanup(func())
-}, dir string) {
-	t.Helper()
-	old := knowledgeBaseDir
-	knowledgeBaseDir = dir
-	t.Cleanup(func() { knowledgeBaseDir = old })
-}
 
 // vaultsBaseDir is where user-created knowledge channels (vaults) are stored on
 // the spoke's data volume, one directory per channel. It mirrors the location the
@@ -142,25 +129,23 @@ type LayerStatus struct {
 // SearchAll queries all reachable layers and returns tagged results.
 func (k *KnowledgeAPI) SearchAll(ctx context.Context, query string, typeFilter string, limit int) []Fact {
 	var all []Fact
-	for _, lc := range k.wikiLayers() {
+	for _, lc := range k.layers {
 		results, err := lc.client.Search(ctx, query, typeFilter, limit)
 		if err != nil {
 			k.logger.Warn("knowledge search failed", "layer", lc.layerType, "error", err)
 			continue
 		}
-		source := lc.wikiSourceLayer()
 		for _, r := range results {
-			all = append(all, applyConfidence(Fact{
-				Slug:        r.Slug,
-				Title:       r.Title,
-				Type:        FactType(r.Type),
-				Body:        r.Snippet,
-				Confidence:  r.Confidence,
-				Status:      r.Status,
-				Tags:        r.Tags,
-				Layer:       lc.layerType,
-				SourceLayer: source,
-			}, confidenceInput{Raw: r.Confidence, HasRaw: r.Confidence > 0, Type: FactType(r.Type), Layer: lc.layerType, Status: r.Status, Tags: r.Tags}))
+			all = append(all, Fact{
+				Slug:       r.Slug,
+				Title:      r.Title,
+				Type:       FactType(r.Type),
+				Body:       r.Snippet,
+				Confidence: r.Confidence,
+				Status:     r.Status,
+				Tags:       r.Tags,
+				Layer:      lc.layerType,
+			})
 		}
 	}
 	return all
@@ -168,8 +153,8 @@ func (k *KnowledgeAPI) SearchAll(ctx context.Context, query string, typeFilter s
 
 // LayerFacts returns facts from a specific layer.
 func (k *KnowledgeAPI) LayerFacts(ctx context.Context, layer LayerType, typeFilter string) []Fact {
-	for _, lc := range k.wikiLayers() {
-		if !lc.matchesWikiLayer(layer) {
+	for _, lc := range k.layers {
+		if lc.layerType != layer {
 			continue
 		}
 		results, err := lc.client.ListPages(ctx, typeFilter)
@@ -178,19 +163,17 @@ func (k *KnowledgeAPI) LayerFacts(ctx context.Context, layer LayerType, typeFilt
 			return nil
 		}
 		facts := make([]Fact, len(results))
-		source := lc.wikiSourceLayer()
 		for i, r := range results {
-			facts[i] = applyConfidence(Fact{
-				Slug:        r.Slug,
-				Title:       r.Title,
-				Type:        FactType(r.Type),
-				Body:        r.Snippet,
-				Confidence:  r.Confidence,
-				Status:      r.Status,
-				Tags:        r.Tags,
-				Layer:       lc.layerType,
-				SourceLayer: source,
-			}, confidenceInput{Raw: r.Confidence, HasRaw: r.Confidence > 0, Type: FactType(r.Type), Layer: lc.layerType, Status: r.Status, Tags: r.Tags})
+			facts[i] = Fact{
+				Slug:       r.Slug,
+				Title:      r.Title,
+				Type:       FactType(r.Type),
+				Body:       r.Snippet,
+				Confidence: r.Confidence,
+				Status:     r.Status,
+				Tags:       r.Tags,
+				Layer:      layer,
+			}
 		}
 		return facts
 	}
@@ -199,8 +182,21 @@ func (k *KnowledgeAPI) LayerFacts(ctx context.Context, layer LayerType, typeFilt
 
 // ReadFact returns a single fact from the first layer that has it.
 func (k *KnowledgeAPI) ReadFact(ctx context.Context, slug string) (*Fact, error) {
-	if f := k.readWikiFact(ctx, "", slug); f != nil {
-		return f, nil
+	for _, lc := range k.layers {
+		page, err := lc.client.ReadPage(ctx, slug)
+		if err != nil {
+			continue
+		}
+		return &Fact{
+			Slug:       page.Slug,
+			Title:      page.Title,
+			Type:       FactType(page.Type),
+			Body:       page.Body,
+			Confidence: page.Confidence,
+			Status:     page.Status,
+			Tags:       page.Tags,
+			Layer:      lc.layerType,
+		}, nil
 	}
 	if f, err := k.VaultFact(slug); err == nil {
 		return f, nil
@@ -208,61 +204,10 @@ func (k *KnowledgeAPI) ReadFact(ctx context.Context, slug string) (*Fact, error)
 	return nil, nil
 }
 
-// ReadFactInLayer reads a fact only from the requested wiki, vault or git source.
-func (k *KnowledgeAPI) ReadFactInLayer(ctx context.Context, layer LayerType, slug string) (*Fact, error) {
-	if layer == "" {
-		return nil, nil
-	}
-	if name, ok := strings.CutPrefix(string(layer), "git_source:"); ok {
-		return k.readGitSourceFact(name, slug)
-	}
-	name, qualified := strings.CutPrefix(string(layer), "vault:")
-	if !qualified && (strings.HasPrefix(string(layer), wikiSourcePrefix) || k.clientForLayer(layer) != nil) {
-		return k.readWikiFact(ctx, layer, slug), nil
-	}
-	if store := vaultForRead(k.FileStores(), name); store != nil {
-		f, err := store.ReadPage(slug)
-		if err == nil {
-			f.SourceLayer = vaultSourceLayer(store)
-		}
-		return f, err
-	}
-	if !qualified {
-		return k.readGitSourceFact(name, slug)
-	}
-	return nil, nil
-}
-
-func (k *KnowledgeAPI) readWikiFact(ctx context.Context, layer LayerType, slug string) *Fact {
-	for _, lc := range k.wikiLayers() {
-		if layer != "" && !lc.matchesWikiLayer(layer) {
-			continue
-		}
-		page, err := lc.client.ReadPage(ctx, slug)
-		if err != nil {
-			continue
-		}
-		f := applyConfidence(Fact{
-			Slug:        page.Slug,
-			Title:       page.Title,
-			Type:        FactType(page.Type),
-			Body:        page.Body,
-			Confidence:  page.Confidence,
-			Status:      page.Status,
-			Tags:        page.Tags,
-			Layer:       lc.layerType,
-			SourceLayer: lc.wikiSourceLayer(),
-		}, confidenceInput{Raw: page.Confidence, HasRaw: page.Confidence > 0, Type: FactType(page.Type), Layer: lc.layerType, Status: page.Status, Tags: page.Tags})
-		return &f
-	}
-	return nil
-}
-
 // Health checks all configured layers and returns their status.
 func (k *KnowledgeAPI) Health(ctx context.Context) []LayerStatus {
-	layers := k.wikiLayers()
-	statuses := make([]LayerStatus, len(layers))
-	for i, lc := range layers {
+	statuses := make([]LayerStatus, len(k.layers))
+	for i, lc := range k.layers {
 		statuses[i] = LayerStatus{
 			Type:    lc.layerType,
 			URL:     lc.client.baseURL,
@@ -285,15 +230,12 @@ func (k *KnowledgeAPI) Stats(ctx context.Context) map[string]interface{} {
 		"engine":  k.config.Engine,
 	}
 
-	layers := k.wikiLayers()
-	vaults := k.FileStores()
-	layerStats := make([]map[string]interface{}, 0, len(layers)+len(vaults))
-	for _, lc := range layers {
+	layerStats := make([]map[string]interface{}, 0, len(k.layers)+len(k.vaults))
+	for _, lc := range k.layers {
 		ls := map[string]interface{}{
-			"type":         lc.layerType,
-			"source_layer": lc.wikiSourceLayer(),
-			"url":          lc.client.baseURL,
-			"healthy":      false,
+			"type":    lc.layerType,
+			"url":     lc.client.baseURL,
+			"healthy": false,
 		}
 		stats, err := lc.client.Stats(ctx)
 		if err == nil {
@@ -307,36 +249,25 @@ func (k *KnowledgeAPI) Stats(ctx context.Context) map[string]interface{} {
 		layerStats = append(layerStats, ls)
 	}
 
-	for _, v := range vaults {
+	for _, v := range k.vaults {
 		vs := v.Stats()
 		layerStats = append(layerStats, map[string]interface{}{
-			"type":         v.Name(),
-			"source_layer": vaultSourceLayer(v),
-			"healthy":      true,
-			"total_pages":  vs.TotalPages,
-			// Aged counts entries older than the primer's aging threshold
-			// by their provenance date (#23961): the re-verification
-			// backlog the dashboard's Knowledge view surfaces.
-			"aged": v.AgedCount(time.Now().AddDate(0, 0, -k.config.Primer.EffectiveMaxAgeDays())),
+			"type":        v.Name(),
+			"healthy":     true,
+			"total_pages": vs.TotalPages,
 		})
 	}
 
-	sources := k.gitSourceSnapshot()
-	gitLayers := gitSourceLayers(sources)
-	for _, gs := range sources {
+	for _, gs := range k.gitSources {
 		info := gs.Info()
-		ls := map[string]interface{}{
+		layerStats = append(layerStats, map[string]interface{}{
 			"type":        "git_source:" + info.Name,
 			"layer":       info.Layer,
 			"url":         info.URL,
 			"subpath":     info.Subpath,
 			"healthy":     info.Ready,
 			"total_pages": info.Pages,
-		}
-		if source := gitLayers[gs]; source != LayerType("git_source:"+info.Name) {
-			ls["source_layer"] = source
-		}
-		layerStats = append(layerStats, ls)
+		})
 	}
 
 	result["layers"] = layerStats
@@ -346,13 +277,6 @@ func (k *KnowledgeAPI) Stats(ctx context.Context) map[string]interface{} {
 }
 
 // CreateFactRequest is the payload for creating a new fact.
-//
-// State is the lifecycle state the fact is created in: empty or "approved"
-// (the default) ingests into the layer as before; "draft" writes the fact
-// into the local vault (channel) named Layer with `state: draft`, because
-// only a local channel records lifecycle state and lets an operator approve
-// or discard the fact later (#17056). Deprecated and superseded are states
-// a fact moves into, never ones it is created in.
 type CreateFactRequest struct {
 	Title      string   `json:"title"`
 	Body       string   `json:"body"`
@@ -360,83 +284,24 @@ type CreateFactRequest struct {
 	Tags       []string `json:"tags"`
 	Layer      string   `json:"layer"`
 	Confidence float64  `json:"confidence"`
-	SourceRef  string   `json:"source_ref,omitempty"`
-	State      string   `json:"state,omitempty"`
-}
-
-var (
-	// ErrNoDraftChannel is returned by CreateFact for a draft fact whose
-	// Layer names no connected local channel.
-	ErrNoDraftChannel = errors.New("draft facts are written to a local channel")
-	// ErrFactExists is returned by CreateFact for a draft fact whose title
-	// maps to an entry that already exists in the channel.
-	ErrFactExists = errors.New("a fact with this title already exists")
-	// ErrReadOnlyLayer is returned by CreateFact when the target is a
-	// read-only source such as a git repository.
-	ErrReadOnlyLayer = errors.New("knowledge layer is read-only")
-	// ErrReservedChannel is returned by CreateFact when the target is the
-	// automation channel the bead synthesizer owns.
-	ErrReservedChannel = errors.New("knowledge channel is reserved for automation")
-)
-
-// ParseCreateState validates the state a fact is created in. Empty means
-// the default (approved); only draft and approved are accepted.
-func ParseCreateState(s string) (LifecycleState, error) {
-	if strings.TrimSpace(s) == "" {
-		return "", nil
-	}
-	st, err := ParseLifecycleState(s)
-	if err != nil {
-		return "", err
-	}
-	if st != StateDraft && st != StateApproved {
-		return "", fmt.Errorf("a fact is created as %s or %s, not %s", StateDraft, StateApproved, st)
-	}
-	return st, nil
 }
 
 // CreateFact ingests a new fact into the specified layer.
 func (k *KnowledgeAPI) CreateFact(ctx context.Context, req CreateFactRequest) error {
-	state, err := ParseCreateState(req.State)
-	if err != nil {
-		return err
+	layer := LayerType(req.Layer)
+	client := k.clientForLayer(layer)
+	if client == nil {
+		return fmt.Errorf("layer %s has no configured endpoint", req.Layer)
 	}
-	// The reserved automation channel is never a user write target, whatever
-	// the requested state; the bead synthesizer owns it (#3581, #21678).
-	if strings.EqualFold(strings.TrimSpace(req.Layer), reservedVaultName) {
-		return fmt.Errorf("%w: %q cannot accept facts; pick or create another channel", ErrReservedChannel, reservedVaultName)
-	}
+
 	fact := ExtractedFact{
 		Title:      req.Title,
 		Body:       req.Body,
 		Type:       FactType(req.Type),
 		Confidence: req.Confidence,
 		Tags:       req.Tags,
-		SourcePR:   createFactSource(req.SourceRef),
+		SourcePR:   "manual",
 		SourceDate: time.Now(),
-	}
-	if state == StateDraft {
-		return k.createDraftFact(req.Layer, fact)
-	}
-
-	layer := LayerType(req.Layer)
-	if strings.HasPrefix(string(layer), "git_source:") {
-		return fmt.Errorf("%w: %s cannot accept facts", ErrReadOnlyLayer, layer)
-	}
-	// A connected local channel is writable too. Mirror ImportFacts and prefer
-	// it over a remote endpoint of the same name, so a hive with only local
-	// channels (the common spoke case) can still create facts (#21678).
-	if v := k.vaultByName(string(layer)); v != nil {
-		if err := v.WriteFacts([]ExtractedFact{fact}); err != nil {
-			return fmt.Errorf("writing fact to channel %q: %w", layer, err)
-		}
-		k.triggerVaultReindex(v.RootDir())
-		k.logger.Info("fact created", "title", req.Title, "channel", layer, "type", req.Type)
-		return nil
-	}
-	client := k.clientForLayer(layer)
-	if client == nil {
-		return fmt.Errorf("layer %s has no configured endpoint", req.Layer)
 	}
 
 	if err := client.IngestFacts(ctx, []ExtractedFact{fact}); err != nil {
@@ -447,80 +312,21 @@ func (k *KnowledgeAPI) CreateFact(ctx context.Context, req CreateFactRequest) er
 	return nil
 }
 
-func createFactSource(sourceRef string) string {
-	sourceRef = strings.TrimSpace(sourceRef)
-	if sourceRef == "" {
-		return "manual"
-	}
-	return sourceRef
-}
-
-// createDraftFact writes fact with `state: draft` into the local channel
-// named channel. A remote wiki layer cannot hold a draft: it records only a
-// status, and an unknown status loads as approved, so a draft sent there
-// would reach primers at once. An existing entry with the same title is
-// never overwritten, so a draft cannot replace an approved fact.
-func (k *KnowledgeAPI) createDraftFact(channel string, fact ExtractedFact) error {
-	v := k.vaultByName(channel)
-	if v == nil {
-		return fmt.Errorf("%w; no channel named %q", ErrNoDraftChannel, channel)
-	}
-	if strings.TrimSpace(fact.Title) == "" {
-		return errors.New("a draft fact needs a title")
-	}
-	if _, err := os.Lstat(v.factPath(fact.Title)); err == nil {
-		return fmt.Errorf("%w in channel %q: %q", ErrFactExists, channel, fact.Title)
-	}
-	fact.State = StateDraft
-	if err := v.WriteFacts([]ExtractedFact{fact}); err != nil {
-		return fmt.Errorf("writing draft fact to channel %q: %w", channel, err)
-	}
-	k.triggerVaultReindex(v.RootDir())
-	k.logger.Info("draft fact created", "title", fact.Title, "channel", channel, "type", fact.Type)
-	return nil
-}
-
 // UpdateFactRequest is the payload for updating an existing fact.
-//
-// State and SupersededBy change a fact's lifecycle (#11102). On a local
-// vault (channel) they rewrite the fact's frontmatter; SupersededBy marks the
-// fact superseded and links both facts. Remote wiki layers only carry a
-// status, so State is forwarded as the status there and SupersededBy is
-// rejected.
 type UpdateFactRequest struct {
-	Title        string   `json:"title"`
-	Body         string   `json:"body"`
-	Type         string   `json:"type"`
-	Tags         []string `json:"tags"`
-	Status       string   `json:"status"`
-	Confidence   float64  `json:"confidence"`
-	State        string   `json:"state,omitempty"`
-	SupersededBy string   `json:"superseded_by,omitempty"`
+	Title      string   `json:"title"`
+	Body       string   `json:"body"`
+	Type       string   `json:"type"`
+	Tags       []string `json:"tags"`
+	Status     string   `json:"status"`
+	Confidence float64  `json:"confidence"`
 }
 
 // UpdateFact modifies an existing fact in the specified layer.
 func (k *KnowledgeAPI) UpdateFact(ctx context.Context, layer LayerType, slug string, req UpdateFactRequest) error {
-	if req.State != "" || req.SupersededBy != "" {
-		if v := k.vaultByName(string(layer)); v != nil {
-			return k.updateVaultLifecycle(v, slug, req)
-		}
-	}
-
 	client := k.clientForLayer(layer)
 	if client == nil {
 		return fmt.Errorf("layer %s has no configured endpoint", layer)
-	}
-	if req.SupersededBy != "" {
-		return fmt.Errorf("layer %s does not support supersession links; supersede facts in a local channel", layer)
-	}
-	if req.State != "" {
-		st, err := ParseLifecycleState(req.State)
-		if err != nil {
-			return err
-		}
-		if req.Status == "" {
-			req.Status = string(st)
-		}
 	}
 
 	update := pageUpdateRequest{
@@ -537,158 +343,6 @@ func (k *KnowledgeAPI) UpdateFact(ctx context.Context, layer LayerType, slug str
 	}
 
 	k.logger.Info("fact updated", "slug", slug, "layer", layer)
-	return nil
-}
-
-// updateVaultLifecycle applies a lifecycle change to a fact in a local vault.
-func (k *KnowledgeAPI) updateVaultLifecycle(v *FileStore, slug string, req UpdateFactRequest) error {
-	if req.SupersededBy != "" {
-		if req.State != "" {
-			st, err := ParseLifecycleState(req.State)
-			if err != nil {
-				return err
-			}
-			if st != StateSuperseded {
-				return fmt.Errorf("superseded_by requires state %q, got %q", StateSuperseded, st)
-			}
-		}
-		if err := v.Supersede(slug, req.SupersededBy); err != nil {
-			return fmt.Errorf("superseding fact %s: %w", slug, err)
-		}
-		k.logger.Info("fact superseded", "slug", slug, "superseded_by", req.SupersededBy, "channel", v.Name())
-		return nil
-	}
-	st, err := ParseLifecycleState(req.State)
-	if err != nil {
-		return err
-	}
-	if err := v.SetLifecycleState(slug, st); err != nil {
-		return fmt.Errorf("updating lifecycle of fact %s: %w", slug, err)
-	}
-	k.logger.Info("fact lifecycle updated", "slug", slug, "state", st, "channel", v.Name())
-	return nil
-}
-
-// ErrEntryNotWritable reports that no writable local channel holds the entry.
-var ErrEntryNotWritable = errors.New("knowledge entry not found in a writable channel")
-
-// ErrReplacementNotInChannel reports that a supersession target is missing
-// from the channel holding the superseded entry.
-var ErrReplacementNotInChannel = errors.New("replacement entry not found in the same channel")
-
-// EntryStateChange describes a lifecycle change applied by SetEntryState.
-type EntryStateChange struct {
-	Channel  string
-	Previous LifecycleState
-	Fact     *Fact
-}
-
-// SetEntryState changes the lifecycle state of the entry id in whichever
-// writable local channel holds it. A non-empty supersededBy marks the entry
-// superseded by that entry, which must live in the same channel.
-func (k *KnowledgeAPI) SetEntryState(id string, state LifecycleState, supersededBy string) (EntryStateChange, error) {
-	return k.SetEntryStateInLayer("", id, state, supersededBy)
-}
-
-// SetEntryStateInLayer changes an entry in its identified vault. An empty
-// source retains the legacy lookup by slug for existing callers.
-func (k *KnowledgeAPI) SetEntryStateInLayer(source LayerType, id string, state LifecycleState, supersededBy string) (EntryStateChange, error) {
-	v, before := k.writableVaultHolding(source, id)
-	if v == nil {
-		return EntryStateChange{}, k.notWritableError(id)
-	}
-	if supersededBy != "" {
-		if _, err := v.ReadPage(supersededBy); err != nil {
-			return EntryStateChange{}, ErrReplacementNotInChannel
-		}
-	}
-	change := EntryStateChange{Channel: v.Name(), Previous: before.EffectiveState()}
-	if err := k.updateVaultLifecycle(v, id, UpdateFactRequest{State: string(state), SupersededBy: supersededBy}); err != nil {
-		return change, err
-	}
-	after, err := v.ReadPage(id)
-	if err != nil {
-		return change, err
-	}
-	after.SourceLayer = vaultSourceLayer(v)
-	change.Fact = after
-	return change, nil
-}
-
-// writableVaultHolding returns the first vault holding id whose entries a
-// lifecycle change may rewrite, and the entry as currently stored. The
-// reserved bead-synth vault is skipped except for drained CLI-memory entries
-// (`source: cli-memory`, #17058): the drain writes those once and never
-// rewrites them, so approving or discarding one cannot fight the
-// synthesizer, and review is the only way a drained draft is ever primed.
-func (k *KnowledgeAPI) writableVaultHolding(source LayerType, id string) (*FileStore, *Fact) {
-	if id == "" {
-		return nil, nil
-	}
-	for _, v := range k.FileStores() {
-		if source != "" && source != vaultSourceLayer(v) {
-			continue
-		}
-		f, err := v.ReadPage(id)
-		if err != nil {
-			continue
-		}
-		if v.Name() == reservedVaultName && !strings.EqualFold(strings.TrimSpace(f.Origin), AutoMemoryTag) {
-			continue
-		}
-		return v, f
-	}
-	return nil, nil
-}
-
-// notWritableError is what SetEntryStateInLayer returns when no writable
-// local channel holds id (#23961). The live #23349 run showed the bare
-// sentinel left the operator with nowhere to go: every stale entry lived in
-// a synthesized or git-source layer the state API cannot rewrite. When the
-// entry can be located in a readable source, the error names that layer and
-// the retirement path that does work for non-writable layers, so the next
-// owner run is actionable instead of a dead end.
-func (k *KnowledgeAPI) notWritableError(id string) error {
-	if src := k.locateEntrySource(id); src != "" {
-		return fmt.Errorf("%w: %q is held by the read-only source layer %q; the state API rewrites local writable channels only. Retire it with a retires: registry page in a repository knowledge folder (src/docs/knowledge-lifecycle.md), or re-verify the entry where it is synthesized", ErrEntryNotWritable, id, src)
-	}
-	return ErrEntryNotWritable
-}
-
-// locateEntrySource finds which readable source holds id: any connected
-// vault (including the reserved automation channel), then git sources, then
-// remote wiki layers. It returns the source layer exactly as search results
-// report it, or "" when no source has the entry.
-func (k *KnowledgeAPI) locateEntrySource(id string) LayerType {
-	if id == "" {
-		return ""
-	}
-	for _, v := range k.FileStores() {
-		if _, err := v.ReadPage(id); err == nil {
-			return vaultSourceLayer(v)
-		}
-	}
-	for _, gs := range k.gitSourceSnapshot() {
-		if f, err := k.readGitSourceFact(gs.Config().Name, id); err == nil && f != nil {
-			return f.SourceLayer
-		}
-	}
-	if f := k.readWikiFact(context.Background(), "", id); f != nil {
-		return f.SourceLayer
-	}
-	return ""
-}
-
-// AutoMemoryVault returns the connected bead-synth vault that CLI-memory
-// drains write their drafts into, or nil when it is not connected.
-func (k *KnowledgeAPI) AutoMemoryVault() *FileStore {
-	k.mu.RLock()
-	defer k.mu.RUnlock()
-	for _, v := range k.vaults {
-		if v.Name() == reservedVaultName {
-			return v
-		}
-	}
 	return nil
 }
 
@@ -715,10 +369,6 @@ func (k *KnowledgeAPI) Promoter() *Promoter {
 
 // PromoteFact promotes a fact from one layer to another (upward only).
 func (k *KnowledgeAPI) PromoteFact(ctx context.Context, req PromoteRequest) PromoteResult {
-	if strings.HasPrefix(string(req.FromLayer), wikiSourcePrefix) {
-		source := k.wikiLayerFor(req.FromLayer)
-		return k.promoter.promoteFrom(ctx, req, source.layerType, source.client)
-	}
 	return k.promoter.Promote(ctx, req)
 }
 
@@ -773,14 +423,7 @@ func (k *KnowledgeAPI) ImportFacts(ctx context.Context, layer LayerType, content
 // or nil. The reserved automation vault is intentionally NOT matchable here — it
 // is filtered so it can never be resolved as an import target.
 func (k *KnowledgeAPI) vaultByName(name string) *FileStore {
-	if name == reservedVaultName {
-		return nil
-	}
-	return k.readableVaultByName(name)
-}
-
-func (k *KnowledgeAPI) readableVaultByName(name string) *FileStore {
-	if name == "" {
+	if name == "" || name == reservedVaultName {
 		return nil
 	}
 	k.mu.RLock()
@@ -1020,8 +663,6 @@ func (k *KnowledgeAPI) Vaults() []VaultInfo {
 // GetVaultStore returns the underlying FileStore for a vault by root directory.
 // This is used by the git syncer to trigger reindex after pulls.
 func (k *KnowledgeAPI) GetVaultStore(rootDir string) *FileStore {
-	k.mu.RLock()
-	defer k.mu.RUnlock()
 	for _, v := range k.vaults {
 		if v.RootDir() == rootDir {
 			return v
@@ -1064,48 +705,6 @@ func (k *KnowledgeAPI) ReindexVault(rootDir string) error {
 	return fmt.Errorf("vault not found: %s", rootDir)
 }
 
-// VaultSourceLayerForFile identifies the connected vault at the file's parent directory.
-func (k *KnowledgeAPI) VaultSourceLayerForFile(path string) LayerType {
-	if path == "" {
-		return ""
-	}
-	dir := filepath.Dir(path)
-	k.mu.RLock()
-	defer k.mu.RUnlock()
-	for _, vault := range k.vaults {
-		if filepath.Clean(vault.RootDir()) == dir {
-			return vaultSourceLayer(vault)
-		}
-	}
-	return ""
-}
-
-// Use the vault root to keep selectors stable across changes to display names.
-func vaultSourceLayer(v *FileStore) LayerType {
-	return LayerType(fmt.Sprintf("vault:sha256:%x", sha256.Sum256([]byte(v.RootDir()))))
-}
-
-func vaultForRead(vaults []*FileStore, selector string) *FileStore {
-	if selector == "" {
-		return nil
-	}
-	if digest, ok := strings.CutPrefix(selector, "sha256:"); ok && len(digest) == sha256.Size*2 {
-		source := LayerType("vault:" + selector)
-		for _, v := range vaults {
-			if vaultSourceLayer(v) == source {
-				return v
-			}
-		}
-		return nil
-	}
-	for _, v := range vaults {
-		if v.Name() == selector {
-			return v
-		}
-	}
-	return nil
-}
-
 // SearchAllWithVaults queries wiki layers, file-based vaults, and git sources.
 func (k *KnowledgeAPI) SearchAllWithVaults(ctx context.Context, query string, typeFilter string, limit int) []Fact {
 	k.mu.RLock()
@@ -1114,21 +713,15 @@ func (k *KnowledgeAPI) SearchAllWithVaults(ctx context.Context, query string, ty
 	k.mu.RUnlock()
 
 	results := k.SearchAll(ctx, query, typeFilter, limit)
+
 	for _, v := range vaults {
-		var facts []Fact
 		if query == "" {
-			facts = v.ListPages(typeFilter)
+			results = append(results, v.ListPages(typeFilter)...)
 		} else {
-			facts = v.Search(query, limit)
+			results = append(results, v.Search(query, limit)...)
 		}
-		source := vaultSourceLayer(v)
-		for i := range facts {
-			facts[i].SourceLayer = source
-		}
-		results = append(results, facts...)
 	}
 
-	gitLayers := gitSourceLayers(sources)
 	for _, gs := range sources {
 		if !gs.Ready() {
 			continue
@@ -1142,7 +735,6 @@ func (k *KnowledgeAPI) SearchAllWithVaults(ctx context.Context, query string, ty
 		}
 		for i := range facts {
 			facts[i].Layer = gs.Config().Layer
-			facts[i].SourceLayer = gitLayers[gs]
 		}
 		results = append(results, facts...)
 	}
@@ -1152,110 +744,30 @@ func (k *KnowledgeAPI) SearchAllWithVaults(ctx context.Context, query string, ty
 
 // VaultFacts returns all facts from a specific vault by name.
 func (k *KnowledgeAPI) VaultFacts(name string) []Fact {
-	vaults := k.FileStores()
-	if v := vaultForRead(vaults, name); v != nil {
-		facts := v.ListPages("")
-		source := vaultSourceLayer(v)
-		for i := range facts {
-			facts[i].SourceLayer = source
+	for _, v := range k.vaults {
+		if v.Name() == name {
+			return v.ListPages("")
 		}
-		return facts
 	}
 	return nil
 }
 
 // VaultFact reads a single fact from any connected vault.
 func (k *KnowledgeAPI) VaultFact(slug string) (*Fact, error) {
-	return k.VaultFactInScope("", slug)
-}
-
-// VaultFactInScope reads the first matching vault fact in the given scope.
-// An empty scope searches all vaults.
-func (k *KnowledgeAPI) VaultFactInScope(layer LayerType, slug string) (*Fact, error) {
-	for _, v := range k.FileStores() {
+	for _, v := range k.vaults {
 		fact, err := v.ReadPage(slug)
-		if err == nil && (layer == "" || fact.Layer == layer) {
-			fact.SourceLayer = vaultSourceLayer(v)
+		if err == nil {
 			return fact, nil
 		}
-
 	}
 	return nil, fmt.Errorf("fact not found in any vault: %s", slug)
-}
-
-// FullFact resolves a previously listed/searched fact to its full body when the
-// backing store supports exact reads. List/search APIs may return snippets.
-// The slug can exist in more than one store, so the lifecycle fields of the
-// result are those of the page that was read, not of the listing.
-func (k *KnowledgeAPI) FullFact(ctx context.Context, fact Fact) Fact {
-	if strings.TrimSpace(fact.Slug) == "" {
-		return fact
-	}
-	for _, v := range k.vaults {
-		// A same-slug page from another layer must not supply the body.
-		if full, err := v.ReadPage(fact.Slug); err == nil && (fact.Layer == "" || full.Layer == fact.Layer) {
-			mergeFullFact(&fact, full)
-			if fact.Layer == "" {
-				fact.Layer = full.Layer
-			}
-			return fact
-		}
-	}
-	k.mu.RLock()
-	sources := append([]*GitSource(nil), k.gitSources...)
-	layers := append([]layerClient(nil), k.layers...)
-	k.mu.RUnlock()
-	for _, gs := range sources {
-		if !gs.Ready() || gs.Config().Layer != fact.Layer {
-			continue
-		}
-		if store := gs.Store(); store != nil {
-			if full, err := store.ReadPage(fact.Slug); err == nil {
-				mergeFullFact(&fact, full)
-				return fact
-			}
-		}
-	}
-	for _, lc := range layers {
-		if lc.layerType != fact.Layer {
-			continue
-		}
-		if page, err := lc.client.ReadPage(ctx, fact.Slug); err == nil {
-			fact.Title = page.Title
-			fact.Body = page.Body
-			fact.Type = FactType(page.Type)
-			fact.Confidence = page.Confidence
-			fact.Status = page.Status
-			fact.Tags = page.Tags
-			// A wiki page has no lifecycle fields: its state follows its status.
-			fact.State, fact.Supersedes, fact.SupersededBy = "", "", ""
-			return fact
-		}
-	}
-	return fact
-}
-
-func mergeFullFact(dst *Fact, src *Fact) {
-	if src == nil {
-		return
-	}
-	dst.Title = src.Title
-	dst.Body = src.Body
-	dst.Type = src.Type
-	dst.Confidence = src.Confidence
-	dst.Status = src.Status
-	dst.Tags = src.Tags
-	dst.Related = src.Related
-	dst.State = src.State
-	dst.Supersedes = src.Supersedes
-	dst.SupersededBy = src.SupersededBy
 }
 
 // Layers returns the configured layer types for the frontend.
 func (k *KnowledgeAPI) Layers() []LayerType {
 	seen := make(map[LayerType]bool)
 	var result []LayerType
-	for _, lc := range k.wikiLayers() {
+	for _, lc := range k.layers {
 		if !seen[lc.layerType] {
 			seen[lc.layerType] = true
 			result = append(result, lc.layerType)
@@ -1282,15 +794,7 @@ func (k *KnowledgeAPI) ConnectGitSource(ctx context.Context, config GitSourceCon
 	}
 	k.mu.RUnlock()
 
-	if strings.TrimSpace(config.Branch) == "" {
-		branch, err := ResolveGitSourceDefaultBranch(ctx, config.URL)
-		if err != nil {
-			return fmt.Errorf("git source %s: resolving default branch: %w", config.Name, err)
-		}
-		config.Branch = branch
-	}
-
-	gs := newGitSourceForConnect(config, knowledgeBaseDir, k.logger)
+	gs := newGitSourceForConnect(config, localKnowledgeDir, k.logger)
 	if err := initGitSourceForConnect(gs, ctx); err != nil {
 		return err
 	}
@@ -1299,7 +803,7 @@ func (k *KnowledgeAPI) ConnectGitSource(ctx context.Context, config GitSourceCon
 	k.gitSources = append(k.gitSources, gs)
 	k.mu.Unlock()
 
-	startGitSourceSync(gs, ctx)
+	go startGitSourceSyncLoopForConnect(gs, ctx)
 
 	return nil
 }
@@ -1310,106 +814,14 @@ var (
 	startGitSourceSyncLoopForConnect = (*GitSource).StartSyncLoop
 )
 
-// startGitSourceSync runs gs's sync loop on a per-source context derived from
-// ctx, so DisconnectGitSource and ReplaceGitSource can stop it without
-// waiting for server shutdown. The cancel func is bound before the goroutine
-// starts, so a swap that races the loop start still stops it. The loop hook
-// is read on the caller's goroutine, not inside the new one, so a test that
-// restores it right after ConnectGitSource returns does not race the read.
-func startGitSourceSync(gs *GitSource, ctx context.Context) {
-	loopCtx, done := gs.bindSyncContext(ctx)
-	loop := startGitSourceSyncLoopForConnect
-	go func() {
-		defer close(done)
-		loop(gs, loopCtx)
-	}()
-}
-
-func (k *KnowledgeAPI) gitSourceSnapshot() []*GitSource {
-	k.mu.RLock()
-	defer k.mu.RUnlock()
-	return k.gitSources
-}
-
-func gitSourceID(gs *GitSource) string {
-	cfg := gs.Config()
-	return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(cfg.URL+"\x00"+cfg.Subpath)))
-}
-
-func gitSourceLayers(sources []*GitSource) map[*GitSource]LayerType {
-	counts := make(map[string]int, len(sources))
-	for _, gs := range sources {
-		counts[gs.Config().Name]++
-	}
-	layers := make(map[*GitSource]LayerType, len(sources))
-	for _, gs := range sources {
-		name := gs.Config().Name
-		if counts[name] > 1 || strings.HasPrefix(name, "sha256:") {
-			name = gitSourceID(gs)
-		}
-		layers[gs] = LayerType("git_source:" + name)
-	}
-	return layers
-}
-
-func gitSourceForRead(sources []*GitSource, selector string) *GitSource {
-	if selector == "" {
-		return nil
-	}
-	if strings.HasPrefix(selector, "sha256:") {
-		for _, gs := range sources {
-			if gitSourceID(gs) == selector {
-				if gs.Ready() {
-					return gs
-				}
-				return nil
-			}
-		}
-	}
-	for _, gs := range sources {
-		if gs.Config().Name == selector && gs.Ready() {
-			return gs
+// GetGitSourceStore returns the underlying FileStore for a git source by name.
+func (k *KnowledgeAPI) GetGitSourceStore(name string) *FileStore {
+	for _, gs := range k.gitSources {
+		if gs.Config().Name == name && gs.Ready() {
+			return gs.Store()
 		}
 	}
 	return nil
-}
-
-// GetGitSourceStore returns the underlying FileStore for a Git source name or ID.
-func (k *KnowledgeAPI) GetGitSourceStore(selector string) *FileStore {
-	if gs := gitSourceForRead(k.gitSourceSnapshot(), selector); gs != nil {
-		return gs.Store()
-	}
-	return nil
-}
-
-// GitSourceFacts lists facts from the Git source addressed by selector.
-func (k *KnowledgeAPI) GitSourceFacts(selector, typeFilter string) []Fact {
-	sources := k.gitSourceSnapshot()
-	gs := gitSourceForRead(sources, selector)
-	if gs == nil {
-		return nil
-	}
-	facts := gs.Store().ListPages(typeFilter)
-	source := gitSourceLayers(sources)[gs]
-	layer := LayerType("git_source:" + gs.Config().Name)
-	for i := range facts {
-		facts[i].Layer = layer
-		facts[i].SourceLayer = source
-	}
-	return facts
-}
-
-func (k *KnowledgeAPI) readGitSourceFact(selector, slug string) (*Fact, error) {
-	gs := gitSourceForRead(k.gitSourceSnapshot(), selector)
-	if gs == nil {
-		return nil, nil
-	}
-	f, err := gs.Store().ReadPage(slug)
-	if err == nil {
-		f.Layer = LayerType("git_source:" + gs.Config().Name)
-		f.SourceLayer = LayerType("git_source:" + selector)
-	}
-	return f, err
 }
 
 // DisconnectGitSource removes a git source by URL and subpath.
@@ -1417,204 +829,25 @@ func (k *KnowledgeAPI) DisconnectGitSource(url, subpath string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
-	var removed *GitSource
+	found := false
 	newSources := make([]*GitSource, 0, len(k.gitSources))
 	for _, gs := range k.gitSources {
 		if gs.Config().URL == url && gs.Config().Subpath == subpath {
-			removed = gs
+			found = true
 			continue
 		}
 		newSources = append(newSources, gs)
 	}
-	if removed == nil {
-		return fmt.Errorf("%w: %s (subpath: %s)", ErrGitSourceNotFound, url, subpath)
+	if !found {
+		return fmt.Errorf("git source not found: %s (subpath: %s)", url, subpath)
 	}
 	k.gitSources = newSources
-	removed.StopSyncLoop()
 	k.logger.Info("git source disconnected", "url", url, "subpath", subpath)
 	return nil
 }
 
-// ErrGitSourceNotFound reports that no connected git source matches the
-// requested url+subpath identity.
-var ErrGitSourceNotFound = errors.New("git source not found")
-
-// ErrGitSourceConflict reports that a different connected git source already
-// owns the requested url+subpath identity.
-var ErrGitSourceConflict = errors.New("git source already connected")
-
-// UpdateGitSourceMetadata changes the display name and layer of the git source
-// identified by url+subpath in place. The clone, index and sync loop are kept
-// (the replacement inherits the loop's cancel func), so correcting a name or
-// layer never re-clones.
-func (k *KnowledgeAPI) UpdateGitSourceMetadata(url, subpath, name string, layer LayerType) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	for i, gs := range k.gitSources {
-		cfg := gs.Config()
-		if cfg.URL != url || cfg.Subpath != subpath {
-			continue
-		}
-		cfg.Name = name
-		cfg.Layer = layer
-		k.gitSources[i] = gs.withConfig(cfg)
-		k.logger.Info("git source metadata updated", "url", url, "subpath", subpath, "name", name, "layer", layer)
-		return nil
-	}
-	return fmt.Errorf("%w: %s (subpath: %s)", ErrGitSourceNotFound, url, subpath)
-}
-
-// ReplaceGitSource swaps the git source identified by oldURL+oldSubpath for a
-// freshly cloned and indexed source described by config. The old source keeps
-// serving, and its clone directory is left untouched, until the new one is
-// ready, so a failed clone leaves it exactly in place. When the two resolve
-// to the same clone directory (only the branch moved, or the URL changed by
-// scheme or a `.git` suffix that the slug strips) the new branch is cloned
-// into a sibling staging directory and renamed over the old clone only after
-// it has been indexed; reusing the old checkout would silently keep its
-// branch. The old source's sync loop is
-// stopped once it is swapped out, so nothing keeps pulling the old remote. If
-// the old source was disconnected while the clone ran, the new source is not
-// published: the operator's Remove wins and ErrGitSourceNotFound is returned.
-func (k *KnowledgeAPI) ReplaceGitSource(ctx context.Context, oldURL, oldSubpath string, config GitSourceConfig) error {
-	config.URL = strings.TrimSpace(config.URL)
-	if err := ValidateGitSourceURLContext(ctx, config.URL); err != nil {
-		return fmt.Errorf("invalid git source url: %w", err)
-	}
-
-	var old *GitSource
-	k.mu.RLock()
-	for _, gs := range k.gitSources {
-		cfg := gs.Config()
-		if cfg.URL == oldURL && cfg.Subpath == oldSubpath {
-			old = gs
-		} else if cfg.URL == config.URL && cfg.Subpath == config.Subpath {
-			k.mu.RUnlock()
-			return fmt.Errorf("%w: %s (subpath: %s)", ErrGitSourceConflict, config.URL, config.Subpath)
-		}
-	}
-	k.mu.RUnlock()
-	if old == nil {
-		return fmt.Errorf("%w: %s (subpath: %s)", ErrGitSourceNotFound, oldURL, oldSubpath)
-	}
-
-	if strings.TrimSpace(config.Branch) == "" {
-		branch, err := ResolveGitSourceDefaultBranch(ctx, config.URL)
-		if err != nil {
-			return fmt.Errorf("git source %s: resolving default branch: %w", config.Name, err)
-		}
-		config.Branch = branch
-	}
-
-	gs := newGitSourceForConnect(config, knowledgeBaseDir, k.logger)
-	finalDir := gs.CloneDir()
-	// Compare clone directories, not URL+subpath: the slug strips the scheme
-	// and a ".git" suffix, so a URL edit can still land on the old checkout.
-	sameCloneDir := finalDir == old.CloneDir()
-	var staging string
-	if sameCloneDir {
-		dir, err := gitSourceStagingDir(finalDir)
-		if err != nil {
-			return fmt.Errorf("git source %s: preparing staging clone: %w", config.Name, err)
-		}
-		staging = dir
-		gs.relocate(staging)
-		// Whether the clone fails or is promoted, nothing must be left behind.
-		defer os.RemoveAll(staging)
-	}
-	if err := initGitSourceForConnect(gs, ctx); err != nil {
-		return err
-	}
-	var promote func() error
-	if sameCloneDir {
-		promote = func() error {
-			if err := promoteStagedClone(staging, finalDir); err != nil {
-				return fmt.Errorf("git source %s: promoting staged clone: %w", config.Name, err)
-			}
-			gs.relocate(finalDir)
-			return nil
-		}
-	}
-
-	if err := k.swapGitSource(ctx, oldURL, oldSubpath, gs, promote); err != nil {
-		return err
-	}
-	startGitSourceSync(gs, ctx)
-	k.logger.Info("git source replaced",
-		"old_url", oldURL, "old_subpath", oldSubpath,
-		"url", config.URL, "subpath", config.Subpath, "branch", gs.Config().Branch)
-	return nil
-}
-
-// gitSourceStagingDir returns a fresh, empty sibling of finalDir for a
-// replacement clone to land in. git clone accepts an existing empty directory.
-func gitSourceStagingDir(finalDir string) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(finalDir), 0o755); err != nil {
-		return "", err
-	}
-	return os.MkdirTemp(filepath.Dir(finalDir), filepath.Base(finalDir)+".staging-")
-}
-
-// promoteStagedClone moves the indexed staging clone into finalDir. The old
-// clone is renamed aside first (an atomic step that never leaves finalDir
-// half-removed) and deleted only after the new clone is in place. If the final
-// rename fails the old clone is put back so the still-serving source keeps
-// its files.
-func promoteStagedClone(staging, finalDir string) error {
-	trash := finalDir + ".replaced-" + filepath.Base(staging)
-	hadOld := true
-	if err := os.Rename(finalDir, trash); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("moving old clone aside: %w", err)
-		}
-		hadOld = false
-	}
-	if err := os.Rename(staging, finalDir); err != nil {
-		if hadOld {
-			_ = os.Rename(trash, finalDir)
-		}
-		return fmt.Errorf("moving staged clone into place: %w", err)
-	}
-	if hadOld {
-		_ = os.RemoveAll(trash)
-	}
-	return nil
-}
-
-// swapGitSource publishes gs under url+subpath in place of the source that
-// held that identity, stopping the replaced source's sync loop so it no longer
-// pulls its remote or re-indexes its detached store. The identity is matched
-// under the lock, so a source disconnected while the replacement clone ran is
-// not resurrected: swapGitSource returns ErrGitSourceNotFound and gs is never
-// published. promote, when non-nil, runs under the same lock just before gs is
-// published; it moves a staged clone into place. The old loop is stopped (and
-// has returned) before promote runs, so no `git pull` is writing into the
-// clone while it is renamed aside; if promote fails the swap is aborted, the
-// old source stays published and its sync loop is restarted on ctx.
-func (k *KnowledgeAPI) swapGitSource(ctx context.Context, url, subpath string, gs *GitSource, promote func() error) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	for i, cur := range k.gitSources {
-		if cur.Config().URL != url || cur.Config().Subpath != subpath {
-			continue
-		}
-		cur.StopSyncLoop()
-		if promote != nil {
-			if err := promote(); err != nil {
-				startGitSourceSync(cur, ctx)
-				return err
-			}
-		}
-		k.gitSources[i] = gs
-		return nil
-	}
-	return fmt.Errorf("%w: %s (subpath: %s)", ErrGitSourceNotFound, url, subpath)
-}
-
 // GitSources returns info about all connected git sources.
 func (k *KnowledgeAPI) GitSources() []GitSourceInfo {
-	k.mu.RLock()
-	defer k.mu.RUnlock()
 	infos := make([]GitSourceInfo, len(k.gitSources))
 	for i, gs := range k.gitSources {
 		infos[i] = gs.Info()
@@ -1647,26 +880,6 @@ func (k *KnowledgeAPI) ImportDocument(ctx context.Context, config DocSourceConfi
 
 	k.triggerVaultReindex(vaultDir)
 	return meta, nil
-}
-
-// DocumentSlug returns the slug a document named name is stored under, the
-// same key GetDocument and DeleteDocument take.
-func DocumentSlug(name string) string { return slugify(name) }
-
-// EnsureDocument imports config unless a document with the same slug is
-// already loaded (typically reloaded from its on-disk metadata at startup).
-// imported reports whether a fresh import ran. It is the boot path for
-// knowledge.documents: a configured document whose on-disk state was lost is
-// re-imported instead of silently disappearing (#18058).
-func (k *KnowledgeAPI) EnsureDocument(ctx context.Context, config DocSourceConfig) (meta *DocMetadata, imported bool, err error) {
-	if existing, getErr := k.GetDocument(DocumentSlug(config.Name)); getErr == nil {
-		return existing, false, nil
-	}
-	meta, err = k.ImportDocument(ctx, config)
-	if err != nil {
-		return nil, false, err
-	}
-	return meta, true, nil
 }
 
 // ListDocuments returns metadata for all imported documents.
@@ -2026,7 +1239,7 @@ func (k *KnowledgeAPI) ObsidianSync(ctx context.Context, req ObsidianSyncRequest
 }
 
 func (k *KnowledgeAPI) obsidianSyncToFile(slug, title, factType, layer string, confidence float64, tags []string, req ObsidianSyncRequest) string {
-	dir := filepath.Join(knowledgeBaseDir, layer)
+	dir := filepath.Join(localKnowledgeDir, layer)
 	_ = os.MkdirAll(dir, 0o755)
 
 	filename := slug + ".md"
@@ -2035,14 +1248,14 @@ func (k *KnowledgeAPI) obsidianSyncToFile(slug, title, factType, layer string, c
 
 	var buf strings.Builder
 	buf.WriteString("---\n")
-	fmt.Fprintf(&buf, "title: %s\n", sanitizeFrontmatterValue(title))
-	fmt.Fprintf(&buf, "type: %s\n", sanitizeFrontmatterValue(factType))
-	fmt.Fprintf(&buf, "layer: %s\n", sanitizeFrontmatterValue(layer))
+	fmt.Fprintf(&buf, "title: %s\n", title)
+	fmt.Fprintf(&buf, "type: %s\n", factType)
+	fmt.Fprintf(&buf, "layer: %s\n", layer)
 	fmt.Fprintf(&buf, "confidence: %.2f\n", confidence)
 	if len(tags) > 0 {
-		fmt.Fprintf(&buf, "tags: [%s]\n", sanitizeFrontmatterList(tags))
+		fmt.Fprintf(&buf, "tags: [%s]\n", strings.Join(tags, ", "))
 	}
-	fmt.Fprintf(&buf, "source: obsidian:%s\n", sanitizeFrontmatterValue(req.Vault()))
+	fmt.Fprintf(&buf, "source: obsidian:%s\n", req.Vault())
 	fmt.Fprintf(&buf, "synced: %s\n", time.Now().UTC().Format(time.RFC3339))
 	buf.WriteString("---\n\n")
 	buf.WriteString(req.Content)
@@ -2161,37 +1374,13 @@ func extractFrontmatterFloat(fm map[string]interface{}, key string, defaultVal f
 	}
 }
 
-const wikiSourcePrefix = "wiki:"
-
-func (lc layerClient) wikiSourceLayer() LayerType {
-	key := string(lc.layerType) + "\x00" + lc.client.baseURL
-	return LayerType(fmt.Sprintf("%ssha256:%x", wikiSourcePrefix, sha256.Sum256([]byte(key))))
-}
-
-func (lc layerClient) matchesWikiLayer(layer LayerType) bool {
-	if strings.HasPrefix(string(layer), wikiSourcePrefix) {
-		return lc.wikiSourceLayer() == layer
-	}
-	return lc.layerType == layer
-}
-
-func (k *KnowledgeAPI) wikiLayers() []layerClient {
-	k.mu.RLock()
-	defer k.mu.RUnlock()
-	return k.layers
-}
-
-func (k *KnowledgeAPI) wikiLayerFor(layer LayerType) layerClient {
-	for _, lc := range k.wikiLayers() {
-		if lc.matchesWikiLayer(layer) {
-			return lc
+func (k *KnowledgeAPI) clientForLayer(layer LayerType) *Client {
+	for _, lc := range k.layers {
+		if lc.layerType == layer {
+			return lc.client
 		}
 	}
-	return layerClient{}
-}
-
-func (k *KnowledgeAPI) clientForLayer(layer LayerType) *Client {
-	return k.wikiLayerFor(layer).client
+	return nil
 }
 
 func parseJSONFacts(content string, facts *[]ExtractedFact) error {
@@ -2273,12 +1462,13 @@ func parseMarkdownFacts(content string) []ExtractedFact {
 				title = title[:idx]
 				current = &ExtractedFact{
 					Title:      title,
+					Body:       body,
 					Type:       FactPattern,
 					Confidence: 0.6,
 					SourcePR:   "import",
 					SourceDate: time.Now(),
 				}
-				bodyLines = []string{body}
+				bodyLines = nil
 			}
 			continue
 		}

@@ -70,10 +70,8 @@ func TestValidateBackend_RejectsUnknownWithHelpfulMessage(t *testing.T) {
 // the configured gateways when there are any.
 func TestValidateBackend_AcceptsConfiguredGatewayName(t *testing.T) {
 	g := GovernorConfig{
-		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
-			Gateways: []GatewayConfig{
-				{Name: "ibm-granite-prod", Kind: GatewayKindWatsonx, Endpoint: "https://us-south.ml.cloud.ibm.com/ml/gateway"},
-			},
+		Gateways: []GatewayConfig{
+			{Name: "ibm-granite-prod", Kind: GatewayKindWatsonx, Endpoint: "https://us-south.ml.cloud.ibm.com/ml/gateway"},
 		},
 	}
 	if err := g.ValidateBackend("ibm-granite-prod"); err != nil {
@@ -114,9 +112,7 @@ func TestValidate_AgentBackendGate(t *testing.T) {
 		return &Config{
 			Project: ProjectConfig{Org: "my-org"},
 			GitHub:  GitHubConfig{Token: "t"},
-			AgentRuntimeConfig: AgentRuntimeConfig{
-				Agents: map[string]AgentConfig{"ci-maintainer": {Backend: backend}},
-			},
+			Agents:  map[string]AgentConfig{"ci-maintainer": {Backend: backend}},
 		}
 	}
 	if err := base("watsonx").validate(); err != nil {

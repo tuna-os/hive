@@ -11,7 +11,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/hivecommons/crux/agent/tmux"
 	"github.com/hivecommons/hive/pkg/tui/client"
 )
 
@@ -80,14 +79,14 @@ func tmuxSessionFor(agent string) string {
 }
 
 // attachCmdFor constructs, but does not run, the interactive command for an
-// agent. The tmux funnel resolves tmux through PATH while retaining "tmux"
-// as Args[0], so the command is both directly executable and easy to audit
-// as exactly `tmux attach -t hive-<agent>`.
+// agent. exec.Command resolves tmux through PATH while retaining "tmux" as
+// Args[0], so the command is both directly executable and easy to audit as
+// exactly `tmux attach -t hive-<agent>`.
 func attachCmdFor(agent string) (*exec.Cmd, error) {
-	if _, err := tmux.LookPath(); err != nil {
+	if _, err := exec.LookPath("tmux"); err != nil {
 		return nil, &tmuxNotFoundError{err: err}
 	}
-	return tmux.Attach(tmuxSessionFor(agent)), nil
+	return exec.Command("tmux", "attach", "-t", tmuxSessionFor(agent)), nil
 }
 
 // attachDialTimeout bounds the remote dial that runs before the TUI suspends.
@@ -135,7 +134,8 @@ func localAttachTarget(agent string) (*exec.Cmd, error) {
 		return nil, err
 	}
 	session := tmuxSessionFor(agent)
-	output, err := tmux.HasSession(session)
+	check := exec.Command(cmd.Path, "has-session", "-t", session)
+	output, err := check.CombinedOutput()
 	if err != nil {
 		// tmux diagnostics are one or two short stderr lines. Folding them
 		// keeps the message a single line even when a platform emits both.

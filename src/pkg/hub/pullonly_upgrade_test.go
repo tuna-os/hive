@@ -39,7 +39,7 @@ func pullOnlyTestServer(t *testing.T) *HubServer {
 		timeline:         newTimelineStore(),
 		heartbeatUpgrade: make(map[string]string),
 		clusters: map[string]ClusterConfig{
-			"hive-oke": {ID: "hive-oke", InCluster: true, Domain: "hive.hivecommons.dev"},
+			"hive-oke": {ID: "hive-oke", InCluster: true, Domain: "hive.kubestellar.io"},
 			// The hub cannot WRITE here (audit-8 F21) — but its spokes pull
 			// their upgrades over their own outbound heartbeat, so this must
 			// NOT affect whether an upgrade is armed.
@@ -65,7 +65,7 @@ func TestPullOnlyHiveThatHeartbeatsStillUpgrades(t *testing.T) {
 	s := pullOnlyTestServer(t)
 	s.forgetUncollectibleUpgrade("pull-live")
 	saveSaaSHive(&SaaSHive{
-		ID: "pull-live", Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant,
+		ID: "pull-live", Owner: "alice", AutoUpgrade: true,
 		Status: "running", ClusterID: "vllm-d",
 	})
 	// On a pull-only cluster, but ALIVE and collecting instructions.
@@ -101,7 +101,7 @@ func TestAutoUpgradeNotArmedForNeverHeartbeatedHive(t *testing.T) {
 	s := pullOnlyTestServer(t)
 	s.forgetUncollectibleUpgrade("ph-1")
 	saveSaaSHive(&SaaSHive{
-		ID: "ph-1", Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant,
+		ID: "ph-1", Owner: "alice", AutoUpgrade: true,
 		Status: "running", ClusterID: "vllm-d",
 	})
 	// The live wedged shape: no LastHeartbeat at all.
@@ -130,7 +130,7 @@ func TestAutoUpgradeNotArmedForLongDeadHive(t *testing.T) {
 	s := pullOnlyTestServer(t)
 	s.forgetUncollectibleUpgrade("dead-1")
 	saveSaaSHive(&SaaSHive{
-		ID: "dead-1", Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant,
+		ID: "dead-1", Owner: "alice", AutoUpgrade: true,
 		Status: "running", ClusterID: "hive-oke",
 	})
 	s.registry.Hives = []RegistryEntry{{
@@ -158,7 +158,7 @@ func TestBrieflyQuietHiveStillUpgrades(t *testing.T) {
 	s := pullOnlyTestServer(t)
 	s.forgetUncollectibleUpgrade("quiet-1")
 	saveSaaSHive(&SaaSHive{
-		ID: "quiet-1", Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant,
+		ID: "quiet-1", Owner: "alice", AutoUpgrade: true,
 		Status: "running", ClusterID: "vllm-d",
 	})
 	// 20 minutes quiet: past maxHeartbeatAge (5m, the Online pill), well inside
@@ -186,7 +186,7 @@ func TestStaleUpgradeNotReArmedForUncollectibleHive(t *testing.T) {
 	s := pullOnlyTestServer(t)
 	s.forgetUncollectibleUpgrade("ph-2")
 	saveSaaSHive(&SaaSHive{
-		ID: "ph-2", Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant,
+		ID: "ph-2", Owner: "alice", AutoUpgrade: true,
 		Status: "running", ClusterID: "vllm-d",
 	})
 	s.registry.Hives = []RegistryEntry{{
@@ -221,7 +221,7 @@ func TestStaleUpgradeStillRecoveredForLiveHive(t *testing.T) {
 	s := pullOnlyTestServer(t)
 	s.forgetUncollectibleUpgrade("ok-2")
 	saveSaaSHive(&SaaSHive{
-		ID: "ok-2", Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant,
+		ID: "ok-2", Owner: "alice", AutoUpgrade: true,
 		Status: "running", ClusterID: "vllm-d",
 	})
 	s.registry.Hives = []RegistryEntry{{
@@ -252,7 +252,7 @@ func TestUncollectibleUpgradeCannotAccumulateStaleness(t *testing.T) {
 	s := pullOnlyTestServer(t)
 	s.forgetUncollectibleUpgrade("ph-3")
 	saveSaaSHive(&SaaSHive{
-		ID: "ph-3", Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant,
+		ID: "ph-3", Owner: "alice", AutoUpgrade: true,
 		Status: "running", ClusterID: "vllm-d",
 	})
 	s.registry.Hives = []RegistryEntry{{ID: "ph-3", GitBranch: "v4", GitHash: "old1234"}}
@@ -285,7 +285,7 @@ func TestUncollectibleUpgradeIsSurfacedNotSilent(t *testing.T) {
 	s := pullOnlyTestServer(t)
 	s.forgetUncollectibleUpgrade("ph-4")
 	saveSaaSHive(&SaaSHive{
-		ID: "ph-4", Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant,
+		ID: "ph-4", Owner: "alice", AutoUpgrade: true,
 		Status: "running", ClusterID: "vllm-d",
 	})
 	s.registry.Hives = []RegistryEntry{{ID: "ph-4", GitBranch: "v4", GitHash: "old1234"}}
@@ -318,7 +318,7 @@ func TestUncollectibleRefusalIsDeduplicated(t *testing.T) {
 	s := pullOnlyTestServer(t)
 	s.forgetUncollectibleUpgrade("ph-5")
 	saveSaaSHive(&SaaSHive{
-		ID: "ph-5", Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant,
+		ID: "ph-5", Owner: "alice", AutoUpgrade: true,
 		Status: "running", ClusterID: "vllm-d",
 	})
 	s.registry.Hives = []RegistryEntry{{ID: "ph-5", GitBranch: "v4", GitHash: "old1234"}}
@@ -378,8 +378,8 @@ func TestUpgradeBranchDefaultsToHubBranchNotV2(t *testing.T) {
 		t.Errorf("upgradeBranchOrDefault(\"v2\") = %q, want v2 — an explicit branch always wins", got)
 	}
 	s2 := &HubServer{logger: slog.Default()}
-	if got := s2.upgradeBranchOrDefault(""); got != fallbackReleaseLine {
-		t.Errorf("with no hub branch, upgradeBranchOrDefault(\"\") = %q, want the stable release line %q (v2 is retired, #8061)", got, fallbackReleaseLine)
+	if got := s2.upgradeBranchOrDefault(""); got != "v2" {
+		t.Errorf("with no hub branch, upgradeBranchOrDefault(\"\") = %q, want v2", got)
 	}
 }
 
@@ -399,7 +399,7 @@ func TestLiveHiveNeverTargetedWithForeignBranchSHA(t *testing.T) {
 	latestSHAMu.Unlock()
 
 	saveSaaSHive(&SaaSHive{
-		ID: "live-nobranch", Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant,
+		ID: "live-nobranch", Owner: "alice", AutoUpgrade: true,
 		Status: "running", ClusterID: "vllm-d",
 	})
 	// GitBranch empty, but heartbeating — so it WILL collect whatever we arm.
@@ -444,7 +444,7 @@ func TestUpgradePathNeverShellsOutToCluster(t *testing.T) {
 		Domain: "r.example.com",
 	}
 	saveSaaSHive(&SaaSHive{
-		ID: "nopush", Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant,
+		ID: "nopush", Owner: "alice", AutoUpgrade: true,
 		Status: "running", ClusterID: "remote",
 	})
 	s.registry.Hives = []RegistryEntry{{
@@ -522,7 +522,6 @@ func TestAutoUpgradeToggleWorksUnderPull(t *testing.T) {
 	saveSaaSHive(&SaaSHive{
 		ID: "toggle-1", Owner: "alice", Status: "running",
 		ClusterID: "vllm-d", AutoUpgrade: false,
-		AutoUpgradeMode: AutoUpgradeModeInstant,
 	})
 	s.registry.Hives = []RegistryEntry{{
 		ID: "toggle-1", GitBranch: "v4", GitHash: "old1234",
@@ -530,9 +529,7 @@ func TestAutoUpgradeToggleWorksUnderPull(t *testing.T) {
 	}}
 
 	mkUser(t, "alice")
-	// The toggle stores the request's mode verbatim, and an empty mode now
-	// means daily (#11822), so ask for instant explicitly to arm this cycle.
-	req := setPathValue(reqWithUser("PUT", "/au", `{"auto_upgrade":true,"auto_upgrade_mode":"instant"}`, "alice"), "id", "toggle-1")
+	req := setPathValue(reqWithUser("PUT", "/au", `{"auto_upgrade":true}`, "alice"), "id", "toggle-1")
 	rec := httptest.NewRecorder()
 	s.handleToggleAutoUpgrade(rec, req)
 

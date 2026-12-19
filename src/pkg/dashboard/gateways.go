@@ -1,5 +1,18 @@
 package dashboard
 
+// Gateways CRUD for the dashboard's "Model Gateways" config tab. A hive may
+// configure several named, OpenAI-compatible model gateways at once
+// (OpenRouter, a LiteLLM proxy, vLLM, llm-d, or a custom endpoint); each agent
+// routes through one by naming it as its backend. This file generalizes the
+// single-gateway LiteLLM handlers (handleGovernorLiteLLM et al.) into list /
+// upsert / delete / test over Governor.Gateways, while the legacy LiteLLM
+// routes keep working (a legacy-only hive surfaces its synthesized "litellm"
+// gateway via ResolvedGateways()).
+//
+// SECRETS: a key VALUE typed in the UI is written to an owner-only file on the
+// PVC (like the LiteLLM key path) and only the FILE PATH is stored in
+// hive.yaml — the key value never enters hive.yaml, logs, or API responses.
+
 import (
 	"context"
 	"errors"
@@ -9,18 +22,52 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
-	"github.com/hivecommons/hive/pkg/keystore"
+	"github.com/hivecommons/hive/pkg/watsonx"
 )
 
 // watsonxProbeMintTimeout bounds the IAM token mint done just to run a
 // save-time/discover /v1/models probe, so a slow IAM endpoint cannot stall the
 // dashboard request. Independent of the probe's own HTTP timeout.
 const watsonxProbeMintTimeout = 10 * time.Second
+
+// watsonxEndpointForRegion builds the watsonx model-gateway base URL for a
+// region slug, falling back to the default region when blank. Mirrors how the
+// UI preset fills the endpoint.
+//
+// The template itself now lives in pkg/watsonx so the AGENT LAUNCH path can
+// resolve the same endpoint for an agent whose backend is "watsonx"; this is a
+// thin delegate kept for call-site readability inside the dashboard.
+func watsonxEndpointForRegion(region string) string {
+	return watsonx.EndpointForRegion(region)
+}
+
+// gatewayProbeAuth resolves the bearer + extra request headers a /v1/models
+// probe (or model discovery) should present for a gateway. For every kind
+// except watsonx this is just the resolved key as the Bearer and no extra
+// headers — identical to the prior behavior. For watsonx it mints (and caches)
+// an IAM token from the resolved IBM Cloud API key and adds the X-IBM-Project-ID
+// header; a mint failure is returned so the probe surfaces a real error instead
+// of silently sending the raw key. Never logs the key or token.
+func gatewayProbeAuth(kind, key, projectID string) (bearer string, headers map[string]string, err error) {
+	if kind != config.GatewayKindWatsonx {
+		return key, nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), watsonxProbeMintTimeout)
+	defer cancel()
+	token, err := watsonx.DefaultMinter.Token(ctx, key)
+	if err != nil {
+		return "", nil, err
+	}
+	headers = map[string]string{}
+	if projectID != "" {
+		headers[watsonx.ProjectIDHeader] = projectID
+	}
+	return token, headers, nil
+}
 
 const (
 	// gatewaySecretFileMode / gatewaySecretDirMode keep gateway key files
@@ -40,15 +87,26 @@ const (
 	gatewayKeyNameMaxLen = 128
 )
 
+// validGatewayKinds is the set of kinds the UI presets map to. An empty kind is
+// accepted and treated as custom (the endpoint is what actually routes).
+var validGatewayKinds = map[string]bool{
+	config.GatewayKindOpenRouter: true,
+	config.GatewayKindLiteLLM:    true,
+	config.GatewayKindVLLM:       true,
+	config.GatewayKindLLMD:       true,
+	config.GatewayKindWatsonx:    true,
+	config.GatewayKindCustom:     true,
+}
+
 // gatewaySectionResponse builds the safe JSON shape for one gateway. It NEVER
 // returns a key value — only the env-var NAME and file PATH already in the
 // struct (both are references, safe to expose), plus a hasKey flag and a masked
 // tail hint resolved from those references.
 func gatewaySectionResponse(gw config.GatewayConfig) map[string]interface{} {
-	key, keySource := gw.ResolveAPIKeyWithSource()
-	keySHA256 := ""
+	key := gw.ResolveAPIKey()
+	keyHint := ""
 	if key != "" {
-		keySHA256 = config.APIKeySHA256(key)
+		keyHint = maskSecretHint(key)
 	}
 	return map[string]interface{}{
 		"name":          gw.Name,
@@ -64,17 +122,12 @@ func gatewaySectionResponse(gw config.GatewayConfig) map[string]interface{} {
 		"project_id": gw.ProjectID,
 		"region":     gw.Region,
 		"hasKey":     key != "",
-		"keySHA256":  keySHA256,
+		"keyHint":    keyHint,
 		// keyName is the operator-chosen LABEL for this gateway's key, not the
 		// key value — safe to serialize. Empty on gateways that never recorded
 		// a name (the dashboard renders that as "(unnamed)"), so no
 		// backwards-compat break.
 		"keyName": gw.KeyName,
-		// hive#18533: where the key actually came from (never the value), and
-		// whether the configured api_key_file is one hive will read.
-		"keySource":            redactSecret(keySource, key),
-		"keySourceDescription": redactSecret(config.DescribeKeySource(keySource, gw.APIKeyFile), key),
-		"apiKeyFileAllowed":    strings.TrimSpace(gw.APIKeyFile) == "" || config.SecretFilePathAllowed(gw.APIKeyFile),
 	}
 }
 
@@ -158,7 +211,7 @@ func (s *Server) handleGovernorGatewaysUpsert(w http.ResponseWriter, r *http.Req
 		kind = config.GatewayKindCustom
 	}
 	if !validGatewayKinds[kind] {
-		jsonError(w, fmt.Sprintf("invalid gateway kind %q (%s)", kind, gatewayKindNames()), http.StatusBadRequest)
+		jsonError(w, fmt.Sprintf("invalid gateway kind %q (openrouter, litellm, vllm, llm-d, watsonx, custom)", kind), http.StatusBadRequest)
 		return
 	}
 
@@ -171,7 +224,7 @@ func (s *Server) handleGovernorGatewaysUpsert(w http.ResponseWriter, r *http.Req
 		if body.Region != nil {
 			region = strings.TrimSpace(*body.Region)
 		}
-		endpoint = s.watsonxEndpointForRegion(region)
+		endpoint = watsonxEndpointForRegion(region)
 	}
 	if endpoint == "" {
 		jsonError(w, "endpoint is required", http.StatusBadRequest)
@@ -206,8 +259,8 @@ func (s *Server) handleGovernorGatewaysUpsert(w http.ResponseWriter, r *http.Req
 		// path, which is precisely why any absolute path used to be accepted and
 		// stored verbatim. ResolveAPIKey enforces the same confinement at read
 		// time for paths that reach hive.yaml by other routes.
-		if msg := config.SecretFilePathRejection("api_key_file", keyFile); msg != "" {
-			jsonError(w, msg, http.StatusBadRequest)
+		if keyFile != "" && !config.SecretFilePathAllowed(keyFile) {
+			jsonError(w, "api_key_file must be under /secrets or "+config.WritableSecretsDir, http.StatusBadRequest)
 			return
 		}
 	}
@@ -253,11 +306,6 @@ func (s *Server) handleGovernorGatewaysUpsert(w http.ResponseWriter, r *http.Req
 		gw.ProjectID = gws[idx].ProjectID
 		gw.Region = gws[idx].Region
 		gw.KeyName = gws[idx].KeyName
-		// prices: is YAML-only (the form does not edit it); keep it.
-		gw.Prices = gws[idx].Prices
-		// trains_on_inputs: is YAML-only too; dropping it on a form save
-		// would silently make a training gateway eligible for private repos.
-		gw.TrainsOnInputs = gws[idx].TrainsOnInputs
 	}
 	if body.APIKeyEnv != nil {
 		gw.APIKeyEnv = strings.TrimSpace(*body.APIKeyEnv)
@@ -306,15 +354,6 @@ func (s *Server) handleGovernorGatewaysUpsert(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	// The built-in "litellm" backend's gateway and the legacy governor.litellm
-	// block describe ONE route. When an operator repoints that gateway from
-	// the Model Gateways tab, carry the legacy block with it: a legacy endpoint
-	// left on the OLD gateway is what older builds (and the legacy-only paths
-	// that still read it) sent the NEW key to, so the Test passed while every
-	// agent call died with 401 "Invalid proxy server token" (#9945).
-	legacyFollowsGateway := kind == config.GatewayKindLiteLLM && strings.EqualFold(name, config.GatewayKindLiteLLM) &&
-		strings.TrimSpace(cfg.Governor.LiteLLM.Endpoint) != ""
-
 	// Store a submitted key VALUE outside hive.yaml and point api_key_file at it.
 	if submittedKey != "" {
 		path, err := s.storeGatewayAPIKey(name, submittedKey)
@@ -330,35 +369,13 @@ func (s *Server) handleGovernorGatewaysUpsert(w http.ResponseWriter, r *http.Req
 		// legacy store too — otherwise a key rotated here leaves the legacy
 		// file holding the old (possibly revoked) key, and anything resolving
 		// through it fails against the gateway from then on.
-		if kind == config.GatewayKindLiteLLM && (legacyFollowsGateway || s.legacyLiteLLMSectionMatches(gw)) {
+		if kind == config.GatewayKindLiteLLM && s.legacyLiteLLMSectionMatches(gw) {
 			if legacyPath, syncErr := s.storeLiteLLMAPIKey(submittedKey); syncErr != nil {
 				s.logger.Warn("legacy litellm key store not synced after gateway key save",
 					"gateway", name, "error", syncErr)
 			} else {
 				cfg.Governor.LiteLLM.APIKeyFile = legacyPath
 			}
-		}
-	}
-
-	if legacyFollowsGateway && !sameGatewayEndpoint(cfg.Governor.LiteLLM.Endpoint, gw.Endpoint) {
-		s.logger.Info("legacy governor.litellm.endpoint repointed to match gateway",
-			"gateway", name, "old_endpoint", strings.TrimSpace(cfg.Governor.LiteLLM.Endpoint), "new_endpoint", gw.Endpoint)
-		// A key submitted in this request was synced above. Otherwise the
-		// gateway's stored key must follow too, or the legacy block would
-		// pair the new endpoint with the old gateway's key.
-		if submittedKey == "" {
-			if key := gw.ResolveAPIKey(); key != "" {
-				if legacyPath, syncErr := s.storeLiteLLMAPIKey(key); syncErr != nil {
-					s.logger.Warn("legacy litellm key store not synced after gateway endpoint change",
-						"gateway", name, "error", syncErr)
-				} else {
-					cfg.Governor.LiteLLM.APIKeyFile = legacyPath
-				}
-			}
-		}
-		cfg.Governor.LiteLLM.Endpoint = gw.Endpoint
-		if gw.DefaultModel != "" {
-			cfg.Governor.LiteLLM.DefaultModel = gw.DefaultModel
 		}
 	}
 
@@ -374,17 +391,8 @@ func (s *Server) handleGovernorGatewaysUpsert(w http.ResponseWriter, r *http.Req
 	}
 	s.auditFromRequest(r, "config_governor_gateway_upsert", auditDetail("gateway", name, "kind", kind), "")
 
-	// Register the endpoint for model discovery and re-apply routes for live
-	// agents already running on this gateway. SetInferenceRoute snapshots the
-	// upstream key into the proxy route, so this refresh is what makes a rotated
-	// key take effect on the next kick without requiring an agent restart.
+	// Register the endpoint for model discovery so routing/dropdowns pick it up.
 	s.registerGatewayEndpoints()
-	if s.deps != nil && s.deps.AgentMgr != nil {
-		s.deps.AgentMgr.RefreshInferenceRoutes(name)
-		if kind != name {
-			s.deps.AgentMgr.RefreshInferenceRoutes(kind)
-		}
-	}
 	s.refreshAndPersist()
 
 	// Live save-time probe so a bad endpoint/key fails visibly now, not as
@@ -420,46 +428,7 @@ func (s *Server) handleGovernorGatewaysUpsert(w http.ResponseWriter, r *http.Req
 			"skipped": "no key submitted — endpoint not probed with the stored credential; use the gateway test action to verify",
 		}
 	}
-	if submittedKey != "" {
-		if w2 := jobAgentsWithOwnModelSecret(s.deps.Config, name, kind); w2 != "" {
-			resp["sandboxJobWarning"] = w2
-		}
-	}
 	jsonResponse(w, resp)
-}
-
-// jobAgentsWithOwnModelSecret returns a warning when agents on the named
-// gateway run as `runtime: job` and carry operator-named env_from_secrets.
-// The Job cannot reach hive's in-pod inference proxy, so a rotated gateway key
-// never reaches the model credential inside those Secrets (#19337). Empty when
-// no agent is affected. Never contains a key value.
-func jobAgentsWithOwnModelSecret(cfg *config.Config, names ...string) string {
-	if cfg == nil {
-		return ""
-	}
-	var affected []string
-	for agentName, agent := range cfg.Agents {
-		match := false
-		for _, n := range names {
-			if n != "" && strings.EqualFold(agent.Backend, n) {
-				match = true
-			}
-		}
-		if !match || agent.SandboxRuntime(cfg.AgentSandbox) != config.SandboxRuntimeJob {
-			continue
-		}
-		if len(agent.SandboxJob(cfg.AgentSandbox).EnvFromSecrets) == 0 {
-			continue
-		}
-		affected = append(affected, agentName)
-	}
-	if len(affected) == 0 {
-		return ""
-	}
-	sort.Strings(affected)
-	return fmt.Sprintf("sandboxed Job agent(s) %s use this gateway but get their model credential from their own "+
-		"job.env_from_secrets Secret, which hive does not update: update the key in that Secret too, or the Job "+
-		"keeps the old key until it is revoked", strings.Join(affected, ", "))
 }
 
 // handleGovernorGatewaysDelete removes a gateway by name. It refuses (409) to
@@ -528,13 +497,11 @@ func (s *Server) handleGovernorGatewaysDiscover(w http.ResponseWriter, r *http.R
 	}
 
 	var body struct {
-		Name         string `json:"name"`
-		Endpoint     string `json:"endpoint"`
-		APIKey       string `json:"api_key"`
-		Kind         string `json:"kind"`
-		ProjectID    string `json:"project_id"`
-		DefaultModel string `json:"default_model"`
-		KeyName      string `json:"key_name"`
+		Name      string `json:"name"`
+		Endpoint  string `json:"endpoint"`
+		APIKey    string `json:"api_key"`
+		Kind      string `json:"kind"`
+		ProjectID string `json:"project_id"`
 	}
 	if err := decodeBody(r, &body); err != nil {
 		jsonError(w, "invalid body", http.StatusBadRequest)
@@ -588,24 +555,13 @@ func (s *Server) handleGovernorGatewaysDiscover(w http.ResponseWriter, r *http.R
 			}
 		}
 	}
-	probeGW := config.GatewayConfig{
-		Name:         strings.TrimSpace(body.Name),
-		Kind:         kind,
-		Endpoint:     endpoint,
-		DefaultModel: strings.TrimSpace(body.DefaultModel),
-		KeyName:      strings.TrimSpace(body.KeyName),
-	}
-	bearer, headers, err := s.gatewayProbeAuth(kind, key, projectID)
+	bearer, headers, err := gatewayProbeAuth(kind, key, projectID)
 	if err != nil {
 		// A watsonx mint failure means the key is missing or invalid — model
 		// population must NOT happen until a valid key is entered, so this is
 		// an error, never a fallback list (operator requirement: discovery and
 		// population only after a valid watsonx.ai API key).
-		msg := redactSecret(err.Error(), key)
-		probe := map[string]interface{}{"ok": false, "error": msg}
-		probe["diagnostic"] = gatewayProbeDiagnosticText(probeGW, probe, key)
-		s.appendInferenceRouteForForm(probeGW, probe)
-		jsonResponse(w, map[string]interface{}{"ok": false, "error": msg, "diagnostic": probe["diagnostic"], "probe": probe})
+		jsonResponse(w, map[string]interface{}{"ok": false, "error": redactSecret(err.Error(), key)})
 		return
 	}
 	models, err := fetchModelsWithHeaders(endpoint, bearer, headers)
@@ -615,78 +571,17 @@ func (s *Server) handleGovernorGatewaysDiscover(w http.ResponseWriter, r *http.R
 		// Granite list here keeps the Default Model dropdown usable without
 		// ever populating models for an unvalidated key.
 		if kind == config.GatewayKindWatsonx {
-			jsonResponse(w, map[string]interface{}{"ok": true, "models": s.watsonxGraniteFallback(), "fallback": true})
+			jsonResponse(w, map[string]interface{}{"ok": true, "models": watsonx.GraniteFallbackModels, "fallback": true})
 			return
 		}
-		msg := redactSecret(redactSecret(err.Error(), key), bearer)
-		probe := map[string]interface{}{"ok": false, "error": msg}
-		probe["diagnostic"] = gatewayProbeDiagnosticText(probeGW, probe, key)
-		s.appendInferenceRouteForForm(probeGW, probe)
-		jsonResponse(w, map[string]interface{}{"ok": false, "error": msg, "diagnostic": probe["diagnostic"], "probe": probe})
+		jsonResponse(w, map[string]interface{}{"ok": false, "error": redactSecret(redactSecret(err.Error(), key), bearer)})
 		return
 	}
 	if len(models) == 0 && kind == config.GatewayKindWatsonx {
-		models = s.watsonxGraniteFallback()
+		models = watsonx.GraniteFallbackModels
 	}
-	// Say exactly what was tested — endpoint, default model, key SHA — and the
-	// route agents use right now, the same text the saved-card Test prints.
-	// A bare "OK — N models" left the operator unable to confirm the probe
-	// exercised the values they had typed (hivecommons/hive#9945).
-	probe := map[string]interface{}{"ok": true, "model_count": len(models)}
-	probe["diagnostic"] = gatewayProbeDiagnosticText(probeGW, probe, key)
-	s.appendInferenceRouteForForm(probeGW, probe)
-	resp := map[string]interface{}{"ok": true, "models": models, "diagnostic": probe["diagnostic"], "probe": probe}
-	s.attachOpenRouterModelInfo(resp, kind, endpoint, models)
-	jsonResponse(w, resp)
+	jsonResponse(w, map[string]interface{}{"ok": true, "models": models})
 }
-
-// attachOpenRouterModelInfo adds the public catalog's name, context length and
-// prices for the discovered ids ("model_info") plus the curated suggestions
-// still live ("suggested") when the gateway is OpenRouter, so the form's model
-// picker can show "$/1M in · out · ctx" and pin the curated short list on top.
-// Other kinds publish no prices on /v1/models and are left untouched.
-func (s *Server) attachOpenRouterModelInfo(resp map[string]interface{}, kind, endpoint string, models []string) {
-	if !isOpenRouterGateway(kind, endpoint) {
-		return
-	}
-	or := s.openRouter()
-	if or == nil {
-		return
-	}
-	catalog := or.PublicModels()
-	if len(catalog) == 0 {
-		return
-	}
-	want := make(map[string]bool, len(models))
-	for _, m := range models {
-		want[m] = true
-	}
-	info := make([]OpenRouterModel, 0, len(models))
-	for _, m := range catalog {
-		if want[m.ID] {
-			info = append(info, m)
-		}
-	}
-	resp["model_info"] = info
-	resp["suggested"] = availableOpenRouterSuggested(or.SuggestedModels(), models)
-}
-
-// isOpenRouterGateway reports whether a gateway is OpenRouter, by kind or —
-// for a "custom" entry someone pointed at OpenRouter by hand — by endpoint
-// host.
-func isOpenRouterGateway(kind, endpoint string) bool {
-	if strings.EqualFold(kind, config.GatewayKindOpenRouter) {
-		return true
-	}
-	u, err := url.Parse(strings.TrimSpace(endpoint))
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(u.Hostname(), openRouterAPIHost)
-}
-
-// openRouterAPIHost is the public OpenRouter API host.
-const openRouterAPIHost = "openrouter.ai"
 
 // handleGovernorGatewaysTest runs a live /v1/models probe against a named
 // gateway's resolved endpoint + key and returns {ok, model_count, error}.
@@ -702,11 +597,7 @@ func (s *Server) handleGovernorGatewaysTest(w http.ResponseWriter, r *http.Reque
 		jsonError(w, "gateway has no endpoint configured", http.StatusBadRequest)
 		return
 	}
-	resp := map[string]interface{}{"ok": true, "probe": probe}
-	if warn := jobAgentsWithOwnModelSecret(s.deps.Config, gw.Name, gw.Kind); warn != "" {
-		resp["sandboxJobWarning"] = warn
-	}
-	jsonResponse(w, resp)
+	jsonResponse(w, map[string]interface{}{"ok": true, "probe": probe})
 }
 
 // gatewayProbeResult runs the shared live /v1/models probe (probeLiteLLMModels)
@@ -723,16 +614,13 @@ func (s *Server) gatewayProbeResult(gw config.GatewayConfig, overrideKey string)
 	if probeKey == "" {
 		probeKey = gw.ResolveAPIKey()
 	}
-	bearer, headers, err := s.gatewayProbeAuth(gw.Kind, probeKey, gw.ProjectID)
+	bearer, headers, err := gatewayProbeAuth(gw.Kind, probeKey, gw.ProjectID)
 	if err != nil {
 		msg := redactSecret(err.Error(), probeKey)
 		if store := s.gatewayHealthStore(); store != nil {
 			store.RecordError(gw.Name, errors.New(msg), time.Now())
 		}
-		probe := map[string]interface{}{"ok": false, "error": msg}
-		probe["diagnostic"] = gatewayProbeDiagnosticText(gw, probe, probeKey)
-		s.appendInferenceRouteDiagnostic(gw, probe, probeKey)
-		return probe
+		return map[string]interface{}{"ok": false, "error": msg}
 	}
 	n, err := probeModelsWithHeaders(ep, bearer, headers)
 	if err != nil {
@@ -742,57 +630,12 @@ func (s *Server) gatewayProbeResult(gw config.GatewayConfig, overrideKey string)
 		if store := s.gatewayHealthStore(); store != nil {
 			store.RecordError(gw.Name, errors.New(msg), time.Now())
 		}
-		probe := map[string]interface{}{"ok": false, "error": msg}
-		probe["diagnostic"] = gatewayProbeDiagnosticText(gw, probe, probeKey)
-		s.appendInferenceRouteDiagnostic(gw, probe, probeKey)
-		return probe
+		return map[string]interface{}{"ok": false, "error": msg}
 	}
 	if store := s.gatewayHealthStore(); store != nil {
 		store.Clear(gw.Name)
 	}
-	probe := map[string]interface{}{"ok": true, "model_count": n}
-	probe["diagnostic"] = gatewayProbeDiagnosticText(gw, probe, probeKey)
-	s.appendInferenceRouteDiagnostic(gw, probe, probeKey)
-	return probe
-}
-
-func gatewayProbeDiagnosticText(gw config.GatewayConfig, probe map[string]interface{}, key string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Endpoint: %s\n", strings.TrimSpace(gw.Endpoint))
-	defaultModel := strings.TrimSpace(gw.DefaultModel)
-	if defaultModel == "" {
-		defaultModel = "—"
-	}
-	b.WriteString("Default model: ")
-	b.WriteString(defaultModel)
-	if key == "" {
-		b.WriteString(" · no key")
-	} else {
-		b.WriteString(" · key set")
-		keyName := strings.TrimSpace(gw.KeyName)
-		if keyName == "" {
-			keyName = "(unnamed)"
-		}
-		b.WriteString(" · Using key: ")
-		b.WriteString(keyName)
-		if hash := config.APIKeySHA256(key); hash != "" {
-			b.WriteString(" · SHA256: ")
-			b.WriteString(shortKeyHash(hash))
-		}
-	}
-	if ok, _ := probe["ok"].(bool); ok {
-		n, _ := probe["model_count"].(int)
-		fmt.Fprintf(&b, "\nConnection OK: %d model", n)
-		if n != 1 {
-			b.WriteString("s")
-		}
-		b.WriteString(" available")
-		return b.String()
-	}
-	errMsg, _ := probe["error"].(string)
-	b.WriteString("\nConnection failed: ")
-	b.WriteString(errMsg)
-	return b.String()
+	return map[string]interface{}{"ok": true, "model_count": n}
 }
 
 // registerGatewayEndpoints (re-)registers every resolved gateway's endpoint for
@@ -944,9 +787,11 @@ func (s *Server) storeGatewayAPIKey(name, key string) (string, error) {
 		return "", actionableWriteError(gatewaySecretsDir, err)
 	}
 	path := filepath.Join(gatewaySecretsDir, "gateway_"+strings.ToLower(name)+"_api_key")
-	// Sealed through the keystore (hive#18214) and replaced atomically at
-	// gatewaySecretFileMode, pre-existing file included.
-	if err := keystore.WriteFileMode(context.Background(), path, []byte(key), gatewaySecretFileMode); err != nil {
+	if err := os.WriteFile(path, []byte(key), gatewaySecretFileMode); err != nil {
+		return "", actionableWriteError(path, err)
+	}
+	// WriteFile does not change the mode of a pre-existing file.
+	if err := os.Chmod(path, gatewaySecretFileMode); err != nil {
 		return "", actionableWriteError(path, err)
 	}
 	s.logger.Info("gateway api key stored", "gateway", name, "api_key_file", path)
@@ -968,72 +813,3 @@ func (s *Server) legacyLiteLLMSectionMatches(gw config.GatewayConfig) bool {
 	}
 	return strings.EqualFold(legacy, strings.TrimRight(strings.TrimSpace(gw.Endpoint), "/"))
 }
-
-// watsonxEndpointForRegion builds the watsonx model-gateway base URL for a
-// region slug, falling back to the default region when blank. Mirrors how the
-// UI preset fills the endpoint.
-//
-// The template itself now lives in pkg/watsonx so the AGENT LAUNCH path can
-// resolve the same endpoint for an agent whose backend is "watsonx"; this is a
-// thin delegate kept for call-site readability inside the dashboard, reached
-// through the WatsonxGateway interface (#5565 slice 3). An unwired gateway
-// yields "" — the same "no endpoint" the caller already handles.
-func (s *Server) watsonxEndpointForRegion(region string) string {
-	if s.deps == nil || s.deps.Watsonx == nil {
-		return ""
-	}
-	return s.deps.Watsonx.EndpointForRegion(region)
-}
-
-// watsonxGraniteFallback returns the static Granite list (empty when no
-// watsonx gateway is wired).
-func (s *Server) watsonxGraniteFallback() []string {
-	if wx := s.watsonx(); wx != nil {
-		return wx.GraniteFallbackModels()
-	}
-	return nil
-}
-
-// gatewayProbeAuth resolves the bearer + extra request headers a /v1/models
-// probe (or model discovery) should present for a gateway. For every kind
-// except watsonx this is just the resolved key as the Bearer and no extra
-// headers — identical to the prior behavior. For watsonx it mints (and caches)
-// an IAM token from the resolved IBM Cloud API key and adds the X-IBM-Project-ID
-// header; a mint failure is returned so the probe surfaces a real error instead
-// of silently sending the raw key. Never logs the key or token.
-func (s *Server) gatewayProbeAuth(kind, key, projectID string) (bearer string, headers map[string]string, err error) {
-	if kind != config.GatewayKindWatsonx {
-		return key, nil, nil
-	}
-	wx := s.watsonx()
-	if wx == nil {
-		return "", nil, errWatsonxUnavailable
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), watsonxProbeMintTimeout)
-	defer cancel()
-	token, err := wx.MintToken(ctx, key)
-	if err != nil {
-		return "", nil, err
-	}
-	headers = map[string]string{}
-	if projectID != "" {
-		headers[wx.ProjectIDHeader()] = projectID
-	}
-	return token, headers, nil
-}
-
-// watsonx returns the wired provider gateway, or nil (bare test servers).
-func (s *Server) watsonx() WatsonxGateway {
-	if s.deps == nil {
-		return nil
-	}
-	return s.deps.Watsonx
-}
-
-// errWatsonxUnavailable is the probe failure when no watsonx gateway is wired
-// (never a production shape — cmd/hive always wires one).
-var errWatsonxUnavailable = &watsonxUnavailableError{}
-
-type watsonxUnavailableError struct{}
-
-func (*watsonxUnavailableError) Error() string { return "watsonx gateway unavailable" }

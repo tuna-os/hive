@@ -2,46 +2,7 @@
 
 Hive has two backup paths with different scopes: nightly encrypted hub disaster-recovery archives, and on-demand per-spoke backups an owner can download from the dashboard.
 
-## Choose your recovery task
-
-| What you need | Access required | Route |
-|---|---|---|
-| Download a backup of one hive | Dashboard owner | [Owner-triggered spoke backup](#owner-triggered-spoke-backup) |
-| Restore that spoke archive | Administrator with shell access to the target data volume | [Spoke restore](#restoring-a-spoke-backup-archive) |
-| Restore as a hosted owner with no shell | Hub/deployment administrator must perform it | [No-shell limitation](#still-manual-the-fully-hosted-no-shell-case); **there is no upload/restore endpoint** |
-| Back up or rebuild the hub/fleet | Hub/cluster administrator, object-storage access and escrowed key | [Hub backup](#hub-disaster-recovery-hive-backup), [hub restore](#restore), [CronJob](#kubernetes-cronjob) |
-| Back up/restore a standalone host volume | Host runtime administrator | [Docker Compose](#docker-compose) or [Podman Quadlet](#podman-quadlet); commands are not interchangeable |
-| Move hosts or change runtime | Source and destination deployment administrators | Migration guides below; [same-host Docker → Podman](#docker--podman-migration) is a specific reference case |
-| Inspect configuration only | Dashboard owner | [Config export](#config-export-is-not-a-backup), not data recovery |
-
-**Before any restore:** have the **source archive's escrowed key**, stop writes
-to the target, and identify the correct target volume. Keep the source and a
-backup of any destination data until identity, keys, ledger and config are
-verified. `restore` prepares files; restarting and validating the deployment
-remain separate actions. Do not paste private keys or their contents into logs.
-
-**Terms:** DR = disaster recovery; **escrow** means keeping the decryption key
-somewhere safe outside the cluster being backed up; **PVC** = Kubernetes
-persistent volume claim. **UID mapping** translates container user IDs to host
-IDs. **SELinux** is a host access-control system whose file labels affect
-container access; a correct Unix owner alone may not be enough.
-
-> **See also:** [Hub disaster recovery](https://github.com/hivecommons/hive/blob/v5/docs/HUB_DISASTER_RECOVERY.md) — the full hub-level runbook (key escrow, spoke fleet recovery, Slack blast, rebuild from zero) that the `hive-backup` archives described here feed into. For moving a live hive to a **different** host or cluster (as opposed to backing it up in place), see [Moving a Hive between hosts, same runtime](move-host.md), [Self-hosted Kubernetes cluster move](move-kubernetes.md) and [Hub-registered hive cutover](move-hub-registered-cutover.md); [Cross-runtime moves](move-cross-runtime.md) covers Podman ↔ Docker cross-host and Compose/Quadlet ↔ Kubernetes, using the same-host Docker → Podman migration below as its reference case.
-
-## Config export is not a backup
-
-The dashboard avatar menu has two separate owner actions:
-
-- **Export effective config (JSON)** calls `GET /api/config/export`. It is a
-  human-readable, deterministic snapshot for review, drift detection, and bug
-  reports. It includes the effective config plus layer and side files, with
-  secret-looking values redacted by default.
-- **Back up this hive** calls `POST /api/backup`. It creates an encrypted
-  disaster-recovery archive that includes operational data such as beads and
-  requires the hive backup key to restore.
-
-Use the JSON export to answer "how is this hive configured right now?" Use the
-encrypted backup to recover data after a failure.
+> **See also:** [Hub disaster recovery](https://github.com/hivecommons/hive/blob/v4/docs/HUB_DISASTER_RECOVERY.md) — the full hub-level runbook (key escrow, spoke fleet recovery, Slack blast, rebuild from zero) that the `hive-backup` archives described here feed into.
 
 ## Hub disaster recovery: `hive-backup`
 
@@ -50,15 +11,11 @@ encrypted backup to recover data after a failure.
 - hub SaaS state under `/data/saas/**` (users, hives, keys);
 - `/data/hub-registry.json`, the fleet registry;
 - required hub Kubernetes Secrets — a missing `hive-hub-secrets`, `oci-api-key`, or `hive-hub-kubeconfigs` **fails the backup**, while a missing `hive-hub-tls` only warns (cert-manager can reissue it);
-- each spoke's authoritative config files (`hive.yaml.dashboard`, `hive.yaml.runtime` or legacy `hive.yaml.bak`, `hive-id`) and GitHub App key files, read from the spoke via `kubectl exec`. Blank config files are omitted so a usable fallback can take effect on restore. Spokes that could not be read are recorded honestly in `MANIFEST.json` under `spoke_errors` rather than silently dropped.
+- each spoke's authoritative config files (`hive.yaml.dashboard`, `hive.yaml.runtime` or legacy `hive.yaml.bak`, `hive-id`) and GitHub App key files, read from the spoke via `kubectl exec`. Spokes that could not be read are recorded honestly in `MANIFEST.json` under `spoke_errors` rather than silently dropped.
 
 It deliberately excludes regenerable bulk state such as hub `nous/`, `home/`, `beads/`, and `logs/` so a nightly fleet backup stays small and restorable.
 
-The archive is a tar.gz sealed with AES-256-GCM. The backup job uploads to a staging name, reads back the bytes, then publishes the verified bytes under the final name before pruning. Missing or unusable hub recovery files block remote upload. Both registries are validated, including when spoke collection is disabled. An absent `clusters.json` is allowed for the built-in `hive-oke` cluster. The job collects spokes using the registry and cluster map captured in the archive.
-
-Use `hive-backup run -local FILE` to save an encrypted archive with hub file gaps recorded under `hub_errors`. When a registry prevents spoke enumeration, add `-skip-spokes=true` to that command. The hub's original bootstrap master must be present in `hub-secret.key` or the `HIVE_HUB_SECRET` entry in the captured `hive-hub-secrets` Secret. Any `hub-generations.json` must also include a usable current generation.
-
-Object storage keeps separate histories for full fleet backups (`hive-hub-fleet-backup-`), backups with spoke collection failures (`hive-hub-partial-backup-`), and intentional hub-only backups (`hive-hub-only-backup-`). Each history retains up to `HIVE_BACKUP_RETENTION` archives. Archives from earlier versions remain available until that many newer full fleet backups exist. `hive-backup list` shows all histories and older archives. `hive-backup verify` checks the newest archive and reports recorded collection gaps.
+The archive is a tar.gz sealed with AES-256-GCM. Every run re-downloads and verifies the archive that actually landed in object storage before pruning old archives — a run that cannot self-verify fails rather than reporting a good backup.
 
 ### The `HIVE_BACKUP_KEY` escrow gate
 
@@ -84,19 +41,16 @@ Environment:
 | `HIVE_BACKUP_KEY` | Required AES-256 key, 64 hex characters. No default. |
 | `HIVE_BACKUP_BUCKET` | OCI Object Storage bucket. |
 | `HIVE_BACKUP_DATA_DIR` | Hub data directory; default `/data`. |
-| `HIVE_BACKUP_RETENTION` | Archive count per history. Defaults to `30`. |
+| `HIVE_BACKUP_RETENTION` | Archive count to retain; default `30`. |
 | `HIVE_HUB_NAMESPACE` | Hub namespace for Secret collection; default `hive-hub`. |
 | `HIVE_KUBECONFIG_DIR` | Mounted kubeconfig directory for remote spoke clusters; default `/etc/hive/kubeconfigs`. |
 | `HIVE_BACKUP_OCI_ENDPOINT` | OCI Object Storage endpoint override; defaults to the regional endpoint. |
 
 ## Restore
 
-**Hub archives only — access: hub/cluster administrator.** For a downloaded
-single-spoke archive, use [spoke restore](#restoring-a-spoke-backup-archive).
-
 `hive-backup verify -file <archive>` checks integrity: the GCM auth tag rejects a wrong key or any bit-flip. `hive-backup extract -file <archive> -dest ./restore` decrypts into a directory and verifies hashes. Neither mutates a live cluster.
 
-A restore operator should inspect the extracted `MANIFEST.json`, re-apply the captured Secret JSON to the new hub namespace, copy `hub/` files back to the hub PVC, and recreate or patch spokes from `spokes/<hive-id>/`. Entries in `hub_errors` and `spoke_errors` identify hub files and spokes that need separate recovery.
+A restore operator should inspect the extracted `MANIFEST.json`, re-apply the captured Secret JSON to the new hub namespace, copy `hub/` files back to the hub PVC, and recreate or patch spokes from `spokes/<hive-id>/`. Any `spoke_errors` in the manifest are honest gaps: those spokes were not captured and need separate recovery.
 
 ## Kubernetes CronJob
 
@@ -107,11 +61,11 @@ A restore operator should inspect the extracted `MANIFEST.json`, re-apply the ca
 - a daily `CronJob` scheduled at `17 3 * * *`, `concurrencyPolicy: Forbid`, one-hour active deadline, running `ghcr.io/hivecommons/hive:stable` with `imagePullPolicy: Always` (the backup image tracks the stable [release channel](release-channels.md), [#3810](https://github.com/hivecommons/hive/pull/3810));
 - ConfigMap `hive-hub-backup-config` with object-storage bucket (default `hive-hub-backups`, inherited silently if you don't edit it) and retention.
 
-Before applying it, create Secret `hive-hub-backup-key` with key `backup-key`, ensure `oci-api-key` and `hive-hub-kubeconfigs` exist, and confirm the PVC claim name (`hive-hub-data-rwx`) matches your deployment. Allow hub egress to `objectstorage.<region>.oraclecloud.com`.
+Before applying it, create Secret `hive-hub-backup-key` with key `backup-key`, ensure `oci-api-key` and `hive-hub-kubeconfigs` exist, and confirm the PVC claim name (`hive-hub-data-rwx`) matches your deployment. Archives upload to OCI Object Storage, so allow egress to `objectstorage.<region>.oraclecloud.com` from the hub.
 
 ## Owner-triggered spoke backup
 
-`pkg/spokebackup` is complementary: it backs up one spoke on demand for its owner and includes the spoke's bead ledger. It uses the same AES-256-GCM sealing as the hub path and is sized for browser download, not nightly fleet DR. It includes `hive.yaml.dashboard`, runtime config files, `hive-id`, `hive-state.json`, GitHub App keys, and `/data/beads/*`, plus the reserved `/data/vaults/bead-synth-wiki/*.md` facts even when repository publishing is disabled. Other vaults, nested files, attachments, and symlinks remain excluded, as do bulk/derived data and live dashboard sessions. This captures the default vault location only; a custom `knowledge.bead_synthesizer.vault_path` is not backed up (see `vault_path` in [knowledge-curator.md](knowledge-curator.md)).
+`pkg/spokebackup` is complementary: it backs up one spoke on demand for its owner and includes the spoke's bead ledger. It uses the same AES-256-GCM sealing as the hub path and is sized for browser download, not nightly fleet DR. It includes `hive.yaml.dashboard`, runtime config files, `hive-id`, `hive-state.json`, GitHub App keys, and `/data/beads/*`; it skips bulk/derived data and live dashboard sessions.
 
 ### Setting the backup encryption key (hosted flow)
 
@@ -138,174 +92,6 @@ Resolution order at backup time is governor config first, then the environment:
 **Security note.** There is no default key and no plaintext fallback: with no key from any source, `GET /api/backup/status` reports `available: false` and `POST /api/backup` returns `412` — a backup is refused rather than written unencrypted, because the archive carries this hive's GitHub App private keys. Clearing the key (**Clear key** in the same panel) restores that refusal.
 
 **Escrow the key.** It is not stored inside the archive, so a backup without its key is unrestorable. Replacing the key does not re-encrypt existing archives; keep the old key to restore them.
-
-## Restoring a spoke backup archive
-
-**Access: shell on the target deployment/data volume.** Hosted dashboard owners
-can download archives but cannot upload/restore them. Ask the hub administrator
-to carry out this procedure; see the [no-shell limitation](#still-manual-the-fully-hosted-no-shell-case).
-
-> **Status: the decrypt/extract step and the `hive-backup restore` command below are OBSERVED — executed while writing this section, command output included. Loading the restored `/data` into a real container and rebooting it is DOCUMENTED, NOT EXECUTED — no container runtime was available to prove that half.**
-
-`hive-backup restore` decrypts a spoke archive and places its files in the
-target data directory. That **file-placement step** is one command, not a
-one-command live-service recovery.
-
-**Safe sequence:** stop the target Hive process, mount the intended data
-volume, supply the source archive's `HIVE_BACKUP_KEY`, run `-dry-run`, inspect
-the identity result, then restore. Restart and verify before retiring source
-data. If a target has another hive's ID, stop and resolve the mismatch:
-`-force` bypasses the guard and can splice one hive's keys/config onto another.
-The [placement limits](#placing-the-files-hive-backup-restore--executed)
-below also explain bead merging, file modes and boot-time ownership.
-
-There are two verbs, and the difference matters:
-
-| | `hive-backup extract` | `hive-backup restore` |
-| --- | --- | --- |
-| Output | a plain directory still carrying the archive's `spoke/`, `beads/`, `nous/` and `bead-synth-wiki/` prefixes | a populated spoke data directory |
-| Path mapping | none — prefixes preserved | `spoke/` → data-dir root, `beads/<agent>/` → `<data-dir>/beads/<agent>/`, `nous/` → `<data-dir>/nous/`, `bead-synth-wiki/<slug>.md` → `<data-dir>/vaults/bead-synth-wiki/<slug>.md` |
-| Identity guard | none | refuses a destination that belongs to a different hive |
-| Use it for | inspecting an archive; a **hub** disaster-recovery archive, whose Secret/PVC reassembly is manual | putting a **spoke** archive back on a deployment |
-
-<details>
-<summary>Archive layout, implementation evidence and recorded extraction trial</summary>
-
-The spoke builder reuses the hub archive format: AES-256-GCM encryption and
-a SHA-256 manifest (`src/pkg/hubbackup/builder_export.go:1-22`).
-History: [#6521](https://github.com/hivecommons/hive/issues/6521) item #16,
-[#6527](https://github.com/hivecommons/hive/issues/6527) and
-[#6529](https://github.com/hivecommons/hive/issues/6529).
-
-### What the archive contains, and where each path goes on restore
-
-The archive has three top-level directories (`spoke/`, `beads/`, `nous/`; see `src/pkg/spokebackup/backup.go`), plus `bead-synth-wiki/` when synthesized facts exist:
-
-| Archive path | Container path (relative to `HIVE_SPOKE_BACKUP_DATA_DIR`, default `/data`) | Source |
-| --- | --- | --- |
-| `spoke/hive.yaml.dashboard` | `/data/hive.yaml.dashboard` | `configOverlayFile`, `backup.go:65` |
-| `spoke/hive.yaml.runtime` | `/data/hive.yaml.runtime` | `configRuntimeFile`, `backup.go:88` |
-| `spoke/hive.yaml.bak` | `/data/hive.yaml.bak` | `configRuntimeFileLegacy`, `backup.go:94` (present only on hives that have not saved config since the rename) |
-| `spoke/hive-id` | `/data/hive-id` | `hiveIDFile`, `backup.go:97` |
-| `spoke/hive-state.json` | `/data/hive-state.json` | `stateFile`, `backup.go:100` |
-| `spoke/gh-app-key*.pem` | `/data/gh-app-key*.pem` | `appKeyGlob`, `backup.go:105`, matched with `filepath.Glob` (`backup.go:256`) |
-| `beads/<agent>/**` | `/data/beads/<agent>/**` | `beadsSubdir`/`beadsPrefix`, `backup.go:58,114` — one subtree per agent, discovered from the archive rather than a fixed list |
-| `nous/governor/ledger.json`, `nous/governor/principles.json`, `nous/panel-config.json` | `/data/nous/**` | `nousSubdir`/`nousPrefix` — the durable Nous (Experiment Lab) state from #11694. `nous/snapshots/` and `*.tmp` are skipped (`nousSkip`): snapshots are regenerable bulk data. A missing `nous/` dir is recorded in `Skipped`, not fatal. |
-| `bead-synth-wiki/<slug>.md` | `/data/vaults/bead-synth-wiki/<slug>.md` | `beadSynthPrefix`, `backup.go`; `addBeadSynthVault` in `pkg/spokebackup/bead_synth.go`; flat markdown facts only, restored at the synthesizer's own `0644` (not hardened to `0600`, since nothing re-applies ownership under `vaults/` at boot) |
-| `MANIFEST.json` | (not restored — it is metadata, verified by `Extract`, not spoke state) | `hubbackup` manifest format |
-| *(not archived)* `/data/webhook-relay.key` | — | Intentionally excluded: the hub re-delivers the webhook relay key on the next heartbeat when a spoke reports an empty key fingerprint (`src/pkg/github/webhook_relay_key.go`), so a restored spoke self-heals without it. |
-
-The mapping is a flat rename of the archive prefixes (`spoke/` → data-dir root, `beads/` → data-dir `beads/`, `nous/` → data-dir `nous/`, `bead-synth-wiki/` → data-dir `vaults/bead-synth-wiki/`) — there is no repacking, renaming, or transformation needed. This is exactly the file set the entrypoint reads at boot: `HIVE_CONFIG_RUNTIME`/`HIVE_CONFIG_RUNTIME_LEGACY`/`hive.yaml.dashboard` (`src/deploy/entrypoint.sh:69-70,586,879`), the beads directory it symlinks into `/home/dev/<agent>-beads` and chowns per-agent (`entrypoint.sh:1239-1248,1847-1853`), and `gh-app-key*.pem`, read directly from `/data` (`src/pkg/dashboard/api_config.go:186`, `src/pkg/hub/cluster_app_key.go:393`).
-
-### Decrypting the archive — executed
-
-`hive-backup extract` (`src/cmd/hive-backup/main.go`) calls `hubbackup.Extract`, which is format-agnostic: it verifies the manifest's SHA-256 digests, then untars every member under `-dest`, preserving the archive's own path prefixes. It was run here against a real spoke-backup archive built by `spokebackup.Build` from a synthetic `/data`-shaped directory (a `hive-id`, a `gh-app-key.pem`, both config files, `hive-state.json`, and one bead file under `beads/agentA/`), sealed with a throwaway AES-256 key:
-
-```
-$ hive-backup extract -file archive.tar.gz.enc -dest restored
-extracted 6 files to restored
-$ find restored -type f
-restored/MANIFEST.json
-restored/spoke/hive-id
-restored/spoke/hive.yaml.dashboard
-restored/spoke/hive.yaml.runtime
-restored/spoke/hive-state.json
-restored/spoke/gh-app-key.pem
-restored/beads/agentA/bead-0001.json
-$ cat restored/spoke/hive-id
-test-hive-id-12345
-$ sha256sum restored/spoke/gh-app-key.pem      # matches the pre-backup file exactly
-411a57f4397884ca23a03fc467c8804a959cdbc5511b2645099013aaa079e790  restored/spoke/gh-app-key.pem
-$ cat restored/beads/agentA/bead-0001.json
-{"agent":"agentA","bead":1}
-```
-
-`hive-id`, the GitHub App key (byte-for-byte, confirmed by SHA-256), and the bead ledger all round-tripped unchanged. `hive-state.json` also round-tripped here only because nothing was running to rewrite it — on a live restore expect it to be overwritten at the next boot, as described in [Podman volume restore](#podman-volume-restore).
-
-</details>
-
-### Placing the files: `hive-backup restore` — executed
-
-`hive-backup restore` does the extraction *and* the placement, applying the mapping in the table above and refusing to overwrite a destination that belongs to a different hive ([#6529](https://github.com/hivecommons/hive/issues/6529)).
-
-```sh
-export HIVE_BACKUP_KEY=<the SOURCE hive's escrowed 64-hex key>
-
-# See what would happen first. Writes nothing, and still runs the identity check.
-hive-backup restore -file hive-spoke-backup-<id>-<ts>.tar.gz.enc -dest /data -dry-run
-
-hive-backup restore -file hive-spoke-backup-<id>-<ts>.tar.gz.enc -dest /data
-```
-
-<details>
-<summary>Recorded synthetic restore trial (file placement, not a live-service boot)</summary>
-
-Executed here against a real archive built by `spokebackup.Build` from a synthetic `/data`-shaped directory (`hive-id`, a `gh-app-key.pem`, both config files, `hive-state.json`, and two agents' bead ledgers):
-
-```
-$ hive-backup restore -file archive.tar.gz.enc -dest ./target-fresh -dry-run
-would restore 7 files and 2 bead directories to ./target-fresh
-  archive hive-id: hive-src-999
-  beads/quality/beads.json
-  beads/scanner/beads.json
-  gh-app-key.pem
-  hive-id
-  hive-state.json
-  hive.yaml.dashboard
-  hive.yaml.runtime
-  not restored (archive metadata or outside the spoke layout): 1
-    - MANIFEST.json
-
-$ hive-backup restore -file archive.tar.gz.enc -dest ./target-fresh
-restored 7 files and 2 bead directories to ./target-fresh
-  archive hive-id: hive-src-999
-  ...
-  (re)start the hive container to apply ownership and load the restored config
-
-$ stat -c '%a %n' target-fresh/gh-app-key.pem target-fresh/hive-id
-600 target-fresh/gh-app-key.pem
-600 target-fresh/hive-id
-
-$ sha256sum src-data/gh-app-key.pem target-fresh/gh-app-key.pem
-997d7dab9ff6688a2f76e08fb77996becd53621bdfa1d21d0a453ee1d87bc779  src-data/gh-app-key.pem
-997d7dab9ff6688a2f76e08fb77996becd53621bdfa1d21d0a453ee1d87bc779  target-fresh/gh-app-key.pem
-```
-
-</details>
-
-Points worth knowing before you run it:
-
-1. **Supplying the encryption key.** The key is never in the archive by design (`src/pkg/spokebackup/backup.go`, "Encryption" doc comment: "the archive must be encrypted... The key is deliberately NOT embedded in, or derivable from, the archive"). `restore` resolves it exactly as `extract` does — `hubbackup.LoadKey`, i.e. `HIVE_BACKUP_KEY` in the environment the `hive-backup` binary runs in. **The escrowed key from the source hive is required — the target's own key setting, if any, is irrelevant to decrypting a foreign archive.** If the key was rotated after the archive was taken, the *old* key is what decrypts it (see "Escrow the key" above).
-2. **The identity guard, and when it refuses.** `restore` compares the archive's `spoke/hive-id` against `<dest>/hive-id` before writing anything:
-
-   | Destination | Archive | Result |
-   | --- | --- | --- |
-   | no `hive-id` (fresh) | any | proceeds |
-   | same `hive-id` | same | proceeds — the ordinary "restore my own hive" recovery |
-   | different `hive-id` | different | **refuses**; `-force` overrides |
-   | has a `hive-id` | no `hive-id` | **refuses** — nothing proves the archive is for this hive; `-force` overrides |
-
-   A refusal is a no-op: the destination is left byte-for-byte as it was, and no GitHub App key is written. Observed:
-
-   ```
-   $ hive-backup restore -file archive.tar.gz.enc -dest ./target-other
-   ERROR restore failed err="destination already belongs to hive \"hive-someone-else\" but the
-     archive is for hive \"hive-src-999\"; restoring would splice one hive's config and GitHub
-     App keys onto another's identity — pass -force to restore anyway"
-   $ echo $?
-   1
-   ```
-3. **Where "the target `/data`" is.** On Kubernetes it is the spoke's PVC — run `restore` from an init container or a debug pod mounting the same PVC while the Hive Deployment is scaled down, before restarting it. On Compose/Quadlet it is the data volume — use the container-mediated pattern in [host-level backup](#host-level-backup-pattern) or [Podman volume restore](#podman-volume-restore) below. The `hive-backup` binary ships inside the Hive image (`src/Dockerfile`).
-4. **A restore merges into the bead ledger rather than replacing it.** An agent present at the destination but absent from the archive keeps its beads; an agent in both gets the archive's copy. If you want a clean slate, empty `<dest>/beads` first.
-5. **Modes, and what `restore` does not do.** Every restored root file — the config pair, `hive-id`, `hive-state.json` and the GitHub App keys — is written `0600`, so a hand-built archive cannot widen a credential to world-readable. Ownership is *not* set: the entrypoint re-applies `0600` to the config files (`entrypoint.sh:437-450`, `hive_harden_runtime_config`) and re-chowns `beads/<agent>` to each agent's runtime UID (`entrypoint.sh:1847-1853`) on every boot, so a restore run from a host shell does not need to reproduce container-internal UIDs.
-6. **(Re)start the container**, then **verify** as in [Podman volume restore](#podman-volume-restore): `hive-id` and the GitHub App key SHA-256 must match the source hive; the bead ledger and dashboard config overlay must be present.
-
-`hive-state.json` round-trips, but on a live restore expect it to be overwritten
-at the next boot — also noted in [Podman volume restore](#podman-volume-restore).
-
-### Still manual: the fully hosted, no-shell case
-
-`restore` closes the tooling gap for anyone who can run a command against the target's `/data` — a debug pod, `podman exec`, an init container. It does **not** cover a hosted owner with no shell access at all: `src/pkg/dashboard/backup_api.go` still implements only `GET /api/backup/status` and `POST /api/backup` (download), with no inbound upload/restore endpoint. That remains the optional second half of [#6529](https://github.com/hivecommons/hive/issues/6529); it needs a decision on what an in-place restore means for a *running* dashboard, which holds config in memory and would rewrite it on the next save, and which cannot restart its own process to pick the restored files up.
 
 ## Standalone deployments: which section applies
 
@@ -337,25 +123,15 @@ On Docker and LXC the entrypoint treats `/data` as the boot-time source of truth
 - `hive-id`;
 - `hive-state.json`;
 - `gh-app-key*.pem`, the GitHub App private keys;
-- `beads/`, the agent work ledger;
-- `nous/`, durable Nous (Experiment Lab) state — governor ledger, principles and panel config (snapshots excluded from the spoke backup).
-- `customers/`, the Customers people store: `people.json`, `enrichment.json`
-  and `colony.db` (the only Customers store since #20150) with its
-  `colony-sync.json` marker and the `*.pre-colony` copies taken before the
-  first import. `colony.db` is the only live copy, and
-  `people.json.migrated` and `enrichment.json.migrated` are the files as they
-  stood when it took over: back up `colony.db`, or write the JSON out with
-  `hive colony export --format hive-people-json` while the hive is stopped. The downloadable spoke backup does not carry them; a backup of
-  the whole volume does. A person forgotten after a volume backup is still in
-  that backup.
+- `beads/`, the agent work ledger.
 
 Hub deployments also keep `hub-registry.json` and `clusters.json` in `/data`. A standalone Compose spoke has neither.
 
-Regenerable bulk state such as `nous/snapshots/`, `home/`, and `logs/` can be excluded from a backup. `docker compose down -v` deletes the named volume.
+Regenerable bulk state such as `nous/`, `home/`, and `logs/` can be excluded from a backup. `docker compose down -v` deletes the named volume.
 
 ### `hive-backup run` does not apply
 
-`hive-backup run` is the Kubernetes hub disaster-recovery path. It cannot run on a Docker Compose deployment. The command needs the fleet registry and the hub Kubernetes Secrets. A standalone Compose spoke has neither. Use the spoke backup and the host-level pattern below.
+`hive-backup run` is the Kubernetes hub disaster-recovery path. It cannot run on a Docker Compose deployment. `pkg/hubbackup/run.go` calls `LoadTargets(dataDir)`, which hard-fails when `clusters.json` is absent. `KubectlSecretCollector` collects hub Kubernetes Secrets through in-cluster kubectl. A Compose deployment has no `clusters.json` and no in-cluster kubectl. Use the spoke backup and the host-level pattern below.
 
 ### Spoke backup works
 
@@ -372,7 +148,7 @@ Managing the key from the dashboard is also owner-only:
 - `PUT /api/config/governor/backup` — `{"encryptionKey":"<64 hex>","keyName":"escrowed in 1Password"}`.
 - `DELETE /api/config/governor/backup` — removes the stored key; backups are refused again.
 
-The archive contains the spoke config files (`hive.yaml.dashboard`, `hive.yaml.runtime` or the legacy `hive.yaml.bak`), `hive-id`, `hive-state.json`, the GitHub App private keys, `beads/`, `nous/` (minus snapshots), and the synthesized facts in `vaults/bead-synth-wiki/*.md`. It is encrypted and sized for browser download, not nightly fleet DR.
+The archive contains the spoke config files (`hive.yaml.dashboard`, `hive.yaml.runtime` or the legacy `hive.yaml.bak`), `hive-id`, `hive-state.json`, the GitHub App private keys, and `beads/`. It is encrypted and sized for browser download, not nightly fleet DR.
 
 ### Host-level backup pattern
 
@@ -507,8 +283,6 @@ systemctl --user stop hive-data-volume.service  # not destructive
 podman volume rm hive-data                      # DESTRUCTIVE -- this is the down -v step
 ```
 
-<a id="podman-volume-restore"></a>
-
 ### Restore
 
 **Recreate the volume through its unit, not with `podman volume create`.** Both give you an empty `hive-data`; only one of them is Hive's. Observed:
@@ -628,9 +402,6 @@ Doing it the other way round — `docker run --user "$(id -u):$(id -g)"` in step
 Also copy the Docker deployment's `src/hive.yaml` to `%E/hive/hive.yaml` and `src/secrets/` to `%E/hive/secrets/`, then re-apply the secrets ownership as described above. Two settings do **not** carry over and have to be moved by hand: the Compose `environment:` block becomes `%E/hive/hive.env`, and `dashboard.port` must be `3002` to match the unit's `HealthCmd` ([#4367](podman-standalone-quadlet.md)).
 
 ## Podman: what was observed
-
-This is supporting evidence, not another restore procedure. Follow
-[Podman volume restore](#podman-volume-restore) for the action sequence.
 
 Fedora 44, Podman 5.8.4, systemd 259, cgroup v2, SELinux **enforcing**, Docker 29.7.2, against the real `ghcr.io/hivecommons/hive:stable` image (`sha256:ec8e69bc…`). Three separate deployments, each with its own identity, so a restore returning the wrong data would be visible rather than plausible.
 

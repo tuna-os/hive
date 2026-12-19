@@ -41,8 +41,8 @@ func leaseCountFor(h *ContributeWSHub, identity string) int {
 	h.leaseMu.Lock()
 	defer h.leaseMu.Unlock()
 	n := 0
-	for _, l := range h.leases {
-		if l != nil && l.identity == identity {
+	for id := range h.leases {
+		if id == identity {
 			n++
 		}
 	}
@@ -211,30 +211,24 @@ func TestCorrectTaskIDCompletionStillClears(t *testing.T) {
 	}
 
 	conn.WriteJSON(WSMessage{Type: "task_complete", TaskID: assign.TaskID, Result: "pr_created"})
-	// Poll rather than sleep a fixed interval: the server handles task_complete
-	// asynchronously, so a fixed 80ms window flakes under CI load.
-	findHeld := func() *ContributorConnection {
-		s.contributeHub.mu.RLock()
-		defer s.contributeHub.mu.RUnlock()
-		for _, c := range s.contributeHub.connections {
-			if c.profile != nil && c.profile.GitHubUsername == "n9ok" {
-				return c
-			}
+	time.Sleep(80 * time.Millisecond)
+
+	s.contributeHub.mu.RLock()
+	var held *ContributorConnection
+	for _, c := range s.contributeHub.connections {
+		if c.profile != nil && c.profile.GitHubUsername == "n9ok" {
+			held = c
 		}
-		return nil
 	}
-	currentTask := func() *WSTaskAssign {
-		held := findHeld()
-		if held == nil {
-			return nil
-		}
-		held.mu.Lock()
-		defer held.mu.Unlock()
-		return held.currentTask
-	}
-	if findHeld() == nil {
+	s.contributeHub.mu.RUnlock()
+	if held == nil {
 		t.Fatal("connection vanished")
 	}
-	waitFor(t, func() bool { return currentTask() == nil },
-		"a MATCHING task_complete to clear the assignment")
+	held.mu.Lock()
+	cur := held.currentTask
+	held.mu.Unlock()
+
+	if cur != nil {
+		t.Fatalf("a MATCHING task_complete must still clear the assignment, but currentTask is %q", cur.TaskID)
+	}
 }

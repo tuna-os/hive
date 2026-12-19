@@ -2,7 +2,6 @@ package intent
 
 import (
 	"fmt"
-	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -98,14 +97,10 @@ type Config struct {
 
 // ChangedFile is the PR file evidence used for tier classification.
 type ChangedFile struct {
-	Filename string
-	// PreviousFilename is a renamed file's old path (empty otherwise).
-	PreviousFilename string
-	Status           string
-	Additions        int
-	Deletions        int
-	// Patch is the unified diff from the files API; empty means unavailable.
-	Patch string
+	Filename  string
+	Status    string
+	Additions int
+	Deletions int
 }
 
 type PR struct {
@@ -115,9 +110,6 @@ type PR struct {
 	Files       []ChangedFile
 	Author      string
 	AgentAuthor bool
-	// HeadSHA is the PR head commit when known; it keys the alignment
-	// verdict cache (see AlignmentContext.HeadSHA).
-	HeadSHA string
 }
 
 type Classification struct {
@@ -149,40 +141,6 @@ func (v Verdict) MergeAllowed() bool {
 		return false
 	}
 	return v.Alignment == nil || !v.Alignment.Misaligned()
-}
-
-// BlocksMerge is THE intent-enforcement refusal predicate, shared by every
-// merge lane: it reports whether, with intent.enforce set to enforce, this
-// verdict withholds the PR from merging. It is true only for an agent PR
-// (human PRs are never subject to intent authorization) whose verdict
-// MergeAllowed rejects, and only when enforcement is on — with enforce false
-// the verdict is advisory and never blocks. writeMergeEligible (the human
-// merge-queue lane) and the App self-merge sweep (#6258) both gate on this
-// single function so neither lane can merge at a tier the other refuses.
-func (v Verdict) BlocksMerge(enforce bool) bool {
-	return enforce && v.AgentPR && !v.MergeAllowed()
-}
-
-// BlockReason is the reason a merge lane reports when BlocksMerge refuses v:
-// the alignment rationale for an authorized-but-misaligned verdict, else the
-// authorization reason.
-func (v Verdict) BlockReason() string {
-	if v.Authorized && v.Alignment != nil && v.Alignment.Misaligned() {
-		return ReasonAlignmentMisaligned + ": " + v.Alignment.Rationale
-	}
-	return v.Reason
-}
-
-// ShadowConfidence is the confidence recorded with an intent.shadow
-// observation: the alignment model's confidence when it reported one in
-// (0,1], else 1 (the tier gate is deterministic).
-func (v Verdict) ShadowConfidence() float64 {
-	if v.Alignment != nil && v.Alignment.Model != nil {
-		if c := v.Alignment.Model.Confidence; c > 0 && c <= 1 {
-			return c
-		}
-	}
-	return 1
 }
 
 func Classify(pr PR, cfg Config) Classification {
@@ -352,17 +310,6 @@ func externalRefMatchesIssue(ref string, refs []IssueRef) bool {
 	return false
 }
 
-// DefaultConfig returns copies of the built-in patterns used when the
-// corresponding intent.* list is empty, so callers can show them.
-func DefaultConfig() Config {
-	return Config{
-		TestPathPatterns:      append([]string(nil), defaultTestPathPatterns...),
-		DocsPathPatterns:      append([]string(nil), defaultDocsPathPatterns...),
-		GuardrailPathPatterns: append([]string(nil), defaultGuardrailPathPatterns...),
-		FeatureSignals:        append([]string(nil), defaultFeatureSignals...),
-	}
-}
-
 func withDefaults(cfg Config) Config {
 	if len(cfg.TestPathPatterns) == 0 {
 		cfg.TestPathPatterns = defaultTestPathPatterns
@@ -419,36 +366,6 @@ func hasFeatureSignal(title string, labels, signals []string) bool {
 	return false
 }
 
-// HumanMergePathMatches returns the changed filenames that match any of the
-// operator-configured human-merge patterns. It is tier-independent and
-// deliberately separate from Classify/EvaluateForAppSelfMerge. A file the
-// files API reports as renamed is listed under its new path with the old one
-// in PreviousFilename, so both count: a protected file renamed away still
-// matches (GHSA-g7f3-mc7r-ffvm).
-func HumanMergePathMatches(files []ChangedFile, patterns []string) []string {
-	if len(patterns) == 0 {
-		return nil
-	}
-	var matched []string
-	for _, f := range files {
-		if matchesAny(f.Filename, patterns) {
-			matched = append(matched, f.Filename)
-			continue
-		}
-		if prev := strings.TrimSpace(f.PreviousFilename); prev != "" && matchesAny(prev, patterns) {
-			matched = append(matched, prev)
-		}
-	}
-	return matched
-}
-
-// PathMatchesAny reports whether path matches any pattern using the same glob
-// syntax as guardrail_path_patterns and auto_merge.human_merge_paths, so
-// every path-sensitive gate in hive agrees on what a pattern means.
-func PathMatchesAny(path string, patterns []string) bool {
-	return matchesAny(path, patterns)
-}
-
 func matchesAny(path string, patterns []string) bool {
 	path = filepath.ToSlash(strings.TrimPrefix(path, "./"))
 	for _, pattern := range patterns {
@@ -463,12 +380,12 @@ func globMatch(pattern, path string) bool {
 	if ok, _ := filepath.Match(pattern, path); ok {
 		return true
 	}
-	if rest, ok := strings.CutPrefix(pattern, "**/*"); ok && !strings.ContainsAny(rest, "*?[\\") {
-		return strings.HasSuffix(path, rest)
+	if strings.HasPrefix(pattern, "**/*") {
+		return strings.HasSuffix(path, strings.TrimPrefix(pattern, "**/*"))
 	}
 	if strings.HasPrefix(pattern, "**/") {
 		trimmed := strings.TrimPrefix(pattern, "**/")
-		if matchAnyDepth(trimmed, path) {
+		if ok, _ := filepath.Match(trimmed, path); ok {
 			return true
 		}
 		return globMatch(trimmed, path)
@@ -479,28 +396,9 @@ func globMatch(pattern, path string) bool {
 	}
 	if strings.Contains(pattern, "**/") {
 		parts := strings.SplitN(pattern, "**/", 2)
-		rest, ok := strings.CutPrefix(path, parts[0])
-		if !ok {
-			return false
-		}
-		return strings.Contains(path, strings.TrimPrefix(parts[1], "/")) || globMatch("**/"+parts[1], rest)
+		return strings.HasPrefix(path, parts[0]) && strings.Contains(path, strings.TrimPrefix(parts[1], "/"))
 	}
 	return false
-}
-
-// matchAnyDepth reports whether pattern matches path or any suffix of path
-// that begins after a '/', so "*luks*" matches a basename at any depth.
-func matchAnyDepth(pattern, p string) bool {
-	for {
-		if ok, _ := path.Match(pattern, p); ok {
-			return true
-		}
-		i := strings.IndexByte(p, '/')
-		if i < 0 {
-			return false
-		}
-		p = p[i+1:]
-	}
 }
 
 func allBeads(stores map[string]*beads.Store) []*beads.Bead {

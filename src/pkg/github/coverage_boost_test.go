@@ -16,7 +16,6 @@ import (
 	"time"
 
 	gh "github.com/google/go-github/v72/github"
-	"github.com/hivecommons/crux/agentmode"
 )
 
 // --------------------------------------------------------------------------
@@ -140,6 +139,41 @@ func TestSetBaseURL_InvalidURL(t *testing.T) {
 // hold / unhold — error paths
 // --------------------------------------------------------------------------
 
+func TestHold_AddLabelError(t *testing.T) {
+	org, repo := "org", "repo"
+	mux := http.NewServeMux()
+	mux.HandleFunc(fmt.Sprintf("/repos/%s/%s/issues/1/labels", org, repo), func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	mux.HandleFunc(fmt.Sprintf("/repos/%s/%s/issues/1/comments", org, repo), func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"id": 1})
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	c := newTestClient(t, server, org, []string{repo})
+	// Should not panic — logs warning
+	c.hold(context.Background(), org, repo, 1)
+}
+
+func TestHold_CommentError(t *testing.T) {
+	org, repo := "org", "repo"
+	mux := http.NewServeMux()
+	mux.HandleFunc(fmt.Sprintf("/repos/%s/%s/issues/1/labels", org, repo), func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode([]map[string]any{{"name": "hold"}})
+	})
+	mux.HandleFunc(fmt.Sprintf("/repos/%s/%s/issues/1/comments", org, repo), func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	c := newTestClient(t, server, org, []string{repo})
+	// Should not panic — logs warning
+	c.hold(context.Background(), org, repo, 1)
+}
+
 func TestUnhold_RemoveLabelError(t *testing.T) {
 	org, repo := "org", "repo"
 	mux := http.NewServeMux()
@@ -247,17 +281,17 @@ func generateTestKey(t *testing.T) (*rsa.PrivateKey, string) {
 }
 
 func TestScopedToken_AllTiers(t *testing.T) {
-	tiers := []agentmode.TokenTier{"newcomer", "contributor", "trusted", "merger", "advisor", "unknown-tier", ""}
+	tiers := []string{"newcomer", "contributor", "trusted", "merger", "advisor", "unknown-tier", ""}
 
 	for _, tier := range tiers {
-		t.Run("tier_"+string(tier), func(t *testing.T) {
+		t.Run("tier_"+tier, func(t *testing.T) {
 			key, _ := generateTestKey(t)
 
 			// Mock server that returns a fake installation token
 			mux := http.NewServeMux()
 			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(map[string]any{
-					"token":      "scoped-token-" + string(tier),
+					"token":      "scoped-token-" + tier,
 					"expires_at": time.Now().Add(time.Hour).Format(time.RFC3339),
 				})
 			})
@@ -276,7 +310,7 @@ func TestScopedToken_AllTiers(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ScopedToken(%q): %v", tier, err)
 			}
-			expected := "scoped-token-" + string(tier)
+			expected := "scoped-token-" + tier
 			if token != expected {
 				t.Errorf("token = %q, want %q", token, expected)
 			}

@@ -4,155 +4,167 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/hivecommons/crux/logscrub"
-	"github.com/hivecommons/hive/pkg/chat"
-	"github.com/hivecommons/hive/pkg/ioscan"
-	"github.com/hivecommons/hive/pkg/prosefilter"
+	"unicode/utf8"
 )
 
 const (
-	discordAPIBase        = "https://discord.com/api/v10"
-	discordSuppressEmbeds = 1 << 2
+	discordAPIBase = "https://discord.com/api/v10"
 
-	httpTimeoutS  = 10
-	pollIntervalS = 5
-
-	// pollBackoffMaxFactor bounds Listen's error backoff at pollBackoffMaxFactor
-	// * pollInterval (12 * 5s = 60s in production), so a revoked token or an
-	// outage warns with decreasing frequency instead of every poll forever
-	// (hivecommons/hive#9142).
-	pollBackoffMaxFactor = 12
-	// pollBackoffJitterFrac randomizes each backoff delay by up to this
-	// fraction so a fleet of bots hitting the same outage doesn't retry in
-	// lockstep.
-	pollBackoffJitterFrac = 0.2
-	msgQueueIntervalMS    = 1200
-	heartbeatInterval     = 15 * time.Minute
-	topicDebounceMS       = 5000
-	discordMsgLimit       = 1900
-	sseReconnectBase      = 5 * time.Second
-	sseReconnectMax       = 60 * time.Second
-	nonceLimit            = 25
-	threadNameLimit       = 100
-	historyLimit          = 50
-	maxRateLimitRetries   = 3
-	maxRetryAfter         = 15 * time.Second
-	threadExistsCode      = "160004"
-	maxResponseBytes      = 1 << 20
+	httpTimeoutS       = 10
+	pollIntervalS      = 5
+	msgQueueIntervalMS = 1200
+	heartbeatInterval  = 15 * time.Minute
+	topicDebounceMS    = 5000
+	discordMsgLimit    = 1900
+	sseReconnectBase   = 5 * time.Second
+	sseReconnectMax    = 60 * time.Second
 )
 
-type AgentIdentity = chat.AgentIdentity
-type CommandHandler = chat.CommandHandler
+// AgentIdentity holds the Discord display metadata for an agent.
+type AgentIdentity struct {
+	Emoji string
+	Color int
+}
 
-var rateLimitSleep = time.Sleep
+var discordMu sync.RWMutex
+
+var agentIdentities = map[string]AgentIdentity{
+	"governor": {Emoji: "🚦", Color: 0xf1c40f},
+	"pipeline": {Emoji: "⚙️", Color: 0x95a5a6},
+}
+
+var aliases = map[string]string{
+	"s": "status", "st": "status",
+	"g": "governor", "gov": "governor",
+	"h": "help", "?": "help",
+	"k": "kick", "p": "pause", "r": "resume",
+	"sc": "scanner", "ar": "architect", "ou": "outreach",
+	"su": "supervisor", "ci": "ci-maintainer", "se": "sec-check",
+	"sg": "strategist", "te": "quality", "qa": "quality",
+	"tm": "telemetry", "op": "operations",
+}
+
+func SetAgentIdentities(identities map[string]AgentIdentity) {
+	merged := map[string]AgentIdentity{
+		"governor": {Emoji: "🚦", Color: 0xf1c40f},
+		"pipeline": {Emoji: "⚙️", Color: 0x95a5a6},
+	}
+	for k, v := range identities {
+		merged[k] = v
+	}
+	discordMu.Lock()
+	agentIdentities = merged
+	discordMu.Unlock()
+}
+
+func SetAgentAliases(agentAliases map[string]string) {
+	discordMu.Lock()
+	defer discordMu.Unlock()
+	for k, v := range agentAliases {
+		aliases[k] = v
+	}
+}
+
+type CommandHandler func(ctx context.Context, args string) (string, error)
 
 type Config struct {
 	Token          string
 	ChannelID      string
 	DashboardURL   string
-	PublicURL      string // user-facing dashboard origin; empty omits notification links
 	DashboardToken string
 	// AllowedUsers is the set of Discord user IDs permitted to issue commands.
 	// Empty = commands disabled (fail closed).
 	AllowedUsers []string
-	// PersonaStore persists each author's persona; nil keeps personas in
-	// memory for this process only (hivecommons/hive#9175).
-	PersonaStore chat.PersonaStore
-	// PersonaLearning and AuditSink feed persona learning on the shared chat
-	// spine (hivecommons/hive#8363); both are optional.
-	PersonaLearning chat.PersonaLearningFunc
-	AuditSink       chat.AuditSink
 }
 
 type Bot struct {
-	*discordBackend
-	service *chat.Service
-	mu      sync.RWMutex
-	self    string
-	guilds  map[string]string
+	token          string
+	channelID      string
+	dashboardURL   string
+	dashboardToken string
+	allowedUsers   map[string]struct{} // Discord user IDs allowed to issue commands
+	commands       map[string]CommandHandler
+	agentNames     []string
+	mu             sync.RWMutex
+	logger         *slog.Logger
+	client         *http.Client
+
+	msgQueue  chan msgItem
+	lastState *statusSnapshot
+	lastTopic string
 }
 
-type discordBackend struct {
-	token     string
-	channelID string
-	logger    *slog.Logger
-	client    *http.Client
-	// pollInterval is the Listen ticker period; zero means pollIntervalS seconds.
-	pollInterval time.Duration
+type msgItem struct {
+	content string
 }
 
-type discordMessage struct {
-	ID      string `json:"id"`
-	Content string `json:"content"`
-	Author  struct {
-		ID  string `json:"id"`
-		Bot bool   `json:"bot"`
-	} `json:"author"`
-	Embeds      []json.RawMessage `json:"embeds"`
-	Attachments []json.RawMessage `json:"attachments"`
+type statusSnapshot struct {
+	Agents   []agentSnapshot  `json:"agents"`
+	Governor governorSnapshot `json:"governor"`
+	Budget   budgetSnapshot   `json:"budget"`
 }
 
-// discordAPIError carries the HTTP status and any Retry-After hint from a
-// Discord API response so callers can distinguish a 429 (back off, maybe
-// retry) from a 401/403 (won't succeed until reconfigured) or a transient
-// 5xx (hivecommons/hive#9142).
-type discordAPIError struct {
-	StatusCode int
-	RetryAfter time.Duration
-	Body       string
+type agentSnapshot struct {
+	Name        string `json:"name"`
+	DisplayName string `json:"displayName"`
+	Busy        string `json:"busy"`
+	Cadence     string `json:"cadence"`
+	Doing       string `json:"doing"`
+	LiveSummary string `json:"liveSummary"`
+	Paused      bool   `json:"paused"`
 }
 
-func (e *discordAPIError) Error() string {
-	return fmt.Sprintf("discord API %d: %s", e.StatusCode, e.Body)
+type governorSnapshot struct {
+	Mode   string `json:"mode"`
+	Issues int    `json:"issues"`
+	PRs    int    `json:"prs"`
 }
 
-func SetAgentIdentities(identities map[string]AgentIdentity) {
-	chat.SetAgentIdentities(identities)
-}
-
-func SetAgentAliases(agentAliases map[string]string) {
-	chat.SetAgentAliases(agentAliases)
+type budgetSnapshot struct {
+	WeeklyBudget int64   `json:"BUDGET_WEEKLY"`
+	Used         int64   `json:"BUDGET_USED"`
+	PctUsed      float64 `json:"BUDGET_PCT_USED"`
 }
 
 func NewBot(cfg Config, logger *slog.Logger) *Bot {
-	backend := &discordBackend{
-		token:     cfg.Token,
-		channelID: cfg.ChannelID,
-		logger:    logger,
+	allowed := make(map[string]struct{}, len(cfg.AllowedUsers))
+	for _, id := range cfg.AllowedUsers {
+		if id = strings.TrimSpace(id); id != "" {
+			allowed[id] = struct{}{}
+		}
+	}
+	return &Bot{
+		token:          cfg.Token,
+		channelID:      cfg.ChannelID,
+		dashboardURL:   cfg.DashboardURL,
+		dashboardToken: cfg.DashboardToken,
+		allowedUsers:   allowed,
+		commands:       make(map[string]CommandHandler),
+		logger:         logger,
 		client: &http.Client{
 			Timeout: httpTimeoutS * time.Second,
 		},
-		pollInterval: pollIntervalS * time.Second,
+		msgQueue: make(chan msgItem, 100),
 	}
-	service := chat.NewService(backend, chat.Config{
-		DashboardURL:    cfg.DashboardURL,
-		PublicURL:       cfg.PublicURL,
-		DashboardToken:  cfg.DashboardToken,
-		AllowedUsers:    cfg.AllowedUsers,
-		PersonaStore:    cfg.PersonaStore,
-		PersonaLearning: cfg.PersonaLearning,
-		AuditSink:       cfg.AuditSink,
-	}, logger)
-	return &Bot{discordBackend: backend, service: service}
 }
 
 func (b *Bot) SetAgentNames(names []string) {
-	b.service.SetAgentNames(names)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.agentNames = names
 }
 
 func (b *Bot) RegisterCommand(name string, handler CommandHandler) {
-	b.service.RegisterCommand(name, handler)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.commands[name] = handler
 }
 
 func (b *Bot) Start(ctx context.Context) error {
@@ -161,374 +173,431 @@ func (b *Bot) Start(ctx context.Context) error {
 	}
 
 	b.logger.Info("discord bot starting", "channel", b.channelID)
-	return b.service.Start(ctx)
+
+	b.registerBuiltinCommands()
+
+	go b.drainLoop(ctx)
+	go b.pollLoop(ctx)
+	go b.sseLoop(ctx)
+	go b.heartbeatLoop(ctx)
+
+	b.enqueue("⚙️ **[pipeline]** Hive v2 Discord bot online")
+	return nil
 }
 
 func (b *Bot) SendMessage(content string) error {
-	return b.discordBackend.Send(content)
-}
-
-func (b *Bot) SetTopic(topic string) error {
-	return b.discordBackend.SetTopic(topic)
-}
-
-func (b *Bot) Listen(ctx context.Context, deliver func(chat.Message)) {
-	b.discordBackend.Listen(ctx, deliver)
-}
-
-func (b *discordBackend) Name() string {
-	return "discord"
-}
-
-func (b *discordBackend) Send(content string) error {
-	return b.sendTo(b.channelID, content)
-}
-
-// Embed represents a Discord embed object.
-type Embed struct {
-	Title       string       `json:"title,omitempty"`
-	Description string       `json:"description,omitempty"`
-	URL         string       `json:"url,omitempty"`
-	Color       int          `json:"color,omitempty"`
-	Author      *EmbedAuthor `json:"author,omitempty"`
-	Fields      []EmbedField `json:"fields,omitempty"`
-	Footer      *EmbedFooter `json:"footer,omitempty"`
-	Timestamp   string       `json:"timestamp,omitempty"`
-}
-
-// EmbedAuthor is the author field of a Discord embed.
-type EmbedAuthor struct {
-	Name    string `json:"name,omitempty"`
-	URL     string `json:"url,omitempty"`
-	IconURL string `json:"icon_url,omitempty"`
-}
-
-// EmbedField is a name/value field within a Discord embed.
-type EmbedField struct {
-	Name   string `json:"name"`
-	Value  string `json:"value"`
-	Inline bool   `json:"inline,omitempty"`
-}
-
-// EmbedFooter is the footer field of a Discord embed.
-type EmbedFooter struct {
-	Text    string `json:"text"`
-	IconURL string `json:"icon_url,omitempty"`
-}
-
-// SendMessageTo posts content to an arbitrary channel the bot token can
-// write to, bypassing the status channel and the drain queue. It works on a
-// Bot that was never started, so a feature that only needs to post (RFC
-// lifecycle notices, pkg/rfcnotify) can share the token without running the
-// command loops.
-func (b *Bot) SendMessageTo(channelID, content string) error {
-	if strings.TrimSpace(channelID) == "" {
-		return fmt.Errorf("discord send: channel id not configured")
-	}
-	return b.do(http.MethodPost, fmt.Sprintf("%s/channels/%s/messages", discordAPIBase, channelID), messagePayload(content), nil)
-}
-
-// messagePayload is a plain-text message that cannot ping anyone.
-func messagePayload(content string) map[string]any {
-	return map[string]any{
-		"content":          logscrub.ScrubString(content),
-		"allowed_mentions": map[string]any{"parse": []string{}},
-		"flags":            discordSuppressEmbeds,
-	}
-}
-
-// SendEmbedTo posts an embed (and optional content) to an arbitrary channel
-// the bot token can write to. Like SendMessageTo it never pings anyone, and
-// it returns the created message ID.
-func (b *Bot) SendEmbedTo(channelID, content string, embed Embed) (string, error) {
-	if strings.TrimSpace(channelID) == "" {
-		return "", fmt.Errorf("discord send: channel id not configured")
-	}
-	payload := messagePayload(content)
-	if content == "" {
-		delete(payload, "content")
-	}
-	payload["embeds"] = []Embed{embed}
-	var msg struct {
-		ID string `json:"id"`
-	}
-	if err := b.do(http.MethodPost, fmt.Sprintf("%s/channels/%s/messages", discordAPIBase, channelID), payload, &msg); err != nil {
-		return "", err
-	}
-	return msg.ID, nil
-}
-
-// PostMessageNonce posts content to channelID with a Discord nonce and
-// enforce_nonce, so a retry inside Discord's dedup window returns the
-// message the first attempt created instead of a second one. It returns the
-// message ID. The nonce is at most 25 characters.
-func (b *Bot) PostMessageNonce(channelID, content, nonce string) (string, error) {
-	if strings.TrimSpace(channelID) == "" {
-		return "", fmt.Errorf("discord send: channel id not configured")
-	}
-	if len(nonce) > nonceLimit {
-		return "", fmt.Errorf("discord send: nonce is %d characters, the limit is %d", len(nonce), nonceLimit)
-	}
-	payload := messagePayload(content)
-	if nonce != "" {
-		payload["nonce"] = nonce
-		payload["enforce_nonce"] = true
-	}
-	var msg struct {
-		ID string `json:"id"`
-	}
-	if err := b.do(http.MethodPost, fmt.Sprintf("%s/channels/%s/messages", discordAPIBase, channelID), payload, &msg); err != nil {
-		return "", err
-	}
-	if msg.ID == "" {
-		return "", fmt.Errorf("discord send: response carried no message id")
-	}
-	return msg.ID, nil
-}
-
-// StartThreadFromMessage opens a public thread on an existing message and
-// returns the thread ID. Threads are channels, so SendMessageTo works on it.
-// The name is truncated to Discord's 100 characters.
-func (b *Bot) StartThreadFromMessage(channelID, messageID, name string) (string, error) {
-	name = truncateRunes(strings.TrimSpace(name), threadNameLimit)
-	if strings.TrimSpace(channelID) == "" || strings.TrimSpace(messageID) == "" || name == "" {
-		return "", fmt.Errorf("discord thread: channel id, message id and name are required")
-	}
-	var th struct {
-		ID      string `json:"id"`
-		GuildID string `json:"guild_id"`
-	}
-	url := fmt.Sprintf("%s/channels/%s/messages/%s/threads", discordAPIBase, channelID, messageID)
-	if err := b.do(http.MethodPost, url, map[string]any{"name": name}, &th); err != nil {
-		// 160004: a thread already exists on this message (an earlier call
-		// created it but its answer was lost). A thread started from a
-		// message shares that message's ID, so the retry is already done.
-		if strings.Contains(err.Error(), threadExistsCode) {
-			return messageID, nil
-		}
-		return "", err
-	}
-	if th.ID == "" {
-		return "", fmt.Errorf("discord thread: response carried no thread id")
-	}
-	b.rememberGuild(th.ID, th.GuildID)
-	return th.ID, nil
-}
-
-// EditMessage replaces the content of a message the bot posted in
-// channelID (PATCH /channels/{c}/messages/{m}). Like SendMessageTo it never
-// pings anyone. A 429 is retried within the same bound as every call.
-func (b *Bot) EditMessage(channelID, messageID, content string) error {
-	if strings.TrimSpace(channelID) == "" || strings.TrimSpace(messageID) == "" {
-		return fmt.Errorf("discord edit: channel id and message id are required")
-	}
-	url := fmt.Sprintf("%s/channels/%s/messages/%s", discordAPIBase, channelID, messageID)
-	return b.do(http.MethodPatch, url, messagePayload(content), nil)
-}
-
-// RenameChannel renames a channel or thread (PATCH /channels/{c}). The name
-// is truncated to Discord's 100 characters. A 429 is retried within the
-// same bound as every call.
-func (b *Bot) RenameChannel(channelID, name string) error {
-	name = truncateRunes(strings.TrimSpace(name), threadNameLimit)
-	if strings.TrimSpace(channelID) == "" || name == "" {
-		return fmt.Errorf("discord rename: channel id and name are required")
-	}
-	return b.do(http.MethodPatch, fmt.Sprintf("%s/channels/%s", discordAPIBase, channelID), map[string]any{"name": name}, nil)
-}
-
-// ChannelMessage is one message from a channel's history.
-type ChannelMessage struct {
-	ID      string
-	Content string
-	// Nonce is the nonce the sender attached, when Discord returned it.
-	Nonce string
-	// Self is true when this bot authored the message.
-	Self bool
-}
-
-// RecentMessages returns up to limit (at most 50) of the newest messages in
-// channelID. It exists for crash recovery (finding a card this bot already
-// posted), not for scanning history.
-func (b *Bot) RecentMessages(channelID string, limit int) ([]ChannelMessage, error) {
-	if strings.TrimSpace(channelID) == "" {
-		return nil, fmt.Errorf("discord history: channel id not configured")
-	}
-	if limit <= 0 || limit > historyLimit {
-		limit = historyLimit
-	}
-	self, err := b.selfID()
+	payload := map[string]string{"content": content}
+	data, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var raw []struct {
-		ID      string `json:"id"`
-		Content string `json:"content"`
-		Nonce   any    `json:"nonce"`
-		Author  struct {
-			ID string `json:"id"`
-		} `json:"author"`
+
+	url := fmt.Sprintf("%s/channels/%s/messages", discordAPIBase, b.channelID)
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		return err
 	}
-	if err := b.do(http.MethodGet, fmt.Sprintf("%s/channels/%s/messages?limit=%d", discordAPIBase, channelID, limit), nil, &raw); err != nil {
-		return nil, err
+
+	req.Header.Set("Authorization", "Bot "+b.token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("discord send: %w", err)
 	}
-	out := make([]ChannelMessage, 0, len(raw))
-	for _, m := range raw {
-		nonce, _ := m.Nonce.(string)
-		out = append(out, ChannelMessage{
-			ID: m.ID, Content: m.Content, Nonce: nonce,
-			Self: m.Author.ID == self,
-		})
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("discord API %d: %s", resp.StatusCode, string(body))
 	}
-	return out, nil
+
+	return nil
 }
 
-// selfID resolves, once, the bot's own user ID.
-func (b *Bot) selfID() (string, error) {
+func (b *Bot) enqueue(content string) {
+	select {
+	case b.msgQueue <- msgItem{content: content}:
+	default:
+		b.logger.Warn("discord message queue full, dropping message")
+	}
+}
+
+func (b *Bot) drainLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case item := <-b.msgQueue:
+			if err := b.SendMessage(item.content); err != nil {
+				b.logger.Warn("discord send failed", "error", err)
+			}
+			time.Sleep(time.Duration(msgQueueIntervalMS) * time.Millisecond)
+		}
+	}
+}
+
+func (b *Bot) registerBuiltinCommands() {
+	b.RegisterCommand("status", func(_ context.Context, _ string) (string, error) {
+		return b.cmdStatus()
+	})
+	b.RegisterCommand("governor", func(_ context.Context, _ string) (string, error) {
+		return b.cmdGovernor()
+	})
+	b.RegisterCommand("help", func(_ context.Context, _ string) (string, error) {
+		return b.cmdHelp(), nil
+	})
+	b.RegisterCommand("kick", func(_ context.Context, args string) (string, error) {
+		return b.cmdAgentAction("kick", args)
+	})
+	b.RegisterCommand("pause", func(_ context.Context, args string) (string, error) {
+		return b.cmdAgentAction("pause", args)
+	})
+	b.RegisterCommand("resume", func(_ context.Context, args string) (string, error) {
+		return b.cmdAgentAction("resume", args)
+	})
+}
+
+func (b *Bot) cmdStatus() (string, error) {
+	data, err := b.dashboardGet("/api/status")
+	if err != nil {
+		return "❌ Could not reach dashboard", nil
+	}
+
+	var snap statusSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return "❌ Failed to parse dashboard status", nil
+	}
+
+	lines := []string{
+		fmt.Sprintf("**Governor:** %s (issues: %d, PRs: %d)", snap.Governor.Mode, snap.Governor.Issues, snap.Governor.PRs),
+	}
+	if snap.Budget.WeeklyBudget > 0 {
+		lines = append(lines, fmt.Sprintf("**Budget:** $%d / $%d (%.0f%% used)", snap.Budget.Used, snap.Budget.WeeklyBudget, snap.Budget.PctUsed))
+	}
+
+	for _, a := range snap.Agents {
+		id := getIdentity(a.Name)
+		state := a.Busy
+		if a.Paused {
+			state = "paused"
+		}
+		cadence := a.Cadence
+		doing := ""
+		const maxDoingRunes = 80
+		if a.Doing != "" && len([]rune(a.Doing)) > maxDoingRunes {
+			doing = " — " + string([]rune(a.Doing)[:maxDoingRunes])
+		} else if a.Doing != "" {
+			doing = " — " + a.Doing
+		}
+		lines = append(lines, fmt.Sprintf("  %s **[%s]** %s (%s)%s", id.Emoji, a.Name, state, cadence, doing))
+	}
+
+	result := strings.Join(lines, "\n")
+	if len(result) > discordMsgLimit {
+		truncated := result[:discordMsgLimit]
+		for !utf8.ValidString(truncated) && len(truncated) > 0 {
+			truncated = truncated[:len(truncated)-1]
+		}
+		result = truncated + "…"
+	}
+	return result, nil
+}
+
+func (b *Bot) cmdGovernor() (string, error) {
+	data, err := b.dashboardGet("/api/status")
+	if err != nil {
+		return "❌ Could not reach dashboard", nil
+	}
+
+	var snap statusSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return "❌ Failed to parse dashboard status", nil
+	}
+
+	lines := []string{
+		fmt.Sprintf("**Mode:** %s", snap.Governor.Mode),
+		fmt.Sprintf("**Queue:** %d issues, %d PRs", snap.Governor.Issues, snap.Governor.PRs),
+	}
+	if snap.Budget.WeeklyBudget > 0 {
+		lines = append(lines, fmt.Sprintf("**Budget:** $%d / $%d (%.0f%% used)", snap.Budget.Used, snap.Budget.WeeklyBudget, snap.Budget.PctUsed))
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+func (b *Bot) cmdHelp() string {
 	b.mu.RLock()
-	id := b.self
+	agents := b.agentNames
 	b.mu.RUnlock()
-	if id != "" {
-		return id, nil
+
+	lines := []string{
+		"**Hive v2 Discord Bot Commands**",
+		"`!status` (`!s`) — show system status",
+		"`!governor` (`!g`, `!gov`) — show governor mode and budget",
+		"`!kick <agent> [prompt]` (`!k`) — kick an agent with optional prompt",
+		"`!pause <agent>` (`!p`) — pause an agent",
+		"`!resume <agent>` (`!r`) — resume an agent",
+		"`!<agent> [prompt]` — send prompt to agent (kick shorthand)",
+		"`!help` (`!h`, `!?`) — show this message",
+		"",
+		fmt.Sprintf("Valid agents: %s", strings.Join(agents, ", ")),
 	}
-	var me struct {
-		ID string `json:"id"`
-	}
-	if err := b.do(http.MethodGet, discordAPIBase+"/users/@me", nil, &me); err != nil {
-		return "", fmt.Errorf("discord identity: %w", err)
-	}
-	if me.ID == "" {
-		return "", fmt.Errorf("discord identity: response carried no user id")
-	}
-	b.mu.Lock()
-	b.self = me.ID
-	b.mu.Unlock()
-	return me.ID, nil
+	return strings.Join(lines, "\n")
 }
 
-// ThreadURL is the link to a thread, built from the guild the thread lives
-// in. The guild is learned when the thread is created or, failing that,
-// looked up once.
-func (b *Bot) ThreadURL(threadID string) (string, error) {
-	if strings.TrimSpace(threadID) == "" {
-		return "", fmt.Errorf("discord thread url: thread id is required")
+func (b *Bot) cmdAgentAction(action, args string) (string, error) {
+	parts := strings.SplitN(strings.TrimSpace(args), " ", 2)
+	agentName := strings.ToLower(parts[0])
+	prompt := ""
+	if len(parts) > 1 {
+		prompt = parts[1]
 	}
-	b.mu.RLock()
-	guild := b.guilds[threadID]
-	b.mu.RUnlock()
-	if guild == "" {
-		var ch struct {
-			GuildID string `json:"guild_id"`
-		}
-		if err := b.do(http.MethodGet, fmt.Sprintf("%s/channels/%s", discordAPIBase, threadID), nil, &ch); err != nil {
-			return "", err
-		}
-		if ch.GuildID == "" {
-			return "", fmt.Errorf("discord thread url: thread %s has no guild", threadID)
-		}
-		guild = ch.GuildID
-		b.rememberGuild(threadID, guild)
+
+	agentName = resolveAlias(agentName)
+
+	if !b.isValidAgent(agentName) {
+		return fmt.Sprintf("❌ Unknown agent: `%s`", agentName), nil
 	}
-	return fmt.Sprintf("https://discord.com/channels/%s/%s", guild, threadID), nil
+
+	switch action {
+	case "kick":
+		return b.dashboardKick(agentName, prompt)
+	case "pause":
+		return b.dashboardPause(agentName)
+	case "resume":
+		return b.dashboardResume(agentName)
+	}
+	return "❌ Unknown action", nil
 }
 
-func (b *Bot) rememberGuild(threadID, guildID string) {
-	if guildID == "" {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.guilds == nil {
-		b.guilds = map[string]string{}
-	}
-	b.guilds[threadID] = guildID
-}
-
-// do sends one Discord REST call with the bot token. A 429 waits out the
-// advertised retry_after (each wait capped at maxRetryAfter) and retries at
-// most maxRateLimitRetries times; any other status >= 400 is an error. out,
-// when non-nil, receives the decoded JSON body.
-func (b *Bot) do(method, url string, payload, out any) error {
-	var data []byte
-	if payload != nil {
+func (b *Bot) dashboardKick(agent, prompt string) (string, error) {
+	var body []byte
+	if prompt != "" {
 		var err error
-		if data, err = json.Marshal(payload); err != nil {
-			return err
+		body, err = json.Marshal(map[string]string{"prompt": prompt})
+		if err != nil {
+			return fmt.Sprintf("❌ Failed to marshal kick payload: %s", err), nil
 		}
-		// Every bot message, embed, edit, thread and channel name goes
-		// through here: apply the shared outbound dash rule (#19103).
-		data, _ = prosefilter.SanitizeJSON(data, discordProseKeys)
 	}
-	for attempt := 0; ; attempt++ {
-		var body io.Reader
-		if data != nil {
-			body = bytes.NewReader(data)
-		}
-		req, err := http.NewRequest(method, url, body)
-		if err != nil {
-			return err
-		}
-		req.Header.Set("Authorization", "Bot "+b.token)
-		if data != nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		resp, err := b.client.Do(req)
-		if err != nil {
-			return fmt.Errorf("discord send: %w", err)
-		}
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
-		_ = resp.Body.Close()
+	err := b.dashboardPost(fmt.Sprintf("/api/kick/%s", agent), body)
+	if err != nil {
+		return fmt.Sprintf("❌ Failed to kick %s: %s", agent, err), nil
+	}
+	if prompt != "" {
+		return fmt.Sprintf("✅ Sent to %s: \"%s\"", agent, prompt), nil
+	}
+	return fmt.Sprintf("✅ Kicked %s", agent), nil
+}
 
-		if resp.StatusCode == http.StatusTooManyRequests && attempt < maxRateLimitRetries {
-			rateLimitSleep(retryAfter(resp, raw))
-			continue
+func (b *Bot) dashboardPause(agent string) (string, error) {
+	err := b.dashboardPost(fmt.Sprintf("/api/pause/%s", agent), nil)
+	if err != nil {
+		return fmt.Sprintf("❌ Failed to pause %s: %s", agent, err), nil
+	}
+	return fmt.Sprintf("✅ Paused %s", agent), nil
+}
+
+func (b *Bot) dashboardResume(agent string) (string, error) {
+	err := b.dashboardPost(fmt.Sprintf("/api/resume/%s", agent), nil)
+	if err != nil {
+		return fmt.Sprintf("❌ Failed to resume %s: %s", agent, err), nil
+	}
+	return fmt.Sprintf("✅ Resumed %s", agent), nil
+}
+
+// SSE bridge: monitors /api/events and posts agent transitions + governor mode changes
+func (b *Bot) sseLoop(ctx context.Context) {
+	delay := sseReconnectBase
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
 		}
-		if resp.StatusCode >= 400 {
-			return fmt.Errorf("discord API %d: %s", resp.StatusCode, string(raw))
+
+		err := b.consumeSSE(ctx)
+		if err != nil {
+			b.logger.Warn("discord SSE disconnected", "error", err)
 		}
-		if out != nil && len(bytes.TrimSpace(raw)) > 0 {
-			if err := json.Unmarshal(raw, out); err != nil {
-				return fmt.Errorf("discord response: %w", err)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, sseReconnectMax)
+	}
+}
+
+func (b *Bot) consumeSSE(ctx context.Context) error {
+	url := b.dashboardURL + "/api/events"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+
+	sseClient := &http.Client{Timeout: 0}
+	resp, err := sseClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("SSE status %d", resp.StatusCode)
+	}
+
+	buf := make([]byte, 4096)
+	var buffer string
+
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			buffer += string(buf[:n])
+			for {
+				idx := strings.Index(buffer, "\n\n")
+				if idx < 0 {
+					break
+				}
+				block := buffer[:idx]
+				buffer = buffer[idx+2:]
+
+				for _, line := range strings.Split(block, "\n") {
+					if strings.HasPrefix(line, "data:") {
+						payload := strings.TrimSpace(line[5:])
+						var snap statusSnapshot
+						if json.Unmarshal([]byte(payload), &snap) == nil {
+							b.onSSEEvent(&snap)
+						}
+					}
+				}
 			}
 		}
-		return nil
+		if err != nil {
+			return err
+		}
 	}
 }
 
-// retryAfter reads Discord's 429 wait from the JSON body, then the
-// Retry-After header, defaulting to one second, capped at maxRetryAfter.
-func retryAfter(resp *http.Response, body []byte) time.Duration {
-	wait := time.Second
-	var rl struct {
-		RetryAfter float64 `json:"retry_after"`
+func (b *Bot) onSSEEvent(snap *statusSnapshot) {
+	b.mu.Lock()
+	prev := b.lastState
+	b.lastState = snap
+	b.mu.Unlock()
+
+	if prev == nil {
+		return
 	}
-	if json.Unmarshal(body, &rl) == nil && rl.RetryAfter > 0 {
-		wait = time.Duration(rl.RetryAfter * float64(time.Second))
-	} else if secs, err := strconv.ParseFloat(strings.TrimSpace(resp.Header.Get("Retry-After")), 64); err == nil && secs > 0 {
-		wait = time.Duration(secs * float64(time.Second))
-	}
-	if wait > maxRetryAfter {
-		wait = maxRetryAfter
-	}
-	return wait
+
+	b.diffAgents(prev, snap)
+	b.diffGovernor(prev, snap)
+	b.updateTopic(snap)
 }
 
-func (b *discordBackend) SetTopic(topic string) error {
-	return b.setChannelTopic(topic)
+func (b *Bot) diffAgents(prev, cur *statusSnapshot) {
+	prevMap := make(map[string]*agentSnapshot)
+	for i := range prev.Agents {
+		prevMap[prev.Agents[i].Name] = &prev.Agents[i]
+	}
+
+	for _, agent := range cur.Agents {
+		old, ok := prevMap[agent.Name]
+		if !ok {
+			continue
+		}
+
+		id := getIdentity(agent.Name)
+		prefix := fmt.Sprintf("%s **[%s]**", id.Emoji, agent.Name)
+
+		if old.Busy != agent.Busy {
+			doing := ""
+			if agent.Doing != "" {
+				const maxDoingRunes2 = 100
+				if len([]rune(agent.Doing)) > maxDoingRunes2 {
+					doing = " — " + string([]rune(agent.Doing)[:maxDoingRunes2])
+				} else {
+					doing = " — " + agent.Doing
+				}
+			}
+
+			switch {
+			case agent.Busy == "idle" && old.Busy == "working":
+				summary := ""
+				if agent.LiveSummary != "" {
+					lines := strings.SplitN(agent.LiveSummary, "\n", 4)
+					if len(lines) > 3 {
+						lines = lines[:3]
+					}
+					s := strings.Join(lines, "\n")
+					const maxSnippetRunes = 300
+					if len([]rune(s)) > maxSnippetRunes {
+						s = string([]rune(s)[:maxSnippetRunes])
+					}
+					summary = "\n```\n" + s + "\n```"
+				}
+				b.enqueue(fmt.Sprintf("%s Completed%s%s", prefix, doing, summary))
+			case agent.Busy == "working" && old.Busy == "idle":
+				b.enqueue(fmt.Sprintf("%s Working%s", prefix, doing))
+			}
+		}
+
+		if agent.Paused && !old.Paused {
+			b.enqueue(fmt.Sprintf("%s Paused", prefix))
+		} else if !agent.Paused && old.Paused {
+			b.enqueue(fmt.Sprintf("%s Resumed", prefix))
+		}
+
+		if agent.Cadence == "off" && old.Cadence != "off" {
+			b.enqueue(fmt.Sprintf("%s Off (cadence rule)", prefix))
+		}
+	}
 }
 
-// discordProseKeys are the Discord payload fields people read.
-var discordProseKeys = prosefilter.Keys{
-	"content":     prosefilter.Prose,
-	"description": prosefilter.Prose,
-	"value":       prosefilter.Prose,
-	"title":       prosefilter.Title,
-	"name":        prosefilter.Title,
-	"topic":       prosefilter.Title,
+func (b *Bot) diffGovernor(prev, cur *statusSnapshot) {
+	if prev.Governor.Mode != "" && cur.Governor.Mode != "" && prev.Governor.Mode != cur.Governor.Mode {
+		queue := cur.Governor.Issues + cur.Governor.PRs
+		b.enqueue(fmt.Sprintf("🚦 **Governor mode change:** %s → %s (queue: %d)", prev.Governor.Mode, cur.Governor.Mode, queue))
+	}
 }
 
-func (b *discordBackend) setChannelTopic(topic string) error {
-	topic = prosefilter.SanitizeTitle(topic)
+func (b *Bot) updateTopic(snap *statusSnapshot) {
+	stateIcons := map[string]string{"working": "🟢", "idle": "⚪", "paused": "🔴", "off": "⚫"}
+
+	var parts []string
+	for _, a := range snap.Agents {
+		id := getIdentity(a.Name)
+		state := a.Busy
+		if a.Paused {
+			state = "paused"
+		}
+		if a.Cadence == "off" {
+			state = "off"
+		}
+		icon, ok := stateIcons[state]
+		if !ok {
+			icon = stateIcons["idle"]
+		}
+		parts = append(parts, id.Emoji+icon)
+	}
+
+	topic := fmt.Sprintf("%s · %s · %di %dpr", strings.Join(parts, " "), snap.Governor.Mode, snap.Governor.Issues, snap.Governor.PRs)
+
+	b.mu.Lock()
+	changed := topic != b.lastTopic
+	b.lastTopic = topic
+	b.mu.Unlock()
+
+	if changed {
+		go func() {
+			time.Sleep(time.Duration(topicDebounceMS) * time.Millisecond)
+			if err := b.setChannelTopic(topic); err != nil {
+				b.logger.Debug("topic update failed", "error", err)
+			}
+		}()
+	}
+}
+
+func (b *Bot) setChannelTopic(topic string) error {
 	payload, err := json.Marshal(map[string]string{"topic": topic})
 	if err != nil {
 		return fmt.Errorf("marshal topic payload: %w", err)
@@ -548,125 +617,54 @@ func (b *discordBackend) setChannelTopic(topic string) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if err := b.responseError(resp); err != nil {
-		return err
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("topic update %d: %s", resp.StatusCode, string(body))
 	}
 	return nil
 }
 
-// responseError maps a >=400 response to an error; it reads (but does not
-// close) resp.Body and returns nil for non-error responses. A 429 carries
-// Discord's retry_after hint and a 5xx a zero hint as a chat.RetryableError,
-// so the chat spine's drain loop waits it out and resends instead of
-// dropping the message (hivecommons/hive#9127/#9142); the wrapped
-// *discordAPIError keeps the status code readable for Listen's log-level
-// decisions. Other statuses are terminal.
-func (b *discordBackend) responseError(resp *http.Response) error {
-	if resp.StatusCode < 400 {
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	apiErr := &discordAPIError{StatusCode: resp.StatusCode, Body: string(body)}
-	switch {
-	case resp.StatusCode == http.StatusTooManyRequests:
-		apiErr.RetryAfter = discordRetryAfter(body, resp.Header.Get("Retry-After"))
-		return chat.Retryable(apiErr, apiErr.RetryAfter)
-	case resp.StatusCode >= 500:
-		return chat.Retryable(apiErr, 0)
-	}
-	return apiErr
-}
-
-// discordRetryAfter extracts a 429's retry delay, preferring the JSON body's
-// "retry_after" (seconds, possibly fractional, per Discord's rate-limit
-// response shape) and falling back to the Retry-After header. Zero means no
-// usable hint.
-func discordRetryAfter(body []byte, header string) time.Duration {
-	var parsed struct {
-		RetryAfter float64 `json:"retry_after"`
-	}
-	if err := json.Unmarshal(body, &parsed); err == nil && parsed.RetryAfter > 0 {
-		return time.Duration(parsed.RetryAfter * float64(time.Second))
-	}
-	if seconds, err := strconv.ParseFloat(strings.TrimSpace(header), 64); err == nil && seconds > 0 {
-		return time.Duration(seconds * float64(time.Second))
-	}
-	return 0
-}
-
-func (b *discordBackend) Listen(ctx context.Context, deliver func(chat.Message)) {
-	interval := b.pollInterval
-	if interval <= 0 {
-		interval = pollIntervalS * time.Second
-	}
-	ticker := time.NewTicker(interval)
+func (b *Bot) heartbeatLoop(ctx context.Context) {
+	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
-
-	var lastMessageID string
-	firstPoll := true
-	// consecutiveFailures drives backoffDelay; nextAttempt lets a slow tick
-	// interval skip polls that land inside an active backoff window instead
-	// of firing on every tick regardless of backoff (hivecommons/hive#9142).
-	consecutiveFailures := 0
-	var nextAttempt time.Time
-	authErrorLogged := false
-	intentWarned := false
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-ticker.C:
-			if consecutiveFailures > 0 && now.Before(nextAttempt) {
-				continue
+		case <-ticker.C:
+			status, err := b.cmdStatus()
+			if err == nil && status != "" {
+				b.enqueue(fmt.Sprintf("📊 **Status heartbeat**\n%s", status))
 			}
+		}
+	}
+}
 
-			messages, err := b.fetchMessages(ctx, lastMessageID)
+// Command routing with aliases (matches old hive `!` prefix)
+func (b *Bot) pollLoop(ctx context.Context) {
+	ticker := time.NewTicker(pollIntervalS * time.Second)
+	defer ticker.Stop()
+
+	var lastMessageID string
+	firstPoll := true
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			messages, err := b.fetchMessages(lastMessageID)
 			if err != nil {
-				consecutiveFailures++
-				delay := backoffDelay(interval, consecutiveFailures)
-				var retryable *chat.RetryableError
-				if errors.As(err, &retryable) && retryable.RetryAfter > delay {
-					delay = retryable.RetryAfter
-				}
-				nextAttempt = time.Now().Add(delay)
-
-				var apiErr *discordAPIError
-				if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden) {
-					// A bad token or missing permissions will not clear on its
-					// own; logging every 5s forever (~17k lines/day) drowns
-					// out everything else, so only the first occurrence is an
-					// Error and later ones are Debug while backoff still
-					// grows to the cap.
-					if !authErrorLogged {
-						b.logger.Error("discord poll failed: authorization rejected (check bot token / channel permissions)", "error", err, "next_retry", delay)
-						authErrorLogged = true
-					} else {
-						b.logger.Debug("discord poll still failing: authorization rejected", "error", err, "next_retry", delay)
-					}
-				} else {
-					b.logger.Warn("discord poll failed", "error", err, "next_retry", delay)
-				}
+				b.logger.Warn("discord poll failed", "error", err)
 				continue
 			}
-			consecutiveFailures = 0
-			authErrorLogged = false
 
 			for i := len(messages) - 1; i >= 0; i-- {
 				msg := messages[i]
 				lastMessageID = msg.ID
 				if !firstPoll {
-					if !intentWarned && missingMessageContent(msg) {
-						// hivecommons/hive#9141: an app without the
-						// MESSAGE_CONTENT privileged intent gets empty
-						// content/embeds/attachments on every message, REST
-						// reads included. Nothing else distinguishes this
-						// from a legitimately empty message, so warn once
-						// rather than per-message.
-						b.logger.Warn("discord message has empty content/embeds/attachments; the MESSAGE_CONTENT privileged intent may not be enabled (Developer Portal → Bot → Privileged Gateway Intents)", "message_id", msg.ID, "author_id", msg.Author.ID)
-						intentWarned = true
-					}
-					deliver(discordChatMessage(msg))
+					b.routeMessage(ctx, msg)
 				}
 			}
 			firstPoll = false
@@ -674,51 +672,22 @@ func (b *discordBackend) Listen(ctx context.Context, deliver func(chat.Message))
 	}
 }
 
-// backoffDelay returns the delay before the next poll attempt after
-// `failures` consecutive errors: exponential growth from one poll interval,
-// capped at pollBackoffMaxFactor intervals, with up to pollBackoffJitterFrac
-// jitter so a fleet of bots hitting the same outage doesn't retry in lockstep
-// (hivecommons/hive#9142).
-func backoffDelay(interval time.Duration, failures int) time.Duration {
-	if interval <= 0 {
-		interval = pollIntervalS * time.Second
-	}
-	if failures < 1 {
-		failures = 1
-	}
-	shift := failures - 1
-	if shift > pollBackoffMaxFactor {
-		shift = pollBackoffMaxFactor
-	}
-	max := interval * pollBackoffMaxFactor
-	delay := interval * time.Duration(int64(1)<<uint(shift))
-	if delay > max || delay <= 0 {
-		delay = max
-	}
-	jitter := time.Duration(rand.Int63n(int64(float64(delay) * pollBackoffJitterFrac))) // #nosec G404 -- poll backoff jitter; not a security value
-	return delay + jitter
+type discordMessage struct {
+	ID      string `json:"id"`
+	Content string `json:"content"`
+	Author  struct {
+		ID  string `json:"id"`
+		Bot bool   `json:"bot"`
+	} `json:"author"`
 }
 
-// missingMessageContent reports whether a non-bot message looks like it was
-// affected by a missing MESSAGE_CONTENT intent: empty content with no embeds
-// or attachments either, which is otherwise possible only for a genuinely
-// blank message.
-func missingMessageContent(msg discordMessage) bool {
-	return !msg.Author.Bot && msg.Content == "" && len(msg.Embeds) == 0 && len(msg.Attachments) == 0
-}
-
-func discordChatMessage(msg discordMessage) chat.Message {
-	text, _ := ioscan.EnforceInput(msg.Content)
-	return chat.Message{ID: msg.ID, Text: text, AuthorID: msg.Author.ID, FromBot: msg.Author.Bot}
-}
-
-func (b *discordBackend) fetchMessages(ctx context.Context, after string) ([]discordMessage, error) {
+func (b *Bot) fetchMessages(after string) ([]discordMessage, error) {
 	url := fmt.Sprintf("%s/channels/%s/messages?limit=10", discordAPIBase, b.channelID)
 	if after != "" {
 		url += "&after=" + after
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -730,8 +699,9 @@ func (b *discordBackend) fetchMessages(ctx context.Context, after string) ([]dis
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if apiErr := b.responseError(resp); apiErr != nil {
-		return nil, apiErr
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("discord API %d: %s", resp.StatusCode, string(body))
 	}
 
 	var messages []discordMessage
@@ -739,4 +709,161 @@ func (b *discordBackend) fetchMessages(ctx context.Context, after string) ([]dis
 		return nil, err
 	}
 	return messages, nil
+}
+
+func (b *Bot) routeMessage(ctx context.Context, msg discordMessage) {
+	if msg.Author.Bot {
+		return
+	}
+
+	content := strings.TrimSpace(msg.Content)
+	if !strings.HasPrefix(content, "!") {
+		return
+	}
+
+	// SECURITY (F8, CWE-862): command dispatch is gated on the allowlist and FAILS
+	// CLOSED. Commands (!kick / agent commands) inject prompts and can reach
+	// dashboardKick, which POSTs attacker-supplied text with the privileged
+	// dashboard bearer — so an unconfigured allowlist must mean "no one is
+	// authorized", not "everyone is authorized". This matches the documented
+	// contract on Config.AllowedUsers ("Empty = commands disabled (fail closed)").
+	// An empty allowlist rejects every command; operators enable command control
+	// by populating allowed_users with the specific Discord user IDs they trust.
+	if len(b.allowedUsers) == 0 {
+		b.logger.Warn("discord: ignoring command — allowlist is empty (commands disabled; set allowed_users to enable)",
+			"user_id", msg.Author.ID, "content", content)
+		return
+	}
+	if _, ok := b.allowedUsers[msg.Author.ID]; !ok {
+		b.logger.Warn("discord: ignoring command from non-allowlisted user",
+			"user_id", msg.Author.ID, "content", content)
+		return
+	}
+
+	content = content[1:]
+
+	parts := strings.SplitN(content, " ", 2)
+	cmd := strings.ToLower(parts[0])
+	args := ""
+	if len(parts) > 1 {
+		args = parts[1]
+	}
+
+	cmd = resolveAlias(cmd)
+
+	b.mu.RLock()
+	handler, hasCmd := b.commands[cmd]
+	b.mu.RUnlock()
+
+	if hasCmd {
+		reply, err := handler(ctx, args)
+		if err != nil {
+			reply = fmt.Sprintf("❌ %s", err)
+		}
+		if reply != "" {
+			b.enqueue(reply)
+		}
+		return
+	}
+
+	if b.isValidAgent(cmd) {
+		subParts := strings.SplitN(args, " ", 2)
+		action := strings.ToLower(subParts[0])
+		action = resolveAlias(action)
+		rest := ""
+		if len(subParts) > 1 {
+			rest = subParts[1]
+		}
+
+		var reply string
+		var err error
+		switch action {
+		case "pause":
+			reply, err = b.dashboardPause(cmd)
+		case "resume":
+			reply, err = b.dashboardResume(cmd)
+		case "kick":
+			reply, err = b.dashboardKick(cmd, rest)
+		default:
+			reply, err = b.dashboardKick(cmd, args)
+		}
+		if err != nil {
+			reply = fmt.Sprintf("❌ %s", err)
+		}
+		if reply != "" {
+			b.enqueue(reply)
+		}
+		return
+	}
+
+	b.enqueue(fmt.Sprintf("❌ Unknown command: `%s`. Try `!help`", cmd))
+}
+
+func (b *Bot) isValidAgent(name string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, a := range b.agentNames {
+		if a == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Bot) dashboardGet(path string) ([]byte, error) {
+	resp, err := b.client.Get(b.dashboardURL + path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	const maxDiscordResponseBytes = 10 << 20 // 10 MiB
+	return io.ReadAll(io.LimitReader(resp.Body, maxDiscordResponseBytes))
+}
+
+func (b *Bot) dashboardPost(path string, body []byte) error {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(http.MethodPost, b.dashboardURL+path, reader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if b.dashboardToken != "" {
+		req.Header.Set("Authorization", "Bearer "+b.dashboardToken)
+	}
+
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 400 {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
+func resolveAlias(s string) string {
+	discordMu.RLock()
+	defer discordMu.RUnlock()
+	if v, ok := aliases[s]; ok {
+		return v
+	}
+	return s
+}
+
+func getIdentity(name string) AgentIdentity {
+	discordMu.RLock()
+	defer discordMu.RUnlock()
+	if id, ok := agentIdentities[name]; ok {
+		return id
+	}
+	return agentIdentities["pipeline"]
 }

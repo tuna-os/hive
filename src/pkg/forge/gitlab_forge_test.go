@@ -2,9 +2,6 @@ package forge
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -95,7 +92,6 @@ func TestGitLabGetRepo(t *testing.T) {
 		// already decoded by net/http and would hide the %2F.
 		gotPath = r.RequestURI
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Next-Page", "not-a-number")
 		_, _ = w.Write([]byte(cankedProjectJSON))
 	}))
 	defer srv.Close()
@@ -228,75 +224,6 @@ func TestGitLabListOpenChangeRequests(t *testing.T) {
 	// work_in_progress must be treated as draft.
 	if !crs[1].Draft {
 		t.Error("cr[1] (work_in_progress) should map to Draft=true")
-	}
-}
-
-func TestGitLabChangeRequestsForSourceIncludesClosedAcrossPages(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("state") != "all" || r.URL.Query().Get("scope") != "all" || r.URL.Query().Get("source_branch") != "topic" {
-			t.Errorf("query = %s", r.URL.RawQuery)
-		}
-		switch r.URL.Query().Get("page") {
-		case "1":
-			w.Header().Set("X-Next-Page", "2")
-			_, _ = w.Write([]byte(`[]`))
-		case "2":
-			_, _ = w.Write([]byte(`[{"iid":7,"state":"closed","author":{"username":"person"},"source_branch":"topic","source_project_id":1,"target_project_id":1,"labels":["merge-method/merge"]},{"iid":8,"source_branch":"topic","source_project_id":2,"target_project_id":1}]`))
-		default:
-			t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
-		}
-	}))
-	defer srv.Close()
-	crs, err := newTestGitLab(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic")
-	if err != nil || len(crs) != 1 || crs[0].Number != 7 || crs[0].Author != "person" || len(crs[0].Labels) != 1 || crs[0].Labels[0] != "merge-method/merge" {
-		t.Fatalf("change requests = %+v, error = %v", crs, err)
-	}
-}
-
-func TestGitLabChangeRequestsForSourceProbesFullPageWithoutHeader(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Query().Get("page") {
-		case "1":
-			_, _ = w.Write([]byte("[" + strings.Repeat(`{"iid":1,"source_branch":"other"},`, gitLabPerPage-1) + `{"iid":1,"source_branch":"other"}]`))
-		case "2":
-			_, _ = w.Write([]byte(`[{"iid":7,"author":{"username":"person"},"source_branch":"topic","source_project_id":1,"target_project_id":1}]`))
-		default:
-			t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
-		}
-	}))
-	defer srv.Close()
-	crs, err := newTestGitLab(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic")
-	if err != nil || len(crs) != 1 || crs[0].Number != 7 {
-		t.Fatalf("change requests = %+v, error = %v", crs, err)
-	}
-}
-
-func TestGitLabChangeRequestsForSourceRejectsUnreadableListing(t *testing.T) {
-	for _, body := range []string{`null`, `[{"iid":7,"author":{"username":"person"}}]`, `[{"iid":7,"source_branch":"topic","target_project_id":1}]`} {
-		t.Run(body, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(body))
-			}))
-			defer srv.Close()
-			if _, err := newTestGitLab(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic"); err == nil {
-				t.Fatal("unreadable listing must not establish that the branch is safe")
-			}
-		})
-	}
-}
-
-func TestGitLabChangeRequestsForSourceRejectsInvalidPagination(t *testing.T) {
-	for _, next := range []string{"not-a-page", "0", "-1", "1"} {
-		t.Run(next, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("X-Next-Page", next)
-				_, _ = w.Write([]byte(`[]`))
-			}))
-			defer srv.Close()
-			if _, err := newTestGitLab(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic"); err == nil {
-				t.Fatal("invalid pagination must not establish that the branch is safe")
-			}
-		})
 	}
 }
 
@@ -541,7 +468,8 @@ func TestGitLabPaginationCap(t *testing.T) {
 	}
 }
 
-// TestGitLabPaginationBadNextPage rejects an invalid pagination header.
+// TestGitLabPaginationBadNextPage ensures a non-numeric X-Next-Page header is
+// treated as "no more pages" (nextPage stays 0) rather than erroring.
 func TestGitLabPaginationBadNextPage(t *testing.T) {
 	var requests int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -553,11 +481,15 @@ func TestGitLabPaginationBadNextPage(t *testing.T) {
 	defer srv.Close()
 
 	f := newTestGitLab(t, srv.URL, "hivecommons")
-	if _, err := f.ListOpenIssues(context.Background(), "hivecommons/hive"); err == nil {
-		t.Fatal("invalid pagination must return an error")
+	issues, err := f.ListOpenIssues(context.Background(), "hivecommons/hive")
+	if err != nil {
+		t.Fatalf("ListOpenIssues: %v", err)
 	}
 	if requests != 1 {
-		t.Errorf("made %d requests, want 1", requests)
+		t.Errorf("made %d requests, want 1 (bad X-Next-Page => stop)", requests)
+	}
+	if len(issues) != 1 {
+		t.Errorf("collected %d issues, want 1", len(issues))
 	}
 }
 
@@ -873,12 +805,10 @@ func TestGitLabRemoveLabel(t *testing.T) {
 // TestGitLabSetHold verifies SetHold(true) adds the hold label and SetHold(false)
 // removes it, hitting the right verbs/bodies.
 func TestGitLabSetHold(t *testing.T) {
-	var gotBody, gotMethod, gotPath string
+	var gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
-		gotMethod = r.Method
-		gotPath = r.RequestURI
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"iid":7}`))
 	}))
@@ -889,11 +819,6 @@ func TestGitLabSetHold(t *testing.T) {
 	if err := f.SetHold(context.Background(), "hive", 7, true); err != nil {
 		t.Fatalf("SetHold(true): %v", err)
 	}
-	// The hold gates a merge request, so it must land on the MR, not on the
-	// independently numbered issue with the same iid.
-	if want := "/api/v4/projects/hivecommons%2Fhive/merge_requests/7"; gotMethod != http.MethodPut || gotPath != want {
-		t.Errorf("SetHold(true) = %s %s, want PUT %s", gotMethod, gotPath, want)
-	}
 	if !strings.Contains(gotBody, `"add_labels":"hold"`) {
 		t.Errorf("SetHold(true) body = %q, want add_labels hold", gotBody)
 	}
@@ -903,27 +828,6 @@ func TestGitLabSetHold(t *testing.T) {
 	}
 	if !strings.Contains(gotBody, `"remove_labels":"hold"`) {
 		t.Errorf("SetHold(false) body = %q, want remove_labels hold", gotBody)
-	}
-}
-
-func TestGitLabSetIssueState(t *testing.T) {
-	var gotBody string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPut || !strings.Contains(r.RequestURI, "/api/v4/projects/hivecommons%2Fhive/issues/7") {
-			t.Fatalf("request = %s %s", r.Method, r.RequestURI)
-		}
-		data, _ := io.ReadAll(r.Body)
-		gotBody = string(data)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	f := newTestGitLab(t, srv.URL, "hivecommons")
-	if err := f.SetIssueState(context.Background(), "hive", 7, "close"); err != nil {
-		t.Fatalf("SetIssueState: %v", err)
-	}
-	if !strings.Contains(gotBody, `"state_event":"close"`) {
-		t.Fatalf("body = %q", gotBody)
 	}
 }
 
@@ -988,487 +892,5 @@ func TestGitLabWriteNoToken(t *testing.T) {
 	}
 	if sawHeader {
 		t.Error("PRIVATE-TOKEN header should be absent with empty token")
-	}
-}
-
-// --- Merge-path tests ---
-
-func TestGitLabMerge_SatisfiesMerger(t *testing.T) {
-	var f Forge = &gitLabForge{}
-	if _, ok := f.(Merger); !ok {
-		t.Fatal("expected gitLabForge to satisfy Merger interface")
-	}
-}
-
-func TestGitLabMerge_URLAndAuth(t *testing.T) {
-	var gotMethod, gotAuth, gotCT, gotPath string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"iid":42,"state":"opened","labels":[]}`))
-			return
-		}
-		gotMethod = r.Method
-		gotAuth = r.Header.Get(gitLabTokenHeader)
-		gotCT = r.Header.Get("Content-Type")
-		gotPath = r.RequestURI
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"iid":42,"state":"merged"}`))
-	}))
-	defer srv.Close()
-
-	f := newTestGitLab(t, srv.URL, "myorg")
-	if err := f.Merge(context.Background(), "myorg/subgroup/project", 42, MergeOptions{}); err != nil {
-		t.Fatalf("Merge: %v", err)
-	}
-
-	if gotMethod != http.MethodPut {
-		t.Errorf("method = %q, want PUT", gotMethod)
-	}
-	if gotAuth != "test-token" {
-		t.Errorf("PRIVATE-TOKEN = %q, want test-token", gotAuth)
-	}
-	if gotCT != "application/json" {
-		t.Errorf("Content-Type = %q, want application/json", gotCT)
-	}
-	if !strings.Contains(gotPath, "/api/v4/projects/myorg%2Fsubgroup%2Fproject/merge_requests/42/merge") {
-		t.Errorf("path = %q, want URL-encoded project path with /merge_requests/42/merge", gotPath)
-	}
-}
-
-func TestGitLabMerge_StrategyMapping(t *testing.T) {
-	tests := []struct {
-		name       string
-		opts       MergeOptions
-		wantSquash *bool
-		wantDel    bool
-		wantSHA    string
-		wantRebase bool
-	}{
-		{
-			name:       "default options",
-			opts:       MergeOptions{},
-			wantSquash: nil,
-			wantDel:    false,
-			wantSHA:    "",
-			wantRebase: false,
-		},
-		{
-			name:       "squash strategy",
-			opts:       MergeOptions{Strategy: "squash"},
-			wantSquash: new(true),
-			wantDel:    false,
-			wantSHA:    "",
-			wantRebase: false,
-		},
-		{
-			name:       "merge strategy",
-			opts:       MergeOptions{Strategy: "merge"},
-			wantSquash: new(false),
-			wantDel:    false,
-			wantSHA:    "",
-			wantRebase: false,
-		},
-		{
-			name:       "rebase strategy",
-			opts:       MergeOptions{Strategy: "rebase"},
-			wantSquash: nil,
-			wantDel:    false,
-			wantSHA:    "",
-			wantRebase: true,
-		},
-		{
-			name: "all options combined",
-			opts: MergeOptions{
-				Strategy:     "squash",
-				HeadSHA:      "commit-abc-123",
-				DeleteBranch: true,
-			},
-			wantSquash: new(true),
-			wantDel:    true,
-			wantSHA:    "commit-abc-123",
-			wantRebase: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var sawRebase bool
-			var mergeBody map[string]any
-
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if r.Method == http.MethodGet {
-					_, _ = w.Write([]byte(`{"iid":7,"state":"opened","labels":[]}`))
-					return
-				}
-				if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/rebase") {
-					sawRebase = true
-					w.WriteHeader(http.StatusOK)
-					_, _ = w.Write([]byte(`{"rebase_in_progress":false}`))
-					return
-				}
-				if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/merge") {
-					_ = json.NewDecoder(r.Body).Decode(&mergeBody)
-					w.WriteHeader(http.StatusOK)
-					_, _ = w.Write([]byte(`{"iid":7,"state":"merged"}`))
-					return
-				}
-				http.NotFound(w, r)
-			}))
-			defer srv.Close()
-
-			f := newTestGitLab(t, srv.URL, "hivecommons")
-			if err := f.Merge(context.Background(), "hive", 7, tt.opts); err != nil {
-				t.Fatalf("Merge: %v", err)
-			}
-
-			if sawRebase != tt.wantRebase {
-				t.Errorf("sawRebase = %v, want %v", sawRebase, tt.wantRebase)
-			}
-
-			if tt.wantSquash == nil {
-				if _, ok := mergeBody["squash"]; ok {
-					t.Errorf("squash should be omitted from payload, got %v", mergeBody["squash"])
-				}
-			} else {
-				sq, ok := mergeBody["squash"].(bool)
-				if !ok || sq != *tt.wantSquash {
-					t.Errorf("squash = %v, want %v", mergeBody["squash"], *tt.wantSquash)
-				}
-			}
-
-			if tt.wantDel {
-				del, ok := mergeBody["should_remove_source_branch"].(bool)
-				if !ok || !del {
-					t.Errorf("should_remove_source_branch = %v, want true", mergeBody["should_remove_source_branch"])
-				}
-			} else {
-				if del, ok := mergeBody["should_remove_source_branch"].(bool); ok && del {
-					t.Errorf("should_remove_source_branch = true, want false or omitted")
-				}
-			}
-
-			if tt.wantSHA != "" {
-				sha, _ := mergeBody["sha"].(string)
-				if sha != tt.wantSHA {
-					t.Errorf("sha = %q, want %q", sha, tt.wantSHA)
-				}
-			}
-		})
-	}
-}
-
-func TestGitLabMerge_HoldLabelVariants(t *testing.T) {
-	tests := []struct {
-		name      string
-		labels    []string
-		wantBlock bool
-	}{
-		{name: "exact hold", labels: []string{"hold"}, wantBlock: true},
-		{name: "uppercase HOLD", labels: []string{"HOLD"}, wantBlock: true},
-		{name: "mixed case Hold", labels: []string{"Hold"}, wantBlock: true},
-		{name: "hold with whitespace", labels: []string{" hold "}, wantBlock: true},
-		{name: "hold among multiple labels", labels: []string{"bug", "priority/p1", "hold"}, wantBlock: true},
-		{name: "unrelated labels", labels: []string{"bug", "priority/p1"}, wantBlock: false},
-		{name: "partial match prefix should not block", labels: []string{"hold-review"}, wantBlock: false},
-		{name: "empty labels", labels: []string{}, wantBlock: false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var mergeCalled bool
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if r.Method == http.MethodGet {
-					labelsJSON, _ := json.Marshal(tt.labels)
-					fmt.Fprintf(w, `{"iid":7,"state":"opened","labels":%s}`, string(labelsJSON))
-					return
-				}
-				if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/merge") {
-					mergeCalled = true
-					w.WriteHeader(http.StatusOK)
-					_, _ = w.Write([]byte(`{"iid":7,"state":"merged"}`))
-					return
-				}
-			}))
-			defer srv.Close()
-
-			f := newTestGitLab(t, srv.URL, "hivecommons")
-			err := f.Merge(context.Background(), "hive", 7, MergeOptions{})
-			if tt.wantBlock {
-				if err == nil {
-					t.Fatal("expected error, got nil")
-				}
-				if !errors.Is(err, ErrHoldActive) {
-					t.Fatalf("expected ErrHoldActive, got: %v", err)
-				}
-				if mergeCalled {
-					t.Fatal("merge endpoint should not be called when hold label is active")
-				}
-			} else {
-				if err != nil {
-					t.Fatalf("expected nil error, got: %v", err)
-				}
-				if !mergeCalled {
-					t.Fatal("merge endpoint should have been called")
-				}
-			}
-		})
-	}
-}
-
-func TestGitLabMerge_AlreadyMergedState(t *testing.T) {
-	var mergeCalled bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte(`{"iid":7,"state":"merged","labels":[]}`))
-			return
-		}
-		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/merge") {
-			mergeCalled = true
-			w.WriteHeader(http.StatusOK)
-		}
-	}))
-	defer srv.Close()
-
-	f := newTestGitLab(t, srv.URL, "hivecommons")
-	err := f.Merge(context.Background(), "hive", 7, MergeOptions{})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !errors.Is(err, ErrAlreadyMerged) {
-		t.Fatalf("expected ErrAlreadyMerged, got: %v", err)
-	}
-	if mergeCalled {
-		t.Fatal("merge endpoint should not be called when state is already merged")
-	}
-}
-
-func TestGitLabMerge_ClosedIsNotMergeable(t *testing.T) {
-	var mergeCalled bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte(`{"iid":7,"state":"closed","labels":[]}`))
-			return
-		}
-		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/merge") {
-			mergeCalled = true
-			w.WriteHeader(http.StatusNotAcceptable)
-		}
-	}))
-	defer srv.Close()
-
-	f := newTestGitLab(t, srv.URL, "hivecommons")
-	err := f.Merge(context.Background(), "hive", 7, MergeOptions{})
-	if !errors.Is(err, ErrNotMergeable) {
-		t.Fatalf("expected ErrNotMergeable for a closed MR, got: %v", err)
-	}
-	if errors.Is(err, ErrAlreadyMerged) {
-		t.Fatalf("a closed MR must not report ErrAlreadyMerged: %v", err)
-	}
-	if mergeCalled {
-		t.Fatal("merge endpoint should not be called when state is closed")
-	}
-}
-
-// GitLab answers 406 for both "already merged" and "closed"; only a re-read
-// that says merged may surface as ErrAlreadyMerged.
-func TestGitLabMerge_406ResolvedAgainstState(t *testing.T) {
-	for _, tt := range []struct {
-		name       string
-		stateAfter string
-		wantErr    error
-		notErr     error
-	}{
-		{name: "merged during accept", stateAfter: "merged", wantErr: ErrAlreadyMerged},
-		{name: "closed during accept", stateAfter: "closed", wantErr: ErrNotMergeable, notErr: ErrAlreadyMerged},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			var gets int
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if r.Method == http.MethodGet {
-					gets++
-					state := "opened"
-					if gets > 1 {
-						state = tt.stateAfter
-					}
-					_, _ = w.Write([]byte(`{"iid":7,"state":"` + state + `","labels":[]}`))
-					return
-				}
-				if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/merge") {
-					w.WriteHeader(http.StatusNotAcceptable)
-					_, _ = w.Write([]byte(`{"message":"406 Not Acceptable"}`))
-				}
-			}))
-			defer srv.Close()
-
-			f := newTestGitLab(t, srv.URL, "hivecommons")
-			err := f.Merge(context.Background(), "hive", 7, MergeOptions{})
-			if !errors.Is(err, tt.wantErr) {
-				t.Fatalf("expected %v, got: %v", tt.wantErr, err)
-			}
-			if tt.notErr != nil && errors.Is(err, tt.notErr) {
-				t.Fatalf("must not be %v: %v", tt.notErr, err)
-			}
-			if gets != 2 {
-				t.Fatalf("expected the MR state to be re-read after 406, got %d GETs", gets)
-			}
-		})
-	}
-}
-
-func TestGitLabMerge_ErrorCodes(t *testing.T) {
-	tests := []struct {
-		name       string
-		statusCode int
-		response   string
-		wantErr    error
-	}{
-		{
-			name:       "405 Method Not Allowed",
-			statusCode: http.StatusMethodNotAllowed,
-			response:   `{"message":"405 Method Not Allowed: Branch cannot be merged"}`,
-			wantErr:    ErrNotMergeable,
-		},
-		{
-			name:       "406 Not Acceptable",
-			statusCode: http.StatusNotAcceptable,
-			response:   `{"message":"406 Not Acceptable: Merge request already merged"}`,
-			wantErr:    ErrAlreadyMerged,
-		},
-		{
-			name:       "409 Conflict",
-			statusCode: http.StatusConflict,
-			response:   `{"message":"409 Conflict: SHA does not match HEAD"}`,
-			wantErr:    ErrConflict,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var accepted bool
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if r.Method == http.MethodGet {
-					// After a 406 the adapter re-reads the MR; report merged.
-					if accepted && tt.statusCode == http.StatusNotAcceptable {
-						_, _ = w.Write([]byte(`{"iid":7,"state":"merged","labels":[]}`))
-						return
-					}
-					_, _ = w.Write([]byte(`{"iid":7,"state":"opened","labels":[]}`))
-					return
-				}
-				if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/merge") {
-					accepted = true
-					w.WriteHeader(tt.statusCode)
-					_, _ = w.Write([]byte(tt.response))
-					return
-				}
-			}))
-			defer srv.Close()
-
-			f := newTestGitLab(t, srv.URL, "hivecommons")
-			err := f.Merge(context.Background(), "hive", 7, MergeOptions{})
-			if err == nil {
-				t.Fatal("expected error, got nil")
-			}
-			if !errors.Is(err, tt.wantErr) {
-				t.Fatalf("expected errors.Is(err, %v), got %v", tt.wantErr, err)
-			}
-		})
-	}
-}
-
-func TestGitLabMerge_RebaseFailures(t *testing.T) {
-	tests := []struct {
-		name       string
-		statusCode int
-		wantErr    error
-	}{
-		{
-			name:       "rebase 409 conflict",
-			statusCode: http.StatusConflict,
-			wantErr:    ErrConflict,
-		},
-		{
-			name:       "rebase 405 not mergeable",
-			statusCode: http.StatusMethodNotAllowed,
-			wantErr:    ErrNotMergeable,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var mergeCalled bool
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if r.Method == http.MethodGet {
-					_, _ = w.Write([]byte(`{"iid":7,"state":"opened","labels":[]}`))
-					return
-				}
-				if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/rebase") {
-					w.WriteHeader(tt.statusCode)
-					_, _ = w.Write([]byte(`{"message":"rebase failed"}`))
-					return
-				}
-				if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/merge") {
-					mergeCalled = true
-					w.WriteHeader(http.StatusOK)
-				}
-			}))
-			defer srv.Close()
-
-			f := newTestGitLab(t, srv.URL, "hivecommons")
-			err := f.Merge(context.Background(), "hive", 7, MergeOptions{Strategy: "rebase"})
-			if err == nil {
-				t.Fatal("expected error, got nil")
-			}
-			if !errors.Is(err, tt.wantErr) {
-				t.Fatalf("expected errors.Is(err, %v), got %v", tt.wantErr, err)
-			}
-			if mergeCalled {
-				t.Fatal("merge endpoint should not be called when rebase fails")
-			}
-		})
-	}
-}
-
-func TestGitLabMerge_Validation(t *testing.T) {
-	f := &gitLabForge{baseURL: "https://gitlab.com", http: &http.Client{}}
-
-	if err := f.Merge(context.Background(), "", 1, MergeOptions{}); err == nil {
-		t.Error("expected error with empty repo, got nil")
-	}
-	if err := f.Merge(context.Background(), "repo", 0, MergeOptions{}); err == nil {
-		t.Error("expected error with number 0, got nil")
-	}
-	if err := f.Merge(context.Background(), "repo", -5, MergeOptions{}); err == nil {
-		t.Error("expected error with negative number, got nil")
-	}
-	if err := f.Merge(context.Background(), "repo", 1, MergeOptions{Strategy: "unsupported-strategy"}); err == nil {
-		t.Error("expected error with unsupported strategy, got nil")
-	}
-}
-
-func TestGitLabListOpenIssuesCarriesBodyAndUpdatedAt(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[{"iid": 3, "title": "t", "description": "the body", "state": "opened",
-			"created_at": "2026-11-01T12:00:00Z", "updated_at": "2026-11-02T08:00:00Z",
-			"author": {"username": "alice"}}]`))
-	}))
-	defer srv.Close()
-
-	issues, err := newTestGitLab(t, srv.URL, "acme").ListOpenIssues(context.Background(), "acme/widgets")
-	if err != nil {
-		t.Fatalf("ListOpenIssues: %v", err)
-	}
-	if len(issues) != 1 || issues[0].Body != "the body" || issues[0].UpdatedAt.IsZero() {
-		t.Fatalf("issues = %+v, want one with the description as body and updated_at", issues)
 	}
 }

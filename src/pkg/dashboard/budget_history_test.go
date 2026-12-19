@@ -6,8 +6,6 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
-
-	"github.com/hivecommons/hive/pkg/dashboard/collect"
 )
 
 // ── Per-budget-window history (#4298) ───────────────────────────────────────
@@ -166,17 +164,17 @@ func TestZeroValueServerAndNilStatusAreSafe(t *testing.T) {
 // TestRetentionKeepsNewest pins the ring bound and that it drops the OLDEST.
 func TestRetentionKeepsNewest(t *testing.T) {
 	s := &Server{}
-	start := time.Now().Add(-time.Duration(collect.BudgetWindowMaxEntries+10) * 7 * 24 * time.Hour)
+	start := time.Now().Add(-time.Duration(budgetWindowMaxEntries+10) * 7 * 24 * time.Hour)
 	week := 7 * 24 * time.Hour
-	total := collect.BudgetWindowMaxEntries + 5
+	total := budgetWindowMaxEntries + 5
 	for i := 0; i < total+1; i++ {
 		ws := start.Add(time.Duration(i) * week)
 		s.ObserveBudgetWindow(windowStatus(ws, ws.Add(week), 1000, int64(i), false))
 	}
 
 	hist := s.BudgetWindowHistory()
-	if len(hist) != collect.BudgetWindowMaxEntries {
-		t.Fatalf("history = %d entries, want the cap %d", len(hist), collect.BudgetWindowMaxEntries)
+	if len(hist) != budgetWindowMaxEntries {
+		t.Fatalf("history = %d entries, want the cap %d", len(hist), budgetWindowMaxEntries)
 	}
 	// Newest first, and the newest closed window is the one before the open one.
 	if hist[0].Used != int64(total-1) {
@@ -203,7 +201,7 @@ func TestSeedRoundTripsThroughJSON(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	}
 
-	var reloaded []collect.BudgetWindowEntry
+	var reloaded []BudgetWindowEntry
 	if err := json.Unmarshal(data, &reloaded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -239,7 +237,7 @@ func TestBudgetHistoryEndpointAlwaysReturnsAnArray(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	var body struct {
-		Windows []collect.BudgetWindowEntry `json:"windows"`
+		Windows []BudgetWindowEntry `json:"windows"`
 	}
 	raw := rec.Body.String()
 	if err := json.Unmarshal([]byte(raw), &body); err != nil {

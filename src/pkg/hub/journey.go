@@ -6,6 +6,61 @@ import (
 	"time"
 )
 
+// ─────────────────────────────────────────────────────────────────────────────
+// User-journey nudges.
+//
+// The full adoption path, in order. It has two phases: the HUB provisions and
+// assigns a placeholder, then — once the user TAKES POSSESSION of that assigned
+// placeholder — the remaining steps happen on the SPOKE.
+//
+//	── Hub-side (before the user takes possession) ──
+//	1. Request        — with a PRIMARY REPO on github.com OR github.ibm.com.
+//	                    The primary repo's host determines this hive's App host
+//	                    (step 4) and every other repo in the spoke MUST be on the
+//	                    same host — a spoke is single-host (see the repo-host
+//	                    consistency rule).
+//	2. Assign         — the hub assigns the requester to a placeholder hive.
+//
+//	── Spoke-side (once the user has taken possession) ──
+//	3. Spoke login    — the owner signs into the dashboard via device flow. Login
+//	                    is ALWAYS github.com OAuth (GitHubConfig.OAuthBaseURL /
+//	                    OAuthAPIURL / OAuthClientIDResolved), decoupled from the
+//	                    App/repo host — a user signs in with a github.com identity
+//	                    even on a GHE hive.
+//	4. GH / GHE App   — install the GitHub App. github.com App for a github.com
+//	                    primary repo, GitHub Enterprise App for a github.ibm.com
+//	                    primary repo. THIS IS THE WRITE GATE (below).
+//	5. Setup agents   — assign methods + models (or run ClankeR, the contributor relay),
+//	                    then raise the ACMM level.
+//
+// The stall-detection stages below track the SPOKE-side steps (3-5): a
+// placeholder can be assigned yet sit un-logged-in, App-less, or agent-less.
+//
+// WRITE GATE — the App (step 4) is a hard prerequisite for ANY write. A hive
+// MUST have a real, installed GH/GHE App before an agent opens an issue or PR,
+// comments, or merges. This is enforced in code, not just policy: agent write
+// credentials (the GITHUB_TOKEN handed to the GitHub MCP server) are minted from
+// the App installation token, and that token only exists when
+// GitHubConfig.HasUsableApp() is true (real app_id + installation_id). No App →
+// m.appAuth is nil → no GITHUB_TOKEN is injected → the agent has no credential to
+// write with. Advisory work (reading, KB, beads) still runs App-less.
+//
+// The nudge STAGES below (1/2/3) are a compressed view of the same path used for
+// escalating banners — stage 1 = "install the App" (journey step 4), stage 2 =
+// "assign a method/model" (step 5), stage 3 = "raise the ACMM level". This file
+// computes, server-side, which stage each hive is stalled on and turns that into
+// an escalating banner delivered over the existing per-hive hub-banner channel
+// (see hubBanners in server.go and the heartbeat response assembly in
+// handleHeartbeat). It NEVER de-provisions anything: the strongest action it
+// takes is warning that a human may de-provision the spoke.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ── Tunable thresholds ──────────────────────────────────────────────────────
+//
+// Every duration the journey nudger uses lives in this block so the whole
+// escalation policy can be retuned in one place. Nothing below this comment
+// hard-codes a bare duration.
+
 const (
 	// Stage 1 (GitHub App) is urgent: the spoke cannot open issues or PRs
 	// without it, so an uninstalled App means the hive is burning cluster
@@ -169,12 +224,12 @@ type acmmLevelInfo struct {
 // acmmLevels maps a level number to its name and a one-line summary of what
 // moving there entails. Kept in sync with src/pkg/config/packs/level-*.yaml.
 var acmmLevels = map[int]acmmLevelInfo{
-	1: {"Inception", "Inception (spek) sessions turn ideas into specs and a starting project, with every action human-approved"},
+	1: {"Inception", "an interactive brainstorm agent turns ideas into structured facts and scaffolding, with every action human-approved"},
 	2: {"Advisory", "five agents publish advisory findings — still no GitHub writes"},
 	3: {"Quality-Gated", "the quality agent starts opening issues and hold-gated PRs about testing gaps, and ci-maintainer joins to watch build health — nothing merges without you"},
 	4: {"Security-Aware", "delivery agents file GitHub issues in their lanes and sec-check joins for vulnerabilities"},
 	5: {"Semi-Autonomous", "agents open hold-gated pull requests as well as issues; architect and strategist join, while telemetry and operations are available paused for deliberate opt-in"},
-	6: {"Autonomous", "agents can auto-merge on green CI at the highest trust setting; outreach joins, while telemetry and operations remain paused until deliberately enabled"},
+	6: {"Fully Autonomous", "agents can auto-merge on green CI at the highest trust setting; outreach joins, while telemetry and operations remain paused until deliberately enabled"},
 }
 
 // maxACMMLevel is the top of the 6-level model. A hive here has nowhere to
@@ -250,6 +305,8 @@ type JourneyStatus struct {
 	// SnoozedUntil echoes the exemption expiry for the UI tooltip.
 	SnoozedUntil string `json:"snoozedUntil,omitempty"`
 }
+
+// ── Stage detection ─────────────────────────────────────────────────────────
 
 // githubAppInstalled reports whether stage 1 is satisfied.
 //
@@ -438,7 +495,7 @@ type nudge struct {
 // never returned with SeverityDeprovisionWarning, and its copy never mentions
 // de-provisioning. ACMM movement is an invitation, not a demand.
 func nextNudge(h *RegistryEntry, now time.Time) nudge {
-	if h == nil || isAvailablePlaceholderWithoutRepos(*h) {
+	if h == nil {
 		return nudge{}
 	}
 
@@ -468,7 +525,7 @@ func nextNudge(h *RegistryEntry, now time.Time) nudge {
 		case age >= stage1WarnAfter:
 			n.Severity = SeverityDeprovisionWarning
 			n.Message = fmt.Sprintf(
-				"Action required: the Hive GitHub App is still not installed on %s, %s after this hive registered. "+
+				"Action required: the KubeStellar Hive GitHub App is still not installed on %s, %s after this hive registered. "+
 					"Without it your agents cannot read issues or open pull requests, so this spoke is consuming cluster capacity and producing nothing. "+
 					"Install it from your hive dashboard (Settings → GitHub App) to start work immediately. "+
 					"Spokes left in this state are candidates for de-provisioning by an administrator.",
@@ -477,12 +534,12 @@ func nextNudge(h *RegistryEntry, now time.Time) nudge {
 			n.Severity = SeverityFirm
 			n.Message = fmt.Sprintf(
 				"Your hive still has no GitHub App installed after %s. Until it is installed, no agent can open an issue or a pull request — "+
-					"the hive is running but cannot do any work. Install the Hive GitHub App on %s from Settings → GitHub App on your dashboard.",
+					"the hive is running but cannot do any work. Install the KubeStellar Hive GitHub App on %s from Settings → GitHub App on your dashboard.",
 				humanDuration(age), orgLabel(h))
 		case age >= stage1GentleAfter:
 			n.Severity = SeverityGentle
 			n.Message = fmt.Sprintf(
-				"Welcome aboard! One step left before your agents can work: install the Hive GitHub App on %s. "+
+				"Welcome aboard! One step left before your agents can work: install the KubeStellar Hive GitHub App on %s. "+
 					"It grants the scoped, short-lived tokens agents use to read issues and raise pull requests. "+
 					"You can do it from Settings → GitHub App on your dashboard.",
 				orgLabel(h))

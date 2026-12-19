@@ -4,7 +4,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/hivecommons/hive/pkg/config"
@@ -24,10 +23,8 @@ func TestBuildAgentMessageWithKickTemplate(t *testing.T) {
 			Org: "testorg", Name: "test", PrimaryRepo: "testrepo",
 			Repos: []string{"testrepo"},
 		},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scanner": {Role: "scanner", KickTemplate: "custom-kick.md"},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scanner": {Role: "scanner", KickTemplate: "custom-kick.md"},
 		},
 		Policies: config.PoliciesConfig{LocalDir: dir},
 	}
@@ -39,12 +36,6 @@ func TestBuildAgentMessageWithKickTemplate(t *testing.T) {
 	}
 	if len(msg) > 0 && !contains(msg, "[agent:scanner]") {
 		t.Error("should contain agent header")
-	}
-	if !contains(msg, "Do not run `gh pr list`, `gh issue list`, or `gh search` to discover work") {
-		t.Fatalf("custom kick template should receive shared governor work-source rule:\n%s", msg)
-	}
-	if strings.Index(msg, "Do not run `gh pr list`") > strings.Index(msg, "Review all open issues") {
-		t.Fatalf("shared governor work-source rule should precede custom template body:\n%s", msg)
 	}
 }
 
@@ -62,10 +53,8 @@ func TestBuildAgentMessageWithPromptTemplate(t *testing.T) {
 			Org: "testorg", Name: "test", PrimaryRepo: "testrepo",
 			Repos: []string{"testrepo"},
 		},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"helper": {Role: "helper"},
-			},
+		Agents: map[string]config.AgentConfig{
+			"helper": {Role: "helper"},
 		},
 		Policies: config.PoliciesConfig{LocalDir: dir},
 	}
@@ -90,10 +79,8 @@ func TestBuildAgentMessageWithACMMPackTemplate(t *testing.T) {
 			Org: "testorg", Name: "test", PrimaryRepo: "testrepo",
 			Repos: []string{"testrepo"},
 		},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scanner": {Role: "scanner"},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scanner": {Role: "scanner"},
 		},
 		Policies: config.PoliciesConfig{LocalDir: dir},
 	}
@@ -116,10 +103,8 @@ func TestLoadNamedTemplateFromLocalDir(t *testing.T) {
 	os.WriteFile(filepath.Join(agentsDir, "test-template.md"), []byte("template content"), 0644)
 
 	cfg := &config.Config{
-		Project: config.ProjectConfig{Org: "testorg", Name: "test"},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{},
-		},
+		Project:  config.ProjectConfig{Org: "testorg", Name: "test"},
+		Agents:   map[string]config.AgentConfig{},
 		Policies: config.PoliciesConfig{LocalDir: dir},
 	}
 	s := New(cfg, slog.Default())
@@ -133,9 +118,7 @@ func TestLoadNamedTemplateFromLocalDir(t *testing.T) {
 func TestLoadNamedTemplateNotFound(t *testing.T) {
 	cfg := &config.Config{
 		Project: config.ProjectConfig{Org: "testorg", Name: "test"},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{},
-		},
+		Agents:  map[string]config.AgentConfig{},
 	}
 	s := New(cfg, slog.Default())
 
@@ -152,10 +135,8 @@ func TestLoadPromptTemplateFromLocalDir(t *testing.T) {
 	os.WriteFile(filepath.Join(agentsDir, "my-agent.md"), []byte("agent prompt"), 0644)
 
 	cfg := &config.Config{
-		Project: config.ProjectConfig{Org: "testorg", Name: "test"},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{},
-		},
+		Project:  config.ProjectConfig{Org: "testorg", Name: "test"},
+		Agents:   map[string]config.AgentConfig{},
 		Policies: config.PoliciesConfig{LocalDir: dir},
 	}
 	s := New(cfg, slog.Default())
@@ -172,14 +153,12 @@ func TestSubstituteTemplateVars(t *testing.T) {
 			Org: "testorg", Name: "test", PrimaryRepo: "testrepo",
 			Repos: []string{"testrepo", "other"},
 		},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{},
-		},
+		Agents: map[string]config.AgentConfig{},
 	}
 	s := New(cfg, slog.Default())
 
 	template := "Review ${PROJECT_ORG}/${PROJECT_PRIMARY_REPO} — issues: ${QUEUE_ISSUES}, PRs: ${QUEUE_PRS}"
-	result, _ := s.substituteTemplateWithPolicy(template, &ghpkg.ActionableResult{
+	result := s.substituteTemplate(template, &ghpkg.ActionableResult{
 		Issues: ghpkg.IssueResult{Count: 10},
 		PRs:    ghpkg.PRResult{Count: 5},
 	}, "scanner", nil)

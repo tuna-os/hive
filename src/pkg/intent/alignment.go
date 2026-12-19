@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -14,9 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hivecommons/crux/config"
 	"github.com/hivecommons/hive/pkg/beads"
-	"github.com/hivecommons/hive/pkg/jsonextract"
 )
 
 const (
@@ -50,11 +47,6 @@ type AlignmentContext struct {
 	CheckFiles       []DiffFileSummary `json:"-"`
 	TruncatedFiles   int               `json:"truncated_files,omitempty"`
 	TruncatedBytes   bool              `json:"truncated_bytes,omitempty"`
-	// HeadSHA pins the commit the diff summary describes. It is not sent to
-	// the model; it keys the reviewer's verdict cache together with
-	// IntentRevision so a verdict is reused only for the identical tree and
-	// intent (hivecommons/hive#12131).
-	HeadSHA string `json:"head_sha,omitempty"`
 }
 
 type AlignmentFinding struct {
@@ -118,7 +110,6 @@ func BuildAlignmentContext(pr PR, issueTexts []TextEvidence, stores map[string]*
 		CheckFiles:       checkFiles,
 		TruncatedFiles:   truncatedFiles,
 		TruncatedBytes:   truncatedBytes,
-		HeadSHA:          strings.TrimSpace(pr.HeadSHA),
 	}
 }
 
@@ -275,10 +266,7 @@ func boundedFiles(files []ChangedFile) ([]DiffFileSummary, int) {
 	}
 	out := make([]DiffFileSummary, 0, limit)
 	for _, f := range files[:limit] {
-		out = append(out, DiffFileSummary{
-			Filename: f.Filename, Status: f.Status,
-			Additions: f.Additions, Deletions: f.Deletions,
-		})
+		out = append(out, DiffFileSummary(f))
 	}
 	return out, len(files) - limit
 }
@@ -286,10 +274,7 @@ func boundedFiles(files []ChangedFile) ([]DiffFileSummary, int) {
 func allFiles(files []ChangedFile) []DiffFileSummary {
 	out := make([]DiffFileSummary, 0, len(files))
 	for _, f := range files {
-		out = append(out, DiffFileSummary{
-			Filename: f.Filename, Status: f.Status,
-			Additions: f.Additions, Deletions: f.Deletions,
-		})
+		out = append(out, DiffFileSummary(f))
 	}
 	return out
 }
@@ -362,16 +347,12 @@ type AlignmentReviewer struct {
 	apiKey   string
 	model    string
 	http     *http.Client
-	cache    *alignmentCache
-	logger   *slog.Logger
 }
 
 type AlignmentReviewerConfig struct {
 	Endpoint string
 	APIKey   string
 	Model    string
-	// Logger receives cache hit/miss lines; nil uses slog.Default().
-	Logger *slog.Logger
 }
 
 func NewAlignmentReviewer(c AlignmentReviewerConfig) (*AlignmentReviewer, error) {
@@ -382,57 +363,15 @@ func NewAlignmentReviewer(c AlignmentReviewerConfig) (*AlignmentReviewer, error)
 	if strings.TrimSpace(c.Model) == "" {
 		return nil, fmt.Errorf("intent alignment review: no reviewer model resolved")
 	}
-	logger := c.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
 	return &AlignmentReviewer{
 		endpoint: endpoint,
 		apiKey:   c.APIKey,
 		model:    strings.TrimSpace(c.Model),
 		http:     &http.Client{Timeout: alignmentReviewTimeout},
-		cache:    newAlignmentCache(DefaultAlignmentCacheSize),
-		logger:   logger,
 	}, nil
 }
 
-// CacheStats reports the verdict cache counters; zero for a nil reviewer.
-func (r *AlignmentReviewer) CacheStats() AlignmentCacheStats {
-	if r == nil || r.cache == nil {
-		return AlignmentCacheStats{}
-	}
-	return r.cache.snapshot()
-}
-
-// Review returns the model's alignment verdict for ac.
-//
-// The deterministic verdict from EvaluateAlignment is deliberately NOT an
-// input here: the model is consulted for every (head SHA, intent revision)
-// pair the reviewer has not already judged, however clean or ambiguous the
-// deterministic checks looked. The only thing that avoids a model call is a
-// cache hit for the identical inputs (hivecommons/hive#12131).
 func (r *AlignmentReviewer) Review(ctx context.Context, ac AlignmentContext) (ModelAlignmentVerdict, error) {
-	if r.cache == nil {
-		r.cache = newAlignmentCache(DefaultAlignmentCacheSize)
-	}
-	if r.logger == nil {
-		r.logger = slog.Default()
-	}
-	key := alignmentCacheKey(r.model, ac)
-	if v, ok := r.cache.get(key); ok {
-		r.logger.Info("intent alignment review skipped", "reason", "cached", "head_sha", ac.HeadSHA, "intent_revision", IntentRevision(ac)[:12])
-		return v, nil
-	}
-	r.logger.Debug("intent alignment review cache miss", "head_sha", ac.HeadSHA, "intent_revision", IntentRevision(ac)[:12])
-	v, err := r.reviewUncached(ctx, ac)
-	if err != nil {
-		return ModelAlignmentVerdict{}, err
-	}
-	r.cache.put(key, v)
-	return v, nil
-}
-
-func (r *AlignmentReviewer) reviewUncached(ctx context.Context, ac AlignmentContext) (ModelAlignmentVerdict, error) {
 	body, err := json.Marshal(alignmentChatRequest{
 		Model:       r.model,
 		Messages:    buildAlignmentPrompt(ac),
@@ -444,7 +383,7 @@ func (r *AlignmentReviewer) reviewUncached(ctx context.Context, ac AlignmentCont
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, alignmentReviewTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, config.LiteLLMChatCompletionsURL(r.endpoint), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, r.endpoint+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return ModelAlignmentVerdict{}, fmt.Errorf("build alignment review request: %w", err)
 	}
@@ -486,7 +425,7 @@ func buildAlignmentPrompt(ac AlignmentContext) []alignmentChatMessage {
 }
 
 func ParseModelAlignmentVerdict(content string) (ModelAlignmentVerdict, error) {
-	raw := jsonextract.Object(content)
+	raw := extractJSONObject(content)
 	if raw == "" {
 		return ModelAlignmentVerdict{}, fmt.Errorf("no JSON object in alignment reviewer reply")
 	}
@@ -526,6 +465,15 @@ type alignmentChatResponse struct {
 			Content string `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
+}
+
+func extractJSONObject(s string) string {
+	start := strings.IndexByte(s, '{')
+	end := strings.LastIndexByte(s, '}')
+	if start < 0 || end < 0 || end < start {
+		return ""
+	}
+	return s[start : end+1]
 }
 
 func truncateString(s string, max int) string {

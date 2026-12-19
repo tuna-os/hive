@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"os"
 	"sync/atomic"
 
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
+	"github.com/hivecommons/hive/pkg/worksource"
 )
 
 // lastActionablePath is where each enumeration's result is cached on the /data
@@ -49,16 +51,11 @@ func rescanRepos(
 	refresh func(),
 	logger *slog.Logger,
 ) (*github.ActionableResult, error) {
-	// A hive whose repos are all on another forge enumerates through pkg/forge
-	// and needs no GitHub client, the same rule the eval cycle applies
-	// (#19494); without it the manual rescan failed on every forge-only hive.
-	if cfg.AllReposOffGitHub() {
-		ghClient = nil
-	} else if ghClient == nil {
+	if ghClient == nil {
 		return nil, errNoForgeCredentials
 	}
 
-	actionable, err := enumerateActionableForCycle(ctx, cfg, ghClient, logger)
+	actionable, err := ghClient.EnumerateActionable(ctx)
 	if err != nil {
 		// Same tolerance as the eval cycle: on a hive whose issues come from a
 		// non-GitHub work source, a GitHub failure must not sink the whole
@@ -70,30 +67,19 @@ func rescanRepos(
 		}
 	}
 
-	if workSourceOverlayEnabled(cfg.Governor.WorkSource) {
-		// A manual rescan does not update the dashboard's external-source
-		// stats: it is the read-only "what's new right now" button, not the
-		// governor's eval cycle, and the counter already reflects the last
-		// eval tick's reading (reportWorkSourceDisplayStats in main.go).
-		actionable.Issues, _ = workSourceIssuesForConfiguredCycle(ctx, cfg, ghClient, actionable.Issues, logger)
+	if wsType := cfg.Governor.WorkSource.Type; wsType != "" && wsType != "github" {
+		ghToken := cfg.GitHub.Token
+		if ghToken == "" {
+			ghToken = os.Getenv("HIVE_GITHUB_TOKEN")
+		}
+		ws, wsErr := worksource.FromConfig(cfg.Governor.WorkSource, ghClient, ghToken, cfg.Project.Org, logger)
+		actionable.Issues = workSourceIssuesForCycle(ctx, ws, wsErr, cfg.Governor.Labels.Exempt, cfg.Project.IssueFilter, logger)
 	}
 
-	// Mixed hives skip GitHub enrichment for PRs on another forge, as the
-	// eval cycle does.
-	enrichGitHubPRs(cfg, actionable.PRs.Items, func(prs []github.PullRequest) { ghClient.EnrichCIStatus(ctx, prs) })
-	// Held PRs are enriched on the same terms as the eval tick so a manual
-	// rescan produces the same red-held-PR view (hivecommons/hive#7438).
-	enrichGitHubPRs(cfg, actionable.PRs.Held, func(prs []github.PullRequest) { ghClient.EnrichCIStatus(ctx, prs) })
-	ghClient.DeferNativeStackLayers(actionable)
-	ghClient.EnrichReviewSignalsAndWorkPRs(ctx, actionable.PRs.StaleDrafts, actionable.WorkDetailsByRepo)
-	// Only GitHub PRs, as in the eval cycle (hivecommons/hive#19709).
-	ghPRs := githubPRView(cfg, actionable)
-	ghClient.EnrichLinkedIssueTitles(ctx, actionable.WorkDetailsByRepo, ghPRs.PRs.Items, ghPRs.PRs.Held, ghPRs.PRs.StaleDrafts)
+	ghClient.EnrichCIStatus(ctx, actionable.PRs.Items)
 	applyDuplicatePRGuard(ctx, cfg, ghClient, actionable, logger)
 
-	publishEnumeratedSnapshot(lastActionable, actionable, logger)
-	publishStageSharedCIIncidents(actionable)
-	publishStageBaseRedMemory(ghClient.BaseRedSnapshot())
+	lastActionable.Store(actionable)
 	if data, marshalErr := json.Marshal(actionable); marshalErr == nil {
 		atomicWrite(lastActionablePath, data)
 	}

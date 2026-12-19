@@ -28,7 +28,6 @@ func resetCommitOrderState(t *testing.T) {
 	commitOrderInFlight = map[commitOrderKey]bool{}
 	commitOrderMu.Unlock()
 	t.Cleanup(func() {
-		waitChannelTargetRefreshes(t)
 		commitOrderMu.Lock()
 		fetchCommitCompareStatus = origFetch
 		commitOrderCache = map[commitOrderKey]bool{}
@@ -281,7 +280,7 @@ func TestEvaluateOrphanedUpgradeAheadOfTargetIsConverged(t *testing.T) {
 	now := time.Now()
 	entry := &RegistryEntry{
 		ID: "h1", Upgrading: true, UpgradeTarget: "aaaaaaa", GitHash: "bbbbbbb",
-		UpgradeStartedAt: now.Add(-silentDrainClearAfter - orphanedUpgradeClearAfter),
+		UpgradeStartedAt: now.Add(-3 * orphanedUpgradeClearAfter),
 		LastHeartbeat:    now.Add(-time.Minute).UTC().Format(time.RFC3339),
 	}
 
@@ -385,7 +384,7 @@ func TestFetchCommitCompareStatusHTTP(t *testing.T) {
 			defer srv.Close()
 			oldBase := githubAPIBase
 			githubAPIBase = srv.URL
-			defer func() { waitChannelTargetRefreshes(t); githubAPIBase = oldBase }()
+			defer func() { githubAPIBase = oldBase }()
 
 			status, err := realFetchCommitCompareStatus("aaaaaaa", "bbbbbbb", slog.Default())
 			if tc.wantErr {

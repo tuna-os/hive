@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,10 +29,9 @@ const (
 	gitLabTokenHeader = "PRIVATE-TOKEN"
 )
 
-// gitLabForge implements Forge and Merger against the GitLab REST API v4 using
-// only the standard library. It covers the read path (get project, list open
-// issues, list open merge requests), write path (comments, labels, hold gate),
-// and merge operations.
+// gitLabForge implements Forge against the GitLab REST API v4 using only the
+// standard library. It covers the READ path (get project, list open issues,
+// list open merge requests). The write path is a TODO on the Forge interface.
 type gitLabForge struct {
 	baseURL string // instance root, no trailing slash, no /api/v4
 	token   string
@@ -84,35 +82,31 @@ type glUser struct {
 
 // glIssue is the subset of a GitLab issue we map onto Issue.
 type glIssue struct {
-	IID         int       `json:"iid"`
-	Title       string    `json:"title"`
-	Description string    `json:"description"`
-	State       string    `json:"state"`
-	Labels      []string  `json:"labels"`
-	WebURL      string    `json:"web_url"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
-	Author      glUser    `json:"author"`
-	Assignees   []glUser  `json:"assignees"`
+	IID       int       `json:"iid"`
+	Title     string    `json:"title"`
+	State     string    `json:"state"`
+	Labels    []string  `json:"labels"`
+	WebURL    string    `json:"web_url"`
+	CreatedAt time.Time `json:"created_at"`
+	Author    glUser    `json:"author"`
+	Assignees []glUser  `json:"assignees"`
 }
 
 // glMergeRequest is the subset of a GitLab merge request we map onto
 // ChangeRequest.
 type glMergeRequest struct {
-	IID             int       `json:"iid"`
-	Title           string    `json:"title"`
-	State           string    `json:"state"`
-	Labels          []string  `json:"labels"`
-	WebURL          string    `json:"web_url"`
-	CreatedAt       time.Time `json:"created_at"`
-	Draft           bool      `json:"draft"`
-	WorkInProg      bool      `json:"work_in_progress"`
-	SourceBranch    string    `json:"source_branch"`
-	TargetBranch    string    `json:"target_branch"`
-	SourceProjectID int       `json:"source_project_id"`
-	TargetProjectID int       `json:"target_project_id"`
-	SHA             string    `json:"sha"`
-	Author          glUser    `json:"author"`
+	IID          int       `json:"iid"`
+	Title        string    `json:"title"`
+	State        string    `json:"state"`
+	Labels       []string  `json:"labels"`
+	WebURL       string    `json:"web_url"`
+	CreatedAt    time.Time `json:"created_at"`
+	Draft        bool      `json:"draft"`
+	WorkInProg   bool      `json:"work_in_progress"`
+	SourceBranch string    `json:"source_branch"`
+	TargetBranch string    `json:"target_branch"`
+	SHA          string    `json:"sha"`
+	Author       glUser    `json:"author"`
 }
 
 // projectSlug resolves a repo argument into a GitLab project path. GitLab
@@ -181,8 +175,6 @@ func (f *gitLabForge) ListOpenIssues(ctx context.Context, repo string) ([]Issue,
 				State:     it.State,
 				CreatedAt: it.CreatedAt,
 				URL:       it.WebURL,
-				Body:      it.Description,
-				UpdatedAt: it.UpdatedAt,
 			})
 		}
 		return nil
@@ -227,60 +219,6 @@ func (f *gitLabForge) ListOpenChangeRequests(ctx context.Context, repo string) (
 		return nil, fmt.Errorf("gitlab: list merge requests for %q: %w", slug, err)
 	}
 	return out, nil
-}
-
-// ListChangeRequestsForSource includes MRs in every state and fails if the
-// bounded listing is incomplete.
-func (f *gitLabForge) ListChangeRequestsForSource(ctx context.Context, repo, branch string) ([]ChangeRequest, error) {
-	slug := f.projectSlug(repo)
-	endpoint := fmt.Sprintf("/projects/%s/merge_requests", url.PathEscape(slug))
-	q := url.Values{"state": {"all"}, "scope": {"all"}, "source_branch": {branch}, "per_page": {strconv.Itoa(gitLabPerPage)}}
-	var out []ChangeRequest
-	page := 1
-	for range gitLabMaxPages {
-		q.Set("page", strconv.Itoa(page))
-		body, nextHeader, err := f.getRaw(ctx, endpoint, q)
-		if err != nil {
-			return nil, err
-		}
-		next, err := parseGitLabNextPage(nextHeader)
-		if err != nil {
-			return nil, err
-		}
-		var mrs []glMergeRequest
-		if err := json.Unmarshal(body, &mrs); err != nil {
-			return nil, fmt.Errorf("gitlab: decoding merge requests: %w", err)
-		}
-		if mrs == nil {
-			return nil, fmt.Errorf("gitlab: merge request listing is not an array")
-		}
-		for _, mr := range mrs {
-			if mr.SourceBranch == "" {
-				return nil, fmt.Errorf("gitlab: merge request !%d has no source branch", mr.IID)
-			}
-			if mr.SourceBranch == branch {
-				if mr.SourceProjectID == 0 || mr.TargetProjectID == 0 {
-					return nil, fmt.Errorf("gitlab: merge request !%d has no source or target project", mr.IID)
-				}
-				if mr.SourceProjectID == mr.TargetProjectID {
-					out = append(out, ChangeRequest{Number: mr.IID, Author: mr.Author.Username, Labels: normalizeLabels(mr.Labels), SourceBranch: mr.SourceBranch})
-				}
-			}
-		}
-		if next == 0 {
-			if len(mrs) < gitLabPerPage {
-				return out, nil
-			}
-			// Some deployments omit pagination headers. A full page is not
-			// evidence that the listing ended, so probe the next page.
-			next = page + 1
-		}
-		if next <= page {
-			return nil, fmt.Errorf("gitlab: merge request pagination did not advance from page %d to %d", page, next)
-		}
-		page = next
-	}
-	return nil, fmt.Errorf("gitlab: merge request listing exceeded %d pages", gitLabMaxPages)
 }
 
 // --- Write path ---
@@ -332,203 +270,12 @@ func (f *gitLabForge) RemoveLabel(ctx context.Context, repo string, number int, 
 	return nil
 }
 
-// SetIssueState updates an issue's state via GitLab's state_event field.
-func (f *gitLabForge) SetIssueState(ctx context.Context, repo string, number int, stateEvent string) error {
-	slug := f.projectSlug(repo)
-	endpoint := fmt.Sprintf("/projects/%s/issues/%d", url.PathEscape(slug), number)
-	payload := map[string]string{"state_event": stateEvent}
-	if err := f.doWrite(ctx, http.MethodPut, endpoint, payload); err != nil {
-		return fmt.Errorf("gitlab: set state on %q#%d: %w", slug, number, err)
-	}
-	return nil
-}
-
-// SetHold applies or clears the hold gate label on a merge request via PUT
-// /projects/:id/merge_requests/:iid. GitLab numbers issues and merge requests
-// independently, so the issue endpoint behind AddLabels/RemoveLabel would label
-// an unrelated issue (or 404) instead of the change request Merge checks.
+// SetHold applies or clears the hold gate label using AddLabels/RemoveLabel.
 func (f *gitLabForge) SetHold(ctx context.Context, repo string, number int, hold bool) error {
-	slug := f.projectSlug(repo)
-	endpoint := fmt.Sprintf("/projects/%s/merge_requests/%d", url.PathEscape(slug), number)
-	payload := map[string]string{"remove_labels": holdLabel}
 	if hold {
-		payload = map[string]string{"add_labels": holdLabel}
+		return f.AddLabels(ctx, repo, number, []string{holdLabel})
 	}
-	if err := f.doWrite(ctx, http.MethodPut, endpoint, payload); err != nil {
-		return fmt.Errorf("gitlab: set hold=%t on %q!%d: %w", hold, slug, number, err)
-	}
-	return nil
-}
-
-// --- Merge path ---
-
-// glMergePayload is the body sent to PUT /projects/:id/merge_requests/:iid/merge.
-type glMergePayload struct {
-	SHA                      string `json:"sha,omitempty"`
-	Squash                   *bool  `json:"squash,omitempty"`
-	ShouldRemoveSourceBranch bool   `json:"should_remove_source_branch,omitempty"`
-}
-
-// Merge accepts a merge request via PUT /projects/:id/merge_requests/:iid/merge.
-//
-// Strategy mapping:
-//   - "squash": sets squash=true in the merge payload.
-//   - "merge": sets squash=false in the merge payload.
-//   - "rebase": executes rebase-then-merge: calls PUT .../rebase first, then PUT .../merge.
-//   - empty (""): leaves squash unset to preserve project/MR default behavior.
-//   - DeleteBranch: sets should_remove_source_branch=true.
-//   - HeadSHA: passes sha=<HeadSHA> for the head-SHA guard.
-//
-// Error mapping:
-//   - If the MR carries the "hold" label: returns ErrHoldActive.
-//   - HTTP 405 (Method Not Allowed): returns ErrNotMergeable (e.g. conflicts, draft, CI blocked).
-//   - A closed (not merged) MR: returns ErrNotMergeable before any write.
-//   - HTTP 406 (Not Acceptable): GitLab sends it for both "already merged" and
-//     "closed", so the MR state is re-read: merged returns ErrAlreadyMerged,
-//     anything else ErrNotMergeable. A closed MR must never be reported as
-//     merged (the relay records ErrAlreadyMerged as success).
-//   - HTTP 409 (Conflict): returns ErrConflict (head SHA mismatch or concurrent merge).
-func (f *gitLabForge) Merge(ctx context.Context, repo string, number int, opts MergeOptions) error {
-	if strings.TrimSpace(repo) == "" {
-		return fmt.Errorf("gitlab: merge: repo is required")
-	}
-	if number <= 0 {
-		return fmt.Errorf("gitlab: merge: merge request number must be > 0 (got %d)", number)
-	}
-
-	strategy := strings.ToLower(strings.TrimSpace(opts.Strategy))
-	switch strategy {
-	case "", string(MergeStrategyMerge), string(MergeStrategySquash), string(MergeStrategyRebase):
-		// valid neutral strategy
-	default:
-		return fmt.Errorf("gitlab: unsupported merge strategy %q", opts.Strategy)
-	}
-
-	slug := f.projectSlug(repo)
-	mrEndpoint := fmt.Sprintf("/projects/%s/merge_requests/%d", url.PathEscape(slug), number)
-
-	// Step 1: Honor the hold label and inspect MR state.
-	var mr glMergeRequest
-	if err := f.getJSON(ctx, mrEndpoint, nil, &mr); err != nil {
-		return fmt.Errorf("gitlab: check merge request %q#%d: %w", slug, number, err)
-	}
-	for _, l := range mr.Labels {
-		if strings.EqualFold(strings.TrimSpace(l), holdLabel) {
-			return ErrHoldActive
-		}
-	}
-	if strings.EqualFold(mr.State, "merged") {
-		return ErrAlreadyMerged
-	}
-	if strings.EqualFold(mr.State, "closed") {
-		return fmt.Errorf("%w: gitlab merge request %q#%d is closed", ErrNotMergeable, slug, number)
-	}
-
-	// Step 2: Handle rebase-then-merge if strategy is "rebase".
-	if strategy == string(MergeStrategyRebase) {
-		rebaseEndpoint := fmt.Sprintf("/projects/%s/merge_requests/%d/rebase", url.PathEscape(slug), number)
-		if err := f.doRebase(ctx, rebaseEndpoint); err != nil {
-			return fmt.Errorf("gitlab: rebase %q#%d: %w", slug, number, err)
-		}
-	}
-
-	// Step 3: Accept the merge request.
-	mergeEndpoint := fmt.Sprintf("/projects/%s/merge_requests/%d/merge", url.PathEscape(slug), number)
-	payload := glMergePayload{
-		SHA:                      strings.TrimSpace(opts.HeadSHA),
-		ShouldRemoveSourceBranch: opts.DeleteBranch,
-	}
-	if strategy == string(MergeStrategySquash) {
-		payload.Squash = new(true)
-	} else if strategy == string(MergeStrategyMerge) {
-		payload.Squash = new(false)
-	}
-
-	err := f.doAcceptMerge(ctx, mergeEndpoint, payload)
-	if !errors.Is(err, errGitLabNotAcceptable) {
-		return err
-	}
-	// 406 is ambiguous (merged or closed): only a re-read that says "merged"
-	// may surface as ErrAlreadyMerged.
-	var after glMergeRequest
-	if gerr := f.getJSON(ctx, mrEndpoint, nil, &after); gerr != nil {
-		return fmt.Errorf("%w: gitlab 406 and re-check failed: %v", ErrNotMergeable, gerr)
-	}
-	if strings.EqualFold(after.State, "merged") {
-		return fmt.Errorf("%w: %v", ErrAlreadyMerged, err)
-	}
-	return fmt.Errorf("%w: gitlab merge request %q#%d is %s: %v", ErrNotMergeable, slug, number, after.State, err)
-}
-
-// errGitLabNotAcceptable marks a 406 from the accept endpoint; Merge resolves
-// it against the MR state because GitLab uses 406 for merged and closed alike.
-var errGitLabNotAcceptable = errors.New("gitlab 406")
-
-func (f *gitLabForge) doRebase(ctx context.Context, endpoint string) error {
-	u := f.baseURL + gitLabAPIPath + endpoint
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, nil)
-	if err != nil {
-		return fmt.Errorf("building rebase request: %w", err)
-	}
-	if f.token != "" {
-		req.Header.Set(gitLabTokenHeader, f.token)
-	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := f.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	switch resp.StatusCode {
-	case http.StatusOK, http.StatusAccepted, http.StatusCreated:
-		return nil
-	case http.StatusMethodNotAllowed:
-		return fmt.Errorf("%w: gitlab 405: %s", ErrNotMergeable, truncate(string(data), 200))
-	case http.StatusConflict:
-		return fmt.Errorf("%w: gitlab 409: %s", ErrConflict, truncate(string(data), 200))
-	default:
-		return fmt.Errorf("gitlab API %s returned status %d: %s", endpoint, resp.StatusCode, truncate(string(data), 200))
-	}
-}
-
-func (f *gitLabForge) doAcceptMerge(ctx context.Context, endpoint string, payload glMergePayload) error {
-	buf, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("encoding merge request body: %w", err)
-	}
-	u := f.baseURL + gitLabAPIPath + endpoint
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(buf))
-	if err != nil {
-		return fmt.Errorf("building merge request: %w", err)
-	}
-	if f.token != "" {
-		req.Header.Set(gitLabTokenHeader, f.token)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := f.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	switch resp.StatusCode {
-	case http.StatusOK, http.StatusAccepted, http.StatusCreated:
-		return nil
-	case http.StatusMethodNotAllowed:
-		return fmt.Errorf("%w: gitlab 405: %s", ErrNotMergeable, truncate(string(data), 200))
-	case http.StatusNotAcceptable:
-		return fmt.Errorf("%w: %s", errGitLabNotAcceptable, truncate(string(data), 200))
-	case http.StatusConflict:
-		return fmt.Errorf("%w: gitlab 409: %s", ErrConflict, truncate(string(data), 200))
-	default:
-		return fmt.Errorf("gitlab API %s returned status %d: %s", endpoint, resp.StatusCode, truncate(string(data), 200))
-	}
+	return f.RemoveLabel(ctx, repo, number, holdLabel)
 }
 
 // doWrite issues a POST/PUT with a JSON body and discards a successful response.
@@ -575,15 +322,11 @@ func (f *gitLabForge) paginate(ctx context.Context, endpoint string, q url.Value
 	page := 1
 	for i := 0; i < gitLabMaxPages; i++ {
 		q.Set("page", strconv.Itoa(page))
-		body, nextHeader, err := f.getRaw(ctx, endpoint, q)
+		body, nextPage, err := f.getRaw(ctx, endpoint, q)
 		if err != nil {
 			return err
 		}
 		if err := fn(body); err != nil {
-			return err
-		}
-		nextPage, err := parseGitLabNextPage(nextHeader)
-		if err != nil {
 			return err
 		}
 		if nextPage == 0 {
@@ -606,15 +349,16 @@ func (f *gitLabForge) getJSON(ctx context.Context, endpoint string, q url.Values
 	return nil
 }
 
-// getRaw issues a GET against the API and returns the body and X-Next-Page header.
-func (f *gitLabForge) getRaw(ctx context.Context, endpoint string, q url.Values) (body []byte, nextHeader string, err error) {
+// getRaw issues a GET against the API and returns the body plus the parsed
+// X-Next-Page header (0 when absent/last page).
+func (f *gitLabForge) getRaw(ctx context.Context, endpoint string, q url.Values) (body []byte, nextPage int, err error) {
 	u := f.baseURL + gitLabAPIPath + endpoint
 	if enc := q.Encode(); enc != "" {
 		u += "?" + enc
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, "", fmt.Errorf("building request: %w", err)
+		return nil, 0, fmt.Errorf("building request: %w", err)
 	}
 	if f.token != "" {
 		req.Header.Set(gitLabTokenHeader, f.token)
@@ -623,30 +367,24 @@ func (f *gitLabForge) getRaw(ctx context.Context, endpoint string, q url.Values)
 
 	resp, err := f.http.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("request to %s: %w", endpoint, err)
+		return nil, 0, fmt.Errorf("request to %s: %w", endpoint, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	data, readErr := io.ReadAll(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("gitlab API %s returned status %d: %s", endpoint, resp.StatusCode, truncate(string(data), 200))
+		return nil, 0, fmt.Errorf("gitlab API %s returned status %d: %s", endpoint, resp.StatusCode, truncate(string(data), 200))
 	}
 	if readErr != nil {
-		return nil, "", fmt.Errorf("reading body from %s: %w", endpoint, readErr)
+		return nil, 0, fmt.Errorf("reading body from %s: %w", endpoint, readErr)
 	}
 
-	return data, resp.Header.Get("X-Next-Page"), nil
-}
-
-func parseGitLabNextPage(header string) (int, error) {
-	if header == "" {
-		return 0, nil
+	if np := resp.Header.Get("X-Next-Page"); np != "" {
+		if parsed, convErr := strconv.Atoi(np); convErr == nil {
+			nextPage = parsed
+		}
 	}
-	page, err := strconv.Atoi(header)
-	if err != nil || page <= 0 {
-		return 0, fmt.Errorf("gitlab: invalid X-Next-Page %q", header)
-	}
-	return page, nil
+	return data, nextPage, nil
 }
 
 // normalizeLabels guards against a nil labels slice so downstream range/join
@@ -690,6 +428,5 @@ func truncate(s string, n int) string {
 	return s[:n] + "..."
 }
 
-// Compile-time assertions that the adapter satisfies the interfaces.
+// Compile-time assertion that the adapter satisfies the interface.
 var _ Forge = (*gitLabForge)(nil)
-var _ Merger = (*gitLabForge)(nil)

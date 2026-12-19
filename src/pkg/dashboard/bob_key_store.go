@@ -1,14 +1,37 @@
 package dashboard
 
+// Storage for the IBM bobshell ("bob") API key VALUE entered from the spoke
+// dashboard's governor Bob tab. The key is hive-wide, not per-agent:
+// governor.bob.api_key_file is a single hive-scoped setting resolving to one
+// file, so every bob agent shares it. bobshell cannot complete its browser SSO
+// flow inside a pod (the callback is http://localhost:35227/bob-callback,
+// which resolves to the pod, not the operator's machine), and the 1.0.6
+// bundle exposes no device-code flow — the API key is the only headless
+// credential. See config.BobConfig.
+//
+// hive.yaml only ever records a file PATH (governor.bob.api_key_file); the
+// key value itself is written to a 0600 file on the PVC
+// (config.WritableBobAPIKeyFile = /data/secrets/bob_api_key), which
+// BobConfig.ResolveAPIKey already consults as its third lookup. A durable
+// copy is additionally patched into the hive-secrets Kubernetes Secret when
+// the pod has the hive-secrets-writer Role; on hives that whole-volume-mount
+// that Secret it surfaces at /secrets/bob_api_key, which ResolveAPIKey
+// consults AHEAD of the PVC file.
+//
+// This deliberately reuses the LiteLLM key-store machinery
+// (patchKeyIntoHiveSecrets, actionableWriteError, errNotInCluster) rather
+// than inventing a parallel mechanism.
+//
+// The key value must never be logged, echoed in API responses, or written to
+// hive.yaml.
+
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/hivecommons/hive/pkg/config"
-	"github.com/hivecommons/hive/pkg/keystore"
 )
 
 const (
@@ -131,11 +154,33 @@ func writeBobKeyFile(key string) error {
 			_ = os.Chmod(dir, mode|bobKeyDirGroupExec)
 		}
 	}
-	// Sealed through the keystore (hive#18214) and written to a temp file
-	// beside the destination at bobKeyFileMode, synced, then renamed over it:
-	// a concurrent agent launch sees the old key or the new one, never a
-	// partial write, and the value is never briefly world-readable.
-	if err := keystore.WriteFileMode(context.Background(), writableBobKeyFile, []byte(key), bobKeyFileMode); err != nil {
+	tmp, err := os.CreateTemp(dir, ".bob_api_key.*")
+	if err != nil {
+		return actionableWriteError(dir, err)
+	}
+	tmpName := tmp.Name()
+	// Best-effort cleanup: a no-op once the rename below has succeeded.
+	defer func() { _ = os.Remove(tmpName) }()
+
+	// Chmod before writing so the secret is never briefly world-readable.
+	if err := tmp.Chmod(bobKeyFileMode); err != nil {
+		_ = tmp.Close() // Preserve the primary chmod error.
+		return actionableWriteError(tmpName, err)
+	}
+	if _, err := tmp.WriteString(key); err != nil {
+		_ = tmp.Close() // Preserve the primary write error.
+		return actionableWriteError(tmpName, err)
+	}
+	// Flush to disk before the rename so a crash cannot leave an empty file
+	// in place of a previously-valid key.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close() // Preserve the primary sync error.
+		return actionableWriteError(tmpName, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return actionableWriteError(tmpName, err)
+	}
+	if err := os.Rename(tmpName, writableBobKeyFile); err != nil {
 		return actionableWriteError(writableBobKeyFile, err)
 	}
 	return nil

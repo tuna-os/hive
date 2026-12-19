@@ -1,17 +1,8 @@
 # Hive Reference Architecture
 
-**Developer reference, not an installation prerequisite.** Start with the
-[introduction](README.md) or [first-session guide](getting-started.md).
-For a concrete example, skip to [an issue becoming a merged PR](#11-end-to-end-an-issue-becomes-a-merged-pr):
-Hive checks a reported problem, assigns an agent, and applies the configured
-review and merge gates. That example describes a permitted workflow, not what
-every ACMM level allows.
-
-Hive is the work-governance plane for AI coding agents, not a model gateway or inference server; see [what Hive is and is not](what-is-hive.md#what-hive-is-and-is-not).
-
 Hive is AI-agent orchestration for open-source projects. A single Go binary
 enumerates GitHub issues and PRs, classifies them, and dispatches work to AI
-coding agents (Claude, Copilot, Codex, Antigravity, Goose) on adaptive cadences governed by
+coding agents (Claude, Copilot, Gemini, Goose) on adaptive cadences governed by
 queue depth — with layered, technically-enforced guardrails between an agent and
 the outside world.
 
@@ -19,19 +10,6 @@ The design separates **deterministic decisions** (filtering, classification,
 merge-gating, permission enforcement) from **judgment calls** (reading code,
 reasoning about a fix, writing a PR). Deterministic work runs in Go and shell
 before any LLM sees the task; agents only handle the judgment.
-
-### Reading the diagrams
-
-- **PR:** pull request; **CI:** automated build/test checks; **LLM:** language model.
-- **K8s:** Kubernetes; **UID:** operating-system user ID.
-- **MITM:** the checking proxy between agents and remote services; **CA:** certificate authority used to trust its certificates.
-- **SSE:** server-sent events, the dashboard's live event stream.
-
-The word **mode** names three independent settings here: governor **load modes**
-(`SURGE`, `BUSY`, `QUIET`, `IDLE`) select scheduling cadences; per-agent
-**permission modes** select allowed actions; `HIVE_MODE` selects the process's
-deployment role (for example hub or contributor). Changing one is not changing
-the other two.
 
 > Goal decomposition, plan review, and stall-triggered re-planning are **not**
 > covered on this page — they are the planning-intelligence lane. Plan review and
@@ -165,8 +143,6 @@ exhaustion it suppresses kicks for all but explicitly-exempt agents.
 
 ---
 
-A kick the hive or the agent refuses is explained in [Kick refusals](kick-refusals.md).
-
 ## 4. The deterministic pipeline
 
 Before any agent is kicked, `run-pipeline.sh` runs the `pre-kick` stages defined
@@ -203,54 +179,6 @@ flowchart LR
 - **Enforcement** is the always-on `gh` wrapper (`/usr/local/bin/gh`): it injects
   the scoped App token and blocks writes that exceed the agent's permission
   tier — the shell-level twin of the network-level MITM proxy (§6).
-
----
-
-## Archetypes for long-running work
-
-<details>
-<summary>Optional advanced branch: long-running stages, receipts, and convergence contracts</summary>
-
-The numbered walkthrough continues at [Layered guardrails](#5-layered-guardrails-defense-in-depth).
-This branch is for implementers of stage-based work, not first-time operators.
-
-Long-running runs use the settled archetype vocabulary recorded in
-[#7620](https://github.com/hivecommons/hive/issues/7620) and implemented through
-the #8290 runs work. The names describe roles in the existing architecture, not
-new machinery: the receipt schema, adapter, effect, and proof contract have
-landed, so these terms are now the design record rather than provisional labels.
-
-**Oracle** is the source-of-truth observer for actionable work. In Hive that is
-the `pkg/worksource` seam: it normalizes GitHub issues, Linear/Jira items, and
-run-stage work into source-neutral records with stable keys and current state.
-
-**Generator** is the stage-specific producer of proposed artifacts: a spec,
-plan, implementation wave, audit finding, or other output that can be reviewed.
-The generator is usually an agent or external workflow runner; its Hive-side
-package mapping is `pkg/outputschema`, where stage receipts and artifact records
-describe what the producer emitted. Hive records the stage and generation on the
-run lease rather than giving the generator a separate store.
-
-**Executor** is the mutation boundary that applies one authorized external
-effect. `pkg/convergence/mutation.Executor` binds the durable claim ledger and
-operation journal around that effect so retries and reassignments are fenced or
-recorded according to the resolved convergence mode.
-
-**Gate** is the admission decision. `pkg/convergence.Evaluate` turns an
-authoritative observation into a tri-state decision (`True`, `False`, or
-`Unknown`) before a stage advances or a mutation is allowed. Proof and Outcome
-are Gate inputs rather than peer archetypes: `pkg/convergence/proof` supplies
-bounded receipts for declared predicates, and `pkg/convergence/outcome` is the
-staged ledger that will compare predicted decisions with observed results once
-it is wired.
-
-| Run stage | Oracle | Generator | Gate inputs | Executor |
-| --- | --- | --- | --- | --- |
-| Spec | `pkg/worksource` identifies the run item and current stage. | Spec interview or external workflow emits the spec artifact. | Admission reads stage/generation state; missing or stale evidence is `Unknown`. | None unless the approved spec records an external effect. |
-| Plan | `pkg/worksource` exposes the same run key with `Stage=plan`. | Planner emits a revisioned plan, allowed scope, effects, and assumptions. | Proof receipts and outcome observations bind the plan revision and approved scope. | Mutation executor journals any approved issue/comment/metadata effects. |
-| Implement | `pkg/worksource` exposes `Stage=implement` for the lease generation. | Agent or external runner performs an implementation or report-only campaign. | Gate evaluates proof and outcome evidence before publication or stage completion. | Mutation executor applies authorized effects; a report-only audit campaign may exercise the path without opening a PR. |
-
-</details>
 
 ---
 
@@ -297,29 +225,13 @@ Agent **identity** is derived from the connection's owning UID (`/proc/net/tcp`
 repo outside the configured set. Only `api.github.com` is inspected; `github.com`
 (OAuth, git smart-HTTP) is tunneled opaquely.
 
-### Structural dependency ratchets
-
-Some guardrails are intentionally mechanical ratchets rather than immediate
-decomposition work. `internal/testutil/sleep_ratchet_test.go` prevents fixed
-test sleeps from regrowing, and
-`internal/testutil/dashboard_import_ratchet_test.go` does the same for
-`pkg/dashboard` coupling: it scans the top-level dashboard package's non-test Go
-files, collapses internal imports to `github.com/hivecommons/hive/pkg/<x>`, and
-compares them to `internal/testutil/dashboard_import_allowlist.txt`. New
-top-level `pkg/` dependencies must route through an existing seam or be added to
-the allowlist with PR justification, while stale allowlist entries must be
-removed so the dependency surface only shrinks.
-
 ---
 
 ## 6. ACMM — controlling agent autonomy
 
-The **AI Codebase Maturity Model** connects a codebase's tests, coverage,
-review practice, and security safeguards to agent autonomy. It is not a
-mandatory progression or a rule that every work item must become a PR.
-`DefaultAgentMode` supplies defaults; ACMM packs set explicit per-agent modes,
-and narrower repository policy still applies. These modes set the guardrails
-in §5. Raising the level is always a human decision.
+The **AI-native Capability Maturity Model** is the single dial an operator turns.
+The level maps deterministically to per-agent modes via `DefaultAgentMode`, which
+in turn sets the guardrails in §5. Raising the level is always a human decision.
 
 ```mermaid
 flowchart LR
@@ -327,25 +239,21 @@ flowchart LR
     L2["L2 Advisory<br/>observe + report"]
     L3["L3 Quality-Gated<br/>quality opens PRs"]
     L4["L4 Security-Aware<br/>more agents file/PR"]
-    L5["L5 Semi-Autonomous<br/>delivery PRs, hold gated"]
-    L6["L6 Autonomous<br/>auto-merge switches on"]
+    L5["L5 Semi-Autonomous<br/>all PRs, hold-gated"]
+    L6["L6 Fully Autonomous<br/>auto-merge on green"]
     L1 --> L2 --> L3 --> L4 --> L5 --> L6
 ```
 
 | Level | Name | Effect on agents |
 |-------|------|------------------|
 | L1 | Inception (Assisted) | Advisory beads + project inception only |
-| L2 | Advisory (Instructed) | Workers observe and report beads; reviewer can post COMMENT-only reviews. No new issues, PRs, approvals, or merges |
-| L3 | Quality-Gated (Measured) | `quality` opens PRs gated by literal `hold` about testing gaps, coverage, and CI health; others advisory. This measurement foundation is what earns automation at higher levels |
-| L4 | Security-Aware (Adaptive) | Scanner and guide file issues; quality, ci-maintainer, and sec-check can open PRs gated by literal `hold`. Supervisor and brainstorm stay advisory; reviewer comments |
-| L5 | Semi-Autonomous (Semi-Automated) | Delivery lanes propose issues and held PRs for human review; specialist lanes retain their narrower rights |
-| L6 | Autonomous | Scanner gets merge capability; most delivery agents still propose PRs. Hive's separate auto-merge path can merge eligible PRs after checks/gates pass. Switching to L6 enables auto-merge for active repos, owners may toggle afterward, and cross-repo outreach remains held |
+| L2 | Advisory (Instructed) | Observe and report findings as beads; no GitHub writes |
+| L3 | Quality-Gated (Measured) | `quality` opens hold-gated PRs about testing gaps, coverage, and CI health; others advisory. This measurement foundation is what earns automation at higher levels |
+| L4 | Security-Aware (Adaptive) | All agents file issues (bugs, docs, workflows, vulns); still no PRs |
+| L5 | Semi-Autonomous (Semi-Automated) | All agents open PRs — every PR carries a `hold` label for human review |
+| L6 | Fully Autonomous | Agents open PRs and **auto-merge on green CI**; no hold required |
 
-`supervisor` and `brainstorm` stay advisory. Reviewer never merges;
-adjudicator never merges; dedupe remains recommendation-only. Telemetry and
-operations are paused opt-ins at L5/L6 and never merge their own PRs.
-Existing level holds are not automatically removed by a level change.
-The full matrix is in
+`supervisor` is always advisory. The full matrix is in
 [`acmm-policy-matrix.md`](acmm-policy-matrix.md).
 
 ---
@@ -365,22 +273,11 @@ flowchart LR
     pr -->|merged| close["bd close"]
     bead -.->|"dep add"| bead2["Blocking bead"]
     gov["Governor"] -.->|"Reload() each cycle"| bead
-    gov -->|"route approved plan child"| routed["Routed copy in worker's store<br/>plan_route=approved · origin_bead"]
-    routed -->|"bd ready --actor X"| claim
 ```
 
 - **Types:** `bug · feature · task · epic · chore · decision · advisory`
 - **Status:** `open · in_progress · blocked · done · closed`
 - **Location:** `/data/beads/<agent>/beads.json` (+ archived `archive.jsonl`)
-- **Plan children are routed, not hoisted.** `Decompose` creates an epic's
-  children in the architect's store, where no worker's `bd ready` can see them.
-  Once the plan is approved, the governor's plan-child sweep copies each
-  `agent_suitable` child that is dependency-ready into an eligible worker's
-  store (`plan_route=approved`, `origin_bead=<origin id>`), so that worker's
-  own `bd ready --actor <name>` claims it. The origin child is marked
-  `plan_routed_to` (idempotent), the copy is re-gated if the plan is rejected,
-  and `/api/plans` counts the routed copy through `origin_bead` so the plan
-  view shows progress across stores (hivecommons/hive#24362).
 - Blocked writes and other findings land as `advisory` beads that the governor
   folds into its digest — the ledger is internal state, never mirrored to GitHub.
 
@@ -442,14 +339,6 @@ flowchart LR
 ```
 
 - `/api/status` — full fleet + governor state (`BuildFrontendStatus`).
-- Dashboard timestamps are sent as machine-readable UTC/RFC3339 fields where the
-  UI needs absolute time (for example `governor.nextKickAt` and agent
-  `nextKickAt`) and formatted in the browser through the shared display-timezone
-  helper. Users can choose **Settings → Appearance → Display timezone**:
-  browser local time (default), the hive server timezone from `/api/status`,
-  UTC, or an IANA zone. **Time format** beside it picks the clock for every
-  dashboard time: the browser locale (default), 12-hour, or 24-hour. Both are
-  kept per browser in `localStorage`.
 - `/api/audit` — recent audit entries for read-write users: dashboard config changes, logins, GitHub App setup changes, and agent lifecycle events such as start, stop, launch failure, pause/resume/kick, add/remove, backend changes, and model changes. Entries are kept in memory and, when `/data` exists, appended to `/data/audit.jsonl` with lumberjack rotation (5 MB files, 3 backups, 90 days).
 - The machine-readable dashboard API reference is [dashboard/openapi.json](../../dashboard/openapi.json).
 - `/api/events` — Server-Sent Events; the dashboard is pushed a fresh snapshot on
@@ -465,7 +354,7 @@ flowchart LR
   `gen_ai.request.model`, and token usage fields when that data is available,
   plus Hive attributes like `hive.agent`, `hive.lane`, `hive.acmm_level`, and
   `hive.governor.mode`.
-- Log output is wrapped by `pkg/logscrub`, which redacts recognized GitHub token and JWT-like strings from messages and textual attributes (strings, errors, Stringers, TextAppenders, and TextMarshalers), resolving LogValuers and recursively scrubbing slog groups. See [Security notes](security.md) for guarantees and limits.
+- Log output is wrapped by `pkg/logscrub`, which redacts recognized GitHub token and JWT-like strings from messages and string attributes. See [Security notes](security.md) for guarantees and limits.
 - Network exposure and TLS termination are documented in [Network and port requirements](network-requirements.md) and [TLS setup](tls-setup.md).
 - `/terminal` is served by `ttyd`, which invokes `deploy/ttyd-tmux.sh` to attach to the selected `hive-<agent>` tmux session as the socket-owning UID. This is required when agents run under per-agent users and tmux rejects attaches from the proxy user.
 - `deploy/hive-panes.sh` backs a read-only peer-observation workflow: it reads pluk JSONL logs from `/var/run/pluk/logs`, skips the calling agent, strips terminal escapes, and prints recent output without opening another agent's tmux socket. See [Agent peer-awareness logging](agent-logging.md) for the log format, attachment conditions, and retention.

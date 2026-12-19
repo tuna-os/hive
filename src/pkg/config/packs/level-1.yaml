@@ -1,12 +1,11 @@
 level: 1
-requires:
-  - github-app-permissions
 name: Inception
 description: >
-  Project inception. Inception (spek) sessions turn raw ideas into specs,
-  plans and a starting project; brainstorm proposes ideas as advisory beads
-  while guide provides interactive documentation and setup advice. Both agents remain advisory and conversational; no GitHub write
-  actions or feedback loops run without a human.
+  Project inception (formerly "Assisted"). An interactive brainstorm agent turns raw ideas into
+  structured KB facts and project scaffolding. A guide agent audits
+  documentation. Supports greenfield (new project from an idea) and
+  brownfield (existing repo enrichment). All actions require human
+  approval. No feedback loops.
 governor:
   modes: none
   merge_policy: manual
@@ -43,9 +42,11 @@ agents:
     display_name: brainstorm
     role: brainstorm
     description: >
-      Ideation agent. Proposes features, architecture directions, and
-      strategic improvements as advisory beads. (Turning a raw idea into a
-      project now happens in Inception (spek) sessions.)
+      Project inception and ideation agent. At L1, turns a raw idea into
+      structured knowledge — vision, constitution, requirements, constraints,
+      acceptance criteria. Queries community KB for scaffolding patterns and
+      produces project bootstrap files. At higher levels, proposes features,
+      architecture directions, and strategic improvements.
     emoji: "💡"
     color: "#f39c12"
     sort_order: 5
@@ -58,7 +59,7 @@ agents:
     on_demand: true
     include_repos: false
     stale_timeout: 7200
-    interactions: "Standalone. Kicked on request."
+    interactions: "Standalone. Driven by inception workflow and user queries."
     knowledge_use: >
       Heavy consumer of community wiki patterns, scaffolding templates, and
       language-specific defaults. PRODUCES ideation facts (idea, vision,

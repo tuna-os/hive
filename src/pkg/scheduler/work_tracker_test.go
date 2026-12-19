@@ -28,10 +28,8 @@ func workTrackerScheduler(t *testing.T, wsType, template string) *Scheduler {
 		Project: config.ProjectConfig{
 			Org: "acme", Name: "Acme", PrimaryRepo: "widget", Repos: []string{"acme/widget"},
 		},
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"quality": {Role: "quality", Mode: "ISSUES_AND_PRS", KickTemplate: "custom-quality.md"},
-			},
+		Agents: map[string]config.AgentConfig{
+			"quality": {Role: "quality", Mode: "ISSUES_AND_PRS", KickTemplate: "custom-quality.md"},
 		},
 		Policies: config.PoliciesConfig{LocalDir: dir},
 	}
@@ -62,12 +60,7 @@ func TestWorkTracker_AppendedForLinearSource(t *testing.T) {
 		`project "Console" → acme/console`,
 		"LINEAR_ACCESS_TOKEN",
 		"LINEAR_API_KEY",
-		"ALWAYS use this when it is set",
 		"issueCreate",
-		"labelIds",
-		"issueAddLabel",
-		"issueLabels(filter:",
-		"priority:",
 		"Fixes TEAM-123",
 		"`[TEAM-123]: <short description>`",
 		"Part of TEAM-123",

@@ -9,8 +9,6 @@ import (
 	"os"
 	"testing"
 	"time"
-
-	"github.com/hivecommons/crux/agentmode"
 )
 
 // TestScopedToken_AdvisoryTiersRequestContentsRead is the regression test for
@@ -21,7 +19,7 @@ import (
 // all, to prevent issue creation.
 func TestScopedToken_AdvisoryTiersRequestContentsRead(t *testing.T) {
 	cases := []struct {
-		tier       agentmode.TokenTier
+		tier       string
 		wantIssues string // "" means the issues permission must be absent
 	}{
 		{tier: "advisor", wantIssues: ""},
@@ -29,7 +27,7 @@ func TestScopedToken_AdvisoryTiersRequestContentsRead(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		t.Run("tier_"+string(tc.tier), func(t *testing.T) {
+		t.Run("tier_"+tc.tier, func(t *testing.T) {
 			key, _ := generateTestKey(t)
 
 			var gotPerms map[string]string
@@ -43,7 +41,7 @@ func TestScopedToken_AdvisoryTiersRequestContentsRead(t *testing.T) {
 				}
 				gotPerms = body.Permissions
 				json.NewEncoder(w).Encode(map[string]any{
-					"token":      "scoped-token-" + string(tc.tier),
+					"token":      "scoped-token-" + tc.tier,
 					"expires_at": time.Now().Add(time.Hour).Format(time.RFC3339),
 				})
 			})

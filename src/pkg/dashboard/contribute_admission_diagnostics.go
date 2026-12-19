@@ -1,14 +1,33 @@
 package dashboard
 
 import (
-	"fmt"
-	"net/http"
-	"strings"
-
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/convergence"
 	"github.com/hivecommons/hive/pkg/worksource"
 )
+
+// ── #4246: blocked / unknown / partial admission diagnostics ──────────────────
+//
+// Operators could see WHICH work was offerable (ReadyQueue) but not WHY a
+// candidate was excluded: the rejected convergence.Decision was computed on the
+// queue's own sweep and then discarded. This file retains it — the SAME
+// Decision from the SAME captured sweep, never a re-evaluation — and surfaces
+// it additively on GET /api/contribute/queue and the SSE hello frame.
+//
+// Everything here is gated by the convergence feature toggle
+// (config.ConvergenceMode, kubestellar/hive#3845 rollout): with mode "off"
+// (the default) no diagnostics are collected or emitted and both payloads are
+// byte-for-byte what they were; with mode "shadow" the withheld collection and
+// coverage snapshot appear as read-only diagnostics. Nothing is EVER enforced
+// by this surface in either mode — a withheld row is a candidate the existing
+// #3857/#3904 admission already excluded; the diagnostics only stop discarding
+// the explanation.
+//
+// Deliberate non-facts: no condition the evaluator did not compute is emitted
+// (no Converged, no HumanDecisionRequired, no quiescence, no generic
+// Degraded), decisions are never cached across passes, and nothing is
+// persisted — every request/hydration recomputes from current authoritative
+// in-memory bead state through the queue's own sweep.
 
 // AdmissionWithheldItem is one candidate the contributor-neutral convergence
 // admission withheld from the offerable queue, with the exact facts the
@@ -44,55 +63,6 @@ type AdmissionWithheldItem struct {
 	// blocker (Ready=False) from irreducible uncertainty (Ready=Unknown).
 	Observed string `json:"observed,omitempty"`
 	Ready    string `json:"ready,omitempty"`
-
-	// ── #6902 evidence ────────────────────────────────────────────────────────
-	//
-	// Every field below is omitempty and populated only by the gate that owns
-	// it, so the #4246 convergence payload above is byte-identical to what it
-	// emitted before this vocabulary was generalised. None of it is new data:
-	// each value is something the refusing gate already held at the moment it
-	// said no.
-
-	// Detail is the one-line English for this refusal, rendered server-side so
-	// the operator UI never carries a second copy of the reason vocabulary —
-	// the same "one admission path" rule that governs the decisions themselves.
-	Detail string `json:"detail,omitempty"`
-	// ClaimURL / ClaimAuthor are the pull request that claims this issue: an
-	// open one (reason open_pr_claim, open_pr_linked, covering_pr_stalled) or
-	// a merged one (merged_pr_claim, merged_claim_stale). Public metadata from
-	// the governor's claim ledger.
-	ClaimURL    string `json:"claim_url,omitempty"`
-	ClaimAuthor string `json:"claim_author,omitempty"`
-	// ClaimedBy / ClaimExpiresAt carry the live ISSUE claim behind an
-	// issue_claim refusal (hivecommons/hive#8380): who holds it and when it
-	// lapses (RFC3339). Distinct from ClaimURL/ClaimAuthor, which describe a
-	// pull request. omitempty: absent for every other reason.
-	ClaimedBy      string `json:"claimed_by,omitempty"`
-	ClaimExpiresAt string `json:"claim_expires_at,omitempty"`
-	// CooldownUntil is when a completion or failure cooldown lapses, RFC3339 in
-	// UTC, so a client can render a countdown without guessing the window.
-	CooldownUntil string `json:"cooldown_until,omitempty"`
-	// ChurnMerged / ChurnClosed are the pull-request counts behind an
-	// issue_churn refusal (#7995), and ChurnPRs names them ("#1236",
-	// "owner/repo#12") so a maintainer opening the row has the table rather
-	// than a number. Public metadata from the governor's claim ledger.
-	ChurnMerged int      `json:"churn_merged,omitempty"`
-	ChurnClosed int      `json:"churn_closed,omitempty"`
-	ChurnPRs    []string `json:"churn_prs,omitempty"`
-	// Assignees are the logins the skip-assigned gate saw on the issue.
-	Assignees []string `json:"assignees,omitempty"`
-	// Filter names WHICH contributor filter rejected the candidate ("title",
-	// "author" or "label"), because "a filter" is not actionable when three are
-	// configured.
-	Filter string `json:"filter,omitempty"`
-	// FilterScope says whether the hive-wide filter or a repo-specific override
-	// rejected the candidate. FilterMode/FilterMatch expose the effective rule.
-	FilterScope string `json:"filter_scope,omitempty"`
-	FilterMode  string `json:"filter_mode,omitempty"`
-	FilterMatch string `json:"filter_match,omitempty"`
-	// SkippedLabel is the issue label that matched the contribute skip-label set
-	// for workflow_blocked / label_skipped refusals.
-	SkippedLabel string `json:"skipped_label,omitempty"`
 }
 
 // AdmissionCoverage reports, per snapshot, how much of the bead ledger the
@@ -118,24 +88,14 @@ type AdmissionCoverage struct {
 const admissionCoveragePolicy = "readable blocked records are gated; unmapped lookup misses are admitted (hivecommons/hive#3904)"
 
 // queueAdmissionSnapshot is ONE read-only, ephemeral admission pass: the
-// raw candidate/offerable/held totals, the bounded rendered queue, the withheld
-// diagnostics for convergence-blocked/unknown candidates, and the sweep's ledger
-// coverage — all from the SAME captured sweep, so status, queue and diagnostics
-// cannot disagree about the state they judged. It lives for exactly one
-// request/hydration and is never cached.
+// offerable queue, the withheld diagnostics for convergence-blocked/unknown
+// candidates, and the sweep's ledger coverage — all from the SAME captured
+// sweep, so queue and diagnostics cannot disagree about the state they judged.
+// It lives for exactly one request/hydration and is never cached.
 type queueAdmissionSnapshot struct {
-	queue []ReadyQueueItem
-	// candidateTotal is the contributor-workable candidate count: the raw
-	// scanner population minus umbrella and owner-only issues
-	// (hivecommons/hive#19078). candidateRawTotal is the raw population.
-	candidateTotal    int
-	candidateRawTotal int
-	umbrellaTotal     int
-	humanOnlyTotal    int
-	offerableTotal    int
-	heldTotal         int
-	withheld          []AdmissionWithheldItem
-	coverage          AdmissionCoverage
+	queue    []ReadyQueueItem
+	withheld []AdmissionWithheldItem
+	coverage AdmissionCoverage
 }
 
 // convergenceDiagnosticsEnabled reports whether the #4246 diagnostics surface
@@ -146,43 +106,6 @@ func (s *Server) convergenceDiagnosticsEnabled() bool {
 		return false
 	}
 	return s.deps.Config.ConvergenceMode() == config.ConvergenceModeShadow
-}
-
-// convergenceWithheldScope is the scope the #4246 surfaces ask for: the
-// convergence subset in shadow mode, nothing at all otherwise. It is what the
-// SSE hello frame uses, so that frame's contract is unchanged by #6902.
-func (s *Server) convergenceWithheldScope() withheldScope {
-	if s.convergenceDiagnosticsEnabled() {
-		return withheldConvergence
-	}
-	return withheldNone
-}
-
-// contributeQueueWithheldScope resolves what GET /api/contribute/queue should
-// retain for this request (#6902).
-//
-// ?withheld=1 is an explicit opt-in for the FULL admission explanation and
-// outranks the convergence toggle, because the gates it explains are enforced
-// whether or not convergence is rolled out — an operator asking "why isn't this
-// queued?" needs the answer in the default configuration. Without the
-// parameter the behaviour is exactly what it was: the convergence subset in
-// shadow mode, and an unchanged payload otherwise.
-func (s *Server) contributeQueueWithheldScope(r *http.Request) withheldScope {
-	if r != nil && queryFlagEnabled(r.URL.Query().Get("withheld")) {
-		return withheldAll
-	}
-	return s.convergenceWithheldScope()
-}
-
-// queryFlagEnabled reads a boolean query parameter the forgiving way callers
-// actually write them: 1/true/yes/on, case-insensitive. An absent or
-// unrecognised value is false, so a typo never silently enables a surface.
-func queryFlagEnabled(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
 }
 
 // admissionCoverageFromSweep projects the sweep's ledger-coverage facts into
@@ -210,15 +133,9 @@ func withheldItemFromDecision(repoFull string, ref worksource.Ref, title, url st
 		Title:              title,
 		URL:                url,
 		Reason:             d.Reason,
-		Detail:             withheldReasonLabel(d.Reason),
 		Blockers:           d.Blockers,
 		ObservedRecord:     d.ObservedRecord,
 		ObservedGeneration: d.ObservedGeneration,
-	}
-	// Name the blockers in the prose when the evaluator found them: "a dependency
-	// is still open" is the rule, "#4321 is still open" is the answer.
-	if len(d.Blockers) > 0 {
-		item.Detail = fmt.Sprintf("%s: %s", item.Detail, strings.Join(d.Blockers, ", "))
 	}
 	if c, ok := d.Condition(convergence.ConditionObserved); ok {
 		item.Observed = string(c.Status)

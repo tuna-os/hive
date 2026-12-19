@@ -10,7 +10,7 @@
 > logs, config validation, agent sessions, dashboard auth, and GitHub
 > credential checks.
 >
-> See the [`src/docs/documentation-map.md`](../src/docs/documentation-map.md) for the full
+> See the [`src/docs/README.md`](../src/docs/README.md) index for the full
 > documentation set.
 
 The project removed the v1 content from this page because full-text searches

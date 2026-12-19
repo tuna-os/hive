@@ -1,15 +1,47 @@
 package hub
 
 import (
-	"errors"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
 	"strings"
 	"time"
-
-	"github.com/hivecommons/hive/pkg/hub/clusterconfig"
 )
+
+// Validate-on-load for the hub's cluster registry, /data/saas/clusters.json
+// (audit 8, §6 item 11).
+//
+// WHAT THE AUDIT FOUND. The live file is owned 501:wheel — a macOS uid, not the
+// container's — with a clusters.json.bak-akswec2 sibling beside it: the
+// signature of an out-of-band `kubectl cp` from a workstation. Nothing
+// in-cluster re-asserts the file, so the hub's model of its own fleet topology
+// is drift-prone with nothing to correct it.
+//
+// WHY THIS FIX IS A LOADER AND NOT A RECONCILER. The registry is not derivable
+// from the fleet: two of its three clusters (the heartbeat-only cluster, a spoke cluster) are pull_only
+// BY DESIGN and the hub cannot reach them to enumerate anything. There is no
+// in-cluster source that could re-generate this file, so a reconciler would
+// have to invent one — and a new source of truth for the file that gates all
+// fleet routing is precisely the change most likely to cause the outage it is
+// meant to prevent. What IS available is the ability to refuse to run on bytes
+// the hub cannot vouch for, which is the same answer audit F20 reached for
+// hub-generations.json.
+//
+// THE FAILURE MODE THIS CLOSES. loadClusters previously returned an EMPTY map
+// on a JSON parse error. An empty registry is not a degraded registry, it is an
+// inverted one: clusterForHive falls through both its lookups and returns nil
+// for EVERY hive, so a truncated write silently disables the hub's writes to
+// the hub-reachable cluster — the one cluster it can reach — while logging a single line and
+// coming up otherwise healthy. A half-written file produced by an interrupted
+// `kubectl cp` (exactly the mechanism that left the .bak sibling) lands
+// squarely in this case.
+//
+// PULL_ONLY IS PRESERVED EXACTLY. Nothing here reinterprets, defaults, or
+// repairs PullOnly. The flag is what gates whether the hub attempts to write to
+// a cluster (KubectlReachable tests it first, unconditionally), so this code
+// round-trips it verbatim and the tests assert routing decisions are identical
+// before and after.
 
 // clustersQuarantineSuffix preserves an unparseable registry for inspection
 // instead of overwriting or discarding it.
@@ -19,7 +51,7 @@ import (
 // because losing an ack merely un-silences an alert — the safe direction. A
 // corrupt REGISTRY must not be discarded and replaced with a synthesized
 // default, because the default names only the hub-reachable cluster and would silently strand
-// every hive on the two push-reported clusters, re-routing their App and host
+// every hive on the two pull-only clusters, re-routing their App and host
 // resolution to the wrong cluster. The bad bytes are left on disk under this
 // suffix so an operator can see what arrived.
 const clustersQuarantineSuffix = ".corrupt"
@@ -93,7 +125,7 @@ const (
 	// THIS IS THE CASE THAT MUST NOT YIELD AN EMPTY MAP, and must not fall back
 	// to the default either. The hub knows a registry was placed here and
 	// cannot tell what it says. Returning empty disables writes to the hub-reachable cluster;
-	// returning the default silently re-routes every push-reported hive. Both are
+	// returning the default silently re-routes every pull-only hive. Both are
 	// widenings of the blast radius of a corrupt file, so the hub refuses.
 	clustersUntrusted
 )
@@ -184,23 +216,32 @@ func defaultClusterRegistry() map[string]ClusterConfig {
 	}
 }
 
-// normalizeClusterEntries applies hub-specific host alias normalization to the
-// admitted entries without changing cluster admission.
-func normalizeClusterEntries(configs map[string]clusterconfig.ClusterConfig, logger *slog.Logger) map[string]ClusterConfig {
+// validateClusterEntries filters a parsed array into the registry map, applying
+// exactly the same three admission rules the original loader applied, in the
+// same order, with the same log lines.
+//
+// The rules are UNCHANGED on purpose. This fix is about what happens when the
+// file cannot be parsed at all, not about which well-formed entries are
+// admitted — tightening admission here would change fleet routing, which is the
+// outcome the brief rules out.
+func validateClusterEntries(configs []ClusterConfig, logger *slog.Logger) map[string]ClusterConfig {
 	clusters := make(map[string]ClusterConfig, len(configs))
-	for id, config := range configs {
-		c := ClusterConfig(config)
-		// host_aliases is validated but NOT an admission rule: a typo there
-		// must not drop the cluster (and strand its hives); the aliases are
-		// dropped instead and the operator told why.
-		aliases, err := normalizeClusterHostAliases(c.HostAliases)
-		if err != nil {
-			logger.Warn("ignoring invalid host_aliases for cluster — hives will NOT get them",
-				"cluster", c.ID, "error", err)
-			aliases = nil
+	for _, c := range configs {
+		if c.ID == "" {
+			logger.Warn("skipping cluster config with empty ID")
+			continue
 		}
-		c.HostAliases = aliases
-		clusters[id] = c
+		if !c.InCluster && c.KubeconfigPath == "" && !c.PullOnly {
+			logger.Warn("skipping remote cluster with no kubeconfig_path",
+				"cluster", c.ID,
+				"remedy", "set kubeconfig_path, or pull_only: true if the hub cannot reach this cluster and its spokes connect outbound over the heartbeat")
+			continue
+		}
+		if c.Domain == "" {
+			logger.Warn("skipping cluster with no domain", "cluster", c.ID)
+			continue
+		}
+		clusters[c.ID] = c
 	}
 	return clusters
 }
@@ -213,38 +254,38 @@ func loadClustersChecked(logger *slog.Logger) (map[string]ClusterConfig, cluster
 	data, outcome := readClustersFile(clustersConfigPath, logger)
 	switch outcome {
 	case clustersAbsent:
-		if hubSelfHosted() {
-			// HIVE_HUB_MODE=self-hosted (#20196): this hub provisions no hives,
-			// so there is no hub-reachable cluster to synthesize. An empty
-			// registry keeps a phantom "OKE (default)" out of Usage, Cluster
-			// Health and Scale Controls.
-			logger.Info("no clusters config found, self-hosted hub: using an empty cluster registry",
-				"path", clustersConfigPath, "mode", hubModeSelfHosted)
-			return map[string]ClusterConfig{}, clustersAbsent
-		}
 		logger.Info("no clusters config found, using default hive-oke cluster", "path", clustersConfigPath)
 		return defaultClusterRegistry(), clustersAbsent
 	case clustersUntrusted:
 		return nil, clustersUntrusted
 	}
 
-	configs, err := clusterconfig.Decode(data, logger)
-	if err != nil {
-		if errors.Is(err, clusterconfig.ErrNoUsableClusters) {
-			logger.Error("cluster registry parsed but yielded no usable cluster — refusing to run on an unknown fleet topology",
-				"path", clustersConfigPath,
-				"remedy", "every entry needs a non-empty id, a domain, and either in_cluster, kubeconfig_path, or pull_only")
-		} else {
-			logger.Error("cluster registry does not parse — refusing to run on an unknown fleet topology",
-				"path", clustersConfigPath,
-				"error", err,
-				"bytes", len(data),
-				"remedy", "restore a valid /data/saas/clusters.json on the hub PVC and restart the hub")
-			quarantineClustersFile(clustersConfigPath, logger)
-		}
+	var configs []ClusterConfig
+	if err := json.Unmarshal(data, &configs); err != nil {
+		// A truncated or hand-mangled file lands here. Do NOT return an empty
+		// map: see clustersUntrusted.
+		logger.Error("cluster registry does not parse — refusing to run on an unknown fleet topology",
+			"path", clustersConfigPath,
+			"error", err,
+			"bytes", len(data),
+			"remedy", "restore a valid /data/saas/clusters.json on the hub PVC and restart the hub")
+		quarantineClustersFile(clustersConfigPath, logger)
 		return nil, clustersUntrusted
 	}
 
-	logger.Info("loaded cluster configs", "count", len(configs))
-	return normalizeClusterEntries(configs, logger), clustersLoaded
+	clusters := validateClusterEntries(configs, logger)
+	if len(clusters) == 0 {
+		// The file exists and parsed, but nothing in it is usable. Same
+		// reasoning as a parse failure: the operator placed a registry here and
+		// the hub cannot act on it. An empty registry would nil out
+		// clusterForHive for every hive.
+		logger.Error("cluster registry parsed but yielded no usable cluster — refusing to run on an unknown fleet topology",
+			"path", clustersConfigPath,
+			"entries_in_file", len(configs),
+			"remedy", "every entry needs a non-empty id, a domain, and either in_cluster, kubeconfig_path, or pull_only")
+		return nil, clustersUntrusted
+	}
+
+	logger.Info("loaded cluster configs", "count", len(clusters))
+	return clusters, clustersLoaded
 }

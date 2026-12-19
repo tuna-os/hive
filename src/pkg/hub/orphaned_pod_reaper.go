@@ -7,6 +7,114 @@ import (
 	"time"
 )
 
+// Orphaned Terminating-pod reaper (issue #5328).
+//
+// THE CONDITION. A hosted spoke pod acquires a deletionTimestamp and then never
+// goes away. A live sweep of one cluster found 27 such pods across 15 hive
+// namespaces, the oldest stuck for three weeks; a sixteenth namespace held 5
+// more, for 32 cleared by hand. Every one carried the SAME signature:
+//
+//   - deletionTimestamp set — the API server recorded the delete;
+//   - finalizers: [] — nothing was legitimately holding the object;
+//   - status.phase != "Running" — the pod was not serving;
+//   - the namespace still had exactly 1 healthy Running pod, so the live spoke
+//     was unaffected in every case.
+//
+// The ORIGINAL reading of that signature was "a node disappeared without
+// draining": the API server records the deletion and waits for the kubelet to
+// confirm it, the kubelet is gone, so confirmation never arrives, and with no
+// finalizer and no owning controller the object persists forever. That reading
+// was inferred from absent spec fields rather than measured, and MEASUREMENT
+// HAS SINCE DISPROVEN IT. Recorded here because the wrong cause is the kind of
+// thing that gets re-derived from the same signature by the next reader:
+//
+//   - No node was lost in the orphan window. Every node on the affected
+//     cluster has been continuously Running with no Machine ever deleted, and
+//     the newest node predates the oldest orphan by weeks. There is no
+//     autoscaler and no spot/preemptible capacity in play.
+//   - Orphan onsets arrive in tight BATCHES — several within the same second,
+//     repeatedly, across ten separate days. Node loss would tie a batch to one
+//     node; these batches span namespaces spread over many nodes.
+//   - The largest batches land inside the hive AUTO-UPGRADE window (see
+//     autoUpgradeDailyHour in upgrade_schedule.go), and per-namespace
+//     ReplicaSet history shows one new ReplicaSet per namespace per day at
+//     that same moment.
+//
+// The actual mechanism is ORDINARY ROLLING REDEPLOY, not node loss. The daily
+// auto-upgrade re-applies each hosted spoke Deployment; the RollingUpdate
+// replaces the pod; and occasionally the outgoing pod's delete is never
+// confirmed, leaving exactly this signature. That is why the orphans recur on
+// a healthy, static cluster, and why they concentrate in the namespaces that
+// get redeployed most often.
+//
+// WHY A REAPER REMAINS THE RIGHT FIX. The trigger is a routine, deliberate,
+// recurring operation that the fleet depends on — not an infrastructure fault
+// to be engineered away. Slowing or suppressing redeploys to avoid a rare
+// unconfirmed delete would trade a cosmetic accounting problem for a real loss
+// of upgrade cadence. What makes the accumulation expensive is not any single
+// orphan but that NOTHING sweeps them: the condition is self-perpetuating, so
+// the count only ever grows between manual interventions, and it grew for
+// three weeks with no alert. A sweep is the proportionate response, and it
+// stays correct regardless of which delete goes unconfirmed or why.
+//
+// IMPACT. Orphans hold their scheduler slot until forcibly removed, and
+// anything counting pods per namespace sees phantom replicas — a namespace
+// showing 4 pods when 1 is live misreports fleet capacity and makes "is this
+// spoke healthy" unanswerable from the dashboard.
+//
+// THE PREDICATE IS DELIBERATELY NARROW AND MUST NOT BE LOOSENED. See
+// podIsOrphanedTerminating for the rule and the reasoning behind each clause.
+// It is the exact predicate used for the manual remediation, verified against
+// all 32 pods with zero collateral damage.
+//
+// WHY THE HUB CAN DO THIS WITHOUT NEW CREDENTIALS — AND THE ONE RBAC CAVEAT.
+//
+// This lane adds NO new credential, kubeconfig or client of any kind. It rides
+// the existing kubectlForCluster path, which for a remote spoke cluster
+// authenticates with the per-cluster kubeconfig the hub ALREADY holds — the
+// same credential provisioning uses to issue strictly BROADER destructive
+// operations against these clusters today: cleanupHiveResources runs
+// `kubectl delete namespace` and `kubectl delete pv` (saas_provision.go ~2429,
+// ~2441). Deleting one already-deleted pod inside one hive-hosted namespace is
+// a strict NARROWING of blast radius relative to that.
+//
+// This is consistent with pullonly_upgrade.go's push-path retirement note,
+// which retires the UPGRADE push path specifically and states plainly that the
+// hub's kubeconfigs are NOT yet droppable, because provisioning (namespace,
+// Deployment and RBAC creation on spoke clusters) is inherently a hub-side
+// write. The reaper is that same class of hub-side write and rides that same
+// existing grant. It does not extend the ordering constraint recorded there: if
+// those kubeconfigs are ever dropped or downgraded to read-only, this sweep
+// degrades exactly like the provisioning path and must move spoke-side with it.
+//
+// THE CAVEAT, STATED PLAINLY BECAUSE IT IS THE DRIFT CLASS THAT NOTE WARNS
+// ABOUT. No manifest in this repo grants `pods` at all for the hub — the only
+// in-repo pods rules belong to the separate hive-hub-backup ServiceAccount
+// (deploy/k8s/backup-cronjob.yaml: pods get,list and pods/exec create, with NO
+// delete). The hub nonetheless already runs `kubectl get pods
+// --all-namespaces` (saas.go ~2627) successfully in production, so pod READ is
+// present out-of-band on the live clusters. Pod DELETE is the same story: it
+// comes from the kubeconfig's identity, not from anything this repo asserts.
+//
+// The consequence is bounded and non-silent BY CONSTRUCTION. If the credential
+// lacks delete, `kubectl delete pod` fails, the failure is counted in
+// deleteFailures and logged at Warn per pod, and the sweep retries next
+// interval. It cannot fail closed-and-quiet, which is the specific failure mode
+// the pullonly note calls worse than failing loudly. What this lane does NOT do
+// is paper over that by minting a new grant: adding a cluster-wide pods-delete
+// ClusterRole to close a gap the hub already operates through would broaden the
+// blast radius on every cluster to fix a reporting problem on one.
+//
+// SCOPE OF THE VERBS USED: `get pods -n <hive-hosted-ns>` and
+// `delete pod <name> -n <hive-hosted-ns>`. Both are namespace-scoped. Nothing
+// here lists or deletes cluster-wide.
+//
+// PULL-ONLY CLUSTERS ARE SKIPPED, NOT FAILED. A cluster the hub cannot reach
+// with kubectl is left alone via KubectlReachable, the same guard every other
+// hub-side kubectl caller uses. Its orphans are not reaped from here; that is a
+// known and accepted gap, and the sweep counters make it visible rather than
+// silent.
+
 const (
 	// orphanedPodReapInterval throttles the sweep. Orphan production is a rare
 	// cluster-level event, not a hot path — the measured accumulation was ~32
@@ -231,7 +339,7 @@ func (s *HubServer) reapOrphanedPods() {
 		if cluster == nil {
 			continue
 		}
-		// A push-reported cluster is reached only by answering its outbound
+		// A pull-only cluster is reached only by answering its outbound
 		// heartbeat; the hub has no kubectl path into it. Skip rather than
 		// burn a timeout, and count it so the gap is visible.
 		if !cluster.KubectlReachable() {

@@ -45,7 +45,7 @@ resolved and anchor-checked exactly as in src/docs/ mode. Outbound references
 from the wiki must use absolute https://github.com/hivecommons/hive/blob/v4/
 URLs, which work identically in the repo view and the deployed vault (#5308).
 
-Usage: src/scripts/check-docs-links.py [docs-dir] [--vault-root] [--no-recurse]
+Usage: src/scripts/check-docs-links.py [docs-dir] [--vault-root]
        (default docs-dir: src/docs)
 Exit 0 with a per-file summary; exit 1 and print every broken link if any.
 """
@@ -61,9 +61,6 @@ REF_DEF_RE = re.compile(r"^\s*\[[^\]]+\]:\s*<?([^\s>]+)>?", re.MULTILINE)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$", re.MULTILINE)
 HTML_ANCHOR_RE = re.compile(r'<a\s+(?:name|id)=["\']([^"\']+)["\']', re.IGNORECASE)
 FENCE_RE = re.compile(r"^```.*$|^~~~.*$", re.MULTILINE)
-# A run of N backticks opens a code span closed by an identical run
-# (CommonMark), so a lone "`" inside a ``double`` span does not end it.
-INLINE_CODE_RE = re.compile(r"(`+)(?!`)(?:(?!\1)[^\n])+?\1(?!`)")
 
 
 def strip_code_fences(text: str) -> str:
@@ -78,13 +75,6 @@ def strip_code_fences(text: str) -> str:
         if not in_fence:
             out.append(line)
     return "".join(out)
-
-
-def strip_inline_code(text: str) -> str:
-    """Drop inline code spans so a literal `[text](url)` shown as an example
-    (changelog entries quoting a PR-body template, docs quoting Markdown
-    syntax) is not mistaken for a real link."""
-    return INLINE_CODE_RE.sub("", text)
 
 
 def slugify(heading: str) -> str:
@@ -103,12 +93,7 @@ def slugify(heading: str) -> str:
     h = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", h)
     h = h.lower()
     h = re.sub(r"[^\w\s-]", "", h)
-    # GitHub trims only the ends of the *original* heading, not the residue
-    # after punctuation removal: an emoji-leading "### 🔒 Where agents run"
-    # slugs to "#-where-agents-run" (leading hyphen kept) because the space
-    # after the emoji survives. Stripping here would bless a "#where-agents-run"
-    # link that scrolls nowhere on GitHub (#7830).
-    h = h.rstrip().replace(" ", "-")
+    h = h.strip().replace(" ", "-")
     return h
 
 
@@ -136,7 +121,7 @@ def is_external(target: str) -> bool:
 
 
 def extract_links(text: str) -> list[str]:
-    body = strip_inline_code(strip_code_fences(text))
+    body = strip_code_fences(text)
     links = LINK_RE.findall(body) + REF_DEF_RE.findall(body)
     return links
 
@@ -218,12 +203,11 @@ def check_file(
 def main() -> int:
     args = sys.argv[1:]
     vault_mode = "--vault-root" in args
-    no_recurse = "--no-recurse" in args
     positional = [a for a in args if not a.startswith("--")]
-    unknown = [a for a in args if a.startswith("--") and a not in ("--vault-root", "--no-recurse")]
+    unknown = [a for a in args if a.startswith("--") and a != "--vault-root"]
     if unknown or len(positional) > 1:
         print(
-            "usage: check-docs-links.py [docs-dir] [--vault-root] [--no-recurse]",
+            "usage: check-docs-links.py [docs-dir] [--vault-root]",
             file=sys.stderr,
         )
         return 2
@@ -238,11 +222,7 @@ def main() -> int:
     # /data/wiki/ with nothing above it, so it doubles as the containment
     # boundary that models the deployed layout.
     vault_root = docs_dir.resolve() if vault_mode else None
-    # --no-recurse checks only the directory's own *.md files: the repo root's
-    # CONTRIBUTING/README/ROADMAP/UPGRADE are otherwise on no step (#7829), and
-    # recursing from "." would re-walk every tree that already has its own
-    # step plus node_modules/vendor noise.
-    md_files = sorted(docs_dir.glob("*.md") if no_recurse else docs_dir.rglob("*.md"))
+    md_files = sorted(docs_dir.rglob("*.md"))
     if not md_files:
         print(f"no Markdown files found under {docs_dir}")
         return 0

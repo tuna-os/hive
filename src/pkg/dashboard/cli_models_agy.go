@@ -13,6 +13,19 @@ import (
 	"time"
 )
 
+// Live model discovery for Google's Antigravity CLI.
+//
+// `agy models` is the CLI's own account-aware model inventory. It prints one
+// tab-delimited `<id>\t<display name>` record per model, after a progress line.
+// Running the vendor command is preferable to copying a catalog indefinitely:
+// availability is tied to the signed-in Google account and changes between CLI
+// releases. Hive never reads or forwards Antigravity's OAuth material; the
+// subprocess resolves it exactly as an agent does from HOME/.gemini.
+//
+// The main hive image installs agy, but a developer build may not. Missing
+// binary, signed-out state, timeout, malformed output, or an empty inventory
+// all degrade to agyStaticModels with fallback=true through queryCLIModels.
+
 const (
 	agyBackendID          = "agy"
 	agyBinaryName         = "agy"
@@ -22,30 +35,21 @@ const (
 )
 
 // agyStaticModels is the pre-discovery floor used on first dashboard paint and
-// whenever `agy models` cannot run. Snapshot from agy 1.5.30,
+// whenever `agy models` cannot run. Snapshot from agy 1.1.18 on 2026-08-31,
 // preserving the CLI's own order. Keep in sync with AGY_CLI_MODELS in
 // static/index.html.
 var agyStaticModels = []string{
-	"gemini-4-neon-high",
-	"gemini-4-neon-xhigh",
-	"gemini-4-neon-medium",
-	"gemini-4-neon-low",
-	"gemini-4-carbon-medium",
-	"gemini-4-carbon-high",
-	"gemini-4-carbon-low",
-	"gemini-4-hydrogen-high",
-	"gemini-4-hydrogen-xhigh",
-	"gemini-4-hydrogen-medium",
-	"gemini-4-hydrogen-low",
-	"gemini-pro-orchestrator-neon",
-	"gemini-pro-orchestrator",
-	"gemini-pro-orchestrator-argon",
-	"claude-opus-5-5-low",
-	"claude-opus-5-5-medium",
-	"claude-opus-5-5-high",
-	"claude-sonnet-5-5-low",
-	"claude-sonnet-5-5-medium",
-	"claude-sonnet-5-5-high",
+	"gemini-3.7-flash-high",
+	"gemini-3.7-flash-medium",
+	"gemini-3.7-flash-low",
+	"gemini-3.6-flash-high",
+	"gemini-3.6-flash-medium",
+	"gemini-3.6-flash-low",
+	"gemini-3.1-pro-high",
+	"gemini-3.1-pro-low",
+	"claude-sonnet-4-6",
+	"claude-opus-4-6-thinking",
+	"gpt-oss-120b-medium",
 }
 
 // runAgyModelsProbe is a test seam. Production always uses

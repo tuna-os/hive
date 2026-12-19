@@ -133,27 +133,6 @@ fi
 # rather than quietly escalating. The scoped cache is minted and kept fresh by
 # the hive, so this helper only reads it — it never refreshes the shared cache.
 AGENT_TOKEN_FILE="${HIVE_AGENT_TOKEN_CACHE:-}"
-if { [ -z "$AGENT_TOKEN_FILE" ] || [ ! -f "$AGENT_TOKEN_FILE" ] || [ ! -r "$AGENT_TOKEN_FILE" ] || [ ! -s "$AGENT_TOKEN_FILE" ]; } && [ -n "${HIVE_NO_GITHUB_FORGE:-}" ]; then
-  # Every repo is on another forge (#20222): no GitHub token is ever minted,
-  # so there is no token delivery to repair. Every case caught here already
-  # exits 1 below (missing file; an unreadable or empty one at the
-  # `[ -z "$TOKEN" ]` check), so the variable only changes the wording.
-  # This helper is installed for the GitHub hosts only (deploy/entrypoint.sh),
-  # so it runs here for a GitHub remote, never for the hive's own forge: say
-  # that this host gets no credential and point at the relays for the hive's
-  # own repos. Push is named only for a push-capable mode (ISSUES_AND_PRS and
-  # up), as in the kick text.
-  _nogh_push=""
-  case "${AGENT_MODE:-}" in
-    ISSUES_AND_PRS|ISSUES_PRS_MERGE) _nogh_push=" and push with 'hive-push-branch'" ;;
-  esac
-  _nogh_hint="for this hive's own repos use the hive's relays as this kick's prompt describes"
-  if [ "${HIVE_NO_GITHUB_FORGE}" = "forgejo" ]; then
-    _nogh_hint="for this hive's own repos fetch with 'hive-clone --repo <owner/repo> --fetch'${_nogh_push}"
-  fi
-  echo "⛔ git push blocked: this hive has no GitHub repository (forge: ${HIVE_NO_GITHUB_FORGE}), so it holds no credential for ${REQUESTED_HOST:-this host}; ${_nogh_hint}. This is not a token fault: do not report one to the operator." >&2
-  exit 1
-fi
 if [ -z "$AGENT_TOKEN_FILE" ] || [ ! -f "$AGENT_TOKEN_FILE" ]; then
   echo "⛔ git push blocked: per-agent scoped GitHub token not available (${AGENT_TOKEN_FILE:-HIVE_AGENT_TOKEN_CACHE unset})." >&2
   echo "⛔ Refusing to fall back to the shared full-privilege App token — that would defeat per-agent tier scoping (audit H3). Report this to the operator so token delivery is repaired." >&2
@@ -166,42 +145,7 @@ if [ -z "$TOKEN" ]; then
   exit 1
 fi
 
-# Token-access audit events (#6287): see the matching block in gh-wrapper.sh.
-# The durable log is hive-owned 0600 and not writable by this (agent) UID;
-# events are dropped here one file each and ingested by the hive, which
-# attributes each to the uid that owns the file. No environment override on
-# purpose; must match TokenAccessSpoolDir in pkg/github/token_access_audit.go.
-TOKEN_ACCESS_SPOOL="/var/run/hive-metrics/token-access-events"
-emit_token_access_event() {
-  local _evt op agent uid
-  op="$1"
-  agent="$2"
-  uid="$3"
-  shift 3
-  _evt="${TOKEN_ACCESS_SPOOL}/$(date -u +%s%N)-$$-${RANDOM}.json"
-  (
-    umask 027
-    python3 - "$_evt.tmp" "$op" "$agent" "$uid" "$@" <<'PY'
-import datetime
-import json
-import sys
-
-path, op, agent, uid_s, *args = sys.argv[1:]
-event = {
-    "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "agent": agent or "unknown",
-    "uid": int(uid_s),
-    "op": op,
-}
-if op == "git-credential":
-    event["host"] = args[0] if args and args[0] else "unknown"
-else:
-    raise SystemExit(f"unsupported token-access op: {op}")
-with open(path, "w", encoding="utf-8") as f:
-    f.write(json.dumps(event, separators=(",", ":")) + "\n")
-PY
-  ) && mv -f "${_evt}.tmp" "$_evt"
-}
+TOKEN_ACCESS_LOG="/var/run/hive-metrics/token-access.jsonl"
 
 case "${1:-}" in
   get)
@@ -210,11 +154,9 @@ case "${1:-}" in
     if [ -n "$REQUEST_PROTOCOL" ] && [ "$REQUEST_PROTOCOL" != "https" ]; then
       exit 0
     fi
-    # Write-then-rename under a pinned umask (0640 into the setgid spool so
-    # the hive can read it and nobody else can); see gh-wrapper.sh.
-    {
-      emit_token_access_event "git-credential" "${AGENT:-unknown}" "$(id -u)" "${REQUESTED_HOST:-unknown}"
-    } 2>/dev/null || true
+    printf '{"ts":"%s","agent":"%s","uid":%d,"op":"git-credential","host":"%s"}\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${AGENT:-unknown}" "$(id -u)" "${REQUESTED_HOST:-unknown}" \
+      >> "$TOKEN_ACCESS_LOG" 2>/dev/null || true
     # Echo back the SAME host git asked about (github.com, github.ibm.com, or
     # any other configured GitHub Enterprise host) rather than a hardcoded
     # "github.com" — see the file header. entrypoint.sh only registers this

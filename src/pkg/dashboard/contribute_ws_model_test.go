@@ -12,7 +12,6 @@ import (
 
 func TestCheckModelAllowedNoConfig(t *testing.T) {
 	hub := NewContributeWSHub(slog.Default(), nil)
-	t.Cleanup(hub.Close)
 	allowed, models := hub.checkModelAllowed("claude-sonnet")
 	if !allowed {
 		t.Error("should allow when no server config")
@@ -27,7 +26,6 @@ func TestCheckModelAllowedEmptyList(t *testing.T) {
 	srv.deps.Config.Hub.ContributeAllowModels = []string{}
 
 	hub := NewContributeWSHub(slog.Default(), nil)
-	t.Cleanup(hub.Close)
 	hub.server = srv
 
 	allowed, _ := hub.checkModelAllowed("any-model")
@@ -41,7 +39,6 @@ func TestCheckModelAllowedMatchesModel(t *testing.T) {
 	srv.deps.Config.Hub.ContributeAllowModels = []string{"claude-*", "gpt-4o"}
 
 	hub := NewContributeWSHub(slog.Default(), nil)
-	t.Cleanup(hub.Close)
 	hub.server = srv
 
 	allowed, _ := hub.checkModelAllowed("claude-sonnet")
@@ -61,7 +58,6 @@ func TestCheckModelAllowedRejectsUnknown(t *testing.T) {
 	srv.deps.Config.Hub.ContributeRejectUnknownModels = true
 
 	hub := NewContributeWSHub(slog.Default(), nil)
-	t.Cleanup(hub.Close)
 	hub.server = srv
 
 	allowed, acceptedModels := hub.checkModelAllowed("gpt-4o")
@@ -79,7 +75,6 @@ func TestCheckModelAllowedEmptyModelNoReject(t *testing.T) {
 	srv.deps.Config.Hub.ContributeRejectUnknownModels = false
 
 	hub := NewContributeWSHub(slog.Default(), nil)
-	t.Cleanup(hub.Close)
 	hub.server = srv
 
 	allowed, _ := hub.checkModelAllowed("")
@@ -94,7 +89,6 @@ func TestCheckModelAllowedEmptyModelReject(t *testing.T) {
 	srv.deps.Config.Hub.ContributeRejectUnknownModels = true
 
 	hub := NewContributeWSHub(slog.Default(), nil)
-	t.Cleanup(hub.Close)
 	hub.server = srv
 
 	allowed, acceptedModels := hub.checkModelAllowed("")
@@ -112,7 +106,6 @@ func TestCheckModelAllowedNoRejectUnknown(t *testing.T) {
 	srv.deps.Config.Hub.ContributeRejectUnknownModels = false
 
 	hub := NewContributeWSHub(slog.Default(), nil)
-	t.Cleanup(hub.Close)
 	hub.server = srv
 
 	allowed, _ := hub.checkModelAllowed("unknown-model")
@@ -168,42 +161,5 @@ func TestConfigMatchesAny(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("MatchesAny(%q, %v) = %v, want %v", tt.text, tt.patterns, got, tt.want)
 		}
-	}
-}
-
-// Each Model Filter preset in config-hub.js must admit its family whether the
-// relay reports the bare name or a provider-prefixed one (#24108).
-func TestCheckModelAllowed_PresetsAdmitProviderPrefixedNames(t *testing.T) {
-	cases := []struct {
-		preset string
-		bare   string
-	}{
-		{"claude-opus*", "claude-opus-5-5"},
-		{"claude-sonnet*", "claude-sonnet-5-5"},
-		{"gpt-*", "gpt-6.1"},
-		{"gemini*", "gemini-3-pro"},
-		{"deepseek*", "deepseek-v4.1-flash"},
-	}
-	for _, tc := range cases {
-		srv := newMinimalServer(t)
-		srv.deps.Config.Hub.ContributeAllowModels = []string{tc.preset}
-		srv.deps.Config.Hub.ContributeRejectUnknownModels = true
-		hub := NewContributeWSHub(slog.Default(), nil)
-		t.Cleanup(hub.Close)
-		hub.server = srv
-		for _, name := range []string{tc.bare, "provider/" + tc.bare, "opencode-go/" + tc.bare} {
-			if ok, _ := hub.checkModelAllowed(name); !ok {
-				t.Errorf("preset %q rejected %q", tc.preset, name)
-			}
-		}
-	}
-	srv := newMinimalServer(t)
-	srv.deps.Config.Hub.ContributeAllowModels = []string{"claude-opus*"}
-	srv.deps.Config.Hub.ContributeRejectUnknownModels = true
-	hub := NewContributeWSHub(slog.Default(), nil)
-	t.Cleanup(hub.Close)
-	hub.server = srv
-	if ok, _ := hub.checkModelAllowed("anthropic/claude-sonnet-5-5"); ok {
-		t.Error("claude-opus* must not admit a prefixed sonnet model")
 	}
 }

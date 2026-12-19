@@ -3,7 +3,6 @@ package github
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -161,32 +160,14 @@ func TestRequestWatchersStayGatedInMain(t *testing.T) {
 	}
 	src := string(raw)
 
-	// The client is read as a bare local in the historical main() and through
-	// the boot struct (b.ghClient) since #7571 split main() into phases; the
-	// gate is the same condition either way.
-	gate := regexp.MustCompile(`if (b\.)?ghClient != nil && cfg\.GitHub\.HasUsableApp\(\) \{`)
-	gateLoc := gate.FindStringIndex(src)
-	if gateLoc == nil {
+	gate := "if ghClient != nil && cfg.GitHub.HasUsableApp() {"
+	gateIdx := strings.Index(src, gate)
+	if gateIdx < 0 {
 		t.Fatalf("cmd/hive/main.go lost the usable-App gate %q — the request watchers "+
 			"must never start without an App identity to author as", gate)
 	}
-	gateIdx := gateLoc[0]
 
-	// Since #7571 step 2 the phase reaches these through bootAgentsDeps
-	// (deps.prepareRequestDirs / deps.startRequestRelays in main.go, bound to
-	// the real calls in boot_agents_deps.go). Either spelling satisfies the
-	// ordering check; the deps file is then checked for the real calls so
-	// the indirection cannot quietly drop a watcher.
-	firstIndex := func(needles ...string) (int, string) {
-		for _, n := range needles {
-			if i := strings.Index(src, n); i >= 0 {
-				return i, n
-			}
-		}
-		return -1, needles[0]
-	}
-
-	prepIdx, _ := firstIndex("github.PrepareRequestDirs(", "deps.prepareRequestDirs(")
+	prepIdx := strings.Index(src, "github.PrepareRequestDirs(")
 	if prepIdx < 0 {
 		t.Error("cmd/hive/main.go no longer calls github.PrepareRequestDirs — queues " +
 			"stop existing on App-less boots and agent findings are discarded again (#4713)")
@@ -195,11 +176,8 @@ func TestRequestWatchersStayGatedInMain(t *testing.T) {
 			"gate — inside it, queues stop existing on App-less boots (#4713)")
 	}
 
-	for _, calls := range [][]string{
-		{"requestwatch.New(", "deps.startRequestRelays("},
-		{"startRequestWatchers(", "deps.startRequestRelays("},
-	} {
-		idx, call := firstIndex(calls...)
+	for _, call := range []string{"ghClient.StartPRRequestWatcher(", "ghClient.StartIssueRequestWatcher("} {
+		idx := strings.Index(src, call)
 		if idx < 0 {
 			t.Errorf("cmd/hive/main.go no longer starts %s — queued requests would accumulate forever", call)
 			continue
@@ -207,19 +185,6 @@ func TestRequestWatchersStayGatedInMain(t *testing.T) {
 		if idx < gateIdx {
 			t.Errorf("%s appears before the usable-App gate — a watcher started without a "+
 				"usable App could act on GitHub without the bot identity", call)
-		}
-	}
-
-	if strings.Contains(src, "deps.startRequestRelays(") {
-		depsRaw, err := os.ReadFile("../../cmd/hive/boot_agents_deps.go")
-		if err != nil {
-			t.Fatalf("main.go delegates to bootAgentsDeps but boot_agents_deps.go is unreadable: %v", err)
-		}
-		depsSrc := string(depsRaw)
-		for _, call := range []string{"github.PrepareRequestDirs", "requestwatch.New(", ".StartReviewRequestWatcher(", ".StartMergeRequestWatcher("} {
-			if !strings.Contains(depsSrc, call) {
-				t.Errorf("cmd/hive/boot_agents_deps.go no longer binds %s — the deps indirection dropped it", call)
-			}
 		}
 	}
 }

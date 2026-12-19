@@ -5,10 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/crux"
-	"github.com/hivecommons/crux/watchdog"
+	"github.com/hivecommons/hive/pkg/agent"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/governor"
+	"github.com/hivecommons/hive/pkg/watchdog"
 )
 
 // TestAgentPayloadCarriesWatchdogConditions verifies the RFC #4665 condition
@@ -16,24 +16,22 @@ import (
 // (omitempty) for agents the watchdog has not swept.
 func TestAgentPayloadCarriesWatchdogConditions(t *testing.T) {
 	cfg := &config.Config{
-		AgentRuntimeConfig: config.AgentRuntimeConfig{
-			Agents: map[string]config.AgentConfig{
-				"scanner": {Backend: "claude", Enabled: true},
-				"quality": {Backend: "codex", Enabled: true},
-			},
+		Agents: map[string]config.AgentConfig{
+			"scanner": {Backend: "claude", Enabled: true},
+			"quality": {Backend: "codex", Enabled: true},
 		},
 		Governor: config.GovernorConfig{Modes: map[string]config.ModeConfig{}},
 	}
 	transition := time.Date(2026, 8, 23, 11, 0, 0, 0, time.UTC)
-	statuses := map[string]*crux.Process{
+	statuses := map[string]*agent.AgentProcess{
 		"scanner": {
-			State: crux.StateRunning,
+			State: agent.StateRunning,
 			WatchdogConditions: []watchdog.Condition{
 				{Type: watchdog.ConditionReady, Status: watchdog.ConditionFalse, Reason: "shell-prompt", LastTransitionTime: transition},
 				{Type: watchdog.ConditionAuthenticated, Status: watchdog.ConditionTrue, Reason: "ProbeOK", LastTransitionTime: transition},
 			},
 		},
-		"quality": {State: crux.StateRunning},
+		"quality": {State: agent.StateRunning},
 	}
 
 	payload := BuildAgentOnlyStatus(governor.State{Mode: "IDLE"}, statuses, cfg)
@@ -52,7 +50,7 @@ func TestAgentPayloadCarriesWatchdogConditions(t *testing.T) {
 	}
 	// The observed truth (Ready=False) rides BESIDE the state echo, exactly
 	// the RFC's point: state says running, conditions say dead.
-	if scanner.State != string(crux.StateRunning) {
+	if scanner.State != string(agent.StateRunning) {
 		t.Fatalf("state echo = %q", scanner.State)
 	}
 
@@ -74,19 +72,15 @@ func TestAgentPayloadCarriesWatchdogConditions(t *testing.T) {
 // whether a False condition was acted on, and "crash-looping" would read as
 // "paused" even when nothing was paused.
 func TestAgentPayloadCarriesWatchdogMode(t *testing.T) {
-	statuses := map[string]*crux.Process{
-		"scanner": {State: crux.StateRunning},
+	statuses := map[string]*agent.AgentProcess{
+		"scanner": {State: agent.StateRunning},
 	}
 	newCfg := func(mode string) *config.Config {
 		return &config.Config{
-			AgentRuntimeConfig: config.AgentRuntimeConfig{
-				Agents: map[string]config.AgentConfig{"scanner": {Backend: "claude", Enabled: true}},
-			},
+			Agents: map[string]config.AgentConfig{"scanner": {Backend: "claude", Enabled: true}},
 			Governor: config.GovernorConfig{
-				Modes: map[string]config.ModeConfig{},
-				AgentRuntimeGovernorConfig: config.AgentRuntimeGovernorConfig{
-					Watchdog: config.WatchdogConfig{Mode: mode},
-				},
+				Modes:    map[string]config.ModeConfig{},
+				Watchdog: config.WatchdogConfig{Mode: mode},
 			},
 		}
 	}

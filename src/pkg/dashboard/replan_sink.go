@@ -1,8 +1,6 @@
 package dashboard
 
-import (
-	"github.com/hivecommons/hive/pkg/notify"
-)
+import "github.com/hivecommons/hive/pkg/notify"
 
 // ReplanSink adapts the dashboard Server (+ notifier) to planning.Sink, so the
 // Phase 3 stall-replan lane records audit entries, raises system alerts, and
@@ -26,12 +24,6 @@ func (r *ReplanSink) Audit(actor, action, detail, agent string) {
 // Alert raises (or updates) a dashboard system alert.
 func (r *ReplanSink) Alert(id, severity, message string) {
 	r.srv.AddSystemAlert(id, severity, message)
-}
-
-// ClearAlertsExcept clears stale plan-stall alerts that were not reasserted in
-// the current replan pass.
-func (r *ReplanSink) ClearAlertsExcept(prefix string, keep map[string]struct{}) {
-	r.srv.ClearSystemAlertsExcept(prefix, keep)
 }
 
 // Notify sends a high-priority notification when a notifier is configured.

@@ -2,31 +2,59 @@ package hub
 
 import (
 	"fmt"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/hivecommons/crux"
+	"github.com/hivecommons/hive/pkg/agent"
 	"github.com/hivecommons/hive/pkg/config"
-	"github.com/hivecommons/hive/pkg/hub/spoke"
 	"github.com/hivecommons/hive/pkg/inferencehealth"
 )
 
 const (
-	EnvAgentRestartProblemThreshold     = spoke.EnvAgentRestartProblemThreshold
-	DefaultAgentRestartProblemThreshold = spoke.DefaultAgentRestartProblemThreshold
+	EnvAgentRestartProblemThreshold     = "HIVE_HUB_AGENT_RESTART_PROBLEM_THRESHOLD"
+	DefaultAgentRestartProblemThreshold = 5
 )
 
-// AgentRestartProblemThreshold is the restart-storm bar: an agent that has
-// restarted at least this many times in the rolling 24h window is a problem,
-// not a quiet agent. The definition lives in pkg/hub/spoke so the spoke's own
-// status builder (pkg/dashboard) can escalate a crash-looping agent with the
-// SAME threshold the hub's fleet verdict applies — otherwise the local card
-// and the fleet view could disagree about the same agent (#6237) — without
-// crossing the spoke/hub import boundary.
-func AgentRestartProblemThreshold() int {
-	return spoke.AgentRestartProblemThreshold()
+func agentRestartProblemThreshold() int {
+	if raw := strings.TrimSpace(os.Getenv(EnvAgentRestartProblemThreshold)); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return DefaultAgentRestartProblemThreshold
 }
+
+// Fleet-divergence derivation.
+//
+// This file turns the raw per-agent signals a spoke reports (state, needsLogin,
+// sessionMissing, expectedActive, canOpen*/canMerge, plus the hive-level
+// blockers on the registry row) into the three-way picture the fleet view
+// exists to show:
+//
+//	EXPECTED  — the governor's current mode schedules this agent to run now.
+//	ACTUAL    — the agent's pane is truly alive and working.
+//	ABLE      — the agent can open issues, open PRs, and merge PRs.
+//
+// and makes the DELTAS between them loud:
+//
+//	STUCK     — expected active, but not actually running/working.
+//	IMPOTENT  — actually running, but not able to do its mission.
+//	quiet     — paused or expected-off; never a fault (provenance shown, not an
+//	            alarm).
+//
+// Everything here is DERIVED from signals already on the row; nothing is a new
+// wire field beyond the six raw booleans/strings. The run-state machine is
+// NOT re-implemented — it reuses classifyInactiveAgent (agent_inactivity.go) so
+// the fleet view and the agents-inactive alert can never disagree about whether
+// an agent is stuck.
+//
+// Backward compatibility is load-bearing: a spoke too old to report the new
+// fields sends them all zero-valued. ExpectedActive=false and the capability
+// bools=false must therefore read as UNKNOWN — never as "expected off" or
+// "cannot work" — so STUCK and IMPOTENT never fire on a legacy spoke.
 
 // agentRunState is the ACTUAL-leg verdict for one agent.
 type agentRunState int
@@ -415,7 +443,7 @@ func deriveAgentVerdict(a AgentSummary, blockers hiveBlockers, queuedWork int, n
 }
 
 func agentRestartStorm(a AgentSummary) bool {
-	return a.Restarts.Last24h >= AgentRestartProblemThreshold()
+	return a.Restarts.Last24h >= agentRestartProblemThreshold()
 }
 
 func agentRestartProblemReason(a AgentSummary) string {
@@ -507,12 +535,6 @@ type agentFleetRollup struct {
 	// name the single actionable cause ("re-login needed") instead of the
 	// generic "N agent(s) blocked".
 	LoginStuck int `json:"loginStuck,omitempty"`
-	// LoginRevoked is how many agents the spoke reports with
-	// BackendAuthRevoked: the provider rejected the stored credential on a
-	// live check (#18732). Counted independently of Problems and of the
-	// login grace, because it is provider-verified rather than inferred from
-	// pane text, and the fix is one specific action (operator sign-in).
-	LoginRevoked int `json:"loginRevoked,omitempty"`
 	// IdleWithWork is how many of the Problems are running agents sitting idle
 	// past the threshold while the hive has queued work. Named separately so
 	// the verdict can say "idle with work queued" — the remedy (kick/schedule)
@@ -576,20 +598,6 @@ type AgentVerdictJSON struct {
 	Unknown        bool   `json:"unknown,omitempty"`
 	BlockedReason  string `json:"blockedReason,omitempty"`
 	RestartProblem string `json:"restartProblem,omitempty"`
-	// Restarts carries the spoke's 24h restart ledger so the dashboard badge
-	// can show the real count; without it the badge rendered "×0/24h" next to
-	// a RestartProblem that said ×23 (#12466).
-	Restarts *AgentRestartTelemetry `json:"restarts,omitempty"`
-}
-
-// agentRestartsForVerdict exposes the restart ledger only when it says
-// something, keeping legacy spokes' rows free of an all-zero object.
-func agentRestartsForVerdict(a AgentSummary) *AgentRestartTelemetry {
-	if a.Restarts == (AgentRestartTelemetry{}) {
-		return nil
-	}
-	r := a.Restarts
-	return &r
 }
 
 // buildAgentVerdicts derives the per-agent verdict rows for one hive, skipping
@@ -634,7 +642,6 @@ func buildAgentVerdicts(agents []AgentSummary, blockers hiveBlockers, queuedWork
 			Unknown:              v.CapabilityTier == tierGray,
 			BlockedReason:        v.BlockedReason,
 			RestartProblem:       agentRestartProblemReason(a),
-			Restarts:             agentRestartsForVerdict(a),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -678,7 +685,7 @@ func computeAgentRosterMismatch(level int, agents []AgentSummary) *agentRosterMi
 		if name == "" {
 			continue
 		}
-		if !crux.AgentAvailableAtACMMLevel(name, level) {
+		if !agent.AgentAvailableAtACMMLevel(name, level) {
 			continue
 		}
 		actual[name] = struct{}{}
@@ -734,9 +741,6 @@ func rollupAgents(agents []AgentSummary, blockers hiveBlockers, queuedWork int, 
 		v := deriveAgentVerdict(a, blockers, queuedWork, now)
 		if v.CapabilityTier != tierGray {
 			r.Known++
-		}
-		if a.BackendAuthStatus == crux.BackendAuthRevoked {
-			r.LoginRevoked++
 		}
 		if a.ExpectedActive {
 			r.Expected++

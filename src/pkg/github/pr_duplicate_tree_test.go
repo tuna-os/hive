@@ -33,10 +33,8 @@ type dupTreeServer struct {
 	labels      int
 	listedBases []string
 	// failRef, failList and failCommit make the corresponding endpoint 500, so
-	// the retryable fail-closed behaviour can be exercised one dependency at a
-	// time.
+	// the fail-open behaviour can be exercised one dependency at a time.
 	failRef, failList, failCommit bool
-	failCommits                   map[string]bool
 }
 
 type dupTreePR struct {
@@ -72,11 +70,11 @@ func (d *dupTreeServer) start(t *testing.T) *httptest.Server {
 			d.mu.Lock()
 			d.commitCalls++
 			d.mu.Unlock()
-			sha := path[strings.Index(path, "/git/commits/")+len("/git/commits/"):]
-			if d.failCommit || d.failCommits[sha] {
+			if d.failCommit {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
+			sha := path[strings.Index(path, "/git/commits/")+len("/git/commits/"):]
 			tree, ok := d.trees[sha]
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
@@ -282,13 +280,8 @@ func TestCreatePR_DuplicateTreeOnlyComparesTheSameBase(t *testing.T) {
 	d.mu.Lock()
 	bases := append([]string(nil), d.listedBases...)
 	d.mu.Unlock()
-	if len(bases) == 0 {
-		t.Fatal("guard never listed open PRs")
-	}
-	for _, b := range bases {
-		if b != "main" {
-			t.Errorf("guard listed bases %v, want only main — an unscoped scan would compare unrelated diffs", bases)
-		}
+	if len(bases) != 1 || bases[0] != "main" {
+		t.Errorf("guard listed bases %v, want exactly [main] — an unscoped scan would compare unrelated diffs", bases)
 	}
 }
 
@@ -320,18 +313,19 @@ func TestCreatePR_DuplicateTreeMatchesIdenticalHeadSHA(t *testing.T) {
 	}
 }
 
-// Retryable failures in duplicate-prevention lookups must keep the request
-// queued rather than opening blind and risking a duplicate PR.
-func TestCreatePR_DuplicateTreeRetryableFailuresFailClosed(t *testing.T) {
+// TestCreatePR_DuplicateTreeFailsOpen is the property that keeps this guard from
+// becoming a new way to LOSE work. Every dependency it reads is auxiliary: if
+// any of them fails, the PR must still be opened. A guard that blocked
+// publication on a failed read would be a worse bug than the duplicate it
+// prevents.
+func TestCreatePR_DuplicateTreeFailsOpen(t *testing.T) {
 	// Each case makes one dependency fail while leaving a real duplicate in
 	// place, so a guard that somehow still fired would be visible as created=0.
 	cases := map[string]func(d *dupTreeServer){
 		"ref lookup fails":    func(d *dupTreeServer) { d.failRef = true },
 		"open-PR list fails":  func(d *dupTreeServer) { d.failList = true },
 		"commit lookup fails": func(d *dupTreeServer) { d.failCommit = true },
-		"candidate commit lookup fails": func(d *dupTreeServer) {
-			d.failCommits = map[string]bool{"beef2222": true}
-		},
+		"head branch missing": func(d *dupTreeServer) { d.branches = map[string]string{} },
 	}
 	for name, breakIt := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -346,37 +340,17 @@ func TestCreatePR_DuplicateTreeRetryableFailuresFailClosed(t *testing.T) {
 			srv := d.start(t)
 			c := NewClientForTest(srv.URL, "o", nil, prTestLogger())
 
-			_, err := c.CreatePR(context.Background(), "o/r", "dup", "main", "dup", "body")
-			if err == nil || !isRetryableGitHubError(err) {
-				t.Fatalf("CreatePR must fail closed with retryable error, got %v", err)
+			res, err := c.CreatePR(context.Background(), "o/r", "dup", "main", "dup", "body")
+			if err != nil {
+				t.Fatalf("CreatePR returned an error instead of opening the PR: %v", err)
 			}
-			if created, _ := d.counts(); created != 0 {
-				t.Fatalf("opened %d PRs, want 0 after retryable dedupe failure", created)
+			if created, _ := d.counts(); created != 1 {
+				t.Fatalf("opened %d PRs, want 1 — a failed auxiliary read must never withhold the PR", created)
+			}
+			if res.DuplicateTree {
+				t.Error("DuplicateTree = true after a failed lookup; the guard must not claim a finding it could not make")
 			}
 		})
-	}
-}
-
-func TestCreatePR_DuplicateTreeTerminalMissingHeadStillCreates(t *testing.T) {
-	d := &dupTreeServer{
-		branches: map[string]string{},
-		trees:    map[string]string{"cafe1111": "eb0b85ab", "beef2222": "eb0b85ab"},
-		openPRs: map[string][]dupTreePR{
-			"main": {{Number: 212, HeadRef: "other", HeadSHA: "beef2222"}},
-		},
-	}
-	srv := d.start(t)
-	c := NewClientForTest(srv.URL, "o", nil, prTestLogger())
-
-	res, err := c.CreatePR(context.Background(), "o/r", "dup", "main", "dup", "body")
-	if err != nil {
-		t.Fatalf("CreatePR returned an error instead of opening the PR after terminal lookup failure: %v", err)
-	}
-	if created, _ := d.counts(); created != 1 {
-		t.Fatalf("opened %d PRs, want 1", created)
-	}
-	if res.DuplicateTree {
-		t.Error("DuplicateTree = true after a failed lookup; the guard must not claim a finding it could not make")
 	}
 }
 
@@ -406,10 +380,6 @@ func TestCommitTreeSHA_CachesImmutableMapping(t *testing.T) {
 // sits past the cap on purpose: the guard is allowed to miss it, but it must
 // stop looking rather than fan out over an unbounded number of open PRs.
 func TestFindOpenPRWithIdenticalTree_CapsCandidates(t *testing.T) {
-	// ~60 serial requests: a caution window left by another test would pace
-	// each one ~2-3s apart and stall the package past its timeout (#15700).
-	ResetRateLimitPacingForTest()
-	t.Cleanup(ResetRateLimitPacingForTest)
 	d := &dupTreeServer{
 		branches: map[string]string{"dup": "cafe1111"},
 		trees:    map[string]string{"cafe1111": "eb0b85ab"},
@@ -476,7 +446,7 @@ func TestPRRequestWatcher_DuplicateTreeDoesNotLabelTheOtherPR(t *testing.T) {
 	}
 	srv := d.start(t)
 	c := testClient(t, srv.URL)
-	c.prHoldLabel = func(agent, repo string) bool { return true }
+	c.prHoldLabel = func(agent string) bool { return true }
 
 	dir := t.TempDir()
 	prRequestDirForTest = dir
@@ -532,7 +502,7 @@ func TestPRRequestWatcher_DuplicateTreeIsNotSelfAuthorizationJudged(t *testing.T
 	srv := d.start(t)
 	c := testClient(t, srv.URL)
 	c.SetAppBotLogin("kubestellar-hive[bot]")
-	c.prHoldLabel = func(agent, repo string) bool { return false }
+	c.prHoldLabel = func(agent string) bool { return false }
 
 	dir := t.TempDir()
 	prRequestDirForTest = dir
@@ -582,7 +552,7 @@ func TestPRRequestWatcher_ReportsDuplicateTreeAndConsumesRequest(t *testing.T) {
 	t.Cleanup(func() { prRequestDirForTest = "" })
 
 	reqPath, err := WritePRRequest(dir, PRRequest{
-		Repo: "o/r", Head: "copy-forward", Base: "main", Title: "copy forward", Body: "copies the change forward", Agent: "scanner",
+		Repo: "o/r", Head: "copy-forward", Base: "main", Title: "copy forward", Agent: "scanner",
 	})
 	if err != nil {
 		t.Fatalf("WritePRRequest: %v", err)

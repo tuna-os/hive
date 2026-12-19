@@ -9,6 +9,24 @@ import (
 	"time"
 )
 
+// ── Why this file exists ────────────────────────────────────────────────────
+//
+// A classic PAT with too few scopes does not fail at boot. It fails much later
+// and far from the cause: the scanner reports "no actionable work" because a
+// search 403'd, or an agent's PR creation dies inside gh-wrapper with a generic
+// "403 Resource not accessible". Nothing in that chain names the missing scope,
+// so an operator has to reverse-engineer which capability was denied from a
+// symptom that looks like an empty backlog.
+//
+// GitHub hands us the answer for free. Every authenticated REST response
+// carries X-OAuth-Scopes (the scopes the token was granted) and
+// X-Accepted-OAuth-Scopes (what the endpoint wanted). One cheap authenticated
+// call at boot turns a silent, delayed, mis-attributed failure into a specific
+// startup line naming the scope AND the capability it costs.
+//
+// This check is a DIAGNOSTIC and must never become a failure mode of its own:
+// it fails soft in every direction (see CheckTokenScopes).
+
 const (
 	// scopeCheckTimeout bounds the single boot-time probe. Startup must not be
 	// held hostage by a slow or blackholed api.github.com — under forced proxy
@@ -101,7 +119,7 @@ type scopeRequirement struct {
 // ACMM level boundaries at which new GitHub capabilities switch on. These
 // mirror the level packs in pkg/config/packs/: L1 Inception, L2 Advisory
 // (read + comment), L3 Quality-Gated, L4 Security-Aware (issue filing),
-// L5 Semi-Autonomous (PR creation), L6 Autonomous (auto-merge).
+// L5 Semi-Autonomous (PR creation), L6 Fully Autonomous (auto-merge).
 const (
 	// acmmLevelAdvisory (L2) is where agents first read repositories and post
 	// advisory comments — the lowest level that touches GitHub at all.
@@ -121,9 +139,9 @@ const (
 	// default here — L1 requires no scopes, so it would suppress everything.
 	ACMMLevelUnset = -1
 
-	// acmmLevelAutonomous (L6) is the ceiling, and what ACMMLevelUnset
+	// acmmLevelFullyAutonomous (L6) is the ceiling, and what ACMMLevelUnset
 	// resolves to.
-	acmmLevelAutonomous = 6
+	acmmLevelFullyAutonomous = 6
 )
 
 // scopeRequirements maps the GitHub REST surface this hive actually calls to
@@ -204,7 +222,7 @@ var scopeRequirements = []scopeRequirement{
 // capability is reported first.
 func requiredScopesForLevel(level int) []scopeRequirement {
 	if level == ACMMLevelUnset {
-		level = acmmLevelAutonomous
+		level = acmmLevelFullyAutonomous
 	}
 	var out []scopeRequirement
 	seen := make(map[string]bool)

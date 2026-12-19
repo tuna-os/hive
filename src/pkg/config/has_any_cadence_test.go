@@ -10,13 +10,11 @@ import "testing"
 
 func TestHasAnyCadence(t *testing.T) {
 	c := &Config{
-		AgentRuntimeConfig: AgentRuntimeConfig{
-			Agents: map[string]AgentConfig{
-				"scanner":   {},
-				"quality":   {},
-				"scanner-2": {ReplicaOf: "scanner"},
-				"lonely":    {},
-			},
+		Agents: map[string]AgentConfig{
+			"scanner":   {},
+			"quality":   {},
+			"scanner-2": {ReplicaOf: "scanner"},
+			"lonely":    {},
 		},
 		Governor: GovernorConfig{Modes: map[string]ModeConfig{
 			"idle":  {Cadences: map[string]Cadence{"scanner": "15m"}},

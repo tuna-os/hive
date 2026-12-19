@@ -85,7 +85,7 @@ func TestInlineAccessAvatarEscaping(t *testing.T) {
 		{"anchor title uses escAttr", `'title="' + escAttr(title) + '" aria-label="' + escAttr(label || uname) + '" '`},
 		// The inline face still carries the role in its tooltip, now built by the
 		// shared accessAvatarTitle helper (username — role, plus contact metadata).
-		{"inline face labels username and role via title helper", `accessFace(a, INLINE_ACCESS_AVATAR_PX, accessAvatarTitle(a), extraStyle)`},
+		{"inline face labels username and role via title helper", `? linkedAvatar(uname, INLINE_ACCESS_AVATAR_PX, accessAvatarTitle(a), extraStyle)`},
 		{"access title helper carries username and role", `var lines = [uname + (role ? ' — ' + role : '')];`},
 		{"overflow chip title uses escAttr", `'<span title="' + escAttr(hiddenNames.join(', ')) + '" '`},
 		{"aria-label uses escAttr", `'<span class="hive-access-faces" aria-label="' + escAttr(label) + '" '`},
@@ -192,8 +192,8 @@ func TestHoverPanelReusesSharedRoleColor(t *testing.T) {
 // first and follow it here.
 func TestHiveTableColumnCountUnchanged(t *testing.T) {
 	for _, snippet := range []string{
-		"var TOTAL_COLUMNS = 14;",
-		"var TOTAL_COLUMNS_HEADER = 14;",
+		"var TOTAL_COLUMNS = 13;",
+		"var TOTAL_COLUMNS_HEADER = 13;",
 	} {
 		if !strings.Contains(dashboardHTML, snippet) {
 			t.Errorf("dashboardHTML is missing %q — did the hive table gain or lose a column?", snippet)

@@ -32,12 +32,6 @@ func redirectContributeWSDisk(t *testing.T, dir string) {
 	t.Helper()
 	oldActivity, oldCompleted, oldFailed, oldNoPR := activityFilePath, completedTasksFile, failedTasksFile, noPRStreaksFile
 	oldLeases := taskLeasesFile
-	// On a live hive host /data exists, so newAuditLog both LOADS the real
-	// /data/audit.jsonl into the ring (breaking every "no audit entries"
-	// assertion) and WRITES test fixture entries into the production audit
-	// log. Redirect it with the rest of the /data state (#8545).
-	oldAuditLogPath := auditLogPath
-	oldTurnEnvelopeDir := turnEnvelopeDirPath
 	oldAsyncActivitySave := asyncActivitySave
 	oldActivityPersistenceEnabled := activityPersistenceEnabled
 	activityFilePath = filepath.Join(dir, "activity.json")
@@ -45,15 +39,11 @@ func redirectContributeWSDisk(t *testing.T, dir string) {
 	failedTasksFile = filepath.Join(dir, "failed-tasks.json")
 	noPRStreaksFile = filepath.Join(dir, "no-pr-streaks.json")
 	taskLeasesFile = filepath.Join(dir, "task-leases.json")
-	auditLogPath = filepath.Join(dir, "audit.jsonl")
-	turnEnvelopeDirPath = filepath.Join(dir, "turn-envelopes")
 	asyncActivitySave = false
 	activityPersistenceEnabled = false
 	t.Cleanup(func() {
 		activityFilePath, completedTasksFile, failedTasksFile, noPRStreaksFile = oldActivity, oldCompleted, oldFailed, oldNoPR
 		taskLeasesFile = oldLeases
-		auditLogPath = oldAuditLogPath
-		turnEnvelopeDirPath = oldTurnEnvelopeDir
 		asyncActivitySave = oldAsyncActivitySave
 		activityPersistenceEnabled = oldActivityPersistenceEnabled
 	})
@@ -294,12 +284,12 @@ func TestContributeLandingHasOpsTab(t *testing.T) {
 	}
 
 	// The split must place the admin CONTROLS block under Management and the
-	// monitoring panels (contributor agents list / my work / pipeline) under Operations.
+	// monitoring panels (clankers list / my work / pipeline) under Operations.
 	// Verify ordering: ops-admin appears inside tab-manage, before tab-ops opens.
 	iManage := strings.Index(body, `id="tab-manage"`)
 	iAdmin := strings.Index(body, `id="ops-admin"`)
 	iOps := strings.Index(body, `id="tab-ops"`)
-	iClankers := strings.Index(body, `<h3>Connected contributor agents (ClankeR)</h3>`)
+	iClankers := strings.Index(body, `<h3>Connected clankers</h3>`)
 	if iManage < 0 || iAdmin < 0 || iOps < 0 || iClankers < 0 {
 		t.Fatalf("missing anchors: manage=%d admin=%d ops=%d clankers=%d", iManage, iAdmin, iOps, iClankers)
 	}
@@ -307,7 +297,7 @@ func TestContributeLandingHasOpsTab(t *testing.T) {
 		t.Errorf("admin controls must render under Management (before Operations): manage=%d admin=%d ops=%d", iManage, iAdmin, iOps)
 	}
 	if iOps >= iClankers {
-		t.Errorf("Connected contributor agents (ClankeR) must render under Operations (after tab-ops opens): ops=%d clankers=%d", iOps, iClankers)
+		t.Errorf("Connected clankers must render under Operations (after tab-ops opens): ops=%d clankers=%d", iOps, iClankers)
 	}
 
 	// Existing onboarding content must still be present and unchanged.
@@ -318,7 +308,7 @@ func TestContributeLandingHasOpsTab(t *testing.T) {
 		`How it works`,
 		// #4549 tokenized the neutral inline literals so the light ramp reaches
 		// them; this assertion guards the SENTENCE, not the hex it was written in.
-		`Powered by <strong style="color:var(--text)">ClankeR</strong>`,
+		`Powered by <strong style="color:var(--cc-text)">ClankeR</strong>`,
 		`Trust tiers`,
 	} {
 		if !strings.Contains(body, want) {
@@ -439,56 +429,11 @@ func TestContributeLandingHasWatsonxOption(t *testing.T) {
 		// CLIENTS metadata tile.
 		`watsonx:{name:'watsonx.ai',tag:'IBM'}`,
 		// Headless-capable: must be registered so Kubernetes mode does not warn.
-		`K8S_HEADLESS_BACKENDS={claude:1,litellm:1,copilot:1,codex:1,watsonx:1,goose:1,cline:1}`,
+		`K8S_HEADLESS_BACKENDS={claude:1,litellm:1,copilot:1,codex:1,watsonx:1,goose:1}`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/contribute watsonx onboarding surface missing %q", want)
 		}
-	}
-}
-
-// TestContributeLitellmFlavorsMapToLitellmSetup pins the #6821 fix: the
-// openrouter/vllm/llm-d/watsonx CLI options are UI flavors of the litellm
-// backend, and the generated commands must invoke `just contribute-setup
-// litellm` — the Justfile rejects the flavor names ("Unknown backend
-// 'openrouter'"). The mapping lives in SETUP_BACKEND and is applied both to
-// the copy-paste command templates and to the per-client default prompt.
-func TestContributeLitellmFlavorsMapToLitellmSetup(t *testing.T) {
-	setupContributeEnv(t)
-	s := NewServer(0, slog.Default())
-	s.registerContributeRoutes()
-
-	req := httptest.NewRequest(http.MethodGet, "/contribute", nil)
-	w := httptest.NewRecorder()
-	s.mux.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /contribute = %d, want 200", w.Code)
-	}
-	body := w.Body.String()
-
-	for _, want := range []string{
-		// Flavor → real Justfile backend map, and its two consumers.
-		`var SETUP_BACKEND={openrouter:'litellm',vllm:'litellm','llm-d':'litellm',watsonx:'litellm',mlx:'pi'};`,
-		`function setupBackend(v){return SETUP_BACKEND[v]||v;}`,
-		`var backend=setupBackend(cli);`,
-		`'  4. just contribute-setup '+setupBackend(v)+'\n'+`,
-		// Command templates substitute the mapped backend, not the raw
-		// option value, everywhere the CLI placeholder appears.
-		`.replace(/CLI/g,backend)`,
-		// Headless capability is judged on the real backend too, so litellm
-		// flavors never trip the Kubernetes no-headless-mode warning.
-		`K8S_HEADLESS_BACKENDS[backend]`,
-		// OpenRouter model selection is documented in the env block (#6821).
-		`any OpenRouter model ID works`,
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("/contribute litellm-flavor mapping missing %q", want)
-		}
-	}
-
-	if strings.Contains(body, `.replace(/CLI/g,cli)`) {
-		t.Errorf("/contribute still substitutes the raw option value into command templates; flavors like openrouter would generate 'just contribute-setup openrouter', which the Justfile rejects")
 	}
 }
 
@@ -549,16 +494,6 @@ func TestContributeK8sHeadlessCapability(t *testing.T) {
 		// authenticate. Capability and credential are separate questions.
 		{"agy", false, "headless-capable (agy -p) but cannot sign in inside a pod"},
 		{"pi", false, "interactive TUI, no known one-shot entry point"},
-		{"omp", false, "interactive mode only; one-shot pod contract is unverified"},
-		{"omnigent", false, "interactive `omnigent run --server local` only; upstream `run -p` one-shot is documented but not wired or verified by Hive"},
-		{"qwen", false, "headless-capable on host (qwen one-shot) but not installed in the pod image"},
-		{"crush", false, "headless-capable on host (crush run) but not installed in the pod image"},
-		{"droid", false, "headless-capable on host (droid exec) but not installed in the pod image"},
-		{"codewhale", false, "headless-capable on host (codewhale exec) but not installed in the pod image"},
-		{"kiro", false, "headless-capable on host (kiro-cli chat --no-interactive) but not installed in the pod image"},
-		{"grok", false, "headless-capable on host (grok -p) but not installed in the pod image"},
-		{"hermes", false, "headless-capable on host (hermes -z) but not installed in the pod image"},
-		{"openclaw", false, "headless-capable on host (openclaw agent exec) but not installed in the pod image"},
 	} {
 		// The capability map is emitted as a JS object literal keyed by backend.
 		present := strings.Contains(capabilityMap, tc.backend+":1")
@@ -651,44 +586,6 @@ func TestTrustTierTableMatchesConstants(t *testing.T) {
 		if strings.Contains(body, gone) {
 			t.Errorf("tier table still contains inaccurate wording %q", gone)
 		}
-	}
-}
-
-func TestTrustedEligibilityPredicateAndLog(t *testing.T) {
-	p := &ContributorProfile{
-		GitHubUsername: "alice",
-		TrustTier:      "contributor",
-		TasksWithPR:    contributorTrustedAt,
-	}
-	if !contributorEligibleForTrusted(p) {
-		t.Fatal("contributor at trusted threshold should be eligible")
-	}
-	if !contributorTrustedEligibilityCrossed(p, contributorTrustedAt-1) {
-		t.Fatal("crossing the trusted threshold should be detected")
-	}
-	if contributorTrustedEligibilityCrossed(p, contributorTrustedAt) {
-		t.Fatal("already-at-threshold contributors should not log again")
-	}
-
-	var buf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	if !logTrustedEligibilityIfCrossed(logger, p, contributorTrustedAt-1) {
-		t.Fatal("expected eligibility crossing log helper to report a log")
-	}
-	if !strings.Contains(buf.String(), "alice eligible for trusted tier (needs operator grant)") {
-		t.Fatalf("eligibility log missing expected message: %s", buf.String())
-	}
-
-	p.TrustTier = "trusted"
-	if contributorEligibleForTrusted(p) {
-		t.Fatal("trusted contributors should not be reported as awaiting trusted grant")
-	}
-	buf.Reset()
-	if logTrustedEligibilityIfCrossed(logger, p, contributorTrustedAt-1) {
-		t.Fatal("trusted contributors should not emit eligibility logs")
-	}
-	if buf.Len() != 0 {
-		t.Fatalf("unexpected log for non-eligible contributor: %s", buf.String())
 	}
 }
 
@@ -847,7 +744,7 @@ func TestLeaderboardAPISorted(t *testing.T) {
 	}
 
 	// Verify avatar URL format
-	if resp.Leaderboard[0].AvatarURL != "https://avatars.githubusercontent.com/bob" {
+	if resp.Leaderboard[0].AvatarURL != "https://github.com/bob.png" {
 		t.Errorf("unexpected avatar URL: %s", resp.Leaderboard[0].AvatarURL)
 	}
 }
@@ -896,6 +793,76 @@ func TestLeaderboardPageRedirectEmpty(t *testing.T) {
 	}
 	if loc := w.Header().Get("Location"); loc != "/contribute/leaderboard" {
 		t.Errorf("Location = %q, want /contribute/leaderboard", loc)
+	}
+}
+
+func TestTrustTierColor(t *testing.T) {
+	cases := []struct {
+		tier  string
+		color string
+	}{
+		{"newcomer", "#8b949e"},
+		{"contributor", "#3fb950"},
+		{"trusted", "#d29922"},
+		{"merger", "#f778ba"},
+		{"advisor", "#a371f7"},
+		{"revoked", "#f85149"},
+		{"unknown", "#8b949e"},
+	}
+	for _, tc := range cases {
+		got := trustTierColor(tc.tier)
+		if got != tc.color {
+			t.Errorf("trustTierColor(%q) = %q, want %q", tc.tier, got, tc.color)
+		}
+	}
+}
+
+func TestTrustTierBadgeCSS(t *testing.T) {
+	cases := []struct {
+		tier   string
+		wantBg string
+	}{
+		{"newcomer", "rgba(107,114,128,0.2)"},
+		{"contributor", "rgba(59,130,246,0.2)"},
+		{"trusted", "rgba(34,197,94,0.2)"},
+		{"merger", "rgba(247,120,186,0.2)"},
+		{"advisor", "rgba(168,85,247,0.2)"},
+		{"revoked", "rgba(239,68,68,0.2)"},
+		{"unknown", "rgba(107,114,128,0.2)"},
+	}
+	for _, tc := range cases {
+		bg, text, border := trustTierBadgeCSS(tc.tier)
+		if bg != tc.wantBg {
+			t.Errorf("trustTierBadgeCSS(%q) bg = %q, want %q", tc.tier, bg, tc.wantBg)
+		}
+		if text == "" {
+			t.Errorf("trustTierBadgeCSS(%q) text is empty", tc.tier)
+		}
+		if border == "" {
+			t.Errorf("trustTierBadgeCSS(%q) border is empty", tc.tier)
+		}
+	}
+}
+
+func TestRankDisplay(t *testing.T) {
+	gold := rankDisplay(1)
+	if !strings.Contains(gold, "medal") || !strings.Contains(gold, "1st place") {
+		t.Errorf("rank 1 should show gold medal, got %q", gold)
+	}
+
+	silver := rankDisplay(2)
+	if !strings.Contains(silver, "medal") || !strings.Contains(silver, "2nd place") {
+		t.Errorf("rank 2 should show silver medal, got %q", silver)
+	}
+
+	bronze := rankDisplay(3)
+	if !strings.Contains(bronze, "medal") || !strings.Contains(bronze, "3rd place") {
+		t.Errorf("rank 3 should show bronze medal, got %q", bronze)
+	}
+
+	fourth := rankDisplay(4)
+	if !strings.Contains(fourth, "#4") {
+		t.Errorf("rank 4 should show #4, got %q", fourth)
 	}
 }
 
@@ -1007,15 +974,6 @@ func TestContributorsList(t *testing.T) {
 
 	registerTestUser(t, s, "list-a")
 	registerTestUser(t, s, "list-b")
-	p, err := loadContributorProfile("list-b")
-	if err != nil || p == nil {
-		t.Fatalf("load list-b: %v", err)
-	}
-	p.TrustTier = "contributor"
-	p.TasksWithPR = contributorTrustedAt
-	if err := saveContributorProfile(p); err != nil {
-		t.Fatalf("save list-b: %v", err)
-	}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/contributors", nil)
 	w := httptest.NewRecorder()
@@ -1034,9 +992,6 @@ func TestContributorsList(t *testing.T) {
 	for _, c := range resp.Contributors {
 		if c.RegistrationToken != "" || c.TokenPlain != "" {
 			t.Errorf("token leaked for %s", c.GitHubUsername)
-		}
-		if c.GitHubUsername == "list-b" && !c.EligibleForTrusted {
-			t.Errorf("eligible contributor response missing eligible_for_trusted")
 		}
 	}
 }
@@ -1174,7 +1129,7 @@ func TestContributeActivityHonorsLimit(t *testing.T) {
 	s := NewServer(0, slog.Default())
 	s.registerContributeRoutes()
 	for i := 0; i < 7; i++ {
-		s.contributeHub.addActivity(fmt.Sprintf("user-%d", i), "task_complete", "scanner", "copilot", "gpt", "", "", fmt.Sprintf("repo#%d", i))
+		s.contributeHub.addActivity(fmt.Sprintf("user-%d", i), "task_complete", "scanner", "copilot", "gpt", "", fmt.Sprintf("repo#%d", i))
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/contribute/activity?limit=3", nil)

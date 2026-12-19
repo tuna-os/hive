@@ -3,10 +3,27 @@ package scheduler
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/hivecommons/hive/pkg/github"
 )
+
+// In-flight work filter.
+//
+// A work item can reach an agent by two roads: a work-source delegation that
+// opens a session (Linear agent sessions today — the responder kicks the
+// session agent immediately) and the governor's periodic sweep, which
+// enumerates the same item into the backlog. Kicks do not interrupt a running
+// agent (SendKick waits for the input prompt), so the danger is not a clobbered
+// run but a RE-hand: the governor kicks the item again right after the
+// session's run ends, and the agent does the work twice — or a second agent in
+// the same lane picks it up in parallel.
+//
+// The scheduler therefore consults an injected in-flight lookup before it
+// renders a kick. Held items are dropped from ${ISSUE_LIST} and from the
+// kick's IssueRefs, and named in an "In flight" note so the agent knows why
+// its list is shorter and does not go hunting for them. The lookup is a
+// function so pkg/scheduler stays free of pkg/linearagent; main.go wires it
+// to the Linear session tracker.
 
 // InflightLookup reports whether a work item is currently held by an active
 // session, and by whom. holder is a short human-readable owner ("agent
@@ -83,26 +100,4 @@ func (s *Scheduler) addInflightNote(message string, issues []github.Issue) strin
 func (s *Scheduler) freeOfInflight(issues []github.Issue) []github.Issue {
 	free, _ := s.splitInflight(issues)
 	return free
-}
-
-// kickIssueRefs returns the issues a kick actually offers: not held by a
-// session and not dependency-blocked. The blocked footer tells the agent
-// "do NOT start these", so recording a claim for them (and posting the 🔒
-// comment on GitHub every kick) would contradict the kick itself. A blocked
-// issue the kick offers as the next layer of a native stack (#22846) is
-// offered, so it is claimed like any ready issue.
-//
-// In family mode (#22848) holder is the lane the kick goes to: the sibling
-// offered as its family's next stack layer is claimed, and the siblings
-// waiting for that layer are not.
-func (s *Scheduler) kickIssueRefs(issues []github.Issue, prs []github.PullRequest) []github.Issue {
-	return s.kickIssueRefsFor("", issues, prs)
-}
-
-// kickIssueRefsFor is kickIssueRefs for the kick to holder.
-func (s *Scheduler) kickIssueRefsFor(holder string, issues []github.Issue, prs []github.PullRequest) []github.Issue {
-	ready, blocked := partitionBlockedIssues(s.freeOfInflight(issues))
-	ready, blocked, _, _ = s.planFamilyStacks(ready, blocked, prs, holder, time.Now())
-	ready, _, _ = s.promoteStackableBlocked(ready, blocked, prs)
-	return ready
 }

@@ -16,8 +16,8 @@ func covH2Logger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 }
 
-// TestCovH2_StatsConfigLoaders covers loadStatsConfig / resolveStatsSources
-// with the file-absent (default) path plus config fallback.
+// TestCovH2_StatsConfigLoaders covers loadStatsConfig / LoadStatsConfigWithCfg
+// / resolveStatsSources with the file-absent (default) path plus config fallback.
 func TestCovH2_StatsConfigLoaders(t *testing.T) {
 	// No /data/agents/<name>/stats.json in the sandbox → default config path.
 	if got := loadStatsConfig("scanner"); len(got) == 0 {
@@ -26,6 +26,11 @@ func TestCovH2_StatsConfigLoaders(t *testing.T) {
 
 	deps := testDeps(t)
 	cfg := deps.Config
+
+	// LoadStatsConfigWithCfg with no disk file and no StatsDisplay → default config.
+	if got := LoadStatsConfigWithCfg("scanner", cfg); len(got) == 0 {
+		t.Fatalf("LoadStatsConfigWithCfg(scanner) should return defaults")
+	}
 
 	// resolveStatsSources: a resolver-backed stat gets a value only if it resolves;
 	// a dashboard-native stat passes through untouched.
@@ -119,9 +124,12 @@ func TestCovH2_BuildHealthAndRateLimits(t *testing.T) {
 		t.Fatalf("buildGHRateLimits(live) returned nil")
 	}
 
-	// The live branch no longer fetches repo workflow health, but it still
-	// refreshes the green-CI streak cache used by the ACMM advisor. Both dirtied
-	// globals are restored by the restoreHealthCaches hook registered above.
+	// The live branch of buildHealth CACHES what it fetched into the package
+	// global cachedHealth — the mock above answers the workflow endpoints with
+	// an empty run list, so the cached map carries ci=0 (#5553:
+	// TestBuildHealth_NilClient_Boost failed with "ci = 0" only on the
+	// shuffle orders that put this test first). Both dirtied globals are
+	// restored by the restoreHealthCaches hook registered at the top.
 	_ = buildHealth(ghc, ctx)
 
 	// App-auth identity branch: set an AppID so buildGHRateLimits takes the "app" path.

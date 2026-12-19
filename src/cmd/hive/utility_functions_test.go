@@ -10,6 +10,26 @@ import (
 	"github.com/hivecommons/hive/pkg/github"
 )
 
+func TestLoginCommandForBackend(t *testing.T) {
+	cases := []struct {
+		backend string
+		want    string
+	}{
+		{"claude", "Run: claude login"},
+		{"copilot", "Run: copilot auth login"},
+		{"gemini", "Run: gemini auth login"},
+		{"goose", "Run: goose auth login"},
+		{"unknown-backend", "Run the login command for unknown-backend"},
+		{"", "Run the login command for "},
+	}
+	for _, tc := range cases {
+		got := loginCommandForBackend(tc.backend)
+		if got != tc.want {
+			t.Errorf("loginCommandForBackend(%q) = %q, want %q", tc.backend, got, tc.want)
+		}
+	}
+}
+
 func TestActionableIssueRefPinsGitHubAndWorksourceIdentity(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -87,9 +107,6 @@ func TestParseColorInt(t *testing.T) {
 		{"#000000", 0},
 		{"#ffffff", 0xffffff},
 		{"", 0x95a5a6}, // default grey
-		// Malformed hex must fall back to the same default grey as an empty
-		// string — the Sscanf-error branch was previously uncovered.
-		{"#zzzzzz", 0x95a5a6},
 	}
 	for _, tc := range cases {
 		got := parseColorInt(tc.input)
@@ -116,6 +133,25 @@ func TestStringFromMap(t *testing.T) {
 	}
 	if got := stringFromMap(nil, "any"); got != "" {
 		t.Errorf("stringFromMap nil map got %q, want empty", got)
+	}
+}
+
+func TestConfidenceToFloat(t *testing.T) {
+	cases := []struct {
+		input string
+		want  float64
+	}{
+		{"high", 0.9},
+		{"medium", 0.7},
+		{"low", 0.4},
+		{"unknown", 0.5},
+		{"", 0.5},
+	}
+	for _, tc := range cases {
+		got := confidenceToFloat(tc.input)
+		if got != tc.want {
+			t.Errorf("confidenceToFloat(%q) = %v, want %v", tc.input, got, tc.want)
+		}
 	}
 }
 

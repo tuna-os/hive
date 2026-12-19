@@ -200,8 +200,8 @@ func TestSelectionPathsDoNotReadFailureKind(t *testing.T) {
 		t.Fatal("contribute_ws.go no longer stores the last failure — storage moved; re-point this test deliberately")
 	}
 
-	for _, name := range []string{"selectTask", "selectTaskPass", "RequeueContributorTask"} {
-		body := selectionFuncBody(t, selectionSources(t), name)
+	for _, name := range []string{"selectTask", "RequeueContributorTask"} {
+		body := selectionFuncBody(t, src, name)
 		lower := strings.ToLower(body)
 		for _, forbidden := range []string{"lastfailure", "failurekind", "failure_kind"} {
 			if strings.Contains(lower, forbidden) {
@@ -219,11 +219,9 @@ func TestSelectionPathsDoNotReadFailureKind(t *testing.T) {
 // If it did, a relay could keep an issue permanently hot by tagging every
 // failure "environment" — a fleet-level symptom that presents as a hub bug.
 func TestRecordTaskFailure_IgnoresFailureKind(t *testing.T) {
-	// recordTaskFailure moved to contribute_cooldowns.go in the #7491 god-file
-	// split; this scan follows it there rather than passing vacuously.
-	raw, err := os.ReadFile("contribute_cooldowns.go")
+	raw, err := os.ReadFile("contribute_ws.go")
 	if err != nil {
-		t.Fatalf("read contribute_cooldowns.go: %v", err)
+		t.Fatalf("read contribute_ws.go: %v", err)
 	}
 	body := selectionFuncBody(t, string(raw), "recordTaskFailure")
 	lower := strings.ToLower(body)

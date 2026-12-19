@@ -2,10 +2,6 @@
 
 Status: Accepted (retroactive)
 
-A **forge** hosts repositories, issues and code-review requests (for example,
-GitHub). This ADR describes an internal interface, not a claim that every
-adapter supports running a hive; see [Forge setup](../forge-app-setup.md).
-
 ## Context
 
 Hive's first production paths were GitHub-shaped, but the v4 package model
@@ -32,12 +28,7 @@ styles are already neutral.
 
 Most Hive code can depend on the work-item model instead of GitHub-specific API
 types, which makes GitLab and Forgejo support additive rather than a fork of the
-scheduler.
-
-**Label mapping.** The canonical `hive-pause/<hive-id>` label gives the dashboard
-one exact-match manual hold primitive; level-gated GitHub PRs use literal `hold`,
-and `hive/<hive-id>` is provenance only.
-
+scheduler. The hold label gives the system one cross-forge merge gate primitive.
 The trade-off is an intentionally incomplete abstraction: callers that need a
 real merge still use a forge-specific client until Hive has enough semantics to
 standardize that operation honestly.

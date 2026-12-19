@@ -2,7 +2,6 @@ package worksource_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -13,40 +12,7 @@ import (
 
 	"github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/worksource"
-	"github.com/hivecommons/hive/pkg/writeback"
 )
-
-func TestGitHubIssuesSourceMutationContainment(t *testing.T) {
-	for _, action := range []string{"add", "remove", "comment"} {
-		t.Run(action, func(t *testing.T) {
-			writes := 0
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet {
-					writes++
-				}
-				_, _ = w.Write([]byte(`{"number":42,"user":{"login":"visitor"},"labels":[]}`))
-			}))
-			defer srv.Close()
-			client := github.NewClientForTest(srv.URL, "org", []string{"repo"}, testLogger())
-			gate := writeback.New(writeback.Config{}, writeback.Deps{LevelFor: func(string) int { return 1 }}, "")
-			client.SetWritebackGate(gate)
-			source := worksource.NewGitHubIssuesSource(client)
-			ref := worksource.Ref{Repo: "org/repo", Number: 42}
-			var err error
-			switch action {
-			case "add":
-				err = source.(worksource.LabelMutator).AddLabel(context.Background(), ref, "hive-design")
-			case "remove":
-				err = source.(worksource.LabelMutator).RemoveLabel(context.Background(), ref, "hive-design")
-			case "comment":
-				err = source.(worksource.Commenter).AddComment(context.Background(), ref, "design artifact")
-			}
-			if !errors.Is(err, writeback.ErrSuppressed) || writes != 0 || len(gate.Recent()) != 1 {
-				t.Fatalf("err=%v writes=%d suppressed=%+v", err, writes, gate.Recent())
-			}
-		})
-	}
-}
 
 func newIssuesTestServer(t *testing.T, org, repo, issuesJSON string) *httptest.Server {
 	t.Helper()
@@ -138,60 +104,4 @@ func TestGitHubIssuesSource_ListIssues_Error(t *testing.T) {
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
-}
-
-func TestGitHubIssuesSourceDesignMutations(t *testing.T) {
-	var seen []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen = append(seen, r.Method+" "+r.URL.Path)
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/repos/org/repo/issues/7/labels":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[]`))
-		case r.Method == http.MethodDelete && r.URL.Path == "/repos/org/repo/issues/7/labels/hive-design":
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodPost && r.URL.Path == "/repos/org/repo/issues/7/comments":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"html_url":"https://github.com/org/repo/issues/7#issuecomment-1"}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-	client := github.NewClientForTest(srv.URL, "org", []string{"repo"}, testLogger())
-	src := worksource.NewGitHubIssuesSource(client)
-	ref := worksource.Ref{Repo: "org/repo", Number: 7}
-	if err := src.(worksource.LabelMutator).AddLabel(context.Background(), ref, "hive-design"); err != nil {
-		t.Fatalf("AddLabel: %v", err)
-	}
-	if err := src.(worksource.LabelMutator).RemoveLabel(context.Background(), ref, "hive-design"); err != nil {
-		t.Fatalf("RemoveLabel: %v", err)
-	}
-	if err := src.(worksource.Commenter).AddComment(context.Background(), ref, "## Design"); err != nil {
-		t.Fatalf("AddComment: %v", err)
-	}
-	want := []string{"POST /repos/org/repo/issues/7/labels", "DELETE /repos/org/repo/issues/7/labels/hive-design", "POST /repos/org/repo/issues/7/comments"}
-	if fmt.Sprint(seen) != fmt.Sprint(want) {
-		t.Fatalf("seen = %v, want %v", seen, want)
-	}
-}
-
-func TestGitHubIssuesSourceDesignMutationErrors(t *testing.T) {
-	src := worksource.NewGitHubIssuesSource(nil)
-	ref := worksource.Ref{Repo: "org/repo", Number: 7}
-	if err := src.(worksource.LabelMutator).AddLabel(context.Background(), ref, "x"); err == nil {
-		t.Fatal("AddLabel with nil client returned nil")
-	}
-	client := github.NewClientForTest("http://127.0.0.1:1", "org", []string{"repo"}, testLogger())
-	src = worksource.NewGitHubIssuesSource(client)
-	bad := worksource.Ref{Repo: "org/repo", ExternalID: "ENG-1"}
-	if err := src.(worksource.LabelMutator).AddLabel(context.Background(), bad, "x"); err == nil || !strings.Contains(err.Error(), "GitHub issue ref") {
-		t.Fatalf("bad add err = %v", err)
-	}
-	if err := src.(worksource.LabelMutator).RemoveLabel(context.Background(), bad, "x"); err == nil || !strings.Contains(err.Error(), "GitHub issue ref") {
-		t.Fatalf("bad remove err = %v", err)
-	}
-	if err := src.(worksource.Commenter).AddComment(context.Background(), bad, "body"); err == nil || !strings.Contains(err.Error(), "GitHub issue ref") {
-		t.Fatalf("bad comment err = %v", err)
-	}
 }

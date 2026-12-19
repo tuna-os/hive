@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/classify"
@@ -29,12 +28,6 @@ import (
 const (
 	// MetaIssueRepo records the source issue's "owner/repo".
 	MetaIssueRepo = "issue_repo"
-	// MetaIssueSourceType records the work source that produced the issue
-	// ("github", "jira", "linear", ...). Empty means GitHub for older epics.
-	MetaIssueSourceType = "issue_source_type"
-	// MetaIssueExternalID records the source-native key for non-GitHub work
-	// items (for example Jira ENG-7 or Linear ENG-7).
-	MetaIssueExternalID = "issue_external_id"
 	// MetaIssueNumber records the source issue's number (as a string).
 	MetaIssueNumber = "issue_number"
 	// MetaIssueURL records the source issue's HTML URL.
@@ -52,36 +45,7 @@ const (
 	// trigger idempotent (no re-kick while a decompose is already pending). The
 	// architect clears it when it materializes the children.
 	MetaDecomposePending = "decompose_pending"
-	// MetaDecomposeKickedAt is the RFC3339 time of the most recent architect kick
-	// for a pending epic. The label trigger runs every eval cycle; before this
-	// marker existed it re-sent the same prompt every cycle for as long as the
-	// epic stayed pending (hivecommons/hive#8010). A kick is not repeated until
-	// DecomposeRekickAfter has passed.
-	MetaDecomposeKickedAt = "decompose_kicked_at"
-	// MetaDecomposeAttempts counts architect kicks for a pending epic. Once it
-	// reaches DecomposeMaxAttempts without children appearing, the epic is
-	// marked failed rather than kicked forever.
-	MetaDecomposeAttempts = "decompose_attempts"
-	// MetaDecomposeFailed marks an epic the architect was asked to decompose
-	// DecomposeMaxAttempts times without producing children. It is a visible
-	// stuck state (the PLANNING tile counts it separately from queued) and
-	// stops the label trigger from spending another kick on it. A human
-	// re-requesting the plan from the dashboard resets it.
-	MetaDecomposeFailed = "decompose_failed"
 )
-
-// DecomposeRekickAfter is how long a pending epic waits after an architect kick
-// before the label trigger may kick again. The architect's own cadence is
-// hours; half an hour is long enough for a plan to be written and `bd
-// decompose` to run, and short enough that a lost kick is retried the same day.
-const DecomposeRekickAfter = 30 * time.Minute
-
-// DecomposeMaxAttempts is the number of architect kicks a pending epic gets
-// before it is marked decompose_failed instead of being kicked again.
-const DecomposeMaxAttempts = 3
-
-// decomposeNow is the clock the throttle reads; tests override it.
-var decomposeNow = time.Now
 
 // SourceGitHubIssue is the MetaSource value for epics minted from a GH issue.
 const SourceGitHubIssue = "github-issue"
@@ -98,9 +62,6 @@ func IssueRef(issue github.Issue) string {
 	repo := strings.TrimSpace(issue.Repo)
 	if repo != "" && issue.Number > 0 {
 		return externalRefPrefix + repo + "#" + strconv.Itoa(issue.Number)
-	}
-	if repo != "" && strings.TrimSpace(issue.ExternalID) != "" {
-		return "ws-" + repo + "!" + strings.TrimSpace(issue.ExternalID)
 	}
 	if u := strings.TrimSpace(issue.URL); u != "" {
 		return u
@@ -121,7 +82,7 @@ func IssueRef(issue github.Issue) string {
 // The epic carries the issue title, the body in Notes (so BuildPrompt/epicBody
 // pick it up), the issue's labels in "labels" metadata (so the classifier can
 // route it), and issue_repo/issue_number/issue_url/source metadata for tracing.
-// It creates NO children (plan_status starts as draft) — decomposition is a separate,
+// It creates NO children and sets NO plan_status — decomposition is a separate,
 // caller-driven step (kick architect + plan-review), keeping this pure and cheap.
 func EpicFromIssue(store *beads.Store, issue github.Issue, body string) (*beads.Bead, error) {
 	if store == nil {
@@ -146,23 +107,9 @@ func EpicFromIssue(store *beads.Store, issue github.Issue, body string) (*beads.
 	// meaningful even before decomposition; the classifier already knows lanes.
 	c := classify.Classify(issue)
 
-	// Bead priority is computed from the issue's labels via
-	// governor.labels.priority, never chosen here: a mapped label above
-	// none sets it deterministically (urgent=0 through low=3), anything
-	// else keeps the medium default (hivecommons/hive#22215).
-	priority := beads.PriorityMedium
-	if scale := github.IssueLabelPriority(issue); scale != "" && scale != github.PriorityNone {
-		priority = beads.Priority(github.BeadPriority(scale))
-	}
-
-	epic, err := store.Create(title, beads.TypeEpic, priority, string(c.Lane), ref)
+	epic, err := store.Create(title, beads.TypeEpic, beads.PriorityMedium, string(c.Lane), ref)
 	if err != nil {
 		return nil, fmt.Errorf("planning: creating epic for issue %s: %w", ref, err)
-	}
-	// The hive mints this epic under the lane actor; stamp it so kick
-	// outcomes do not count it as that agent's work (hivecommons/hive#20487).
-	if err := store.MarkHiveFiled(epic.ID); err != nil {
-		return nil, fmt.Errorf("planning: stamping provenance on epic %s: %w", epic.ID, err)
 	}
 
 	// Carry the issue body so BuildPrompt has DETAILS to plan against. Notes is
@@ -188,8 +135,6 @@ func EpicFromIssue(store *beads.Store, issue github.Issue, body string) (*beads.
 		MetaPlanStatus:       PlanStatusDraft,
 		MetaDecomposePending: "true",
 		MetaIssueRepo:        strings.TrimSpace(issue.Repo),
-		MetaIssueSourceType:  strings.TrimSpace(issue.SourceType),
-		MetaIssueExternalID:  strings.TrimSpace(issue.ExternalID),
 		MetaIssueURL:         strings.TrimSpace(issue.URL),
 		MetaIssueLabels:      strings.Join(issue.Labels, ","),
 	}
@@ -228,144 +173,20 @@ func DecomposePending(epic *beads.Bead) bool {
 // failure is non-fatal (the marker is advisory — the tile would just show the
 // epic as pending one cycle longer).
 func ClearDecomposePending(store *beads.Store, epicID string) error {
-	return store.Update(epicID, func(b *beads.Bead) {
-		if b.Metadata == nil {
-			return
-		}
-		for _, k := range []string{MetaDecomposePending, MetaDecomposeKickedAt, MetaDecomposeAttempts, MetaDecomposeFailed} {
-			delete(b.Metadata, k)
-		}
-	})
+	return store.UnsetMetadata(epicID, MetaDecomposePending)
 }
 
-// DecomposeFailed reports whether the architect was asked DecomposeMaxAttempts
-// times to decompose this epic without children appearing. The epic is still
-// pending (nothing was built) but it is STUCK, not queued, and the label
-// trigger leaves it alone until a human re-requests it.
-func DecomposeFailed(epic *beads.Bead) bool {
-	return epic != nil && epic.Meta(MetaDecomposeFailed) == "true"
-}
-
-// DecomposeStuckAfter is how long a pending epic may sit after its last
-// architect kick before the dashboard calls it stuck even without the
-// explicit failure marker. The marker only lands on the label path (which
-// re-kicks and counts); a button-kicked epic is kicked once and then waits,
-// so age is the only signal that its architect never answered. 12h is three
-// missed architect cycles at ACMM L5 (credit: Danathar, hivecommons/hive#8013).
-const DecomposeStuckAfter = 12 * time.Hour
-
-// DecomposeStuck is the display-side "this needs a human" test: the epic
-// either exhausted its attempt budget (DecomposeFailed) or has been pending
-// for DecomposeStuckAfter since it was last kicked with nothing to show.
-func DecomposeStuck(epic *beads.Bead) bool {
-	if epic == nil || !DecomposePending(epic) {
-		return false
-	}
-	if DecomposeFailed(epic) {
-		return true
-	}
-	at := DecomposeKickedAt(epic)
-	return !at.IsZero() && decomposeNow().Sub(at) >= DecomposeStuckAfter
-}
-
-// DecomposeAttempts returns how many times the architect has been kicked for
-// this epic since it was minted (or last reset).
-func DecomposeAttempts(epic *beads.Bead) int {
-	if epic == nil {
-		return 0
-	}
-	n, _ := strconv.Atoi(epic.Meta(MetaDecomposeAttempts))
-	return n
-}
-
-// DecomposeKickedAt returns the time of the most recent architect kick for this
-// epic, or the zero time when it has never been kicked (or the marker is
-// unreadable, which fails OPEN — an unreadable marker must not block a kick).
-func DecomposeKickedAt(epic *beads.Bead) time.Time {
-	if epic == nil {
-		return time.Time{}
-	}
-	t, err := time.Parse(time.RFC3339, epic.Meta(MetaDecomposeKickedAt))
-	if err != nil {
-		return time.Time{}
-	}
-	return t
-}
-
-// ResetDecomposeAttempts clears the kick throttle and the failed marker so an
-// explicit human re-request (the dashboard button) kicks the architect right
-// now and gets a fresh DecomposeMaxAttempts budget. The pending marker stays.
-func ResetDecomposeAttempts(store *beads.Store, epicID string) error {
-	return store.Update(epicID, func(b *beads.Bead) {
-		if b.Metadata == nil {
-			return
-		}
-		for _, k := range []string{MetaDecomposeKickedAt, MetaDecomposeAttempts, MetaDecomposeFailed} {
-			delete(b.Metadata, k)
-		}
-	})
-}
-
-// RecordDecomposeKick stamps the epic with the kick time and bumps the attempt
-// counter. Called after a successful SendKick by every planning entry point so
-// the throttle sees dashboard and label kicks alike.
-func RecordDecomposeKick(store *beads.Store, epicID string, now time.Time) error {
-	return store.Update(epicID, func(b *beads.Bead) {
-		if b.Metadata == nil {
-			b.Metadata = make(map[string]interface{})
-		}
-		n, _ := strconv.Atoi(metaString(b, MetaDecomposeAttempts))
-		b.Metadata[MetaDecomposeKickedAt] = now.UTC().Format(time.RFC3339)
-		b.Metadata[MetaDecomposeAttempts] = strconv.Itoa(n + 1)
-	})
-}
-
-func metaString(b *beads.Bead, key string) string {
-	if b == nil || b.Metadata == nil {
-		return ""
-	}
-	if v, ok := b.Metadata[key].(string); ok {
-		return v
-	}
-	return ""
-}
-
-// RequestDecomposeThrottled is RequestDecompose for the per-cycle label
-// trigger: it refuses to kick a pending epic that was kicked less than
-// DecomposeRekickAfter ago (DecomposeWaiting), marks an epic that has used its
-// DecomposeMaxAttempts budget as failed instead of kicking it again
-// (DecomposeFailedState), and records every kick it does send. The dashboard
-// button does NOT go through here — a human clicking is an explicit request
-// and resets the budget first (ResetDecomposeAttempts).
-func RequestDecomposeThrottled(store *beads.Store, kicker DecomposeKicker, epic *beads.Bead) DecomposeState {
-	if epic == nil {
-		return DecomposeQueuedNoAgent
-	}
-	if DecomposeFailed(epic) {
-		return DecomposeFailedState
-	}
-	now := decomposeNow()
-	if at := DecomposeKickedAt(epic); !at.IsZero() && now.Sub(at) < DecomposeRekickAfter {
-		return DecomposeWaiting
-	}
-	if DecomposeAttempts(epic) >= DecomposeMaxAttempts {
-		if store != nil {
-			_ = store.SetMetadata(epic.ID, MetaDecomposeFailed, "true")
-		}
-		return DecomposeFailedState
-	}
-	state := RequestDecompose(kicker, epic)
-	if state == DecomposeKicked && store != nil {
-		_ = RecordDecomposeKick(store, epic.ID, now)
-	}
-	return state
-}
-
-// HasPlanLabel reports whether any of the issue's labels is a plan trigger
-// label using the default RFC #7993 vocabulary. A nil/empty label set returns
-// false. Use HasPlanLabelIn when applying operator configuration.
+// HasPlanLabel reports whether any of the issue's labels is a "plan" trigger
+// label (Part B). It matches the maintainer labels `plan` and `epic`
+// case-insensitively. A nil/empty label set returns false.
 func HasPlanLabel(issue github.Issue) bool {
-	return HasPlanLabelIn(issue, DefaultDesignConfig())
+	for _, l := range issue.Labels {
+		switch strings.ToLower(strings.TrimSpace(l)) {
+		case "plan", "epic":
+			return true
+		}
+	}
+	return false
 }
 
 // ArchitectAgentName is the agent that decomposes epics. It is the general
@@ -420,13 +241,6 @@ const (
 	// DecomposeQueuedNoAgent: no architect/manager is wired, so the request is
 	// queued for a later cycle (also covers the kick failing transiently).
 	DecomposeQueuedNoAgent DecomposeState = "queued_no_agent"
-	// DecomposeWaiting: the architect was kicked less than DecomposeRekickAfter
-	// ago and has not produced children yet; no new kick was sent this cycle.
-	DecomposeWaiting DecomposeState = "waiting"
-	// DecomposeFailedState: the epic has used its DecomposeMaxAttempts kicks
-	// without children appearing and is marked decompose_failed. Nothing more
-	// is sent until a human re-requests the plan.
-	DecomposeFailedState DecomposeState = "failed"
 )
 
 // ArchitectPausedMessage is the user-facing explanation shown wherever a plan is
@@ -466,103 +280,70 @@ type LabelPlanResult struct {
 	// Minted is the number of NEW epics created this pass (idempotent — an issue
 	// already turned into an epic is not counted again).
 	Minted int
-	// Design summarizes Gate 1 actions taken before decomposition.
-	Design DesignPlanResult
 	// Kicked is the number of pending epics handed to an available architect.
 	Kicked int
 	// QueuedPaused is the number left queued because the architect is paused.
 	QueuedPaused int
-	// Waiting is the number of pending epics kicked recently enough that no
-	// new kick was sent this cycle (hivecommons/hive#8010).
-	Waiting int
-	// Failed is the number of pending epics marked decompose_failed — either
-	// already so at the start of the pass or tripped by it.
-	Failed int
 }
 
 // LabelPlanSink observes PlanIssuesFromLabels decisions (audit + logging). Both
 // callers implement it; either method may be a no-op. It keeps this function
 // free of the dashboard/logging types so it is unit-testable in pkg/planning.
 type LabelPlanSink interface {
-	DesignSink
 	// KickedPlan is called when a labeled issue's epic was handed to the architect.
 	KickedPlan(epic *beads.Bead)
 	// QueuedPlan is called when the plan is queued (architect paused or absent);
 	// paused reports which case, so the caller can log the "architect paused"
 	// message once.
 	QueuedPlan(epic *beads.Bead, paused bool)
-	// FailedPlan is called once, on the pass that marks an epic decompose_failed
-	// after DecomposeMaxAttempts kicks produced no children.
-	FailedPlan(epic *beads.Bead)
 }
 
-// PlanIssuesFromLabels is the Phase 4 Part B core using the default RFC #7993
-// label vocabulary. See PlanIssuesFromLabelsWithConfig for the configured form.
+// PlanIssuesFromLabels is the Phase 4 Part B core: for each issue carrying a
+// plan/epic label, mint an epic (idempotent) and, while it is still pending, hand
+// it to the architect via RequestDecompose — RESPECTING the architect's pause
+// (paused → queued, never force-unpaused). It is a pure, synchronous function
+// over the injected store/kicker/sink, so cmd/hive is a thin adapter and the
+// whole decision path is unit-tested here. mintErr (nil-safe) is called on a mint
+// failure so the caller can log it.
+//
+// acmmLevel gates the whole pass: below PlanningMinACMMLevel the architect has no
+// cadence, so minting epics would strand them in decompose_pending. In that case
+// this is a no-op returning the zero result — no epics are minted.
 func PlanIssuesFromLabels(store *beads.Store, kicker DecomposeKicker, issues []github.Issue, sink LabelPlanSink, mintErr func(ref string, err error), acmmLevel int) LabelPlanResult {
-	return PlanIssuesFromLabelsWithConfig(store, kicker, issues, DefaultDesignConfig(), sink, mintErr, acmmLevel)
-}
-
-// PlanIssuesFromLabelsWithConfig is the configured label loop: for every issue
-// that carries a plan label, a design label, or already has an epic minted from
-// it, advance Gate 1 (design) first and only then request decomposition. The
-// ACMM gate remains outside label semantics: below L5, the architect has no
-// cadence, so this is a no-op.
-func PlanIssuesFromLabelsWithConfig(store *beads.Store, kicker DecomposeKicker, issues []github.Issue, cfg DesignConfig, sink LabelPlanSink, mintErr func(ref string, err error), acmmLevel int) LabelPlanResult {
 	var res LabelPlanResult
 	if store == nil {
 		return res
 	}
-	// Gate: the architect that decomposes/designs these epics is not scheduled
-	// below L5. Minting here would create epics nothing ever progresses.
+	// Gate: the architect that decomposes these epics is not scheduled below L5.
+	// Minting here would create epics nothing ever decomposes, so skip entirely.
 	if !PlanningAllowedAtLevel(acmmLevel) {
 		return res
 	}
-	inFlight := countDesignsInFlight(store)
 	for _, issue := range issues {
-		ref := IssueRef(issue)
-		existing := store.FindByExternalRef(ref)
-		if !HasPlanLabelIn(issue, cfg) && !HasDesignLabel(issue, cfg) && existing == nil {
+		if !HasPlanLabel(issue) {
 			continue
 		}
-		// The github.Issue carries no body; the epic plans against title + labels,
-		// and BuildPrompt/BuildDesignPrompt send the issue URL so the architect
-		// reads the body itself (hivecommons/hive#8010).
+		existing := store.FindByExternalRef(IssueRef(issue))
+		// The github.Issue carries no body; the epic plans against title + labels.
 		epic, err := EpicFromIssue(store, issue, "")
 		if err != nil {
 			if mintErr != nil {
-				mintErr(ref, err)
+				mintErr(IssueRef(issue), err)
 			}
 			continue
 		}
 		if existing == nil {
 			res.Minted++
 		}
-		// Gate 1: design-labeled epics (and epics already in the design state) do
-		// not decompose until the approval label is observed.
-		if stepDesign(store, kicker, issue, epic, cfg, sink, &res.Design, &inFlight) {
-			continue
-		}
 		// Only hand off while still pending (not yet decomposed by the architect).
 		if !DecomposePending(epic) {
 			continue
 		}
-		// A failed epic is stuck, not queued: count it, do not kick it.
-		if DecomposeFailed(epic) {
-			res.Failed++
-			continue
-		}
-		switch RequestDecomposeThrottled(store, kicker, epic) {
+		switch RequestDecompose(kicker, epic) {
 		case DecomposeKicked:
 			res.Kicked++
 			if sink != nil {
 				sink.KickedPlan(epic)
-			}
-		case DecomposeWaiting:
-			res.Waiting++
-		case DecomposeFailedState:
-			res.Failed++
-			if sink != nil {
-				sink.FailedPlan(epic)
 			}
 		case DecomposeQueuedPaused:
 			res.QueuedPaused++

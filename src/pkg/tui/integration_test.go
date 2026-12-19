@@ -273,10 +273,6 @@ const (
 	integrationAuditRefreshed = `{"entries":[
   {"ts":"2026-09-01T12:09:05Z","user":"operator","action":"auditrefreshed","agent":"scanner"}
 ]}`
-	integrationRuns = `[
-  {"key":"hivecommons/hive#8309","title":"[runs] TUI Runs pane","repo":"hivecommons/hive","stage":"plan_review","gen":4,"stage_started_at":"2026-09-01T12:00:00Z","waiting_on":"human","waiting_since":"2026-09-01T12:05:00Z","assignee":"planner","plan_epic_id":"epic-8309"}
-]`
-	integrationRole   = `{"role":"owner","user":"operator"}`
 	integrationModels = `{"backend":"claude","models":["claude-opus-4-5","claude-sonnet-4-5"],"fallback":false,"partial":false}`
 	// GET /api/packs returns a BARE ARRAY of packs, not an object wrapping one.
 	// The active level travels inside it as the `current` flag; there is no
@@ -302,19 +298,16 @@ func newFixtureDashboard(t *testing.T) *fixtureDashboard {
 
 	f := &fixtureDashboard{
 		bodies: map[string]string{
-			"/api/agents":                     integrationAgents,
-			"/api/status":                     integrationStatus,
-			"/api/hive-id":                    integrationHiveID,
-			"/api/config/governor":            integrationGovernorConfig,
-			"/api/tokens":                     integrationTokens,
-			"/api/cost":                       integrationCost,
-			"/api/audit":                      integrationAudit,
-			"/api/runs":                       integrationRuns,
-			"/api/runs/hivecommons/hive#8309": `{"key":"hivecommons/hive#8309","waiting_on":"human","plan_epic_id":"epic-8309"}`,
-			"/api/role":                       integrationRole,
-			"/api/packs":                      integrationPacks,
-			"/api/inference/models/claude":    integrationModels,
-			"/api/inference/models/copilot":   `{"backend":"copilot","models":["gpt-5"],"fallback":false,"partial":false}`,
+			"/api/agents":                   integrationAgents,
+			"/api/status":                   integrationStatus,
+			"/api/hive-id":                  integrationHiveID,
+			"/api/config/governor":          integrationGovernorConfig,
+			"/api/tokens":                   integrationTokens,
+			"/api/cost":                     integrationCost,
+			"/api/audit":                    integrationAudit,
+			"/api/packs":                    integrationPacks,
+			"/api/inference/models/claude":  integrationModels,
+			"/api/inference/models/copilot": `{"backend":"copilot","models":["gpt-5"],"fallback":false,"partial":false}`,
 		},
 		statuses:   map[string]int{},
 		frames:     make(chan sseFrame, 64),
@@ -432,10 +425,6 @@ func (f *fixtureDashboard) mutationResponse(method, path, body string) (string, 
 		rest := strings.TrimPrefix(path, "/api/model/")
 		agent, modelID, _ := strings.Cut(rest, "/")
 		return fmt.Sprintf(`{"status":"ok","agent":%q,"model":%q}`, agent, modelID), true
-	case method == http.MethodPost && path == "/api/plan/epic-8309/approve":
-		return `{"ok":true,"status":"approved"}`, true
-	case method == http.MethodPost && path == "/api/plan/epic-8309/reject":
-		return `{"ok":true,"status":"draft"}`, true
 	case method == http.MethodPut && path == "/api/packs/level":
 		var req struct {
 			Level int `json:"level"`
@@ -666,8 +655,8 @@ func (f *fixtureDashboard) publish(t *testing.T, event, data string) {
 // every pane has interior rows to render into and an assertion that fails is
 // failing about wiring rather than about clipping.
 const (
-	testTermWidth  = comfortableWidth
-	testTermHeight = comfortableHeight
+	testTermWidth  = 100
+	testTermHeight = 30
 )
 
 // waitTimeout bounds every condition wait. It is generous because it is a
@@ -713,11 +702,6 @@ type harness struct {
 	// stopped" from "goroutines are still running".
 	cmdWG sync.WaitGroup
 
-	// streamHooks receives explicit snapshots from the model after stream state
-	// changes have been applied. Stream tests assert on those snapshots instead
-	// of polling the wall clock for the event loop to converge.
-	streamHooks chan streamHookRecord
-
 	// quitRequested and execRequested record the two commands this harness
 	// recognises but does not run. They live HERE rather than on the model
 	// because production behaviour changes are out of scope for this task: the
@@ -744,22 +728,12 @@ func newHarness(t *testing.T, f *fixtureDashboard, opts ...func(*model)) *harnes
 		opt(&m)
 	}
 
-	streamHooks := make(chan streamHookRecord, 64)
-	m.streamHook = func(record streamHookRecord) {
-		select {
-		case streamHooks <- record:
-		default:
-			t.Errorf("stream hook buffer filled before the test observed %v", record.kind)
-		}
-	}
-
 	h := &harness{
-		t:           t,
-		f:           f,
-		model:       m,
-		msgs:        make(chan tea.Msg, 256),
-		done:        make(chan struct{}),
-		streamHooks: streamHooks,
+		t:     t,
+		f:     f,
+		model: m,
+		msgs:  make(chan tea.Msg, 256),
+		done:  make(chan struct{}),
 	}
 
 	// The window size arrives first, exactly as bubbletea delivers it.
@@ -925,38 +899,6 @@ func (h *harness) waitForFixture(why string, cond func() bool) {
 	h.await(why, cond)
 }
 
-// waitForStreamHook blocks until the model reports that a specific stream
-// transition has been applied, returning the exact model snapshot that fired
-// the hook.
-func (h *harness) waitForStreamHook(why string, want streamHookEvent, accept ...func(model) bool) model {
-	h.t.Helper()
-	timer := time.NewTimer(waitTimeout)
-	defer timer.Stop()
-	for {
-		select {
-		case got := <-h.streamHooks:
-			if got.kind != want {
-				continue
-			}
-			if len(accept) == 0 || accept[0](got.model) {
-				return got.model
-			}
-		case <-timer.C:
-			h.t.Fatalf("timed out waiting for %s\nframe at timeout:\n%s", why, h.view())
-		}
-	}
-}
-
-func (h *harness) drainStreamHooks() {
-	for {
-		select {
-		case <-h.streamHooks:
-		default:
-			return
-		}
-	}
-}
-
 // await is the shared wait, and it exists to render the failure frame at the
 // moment of FAILURE rather than at the moment of the call.
 //
@@ -1059,10 +1001,10 @@ func TestStartupLoadsEveryPaneAndBothLiveHeaderFieldsWithoutWaitingAnInterval(t 
 	f := newFixtureDashboard(t)
 	h := newHarness(t, f)
 
-	// The panes, each asserted through a value that can only be on screen
+	// The four panes, each asserted through a value that can only be on screen
 	// if that pane's own message was delivered.
 	h.waitForView("the Agents pane to render the polled roster", func(v string) bool {
-		return strings.Contains(v, "Scanner") && strings.Contains(v, "Reviewer")
+		return strings.Contains(v, "scanner") && strings.Contains(v, "reviewer")
 	})
 	h.waitForView("the Governor pane to render live governor state", func(v string) bool {
 		// The pane case-folds the wire's mode.
@@ -1075,9 +1017,6 @@ func TestStartupLoadsEveryPaneAndBothLiveHeaderFieldsWithoutWaitingAnInterval(t 
 	})
 	h.waitForView("the Events pane to render polled audit rows", func(v string) bool {
 		return strings.Contains(v, "auditnewest")
-	})
-	h.waitForView("the Runs pane to render polled active runs", func(v string) bool {
-		return strings.Contains(v, "hivecommons/hive#8309")
 	})
 
 	// Both LIVE header fields. `ws:` is excluded on purpose — it is connection
@@ -1169,33 +1108,30 @@ func TestStreamEventUpdatesAgentAndGovernorStateImmediately(t *testing.T) {
 	// construction and SURGE is stable. The contradiction still does all the
 	// work it was designed to do: a SURGE header cannot have come from a poll.
 	f.publish(t, "", integrationStatusBusy)
-	firstEvent := h.waitForStreamHook("the first stream event to be applied", streamHookApplied)
-	if !firstEvent.sseConnected {
-		t.Fatal("the first stream event did not mark the stream connected")
-	}
-	if got := firstEvent.reconcileInterval; got != sseReconcileInterval {
-		t.Fatalf("first stream event left reconcileInterval = %v, want %v", got, sseReconcileInterval)
-	}
+	h.waitFor("the connection state to become connected on the first event", func(m model) bool {
+		return m.sseConnected
+	})
+	h.waitFor("the reconcile cadence to stretch so no poll can overwrite the event", func(m model) bool {
+		return m.reconcileInterval == sseReconcileInterval
+	})
 	h.settle()
 	f.publish(t, "", integrationStatusBusy)
-	secondEvent := h.waitForStreamHook("the second stream event to be applied", streamHookApplied)
 
-	view := secondEvent.View()
-	if !strings.Contains(view, "governor: SURGE") {
-		t.Fatalf("the header governor mode did not follow the stream event:\n%s", view)
-	}
-	if !strings.Contains(view, "ws: "+wsConnected) {
-		t.Fatalf("the header ws field did not report the live stream:\n%s", view)
-	}
-	agents, ok := secondEvent.panes[0].(panes.Agents)
-	if !ok {
-		t.Fatal("pane 0 is not an Agents pane")
-	}
-	// scanner is running per /api/agents and PAUSED per the stream.
-	name, paused, ok := agents.SelectedAgent()
-	if !ok || name != "scanner" || !paused {
-		t.Fatalf("stream agent state did not reach the Agents pane: name=%q paused=%v ok=%v", name, paused, ok)
-	}
+	h.waitForView("the header governor mode to follow the stream event", func(v string) bool {
+		return strings.Contains(v, "governor: SURGE")
+	})
+	h.waitForView("the header ws field to report the live stream", func(v string) bool {
+		return strings.Contains(v, "ws: "+wsConnected)
+	})
+	h.waitFor("the stream's agent states to reach the Agents pane", func(m model) bool {
+		agents, ok := m.panes[0].(panes.Agents)
+		if !ok {
+			return false
+		}
+		// scanner is running per /api/agents and PAUSED per the stream.
+		name, paused, ok := agents.SelectedAgent()
+		return ok && name == "scanner" && paused
+	})
 }
 
 // TestStreamEventDoesNotBlankTheConfiguredGovernorInterval is T29's regression,
@@ -1223,25 +1159,21 @@ func TestStreamEventDoesNotBlankTheConfiguredGovernorInterval(t *testing.T) {
 	// for the stretch first, then publishing again, makes the event the last
 	// writer by construction. See the stream-drop test for the full note.
 	f.publish(t, "", integrationStatusBusy)
-	firstEvent := h.waitForStreamHook("the first stream event to be applied", streamHookApplied)
-	if !firstEvent.sseConnected {
-		t.Fatal("the first stream event did not mark the stream connected")
-	}
-	if got := firstEvent.reconcileInterval; got != sseReconcileInterval {
-		t.Fatalf("first stream event left reconcileInterval = %v, want %v", got, sseReconcileInterval)
-	}
+	h.waitFor("the stream to be healthy", func(m model) bool { return m.sseConnected })
+	h.waitFor("the reconcile cadence to stretch", func(m model) bool {
+		return m.reconcileInterval == sseReconcileInterval
+	})
 	h.settle()
 	f.publish(t, "", integrationStatusBusy)
-	secondEvent := h.waitForStreamHook("the second stream event to be applied", streamHookApplied)
-	if v := secondEvent.View(); !strings.Contains(v, "governor: SURGE") {
-		t.Fatalf("the stream event did not land:\n%s", v)
-	}
+	h.waitForView("the stream event to land", func(v string) bool {
+		return strings.Contains(v, "governor: SURGE")
+	})
 
-	if got := secondEvent.governorInterval; got != 15*time.Minute {
+	if got := h.snapshot().governorInterval; got != 15*time.Minute {
 		t.Fatalf("a stream event carrying no interval overwrote the cached one: got %v, want 15m", got)
 	}
 	// And the frame still renders it, which is the operator-visible half.
-	if v := secondEvent.View(); strings.Contains(v, "next eval —") {
+	if v := h.view(); strings.Contains(v, "next eval —") {
 		t.Errorf("the Governor pane reverted next eval to unknown after a stream event:\n%s", v)
 	}
 }
@@ -1348,32 +1280,24 @@ func TestStreamDropActivatesPollFallbackPreservesDataAndReconnectsOnce(t *testin
 	// seconds, so the second event is the last writer by construction and the
 	// SURGE assertion below is testing the stream rather than a race.
 	f.publish(t, "", integrationStatusBusy)
-	firstEvent := h.waitForStreamHook("the first stream event to be applied", streamHookApplied)
-	if !firstEvent.sseConnected {
-		t.Fatal("the first stream event did not mark the stream connected")
-	}
-	if got := firstEvent.reconcileInterval; got != sseReconcileInterval {
-		t.Fatalf("first stream event left reconcileInterval = %v, want %v", got, sseReconcileInterval)
-	}
+	h.waitFor("the stream to be healthy", func(m model) bool { return m.sseConnected })
+	h.waitFor("the reconcile cadence to stretch", func(m model) bool {
+		return m.reconcileInterval == sseReconcileInterval
+	})
 	h.settle()
 	f.publish(t, "", integrationStatusBusy)
-	secondEvent := h.waitForStreamHook("the second stream event to be applied", streamHookApplied)
-	if v := secondEvent.View(); !strings.Contains(v, "governor: SURGE") {
-		t.Fatalf("stream-sourced governor mode did not render:\n%s", v)
-	}
+	h.waitForView("the stream-sourced governor mode", func(v string) bool {
+		return strings.Contains(v, "governor: SURGE")
+	})
 
 	connectionsBefore := f.streamConnections()
-	h.drainStreamHooks()
 	f.dropStream()
 
 	// (a) The connection state changes, and the header says so.
-	fallback := h.waitForStreamHook("the model to activate poll fallback after the drop", streamHookFallbackActivated)
-	if fallback.sseConnected {
-		t.Fatal("the stream drop did not mark the stream disconnected")
-	}
-	if v := fallback.View(); !strings.Contains(v, "ws: "+wsNotConnected) {
-		t.Fatalf("the header did not report the stream is down:\n%s", v)
-	}
+	h.waitFor("the model to notice the drop", func(m model) bool { return !m.sseConnected })
+	h.waitForView("the header to report the stream is down", func(v string) bool {
+		return strings.Contains(v, "ws: "+wsNotConnected)
+	})
 
 	// (b) The poll fallback is reactivated at the fast cadence.
 	//
@@ -1390,13 +1314,13 @@ func TestStreamDropActivatesPollFallbackPreservesDataAndReconnectsOnce(t *testin
 	// pollInterval. The assertion reads the FIELD the moment it changes, and
 	// the fallback's first fetch is issued immediately by sseDisconnected
 	// rather than one interval later, which is what (d) below observes.
-	if got := fallback.reconcileInterval; got != pollInterval {
-		t.Fatalf("reconcile cadence after stream drop = %v, want %v", got, pollInterval)
-	}
+	h.waitFor("the reconcile cadence to return to the fallback interval", func(m model) bool {
+		return m.reconcileInterval == pollInterval
+	})
 
 	// (c) LAST-GOOD DATA SURVIVES. The panes and the two data header fields
 	// keep what they had — a drop changes `ws:`, not what is known.
-	view := fallback.View()
+	view := h.view()
 	if !strings.Contains(view, "hive: acceptance-hive") {
 		t.Errorf("the hive identity was blanked by a stream drop:\n%s", view)
 	}
@@ -1408,24 +1332,18 @@ func TestStreamDropActivatesPollFallbackPreservesDataAndReconnectsOnce(t *testin
 	}
 
 	// (d) It reconnects, and exactly one reader loop exists afterwards.
-	dropGen := fallback.sseGen
-	reopened := h.waitForStreamHook("the stream to be re-dialled after the drop", streamHookOpened, func(m model) bool {
-		return m.sseGen == dropGen
+	h.waitForFixture("the stream to be re-dialled after the drop", func() bool {
+		return f.streamConnections() > connectionsBefore
 	})
-	if reopened.sse == nil {
-		t.Fatal("the re-dialled stream was not installed")
-	}
+	h.waitFor("a live stream to be installed again", func(m model) bool {
+		return m.sse != nil
+	})
 
 	// One event, one delivery. A duplicated reader loop would consume the
 	// single frame published here and leave the other loop waiting, or would
 	// double-deliver; either way the connection count is the direct evidence.
 	f.publish(t, "", integrationStatus)
-	reconnected := h.waitForStreamHook("the reconnected stream event to be applied", streamHookApplied, func(m model) bool {
-		return m.sseGen == dropGen
-	})
-	if !reconnected.sseConnected {
-		t.Fatal("the reconnected stream event did not mark the stream connected")
-	}
+	h.waitFor("the reconnected stream to be healthy", func(m model) bool { return m.sseConnected })
 
 	h.settle()
 	if got, want := f.streamConnections(), connectionsBefore+1; got != want {
@@ -1485,8 +1403,8 @@ func TestFocusCyclesAndNavigationTargetsTheDisplayedSelection(t *testing.T) {
 		return ok && name == "quality"
 	})
 
-	// tab cycles forward through all panes and back to Agents.
-	for want := 1; want <= paneCount-1; want++ {
+	// tab cycles forward through all four panes and back to Agents.
+	for want := 1; want <= 3; want++ {
 		h.key("tab")
 		h.waitFor(fmt.Sprintf("focus to reach pane %d", want), func(m model) bool {
 			return m.focus == want
@@ -1500,8 +1418,6 @@ func TestFocusCyclesAndNavigationTargetsTheDisplayedSelection(t *testing.T) {
 	h.waitFor("shift+tab to wrap backward to the last pane", func(m model) bool {
 		return m.focus == paneCount-1
 	})
-	h.key("shift+tab")
-	h.waitFor("shift+tab to focus Events from Runs", func(m model) bool { return m.focus == paneEventsIndex })
 
 	// With Events focused, j/k drive the EVENTS pane, not Agents. The Agents
 	// selection is the control: it must not move.
@@ -1695,19 +1611,9 @@ func TestKickHitsTheEscapedEndpointExactlyOnceAndRendersTheQueuedStatus(t *testi
 	h.waitForRoster("scanner")
 
 	// Three presses; only one request may leave, because kickPending bounds it.
-	//
-	// The kick is GATED so the pending window is observable at all: the
-	// fixture otherwise answers instantly, and if the test goroutine is
-	// descheduled between presses the first result can clear kickPending
-	// before the second press is delivered, letting a second request leave
-	// (#13191). Holding the response keeps all three presses inside the window.
-	release := f.gate("/api/kick/scanner")
 	h.key("K")
 	h.key("K")
 	h.key("K")
-	h.waitFor("the kick to be in flight", func(m model) bool { return m.kickPending == "scanner" })
-	h.settle()
-	release()
 
 	h.waitForView("the footer to report the kick was queued", func(v string) bool {
 		return strings.Contains(v, "kick queued for scanner")
@@ -2174,20 +2080,6 @@ func footerAdvertises(key string) bool {
 		key = "tab"
 	case "ctrl+c":
 		key = "q"
-	case "enter":
-		// Help's "z / enter" zoom pair; the footer names only `z zoom` (#23374).
-		key = "z"
-	case "C", "Q":
-		// The Contributors roster (#23382) and the read-only review queue
-		// (#23377) are deliberately left out of the strip: either one would
-		// push the footer past comfortableWidth. See the footerText comment
-		// in app.go; help is where both are listed.
-		return true
-	case "i", "c":
-		// The agent detail view (#23376) and the agent controls (#23375) are
-		// Agents-pane keys and, like `C`, are left out of the strip: the footer
-		// is already at comfortableWidth. Help is where they are listed.
-		return true
 	case "↓", "↑", "j", "k":
 		// Pane-local movement. The footer names the panes' actions, not their
 		// cursors, and help marks these as pane-scoped rather than global.
@@ -2377,7 +2269,7 @@ func TestResizeBelowAndAboveTheMinimumSwapsTheFrameCleanly(t *testing.T) {
 	h := newHarness(t, f)
 
 	h.waitForView("the full frame to load", func(v string) bool {
-		return strings.Contains(v, "Scanner") && strings.Contains(v, "hive: acceptance-hive")
+		return strings.Contains(v, "scanner") && strings.Contains(v, "hive: acceptance-hive")
 	})
 
 	// Below the minimum in WIDTH.
@@ -2402,8 +2294,9 @@ func TestResizeBelowAndAboveTheMinimumSwapsTheFrameCleanly(t *testing.T) {
 	// Back above the minimum: the full frame returns WITH its data intact.
 	h.send(tea.WindowSizeMsg{Width: testTermWidth, Height: testTermHeight})
 	h.waitForView("the full frame to return with its data", func(v string) bool {
-		return strings.Contains(v, "Scanner") &&
-			strings.Contains(v, "hive: acceptance-hive")
+		return strings.Contains(v, "scanner") &&
+			strings.Contains(v, "hive: acceptance-hive") &&
+			strings.Contains(v, "auditnewest")
 	})
 	if strings.Contains(h.view(), "terminal too small") {
 		t.Error("the too-small message survived a resize back above the minimum")

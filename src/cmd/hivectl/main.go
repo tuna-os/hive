@@ -10,8 +10,7 @@ import (
 func main() {
 	command := commands.NewRootCommand(os.Stdin, os.Stdout, os.Stderr)
 	if err := command.Execute(); err != nil {
-		// Redacted: cobra quotes unknown commands and arguments verbatim.
-		fmt.Fprintln(os.Stderr, "Error:", commands.RedactTokens(err.Error()))
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(commands.ExitCode(err))
 	}
 }

@@ -75,5 +75,3 @@ func gatewayStatusAfter(a, b inferencehealth.GatewayStatus) bool {
 	}
 	return at.After(bt)
 }
-
-type serverGatewayHealthStore = inferencehealth.Store

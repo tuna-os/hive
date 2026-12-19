@@ -30,7 +30,7 @@ func NewClient(baseURL string, logger *slog.Logger) *Client {
 		baseURL: baseURL,
 		httpClient: &http.Client{
 			Timeout:       defaultTimeout,
-			CheckRedirect: knowledgeRedirectPolicy,
+			CheckRedirect: knowledgeNoRedirectToPrivate,
 		},
 		logger: logger,
 	}

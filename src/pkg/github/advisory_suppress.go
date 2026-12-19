@@ -8,6 +8,41 @@ import (
 	"time"
 )
 
+// Advisory-digest repeat suppression (#5507).
+//
+// The digest write path already had a skip-if-unchanged guard (#4818) keyed on
+// a sha256 of the FINAL comment body. That guard never fired in practice,
+// because FormatDigestMarkdown stamps d.GeneratedAt into the body in two
+// places — the "## 🐝 Advisory Digest — 2026-08-31 04:00 UTC" header and the
+// "evaluated <RFC3339>" clause of the zero-finding line. Every cycle therefore
+// produced a unique body hash, so every cycle wrote. On a spoke where all
+// agents were login-blocked and no finding ever changed, that turned into ~250
+// comments on ibm/alchemy-logging#686, the vast majority reading "0 findings".
+//
+// Two guards close it, both computed from the MATERIAL content of a digest —
+// the findings, counts and prose — with every timestamp and formatting-churn
+// artifact removed:
+//
+//  1. identical: the material fingerprint of the digest about to be posted
+//     matches the material fingerprint of the digest already on the target.
+//  2. zero_finding_cap: both the pending and the posted digest report zero
+//     findings, and the posted one is younger than
+//     zeroFindingDigestMinInterval. A zero-finding digest carries no news, so
+//     one per target per 48h is plenty even when its wording drifts.
+//
+// Guard 2 applies ONLY when BOTH digests are zero-finding. A digest that goes
+// 0 findings → 3 findings is material news and posts immediately, inside the
+// window or not.
+//
+// State: there is deliberately no new persistent store. The comparison baseline
+// is the digest comment ALREADY ON THE TARGET, which the post path fetches
+// anyway (findDigestComment). That makes both guards inherently restart-safe:
+// a governor that restarts re-reads the same comment and reaches the same
+// decision. The observed failure was on login-blocked spokes, which restart
+// often, so in-memory-only state would have forgotten and resumed spamming —
+// exactly the bug. The pre-existing in-memory #4818 hash guard is retained on
+// top as a cheap fast path; it is an optimization, not the correctness gate.
+
 const (
 	// zeroFindingDigestMinInterval is the minimum time between two
 	// zero-finding advisory digests on the SAME target. A digest reporting no
@@ -25,11 +60,6 @@ const (
 	// zero-finding digest posted inside zeroFindingDigestMinInterval of the
 	// previous zero-finding digest on the same target.
 	suppressReasonZeroFindingCap = "zero_finding_cap"
-	// suppressReasonMinInterval marks a digest whose material content DID
-	// change but whose target was written less than the configured
-	// digest_min_interval ago (#17435). The change is not lost: the next
-	// cycle after the window re-renders and posts it.
-	suppressReasonMinInterval = "min_interval"
 )
 
 // AuditActionAdvisoryDigestSuppressed is the audit action recorded when a
@@ -58,10 +88,6 @@ var volatileDigestPatterns = []*regexp.Regexp{
 	// Commit-pin footer: the snapshot SHA advances with every upstream push,
 	// which is repo churn rather than a change in what the agents found.
 	regexp.MustCompile(`\b[0-9a-f]{7,40}\b`),
-	// The upsert marker and its "Updated N times" footer (#17435): both are
-	// bookkeeping about the comment, not about the findings.
-	regexp.MustCompile(`<!-- hive:advisory-digest[^>]*-->`),
-	regexp.MustCompile(`(?m)^_?Updated \d+ times?\b[^\n]*$`),
 }
 
 // materialDigestFingerprint reduces a rendered digest body to a stable hash of
@@ -139,7 +165,7 @@ type digestSuppression struct {
 // hasPosted is false when the target carries no digest comment yet — the first
 // digest on a target ALWAYS posts, so a fresh advisory issue is never left
 // empty by the guards.
-func evaluateDigestSuppression(pending, posted string, hasPosted bool, postedAt, now time.Time, minInterval time.Duration) digestSuppression {
+func evaluateDigestSuppression(pending, posted string, hasPosted bool, postedAt, now time.Time) digestSuppression {
 	if !hasPosted {
 		return digestSuppression{}
 	}
@@ -152,12 +178,6 @@ func evaluateDigestSuppression(pending, posted string, hasPosted bool, postedAt,
 	if isZeroFindingDigest(pending) && isZeroFindingDigest(posted) &&
 		!postedAt.IsZero() && now.Sub(postedAt) < zeroFindingDigestMinInterval {
 		return digestSuppression{suppress: true, reason: suppressReasonZeroFindingCap}
-	}
-	// Changed-content floor (#17435): a digest whose live counts drift every
-	// eval cycle must not rewrite the comment every cycle. postedAt is the
-	// target's own updated_at, so the floor survives a governor restart.
-	if minInterval > 0 && !postedAt.IsZero() && now.Sub(postedAt) < minInterval {
-		return digestSuppression{suppress: true, reason: suppressReasonMinInterval}
 	}
 	return digestSuppression{}
 }

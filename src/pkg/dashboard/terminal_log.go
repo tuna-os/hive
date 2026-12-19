@@ -46,13 +46,7 @@ func (s *Server) handleAgentFullLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	explain := r.URL.Query().Get("explain")
-	log = prepareFullLog(log, explain)
-	// The explain-only view is a line selection, not the log, so it carries no
-	// header; every other view leads with the same framing as the archive.
-	if explain != "only" {
-		log = redactTokens(s.deps.AgentMgr.FullLogHeader(name)) + log
-	}
+	log = prepareFullLog(log, r.URL.Query().Get("explain"))
 
 	// text/plain so browsers render it as selectable, searchable text (Cmd/Ctrl-F
 	// works, Select-All copies cleanly) rather than trying to interpret it.

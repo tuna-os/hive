@@ -9,6 +9,8 @@ import (
 	"github.com/hivecommons/hive/pkg/config"
 )
 
+// ---------- validation constants ----------
+
 const (
 	// maxDisplayNameLen is the maximum length for agent display names.
 	maxDisplayNameLen = 64
@@ -22,6 +24,15 @@ const (
 	minStaleTimeout = 60
 	// maxStaleTimeout is the maximum stale timeout in seconds (24 hours).
 	maxStaleTimeout = 86400
+
+	// minHealthcheckInterval is the minimum healthcheck interval in seconds.
+	minHealthcheckInterval = 60
+	// maxHealthcheckInterval is the maximum healthcheck interval in seconds (1 hour).
+	maxHealthcheckInterval = 3600
+	// minRestartCooldown is the minimum restart cooldown in seconds.
+	minRestartCooldown = 10
+	// maxRestartCooldown is the maximum restart cooldown in seconds (1 hour).
+	maxRestartCooldown = 3600
 
 	// minBudgetPeriodDays is the minimum budget period in days.
 	minBudgetPeriodDays = 1
@@ -44,6 +55,8 @@ const (
 	// requiredLoggingDirPrefix is the required prefix for logging directories.
 	requiredLoggingDirPrefix = "/data/"
 )
+
+// ---------- regex patterns ----------
 
 var (
 	// colorPattern matches valid 3-digit or 6-digit hex color codes.
@@ -68,17 +81,9 @@ var knownRoles = map[string]bool{
 	"operations":    true,
 	"architect":     true,
 	"strategist":    true,
-	"experimenter":  true,
 	"outreach":      true,
 	"brainstorm":    true,
-	"redteam":       true,
-	"reviewer":      true,
 	"worker":        true,
-	// hive-doctor is a first-class role (hivecommons/hive#24939): a
-	// contributor's ClankeR can claim it to diagnose this hive on the
-	// contributor's behalf. It is registered here so an operator can create or
-	// edit an agent carrying the role from the dashboard's role field.
-	"hive-doctor": true,
 }
 
 // validBeadRoles is the set of valid bead roles.
@@ -98,6 +103,8 @@ func containsHTMLTags(s string) bool {
 	return htmlTagPattern.MatchString(s)
 }
 
+// ---------- agent config validation ----------
+
 // validateAgentGeneralInput validates all fields in an agent general config
 // update request. Returns nil if all fields are valid, or an error describing
 // the first invalid field found.
@@ -112,13 +119,6 @@ func validateAgentGeneralInput(body map[string]interface{}) error {
 	if v, ok := body["description"]; ok {
 		if s, ok := v.(string); ok {
 			if err := validateDescription(s); err != nil {
-				return err
-			}
-		}
-	}
-	if v, ok := body["bobSessionLabel"]; ok {
-		if s, ok := v.(string); ok {
-			if err := config.ValidateBobSessionLabel("bob.session_label", strings.TrimSpace(s)); err != nil {
 				return err
 			}
 		}
@@ -139,14 +139,10 @@ func validateAgentGeneralInput(body map[string]interface{}) error {
 	}
 	if v, ok := body["role"]; ok {
 		if s, ok := v.(string); ok {
-			// One spelling means one thing: the stored role is normalized, so
-			// validation reads the same form the lane, the swarm and the token
-			// tier compare against.
-			role := config.NormalizeRole(s)
-			if role == "" {
+			if s == "" {
 				return fmt.Errorf("role must not be empty")
 			}
-			if !knownRoles[role] {
+			if !knownRoles[s] {
 				return fmt.Errorf("role must be one of: %s", knownRolesList())
 			}
 		}
@@ -163,34 +159,6 @@ func validateAgentGeneralInput(body map[string]interface{}) error {
 			if !kickTemplatePattern.MatchString(s) {
 				return fmt.Errorf("kickTemplate must match pattern: alphanumeric/underscore/dot/hyphen ending in .md")
 			}
-		}
-	}
-	// repos: the agent's repository scope (#6204). An empty list is meaningful
-	// (it clears the scope, returning the agent to hive-wide); a list of blanks
-	// is not — it would read as "scoped" while matching nothing, quietly
-	// leaving the agent with no repos to work.
-	if v, ok := body["repos"]; ok {
-		arr, ok := v.([]interface{})
-		if !ok {
-			return fmt.Errorf("repos must be an array of repository names")
-		}
-		named := 0
-		for _, item := range arr {
-			s, ok := item.(string)
-			if !ok {
-				return fmt.Errorf("repos entries must be strings")
-			}
-			s = strings.TrimSpace(s)
-			if s == "" {
-				continue
-			}
-			if err := validateAgentRepoRef(s); err != nil {
-				return err
-			}
-			named++
-		}
-		if len(arr) > 0 && named == 0 {
-			return fmt.Errorf("repos was given but names no repository — send [] to clear the scope instead")
 		}
 	}
 	if v, ok := body["beadRole"]; ok {
@@ -231,21 +199,6 @@ func validateAgentGeneralInput(body map[string]interface{}) error {
 			}
 		}
 	}
-	if v, ok := body["continuousCooldown"]; ok {
-		if f, ok := v.(float64); ok {
-			if f <= 0 {
-				return fmt.Errorf("continuousCooldown must be positive seconds")
-			}
-		}
-	}
-	if v, ok := body["continuousBudgetPct"]; ok {
-		if f, ok := v.(float64); ok {
-			n := int(f)
-			if n < 1 || n > 100 {
-				return fmt.Errorf("continuousBudgetPct must be between 1 and 100")
-			}
-		}
-	}
 	return nil
 }
 
@@ -279,6 +232,8 @@ func validateLaunchCmd(s string) error {
 	return nil
 }
 
+// ---------- governor config validation ----------
+
 // validateGovernorThresholds validates that threshold values are non-negative
 // and that quiet <= busy <= surge ordering is maintained when all three are present.
 func validateGovernorThresholds(body map[string]int) error {
@@ -304,6 +259,17 @@ func validateGovernorThresholds(body map[string]int) error {
 	return nil
 }
 
+// validateGovernorHealth validates health configuration values.
+func validateGovernorHealth(healthcheckInterval, restartCooldown int) error {
+	if healthcheckInterval != 0 && (healthcheckInterval < minHealthcheckInterval || healthcheckInterval > maxHealthcheckInterval) {
+		return fmt.Errorf("healthcheckInterval must be between %d and %d seconds", minHealthcheckInterval, maxHealthcheckInterval)
+	}
+	if restartCooldown != 0 && (restartCooldown < minRestartCooldown || restartCooldown > maxRestartCooldown) {
+		return fmt.Errorf("restartCooldown must be between %d and %d seconds", minRestartCooldown, maxRestartCooldown)
+	}
+	return nil
+}
+
 // validateGovernorBudget validates budget configuration values.
 //
 // The #5508 sanity floor is deliberately NOT applied here. This signature
@@ -311,15 +277,9 @@ func validateGovernorThresholds(body map[string]int) error {
 // cannot tell a number the operator just typed from one already in the config.
 // The floor must only judge what a request actually SUPPLIED — see
 // validateSuppliedBudgetFloor, called from handleGovernorBudget.
-func validateGovernorBudget(totalTokens int64, usd float64, coinBudget float64, periodDays, criticalPct int) error {
+func validateGovernorBudget(totalTokens int64, periodDays, criticalPct int) error {
 	if totalTokens < 0 {
 		return fmt.Errorf("totalTokens must be >= 0")
-	}
-	if usd < 0 {
-		return fmt.Errorf("usd must be >= 0")
-	}
-	if coinBudget < 0 {
-		return fmt.Errorf("coinBudget must be >= 0")
 	}
 	if periodDays < minBudgetPeriodDays || periodDays > maxBudgetPeriodDays {
 		return fmt.Errorf("periodDays must be between %d and %d", minBudgetPeriodDays, maxBudgetPeriodDays)
@@ -409,29 +369,12 @@ func validateGovernorLabels(labels []string) error {
 	return nil
 }
 
+// ---------- helpers ----------
+
 func knownRolesList() string {
 	roles := make([]string, 0, len(knownRoles))
 	for r := range knownRoles {
 		roles = append(roles, r)
 	}
 	return strings.Join(roles, ", ")
-}
-
-// agentRepoRefPattern matches a repos-scope entry: a bare repository name, or
-// an explicit "owner/name" cross-org reference. Deliberately the same shape
-// project.repos accepts, so an operator can copy an entry across verbatim.
-var agentRepoRefPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$`)
-
-// validateAgentRepoRef rejects a scope entry that cannot name a repository —
-// a URL, a path, an owner/name/extra triple. Catching it here means the
-// operator sees it on the request that caused it rather than as an agent that
-// silently has nowhere to work.
-func validateAgentRepoRef(s string) error {
-	if len(s) > 200 {
-		return fmt.Errorf("repos entry %q is too long", s)
-	}
-	if !agentRepoRefPattern.MatchString(s) {
-		return fmt.Errorf("repos entry %q must be a repository name (\"console\") or an owner/name reference (\"laredo/cuga-agent\")", s)
-	}
-	return nil
 }

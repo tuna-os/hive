@@ -19,15 +19,12 @@ import (
 func fakeGitHubGHCR(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	waitForCommitOrderResolvers(t)
-	waitForCommitBehindResolvers(t)
 	srv := httptest.NewServer(handler)
 	oldGH, oldGHCR := githubAPIBase, ghcrBase
 	githubAPIBase = srv.URL
 	ghcrBase = srv.URL
 	t.Cleanup(func() {
-		waitChannelTargetRefreshes(t)
 		waitForCommitOrderResolvers(t)
-		waitForCommitBehindResolvers(t)
 		githubAPIBase, ghcrBase = oldGH, oldGHCR
 		srv.Close()
 	})
@@ -36,7 +33,7 @@ func fakeGitHubGHCR(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 
 func waitForCommitOrderResolvers(t *testing.T) {
 	t.Helper()
-	deadline := time.Now().Add(commitCompareTimeout + 2*time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for {
 		commitOrderMu.Lock()
 		inFlight := len(commitOrderInFlight)

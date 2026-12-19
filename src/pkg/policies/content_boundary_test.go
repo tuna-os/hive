@@ -20,7 +20,6 @@ func TestPRCapablePoliciesProtectPublishableContent(t *testing.T) {
 		"outreach-full.md",
 		"quality-full.md",
 		"quality-holdgated.md",
-		"redteam-holdgated.md",
 		"scanner-automerge.md",
 		"scanner-full.md",
 		"scanner-holdgated.md",
@@ -34,7 +33,6 @@ func TestPRCapablePoliciesProtectPublishableContent(t *testing.T) {
 	markers := []string{
 		"Attribution belongs ONLY in the issue or PR body and the DCO commit trailer.",
 		"NEVER write `Filed by`, ACMM levels, agent names, or hive run metadata inside any committed file.",
-		"When a change mirrors one made in another repository, link that repository's issue or PR only in the issue or PR body. Committed files cite this repository's own issues and PRs, or state the reasoning in place.",
 	}
 
 	for _, name := range policyNames {
