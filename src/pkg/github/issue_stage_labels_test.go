@@ -81,6 +81,7 @@ type issueStageServer struct {
 	// default); timelineGets counts the reads.
 	timelines    map[int][]map[string]any
 	timelineGets int
+	timelineFail bool
 	// pullRequests marks numbers GET /issues/N reports as pull requests,
 	// with their merged_at ("" = not merged), for the verified-close sweep.
 	pullRequests map[int]string
@@ -244,6 +245,10 @@ func newIssueStageServer(t *testing.T) *issueStageServer {
 			var n int
 			_, _ = sscanIssue(rest, &n)
 			s.timelineGets++
+			if s.timelineFail {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			out := s.timelines[n]
 			if out == nil {
 				out = []map[string]any{}
@@ -2147,6 +2152,26 @@ func TestSyncIssueStageLabels_MergedPRCloseSkipsIssueReopenedAfterMerge(t *testi
 		defer fake.mu.Unlock()
 		if fake.closed[64] != IssueStateReasonCompleted {
 			t.Fatalf("closed = %v, want #64 completed", fake.closed)
+		}
+	})
+
+	t.Run("timeline read fails: close held", func(t *testing.T) {
+		fake := newIssueStageServer(t)
+		c := issueStageTestClient(t, fake.srv, true)
+		store := stagelabels.NewStore("", stageNow)
+		fake.mu.Lock()
+		fake.timelineFail = true
+		fake.mu.Unlock()
+		result := &ActionableResult{}
+		result.Issues = IssueResultFromItems([]Issue{{Repo: "acme/widgets", Number: 64, Labels: []string{stagelabels.CoveredByPR.Label()}, ClaimContext: claim()}})
+		res := syncSeeded(t, fake, c, result, store, stageNow())
+		if res.MergedPRIssuesClosed != 0 || res.Comments != 0 {
+			t.Fatalf("result = %+v, want no close and no comment", res)
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if _, closed := fake.closed[64]; closed {
+			t.Fatalf("issue closed despite unreadable timeline (%q)", fake.closed[64])
 		}
 	})
 }
