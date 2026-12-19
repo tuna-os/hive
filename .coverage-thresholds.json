@@ -1,0 +1,25 @@
+{
+  "_comment": "Per-package coverage floors enforced on pull requests by the 'Check per-package coverage' step of .github/workflows/v2-tests.yml (PKG_THRESHOLD). This file mirrors them so tools can read the gate without parsing shell; src/pkg/github/coverage_thresholds_contract_test.go fails when the two disagree. Edit the workflow and this file together. coverage-hourly.yml keeps its own, looser scheduled-run floors.",
+  "gate": ".github/workflows/v2-tests.yml",
+  "default_floor": 90,
+  "floors": {
+    "dashboard": 84,
+    "hub": 87,
+    "agent": 89,
+    "intent": 87,
+    "tracing": 85,
+    "review": 80,
+    "retro": 82,
+    "github": 89,
+    "hivectl": 88,
+    "knowledge": 89,
+    "proxy": 89,
+    "ioscan": 96,
+    "sandbox": 98,
+    "pushbroker": 99,
+    "cmd/bd": 75,
+    "cmd/hive": 35,
+    "cmd/apiproxy": 13,
+    "cmd/hive-backup": 78
+  }
+}
