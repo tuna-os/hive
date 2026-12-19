@@ -39,9 +39,11 @@ checked.
 - **Option A.** If the broker supports per-agent scoped tokens with
   independent revocation, issue agents the narrowest grant per agent.
 - **Option B.** Otherwise, open a `tuna/v6` PR that removes
-  `OMP_AUTH_BROKER_TOKEN` from `agentExecEnvNames` and `NO_PROXY`. In that PR,
-  the hive gives per-agent tokens to agents. The raw broker token then stays on
-  the hive process.
+  `OMP_AUTH_BROKER_TOKEN` from `agentExecEnvNames`. In that PR, the hive gives
+  per-agent tokens to agents. The raw broker token then stays on the hive
+  process. Keep the `OMP_AUTH_BROKER_URL` host in `NO_PROXY` while agents still
+  call the broker directly. Remove it only if the hive proxies the broker calls
+  itself.
 
 Record the choice and date here: TO RECORD.
 
@@ -52,11 +54,13 @@ PR first. All four secrets live in the `/srv/hives` Docker Compose environment
 on the Spindle VPS (see [FORK.md](../FORK.md#where-the-fleet-runs)). The exact
 env file and variable names for each secret are TO RECORD unless noted.
 
-After each step, check every host (hub, school, reef). Use the health check
-from [Tuna OS deployment](../README.md#tuna-os-deployment) in the README.
-Confirm that the host answers and `/api/health` returns `{"status":"ok"}` (for
-example `curl -sf http://127.0.0.1:3001/api/health`). The port for each compose
-service is TO RECORD. Do the next step only when all three are healthy.
+After each step, check every host (hub, school, reef). The hosts are listed in
+[Tuna OS deployment](../README.md#tuna-os-deployment). For the spokes (school,
+reef), confirm that `/api/health` returns `{"status":"ok"}` (for example
+`curl -sf http://127.0.0.1:3001/api/health`). The hub does not serve
+`/api/health`. For the hub, confirm that `/api/hub/version` answers (for
+example `curl -sf http://127.0.0.1:3001/api/hub/version`). The port for each
+compose service is TO RECORD. Do the next step only when all three are healthy.
 
 | Order | Secret | Where it lives | Notes | Done (date, by) |
 | --- | --- | --- | --- | --- |
