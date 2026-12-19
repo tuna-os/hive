@@ -82,9 +82,9 @@ type Dependencies struct {
 	// the REPOSITORIES "Rescan" button, which must be safe to press at any
 	// time. Nil (the shape most tests construct) makes POST /api/repos/rescan
 	// answer 503 rather than pretending to have scanned.
-	RescanReposFunc func(ctx context.Context) (*ghpkg.ActionableResult, error)
-	AdvisoryResetFunc     func(newPrimaryRepo string)
-	ReinitGitHubFunc      func(appID, installationID int64, keyFile string) error
+	RescanReposFunc   func(ctx context.Context) (*ghpkg.ActionableResult, error)
+	AdvisoryResetFunc func(newPrimaryRepo string)
+	ReinitGitHubFunc  func(appID, installationID int64, keyFile string) error
 	// ResolveAppKeyFileFunc resolves which App private key the process would
 	// actually sign with, given the configured key_file and app_id — the SAME
 	// resolution the boot and heartbeat-apply paths use (config value, then
@@ -104,8 +104,9 @@ type Dependencies struct {
 	// one whose PR deliberately did not claim to close it.
 	// repo is tried in the same spelling the ledger keys on (the config repo
 	// form); a nil func means "no claim data" and disables the check.
-	IssueClaimed func(repo string, number int) (ghpkg.IssueClaim, bool)
-	HookFire     func(context.Context, hooks.Payload)
+	IssueClaimed   func(repo string, number int) (ghpkg.IssueClaim, bool)
+	HookFire       func(context.Context, hooks.Payload)
+	OnReposUpdated func()
 }
 
 type NousState struct {

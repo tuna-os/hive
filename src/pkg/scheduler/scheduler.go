@@ -269,7 +269,8 @@ func (s *Scheduler) substituteTemplateWithPolicy(template string, actionable *gi
 		return "", true
 	}
 
-	reposList := strings.Join(s.cfg.Project.Repos, ", ")
+	activeRepos := s.cfg.Project.ActiveRepos()
+	reposList := strings.Join(activeRepos, ", ")
 	primaryRepo := s.cfg.Project.PrimaryRepo
 	fullPrimaryRepo := fmt.Sprintf("%s/%s", s.cfg.Project.Org, primaryRepo)
 
@@ -602,7 +603,8 @@ func (s *Scheduler) buildReposSection() string {
 	host := s.cfg.GitHub.ResolvedBaseURL() // always a full URL; github.com or the GHE instance
 	b.WriteString(fmt.Sprintf("AUTHORIZED REPOS (all on %s — you may ONLY interact with these):\n", host))
 	org := s.cfg.Project.Org
-	for _, repo := range s.cfg.Project.Repos {
+	activeRepos := s.cfg.Project.ActiveRepos()
+	for _, repo := range activeRepos {
 		full := repo
 		if !strings.Contains(repo, "/") {
 			full = org + "/" + repo
@@ -630,10 +632,10 @@ func (s *Scheduler) buildReposSection() string {
 	// touched (root-caused on a live 3-repo hive: sec-check scanned only
 	// the primary across every session). The kick is the one place every
 	// agent/template combination sees, so the instruction lives here.
-	if len(s.cfg.Project.Repos) > 1 {
+	if len(activeRepos) > 1 {
 		primary := s.cfg.Project.PrimaryRepo
-		if primary == "" {
-			primary = s.cfg.Project.Repos[0]
+		if primary == "" || s.cfg.Project.IsRepoInactive(primary) {
+			primary = activeRepos[0]
 		}
 		b.WriteString(fmt.Sprintf(`🔁 MULTI-REPO COVERAGE — REQUIRED: this project has %d authorized repos; ALL of them are in scope, not just the primary (%s).
 Your workdir is, at most, a checkout of the primary repo — never of the others. Each session, pick the authorized repo you have LEAST RECENTLY covered (check your beads and the [<your-role>] issues you previously filed in each repo) and work THAT repo this session:
@@ -641,7 +643,7 @@ Your workdir is, at most, a checkout of the primary repo — never of the others
   - Pass the chosen repo EXPLICITLY to every gh command: --repo "<org>/<repo>" (do not rely on $HIVE_REPO, which always names the primary repo).
   - $HIVE_REPOS lists every authorized repo, comma-separated.
 ⛔ Do NOT default to the primary repo every session — repos you never visit accumulate unseen problems.
-`, len(s.cfg.Project.Repos), org+"/"+primary, strings.TrimRight(host, "/")))
+`, len(activeRepos), org+"/"+primary, strings.TrimRight(host, "/")))
 	}
 	return b.String()
 }
@@ -1246,7 +1248,7 @@ func (s *Scheduler) reposSection() string {
 	var b strings.Builder
 	host := s.cfg.GitHub.ResolvedBaseURL()
 	b.WriteString(fmt.Sprintf("## Project Repositories\n\nYour role covers these repositories, all on **%s** (this hive is single-host):\n", host))
-	for _, repo := range s.cfg.Project.Repos {
+	for _, repo := range s.cfg.Project.ActiveRepos() {
 		full := repo
 		if !strings.Contains(repo, "/") {
 			full = s.cfg.Project.Org + "/" + repo

@@ -4768,6 +4768,9 @@ func (s *Server) contributeAvailableRepos() []string {
 	s.statusMu.RLock()
 	if s.status != nil {
 		for _, repo := range s.status.Repos {
+			if repo.Inactive {
+				continue
+			}
 			name := repo.Full
 			if name == "" {
 				name = repo.Name
@@ -6358,7 +6361,7 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 		}
 		s.deps.Config.Project.Repos = stripped
 		if s.deps.GHClient != nil {
-			s.deps.GHClient.SetRepos(stripped)
+			s.deps.GHClient.SetRepos(s.deps.Config.Project.ActiveRepos())
 		}
 	}
 
@@ -6405,18 +6408,29 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 			s.deps.Config.GitHub.APIURL = prevAPIURL
 			if s.deps.GHClient != nil {
 				s.deps.GHClient.SetOrg(prevOrg)
-				s.deps.GHClient.SetRepos(prevRepos)
+				s.deps.GHClient.SetRepos(s.deps.Config.Project.ActiveRepos())
 			}
 			jsonError(w, "set a default repo before saving — one of the monitored repos must be marked as the default (the repo where the advisory issue is maintained)", http.StatusBadRequest)
 			return
 		}
 	}
 
+	if s.deps.Config.Project.PruneInactiveRepos() && s.deps.GHClient != nil {
+		s.deps.GHClient.SetRepos(s.deps.Config.Project.ActiveRepos())
+	}
+
 	if err := s.saveConfig(); err != nil {
 		s.logger.Error("failed to persist config", "error", err)
 	}
-	if s.deps.EnumerateFunc != nil {
-		go s.deps.EnumerateFunc()
+	if s.deps.OnReposUpdated != nil || s.deps.EnumerateFunc != nil {
+		go func() {
+			if s.deps.OnReposUpdated != nil {
+				s.deps.OnReposUpdated()
+			}
+			if s.deps.EnumerateFunc != nil {
+				s.deps.EnumerateFunc()
+			}
+		}()
 	}
 	s.auditFromRequest(r, "config_governor_repos", auditDetail("section", "repos"), "")
 	s.refreshAndPersist()

@@ -511,12 +511,13 @@ type VarDef struct {
 }
 
 type ProjectConfig struct {
-	Org         string   `yaml:"org"`
-	Name        string   `yaml:"name"`
-	Repos       []string `yaml:"repos"`
-	AIAuthor    string   `yaml:"ai_author"`
-	PrimaryRepo string   `yaml:"primary_repo"`
-	OpenPRs     *bool    `yaml:"open_prs,omitempty"`
+	Org           string   `yaml:"org"`
+	Name          string   `yaml:"name"`
+	Repos         []string `yaml:"repos"`
+	InactiveRepos []string `yaml:"inactive_repos,omitempty"`
+	AIAuthor      string   `yaml:"ai_author"`
+	PrimaryRepo   string   `yaml:"primary_repo"`
+	OpenPRs       *bool    `yaml:"open_prs,omitempty"`
 	// Forge selects the source forge for this project: "github" (default) or
 	// "gitlab". It is additive — an absent value means GitHub, so existing
 	// GitHub-only configs are unaffected. Use ForgeKind() to read it with the
@@ -1915,11 +1916,11 @@ func (g GovernorConfig) EffectiveThreshold(modeName string, repoCount int) int {
 	return ScaleThreshold(base, repoCount, g.ThresholdScalingMode())
 }
 
-// RepoCount returns the number of repos this hive watches, for threshold
-// scaling. A hive with an empty repos: list still watches at least its primary
-// repo, so the floor is 1.
+// RepoCount returns the number of active repos this hive watches, for
+// threshold scaling. A hive with no active repos still watches at least its
+// primary repo, so the floor is 1.
 func (p ProjectConfig) RepoCount() int {
-	if n := len(p.Repos); n > 0 {
+	if n := len(p.ActiveRepos()); n > 0 {
 		return n
 	}
 	return 1
@@ -4553,6 +4554,9 @@ func (c *Config) applyDefaults() {
 	}
 	if len(c.Project.Repos) > 0 && c.Project.Org != "" {
 		c.Project.Repos, _ = NormalizeProjectRepos(c.Project.Org, c.Project.Repos)
+	}
+	if len(c.Project.InactiveRepos) > 0 && c.Project.Org != "" {
+		c.Project.InactiveRepos, _ = NormalizeProjectRepos(c.Project.Org, c.Project.InactiveRepos)
 	}
 	if c.Dashboard.Port == 0 {
 		c.Dashboard.Port = defaultDashboardPort

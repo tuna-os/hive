@@ -1736,6 +1736,20 @@ func (m *Manager) GetACMMLevel() int {
 	return m.project.ACMMLevel
 }
 
+// UpdateProjectRepos updates the cached active repository list and primary repo
+// used when exporting HIVE_REPO and HIVE_REPOS to agent sessions.
+func (m *Manager) UpdateProjectRepos(repos []string, primaryRepo string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := make([]string, len(repos))
+	copy(cp, repos)
+	m.project.Repos = cp
+	m.project.PrimaryRepoName = primaryRepo
+}
+
 func NewManager(agents map[string]config.AgentConfig, logger *slog.Logger, project ProjectContext) *Manager {
 	workDir := os.Getenv("HIVE_WORK_DIR")
 	if workDir == "" {
