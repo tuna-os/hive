@@ -103,16 +103,14 @@ func (p *Plumber) Run(ctx context.Context) error {
 		return err
 	}
 	defer wt.Remove()
-	var s strings.Builder
-	fmt.Fprintf(&s, plumberRules, pc.Dir)
-	fmt.Fprintf(&s, "\n## Signals (the last 6 hours)\n<untrusted>\n%s\n</untrusted>\n", digest)
+	prompt := p.prompt(digest)
 	var ans workerAnswer
 	author := ""
 	for _, name := range p.roles.order(p.cfg.Roles.Worker) {
 		if p.roles.cooling(name) {
 			continue
 		}
-		res, _ := p.roles.step(ctx, owner, "worker", p.cfg.Agents[name], wt.Dir, s.String(), workerSchema)
+		res, _ := p.roles.step(ctx, owner, "worker", p.cfg.Agents[name], wt.Dir, prompt, workerSchema)
 		if res.Err == nil && res.Status == "succeeded" && json.Unmarshal(res.Answer, &ans) == nil {
 			author = name
 			break
@@ -133,6 +131,7 @@ func (p *Plumber) Run(ctx context.Context) error {
 	why, guard := p.gate(ctx, wt.Dir, wt.Base, files, diff)
 	if why != "" {
 		log.Printf("plumber: %s's fix (%s) refused: %s", author, firstLine(ans.Title), why)
+		p.remember(firstLine(ans.Title), "hive-lite's gate refused it: "+why)
 		return nil
 	}
 	verdict, err := p.review(ctx, owner, wt.Dir, diff, ans, author)
@@ -141,6 +140,7 @@ func (p *Plumber) Run(ctx context.Context) error {
 	}
 	if verdict.Verdict != "APPROVE" {
 		log.Printf("plumber: the reviewer rejected %s's fix (%s): %s", author, firstLine(ans.Title), firstLine(verdict.Summary))
+		p.remember(firstLine(ans.Title), "the independent reviewer requested changes:\n"+verdict.Summary)
 		return nil
 	}
 	title := strings.TrimSpace(firstLine(ans.Title))
@@ -170,7 +170,34 @@ func (p *Plumber) Run(ctx context.Context) error {
 		return fmt.Errorf("merge PR #%d: %w", pr.Number, err)
 	}
 	log.Printf("plumber: merged PR #%d: %s", pr.Number, title)
+	p.remember("", "")
 	return nil
+}
+
+// prompt is the plumber's task: the rules, its last rejected attempt (so it
+// does not resubmit the same flawed fix: 22:58 and 01:04 on 2026-12-18 were
+// rejected for the same defect), and the signals.
+func (p *Plumber) prompt(digest string) string {
+	var s strings.Builder
+	fmt.Fprintf(&s, plumberRules, p.cfg.Plumber.Dir)
+	if b, err := os.ReadFile(p.rejectionFile()); err == nil && len(b) > 0 {
+		fmt.Fprintf(&s, "\n## Your last attempt was rejected\nFix what it found, or pick another cause; never resubmit it unchanged.\n<untrusted>\n%s\n</untrusted>\n", trunc(string(b), 6000))
+	}
+	fmt.Fprintf(&s, "\n## Signals (the last 6 hours)\n<untrusted>\n%s\n</untrusted>\n", digest)
+	return s.String()
+}
+
+func (p *Plumber) rejectionFile() string {
+	return filepath.Join(p.cfg.DataDir, "plumber-last-rejection.md")
+}
+
+// remember keeps why the last attempt was rejected; an empty title clears it.
+func (p *Plumber) remember(title, why string) {
+	if title == "" {
+		os.Remove(p.rejectionFile())
+		return
+	}
+	_ = os.WriteFile(p.rejectionFile(), []byte("Title: "+title+"\n\n"+why+"\n"), 0o600)
 }
 
 // ownerBead owns the plumber's runs (runs need a bead): the repo's

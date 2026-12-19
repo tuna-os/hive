@@ -3430,3 +3430,23 @@ func TestDeployConfigsCapSessionCPUs(t *testing.T) {
 		}
 	}
 }
+
+// The plumber's fix was rejected at 22:58 and again at 01:04 for the same
+// defect (an adopted PR keeps the old run's body, so a partial retry could
+// still say Closes #N): it never saw why its last attempt was refused. The
+// rejection is kept, survives a restart, and goes into the next prompt.
+func TestPlumberSeesItsLastRejection(t *testing.T) {
+	cfg := &Config{DataDir: t.TempDir()}
+	cfg.Plumber.Dir = "lite"
+	p := &Plumber{cfg: cfg}
+	p.remember("🐛 hive-lite: adopt the existing PR", "the adopted PR keeps the old run's title and body")
+	again := &Plumber{cfg: cfg} // after a restart
+	pr := again.prompt("some clogs")
+	if !strings.Contains(pr, "adopt the existing PR") || !strings.Contains(pr, "keeps the old run's title and body") {
+		t.Fatalf("the last rejection is not in the prompt:\n%s", pr)
+	}
+	again.remember("", "") // a merged fix clears it
+	if strings.Contains(again.prompt("x"), "last attempt") {
+		t.Fatal("a cleared rejection is still shown")
+	}
+}
