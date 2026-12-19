@@ -6,20 +6,20 @@ needs someone with access to the live broker and to `/srv/hives`.
 
 ## Background
 
+Commit `b4c7ceb` on `tuna/v6` fixed
 [GHSA-m37r-9px3-r587](https://github.com/tuna-os/hive/security/advisories/GHSA-m37r-9px3-r587)
-was fixed on `tuna/v6` in `b4c7ceb`: agents get an environment allowlist, so
-hive credentials stay out of their environment. Two kinds of credential reach
-agents on purpose, because their backend CLIs need them:
-`OMP_AUTH_BROKER_URL` / `OMP_AUTH_BROKER_TOKEN`, and the model API keys a CLI
-reads from its environment. The repo-side audit shipped in PR #250
-(`src/docs/security-model.md` on `tuna/v6`). Nobody has recorded what the broker
-token authorizes. [FORK.md](../FORK.md#what-the-fleet-runs) says the fleet has
-run stock upstream v6.80.0 since 2026-12-04, so first confirm, on each hive,
-whether the `agentExecEnv` allowlist is running at all.
+with an allowlist for agent environments, so hive credentials stay out of
+them. Two kinds of credential reach agents on purpose, because their backend
+CLIs need them: `OMP_AUTH_BROKER_URL` / `OMP_AUTH_BROKER_TOKEN`, and the model
+API keys a CLI reads from its environment. The repo-side audit shipped in PR #250
+(`src/docs/security-model.md` on `tuna/v6`). Nobody has recorded what the
+broker token authorizes. [FORK.md](../FORK.md#what-the-fleet-runs) says the
+fleet has run stock upstream v6.80.0 since 2026-12-04, so confirm whether each
+hive uses the `agentExecEnv` allowlist.
 
 ## Step 0: confirm what each hive runs
 
-For hub, reef and school, record the running binary (see
+For hub, reef and school, record the binary on each host (see
 [FORK.md](../FORK.md#what-the-fleet-runs)) and whether it contains the
 `agentExecEnv` allowlist from `b4c7ceb`. TO RECORD.
 
@@ -39,25 +39,24 @@ checked.
 - **Option A.** If the broker supports per-agent scoped tokens with
   independent revocation, issue agents the narrowest grant per agent.
 - **Option B.** Otherwise, open a `tuna/v6` PR that removes
-  `OMP_AUTH_BROKER_TOKEN` from `agentExecEnvNames` and `NO_PROXY`, and gives
-  agents per-agent tokens minted by the hive. The raw broker token then stays
-  on the hive process.
+  `OMP_AUTH_BROKER_TOKEN` from `agentExecEnvNames` and `NO_PROXY`. In that PR,
+  the hive issues per-agent tokens to agents. The raw broker token then stays on
+  the hive process.
 
 Record the choice and date here: TO RECORD.
 
 ## Rotation checklist
 
-Rotate after the grant is recorded and, for Option B, after the PR is deployed.
-All four secrets live in the `/srv/hives` Docker Compose environment on the
-Spindle VPS (see [FORK.md](../FORK.md#where-the-fleet-runs)); the exact env
-file and variable names for each are TO RECORD unless noted.
+Rotate the secrets after you record the grant. Under Option B, also deploy the
+PR first. All four secrets live in the `/srv/hives` Docker Compose environment
+on the Spindle VPS (see [FORK.md](../FORK.md#where-the-fleet-runs)). The exact
+env file and variable names for each secret are TO RECORD unless noted.
 
-After each step, run the health check from the README's
-[Tuna OS deployment](../README.md#tuna-os-deployment) section for every host
-(hub, school, reef): the host answers and `/api/health` returns
-`{"status":"ok"}` (for example
-`curl -sf http://127.0.0.1:3001/api/health`; the port for each compose service
-is TO RECORD). Do the next step only when all three are healthy.
+After each step, check every host (hub, school, reef). Use the health check
+from [Tuna OS deployment](../README.md#tuna-os-deployment) in the README.
+Confirm that the host answers and `/api/health` returns `{"status":"ok"}` (for
+example `curl -sf http://127.0.0.1:3001/api/health`). The port for each compose
+service is TO RECORD. Do the next step only when all three are healthy.
 
 | Order | Secret | Where it lives | Notes | Done (date, by) |
 | --- | --- | --- | --- | --- |
@@ -67,5 +66,5 @@ is TO RECORD). Do the next step only when all three are healthy.
 | 4 | Mirror heartbeat key | TO RECORD | TO RECORD the procedure. | |
 
 The model API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and the like) also
-reach agents; rotating them is outside this issue, but note their scope here:
+reach agents. Key rotation is outside this issue, but record their scope here:
 TO RECORD.
