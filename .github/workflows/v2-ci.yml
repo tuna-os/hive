@@ -1074,4 +1074,4 @@ jobs:
             GIT_HASH=${{ github.sha }}
             GIT_SHORT=${{ github.sha }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max,ignore-error=true
+          cache-to: type=gha,mode=max
