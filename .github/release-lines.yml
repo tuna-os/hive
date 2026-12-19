@@ -233,6 +233,12 @@ pinned:
   # pull_request-only and never blocks, so it covers every line that takes Go
   # PRs; surviving-mutant data is equally useful on v4 backports.
   mutation-advisory.yml: []
+  # Fork-only prose lint (tuna-os/hive). Its push trigger names the fork's
+  # default branch, v4, which is not an upstream release line, so it names v4
+  # as an extra and excludes every release line.
+  ste.yml: [v4, -v5, -v6, -v7]
+  # Fork-only fleet health check (tuna-os/hive); same v4-only reasoning as ste.yml.
+  hive-health.yml: [v4, -v5, -v6, -v7]
 
 # Workflows that deliberately do NOT pin to the release lines. Each must keep a
 # wildcard branch filter; if one is ever narrowed to a fixed list, the guard

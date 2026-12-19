@@ -146,6 +146,27 @@ Choose how to run it:
 
 Use official images from `ghcr.io/hivecommons/hive`.
 
+## Tuna OS deployment
+
+TunaOS runs this fork on one VPS. Since 2026-10-25, the hub and both hives
+are Docker Compose services, not Kubernetes workloads.
+[FORK.md](FORK.md#what-the-fleet-runs) tells which binary each service runs.
+The hub lists two official hives and their public contribution guide.
+
+| Host | Role |
+| --- | --- |
+| [hub.tunaos.org](https://hub.tunaos.org) | Hub and [AI CLI donation guide](https://hub.tunaos.org/#contribute) |
+| [school.tunaos.org](https://school.tunaos.org) | School — OS, image builds, and installers |
+| [reef.tunaos.org](https://reef.tunaos.org) | Reef — applications and distribution |
+
+`hive.tunaos.org` is an alias for School, not a third hive.
+[Deployment roles](docs/tuna-os-deployment-topology.md) tells what each host does.
+Hive dashboards need authentication; the contribution guide is public.
+
+- Website: [tunaos.org](https://tunaos.org)
+- Organization: [github.com/tuna-os](https://github.com/tuna-os)
+- Fork scope and upstream: [FORK.md](FORK.md)
+
 ## Community
 
 [How Hive works (video)](https://www.youtube.com/watch?v=uo1KGTyJJyU) · [First contribution](docs/getting-started-contributing.md) · [Contributing](CONTRIBUTING.md) · [Contribute compute](src/docs/contributor-relay.md) · [Discord](https://hivecommons.dev/discord) · [Community meeting](https://docs.hivecommons.dev/docs/community/meetings) · [Live stream (Twitch)](https://www.twitch.tv/hivecommons) · [Discussions](https://github.com/hivecommons/hive/discussions).
