@@ -1,0 +1,27 @@
+0 verbose cli /usr/bin/node-24 /usr/lib/node_modules_24/npm/bin/npm-cli.js
+1 info using npm@11.19.1
+2 info using node@v24.22.3
+3 silly config load:file:/usr/lib/node_modules_24/npm/npmrc
+4 silly config load:file:/workspace/.npmrc
+5 silly config load:file:/etc/npmrc
+6 verbose title npm exec markdownlint-cli2 docs/omp-broker-token-runbook.md FORK.md
+7 verbose argv "exec" "--yes" "false" "--" "markdownlint-cli2" "docs/omp-broker-token-runbook.md" "FORK.md"
+8 verbose logfile logs-max:10 dir:/workspace/.npm/_logs/2026-12-19T05_01_04_549Z-
+9 verbose logfile /workspace/.npm/_logs/2026-12-19T05_01_04_549Z-debug-0.log
+10 silly logfile done cleaning log files
+11 silly packumentCache heap:2348810240 maxSize:587202560 maxEntrySize:293601280
+12 http fetch GET 200 https://registry.npmjs.org/markdownlint-cli2 197ms (cache miss)
+13 silly packumentCache heap:2348810240 maxSize:587202560 maxEntrySize:293601280
+14 silly packumentCache heap:2348810240 maxSize:587202560 maxEntrySize:293601280
+15 verbose stack Error: npx canceled due to missing packages and no YES option: ["markdownlint-cli2@0.25.0"]
+15 verbose stack     at exec (/usr/lib/node_modules_24/npm/node_modules/libnpmexec/lib/index.js:295:17)
+15 verbose stack     at async Npm.exec (/usr/lib/node_modules_24/npm/lib/npm.js:193:9)
+15 verbose stack     at async module.exports (/usr/lib/node_modules_24/npm/lib/cli/entry.js:67:5)
+16 error npx canceled due to missing packages and no YES option: ["markdownlint-cli2@0.25.0"]
+17 verbose cwd /workspace
+18 verbose os Linux 7.3.5-200.1.utah1.fc44.x86_64
+19 verbose node v24.22.3
+20 verbose npm  v11.19.1
+21 verbose exit 1
+22 verbose code 1
+23 error A complete log of this run can be found in: /workspace/.npm/_logs/2026-12-19T05_01_04_549Z-debug-0.log
