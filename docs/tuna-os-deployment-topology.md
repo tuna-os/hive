@@ -112,8 +112,9 @@ when the v7 release state changes.
 that the contributor relay reconnects and tasks complete, then move Reef.
 Rollback is the previous image tag.
 
-**Backend lanes do not wait for v7.** Apply them on the current v6 line. The
-Claude backend is on pause for quota until 2026-12-15, so lanes use `muse`, `kiro`
-(through `pi` and `pi-kiro-api`, `KIRO_API_KEY`) or `opencode`. Verify `muse`
-and `opencode` with a live task each. The live lane assignments and cluster
-apply are **not recorded here**; they are operator actions on the host.
+**Backend lanes do not wait for v7:** apply them on the current v6 line. The
+Claude backend was on pause for quota until 2026-12-15. During the pause,
+operators assigned the v6 lanes to `muse`, `kiro` (through `pi` and
+`pi-kiro-api`, `KIRO_API_KEY`) or `opencode`. Verify `muse` and `opencode` with
+a live task each. The live lane assignments and cluster apply are **not
+recorded here**; they are operator actions on the host.
