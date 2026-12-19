@@ -171,3 +171,28 @@ esac`}
 		t.Fatalf("the security review's objection did not block: %+v", b)
 	}
 }
+
+// bst-image-template#3 (2026-12-19 01:04): "e2e screenshot tests that post
+// to the PR" was refused for `pull-requests: write` and for using
+// secrets.GITHUB_TOKEN. Posting to a PR needs that scope, and GITHUB_TOKEN
+// is the workflow's own scoped token, not a repository secret: both go to
+// the security review. Scopes that change code, releases or identity
+// (contents, actions, packages, id-token, ...) stay refused.
+func TestWorkflowLowRiskScopesGoToTheReview(t *testing.T) {
+	p := ".github/workflows/ci.yml"
+	base := map[string]string{p: wfBase}
+	soft := strings.Replace(wfBase, "  contents: read\n", "  contents: read\n  pull-requests: write\n  issues: write\n  checks: write\n", 1)
+	soft = strings.Replace(soft, "          echo hi\n", "          echo hi\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n", 1)
+	if f := workflowFindings(base, map[string]string{p: soft}, nil); len(f) != 0 {
+		t.Fatalf("low-risk scopes or GITHUB_TOKEN refused: %v", f)
+	}
+	if !strings.Contains(securityRules, "A new write on pull-requests, issues") {
+		t.Error("the security review is not told it now judges these scopes")
+	}
+	for _, scope := range []string{"contents", "actions", "packages", "id-token"} {
+		hard := strings.Replace(wfBase, "  contents: read\n", "  "+scope+": write\n", 1)
+		if f := workflowFindings(base, map[string]string{p: hard}, nil); len(f) == 0 || !strings.Contains(strings.Join(f, " "), scope) {
+			t.Errorf("%s: write not refused: %v", scope, f)
+		}
+	}
+}

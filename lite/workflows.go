@@ -150,6 +150,35 @@ func produces(files map[string]string, ctx string) bool {
 // workflowFindings is why a change to workflow files is refused, from the
 // files at the merge base and at the head (path -> content), and the
 // checks the base branch requires. Empty: it passes.
+// softScopes only let a workflow comment, label or report: a new write on
+// them goes to the security review, not a refusal (a job that posts e2e
+// screenshots to its PR needs pull-requests: write; bst-image-template#3).
+// Every other scope (contents, actions, packages, id-token, deployments,
+// pages, security-events, ...) can change code, releases or identity.
+var softScopes = map[string]bool{"pull-requests": true, "issues": true, "checks": true, "statuses": true, "discussions": true}
+
+func hardScopes(s []string) []string {
+	var out []string
+	for _, x := range s {
+		if !softScopes[x] {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// realSecrets drops GITHUB_TOKEN: the workflow's own short-lived token,
+// scoped by its permissions, not a repository secret.
+func realSecrets(s []string) []string {
+	var out []string
+	for _, x := range s {
+		if x != "GITHUB_TOKEN" {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
 func workflowFindings(base, head map[string]string, required []string) []string {
 	var out []string
 	paths := map[string]bool{}
@@ -181,13 +210,13 @@ func workflowFindings(base, head map[string]string, required []string) []string 
 		if len(wfWriteAllRE.FindAllString(h, -1)) > len(wfWriteAllRE.FindAllString(b, -1)) {
 			out = append(out, fmt.Sprintf("%s grants permissions: write-all", p))
 		}
-		if s := added(matchSet(wfScopeRE, b, 1), matchSet(wfScopeRE, h, 1)); len(s) > 0 {
+		if s := hardScopes(added(matchSet(wfScopeRE, b, 1), matchSet(wfScopeRE, h, 1))); len(s) > 0 {
 			out = append(out, fmt.Sprintf("%s grants new write permission: %s", p, strings.Join(s, ", ")))
 		}
 		if s := added(matchSet(wfExprRE, runText(b), 0), matchSet(wfExprRE, runText(h), 0)); len(s) > 0 {
 			out = append(out, fmt.Sprintf("%s puts event data inside a run: script (script injection; pass it through env: instead): %s", p, strings.Join(s, ", ")))
 		}
-		if s := added(matchSet(wfSecretRE, b, 1), matchSet(wfSecretRE, h, 1)); len(s) > 0 {
+		if s := realSecrets(added(matchSet(wfSecretRE, b, 1), matchSet(wfSecretRE, h, 1))); len(s) > 0 {
 			out = append(out, fmt.Sprintf("%s uses new secrets: %s", p, strings.Join(s, ", ")))
 		}
 		if len(wfInheritRE.FindAllString(h, -1)) > len(wfInheritRE.FindAllString(b, -1)) {
@@ -313,7 +342,10 @@ can break. You did not write it. hive-lite's deterministic workflow checks have 
 Request changes, citing the file and line, for any of these:
 - secrets exposed: to code or events an outsider controls (forks, issue or comment text), in logs
   or artifacts, or to third-party actions that do not need them;
-- privilege: permissions or tokens broader than the job needs;
+- privilege: permissions or tokens broader than the job needs. A new write on pull-requests, issues,
+  checks, statuses or discussions reaches you rather than being refused: approve it only when that
+  job needs it (say, to comment on its PR), it is set on that job rather than the whole workflow,
+  and the job runs on pull_request or push, never with code or text from a fork under that token;
 - supply chain: tools or scripts fetched unpinned or without a checksum, curl | sh;
 - CI gates weakened: a check removed or skipped, continue-on-error or if: conditions that let a
   failing step pass, tests or linters dropped;
