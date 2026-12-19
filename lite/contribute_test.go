@@ -210,7 +210,10 @@ func TestContributeCompletionAdoptsVerifiedPR(t *testing.T) {
 	_ = a.WriteJSON(wsMsg{Type: "ready"})
 	task = next(t, a)
 	_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: task.TaskID, TaskGen: 1, PRURL: "https://github.com/o/r/pull/55", Verdict: "shipped"})
-	time.Sleep(200 * time.Millisecond)
+	// adoption is asynchronous: wait for it (a fixed 200ms flaked on a busy host)
+	for i := 0; i < 50 && cr.bead(t, 7).PR != 55; i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
 	b := cr.bead(t, 7)
 	if b.PR != 55 || b.Stage != StPROpen || b.AuthorAgent != "contributor:alice" {
 		t.Fatalf("not adopted into the pipeline: %+v", b)

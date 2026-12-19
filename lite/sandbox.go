@@ -330,6 +330,51 @@ func facts(cfg *Config, dir string) string {
 
 // Prewarm starts the runner image once so the first real run does not pay
 // podman's keep-id layer remap (~26 s for a multi-GB image on first use).
+// Reap removes hive-lite sandboxes older than any run can be: twice the
+// run timeout plus 10 minutes. Stopping hive-lite (a deploy, a restart)
+// does not stop the podman containers it started, and an agent left behind
+// can spin for a day: 52 of them held ~27 of 32 cores on 2026-12-19
+// (tuna-os/hive#378). Both spokes reaping is harmless.
+func (s *Sandbox) Reap(ctx context.Context) {
+	if s.cfg.Sandbox.Engine != "podman" {
+		return
+	}
+	out, err := exec.CommandContext(ctx, "podman", "ps", "--filter", "name=crux-step-", "--format", "json").Output()
+	if err != nil {
+		return
+	}
+	var cs []struct {
+		Names   []string `json:"Names"`
+		Created int64    `json:"Created"`
+	}
+	if json.Unmarshal(out, &cs) != nil {
+		return
+	}
+	limit := time.Now().Add(-(2*s.cfg.runTimeout() + 10*time.Minute)).Unix()
+	for _, c := range cs {
+		if len(c.Names) == 0 || c.Created == 0 || c.Created > limit {
+			continue
+		}
+		if err := exec.CommandContext(ctx, "podman", "rm", "-f", "-t", "5", c.Names[0]).Run(); err == nil {
+			log.Printf("sandbox: removed %s, left running since %s", c.Names[0], time.Unix(c.Created, 0).UTC().Format(time.RFC3339))
+		}
+	}
+}
+
+// ReapLoop reaps at start and every 10 minutes.
+func (s *Sandbox) ReapLoop(ctx context.Context) {
+	t := time.NewTicker(10 * time.Minute)
+	defer t.Stop()
+	for {
+		s.Reap(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
 func (s *Sandbox) Prewarm(ctx context.Context) {
 	if s.cfg.Sandbox.Engine != "podman" {
 		return

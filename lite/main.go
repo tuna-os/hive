@@ -166,6 +166,7 @@ func cmdRun(cfgPath string) error {
 		}()
 	}
 	go a.roles.sb.Prewarm(ctx)
+	go a.roles.sb.ReapLoop(ctx)
 	log.Printf("hive-lite: mode=%s engine=%s repos=%d status=%s proxy=%s", a.cfg.mode(), a.cfg.Sandbox.Engine, len(a.cfg.Forge.Repos), a.cfg.Listen, a.cfg.Proxy.Listen)
 	go a.intake.Loop(ctx)
 	go (&Plumber{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}).Loop(ctx)

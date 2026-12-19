@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/BurntSushi/toml"
 	"io"
 	"io/fs"
 	"net/http"
@@ -3383,5 +3384,48 @@ func TestRenamedRepoIsNotWorked(t *testing.T) {
 	r.tick(t)
 	if len(r.fk.prs) != 0 {
 		t.Fatalf("worked a repo under its old name: %d PRs", len(r.fk.prs))
+	}
+}
+
+// tuna-os/hive#378 (2026-12-19 00:33): load 72 on 32 cores, 52 `pi`
+// processes at ~27 cores in all. They were hive-lite sandboxes started
+// between 02:13 and 03:41 the day before and left running by restarts:
+// stopping hive-lite does not stop the podman containers it started. A
+// reaper removes any sandbox older than twice the run timeout plus 10m.
+func TestReaperRemovesOrphanedSandboxes(t *testing.T) {
+	bin := t.TempDir()
+	log := filepath.Join(bin, "log")
+	old := time.Now().Add(-21 * time.Hour).Unix()
+	fresh := time.Now().Add(-5 * time.Minute).Unix()
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %s
+case "$1" in
+ps) echo '[{"Names":["crux-step-old-1-1"],"Created":%d},{"Names":["crux-step-new-1-1"],"Created":%d}]' ;;
+esac
+`, log, old, fresh)
+	os.WriteFile(filepath.Join(bin, "podman"), []byte(script), 0o755)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	cfg := &Config{}
+	cfg.Sandbox.Engine = "podman"
+	cfg.Governor.RunTimeoutSec = 1800
+	(&Sandbox{cfg: cfg}).Reap(context.Background())
+	b, _ := os.ReadFile(log)
+	if !strings.Contains(string(b), "crux-step-old-1-1") || strings.Contains(string(b), "rm -f -t 5 crux-step-new") {
+		t.Fatalf("reaper calls:\n%s", b)
+	}
+}
+
+// tuna-os/hive#378: sessions had no CPU bound, so a pile of them took the
+// host (load up to 115 on 32 cores, Konflux pods killed by node pressure).
+// The shipped configs cap a session at 2 CPUs.
+func TestDeployConfigsCapSessionCPUs(t *testing.T) {
+	for _, f := range []string{"deploy/hive.toml.reef", "deploy/hive.toml.school"} {
+		var c Config
+		if _, err := toml.DecodeFile(f, &c); err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+		if c.Sandbox.CPUs != 2 {
+			t.Errorf("%s: sandbox cpus = %v, want 2", f, c.Sandbox.CPUs)
+		}
 	}
 }
