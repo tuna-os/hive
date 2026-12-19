@@ -1,38 +1,19 @@
-# Hive maintainers and reviewers.
+# Owner of the tuna-os/hive fork.
 #
-# This file is the machine-readable form of the Maintainer Committee recorded in
-# GOVERNANCE-HIVE.md upstream:
+# This file names the owner of this fork only. It is not the machine-readable
+# form of upstream's Maintainer Committee, and it does not have to agree with
+# upstream's governance. Upstream's Maintainer Committee roster is in upstream's
+# GOVERNANCE-HIVE.md and in the OWNERS file of hivecommons/hive:
 # https://github.com/kubestellar/kubestellar/blob/main/GOVERNANCE-HIVE.md#current-maintainers
 #
-# The two files MUST agree. A change here without the matching upstream change
-# (or vice versa) is a governance drift bug, not a housekeeping detail — CNCF
-# maturity review checks that code ownership matches documented governance
-# roles.
+# See FORK.md for what this fork is and which decisions are made here.
 #
 # Roles:
-#   approvers — may approve and merge. Members of the Maintainer Committee.
+#   approvers — may approve and merge.
 #   reviewers — may review and LGTM; approval still requires an approver.
-#               This is the Contributor Ladder rung below maintainer and is the
-#               normal path onto the committee.
-#
-# Adding or removing anyone here follows the maintainer lifecycle in
-# GOVERNANCE-HIVE.md: nomination by an existing maintainer, lazy consensus of
-# the committee, and a PR against BOTH this file and the upstream table.
-# Affiliation changes must be reflected within 30 days.
-
-# Maintainer roster. Affiliation is recorded because CNCF maturity review asks
-# for it; "independent" is a legitimate entry and is not a lesser status.
-#
-#   clubanderson  Andy Anderson    IBM
-#   hanthor       James Reilly     Universal Blue
-#   Danathar      Doug Baggett     independent
 
 approvers:
-  - clubanderson
   - hanthor
-  - Danathar
 
 reviewers:
-  - clubanderson
   - hanthor
-  - Danathar

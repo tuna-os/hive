@@ -1,0 +1,1 @@
+- The Podman Quick Start now documents what `bin/hive-podman-setup.sh` prints at each of its nine steps, how to confirm readiness, its exit codes (0, 64, 70, 78) and the common failures ([#101](https://github.com/tuna-os/hive/issues/101)).

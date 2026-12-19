@@ -1,1 +1,1 @@
-- Hive binaries now build with Go 1.26.11, which clears standard-library govulncheck findings GO-2026-6599, GO-2026-6600 and GO-2026-6859.
+- Build with Go 1.26.12 and `golang.org/x/net` v0.64.0 to clear the current govulncheck findings.

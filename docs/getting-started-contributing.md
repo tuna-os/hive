@@ -76,6 +76,19 @@ contribution:
 - A maintainer reviews your PR and merges it when CI passes. Timelines vary; ping the
   issue or PR thread if it's been quiet for a few days.
 
+## Contributing to the tuna-os fork
+
+This repository is the `tuna-os` fork of `hivecommons/hive`. Read
+[`FORK.md`](../FORK.md) before you open an issue or PR here.
+
+- **Send upstream** a bug in Hive itself or a change any fork would want. Report
+  security issues in Hive code upstream too. Pilot new features on
+  `tuna/v6` first. [`FORK.md`](../FORK.md#where-to-send-things) lists each case.
+- **Send here** what is specific to how Tuna OS runs its fleet, such as the
+  registry or the fork's sync.
+- **Sync policy** is in [`FORK.md`](../FORK.md#staying-current-with-upstream).
+- **Not sure?** Open an issue here and ask before you start work.
+
 ## Next steps
 
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) — branches, DCO sign-off, PR format.
