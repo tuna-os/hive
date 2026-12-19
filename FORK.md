@@ -128,6 +128,10 @@ The Matrix pilot also mounts its commit-matched dashboard HTML over
 `/opt/hive/proxy/public/index.html`: replacing only the Go binary leaves the
 public browser UI on the old image's page.
 
+What the `OMP_AUTH_BROKER_TOKEN` handed to agents can do is not yet recorded;
+the [OMP broker token runbook](docs/omp-broker-token-runbook.md) holds the
+grant record and the rotation checklist.
+
 Current pins: Reef and School `e0c044e15`; Hub remains on `230f745`.
 The operator scoped this rollout to passive Code activity on the two spokes.
 

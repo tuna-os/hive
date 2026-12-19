@@ -254,6 +254,7 @@ jobs:
           provenance: false
           sbom: false
           cache-from: type=gha,scope=tmux-${{ steps.slug.outputs.slug }}
+          # A cache export failure, such as the org Actions cache budget turning read-only, must not fail the image build.
           cache-to: type=gha,scope=tmux-${{ steps.slug.outputs.slug }},mode=max,ignore-error=true
 
       - name: Build and push by digest
@@ -590,6 +591,7 @@ jobs:
           # Owner-derived image name (dual-publish) — see the main build step.
           outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/hive-contributor,push-by-digest=true,name-canonical=true,push=${{ needs.gate.outputs.push }},oci-mediatypes=false
           cache-from: type=gha,scope=contributor-${{ steps.slug.outputs.slug }}
+          # A cache export failure, such as the org Actions cache budget turning read-only, must not fail the image build.
           cache-to: type=gha,scope=contributor-${{ steps.slug.outputs.slug }},mode=max,ignore-error=true
 
       - name: Export digest
@@ -775,6 +777,7 @@ jobs:
           # Owner-derived image name (dual-publish) — see the main build step.
           outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/hive-hub,push-by-digest=true,name-canonical=true,push=${{ needs.gate.outputs.push }},oci-mediatypes=false
           cache-from: type=gha,scope=hub-${{ steps.slug.outputs.slug }}
+          # A cache export failure, such as the org Actions cache budget turning read-only, must not fail the image build.
           cache-to: type=gha,scope=hub-${{ steps.slug.outputs.slug }},mode=max,ignore-error=true
 
       - name: Export digest
