@@ -196,12 +196,15 @@ jobs:
   # of this workflow (see NON-DEFAULT RELEASE LINES in the header). Same
   # event/conclusion filter as `decide`, with the branch test inverted; the
   # release-line test itself needs the manifest, so it happens in the step.
+  # Owner test: on a fork, relay would otherwise dispatch Tagged Release onto
+  # other release lines, so it is skipped together with `decide`.
   relay:
     if: >-
+      (github.repository_owner == 'kubestellar' || github.repository_owner == 'hivecommons') && (
       github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
       ( github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch' ) &&
-      github.event.workflow_run.head_branch != github.ref_name
+      github.event.workflow_run.head_branch != github.ref_name )
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
