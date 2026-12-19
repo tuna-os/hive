@@ -1,0 +1,1 @@
+- `bin/contributor-agent.sh` no longer `eval`s the `HIVE_PRE_AGENT_HOOK` environment variable, which gave arbitrary command execution (with `GH_TOKEN`, API keys) to anything able to set one env var. The variable is now ignored with a warning; put setup in a `*.sh` file under `/etc/hive/entrypoint.d/` (`HIVE_ENTRYPOINT_HOOK_DIR`) instead. Fixes #93.

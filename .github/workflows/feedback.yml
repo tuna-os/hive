@@ -12,6 +12,10 @@ concurrency:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # The reusable workflow thanks every merged PR unconditionally; the gate
   # keeps the comment for a person's first merged PR only (#17863). Rules and

@@ -1,0 +1,1 @@
+- The fork's `Tagged Release` workflow no longer runs on `workflow_run` or an hourly schedule, only on `workflow_dispatch` ([#39](https://github.com/tuna-os/hive/issues/39)).

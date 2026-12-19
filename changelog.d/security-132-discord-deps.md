@@ -1,0 +1,1 @@
+- Discord service lockfile now resolves `js-yaml` 4.3.2, `undici` 6.29.2 and `ws` 8.22.3 or later, clearing the js-yaml merge-key CPU DoS, the undici WebSocket DoS advisories and the ws pong memory-exhaustion advisory; `npm audit --omit=dev` in `discord/` reports 0 vulnerabilities (#132).

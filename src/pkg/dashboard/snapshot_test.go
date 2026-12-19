@@ -287,19 +287,19 @@ func TestSnapshotBuilderEnvPassesAuthToken(t *testing.T) {
 	const token = "test-internal-token-1234"
 
 	// With a token: DASHBOARD_AUTH_TOKEN must be present with that value.
-	env := snapshotBuilderEnv([]string{"PATH=/usr/bin"}, token)
+	env := snapshotBuilderEnv([]string{"PATH=/usr/bin", "NODE_TLS_REJECT_UNAUTHORIZED=0"}, token)
 	var gotToken string
-	var haveTLS bool
+	var haveTLS bool // true if TLS verification is disabled (must stay false)
 	for _, kv := range env {
 		if v, ok := strings.CutPrefix(kv, "DASHBOARD_AUTH_TOKEN="); ok {
 			gotToken = v
 		}
-		if kv == "NODE_TLS_REJECT_UNAUTHORIZED=0" {
+		if strings.HasPrefix(kv, "NODE_TLS_REJECT_UNAUTHORIZED=") {
 			haveTLS = true
 		}
 	}
-	if !haveTLS {
-		t.Error("snapshotBuilderEnv must always set NODE_TLS_REJECT_UNAUTHORIZED=0")
+	if haveTLS {
+		t.Error("snapshotBuilderEnv must not set or pass through NODE_TLS_REJECT_UNAUTHORIZED=0 (#86)")
 	}
 	if gotToken != token {
 		t.Errorf("DASHBOARD_AUTH_TOKEN = %q, want %q — builder would fetch /api/status unauthenticated and bake an empty snapshot", gotToken, token)

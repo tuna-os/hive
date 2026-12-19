@@ -253,6 +253,36 @@ hive_podman_check_graphroot() {
 # actually installed is a separate question, and the answer only shows up as a
 # container with no network.
 
+# netavark answers container-name lookups on a user-defined network through
+# aardvark-dns. `podman info` names the backend without checking the helper is
+# installed, so a host can report netavark and still leave the gateway unable to
+# resolve `hive` — nginx starts and :3001 serves 502s. Applies rootful too.
+_pfi_check_aardvark_dns() {
+  local dir found=""
+  local -a dirs
+  # Where distributions put it (Podman's helper-binaries dirs), plus PATH.
+  read -r -a dirs <<<"${HIVE_PODMAN_AARDVARK_DIRS:-/usr/libexec/podman /usr/lib/podman /usr/local/libexec/podman /usr/local/lib/podman}"
+
+  if command -v aardvark-dns >/dev/null 2>&1; then
+    found="PATH"
+  else
+    for dir in "${dirs[@]}"; do
+      if [[ -x "${dir}/aardvark-dns" ]]; then
+        found="${dir}/aardvark-dns"
+        break
+      fi
+    done
+  fi
+
+  if [[ -n "$found" ]]; then
+    _pfi_pass "aardvark-dns: present"
+    return 0
+  fi
+
+  _pfi_fail "aardvark-dns: not installed — netavark cannot resolve container names, so the gateway cannot reach hive (502 on :3001)"
+  _pfi_hint "install it: dnf install aardvark-dns   (Debian/Ubuntu: apt install aardvark-dns)"
+}
+
 hive_podman_check_rootless_network() {
   local rootless backend helper
 
@@ -263,6 +293,7 @@ hive_podman_check_rootless_network() {
     case "$backend" in
       netavark)
         _pfi_pass "Network backend: netavark"
+        _pfi_check_aardvark_dns
         ;;
       cni)
         # CNI still works on the Podman versions that ship it, so this reports

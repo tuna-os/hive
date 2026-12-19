@@ -1,0 +1,1 @@
+- Documented that `project.repos` edits belong in `/data/hive.yaml.runtime` or the dashboard, with the renamed and archived repo symptoms and how to audit them ([#243](https://github.com/tuna-os/hive/issues/243)).
