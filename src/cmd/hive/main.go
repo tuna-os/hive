@@ -1454,6 +1454,8 @@ func main() {
 	// gates which issues become actionable at all, so it must be installed
 	// even when no exempt labels are configured.
 	ghClient.SetIssueFilter(cfg.Project.IssueFilter)
+	prMutationCfg := newPRMutationConfig(cfg, prMutationLedgerPath, prMutationJournalPath, logger)
+	ghClient.SetPRMutation(prMutationCfg)
 	// The user write-token client (userGHClient) was removed: every GitHub write
 	// — issues, PRs, comments, merges, and the advisory digest — now goes through
 	// the hive's App installation token (ghClient / kubestellar-hive[bot]). The
@@ -2932,6 +2934,7 @@ func main() {
 				newClient.SetAutoMergeLabel(normalizedAutoMergeLabel(cfg.Governor.Labels.AutoMerge))
 			}
 			newClient.SetIssueFilter(cfg.Project.IssueFilter)
+			newClient.SetPRMutation(prMutationCfg)
 			if set, ok := cfg.AutoMerge.RequiredCheckSet(); ok {
 				newClient.SetRequiredChecks(set)
 			}
@@ -3391,6 +3394,7 @@ func main() {
 						newClient.SetAutoMergeLabel(normalizedAutoMergeLabel(cfg.Governor.Labels.AutoMerge))
 					}
 					newClient.SetIssueFilter(cfg.Project.IssueFilter)
+					newClient.SetPRMutation(prMutationCfg)
 					if set, ok := cfg.AutoMerge.RequiredCheckSet(); ok {
 						newClient.SetRequiredChecks(set)
 					}
@@ -4799,6 +4803,7 @@ func main() {
 					newClient.SetAutoMergeLabel(normalizedAutoMergeLabel(cfg.Governor.Labels.AutoMerge))
 				}
 				newClient.SetIssueFilter(cfg.Project.IssueFilter)
+				newClient.SetPRMutation(prMutationCfg)
 				if set, ok := cfg.AutoMerge.RequiredCheckSet(); ok {
 					newClient.SetRequiredChecks(set)
 				}
