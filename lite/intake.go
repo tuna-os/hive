@@ -116,6 +116,9 @@ func (in *Intake) next(ctx context.Context) (string, func()) {
 	repo := repos[in.rr%len(repos)]
 	in.rr++
 	in.mu.Unlock()
+	if in.forge.Renamed(ctx, repo) {
+		return "", nil
+	}
 	issues, err := in.list(ctx, repo)
 	if err != nil {
 		log.Printf("%s: intake: %v", repo, err)

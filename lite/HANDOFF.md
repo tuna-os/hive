@@ -17,7 +17,7 @@ Rule from James: add only what an AI co-maintainer cannot do without. Don't slow
 
 | Thing | Where |
 |---|---|
-| Spokes | `hive-lite@school` (21 repos, tuna-desktop included) and `hive-lite@reef` (24 repos; 8 added 2026-12-18 at James's request), systemd --user units |
+| Spokes | `hive-lite@school` (21 repos, tuna-desktop included) and `hive-lite@reef` (23 repos; 8 added 2026-12-18 at James's request; tuna-os/media-writer removed 2026-12-19: it is escape-hatch's old name, which school owns), systemd --user units |
 | Binary | `~/.local/bin/hive-lite` |
 | Config | `~/.config/hive-lite/{school,reef}/hive.toml` |
 | Secrets | `~/.config/hive-lite/{school,reef}/env`, mode 0600. Never print them. |

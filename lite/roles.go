@@ -830,7 +830,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	if pr != nil {
 		diff, commits := wt.RangeDiff(ctx, base)
-		fmt.Fprintf(&s, "\n## Open PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 4000))
+		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s)\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, pr.Head.Ref, base, trunc(pr.Body, 4000))
 		if ci, err := r.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil {
 			s.WriteString(ciNote(ci))
 		}

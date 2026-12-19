@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -26,8 +27,9 @@ type Forge struct {
 	cfg   *Config
 	store *Store
 
-	reqMu sync.Mutex
-	req   map[string]reqEntry // repo -> required checks on its default branch
+	reqMu   sync.Mutex
+	req     map[string]reqEntry // repo -> required checks on its default branch
+	renamed map[string]bool     // repo -> configured under an old name (Renamed)
 
 	queue queueState // the maintainer's queue (queue.go)
 }
@@ -398,6 +400,36 @@ func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
 		return ""
 	}
 	return s
+}
+
+// Renamed reports a repo configured under a name GitHub no longer uses.
+// GitHub redirects the old name, so another spoke listing the new one would
+// work the same issues (tuna-os/media-writer was tuna-os/escape-hatch,
+// 2026-12-19). Checked once per process; an unreadable repo is not renamed.
+func (f *Forge) Renamed(ctx context.Context, repo string) bool {
+	f.reqMu.Lock()
+	if f.renamed == nil {
+		f.renamed = map[string]bool{}
+	}
+	v, ok := f.renamed[repo]
+	f.reqMu.Unlock()
+	if ok {
+		return v
+	}
+	var r struct {
+		FullName string `json:"full_name"`
+	}
+	if err := f.gh.Do(ctx, "GET", "/repos/"+repo, nil, &r); err != nil {
+		return false
+	}
+	v = r.FullName != "" && !strings.EqualFold(r.FullName, repo)
+	if v {
+		log.Printf("%s: GitHub calls this repo %s now: skipped; list it under its new name, on one spoke only", repo, r.FullName)
+	}
+	f.reqMu.Lock()
+	f.renamed[repo] = v
+	f.reqMu.Unlock()
+	return v
 }
 
 func (f *Forge) DefaultBranch(ctx context.Context, repo string) (string, error) {

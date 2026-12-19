@@ -91,6 +91,9 @@ func (g *Governor) Tick(ctx context.Context) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if g.forge.Renamed(ctx, repo) {
+				return
+			}
 			c, err := g.reconcile(ctx, repo)
 			results[i] = result{c, err}
 		}()

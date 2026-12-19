@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -54,6 +55,7 @@ type fakeGH struct {
 	timeline  map[int]string   // issue -> state of a PR that refers to it ("open" | "closed")
 	runs      []WorkflowRun    // Actions runs, newest first
 	boards    []string         // org project boards (ids)
+	fullName  string           // the repo's name on GitHub, if renamed
 	prAuthor  map[int]string   // PR number -> author login (default the App)
 	minted    []map[string]any // scoped installation tokens asked for
 }
@@ -90,7 +92,7 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		out(map[string]string{"login": login})
 	case p == "" && r.Method == "GET":
-		out(map[string]string{"default_branch": "main"})
+		out(map[string]string{"default_branch": "main", "full_name": cmp.Or(f.fullName, "o/r")})
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":
 		f.runs = append([]WorkflowRun{{ID: int64(500 + len(f.runs)), Status: "in_progress", Event: "workflow_dispatch",
 			HTMLURL: "https://example/run", CreatedAt: time.Now().UTC().Format(time.RFC3339)}}, f.runs...)
@@ -2777,6 +2779,9 @@ func TestDeciderSeesChecksThatHaveNotPassed(t *testing.T) {
 			dec = p
 		}
 	}
+	if !strings.Contains(dec, "Head branch: hive-lite/7") { // tuna-mail#9: it wrote "HEAD of PR #102 branch"
+		t.Fatalf("decider prompt does not name the PR's head branch:\n%s", dec)
+	}
 	if !strings.Contains(dec, "- sailfin:tuna: failure") {
 		t.Fatalf("decider prompt lacks the failed non-required check:\n%s", dec)
 	}
@@ -3363,5 +3368,20 @@ func TestPushOutageIsForgeDown(t *testing.T) {
 	}
 	if errors.Is(pushErr(errors.New("exit status 1"), "! [rejected] main -> main (non-fast-forward)"), errForgeDown) {
 		t.Error("a rejected push is not an outage")
+	}
+}
+
+// 2026-12-19: reef listed tuna-os/media-writer, the old name of
+// tuna-os/escape-hatch, which school listed under its new name. GitHub
+// redirects the old name, so both spokes worked the same issues, opened
+// PRs on the same branches and closed the same issue twice. A repo
+// configured under a name GitHub no longer uses is skipped, loudly.
+func TestRenamedRepoIsNotWorked(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.fullName = "o/new-name"
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	if len(r.fk.prs) != 0 {
+		t.Fatalf("worked a repo under its old name: %d PRs", len(r.fk.prs))
 	}
 }
