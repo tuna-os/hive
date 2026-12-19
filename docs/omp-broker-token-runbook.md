@@ -40,7 +40,7 @@ checked.
   independent revocation, issue agents the narrowest grant per agent.
 - **Option B.** Otherwise, open a `tuna/v6` PR that removes
   `OMP_AUTH_BROKER_TOKEN` from `agentExecEnvNames` and `NO_PROXY`. In that PR,
-  the hive issues per-agent tokens to agents. The raw broker token then stays on
+  the hive gives per-agent tokens to agents. The raw broker token then stays on
   the hive process.
 
 Record the choice and date here: TO RECORD.
