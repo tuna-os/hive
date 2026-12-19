@@ -1,3 +1,5 @@
+> **MOVED 2026-12-19.** hive-lite lives in tuna-os/hive-lite now. The current HANDOFF (babysit routine, standing limits, where things run) is **`~/dev/tuna-os/hive-lite-repo/HANDOFF.md`**. Read that one; edit and push code there. This copy is frozen.
+
 # hive-lite handoff
 
 State as of 2026-12-18 03:30 UTC. Read this file, then `lite/README.md`.
