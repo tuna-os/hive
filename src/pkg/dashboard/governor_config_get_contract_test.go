@@ -154,6 +154,19 @@ func TestHandleGovernorConfigGet_ThresholdsExcludeIdleAndEffectiveThresholdsMatc
 	if _, present := effective["idle"]; present {
 		t.Errorf("effectiveThresholds contains idle entry: %v", effective["idle"])
 	}
+
+	pinned, ok := result["pinnedThresholds"].(map[string]any)
+	if !ok {
+		t.Fatalf("pinnedThresholds section missing or wrong type: %v", result["pinnedThresholds"])
+	}
+	for _, mode := range wantModes {
+		if got := pinned[mode]; got != true {
+			t.Errorf("pinnedThresholds[%s] = %v, want true for operator-set threshold", mode, got)
+		}
+	}
+	if _, present := pinned["idle"]; present {
+		t.Errorf("pinnedThresholds contains idle entry: %v", pinned["idle"])
+	}
 }
 
 // --- repos / primaryRepo org-qualification ---
@@ -338,14 +351,21 @@ func TestHandleGovernorConfigGet_TopLevelSectionsPresent(t *testing.T) {
 	result := decodeGovernorConfigGet(t, srv)
 
 	wantKeys := []string{
-		"agents", "thresholds", "effectiveThresholds", "repos", "primaryRepo",
-		"notifications", "budget", "health", "sensing", "logging", "litellm",
-		"review", "auto_merge", "hub", "attribution",
+		"agents", "thresholds", "effectiveThresholds", "pinnedThresholds", "repos", "primaryRepo",
+		"cadenceScope", "thresholdScaling", "notifications", "budget", "health", "sensing", "logging", "litellm",
+		"review", "review_bots", "auto_merge", "hub", "attribution",
 	}
 	for _, key := range wantKeys {
 		if _, present := result[key]; !present {
 			t.Errorf("response missing top-level key %q", key)
 		}
+	}
+	// The Review card's min_priority select (#10481) reads this key; it must
+	// be present (empty = route every finding), not omitted.
+	if rb, ok := result["review_bots"].(map[string]any); !ok {
+		t.Errorf("review_bots must be an object, got %T", result["review_bots"])
+	} else if _, present := rb["min_priority"]; !present {
+		t.Error("review_bots missing min_priority")
 	}
 	// Negative: a key the UI has never depended on should not be asserted as
 	// required — guard against a typo'd want list silently always passing by

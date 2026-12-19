@@ -50,9 +50,11 @@ func TestCELRuleFiresAgent(t *testing.T) {
 				Agent: "reviewer",
 			},
 		},
-		Agents: map[string]config.AgentConfig{
-			"reviewer": enabledAgent(),
-			"fixer":    enabledAgent(),
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"reviewer": enabledAgent(),
+				"fixer":    enabledAgent(),
+			},
 		},
 	}
 
@@ -139,8 +141,10 @@ func TestCELGatingRespectsPauseAndBudget(t *testing.T) {
 	t.Run("config-paused agent excluded", func(t *testing.T) {
 		cfg := &config.Config{
 			Triggers: []config.TriggerRule{rule},
-			Agents: map[string]config.AgentConfig{
-				"reviewer": {Enabled: true, Paused: true},
+			AgentRuntimeConfig: config.AgentRuntimeConfig{
+				Agents: map[string]config.AgentConfig{
+					"reviewer": {Enabled: true, Paused: true},
+				},
 			},
 		}
 		engine := celEngineFor(cfg, celTestLogger())
@@ -154,7 +158,9 @@ func TestCELGatingRespectsPauseAndBudget(t *testing.T) {
 	t.Run("manager-paused agent excluded", func(t *testing.T) {
 		cfg := &config.Config{
 			Triggers: []config.TriggerRule{rule},
-			Agents:   map[string]config.AgentConfig{"reviewer": enabledAgent()},
+			AgentRuntimeConfig: config.AgentRuntimeConfig{
+				Agents: map[string]config.AgentConfig{"reviewer": enabledAgent()},
+			},
 		}
 		engine := celEngineFor(cfg, celTestLogger())
 		gov := newTestGovernor(cfg.Agents)
@@ -168,7 +174,9 @@ func TestCELGatingRespectsPauseAndBudget(t *testing.T) {
 	t.Run("budget-exhausted agent excluded", func(t *testing.T) {
 		cfg := &config.Config{
 			Triggers: []config.TriggerRule{rule},
-			Agents:   map[string]config.AgentConfig{"reviewer": enabledAgent()},
+			AgentRuntimeConfig: config.AgentRuntimeConfig{
+				Agents: map[string]config.AgentConfig{"reviewer": enabledAgent()},
+			},
 		}
 		engine := celEngineFor(cfg, celTestLogger())
 		gov := newTestGovernor(cfg.Agents)
@@ -184,7 +192,9 @@ func TestCELGatingRespectsPauseAndBudget(t *testing.T) {
 	t.Run("unknown agent excluded", func(t *testing.T) {
 		cfg := &config.Config{
 			Triggers: []config.TriggerRule{{Name: "r", Expr: `hasLabel(event.labels, "bug")`, Agent: "ghost"}},
-			Agents:   map[string]config.AgentConfig{"reviewer": enabledAgent()},
+			AgentRuntimeConfig: config.AgentRuntimeConfig{
+				Agents: map[string]config.AgentConfig{"reviewer": enabledAgent()},
+			},
 		}
 		engine := celEngineFor(cfg, celTestLogger())
 		gov := newTestGovernor(cfg.Agents)
@@ -227,7 +237,9 @@ func TestCELMatchedAgentsNilSafe(t *testing.T) {
 	// Nil actionable with a real engine is still a no-op.
 	cfg := &config.Config{
 		Triggers: []config.TriggerRule{{Name: "r", Expr: "true", Agent: "a"}},
-		Agents:   map[string]config.AgentConfig{"a": enabledAgent()},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{"a": enabledAgent()},
+		},
 	}
 	engine := celEngineFor(cfg, celTestLogger())
 	if got := celMatchedAgents(engine, nil, cfg, nil, nil, celTestLogger()); got != nil {
@@ -250,6 +262,11 @@ func TestUnionAgents(t *testing.T) {
 	if u := unionAgents([]string{"x"}, nil); len(u) != 1 || u[0] != "x" {
 		t.Errorf("empty add must return base unchanged, got %v", u)
 	}
+	// A repo-scoped governor target already covers the agent for this cycle;
+	// CEL must not add a second aggregate kick for the same agent.
+	if u := unionAgents([]string{config.CadenceTargetKey("scanner", "org/repo")}, []string{"scanner"}); len(u) != 1 {
+		t.Errorf("repo-scoped base target should dedupe aggregate CEL add, got %v", u)
+	}
 }
 
 // resetCELCache clears the process-wide engine cache so tests that assert on a
@@ -270,5 +287,53 @@ func TestEventMapperKinds(t *testing.T) {
 	}
 	if ev := prToEvent(github.PullRequest{Repo: "o/r", Number: 2, Draft: true}); ev.Kind != celtrigger.KindPROpened || !ev.IsDraft {
 		t.Errorf("pr event mapping wrong: %+v", ev)
+	}
+}
+
+// TestCELOpenedFiresOncePerItem verifies issue.opened / pr.opened are
+// edge-triggered: the same snapshot evaluated twice matches once, and a newly
+// appearing item still fires.
+func TestCELOpenedFiresOncePerItem(t *testing.T) {
+	cfg := &config.Config{
+		Triggers: []config.TriggerRule{
+			{Name: "issue", Expr: `event.kind == "issue.opened"`, Agent: "reviewer"},
+			{Name: "pr", Expr: `event.kind == "pr.opened"`, Agent: "fixer"},
+		},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{"reviewer": enabledAgent(), "fixer": enabledAgent()},
+		},
+	}
+	engine := celEngineFor(cfg, celTestLogger())
+	gov := newTestGovernor(cfg.Agents)
+	notPaused := func(string) bool { return false }
+	snap := func(issues []int, prs []int) *github.ActionableResult {
+		r := &github.ActionableResult{}
+		for _, n := range issues {
+			r.Issues.Items = append(r.Issues.Items, github.Issue{Repo: "o/r", Number: n})
+		}
+		for _, n := range prs {
+			r.PRs.Items = append(r.PRs.Items, github.PullRequest{Repo: "o/r", Number: n})
+		}
+		return r
+	}
+	var seen celSeenSet
+	run := func(a *github.ActionableResult) int {
+		return len(celMatchedAgentsOnce(engine, a, cfg, gov, notPaused, celTestLogger(), &seen))
+	}
+
+	if got := run(snap([]int{1}, []int{2})); got != 2 {
+		t.Fatalf("first eval: want 2 agents, got %d", got)
+	}
+	if got := run(snap([]int{1}, []int{2})); got != 0 {
+		t.Fatalf("second eval of same snapshot: want 0 agents, got %d", got)
+	}
+	if got := run(snap([]int{1, 3}, []int{2})); got != 1 {
+		t.Fatalf("new issue: want 1 agent, got %d", got)
+	}
+	if got := run(snap([]int{1, 3}, []int{2, 4})); got != 1 {
+		t.Fatalf("new PR: want 1 agent, got %d", got)
+	}
+	if got := len(celMatchedAgents(engine, snap([]int{1}, nil), cfg, gov, notPaused, celTestLogger())); got != 1 {
+		t.Fatalf("level-triggered wrapper must still match, got %d", got)
 	}
 }

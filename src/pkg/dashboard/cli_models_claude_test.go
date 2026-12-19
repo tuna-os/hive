@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/pkg/claude"
+	"github.com/hivecommons/crux/claude"
 )
 
 // withoutClaudeCredentials makes the claude discovery credential resolution
@@ -23,9 +23,25 @@ func withoutClaudeCredentials(t *testing.T) {
 	t.Helper()
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("HOME", t.TempDir())
+	swapClaudePodCredentialsPath(t, filepath.Join(t.TempDir(), "absent", ".credentials.json"))
+}
+
+// swapClaudePodCredentialsPath redirects the hosted-pod credentials path seam
+// for the duration of the test and restores it on cleanup. The swap is
+// mutex-guarded (modelDiscoverySeamsMu): a refresh goroutine leaked from an
+// earlier test may still be reading the seam on its way through
+// discoverClaudeModels.
+func swapClaudePodCredentialsPath(t *testing.T, p string) {
+	t.Helper()
+	modelDiscoverySeamsMu.Lock()
 	orig := claudePodCredentialsPath
-	claudePodCredentialsPath = filepath.Join(t.TempDir(), "absent", ".credentials.json")
-	t.Cleanup(func() { claudePodCredentialsPath = orig })
+	claudePodCredentialsPath = p
+	modelDiscoverySeamsMu.Unlock()
+	t.Cleanup(func() {
+		modelDiscoverySeamsMu.Lock()
+		claudePodCredentialsPath = orig
+		modelDiscoverySeamsMu.Unlock()
+	})
 }
 
 // writeClaudeCredentials writes a credentials file in the CLI's on-disk shape
@@ -34,9 +50,7 @@ func withoutClaudeCredentials(t *testing.T) {
 // never leak into the test. Returns the file path.
 func writeClaudeCredentials(t *testing.T, token string, expiresAt int64) string {
 	t.Helper()
-	orig := claudePodCredentialsPath
-	claudePodCredentialsPath = filepath.Join(t.TempDir(), "absent", ".credentials.json")
-	t.Cleanup(func() { claudePodCredentialsPath = orig })
+	swapClaudePodCredentialsPath(t, filepath.Join(t.TempDir(), "absent", ".credentials.json"))
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	dir := filepath.Join(home, ".claude")
@@ -59,12 +73,20 @@ func writeClaudeCredentials(t *testing.T, token string, expiresAt int64) string 
 }
 
 // redirectAnthropicEndpoint points the models probe at a test server and
-// restores it on cleanup.
+// restores it on cleanup. The swap is mutex-guarded (modelDiscoverySeamsMu):
+// a refresh goroutine leaked from an earlier test may still be reading the
+// seam on its way through discoverClaudeModels.
 func redirectAnthropicEndpoint(t *testing.T, url string) {
 	t.Helper()
+	modelDiscoverySeamsMu.Lock()
 	orig := anthropicModelsEndpoint
 	anthropicModelsEndpoint = url
-	t.Cleanup(func() { anthropicModelsEndpoint = orig })
+	modelDiscoverySeamsMu.Unlock()
+	t.Cleanup(func() {
+		modelDiscoverySeamsMu.Lock()
+		anthropicModelsEndpoint = orig
+		modelDiscoverySeamsMu.Unlock()
+	})
 }
 
 // futureExpiryMs returns a millisecond-epoch expiry comfortably outside the
@@ -169,7 +191,7 @@ func TestDiscoverClaudeModels_LiveSuccess(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	var hdr http.Header
 	ts := claudeModelsTestServer(t, http.StatusOK,
-		`{"data":[{"id":"claude-opus-5","type":"model"},{"id":"claude-sonnet-5","type":"model"},{"id":""}]}`, &hdr)
+		`{"data":[{"id":"claude-opus-5-5","type":"model"},{"id":"claude-opus-5","type":"model"},{"id":"claude-sonnet-5","type":"model"},{"id":""}]}`, &hdr)
 	redirectAnthropicEndpoint(t, ts.URL)
 
 	s := &Server{cliModels: newCLIModelCache(), logger: testLogger()}
@@ -177,8 +199,8 @@ func TestDiscoverClaudeModels_LiveSuccess(t *testing.T) {
 	if r.fallback {
 		t.Fatal("successful probe must not be marked fallback")
 	}
-	if !equalStrings(r.models, []string{"claude-opus-5", "claude-sonnet-5"}) {
-		t.Fatalf("got %v, want the two non-empty live ids", r.models)
+	if !equalStrings(r.models, []string{"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5"}) {
+		t.Fatalf("got %v, want the CLI-supported non-empty live ids", r.models)
 	}
 	// OAuth request shape: bearer + version + oauth beta.
 	if got := hdr.Get("Authorization"); got != "Bearer oauth-token" {
@@ -189,6 +211,23 @@ func TestDiscoverClaudeModels_LiveSuccess(t *testing.T) {
 	}
 	if got := hdr.Get("anthropic-beta"); got != anthropicOAuthBeta {
 		t.Fatalf("anthropic-beta = %q", got)
+	}
+}
+
+func TestDiscoverClaudeModels_FiltersProviderOnlyModels(t *testing.T) {
+	writeClaudeCredentials(t, "oauth-token", futureExpiryMs())
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	ts := claudeModelsTestServer(t, http.StatusOK,
+		`{"data":[{"id":"claude-opus-5-5"},{"id":"claude-future-9"}]}`, nil)
+	redirectAnthropicEndpoint(t, ts.URL)
+
+	s := &Server{cliModels: newCLIModelCache(), logger: testLogger()}
+	r := s.discoverClaudeModels()
+	if r.fallback {
+		t.Fatalf("supported intersection must remain live, got %+v", r)
+	}
+	if !equalStrings(r.models, []string{"claude-opus-5-5"}) {
+		t.Fatalf("got %v, want only the model accepted by the pinned CLI", r.models)
 	}
 }
 

@@ -1,15 +1,47 @@
 import { createServer, request as httpRequest } from 'http';
+import net from 'net';
 import { WebSocketServer, WebSocket } from 'ws';
 import { strict as assert } from 'assert';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import path from 'path';
 import crypto from 'crypto';
+import { readFileSync } from 'fs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROXY_PORT = 19001;
 const GO_PORT = 19002;
 const TTYD_PORT = 19003;
+const TEST_STATIC_DIR = path.join(__dirname, 'testdata', 'public');
+const GO_PUBLIC_ASSET_PATHS = JSON.parse(readFileSync(path.join(__dirname, 'dashboard_public_assets.json'), 'utf8'));
+const GO_PUBLIC_ASSET_BODIES = Object.fromEntries(
+  GO_PUBLIC_ASSET_PATHS.map((assetPath) => [assetPath, `/* proxied ${assetPath} */\n`]),
+);
+const THEME_CSS_BODY = 'body{--theme-accent:#f0b429}\n';
+const CONTRIBUTOR_HTML = `<!doctype html><html><head>
+  <title>Contribute</title>
+  <link rel="stylesheet" href="/tokens.css">
+  <link href="/components.css" rel="stylesheet">
+  <link id="contributor-theme-css" rel="stylesheet" href="/api/theme.css?scope=contributor">
+  <script>(function(){try{var k='hive-layout-mode',t=localStorage.getItem(k)||'auto';var light=t==='light'||(t==='auto'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches);document.documentElement.classList.toggle('light-mode',!!light);}catch(e){}})();</script>
+</head><body><button type="button" id="cc-theme-toggle" data-action="cycle-theme" data-theme-mode="auto">Auto</button><main id="tab-ops">contributor operations</main><script>var CC_THEME_KEY='hive-layout-mode';function ccApplyTheme(mode){var light=mode==='light';document.body.classList.toggle('light-mode',!!light);}window.matchMedia('(prefers-color-scheme: light)').addEventListener('change',function(){});</script></body></html>`;
+
+// Ambient keys/modes a live hive host exports; they override the keys the C3
+// tests derive from HIVE_HUB_SECRET/HIVE_ID, so strip them for hermetic runs.
+const AMBIENT_AUTH_ENV = [
+  'HIVE_SESSION_KEY',
+  'HIVE_SESSION_PUBLIC_KEY',
+  'HIVE_SESSION_PUBLIC_KEY_PREV',
+  'HIVE_TERMINAL_KEY',
+  'HIVE_INGRESS_AUTHZ',
+  'HIVE_AUTHORIZED_USERS',
+  'HIVE_ID_FILE',
+];
+function hermeticEnv() {
+  const env = { ...process.env };
+  for (const k of AMBIENT_AUTH_ENV) delete env[k];
+  return env;
+}
 
 let goServer, ttydServer, proxyProcess;
 let mockSnapshotFrameAncestors = [];
@@ -48,6 +80,22 @@ function setupMockGoBackend() {
     if (req.url === '/api/snapshot/frame-ancestors') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ origins: mockSnapshotFrameAncestors }));
+      return;
+    }
+    const u = new URL(req.url, 'http://go.test');
+    if (u.pathname === '/api/theme.css') {
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
+      res.end(THEME_CSS_BODY);
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(GO_PUBLIC_ASSET_BODIES, u.pathname)) {
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
+      res.end(GO_PUBLIC_ASSET_BODIES[u.pathname]);
+      return;
+    }
+    if (u.pathname === '/contribute' || u.pathname === '/contribute/operations') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(CONTRIBUTOR_HTML);
       return;
     }
     if (req.url === '/snapshot') {
@@ -90,12 +138,12 @@ function startProxy(extraEnv = {}) {
     const proc = spawn('node', ['server.js'], {
       cwd: __dirname,
       env: {
-        ...process.env,
+        ...hermeticEnv(),
         HIVE_PROXY_PORT: String(PROXY_PORT),
         HIVE_API_PORT: String(GO_PORT),
         HIVE_TTYD_PORT: String(TTYD_PORT),
         HIVE_DASHBOARD_TOKEN: '',
-        HIVE_STATIC_DIR: __dirname,
+        HIVE_STATIC_DIR: TEST_STATIC_DIR,
         NODE_ENV: 'test',
         ...extraEnv,
       },
@@ -169,6 +217,82 @@ async function testHTTPHealth() {
   console.log('  ✓ /api/health returns 200');
 }
 
+async function testDashboardAssetsProxyToGo() {
+  for (const assetPath of GO_PUBLIC_ASSET_PATHS) {
+    const resp = await fetch(`http://localhost:${PROXY_PORT}${assetPath}`);
+    assert.equal(resp.status, 200, `${assetPath} status`);
+    assert.match(resp.headers.get('content-type') || '', /^text\/css\b/, `${assetPath} content type`);
+    assert.equal(await resp.text(), GO_PUBLIC_ASSET_BODIES[assetPath], `${assetPath} body`);
+  }
+  console.log(`  ✓ ${GO_PUBLIC_ASSET_PATHS.length} public dashboard asset(s) proxy to Go with text/css`);
+}
+
+async function testThemeCSSStillProxiesThroughAPI() {
+  const resp = await fetch(`http://localhost:${PROXY_PORT}/api/theme.css?scope=contributor`);
+  assert.equal(resp.status, 200);
+  assert.match(resp.headers.get('content-type') || '', /^text\/css\b/);
+  assert.equal(await resp.text(), THEME_CSS_BODY);
+  console.log('  ✓ /api/theme.css?scope=contributor still proxies to Go with text/css');
+}
+
+async function testUnknownAssetDoesNotFallBackToIndex() {
+  const resp = await fetch(`http://localhost:${PROXY_PORT}/missing-dashboard-asset.css`);
+  assert.equal(resp.status, 404);
+  assert.match(resp.headers.get('content-type') || '', /^text\/plain\b/);
+  assert.notEqual(await resp.text(), '<!doctype html><title>proxy test index</title>\n');
+  console.log('  ✓ unknown asset-looking paths return 404 instead of index.html');
+}
+
+function stylesheetHrefs(html) {
+  const hrefs = [];
+  const linkRe = /<link\b[^>]*>/gi;
+  for (const match of html.matchAll(linkRe)) {
+    const tag = match[0];
+    if (!/\brel\s*=\s*["'][^"']*\bstylesheet\b/i.test(tag)) continue;
+    const href = /\bhref\s*=\s*["']([^"']+)["']/i.exec(tag);
+    if (href) hrefs.push(href[1]);
+  }
+  return hrefs;
+}
+
+async function assertStylesheetsResolve(pagePath) {
+  const pageURL = `http://localhost:${PROXY_PORT}${pagePath}`;
+  const pageResp = await fetch(pageURL);
+  assert.equal(pageResp.status, 200, `${pagePath} status`);
+  assert.match(pageResp.headers.get('content-type') || '', /^text\/html\b/, `${pagePath} content type`);
+  const html = await pageResp.text();
+  const hrefs = stylesheetHrefs(html);
+  assert.ok(hrefs.length > 0, `${pagePath} should reference at least one stylesheet`);
+  for (const href of hrefs) {
+    const assetURL = new URL(href, pageURL);
+    if (assetURL.origin !== `http://localhost:${PROXY_PORT}`) continue;
+    const resp = await fetch(assetURL);
+    assert.equal(resp.status, 200, `${pagePath} stylesheet ${href} status`);
+    assert.match(resp.headers.get('content-type') || '', /^text\/css\b/, `${pagePath} stylesheet ${href} content type`);
+  }
+  return html;
+}
+
+async function testServedHTMLStylesheetsResolve() {
+  await assertStylesheetsResolve('/');
+  const contributor = await assertStylesheetsResolve('/contribute/operations');
+  assert.match(contributor, /contributor operations/, 'deep contributor route should proxy to Go HTML');
+  console.log('  ✓ dashboard and contributor stylesheet links resolve through proxy as text/css');
+}
+
+async function testContributorOperationsThemeContract() {
+  const html = await assertStylesheetsResolve('/contribute/operations');
+  for (const needle of [
+    'id="cc-theme-toggle"',
+    "var CC_THEME_KEY='hive-layout-mode'",
+    "document.body.classList.toggle('light-mode'",
+    "matchMedia('(prefers-color-scheme: light)')",
+  ]) {
+    assert.ok(html.includes(needle), `contributor operations theme contract missing ${needle}`);
+  }
+  console.log('  ✓ contributor operations exposes shared light/dark/auto theme contract through proxy');
+}
+
 async function testDefaultFrameDeny() {
   const resp = await fetch(`http://localhost:${PROXY_PORT}/snapshot`);
   assert.equal(resp.status, 200);
@@ -191,6 +315,57 @@ async function testOtherRoutesStillDenyFraming() {
   assert.equal(resp.headers.get('x-frame-options'), 'DENY');
   assert.match(resp.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
   console.log('  ✓ non-snapshot routes still deny framing');
+}
+
+// GHSA-63v5: an Upgrade request to a path with no websocket endpoint behind it
+// must not leave the socket open. Node removes its own 'error' listener from
+// the socket before emitting 'upgrade', so a socket the handler never passed
+// on has none: a client reset on it is an unhandled 'error' that exits the
+// proxy process, and without the reset the socket stays open indefinitely.
+async function testUnhandledUpgradePathIsClosed() {
+  // Case 1: the proxy must close the socket itself.
+  await new Promise((resolve, reject) => {
+    const sock = net.connect(PROXY_PORT, '127.0.0.1');
+    const timeout = setTimeout(() => {
+      sock.destroy();
+      reject(new Error('upgrade to unhandled path left the socket open'));
+    }, 4000);
+    sock.on('connect', () => {
+      sock.write(
+        'GET /not-a-ws-endpoint HTTP/1.1\r\n' +
+        `Host: localhost:${PROXY_PORT}\r\n` +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+        'Sec-WebSocket-Version: 13\r\n\r\n');
+    });
+    const done = () => { clearTimeout(timeout); resolve(); };
+    sock.on('close', done);
+    sock.on('end', done);
+    sock.on('error', done);
+  });
+  // Case 2: a client that resets such a socket must not take the proxy down.
+  await new Promise((resolve) => {
+    const sock = net.connect(PROXY_PORT, '127.0.0.1');
+    sock.on('connect', () => {
+      sock.write(
+        'GET /also-not-a-ws-endpoint HTTP/1.1\r\n' +
+        `Host: localhost:${PROXY_PORT}\r\n` +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+        'Sec-WebSocket-Version: 13\r\n\r\n');
+      setTimeout(() => {
+        if (typeof sock.resetAndDestroy === 'function') sock.resetAndDestroy();
+        else sock.destroy();
+        resolve();
+      }, 300);
+    });
+    sock.on('error', () => {});
+  });
+  const resp = await fetch(`http://localhost:${PROXY_PORT}/api/health`);
+  assert.equal(resp.status, 200, 'proxy must stay alive after unhandled upgrade paths');
+  console.log('  ✓ upgrade to unhandled path closes the socket, proxy stays up');
 }
 
 async function testNoFINError() {
@@ -349,7 +524,7 @@ function startHiveBProxy() {
     const proc = spawn('node', ['server.js'], {
       cwd: __dirname,
       env: {
-        ...process.env,
+        ...hermeticEnv(),
         HIVE_PROXY_PORT: String(HIVE_B_PROXY_PORT),
         HIVE_API_PORT: String(HIVE_B_GO_PORT),
         HIVE_TTYD_PORT: String(HIVE_B_TTYD_PORT),
@@ -859,7 +1034,7 @@ const EMPTY_HOST = `${EMPTY_HIVE_ID}.hive.kubestellar.io`;
 // given ports; ingressAuthz toggles HIVE_INGRESS_AUTHZ (nginx vs OpenShift lane).
 function startEmptyAllowlistProxy(proxyPort, apiPort, ttydPort, ingressAuthz) {
   const env = {
-    ...process.env,
+    ...hermeticEnv(),
     HIVE_PROXY_PORT: String(proxyPort),
     HIVE_API_PORT: String(apiPort),
     HIVE_TTYD_PORT: String(ttydPort),
@@ -969,11 +1144,17 @@ try {
   console.log('HTTP tests:');
   await testHTTPHealth();
   await testHTTPContributeStatus();
+  await testDashboardAssetsProxyToGo();
+  await testThemeCSSStillProxiesThroughAPI();
+  await testServedHTMLStylesheetsResolve();
+  await testContributorOperationsThemeContract();
+  await testUnknownAssetDoesNotFallBackToIndex();
   await testDefaultFrameDeny();
 
   console.log('\nWebSocket tests:');
   await testWSContributeConnect();
   await testNoFINError();
+  await testUnhandledUpgradePathIsClosed();
 
   await teardown();
   mockSnapshotFrameAncestors = ['https://docs.projectbluefin.io'];

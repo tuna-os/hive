@@ -1,12 +1,5 @@
 package dashboard
 
-// Inference-auth settings (governor.vllm / governor.llm-d) for the Model
-// Gateways config tab (#4217). LiteLLM auth is already exposed there; this
-// closes the asymmetry for the self-hosted backends. Only key REFERENCES are
-// accepted and returned — a header NAME, an env var NAME, a file PATH, and an
-// optional endpoint override. The key VALUE never enters hive.yaml, logs, or
-// API responses.
-
 import (
 	"net/http"
 	"strings"
@@ -75,8 +68,8 @@ func applyInferenceAuthBody(cur config.InferenceAuthConfig, body *inferenceAuthB
 		}
 		// SECURITY (audit N8, CWE-200/918): same confinement as the gateway
 		// and LiteLLM handlers — reject an out-of-root path at the door.
-		if keyFile != "" && !config.SecretFilePathAllowed(keyFile) {
-			return cur, "api_key_file must be under /secrets or " + config.WritableSecretsDir
+		if msg := config.SecretFilePathRejection("api_key_file", keyFile); msg != "" {
+			return cur, msg
 		}
 		cur.APIKeyFile = keyFile
 	}

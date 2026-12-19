@@ -2,15 +2,19 @@ package hub
 
 import (
 	cryptoRand "crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,6 +76,7 @@ func (s *HubServer) registerOAuth() {
 	s.mux.HandleFunc("GET /api/auth/callback", s.handleOAuthCallback)
 	s.mux.HandleFunc("GET /api/auth/user", s.handleAuthUser)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+	s.registerGitHubLinkRoutes()
 
 	names := make([]string, 0, s.authProviders.Count())
 	for _, p := range s.authProviders.Providers() {
@@ -134,11 +139,12 @@ func writeLinkPreview(w http.ResponseWriter) {
 	publicURL := hubPublicURL()
 	previewHTML := `<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8">
+` + robotsMetaNoIndex + `
 <title>Hive — AI agents that maintain your repo</title>
-<meta name="description" content="Hive — the AI maintainer you own outright. AI agents triage issues, write fixes, patch CVEs, and merge on green behind six autonomy levels.">
+<meta name="description" content="Hive is a co-maintainer system for your GitHub projects: AI agents (Claude, Copilot, Codex, Antigravity, Goose) do the chores. You decide how much they may do.">
 <meta property="og:site_name" content="Hive">
 <meta property="og:title" content="Hive — AI agents that maintain your repo">
-<meta property="og:description" content="Put your repo on autopilot. Hive runs a fleet of AI agents on your backlog behind six autonomy levels — test coverage earns the confidence to raise a level, and you (the admin) choose when to raise it.">
+<meta property="og:description" content="A co-maintainer that never sleeps. Hive sends AI coding agents to the work that piles up in your repo, under six trust levels (ACMM L1 advise-only → L6 merge on green CI). Humans keep every decision that matters.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="` + publicURL + `">
 <meta property="og:image" content="` + publicURL + `/og-card.png">
@@ -148,11 +154,12 @@ func writeLinkPreview(w http.ResponseWriter) {
 <meta property="og:image:alt" content="Hive — AI agents that maintain your repo">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Hive — AI agents that maintain your repo">
-<meta name="twitter:description" content="Put your repo on autopilot. AI agents on your backlog behind six autonomy levels.">
+<meta name="twitter:description" content="A co-maintainer that never sleeps. Governed AI coding agents work your repo; you decide how much they may do.">
 <meta name="twitter:image" content="` + publicURL + `/og-card.png">
 </head><body>
 <h1>Hive</h1>
 <p>AI agents that maintain your repo. <a href="` + publicURL + `">Sign in to continue.</a></p>
+` + lfProjectsLegalFooterHTML + `
 </body></html>`
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	// Preview cards are identical for every link and change only on deploy.
@@ -212,7 +219,7 @@ func (s *HubServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if redirect != "" {
 		for _, value := range hubSessionCookieValues(r) {
 			if u, ok := s.verifyHubUserCookie(value); ok && loadSaaSUser(u) != nil {
-				http.Redirect(w, r, redirect, http.StatusSeeOther)
+				s.bounceSignedInLogin(w, r, redirect, value, u)
 				return
 			}
 		}
@@ -235,6 +242,300 @@ func (s *HubServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeProviderPicker(w, providers, redirect)
+}
+
+const (
+	// loginBounceCookieName counts how many times in a row /login has sent a
+	// signed-in browser back to the same host (#9785). __Host- so only the hub
+	// itself can set it: a tenant on <id>.hive.<domain> can write a
+	// Domain=.<domain> cookie, but never a __Host- one, so no tenant can trip
+	// another host's limit.
+	loginBounceCookieName = "__Host-hive_login_bounce"
+	// loginBounceWindow is how long a bounce is remembered. A hosted hive sends
+	// the browser to /login only when its auth-check found no valid session, so
+	// a second arrival for the same host inside this window means the hive
+	// rejected the session the hub just sent it back with.
+	loginBounceWindow = 30 * time.Second
+	// maxLoginBounces is how many consecutive bounces to one host /login
+	// allows before it stops redirecting. Two, not one: the first bounce
+	// re-issues the session cookie (which heals a stale second copy), and a
+	// second leaves room for two tabs opening the same hive at once.
+	maxLoginBounces = 2
+)
+
+// bounceSignedInLogin sends a signed-in user back to redirect without a
+// provider round-trip, and keeps that shortcut from becoming a redirect loop.
+//
+// A hosted hive's ingress sends the browser here (auth-signin) only after the
+// hub's auth-check answered 401 for the cookies the browser sent the HIVE. So a
+// signed-in arrival means the hub and the hive saw different sessions: the
+// browser may hold a copy the hive never gets (a host-only hive_hub_user on the
+// hub host, next to a stale or missing parent-scoped copy), and the hub
+// accepts whichever copy verifies. Bouncing straight back again loops until the
+// browser gives up (NS_ERROR_REDIRECT_LOOP, #9785); re-entering OAuth loops
+// too, through the provider, because the callback mints the cookie with the
+// same scope.
+//
+// So the bounce (1) re-issues the verified session under the parent scope, as
+// handleAuthUser does, so the hive gets the copy the hub just accepted; (2)
+// refuses outright when that scope cannot reach the target at all; and (3)
+// after maxLoginBounces to the same host within loginBounceWindow, stops and
+// explains instead of redirecting.
+func (s *HubServer) bounceSignedInLogin(w http.ResponseWriter, r *http.Request, redirect, sessionValue, user string) {
+	targetHost := ""
+	if !strings.HasPrefix(redirect, "/") || strings.HasPrefix(redirect, "//") {
+		targetHost, _ = originHost(redirect)
+		targetHost = strings.ToLower(targetHost)
+	}
+	if targetHost != "" && !sessionCookieReaches(r.Host, redirect) {
+		s.logger.Warn("login: session cookie cannot reach redirect target; not bouncing",
+			"target_host", targetHost, "hub_host", r.Host, "cookie_domain", sessionCookieDomain(r.Host))
+		s.writeLoginStopPage(w, user, redirect, targetHost, false)
+		return
+	}
+	if s.writeHiveRedirectAccessDenied(w, user, redirect) {
+		clearLoginBounceCookie(w)
+		return
+	}
+	if targetHost != "" {
+		bounces := loginBounceCount(r, targetHost) + 1
+		if bounces > maxLoginBounces {
+			s.logger.Warn("login: redirect target keeps rejecting the hub session; stopped redirect loop",
+				"target_host", targetHost, "bounces", bounces-1,
+				"session_cookie_copies", len(hubSessionCookieValues(r)))
+			clearLoginBounceCookie(w)
+			s.writeLoginStopPage(w, user, redirect, targetHost, true)
+			return
+		}
+		setLoginBounceCookie(w, targetHost, bounces)
+	}
+	setSessionCookies(w, r, sessionValue)
+	http.Redirect(w, r, redirect, http.StatusSeeOther)
+}
+
+// loginBounceCount returns how many consecutive bounces to host the browser's
+// bounce cookie records, or 0 when it has none or it names another host.
+func loginBounceCount(r *http.Request, host string) int {
+	c, err := r.Cookie(loginBounceCookieName)
+	if err != nil {
+		return 0
+	}
+	countText, cookieHost, ok := strings.Cut(c.Value, "|")
+	if !ok || cookieHost != host {
+		return 0
+	}
+	n, err := strconv.Atoi(countText)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func setLoginBounceCookie(w http.ResponseWriter, host string, n int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     loginBounceCookieName,
+		Value:    strconv.Itoa(n) + "|" + host,
+		Path:     "/",
+		MaxAge:   int(loginBounceWindow.Seconds()),
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func clearLoginBounceCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     loginBounceCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// writeLoginStopPage is what /login shows instead of redirecting a signed-in
+// user to a host that will not accept the session. looped reports whether the
+// host rejected repeated bounces (true) or the cookie's scope cannot reach it
+// at all (false). The retry link is rendered only for an http(s) target: a
+// trusted-host check alone would admit javascript://<trusted-host>/..., which a
+// browser ignores in a Location header but runs from an href.
+func (s *HubServer) writeLoginStopPage(w http.ResponseWriter, user, redirect, targetHost string, looped bool) {
+	login, _ := s.displayIdentity(user)
+	why := "the hub's session cookie is not sent to that address, so signing in again here cannot help."
+	if looped {
+		why = "it kept sending you back here to sign in, so the hub stopped redirecting instead of looping. " +
+			"Your browser may be holding an old Hive session cookie that site does not accept."
+	}
+	retry := ""
+	if u, err := url.Parse(redirect); err == nil && (u.Scheme == "https" || u.Scheme == "http") {
+		retry = `<p><a class="btn" href="` + html.EscapeString(redirect) + `">Try again</a></p>`
+	}
+	page := `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Could not open ` + html.EscapeString(targetHost) + ` — Hive</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0d1117;color:#e6edf3}
+.card{width:min(520px,94vw);padding:40px;border:1px solid #30363d;border-radius:18px;background:#161b22}
+h1{font-size:22px;margin:0 0 14px}
+p{color:#c9d1d9;font-size:15px;line-height:1.5}
+.btn{display:inline-block;padding:10px 18px;border:1px solid #30363d;border-radius:10px;background:#21262d;color:#e6edf3;text-decoration:none;font-weight:600}
+.foot{margin-top:24px;color:#8b949e;font-size:13px;line-height:1.5}
+.lf-legal-footer{text-align:center;padding:16px 24px;font-size:12px;line-height:1.5;opacity:.75}
+.lf-legal-footer p{margin:0}
+.lf-legal-footer a{color:inherit}
+</style></head><body>
+<div class="card">
+<h1>Signed in, but ` + html.EscapeString(targetHost) + ` did not accept it</h1>
+<p>You are signed in to Hive as <strong>` + html.EscapeString(login) + `</strong>, but ` + html.EscapeString(why) + `</p>
+` + retry + `<div class="foot">If this keeps happening, clear this browser's cookies for <code>` + html.EscapeString(sessionCookieParentDomain()) + `</code>, sign in again, and tell the hive's owner which address you were opening.</div>
+</div>
+` + lfProjectsLegalFooterHTML + `
+</body></html>`
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(page))
+}
+
+func (s *HubServer) writeHiveRedirectAccessDenied(w http.ResponseWriter, user, redirect string) bool {
+	targetHost, public := hiveRedirectTarget(redirect)
+	if targetHost == "" {
+		return false
+	}
+	if public {
+		return false
+	}
+	hiveID := s.hiveIDForRedirectHost(targetHost)
+	if hiveID == "" || s.userCanOpenHive(user, hiveID) {
+		return false
+	}
+	s.logger.Info("login: signed-in user is not authorized for redirected hive; not bouncing",
+		"target_host", targetHost, "hive_id", hiveID, "user", user)
+	s.writeHiveAccessDeniedPage(w, user, hiveID, targetHost)
+	return true
+}
+
+func hiveRedirectTarget(redirect string) (host string, public bool) {
+	if strings.HasPrefix(redirect, "/") && !strings.HasPrefix(redirect, "//") {
+		return "", false
+	}
+	u, err := url.Parse(redirect)
+	if err != nil {
+		return "", false
+	}
+	return strings.ToLower(u.Hostname()), isSaaSPublicPath(u.RequestURI())
+}
+
+func (s *HubServer) writeHiveAccessDeniedPage(w http.ResponseWriter, user, hiveID, targetHost string) {
+	login, _ := s.displayIdentity(user)
+	contributeURL := "https://" + targetHost + "/contribute"
+	page := `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Access needed for ` + html.EscapeString(targetHost) + ` — Hive</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0d1117;color:#e6edf3}
+.card{width:min(560px,94vw);padding:40px;border:1px solid #30363d;border-radius:18px;background:#161b22}
+h1{font-size:22px;margin:0 0 14px}
+p{color:#c9d1d9;font-size:15px;line-height:1.5}
+.btn{display:inline-block;padding:10px 18px;border:1px solid #30363d;border-radius:10px;background:#21262d;color:#e6edf3;text-decoration:none;font-weight:600}
+.foot{margin-top:24px;color:#8b949e;font-size:13px;line-height:1.5}
+.lf-legal-footer{text-align:center;padding:16px 24px;font-size:12px;line-height:1.5;opacity:.75}
+.lf-legal-footer p{margin:0}
+.lf-legal-footer a{color:inherit}
+</style></head><body>
+<div class="card">
+<h1>You are not authorized for this hive</h1>
+<p>You are signed in to Hive as <strong>` + html.EscapeString(login) + `</strong>, but that account is not on the access list for <strong>` + html.EscapeString(targetHost) + `</strong>.</p>
+<p>Signing in again will not change this. Ask the hive owner to add your account to <code>` + html.EscapeString(hiveID) + `</code>, or use a different account that already has access.</p>
+<p><a class="btn" href="/dashboard">Back to the hub</a> <a class="btn" href="` + html.EscapeString(contributeURL) + `">Open contributor pages</a></p>
+<div class="foot">No dashboard session was issued to the hive. The hive's existing authorization checks are unchanged.</div>
+</div>
+` + lfProjectsLegalFooterHTML + `
+</body></html>`
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write([]byte(page))
+}
+
+func (s *HubServer) hiveIDForRedirectHost(targetHost string) string {
+	host := strings.ToLower(strings.TrimSpace(targetHost))
+	if host == "" {
+		return ""
+	}
+	suffix := "." + hubSpokeDomain()
+	if strings.HasSuffix(host, suffix) {
+		label := strings.TrimSuffix(host, suffix)
+		if (strings.HasPrefix(label, "hosted-") || strings.HasPrefix(label, "saas-")) && s.hiveExists(label) {
+			return label
+		}
+	}
+	for _, h := range listSaaSHives() {
+		if redirectHostMatchesHive(host, claimedVanityURL(&h)) {
+			return h.ID
+		}
+		if redirectHostMatchesHive(host, s.placeholderHostURL(h.ID)) {
+			return h.ID
+		}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range s.registry.Hives {
+		h := s.registry.Hives[i]
+		if redirectHostMatchesHive(host, h.DashboardURL) {
+			return h.ID
+		}
+	}
+	return ""
+}
+
+func (s *HubServer) hiveExists(hiveID string) bool {
+	if loadSaaSHive(hiveID) != nil {
+		return true
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range s.registry.Hives {
+		if s.registry.Hives[i].ID == hiveID {
+			return true
+		}
+	}
+	return false
+}
+
+func redirectHostMatchesHive(host, rawURL string) bool {
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(host, u.Hostname())
+}
+
+func (s *HubServer) userCanOpenHive(username, hiveID string) bool {
+	if username == "" || hiveID == "" {
+		return false
+	}
+	if isHubAdmin(username) {
+		return true
+	}
+	if h := loadSaaSHive(hiveID); h != nil && canonicalEqual(h.Owner, username) {
+		return true
+	}
+	user := loadSaaSUser(username)
+	if user == nil {
+		return false
+	}
+	_, ok := user.Hives[hiveID]
+	return ok
 }
 
 // handleProviderLogin starts login for a specific provider named in the path.
@@ -293,9 +594,25 @@ func (s *HubServer) startProviderLogin(w http.ResponseWriter, r *http.Request, p
 		http.Error(w, "login unavailable", http.StatusInternalServerError)
 		return
 	}
+	// GitHub (PKCE): mint the code_verifier up front so its S256 challenge can
+	// be bound to this login's state transaction. The state cookie then carries
+	// "nonce.challenge", and the callback refuses to redeem the code unless the
+	// verifier cookie hashes to exactly that challenge — checked locally, before
+	// any request to GitHub's token endpoint (#14598).
+	stateCookieValue := nonce
+	var verifier string
+	if !p.IsOIDC {
+		verifier, err = oauthPKCEVerifier()
+		if err != nil {
+			s.logger.Warn("OAuth: cannot mint PKCE verifier", "error", err)
+			http.Error(w, "login unavailable", http.StatusInternalServerError)
+			return
+		}
+		stateCookieValue = nonce + oauthStateChallengeSeparator + pkceS256Challenge(verifier)
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     oauthStateCookieName,
-		Value:    nonce,
+		Value:    stateCookieValue,
 		Path:     "/",
 		MaxAge:   int(oauthStateTTL.Seconds()),
 		HttpOnly: true,
@@ -315,8 +632,24 @@ func (s *HubServer) startProviderLogin(w http.ResponseWriter, r *http.Request, p
 		// scope is deliberate — the hub only needs WHO is logging in, and GitHub
 		// serves /user's public profile (including "login") unscoped. Do NOT add a
 		// scope without a feature that needs it.
-		authURL := fmt.Sprintf("%s?client_id=%s&scope=&redirect_uri=%s&state=%s",
-			p.AuthorizeURL, p.ClientID, oauthRedirectURI(), state)
+		//
+		// PKCE (RFC 7636, S256): mint a per-login code_verifier, keep it in its
+		// own short-lived host-scoped cookie (mirroring the state cookie), and
+		// send only its S256 challenge. The callback must present the verifier
+		// at token exchange, binding the authorization code to the browser that
+		// started the login as defence-in-depth. The verifier was minted above
+		// and its challenge is bound into the state cookie.
+		http.SetCookie(w, &http.Cookie{
+			Name:     oauthPKCECookieName,
+			Value:    verifier,
+			Path:     "/",
+			MaxAge:   int(oauthStateTTL.Seconds()),
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: http.SameSiteLaxMode,
+		})
+		authURL := fmt.Sprintf("%s?client_id=%s&scope=&redirect_uri=%s&state=%s&code_challenge=%s&code_challenge_method=S256",
+			p.AuthorizeURL, p.ClientID, oauthRedirectURI(), state, pkceS256Challenge(verifier))
 		http.Redirect(w, r, authURL, http.StatusTemporaryRedirect)
 		return
 	}
@@ -401,11 +734,12 @@ func (s *HubServer) writeProviderPicker(w http.ResponseWriter, providers []*auth
 			html.EscapeString(p.Name), html.EscapeString(p.Name), rd, providerGlyph(p.Name), html.EscapeString(p.DisplayName)))
 	}
 	page := `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+` + robotsMetaNoIndex + `
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in — Hive</title>
 <style>
 :root{color-scheme:light dark}
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;
 font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0d1117;color:#e6edf3}
 .card{width:min(440px,94vw);padding:44px 40px;border:1px solid #30363d;border-radius:18px;background:#161b22;text-align:center}
 h1{font-size:26px;margin:0 0 6px;letter-spacing:-.01em}
@@ -418,12 +752,17 @@ text-decoration:none;font-size:16px;font-weight:600;transition:background .12s,b
 .glyph{display:inline-flex;align-items:center;justify-content:center;min-width:32px;height:32px;flex:none}
 .glyph svg{display:block;height:24px;width:auto;max-width:48px}
 .foot{margin-top:28px;color:#6e7681;font-size:12px;line-height:1.5}
+.lf-legal-footer{text-align:center;padding:16px 24px;font-size:12px;line-height:1.5;opacity:.75}
+.lf-legal-footer p{margin:0}
+.lf-legal-footer a{color:inherit}
 </style></head><body>
 <div class="card">
 <h1>Sign in to Hive</h1>
 <p class="sub">Choose how you'd like to continue.</p>
 ` + buttons.String() + `<div class="foot">Your login provider controls access only. Hive's GitHub work runs through its own app.</div>
-</div></body></html>`
+</div>
+` + lfProjectsLegalFooterHTML + `
+</body></html>`
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -431,9 +770,23 @@ text-decoration:none;font-size:16px;font-weight:600;transition:background .12s,b
 }
 
 func (s *HubServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	// PKCE verifier: read once and clear immediately, on every outcome, so it is
+	// single-use whether this callback succeeds or is rejected below.
+	pkceVerifier := s.oauthPKCEVerifierFromCookie(r)
+	s.clearOAuthPKCECookie(w)
+
 	code := r.URL.Query().Get("code")
 	if code == "" {
 		http.Error(w, "missing code", http.StatusBadRequest)
+		return
+	}
+
+	// A GitHub link step (github_link.go, #19992) shares this callback. It is
+	// routed off first and verified against its own host-only state cookie;
+	// the sign-in path below never sees a link state, so it can never
+	// complete one as a GitHub login.
+	if isGitHubLinkState(r) {
+		s.handleGitHubLinkCallback(w, r, code)
 		return
 	}
 
@@ -503,7 +856,26 @@ func (s *HubServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request) 
 		displayName = claims.Name
 		s.logger.Info("audit: hub OIDC login", "provider", p.Name, "user", canonicalID)
 	} else {
-		login, avatar, token, ok := s.exchangeGitHubLogin(w, code)
+		// Fail closed BEFORE the exchange: a missing or malformed verifier means
+		// this browser never started a PKCE login (or already used it), and the
+		// code must not be redeemed. In-flight logins from before PKCE land here
+		// too and are asked to start again.
+		if !validPKCEVerifier(pkceVerifier) {
+			s.logger.Warn("OAuth: rejected callback with missing or malformed PKCE verifier")
+			http.Error(w, "invalid login state — please start the login again", http.StatusBadRequest)
+			return
+		}
+		// The verifier must also belong to THIS login: its S256 must equal the
+		// challenge bound to the state cookie at login start. A well-formed but
+		// substituted verifier (or a state cookie with no or a different bound
+		// challenge) is rejected here, locally, so the code is never sent to
+		// GitHub. Both cookies were already cleared above.
+		if !pkceVerifierMatchesChallenge(pkceVerifier, s.oauthStateBoundChallenge(r)) {
+			s.logger.Warn("OAuth: rejected callback whose PKCE verifier does not match the login's bound challenge")
+			http.Error(w, "invalid login state — please start the login again", http.StatusBadRequest)
+			return
+		}
+		login, avatar, token, ok := s.exchangeGitHubLogin(w, code, pkceVerifier)
 		if !ok {
 			return // exchangeGitHubLogin already wrote the error
 		}
@@ -566,9 +938,13 @@ func (s *HubServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request) 
 	if err := saveSaaSUser(saasUser); err != nil {
 		s.logger.Error("oauth callback: save failed", "user", saasUser.GitHubUsername, "error", err)
 	}
+	s.queueTopRepoRefresh(saasUser, time.Now().UTC())
 
 	if redirect == "" {
 		redirect = "/dashboard"
+	}
+	if s.writeHiveRedirectAccessDenied(w, canonicalID, redirect) {
+		return
 	}
 	http.Redirect(w, r, redirect, http.StatusTemporaryRedirect)
 }
@@ -636,26 +1012,52 @@ func (s *HubServer) parseCallbackState(r *http.Request) (provider, redirect stri
 	return provider, redirect
 }
 
+// oauthTransportErrorAttrs returns log attributes for an OAuth HTTP transport
+// failure without the request URL. A *url.Error renders its full URL, query
+// included, so only the wrapped cause and the host are logged.
+func oauthTransportErrorAttrs(err error) []any {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		host := ""
+		if u, perr := url.Parse(urlErr.URL); perr == nil {
+			host = u.Host
+		}
+		return []any{"op", urlErr.Op, "host", host, "error", urlErr.Err}
+	}
+	return []any{"error", err}
+}
+
 // exchangeGitHubLogin runs the GitHub OAuth code→token→/user flow and returns the
 // login, avatar, and user access token. On any failure it writes the HTTP error
 // and returns ok=false. This is the original callback logic, factored out so the
 // dispatcher can share the surrounding cookie/persistence code with OIDC.
-func (s *HubServer) exchangeGitHubLogin(w http.ResponseWriter, code string) (login, avatar, token string, ok bool) {
+//
+// The exchange is a form-encoded POST: the client secret, the one-time code and
+// the PKCE code_verifier travel in the body, never in the URL where request
+// logs could retain them.
+func (s *HubServer) exchangeGitHubLogin(w http.ResponseWriter, code, codeVerifier string) (login, avatar, token string, ok bool) {
 	clientID := os.Getenv("HIVE_HUB_OAUTH_CLIENT_ID")
 	clientSecret := os.Getenv("HIVE_HUB_OAUTH_CLIENT_SECRET")
 
-	tokenReq, _ := http.NewRequest("POST", defaultGHTokenURL, nil)
-	q := tokenReq.URL.Query()
-	q.Set("client_id", clientID)
-	q.Set("client_secret", clientSecret)
-	q.Set("code", code)
-	tokenReq.URL.RawQuery = q.Encode()
+	// The client secret and the one-time code travel in the form body, never in
+	// the URL query: a *url.Error from a failed client.Do prints the full URL, so
+	// a query-borne secret would land in the hub log on any TLS, proxy or DNS
+	// failure (#20474). This matches the OIDC path in pkg/auth/oidc_provider.go;
+	// see src/docs/hub-login-token.md.
+	form := url.Values{}
+	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
+	form.Set("code", code)
+	form.Set("redirect_uri", oauthRedirectURI())
+	form.Set("code_verifier", codeVerifier)
+	tokenReq, _ := http.NewRequest("POST", defaultGHTokenURL, strings.NewReader(form.Encode()))
+	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	tokenReq.Header.Set("Accept", "application/json")
 
 	client := &http.Client{Timeout: oauthTimeout}
 	resp, err := client.Do(tokenReq)
 	if err != nil {
-		s.logger.Warn("OAuth token exchange failed", "error", err)
+		s.logger.Warn("OAuth token exchange failed", oauthTransportErrorAttrs(err)...)
 		http.Error(w, "token exchange failed", http.StatusBadGateway)
 		return "", "", "", false
 	}
@@ -759,9 +1161,9 @@ func (s *HubServer) mintSessionCookies(w http.ResponseWriter, r *http.Request, c
 	// as before, minus a `g:1` claim the Node proxy ignores. keyGenerations is
 	// nil only in hand-built test servers, which stay on the unmarked mint.
 	var cookieValue string
-	if s.keyGenerations != nil {
+	if gs := s.currentGenerations(); gs != nil {
 		cookieValue, _ = mintHubUserCookieValueV3ForGeneration(
-			s.keyGenerations, canonicalID, time.Now(), cookieSessionTTL)
+			gs, canonicalID, time.Now(), cookieSessionTTL)
 	} else {
 		cookieValue, _ = mintHubUserCookieValueV3(
 			s.sessionSigningSeed(), canonicalID, time.Now(), cookieSessionTTL)
@@ -777,11 +1179,11 @@ func (s *HubServer) mintSessionCookies(w http.ResponseWriter, r *http.Request, c
 
 // setSessionCookies issues the Set-Cookie pair for an already-minted session
 // value: the live hive_hub_user cookie scoped to sessionCookieDomain(r.Host),
-// preceded by an expiry of the legacy .hive.kubestellar.io-scoped copy.
+// preceded by an expiry of the legacy .hive.hivecommons.dev-scoped copy.
 //
 // Factored out of mintSessionCookies (#4193) so the SAME cookies can be
 // re-issued outside the login callback: a session minted BEFORE the #4171
-// domain widening still rides a host-only or .hive.kubestellar.io-scoped
+// domain widening still rides a host-only or .hive.hivecommons.dev-scoped
 // cookie the browser never sends to dibs.kubestellar.io, and only a fresh
 // Set-Cookie can rescope it. handleAuthUser re-issues the verified value on
 // every authenticated dashboard load for exactly that reason — no new crypto,
@@ -794,7 +1196,7 @@ func setSessionCookies(w http.ResponseWriter, r *http.Request, cookieValue strin
 	// load-bearing across a trust boundary: it is minted by the hub (Go) and
 	// verified INDEPENDENTLY by every spoke's Node proxy on the WebSocket
 	// terminal path (src/proxy/server.js). The proxy can only verify a cookie
-	// the browser actually sends it, and the browser only sends this one to <id>.hive.kubestellar.io
+	// the browser actually sends it, and the browser only sends this one to <id>.hive.hivecommons.dev
 	// BECAUSE of the Domain attribute below. Dropping Domain (which __Host-
 	// additionally forbids outright) would stop the cookie reaching any spoke
 	// and log every hosted tenant out of their own dashboard and terminal —
@@ -818,7 +1220,7 @@ func setSessionCookies(w http.ResponseWriter, r *http.Request, cookieValue strin
 	// HttpOnly + Secure), which is why the spoke-scoped-session redesign is
 	// tracked as follow-up rather than closed.
 	//
-	// #4171 WIDENS the Domain one level, from .hive.kubestellar.io to the hub's
+	// #4171 WIDENS the Domain one level, from .hive.hivecommons.dev to the hub's
 	// registrable domain (derived, not hard-coded — sessionCookieDomain in
 	// saas.go), so first-party sibling products (dibs) receive the cookie and can
 	// SSO against /api/saas/whoami. This does not change the F4 analysis above:
@@ -839,7 +1241,7 @@ func setSessionCookies(w http.ResponseWriter, r *http.Request, cookieValue strin
 	// sibling host redirects rather than dual-serves (#5925).
 	domain := sessionCookieDomain(r.Host)
 	// Rollout hygiene (#4171): a pre-widening session cookie scoped
-	// Domain=.hive.kubestellar.io is a SEPARATE jar entry from the one minted
+	// Domain=.hive.hivecommons.dev is a SEPARATE jar entry from the one minted
 	// below, and the browser would send both under the same name. Expire the
 	// legacy-scoped copy in the same response so a fresh login converges to
 	// exactly one session cookie. (Requests that still carry both in the
@@ -965,7 +1367,7 @@ func (s *HubServer) handleAuthUser(w http.ResponseWriter, r *http.Request) {
 	}
 	// #4193: re-scope the session cookie on every authenticated dashboard load.
 	// A session minted BEFORE the #4171 domain widening still rides a cookie
-	// scoped host-only or to .hive.kubestellar.io, which the browser never
+	// scoped host-only or to .hive.hivecommons.dev, which the browser never
 	// sends to dibs.kubestellar.io — SSO silently fails for exactly the users
 	// who were already signed in when the widening shipped, until they happen
 	// to log out and back in. Re-issuing the SAME verified value with
@@ -992,6 +1394,7 @@ func (s *HubServer) handleAuthUser(w http.ResponseWriter, r *http.Request) {
 	if u := loadSaaSUser(username); u != nil {
 		country = normalizeCountryCode(u.Country)
 	}
+	provider, _, _ := parseCanonical(username)
 	// Fold impersonation status into the auth payload the dashboard already
 	// fetches, so the "Viewing as … read-only" banner renders without a second
 	// round-trip. When an admin is impersonating, report the effective identity
@@ -1001,8 +1404,13 @@ func (s *HubServer) handleAuthUser(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"authenticated": true,
 		"login":         displayLogin,
+		"provider":      provider,
 		"avatar_url":    avatar,
 		"hub_admin":     isAdmin,
+		"root_admin":    isRootHubAdmin(username),
+		// HIVE_HUB_MODE (#20196), "hosted" or "self-hosted", so the dashboard
+		// can hide the hosted-fleet controls on a hub that hosts nothing.
+		"hub_mode": hubMode(),
 	}
 	// Only ship the key when there is a country to ship. An absent key and an
 	// empty string both render no flag, but omitting it keeps the payload for
@@ -1012,9 +1420,12 @@ func (s *HubServer) handleAuthUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if grant, ok := s.activeImpersonationGrant(r); ok {
 		targetLogin, targetAvatar := s.displayIdentity(grant.Target)
+		targetProvider, _, _ := parseCanonical(grant.Target)
 		payload["login"] = targetLogin
+		payload["provider"] = targetProvider
 		payload["avatar_url"] = targetAvatar
 		payload["hub_admin"] = false
+		payload["root_admin"] = false
 		// Every per-user view renders AS the target, so the flag must follow the
 		// target too — otherwise the admin's own flag would sit beside the
 		// impersonated user's face. Delete rather than blank it when the target
@@ -1065,7 +1476,7 @@ func (s *HubServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// The browser's copy is cleared unconditionally regardless, below: a client
 	// with a corrupt or expired cookie must still be able to clear it.
 	// #4171: revoke EVERY verifiable copy — the domain-widening rollout can
-	// leave two hive_hub_user cookies (legacy .hive.kubestellar.io scope and
+	// leave two hive_hub_user cookies (legacy .hive.hivecommons.dev scope and
 	// the new parent scope) carrying different session IDs, and logging out
 	// must kill both sessions, not just whichever the jar sent first.
 	for _, value := range hubSessionCookieValues(r) {
@@ -1081,7 +1492,7 @@ func (s *HubServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	// Clear the browser's copy under the SAME Domain minting used — a deletion
 	// only removes the jar entry whose domain matches. Also clear the legacy
-	// .hive.kubestellar.io-scoped entry (#4171 rollout: a pre-widening session
+	// .hive.hivecommons.dev-scoped entry (#4171 rollout: a pre-widening session
 	// is a separate jar entry that a parent-scoped deletion cannot remove).
 	liveDomain := sessionCookieDomain(r.Host)
 	clearDomains := append([]string{liveDomain}, legacySessionCookieDomains(liveDomain)...)
@@ -1105,13 +1516,21 @@ const (
 	// oauthStateCookieName holds the per-login nonce that binds an OAuth
 	// callback to the browser that started it (audit F11). Host-scoped
 	// deliberately: unlike hive_hub_user it carries no Domain, so sibling
-	// tenants never receive it.
+	// tenants never receive it. For the GitHub login its value is
+	// "nonce.challenge", binding the PKCE S256 challenge to the transaction.
 	oauthStateCookieName = "hive_oauth_state"
 
 	// oauthStateSeparator splits the nonce from the redirect target inside the
 	// state parameter. ":" cannot appear in a nonce (hex) and any ":" in the
 	// redirect lands in the second half, which strings.Cut keeps intact.
 	oauthStateSeparator = ":"
+
+	// oauthStateChallengeSeparator splits the state nonce from the PKCE S256
+	// challenge bound to it inside the GitHub login's state cookie value
+	// ("nonce.challenge"). "." appears in neither a hex nonce nor a base64url
+	// challenge. Only the cookie carries the challenge; the state parameter
+	// format is unchanged.
+	oauthStateChallengeSeparator = "."
 
 	// oauthStateTTL bounds how long a started login may sit unfinished. Long
 	// enough to authorize on GitHub (including a fresh GitHub login), short
@@ -1121,7 +1540,103 @@ const (
 	// oauthStateNonceBytes is the entropy behind the nonce. 32 bytes is far
 	// beyond guessing and matches the other random values minted in this package.
 	oauthStateNonceBytes = 32
+
+	// oauthPKCECookieName holds the per-login PKCE code_verifier (RFC 7636) for
+	// the GitHub browser login. Separate from the state cookie so the state
+	// parameter format is untouched; host-scoped and single-use like it. Its
+	// S256 must match the challenge bound into the state cookie.
+	oauthPKCECookieName = "hive_oauth_pkce"
+
+	// oauthPKCEVerifierBytes is the entropy behind the code_verifier. 32 bytes
+	// base64url-encode to 43 characters, the RFC 7636 minimum length.
+	oauthPKCEVerifierBytes = 32
 )
+
+// oauthPKCEVerifier mints a PKCE code_verifier: 32 random bytes, base64url
+// without padding (43 unreserved characters).
+func oauthPKCEVerifier() (string, error) {
+	buf := make([]byte, oauthPKCEVerifierBytes)
+	if _, err := io.ReadFull(cryptoRand.Reader, buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+// pkceS256Challenge returns BASE64URL(SHA256(verifier)), the S256 code_challenge.
+func pkceS256Challenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// validPKCEVerifier reports whether v is a well-formed RFC 7636 code_verifier:
+// 43–128 characters from the unreserved set [A-Za-z0-9-._~].
+func validPKCEVerifier(v string) bool {
+	if len(v) < 43 || len(v) > 128 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9',
+			c == '-', c == '.', c == '_', c == '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// splitOAuthStateCookie splits a state cookie value into the nonce and the
+// PKCE challenge bound to it. An OIDC (or pre-binding) cookie is a bare nonce
+// and yields an empty challenge.
+func splitOAuthStateCookie(value string) (nonce, challenge string) {
+	nonce, challenge, _ = strings.Cut(value, oauthStateChallengeSeparator)
+	return nonce, challenge
+}
+
+// oauthStateBoundChallenge returns the PKCE S256 challenge bound to this
+// browser's login state at login start, or "" if none was bound.
+func (s *HubServer) oauthStateBoundChallenge(r *http.Request) string {
+	c, err := r.Cookie(oauthStateCookieName)
+	if err != nil {
+		return ""
+	}
+	_, challenge := splitOAuthStateCookie(c.Value)
+	return challenge
+}
+
+// pkceVerifierMatchesChallenge reports whether verifier is a well-formed RFC
+// 7636 code_verifier whose S256 challenge equals the bound challenge. Fails
+// closed on an empty challenge; compared in constant time.
+func pkceVerifierMatchesChallenge(verifier, challenge string) bool {
+	if challenge == "" || !validPKCEVerifier(verifier) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(pkceS256Challenge(verifier)), []byte(challenge)) == 1
+}
+
+// oauthPKCEVerifierFromCookie returns the PKCE verifier this browser was issued
+// at login start, or "" if absent.
+func (s *HubServer) oauthPKCEVerifierFromCookie(r *http.Request) string {
+	c, err := r.Cookie(oauthPKCECookieName)
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}
+
+// clearOAuthPKCECookie expires the PKCE verifier, making it single-use.
+func (s *HubServer) clearOAuthPKCECookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthPKCECookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
 
 // oauthStateNonce mints an unguessable login nonce.
 func oauthStateNonce() (string, error) {
@@ -1204,6 +1719,12 @@ func (s *HubServer) matchedCallbackState(r *http.Request) (state string, depth i
 	if err != nil || cookie.Value == "" {
 		return "", 0, false, "no_cookie"
 	}
+	// The GitHub cookie also carries the bound PKCE challenge; only the nonce
+	// half is compared against the state parameter.
+	cookieNonce, _ := splitOAuthStateCookie(cookie.Value)
+	if cookieNonce == "" {
+		return "", 0, false, "no_cookie"
+	}
 	cands := callbackStateCandidates(r)
 	if len(cands) == 0 {
 		return "", 0, false, "no_state"
@@ -1219,7 +1740,7 @@ func (s *HubServer) matchedCallbackState(r *http.Request) (state string, depth i
 		if !found || nonce == "" {
 			continue
 		}
-		if subtle.ConstantTimeCompare([]byte(nonce), []byte(cookie.Value)) == 1 {
+		if subtle.ConstantTimeCompare([]byte(nonce), []byte(cookieNonce)) == 1 {
 			return cands[i], i, true, ""
 		}
 	}

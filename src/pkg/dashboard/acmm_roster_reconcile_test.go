@@ -2,11 +2,17 @@ package dashboard
 
 import (
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/hivecommons/crux/cruxtest"
 	"github.com/hivecommons/hive/pkg/config"
 )
+
+const applyPackIsolationMarkerTimeout = 30 * time.Second
 
 // packAgentNames returns the non-hidden agent names defined by a pack level.
 func packAgentNames(t *testing.T, level int) []string {
@@ -117,6 +123,48 @@ func TestApplyPackReconcilesOrphanAgent(t *testing.T) {
 	}
 }
 
+func TestApplyPackLiveLookingUIDMapUsesHermeticIsolationMarkers(t *testing.T) {
+	dir := t.TempDir()
+	markerDir := filepath.Join(dir, "uid-isolation")
+	if err := os.MkdirAll(markerDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(markerDir, "home.ready"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	uids := cruxtest.NewUIDMap()
+	uids.Agents["supervisor"] = 2012
+	uids.IsolationMarkerDir = markerDir
+	uids.IsolationRevision = "1"
+	uidMapPath := filepath.Join(dir, "uid-map.json")
+	if err := uids.Save(uidMapPath); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newFullServerWithUIDMapPath(t, uidMapPath)
+	done := make(chan error, 1)
+	go func() {
+		_, err := srv.ApplyPack(5)
+		done <- err
+	}()
+
+	timer := time.NewTimer(applyPackIsolationMarkerTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ApplyPack(5): %v", err)
+		}
+	case <-timer.C:
+		t.Fatal("ApplyPack(5) did not complete with a hermetic UID-isolation marker dir")
+	}
+	if data, err := os.ReadFile(filepath.Join(markerDir, "agent-2012.ready")); err != nil {
+		t.Fatalf("supervisor marker was not published in hermetic dir: %v", err)
+	} else if string(data) != "1:2012\n" {
+		t.Fatalf("supervisor marker = %q, want %q", data, "1:2012\n")
+	}
+}
+
 func TestApplyPackRestartsEligibleOperabilityAgentsAfterDowngrade(t *testing.T) {
 	srv := newFullServer(t)
 	if _, err := srv.ApplyPack(5); err != nil {
@@ -219,6 +267,52 @@ func TestApplyPackReconcilesStalePackFields(t *testing.T) {
 	// The stale advisory template must be gone.
 	if got.KickTemplate == "scanner-advisory.md" {
 		t.Error("scanner still on stale advisory template after L5 apply")
+	}
+}
+
+func TestApplyPackPersistsOverlay(t *testing.T) {
+	srv := newFullServer(t)
+
+	scanner := srv.deps.Config.Agents["scanner"]
+	scanner.KickTemplate = "scanner-issues.md"
+	scanner.Mode = "ISSUES_ONLY"
+	scanner.Model = "operator-model"
+	scanner.ModelOwner = config.FieldOwnerOperator
+	scanner.Backend = config.ClaudeBackend
+	scanner.BackendOwner = config.FieldOwnerOperator
+	scanner.PauseOwner = config.FieldOwnerOperator
+	scanner.ReasoningEffort = config.ClaudeEffortHigh
+	srv.deps.Config.Agents["scanner"] = scanner
+	if err := config.SaveAgentFile(srv.deps.Config.Data.AgentsDir, "scanner", scanner); err != nil {
+		t.Fatalf("seed stale scanner overlay: %v", err)
+	}
+
+	if _, err := srv.ApplyPack(5); err != nil {
+		t.Fatalf("ApplyPack(5): %v", err)
+	}
+
+	reloaded, err := config.Load(srv.deps.Config.SourcePath)
+	if err != nil {
+		t.Fatalf("Load after ApplyPack: %v", err)
+	}
+	got := reloaded.Agents["scanner"]
+	if got.KickTemplate != "scanner-holdgated.md" {
+		t.Errorf("kick_template reverted after reload: got %q want scanner-holdgated.md", got.KickTemplate)
+	}
+	if got.Mode != "ISSUES_AND_PRS" {
+		t.Errorf("mode reverted after reload: got %q want ISSUES_AND_PRS", got.Mode)
+	}
+	if got.Model != "operator-model" || got.ModelOwner != config.FieldOwnerOperator {
+		t.Errorf("operator model ownership not preserved: model=%q owner=%q", got.Model, got.ModelOwner)
+	}
+	if got.Backend != config.ClaudeBackend || got.BackendOwner != config.FieldOwnerOperator {
+		t.Errorf("operator backend ownership not preserved: backend=%q owner=%q", got.Backend, got.BackendOwner)
+	}
+	if got.PauseOwner != config.FieldOwnerOperator {
+		t.Errorf("pause owner not preserved: got %q want %q", got.PauseOwner, config.FieldOwnerOperator)
+	}
+	if got.ReasoningEffort != config.ClaudeEffortHigh {
+		t.Errorf("reasoning effort not preserved: got %q want %q", got.ReasoningEffort, config.ClaudeEffortHigh)
 	}
 }
 

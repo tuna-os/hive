@@ -3,6 +3,7 @@ package forge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,14 +13,35 @@ import (
 	"testing"
 )
 
-// newTestGitea builds a giteaForge pointed at a test server.
+// newTestGitea builds a giteaForge pointed at a test server. The PR review
+// listing the open change-request gate reads before a merge or an approval
+// label (hivecommons/hive#20067) is answered with no reviews here, so the
+// fakes below need not serve it; gitea_review_gate_test.go builds its forge
+// without this stub.
 func newTestGitea(t *testing.T, serverURL, org string) *giteaForge {
 	t.Helper()
 	f, err := newGiteaForge("test-token", Options{BaseURL: serverURL, Org: org})
 	if err != nil {
 		t.Fatalf("newGiteaForge: %v", err)
 	}
+	f.http.Transport = noReviewsTransport{}
 	return f
+}
+
+// noReviewsTransport answers GET .../pulls/{n}/reviews with an empty list and
+// sends every other request on.
+type noReviewsTransport struct{}
+
+func (noReviewsTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pulls/") && strings.HasSuffix(r.URL.Path, "/reviews") {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader("[]")),
+			Request:    r,
+		}, nil
+	}
+	return http.DefaultTransport.RoundTrip(r)
 }
 
 const giteaRepoJSON = `{
@@ -140,6 +162,23 @@ func TestNewGiteaForgeBaseURL(t *testing.T) {
 				t.Errorf("baseURL = %q, want %q", f.baseURL, tt.want)
 			}
 		})
+	}
+}
+
+func TestGiteaErrorsKeepGiteaPrefix(t *testing.T) {
+	_, err := newGiteaForge("test-token", Options{})
+	if err == nil || err.Error() != "gitea: BaseURL is required (no public Gitea default)" {
+		t.Errorf("missing BaseURL error = %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	f := newTestGitea(t, srv.URL, "hivecommons")
+	_, err = f.GetRepo(context.Background(), "hivecommons/hive")
+	if err == nil || !strings.HasPrefix(err.Error(), "gitea: get repo hivecommons/hive: gitea API ") {
+		t.Errorf("GetRepo error = %v", err)
 	}
 }
 
@@ -295,6 +334,41 @@ func TestGiteaListOpenChangeRequests(t *testing.T) {
 	}
 	if !crs[1].Draft {
 		t.Error("cr[1] (draft) should map to Draft=true")
+	}
+}
+
+func TestGiteaChangeRequestsForSourceIncludesClosedAcrossPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("state") != "all" {
+			t.Errorf("state = %q, want all", r.URL.Query().Get("state"))
+		}
+		switch r.URL.Query().Get("page") {
+		case "1":
+			_, _ = w.Write([]byte("[" + strings.Repeat(`{"number":1,"head":{"ref":"other"}},`, giteaPerPage-1) + `{"number":1,"head":{"ref":"other"}}]`))
+		case "2":
+			_, _ = w.Write([]byte(`[{"number":7,"state":"closed","user":{"login":"person"},"head":{"ref":"topic","repo":{"full_name":"new-owner/widgets"}},"base":{"repo":{"full_name":"New-Owner/widgets"}},"labels":[{"name":"merge-method/merge"}]},{"number":8,"head":{"ref":"topic","repo":{"full_name":"fork/widgets"}},"base":{"repo":{"full_name":"new-owner/widgets"}}}]`))
+		default:
+			t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
+		}
+	}))
+	defer srv.Close()
+	crs, err := newTestGitea(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic")
+	if err != nil || len(crs) != 1 || crs[0].Number != 7 || crs[0].Author != "person" || len(crs[0].Labels) != 1 || crs[0].Labels[0] != "merge-method/merge" {
+		t.Fatalf("change requests = %+v, error = %v", crs, err)
+	}
+}
+
+func TestGiteaChangeRequestsForSourceRejectsUnreadableListing(t *testing.T) {
+	for _, body := range []string{`null`, `[{"number":7,"user":{"login":"person"}}]`, `[{"number":7,"head":{"ref":"topic","repo":null}}]`, `[{"number":7,"head":{"ref":"topic","repo":{"full_name":"acme/widgets"}},"base":{"repo":null}}]`, `[{"number":7,"head":{"ref":"topic","repo":{"full_name":"acme/widgets"}},"base":{"repo":{"full_name":""}}}]`} {
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+			if _, err := newTestGitea(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic"); err == nil {
+				t.Fatal("unreadable listing must not establish that the branch is safe")
+			}
+		})
 	}
 }
 
@@ -501,7 +575,9 @@ func TestGiteaAddLabels(t *testing.T) {
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`[]`))
+		// Echo the requested labels back as applied, as the forge does
+		// for labels the repo has.
+		_, _ = w.Write(echoAppliedLabels(b))
 	}))
 	defer srv.Close()
 
@@ -536,9 +612,26 @@ func TestGiteaAddLabels(t *testing.T) {
 	}
 }
 
+func TestGiteaAddLabelsReportsDroppedNames(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"name":"kind/bug"}]`))
+	}))
+	defer srv.Close()
+	f := newTestGitea(t, srv.URL, "hivecommons")
+
+	err := f.AddLabels(context.Background(), "hive", 7, []string{"kind/bug", "no-such-label"})
+	if err == nil || !strings.Contains(err.Error(), "no-such-label") {
+		t.Fatalf("err = %v, want it to name no-such-label", err)
+	}
+}
+
 func TestGiteaRemoveLabel(t *testing.T) {
 	var gotMethod, gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == giteaAPIPath+"/repos/hivecommons/hive/issues/7/labels" {
+			_, _ = w.Write([]byte(`[{"id":98,"name":"kind/bug"},{"id":99,"name":"hold"}]`))
+			return
+		}
 		gotMethod, gotPath = r.Method, r.URL.Path
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -551,34 +644,134 @@ func TestGiteaRemoveLabel(t *testing.T) {
 	if gotMethod != http.MethodDelete {
 		t.Errorf("method = %q, want DELETE", gotMethod)
 	}
-	if !strings.HasSuffix(gotPath, "/repos/hivecommons/hive/issues/7/labels/hold") {
+	if !strings.HasSuffix(gotPath, "/repos/hivecommons/hive/issues/7/labels/99") {
 		t.Errorf("path = %q", gotPath)
+	}
+}
+
+// TestGiteaSetHoldClearsOrgLevelLabel covers #9180: a hold label defined at
+// the organisation level is absent from /repos/{owner}/{repo}/labels, so
+// resolving the id from the repo list returned nil without deleting and the PR
+// stayed held. The id must come from the labels actually on the PR.
+func TestGiteaSetHoldClearsOrgLevelLabel(t *testing.T) {
+	var deleted string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == giteaAPIPath+"/repos/hivecommons/hive/labels":
+			_, _ = w.Write([]byte(`[{"id":3,"name":"kind/bug"}]`))
+		case r.Method == http.MethodGet && r.URL.Path == giteaAPIPath+"/repos/hivecommons/hive/issues/7/labels":
+			_, _ = w.Write([]byte(`[{"id":3,"name":"kind/bug"},{"id":501,"name":"hold"}]`))
+		case r.Method == http.MethodDelete:
+			deleted = r.URL.Path
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "hivecommons")
+	if err := f.SetHold(context.Background(), "hive", 7, false); err != nil {
+		t.Fatalf("SetHold(false): %v", err)
+	}
+	if want := giteaAPIPath + "/repos/hivecommons/hive/issues/7/labels/501"; deleted != want {
+		t.Fatalf("DELETE path = %q, want %q (org-level hold label left on the PR)", deleted, want)
+	}
+}
+
+// TestGiteaRemoveLabelAttachedWithoutIDErrors: a label that is on the PR but
+// carries no usable id cannot be deleted; reporting success would leave it in
+// place silently (#9180), so RemoveLabel must return an error.
+func TestGiteaRemoveLabelAttachedWithoutIDErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`[{"name":"hold"}]`))
+			return
+		}
+		t.Errorf("unexpected write for unresolvable label: %s %s", r.Method, r.URL.Path)
+	}))
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "hivecommons")
+	err := f.RemoveLabel(context.Background(), "hive", 7, "hold")
+	if err == nil || !strings.Contains(err.Error(), "no resolvable id") {
+		t.Fatalf("RemoveLabel = %v, want unresolvable-id error", err)
 	}
 }
 
 // TestGiteaRemoveLabelNotFoundIsOK verifies a 404 on remove is treated as
 // success (idempotent-remove contract).
 func TestGiteaRemoveLabelNotFoundIsOK(t *testing.T) {
+	var deleted bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"message":"label not found"}`))
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`[{"id":99,"name":"other"}]`))
+			return
+		}
+		t.Fatalf("unexpected delete for absent label: %s %s", r.Method, r.URL.Path)
 	}))
 	defer srv.Close()
 
 	f := newTestGitea(t, srv.URL, "hivecommons")
 	if err := f.RemoveLabel(context.Background(), "hive", 7, "absent"); err != nil {
-		t.Errorf("RemoveLabel on 404 should be nil, got %v", err)
+		t.Errorf("RemoveLabel of an undefined label should be nil, got %v", err)
+	}
+	if deleted {
+		t.Error("RemoveLabel of an undefined label should not reach the DELETE")
+	}
+}
+
+// TestGiteaRemoveLabelByIDString verifies that a decimal id passed as the
+// label argument (the stage-engine labeler's spelling, taken from its fresh
+// issue read) deletes by that id directly, without the repo-labels lookup a
+// name needs.
+func TestGiteaRemoveLabelByIDString(t *testing.T) {
+	var gotMethod, gotPath string
+	var listedLabels bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/hivecommons/hive/labels"):
+			listedLabels = true
+			_, _ = w.Write([]byte(`[{"id": 42, "name": "hold"}]`))
+		default:
+			gotMethod, gotPath = r.Method, r.URL.Path
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "hivecommons")
+	if err := f.RemoveLabel(context.Background(), "hive", 7, "42"); err != nil {
+		t.Fatalf("RemoveLabel by id string: %v", err)
+	}
+	if gotMethod != http.MethodDelete || !strings.HasSuffix(gotPath, "/repos/hivecommons/hive/issues/7/labels/42") {
+		t.Errorf("RemoveLabel sent %s %s, want DELETE .../issues/7/labels/42", gotMethod, gotPath)
+	}
+	if listedLabels {
+		t.Error("RemoveLabel by id string should not list the repo labels")
 	}
 }
 
 func TestGiteaSetHold(t *testing.T) {
-	var lastMethod, lastBody string
+	var lastMethod, lastPath, lastBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		lastMethod = r.Method
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/labels") {
+			_, _ = w.Write([]byte(`[{"id":99,"name":"hold"}]`))
+			return
+		}
+		lastMethod, lastPath = r.Method, r.URL.Path
 		b, _ := io.ReadAll(r.Body)
 		lastBody = string(b)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`[]`))
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/hivecommons/hive/labels"):
+			_, _ = w.Write([]byte(`[{"id": 5, "name": "hold"}]`))
+		case r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(echoAppliedLabels(b))
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
 	}))
 	defer srv.Close()
 
@@ -596,6 +789,30 @@ func TestGiteaSetHold(t *testing.T) {
 	}
 	if lastMethod != http.MethodDelete {
 		t.Errorf("SetHold(false) method = %q, want DELETE", lastMethod)
+	}
+	if !strings.HasSuffix(lastPath, "/repos/hivecommons/hive/issues/7/labels/99") {
+		t.Errorf("SetHold(false) path = %q, want the hold label's id", lastPath)
+	}
+}
+
+func TestGiteaSetIssueState(t *testing.T) {
+	var gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch || r.URL.Path != giteaAPIPath+"/repos/hivecommons/hive/issues/7" {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		data, _ := io.ReadAll(r.Body)
+		gotBody = string(data)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "hivecommons")
+	if err := f.SetIssueState(context.Background(), "hive", 7, "closed"); err != nil {
+		t.Fatalf("SetIssueState: %v", err)
+	}
+	if !strings.Contains(gotBody, `"state":"closed"`) {
+		t.Fatalf("body = %q", gotBody)
 	}
 }
 
@@ -722,4 +939,388 @@ func makeGiteaIssuePage(start, n int) string {
 	}
 	b.WriteByte(']')
 	return b.String()
+}
+
+// --- Merge path tests ---
+
+// giteaMergeServer serves the two endpoints the merge path uses: the PR read
+// that decides the gates, and the merge POST. get shapes the PR body; post
+// writes the merge answer. A nil post fails the test if the merge is called,
+// which is how the gate cases prove they refuse before the wire.
+func giteaMergeServer(t *testing.T, get func() map[string]any, post func(w http.ResponseWriter, p giteaMergePayload)) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(get())
+		case http.MethodPost:
+			if post == nil {
+				t.Errorf("POST %s called — the gate must refuse before the merge", r.URL.Path)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			var p giteaMergePayload
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			post(w, p)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
+// openPR is the forge-neutral "mergeable, ungated" PR the cases start from.
+func openPR(sha string) map[string]any {
+	return map[string]any{
+		"number": 1,
+		"state":  "open",
+		"merged": false,
+		"head":   map[string]any{"ref": "feature", "sha": sha},
+		"base":   map[string]any{"ref": "main"},
+	}
+}
+
+func TestGiteaMergeSuccess(t *testing.T) {
+	var gotAuth, gotPath, gotCT string
+	var gotPayload giteaMergePayload
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/hivecommons/hive/pulls/101":
+			_ = json.NewEncoder(w).Encode(openPR("1111111111111111111111111111111111111111"))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/hivecommons/hive/pulls/101/merge":
+			gotAuth = r.Header.Get(giteaAuthHeader)
+			gotPath = r.URL.Path
+			gotCT = r.Header.Get("Content-Type")
+			_ = json.NewDecoder(r.Body).Decode(&gotPayload)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "pull request merged"})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "hivecommons")
+	if err := f.Merge(context.Background(), "hivecommons/hive", 101, MergeOptions{}); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if gotAuth != giteaTokenScheme+"test-token" {
+		t.Errorf("Authorization = %q", gotAuth)
+	}
+	if gotPath != "/api/v1/repos/hivecommons/hive/pulls/101/merge" {
+		t.Errorf("path = %s", gotPath)
+	}
+	if gotCT != "application/json" {
+		t.Errorf("Content-Type = %q", gotCT)
+	}
+	if gotPayload.Do != "merge" {
+		t.Errorf("Do = %q, want merge", gotPayload.Do)
+	}
+	if gotPayload.HeadCommitID != "" || gotPayload.DeleteBranchAfterMerge {
+		t.Errorf("payload = %+v, want no pin and no branch delete", gotPayload)
+	}
+}
+
+func TestGiteaMergeStrategies(t *testing.T) {
+	cases := []struct {
+		strategy string
+		wantDo   string
+	}{
+		{"", "merge"},
+		{string(MergeStrategyMerge), "merge"},
+		{string(MergeStrategySquash), "squash"},
+		{string(MergeStrategyRebase), "rebase"},
+		{"rebase-merge", "rebase-merge"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.strategy, func(t *testing.T) {
+			var gotDo string
+			srv := giteaMergeServer(t,
+				func() map[string]any { return openPR("abc") },
+				func(w http.ResponseWriter, p giteaMergePayload) {
+					gotDo = p.Do
+					_ = json.NewEncoder(w).Encode(map[string]any{})
+				})
+			defer srv.Close()
+
+			f := newTestGitea(t, srv.URL, "o")
+			if err := f.Merge(context.Background(), "o/r", 1, MergeOptions{Strategy: tc.strategy}); err != nil {
+				t.Fatalf("Merge: %v", err)
+			}
+			if gotDo != tc.wantDo {
+				t.Errorf("Do = %q, want %q", gotDo, tc.wantDo)
+			}
+		})
+	}
+}
+
+func TestGiteaMergeStrategyUnsupported(t *testing.T) {
+	f := newTestGitea(t, "https://gitea.example.com", "o")
+	err := f.Merge(context.Background(), "o/r", 1, MergeOptions{Strategy: "fast-forward-only"})
+	if err == nil || !strings.Contains(err.Error(), "unsupported merge strategy") {
+		t.Fatalf("err = %v, want an unsupported-strategy refusal", err)
+	}
+}
+
+func TestGiteaMergeDeleteBranch(t *testing.T) {
+	var gotDelete bool
+	srv := giteaMergeServer(t,
+		func() map[string]any { return openPR("abc") },
+		func(w http.ResponseWriter, p giteaMergePayload) {
+			gotDelete = p.DeleteBranchAfterMerge
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		})
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "o")
+	if err := f.Merge(context.Background(), "o/r", 1, MergeOptions{DeleteBranch: true}); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if !gotDelete {
+		t.Errorf("delete_branch_after_merge = false, want true")
+	}
+}
+
+// TestGiteaMergeHeadCommitIDGuard pins the server-side half of the head guard:
+// the SHA the caller decided on is sent as head_commit_id, so a push landing
+// between the read and the merge is refused by Gitea, not only locally.
+func TestGiteaMergeHeadCommitIDGuard(t *testing.T) {
+	var gotHeadCommitID string
+	const expected = "commit-12345"
+	srv := giteaMergeServer(t,
+		func() map[string]any { return openPR(expected) },
+		func(w http.ResponseWriter, p giteaMergePayload) {
+			gotHeadCommitID = p.HeadCommitID
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		})
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "o")
+	if err := f.Merge(context.Background(), "o/r", 1, MergeOptions{HeadSHA: expected}); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if gotHeadCommitID != expected {
+		t.Errorf("head_commit_id = %q, want %q", gotHeadCommitID, expected)
+	}
+}
+
+func TestGiteaMergeHeadMismatchLocal(t *testing.T) {
+	srv := giteaMergeServer(t, func() map[string]any { return openPR("head-actual") }, nil)
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "o")
+	err := f.Merge(context.Background(), "o/r", 1, MergeOptions{HeadSHA: "head-stale"})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("err = %v, want ErrConflict", err)
+	}
+}
+
+func TestGiteaMergeHoldGate(t *testing.T) {
+	srv := giteaMergeServer(t, func() map[string]any {
+		pr := openPR("h1")
+		pr["labels"] = []map[string]any{{"name": "hold"}}
+		return pr
+	}, nil)
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "o")
+	err := f.Merge(context.Background(), "o/r", 1, MergeOptions{})
+	if !errors.Is(err, ErrHoldActive) {
+		t.Fatalf("err = %v, want ErrHoldActive", err)
+	}
+}
+
+func TestGiteaMergeAlreadyMerged(t *testing.T) {
+	srv := giteaMergeServer(t, func() map[string]any {
+		return map[string]any{
+			"number":           1,
+			"state":            "closed",
+			"merged":           true,
+			"merge_commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			"head":             map[string]any{"sha": "h1"},
+		}
+	}, nil)
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "o")
+	err := f.Merge(context.Background(), "o/r", 1, MergeOptions{})
+	if !errors.Is(err, ErrAlreadyMerged) {
+		t.Fatalf("err = %v, want ErrAlreadyMerged", err)
+	}
+}
+
+// TestGiteaMergeForgejoParity covers the Forgejo spelling of a merged PR
+// (merged_commit_id rather than merge_commit_sha): the state field is what
+// decides, so the already-merged answer is identical on both servers.
+func TestGiteaMergeForgejoParity(t *testing.T) {
+	srv := giteaMergeServer(t, func() map[string]any {
+		return map[string]any{
+			"number":           1,
+			"state":            "closed",
+			"merged":           true,
+			"merged_commit_id": "dddddddddddddddddddddddddddddddddddddddd",
+			"head":             map[string]any{"sha": "h1"},
+		}
+	}, nil)
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "o")
+	if err := f.Merge(context.Background(), "o/r", 1, MergeOptions{}); !errors.Is(err, ErrAlreadyMerged) {
+		t.Fatalf("err = %v, want ErrAlreadyMerged", err)
+	}
+}
+
+// TestGiteaMerge409Conflict covers both things Gitea answers 409 for. Both are
+// ErrConflict under this contract, but the message must name the right one:
+// classifying on "was a pin supplied" reported every genuine merge conflict as
+// a moved head, which is the opposite diagnosis.
+func TestGiteaMerge409Conflict(t *testing.T) {
+	t.Run("head out of date", func(t *testing.T) {
+		srv := giteaMergeServer(t,
+			func() map[string]any { return openPR("h1") },
+			func(w http.ResponseWriter, _ giteaMergePayload) {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "head out of date"})
+			})
+		defer srv.Close()
+
+		f := newTestGitea(t, srv.URL, "o")
+		err := f.Merge(context.Background(), "o/r", 1, MergeOptions{HeadSHA: "h1"})
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("err = %v, want ErrConflict", err)
+		}
+		if !strings.Contains(err.Error(), "head moved") {
+			t.Errorf("err = %v, want the head-moved diagnosis", err)
+		}
+	})
+
+	// The quadrant the pin used to hide: a real git conflict, reported as a
+	// bare ErrMergeConflicts object with no "message" key, while the caller
+	// did pin a head that has NOT moved.
+	t.Run("git conflict with an unchanged pinned head", func(t *testing.T) {
+		srv := giteaMergeServer(t,
+			func() map[string]any { return openPR("h1") },
+			func(w http.ResponseWriter, _ giteaMergePayload) {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Style": "merge", "StdOut": "CONFLICT (content): Merge conflict in a.go", "StdErr": "", "Err": "exit status 1",
+				})
+			})
+		defer srv.Close()
+
+		f := newTestGitea(t, srv.URL, "o")
+		err := f.Merge(context.Background(), "o/r", 1, MergeOptions{HeadSHA: "h1"})
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("err = %v, want ErrConflict", err)
+		}
+		if strings.Contains(err.Error(), "head moved") {
+			t.Errorf("err = %v, want a merge-conflict diagnosis, not head-moved", err)
+		}
+	})
+
+	t.Run("git conflict without a pin", func(t *testing.T) {
+		srv := giteaMergeServer(t,
+			func() map[string]any { return openPR("h1") },
+			func(w http.ResponseWriter, _ giteaMergePayload) {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "merge conflict"})
+			})
+		defer srv.Close()
+
+		f := newTestGitea(t, srv.URL, "o")
+		err := f.Merge(context.Background(), "o/r", 1, MergeOptions{})
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("err = %v, want ErrConflict", err)
+		}
+		if strings.Contains(err.Error(), "head moved") {
+			t.Errorf("err = %v, want a merge-conflict diagnosis, not head-moved", err)
+		}
+	})
+}
+
+func TestGiteaMerge405MethodNotAllowed(t *testing.T) {
+	t.Run("not mergeable", func(t *testing.T) {
+		srv := giteaMergeServer(t,
+			func() map[string]any { return openPR("h1") },
+			func(w http.ResponseWriter, _ giteaMergePayload) {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "PR is not mergeable"})
+			})
+		defer srv.Close()
+
+		f := newTestGitea(t, srv.URL, "o")
+		err := f.Merge(context.Background(), "o/r", 1, MergeOptions{})
+		if !errors.Is(err, ErrNotMergeable) {
+			t.Fatalf("err = %v, want ErrNotMergeable", err)
+		}
+	})
+
+	// Gitea answers 405 for an already-merged PR too, and not always with a
+	// message that says so — the re-read of the change's state is what decides.
+	t.Run("already merged on 405, state is the evidence", func(t *testing.T) {
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.Method {
+			case http.MethodGet:
+				calls++
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"number": 1, "state": "closed", "merged": calls > 1,
+					"merge_commit_sha": "cccccccccccccccccccccccccccccccccccccccc",
+					"head":             map[string]any{"sha": "h1"},
+				})
+			case http.MethodPost:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "cannot merge"})
+			}
+		}))
+		defer srv.Close()
+
+		f := newTestGitea(t, srv.URL, "o")
+		err := f.Merge(context.Background(), "o/r", 1, MergeOptions{})
+		if !errors.Is(err, ErrAlreadyMerged) {
+			t.Fatalf("err = %v, want ErrAlreadyMerged", err)
+		}
+	})
+}
+
+func TestGiteaMergeInvalidNumber(t *testing.T) {
+	f := newTestGitea(t, "https://gitea.example.com", "o")
+	for _, n := range []int{0, -1} {
+		err := f.Merge(context.Background(), "o/r", n, MergeOptions{})
+		if err == nil || !strings.Contains(err.Error(), "change number must be > 0") {
+			t.Errorf("Merge(n=%d) err = %v, want a number refusal", n, err)
+		}
+	}
+}
+
+// TestGiteaMergeEmptyPostResponseIsSuccess pins Gitea's standard answer: the
+// merge endpoint returns APIEmpty ({}), which is success and needs no further
+// call to confirm it.
+func TestGiteaMergeEmptyPostResponseIsSuccess(t *testing.T) {
+	getCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			getCalls++
+			_ = json.NewEncoder(w).Encode(openPR("h1"))
+		case http.MethodPost:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "o")
+	if err := f.Merge(context.Background(), "o/r", 1, MergeOptions{}); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if getCalls != 1 {
+		t.Errorf("got %d GET calls, want 1 (the gate read only)", getCalls)
+	}
 }

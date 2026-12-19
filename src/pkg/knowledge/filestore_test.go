@@ -464,6 +464,27 @@ func TestFileStore_SkipsHiddenDirsAndNonMarkdown(t *testing.T) {
 	}
 }
 
+// A store rooted at a dot-named folder indexes it; only nested dot folders
+// are skipped (#20128).
+func TestFileStore_IndexesDotNamedRoot(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".knowledge")
+	if err := os.MkdirAll(filepath.Join(dir, ".obsidian"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeMarkdown(t, dir, "fact.md", "# Fact\nContent.")
+	if err := os.WriteFile(filepath.Join(dir, ".obsidian", "config.md"), []byte("# Hidden"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	fs, err := NewFileStore(dir, "test", fileStoreTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fs.Stats().TotalPages; got != 1 {
+		t.Errorf("TotalPages = %d, want 1 (root indexed, nested .obsidian skipped)", got)
+	}
+}
+
 // --- Subdirectory slug paths ---
 
 func TestFileStore_SubdirectorySlugs(t *testing.T) {
@@ -539,5 +560,20 @@ func TestFileStore_ListPagesSnippetTruncation(t *testing.T) {
 	}
 	if len([]rune(pages[0].Body)) > 210 {
 		t.Errorf("body rune length = %d, expected truncation to ~200", len([]rune(pages[0].Body)))
+	}
+}
+
+func TestFileStoreInjectDerivedRepoConventionsRemovesStale(t *testing.T) {
+	fs, err := NewFileStore(t.TempDir(), "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.InjectDerivedRepoConventions("owner/repo", "rules")
+	if got := fs.ListPages("kind:conventions"); len(got) != 1 {
+		t.Fatalf("derived pages after inject = %d", len(got))
+	}
+	fs.InjectDerivedRepoConventions("owner/repo", "")
+	if got := fs.ListPages("kind:conventions"); len(got) != 0 {
+		t.Fatalf("derived pages after removal = %#v", got)
 	}
 }

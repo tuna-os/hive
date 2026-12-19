@@ -20,9 +20,10 @@ package planning
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
-	"github.com/hivecommons/hive/pkg/agentparse"
+	"github.com/hivecommons/crux/agentparse"
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/classify"
 	"github.com/hivecommons/hive/pkg/github"
@@ -43,6 +44,65 @@ const (
 	// MetaPlanRef on a child records the planner's local task reference (e.g.
 	// "T1") so a plan can be re-derived / audited.
 	MetaPlanRef = "plan_ref"
+	// MetaClaimedBy on a child records who picked the task up (agent name or
+	// GitHub login). Set by whoever claims it — e.g.
+	// `bd update <id> --claim --set-metadata claimed_by=<name>` — and read by
+	// the dashboard plan review so an epic's tasks show who is on them
+	// (hivecommons/hive#8011).
+	MetaClaimedBy = "claimed_by"
+	// MetaPRURL on a child records the pull request that carries its work
+	// (`bd update <id> --set-metadata pr_url=<url>`). The plan review renders
+	// it as the task's PR link (hivecommons/hive#8011).
+	MetaPRURL = "pr_url"
+	// MetaPlanRepo records the repository a multi-repo run child belongs to.
+	MetaPlanRepo = "plan_repo"
+	// MetaPlanRepoRole records that repository's role within a run wave.
+	MetaPlanRepoRole = "plan_repo_role"
+	// MetaPlanWave records the 1-based wave number for multi-repo run barriers.
+	MetaPlanWave = "plan_wave"
+	// MetaRunKey ties an epic to a long-running run by Spektacular's stable
+	// data.name, so the stage runner can find the plan it imported
+	// (hivecommons/hive#8303).
+	MetaRunKey = "run_key"
+	// MetaRunWaveIDs records the implementation wave ids minted from a
+	// multi-repo Spektacular plan.
+	MetaRunWaveIDs = "run_wave_ids"
+	// MetaVerify on a child records the behaviour check that proves the step
+	// landed: a test or check that fails before the step and passes after it,
+	// from the planner's "[verify:<check>]" annotation. A guard that compares
+	// an output against itself does not qualify (hivecommons/hive#21369).
+	MetaVerify = "verify"
+
+	// MetaPlanRoute on a ROUTED copy of a child marks it as a plan child
+	// released under the plan gate without a local epic. Its value
+	// is PlanStatusApproved; beads.Store.Ready honors it (see its planGated).
+	// Only the plan-child governor sweep writes it, and only for children of
+	// an approved epic (hivecommons/hive#24362).
+	MetaPlanRoute = "plan_route"
+	// MetaOriginBead on a routed copy holds the ID of the origin child in the
+	// source store. It is the stable link ListPlans uses to count the plan
+	// across stores without double-counting (hivecommons/hive#24362).
+	MetaOriginBead = "origin_bead"
+	// MetaOriginStore on a routed copy names the agent whose store holds the
+	// epic and origin child. Revocation uses it to re-check the origin plan.
+	MetaOriginStore = "origin_store"
+	// MetaPlanRoutedAt is the RFC3339 time the copy was created.
+	MetaPlanRoutedAt = "plan_routed_at"
+	// MetaPlanRouteRevoked is set on a copy whose origin plan stopped being
+	// approved. The copy's plan_route is cleared (re-gating it) and this keeps
+	// the revocation observable.
+	MetaPlanRouteRevoked = "plan_route_revoked"
+	// MetaRoutedTo on the ORIGIN child names the agent the child was routed to.
+	// Its presence is the idempotence marker: the sweep never routes the same
+	// origin child twice.
+	MetaRoutedTo = "plan_routed_to"
+	// MetaRoutedBead on the ORIGIN child holds the routed copy's bead ID.
+	MetaRoutedBead = "plan_routed_bead"
+	// MetaRoutedAt is the RFC3339 time the origin child was routed. Its key
+	// deliberately differs from MetaPlanRoutedAt (the copy-side timestamp):
+	// both land in bead metadata, and sharing one key would blur which side
+	// a "plan_routed_at" value came from.
+	MetaRoutedAt = "plan_routed_to_at"
 )
 
 const (
@@ -107,6 +167,17 @@ func BuildPrompt(epic *beads.Bead) string {
 	b.WriteString("EPIC: ")
 	b.WriteString(epic.Title)
 	b.WriteString("\n")
+	b.WriteString("EPIC ID: ")
+	b.WriteString(epic.ID)
+	b.WriteString("\n")
+	if url := epicIssueURL(epic); url != "" {
+		// The label trigger mints epics from an enumerated github.Issue, which
+		// carries no body. Send the URL so the architect reads the whole issue
+		// itself instead of planning a title (hivecommons/hive#8010).
+		b.WriteString("ISSUE: ")
+		b.WriteString(url)
+		b.WriteString("\n")
+	}
 	if body := epicBody(epic); body != "" {
 		b.WriteString("DETAILS:\n")
 		b.WriteString(body)
@@ -115,17 +186,39 @@ func BuildPrompt(epic *beads.Bead) string {
 	b.WriteString("\n")
 
 	b.WriteString("INSTRUCTIONS:\n")
+	if epicIssueURL(epic) != "" {
+		b.WriteString("  0. Read the full issue first (`gh issue view <ISSUE URL> --comments`); the DETAILS above may be only the title.\n")
+	}
 	b.WriteString("  1. Break the goal into ordered, independent-where-possible sub-tasks.\n")
 	b.WriteString("  2. Give each sub-task a local id in [brackets] (T1, T2, ...).\n")
 	b.WriteString("  3. Note dependencies with a trailing \"(depends: T1, T2)\" clause.\n")
 	b.WriteString("  4. Mark each sub-task \"[agent_suitable]\" or \"[human_required]\".\n")
-	b.WriteString("  5. Do NOT open PRs or create beads — output only the plan.\n\n")
+	b.WriteString("  5. Do NOT open PRs and do NOT create beads by hand.\n")
+	// Closing the loop (hivecommons/hive#8010): planning.DecomposeFromOutput is
+	// the only thing that turns a task list into child beads and clears the
+	// pending marker, and before this its only caller was the `bd decompose`
+	// CLI run by an operator. The architect has `bd` on PATH and BD_DIR set to
+	// its own store, so it hands the plan to the same CLI itself.
+	b.WriteString("  6. When the plan is final, write it to a file and hand it to Hive with:\n")
+	b.WriteString("       bd decompose ")
+	b.WriteString(epic.ID)
+	b.WriteString(" --plan <file>\n")
+	b.WriteString("     That command creates the child tasks and marks this epic as planned. Until it runs, the plan does not exist.\n")
+	b.WriteString("  7. Where you can, tag each sub-task with \"[verify:<check>]\" (no spaces) naming the test or check that fails before it lands and passes after. It must observe the changed behaviour; a golden or drift test that compares an output with itself does not prove the step landed.\n\n")
 
-	b.WriteString("FORMAT (one task per line):\n")
+	b.WriteString("FORMAT (one task per line, nothing else in the file):\n")
 	b.WriteString("  1. [T1] <task> [agent_suitable]\n")
 	b.WriteString("  2. [T2] <task> (depends: T1) [human_required]\n")
 
 	return b.String()
+}
+
+// epicIssueURL returns the source issue URL for an issue-minted epic, else "".
+func epicIssueURL(epic *beads.Bead) string {
+	if epic == nil {
+		return ""
+	}
+	return strings.TrimSpace(epic.Meta(MetaIssueURL))
 }
 
 // epicBody returns the most descriptive text available for an epic: its Notes,
@@ -202,10 +295,13 @@ func DecomposeFromOutput(store *beads.Store, epic *beads.Bead, output string, op
 	// always valid (TypeTask, string metadata, known ids). They are covered
 	// representatively by TestDecomposeFromOutput_CreateChildError (read-only
 	// store dir); the remaining sibling branches are defensive I/O guards.
+	childWaves := map[string]int{}
+	waveChildren := map[int][]string{}
 	for _, task := range tasks {
-		child, err := store.Create(task.Title, beads.TypeTask, priority, actor, "")
+		title, annotations := planTaskAnnotations(task.Title)
+		child, err := store.Create(title, beads.TypeTask, priority, actor, "")
 		if err != nil {
-			return nil, fmt.Errorf("planning: creating child bead for %q: %w", task.Title, err)
+			return nil, fmt.Errorf("planning: creating child bead for %q: %w", title, err)
 		}
 		children = append(children, child)
 		if task.Ref != "" {
@@ -228,6 +324,15 @@ func DecomposeFromOutput(store *beads.Store, epic *beads.Bead, output string, op
 				return nil, fmt.Errorf("planning: tagging plan_ref on %s: %w", child.ID, err)
 			}
 		}
+		for key, value := range annotations {
+			if err := store.SetMetadata(child.ID, key, value); err != nil {
+				return nil, fmt.Errorf("planning: tagging %s on %s: %w", key, child.ID, err)
+			}
+		}
+		if wave, ok := planWaveValue(annotations[MetaPlanWave]); ok {
+			childWaves[child.ID] = wave
+			waveChildren[wave] = append(waveChildren[wave], child.ID)
+		}
 	}
 
 	// Second pass: wire dependencies now that every ref is known. Unknown refs
@@ -244,6 +349,9 @@ func DecomposeFromOutput(store *beads.Store, epic *beads.Bead, output string, op
 				return nil, fmt.Errorf("planning: linking %s -> %s: %w", children[i].ID, depID, err)
 			}
 		}
+	}
+	if err := addPlanWaveBarriers(store, children, childWaves, waveChildren); err != nil {
+		return nil, err
 	}
 
 	// Set the epic's plan_status. Normally draft (children stay gated until a
@@ -264,7 +372,88 @@ func DecomposeFromOutput(store *beads.Store, epic *beads.Bead, output string, op
 		_ = ClearDecomposePending(store, epic.ID)
 	}
 
+	for i, child := range children {
+		current, err := store.Get(child.ID)
+		if err != nil {
+			return nil, fmt.Errorf("planning: reloading child bead %s: %w", child.ID, err)
+		}
+		children[i] = current
+	}
+
 	return &Result{Children: children, Tasks: tasks}, nil
+}
+
+func planTaskAnnotations(title string) (string, map[string]string) {
+	annotations := map[string]string{}
+	parts := strings.Fields(title)
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if !strings.HasPrefix(token, "[") || !strings.HasSuffix(token, "]") || !strings.Contains(token, ":") {
+			out = append(out, part)
+			continue
+		}
+		body := strings.TrimSuffix(strings.TrimPrefix(token, "["), "]")
+		key, value, ok := strings.Cut(body, ":")
+		if !ok {
+			out = append(out, part)
+			continue
+		}
+		value = strings.TrimSpace(value)
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "repo", "repository":
+			annotations[MetaPlanRepo] = value
+		case "role":
+			annotations[MetaPlanRepoRole] = value
+		case "wave":
+			if wave, ok := planWaveValue(value); ok {
+				annotations[MetaPlanWave] = strconv.Itoa(wave)
+			}
+		case "verify":
+			if value != "" {
+				annotations[MetaVerify] = value
+			}
+		default:
+			out = append(out, part)
+		}
+	}
+	if len(annotations) == 0 {
+		return title, annotations
+	}
+	cleaned := strings.Join(out, " ")
+	return strings.TrimSpace(cleaned), annotations
+}
+
+func planWaveValue(raw string) (int, bool) {
+	wave, err := strconv.Atoi(strings.TrimSpace(raw))
+	return wave, err == nil && wave > 0
+}
+
+func addPlanWaveBarriers(store *beads.Store, children []*beads.Bead, childWaves map[string]int, waveChildren map[int][]string) error {
+	for _, child := range children {
+		wave, ok := childWaves[child.ID]
+		if !ok || wave <= 1 {
+			continue
+		}
+		prevWave := 0
+		for candidate := range waveChildren {
+			if candidate < wave && candidate > prevWave {
+				prevWave = candidate
+			}
+		}
+		if prevWave == 0 {
+			continue
+		}
+		for _, depID := range waveChildren[prevWave] {
+			if depID == child.ID {
+				continue
+			}
+			if err := store.AddDependency(child.ID, depID); err != nil {
+				return fmt.Errorf("planning: linking wave barrier %s -> %s: %w", child.ID, depID, err)
+			}
+		}
+	}
+	return nil
 }
 
 // validateEpic ensures epic is non-nil, of type epic, and (when store is

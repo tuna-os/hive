@@ -120,9 +120,9 @@ type Bead struct {
 	// LastSeenAt is when this bead's underlying condition was last CONFIRMED
 	// to still hold — set by Upsert every time an agent re-files the same
 	// finding. It is deliberately distinct from UpdatedAt, which any edit
-	// touches: staleness pruning needs "nobody has re-reported this", not
+	// touches: staleness marking needs "nobody has re-reported this", not
 	// "nothing has written to this". nil means the bead predates Upsert and is
-	// never pruned for staleness.
+	// never marked for staleness.
 	LastSeenAt *flexTime `json:"last_seen_at,omitempty"`
 	DependsOn  []string  `json:"depends_on,omitempty"`
 }
@@ -154,6 +154,25 @@ type Store struct {
 	// its dependent (kubestellar/hive#3845 review).
 	retired map[string]bool
 	mu      sync.RWMutex
+
+	// quarantinedPath is set when load() finds a beads.json that fails to
+	// parse as JSON. Rather than surfacing that as a NewStore error — which
+	// drops the ENTIRE store from bootStores and stops the agent's own bd
+	// writes until a human notices and restarts the pod (kubestellar/hive#9328)
+	// — the unreadable file is renamed aside for forensics and the store
+	// starts empty, exactly like a first boot. Callers (bootStores) read this
+	// back via QuarantinedPath to log loudly instead of a routine WARN.
+	quarantinedPath string
+	quarantineErr   error
+}
+
+// QuarantinedPath reports the path a corrupt beads.json was renamed to
+// during load, if the most recent load quarantined one. ok is false when
+// nothing was quarantined (the common case).
+func (s *Store) QuarantinedPath() (path string, cause error, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.quarantinedPath, s.quarantineErr, s.quarantinedPath != ""
 }
 
 func NewStore(dir string) (*Store, error) {
@@ -419,6 +438,12 @@ func (s *Store) appendArchiveEntry(b *Bead) bool {
 }
 
 func (s *Store) Update(id string, fn func(b *Bead)) error {
+	return s.update(id, func(b *Bead) error { fn(b); return nil })
+}
+
+// update is Update with a guard: fn may return an error to abort the write,
+// and it sees the bead after the cross-process refresh, under the lock.
+func (s *Store) update(id string, fn func(b *Bead) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.lockAndRefresh()()
@@ -428,21 +453,96 @@ func (s *Store) Update(id string, fn func(b *Bead)) error {
 		return fmt.Errorf("bead %s not found", id)
 	}
 
-	wasTerminal := b.Status == StatusDone || b.Status == StatusClosed
-	fn(b)
-	now := flexTime{time.Now().UTC()}
-	isTerminal := b.Status == StatusDone || b.Status == StatusClosed
-	if isTerminal && !wasTerminal && b.ClosedAt == nil {
-		b.ClosedAt = &now
+	// Copy-on-write: Get/List hand out the live *Bead, and readers hold it
+	// without the store lock (planning.GetPlanTree walks Metadata while a
+	// concurrent ApprovePlan calls SetMetadata). Mutating the shared bead in
+	// place is a data race, so fn edits a private copy that replaces the
+	// original once it is complete; existing readers keep a stable snapshot.
+	nb := b.clone()
+	wasTerminal := nb.Status == StatusDone || nb.Status == StatusClosed
+	if err := fn(nb); err != nil {
+		return err
 	}
-	b.UpdatedAt = now
+	now := flexTime{time.Now().UTC()}
+	isTerminal := nb.Status == StatusDone || nb.Status == StatusClosed
+	if isTerminal && !wasTerminal && nb.ClosedAt == nil {
+		nb.ClosedAt = &now
+	}
+	nb.UpdatedAt = now
+	s.beads[id] = nb
 
-	return s.persist(b)
+	return s.persist(nb)
+}
+
+// clone returns a deep copy of b: the Metadata map, DependsOn slice and
+// time pointers are duplicated so edits to the copy never show through to
+// readers holding the original.
+func (b *Bead) clone() *Bead {
+	c := *b
+	if b.Metadata != nil {
+		c.Metadata = make(map[string]interface{}, len(b.Metadata))
+		for k, v := range b.Metadata {
+			c.Metadata[k] = cloneMetadataValue(v)
+		}
+	}
+	if b.DependsOn != nil {
+		c.DependsOn = append([]string(nil), b.DependsOn...)
+	}
+	if b.ClosedAt != nil {
+		t := *b.ClosedAt
+		c.ClosedAt = &t
+	}
+	if b.LastSeenAt != nil {
+		t := *b.LastSeenAt
+		c.LastSeenAt = &t
+	}
+	return &c
+}
+
+func cloneMetadataValue(v interface{}) interface{} {
+	switch x := v.(type) {
+	case map[string]interface{}:
+		cp := make(map[string]interface{}, len(x))
+		for k, v := range x {
+			cp[k] = cloneMetadataValue(v)
+		}
+		return cp
+	case []interface{}:
+		cp := make([]interface{}, len(x))
+		for i, v := range x {
+			cp[i] = cloneMetadataValue(v)
+		}
+		return cp
+	case []string:
+		return append([]string(nil), x...)
+	case map[string]string:
+		cp := make(map[string]string, len(x))
+		for k, v := range x {
+			cp[k] = v
+		}
+		return cp
+	default:
+		return v
+	}
 }
 
 func (s *Store) Claim(id string) error {
 	return s.Update(id, func(b *Bead) {
 		b.Status = StatusInProgress
+	})
+}
+
+// ClaimOpen marks the bead in_progress only if it is still open. The status
+// check runs inside the same locked, refreshed update as the write, so of
+// several claimants racing for one shared bead exactly one succeeds and the
+// rest get an error instead of silently starting the same work.
+func (s *Store) ClaimOpen(id string) error {
+	return s.update(id, func(b *Bead) error {
+		if b.Status != StatusOpen {
+			return fmt.Errorf("bead %s is %s, not open: already claimed", id, b.Status)
+		}
+		b.Status = StatusInProgress
+		return nil
 	})
 }
 
@@ -565,6 +665,25 @@ const (
 	// children through Ready(). Any other value (e.g. "draft"), or the parent
 	// being missing, keeps the children hidden.
 	planStatusApproved = "approved"
+	// metaPlanRoute on a bead COPIES an approved plan child into another
+	// agent's store (the plan-child governor sweep, hivecommons/hive#24362).
+	// A routed copy lives beside its claimant, so `bd ready` in that agent's
+	// own store can see it; its parent epic is deliberately NOT copied (that
+	// would create a phantom plan in the target store). The marker is what
+	// replaces the same-store parent lookup below. It is only ever written by
+	// pkg/planning for children of an epic whose plan_status is approved, and
+	// the sweep revokes it when the origin plan leaves "approved", so a draft
+	// or rejected plan still never releases work.
+	metaPlanRoute = "plan_route"
+	// metaOriginBead / metaOriginStore on a routed copy hold the ID of the
+	// origin child and the name of the agent whose store holds it. planGated
+	// requires the full routing marker set — plan_route plus both origin keys
+	// — before honoring metaPlanRoute, so a bare plan_route/parent_epic pair
+	// written through some other metadata path (bd set-metadata, the
+	// dashboard) cannot release a gated child. Mirrors planning.MetaOriginBead
+	// / planning.MetaOriginStore; keep the values in sync.
+	metaOriginBead  = "origin_bead"
+	metaOriginStore = "origin_store"
 )
 
 // Ready returns the open beads a claimant may work on now, honoring the
@@ -592,7 +711,7 @@ func (s *Store) Ready(actor string) []*Bead {
 
 	result := candidates[:0:0] // fresh slice, don't alias List's return
 	for _, b := range candidates {
-		if s.planGated(b) {
+		if s.planGated(b) || s.dependencyBlocked(b) {
 			continue
 		}
 		result = append(result, b)
@@ -606,17 +725,54 @@ func (s *Store) Ready(actor string) []*Bead {
 // never gated. A child whose parent cannot be found is gated (fail-closed): the
 // plan record is incomplete, so the child is not yet safe to claim.
 //
+// A ROUTED plan child (hivecommons/hive#24362) is a copy of an approved child
+// in another agent's store. It carries the full routing marker set written by
+// pkg/planning — metaPlanRoute=approved plus metaOriginBead and metaOriginStore
+// naming where it came from — instead of a local copy of its epic, so it is
+// released here without the parent lookup. Requiring the whole set matters:
+// plan_route is a plain metadata key reachable from arbitrary-metadata paths
+// (bd set-metadata, the dashboard beads API), and honoring a bare
+// plan_route/parent_epic pair would let any actor release a draft or rejected
+// plan's child by tagging two keys. Without the complete origin link the bead
+// is not a routed copy and falls through to the parent lookup below. The
+// governor sweep clears plan_route whenever the origin plan stops being
+// approved; once cleared, the copy falls back to the fail-closed parent lookup
+// and is withheld again.
+//
 // Caller must hold s.mu (at least RLock).
 func (s *Store) planGated(b *Bead) bool {
 	parentID := metaString(b, metaParentEpic)
 	if parentID == "" {
 		return false // normal bead, not a decomposed child
 	}
+	if metaString(b, metaPlanRoute) == planStatusApproved &&
+		metaString(b, metaOriginBead) != "" &&
+		metaString(b, metaOriginStore) != "" {
+		return false // routed copy of an approved plan: no local epic by design
+	}
 	parent, ok := s.beads[parentID]
 	if !ok {
 		return true // fail-closed: parent epic missing
 	}
 	return metaString(parent, metaPlanStatus) != planStatusApproved
+}
+
+// dependencyBlocked reports whether bead b must be withheld from Ready() because
+// a depends_on target is not yet done/closed. An unknown dependency id is
+// treated as blocking (fail-closed), matching planGated.
+//
+// Caller must hold s.mu (at least RLock).
+func (s *Store) dependencyBlocked(b *Bead) bool {
+	for _, depID := range b.DependsOn {
+		dep, ok := s.beads[depID]
+		if !ok {
+			return true
+		}
+		if dep.Status != StatusClosed && dep.Status != StatusDone {
+			return true
+		}
+	}
+	return false
 }
 
 // metaString reads a string metadata value from a bead without locking. It
@@ -762,7 +918,32 @@ func (s *Store) load() error {
 
 	var beads []*Bead
 	if err := json.Unmarshal(data, &beads); err != nil {
-		return fmt.Errorf("parsing %s: %w", path, err)
+		// Invalid JSON (a hand-edited beads.json, a torn write, a truncated
+		// file) used to bubble up as a NewStore error. bootStores treated that
+		// as fatal for the whole store: the agent vanished from beadStores
+		// entirely, the dashboard showed a bare 0 with no indication anything
+		// was wrong, and every subsequent `bd create` from that agent hit the
+		// same parse error until a human restarted the pod
+		// (kubestellar/hive#9328).
+		//
+		// Self-heal instead: quarantine the unparseable file under a
+		// timestamped suffix so the bad bytes are preserved for forensics
+		// (matching the hub-generations precedent), then start this store
+		// empty exactly as if beads.json had never existed. That restores the
+		// agent's ability to record beads immediately rather than after a
+		// restart, at the cost of the beads that were in the corrupt file —
+		// the same trade the flexTime fail-soft above already makes for a
+		// single bad field, extended to the whole-file case.
+		quarantinePath := fmt.Sprintf("%s.corrupt-%d", path, time.Now().UTC().UnixNano())
+		if renameErr := os.Rename(path, quarantinePath); renameErr != nil {
+			// Could not move the bad file out of the way (e.g. this uid
+			// doesn't own the directory). Fail closed as before rather than
+			// silently dropping data with no trace of it anywhere.
+			return fmt.Errorf("parsing %s: %w (quarantine also failed: %v)", path, err, renameErr)
+		}
+		s.quarantinedPath = quarantinePath
+		s.quarantineErr = err
+		return nil
 	}
 
 	for _, b := range beads {

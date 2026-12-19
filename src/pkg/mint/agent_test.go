@@ -3,6 +3,8 @@ package mint
 import (
 	"testing"
 	"time"
+
+	"github.com/hivecommons/crux/agentmode"
 )
 
 // testMinter builds a minter with a fresh key for agent-token tests.
@@ -20,11 +22,12 @@ func testMinter(t *testing.T) *Minter {
 }
 
 func TestScopesForTier(t *testing.T) {
-	cases := map[string][]string{
-		"advisor":     {ScopeIssuesRead},
-		"newcomer":    {ScopeIssuesRead, ScopeIssuesWrite},
-		"contributor": {ScopeIssuesRead, ScopeIssuesWrite, ScopeContentsWrite, ScopePullsWrite},
-		"trusted":     {ScopeIssuesRead, ScopeIssuesWrite, ScopeContentsWrite, ScopePullsWrite, ScopeMerge},
+	cases := map[agentmode.TokenTier][]string{
+		"advisor":           {ScopeIssuesRead},
+		"newcomer":          {ScopeIssuesRead, ScopeIssuesWrite},
+		"contributor":       {ScopeIssuesRead, ScopeIssuesWrite, ScopeContentsWrite, ScopePullsWrite},
+		"trusted":           {ScopeIssuesRead, ScopeIssuesWrite, ScopeContentsWrite, ScopePullsWrite, ScopeMerge},
+		"sec-check-trusted": {ScopeIssuesRead, ScopeIssuesWrite, ScopeContentsWrite, ScopePullsWrite, ScopeMerge},
 	}
 	for tier, want := range cases {
 		got := ScopesForTier(tier)

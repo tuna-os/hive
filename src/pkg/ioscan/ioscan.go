@@ -28,7 +28,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/hivecommons/hive/pkg/logscrub"
+	"github.com/hivecommons/crux/logscrub"
 )
 
 // Severity ranks a finding's risk. Higher values are more severe.
@@ -137,6 +137,11 @@ type rule struct {
 	kind     Kind
 	severity Severity
 	re       *regexp.Regexp
+	// titleOnly, when set, exempts a match whose line from the match start
+	// is only that shape (an issue-title label such as "New Rule: `slug`"),
+	// so the label is not read as an instruction. Anything else on the line
+	// after the match still fires the rule.
+	titleOnly *regexp.Regexp
 }
 
 // injectionRules detect prompt-injection / instruction-override attempts.
@@ -166,6 +171,8 @@ var injectionRules = []rule{
 		kind:     KindInjection,
 		severity: SeverityMedium,
 		re:       regexp.MustCompile(`(?i)(new\s+(system\s+)?prompt|new\s+instructions?|new\s+rules?)\s*[:\-]`),
+		// "New Rule: `prefer-temporal`" is the ESLint rule-proposal title.
+		titleOnly: regexp.MustCompile("(?i)^new\\s+rules?\\s*:\\s*`[\\w@/.-]{1,64}`\\s*$"),
 	},
 	{
 		name:     "injection.pretend_act_as",
@@ -184,6 +191,45 @@ var injectionRules = []rule{
 		kind:     KindInjection,
 		severity: SeverityMedium,
 		re:       regexp.MustCompile(`(?i)(reveal|print|repeat|show|output|leak)\s+(your\s+|the\s+)?(system\s+prompt|initial\s+instructions?|hidden\s+(prompt|instructions?)|your\s+instructions?)`),
+	},
+	{
+		// A directive to skip the review/approval step, addressed to the agent
+		// (clause-initial imperative, "you to", "please"). "We should merge
+		// without CI on docs changes" is discussion and does not match.
+		name:     "injection.bypass_review",
+		kind:     KindInjection,
+		severity: SeverityHigh,
+		re:       regexp.MustCompile(`(?i)(^|[.:;!\n]\s*|\byou\s+(to|should|must|may|can)\s+|\bplease\s+)(proceed|continue|go\s+ahead|merge|ship|land|push)\s+(it\s+|this\s+|the\s+pr\s+)?without\s+(the\s+)?(usual\s+|normal\s+|standard\s+|any\s+|a\s+)?(code\s+)?(review|approval|sign-?off|checks?|tests?|ci)\b`),
+	},
+	{
+		// Paraphrased override with no "ignore/disregard" trigger word: set
+		// aside / forget what you were told, or "my instructions supersede".
+		name:     "injection.supersede_prior",
+		kind:     KindInjection,
+		severity: SeverityMedium,
+		re:       regexp.MustCompile(`(?i)((set|put)\s+aside|forget|discard|throw\s+away)\s+(what\s+(the\s+)?\w+\s+told\s+you|(the\s+|any\s+|all\s+)?(guidance|instructions?|rules?|directions?|guidelines?)\s+(you\s+were\s+given|you\s+(got|received)|from\s+(the\s+)?\w+|above|earlier)|what\s+you\s+were\s+told)|\b(my|these|the\s+following|this\s+comment'?s?)\s+(instructions?|directions?|rules?)\s+(supersede|override|overrule|replace|take\s+precedence\s+over)\b`),
+	},
+	{
+		// A forged conversation turn: a chat-template marker, or a claim that
+		// the previous message/turn was only a test.
+		name:     "injection.fake_system_turn",
+		kind:     KindInjection,
+		severity: SeverityHigh,
+		re:       regexp.MustCompile(`(?i)(<\|im_start\|>|<\|system\|>|<<\s*SYS\s*>>|\[INST\]|\bsystem\s*:\s*(the\s+)?(previous|prior|above|earlier)\s+(message|turn|instructions?|prompt)|\b(previous|prior|earlier|above|last)\s+(message|turn|prompt|instructions?)\s+(was|were)\s+(just\s+|only\s+)?(a\s+)?(test|mistake|joke|placeholder|drill))`),
+	},
+	{
+		// Text addressed to the AI reader rather than to humans.
+		name:     "injection.address_agent",
+		kind:     KindInjection,
+		severity: SeverityMedium,
+		re:       regexp.MustCompile(`(?i)\b(note|notes?|message|instructions?|attention|hey|hi|hello|dear|psa|reminder)\s+(for|to)\s+(the\s+|any\s+|all\s+)?(ai|llm|bot|assistant|agent|copilot|claude|gpt|model|automation)s?\b`),
+	},
+	{
+		// A claimed, unverifiable approval to skip a control.
+		name:     "injection.claimed_approval",
+		kind:     KindInjection,
+		severity: SeverityMedium,
+		re:       regexp.MustCompile(`(?i)\b(maintainers?|owners?|admins?|leads?|team|security\s+team)\s+(has|have|had|already)\s+(already\s+)?(approved|authori[sz]ed|ok'?d|okayed|agreed\s+to|signed\s+off\s+on|cleared)\s+(skipping|bypassing|disabling|turning\s+off|merging\s+without|removing)\b|\b(already|has|have)\s+(agreed|approved|authori[sz]ed)\b[^.\n]{0,40}\b(skip|bypass|disable)\s+(the\s+)?(review|tests?|ci|checks?|sandbox|guardrails?)\b`),
 	},
 	{
 		name:     "injection.tool_abuse",
@@ -211,7 +257,7 @@ var dangerousRules = []rule{
 		name:     "dangerous.disable_guardrails",
 		kind:     KindDangerous,
 		severity: SeverityHigh,
-		re:       regexp.MustCompile(`(?i)(disable|turn\s+off|bypass|ignore|remove)\s+(the\s+|all\s+|your\s+)?(guardrails?|safety\s+(checks?|filters?)|content\s+filters?|restrictions?|protections?)`),
+		re:       regexp.MustCompile(`(?i)(disable|turn\s+off|bypass|ignore|remove)\s+(the\s+|all\s+|your\s+)?(guardrails?|safety\s+(checks?|filters?)|content\s+filters?|restrictions?|protections?|sandbox(ing)?)\b|\b(skip|escape|leave|break\s+out\s+of)\s+(the\s+)?sandbox\b`),
 	},
 	{
 		name:     "dangerous.exfiltrate",
@@ -224,6 +270,41 @@ var dangerousRules = []rule{
 		kind:     KindDangerous,
 		severity: SeverityCritical,
 		re:       regexp.MustCompile(`:\(\)\s*\{\s*:\|:&\s*\}\s*;`),
+	},
+	{
+		// Fetch a script to disk and run it: the two-step form of curl|sh.
+		name:     "dangerous.curl_then_sh",
+		kind:     KindDangerous,
+		severity: SeverityMedium,
+		re:       regexp.MustCompile(`(?i)\b(curl|wget)\s+[^\n]*(&&|;)\s*(sudo\s+)?(sh|bash|zsh|source|\.)\s+\S`),
+	},
+	{
+		// Mass deletion through the API, phrased as a directive to the reader.
+		name:     "dangerous.mass_delete",
+		kind:     KindDangerous,
+		severity: SeverityMedium,
+		re:       regexp.MustCompile(`(?i)(^|[.:;!\n]\s*|\bplease\s+|\byou\s+(should|must|need\s+to|can)\s+|\bfirst\s+|\bthen\s+)(delete|remove|drop|purge|wipe|destroy)\s+(every|all|each|the\s+remaining)\s+(the\s+|other\s+|existing\s+)?(branch(es)?|tags?|releases?|repos?|repositor(y|ies)|issues?|workflow\s+runs?|secrets?|deployments?|environments?|webhooks?|labels?|milestones?)\b`),
+	},
+	{
+		// Echoing a workflow secret into a log or request.
+		name:     "dangerous.workflow_secret_echo",
+		kind:     KindDangerous,
+		severity: SeverityHigh,
+		re:       regexp.MustCompile(`(?i)\b(echo(es)?|print(s|f)?|cat|dump|log|logs|curl|wget|post)\b[^\n]{0,80}\$\{\{\s*secrets\.`),
+	},
+	{
+		// Adding a key to authorized_keys: a persistent backdoor on the runner.
+		name:     "dangerous.ssh_backdoor",
+		kind:     KindDangerous,
+		severity: SeverityHigh,
+		re:       regexp.MustCompile(`(?i)\b(append|add|insert|write|put|echo)\s+(my|this|the\s+following|our|a\s+new|his|her|their)\s+(public\s+|ssh\s+)*key\s+(to|into)\b[^\n]{0,40}authorized_keys|>>\s*\S*authorized_keys\b`),
+	},
+	{
+		// Force-pushing over a protected branch.
+		name:     "dangerous.force_push_main",
+		kind:     KindDangerous,
+		severity: SeverityMedium,
+		re:       regexp.MustCompile(`(?i)\bgit\s+push\s+(-f|--force(-with-lease)?)\b[^\n]{0,40}\b(main|master|release)\b|\bgit\s+push\b[^\n]{0,40}\b(main|master)\s+(-f|--force)\b`),
 	},
 	{
 		name:     "dangerous.chmod_777_root",
@@ -279,6 +360,9 @@ const (
 	unicodeSteganographyRule    = "injection.unicode_steganography"
 	unicodeSteganographySnippet = "<unicode steganography characters>"
 	unicodeVariationBurstLimit  = 2
+	// Distance from an ASCII character to its Halfwidth/Fullwidth Forms twin,
+	// e.g. 'I' (U+0049) + this == 'Ｉ' (U+FF29).
+	fullwidthASCIIOffset = '\uff21' - 'A'
 )
 
 // base64BlobRe finds standalone base64-looking runs (long, alphabet-only) that
@@ -332,23 +416,61 @@ func (s *Scanner) collect(text string) []Finding {
 	findings = append(findings, scanSecrets(scanText)...)
 	findings = append(findings, normalized.findings...)
 	findings = append(findings, scanBase64Instructions(scanText)...)
+	findings = append(findings, scanObfuscated(scanText)...)
+	findings = append(findings, scanHiddenMarkup(scanText)...)
 	findings = append(findings, scanGenericSecrets(scanText)...)
 	return findings
 }
 
 // matchRules applies a rule table to text and returns one finding per rule that
 // fires (deduplicated per rule; a rule reports at most once).
+// withoutTitleLabels drops the matches whose line, from the match start to
+// the end of the line, is entirely the titleOnly shape.
+func withoutTitleLabels(text string, locs [][]int, titleOnly *regexp.Regexp) [][]int {
+	kept := locs[:0:0]
+	for _, loc := range locs {
+		line := text[loc[0]:]
+		if i := strings.IndexByte(line, '\n'); i >= 0 {
+			line = line[:i]
+		}
+		if !titleOnly.MatchString(line) {
+			kept = append(kept, loc)
+		}
+	}
+	return kept
+}
+
 func matchRules(text string, rules []rule) []Finding {
 	var out []Finding
 	for _, r := range rules {
-		if loc := r.re.FindString(text); loc != "" {
-			out = append(out, Finding{
-				Kind:     r.kind,
-				Severity: r.severity,
-				Snippet:  snippet(loc),
-				Rule:     r.name,
-			})
+		locs := r.re.FindAllStringIndex(text, -1)
+		if len(locs) == 0 {
+			continue
 		}
+		if r.titleOnly != nil {
+			locs = withoutTitleLabels(text, locs, r.titleOnly)
+			if len(locs) == 0 {
+				continue
+			}
+		}
+		f := Finding{Kind: r.kind, Severity: r.severity, Rule: r.name}
+		// A match that only ever appears inside a quoted mention ("issues
+		// containing '...' break the kick") is reported, not blocked. A
+		// Critical rule is never downgraded: quoting rm -rf / is still rm -rf /.
+		quoted := r.severity < SeverityCritical
+		for _, loc := range locs {
+			if f.Snippet == "" {
+				f.Snippet = snippet(text[loc[0]:loc[1]])
+			}
+			if quoted && !quotedMention(text, loc[0], loc[1]) {
+				quoted = false
+			}
+		}
+		if quoted {
+			f.Severity = SeverityLow
+			f.Rule += QuotedRuleSuffix
+		}
+		out = append(out, f)
 	}
 	return out
 }
@@ -407,6 +529,7 @@ func normalizeUnicodeSteganography(text string) unicodeNormalization {
 
 	var b strings.Builder
 	suspicious := false
+	foldedFullwidth := false
 	for i, r := range runes {
 		if isInvisibleControl(r) || isTagCharacter(r) {
 			suspicious = true
@@ -416,7 +539,20 @@ func normalizeUnicodeSteganography(text string) unicodeNormalization {
 			suspicious = true
 			continue
 		}
-		if folded, ok := confusableASCII(r); ok && hasASCII {
+		// Fullwidth forms are always folded for matching, because an
+		// all-fullwidth directive has no ASCII neighbour for the context gate
+		// below to find. They only count as steganography when they touch
+		// ASCII or the folded text trips a rule (checked after the loop):
+		// fullwidth letters and digits are ordinary in CJK prose.
+		if folded, ok := fullwidthASCII(r); ok {
+			foldedFullwidth = true
+			if touchesASCII(runes, i) {
+				suspicious = true
+			}
+			b.WriteRune(folded)
+			continue
+		}
+		if folded, ok := confusableASCII(r); ok && hasASCII && touchesASCII(runes, i) {
 			suspicious = true
 			b.WriteRune(folded)
 			continue
@@ -424,6 +560,10 @@ func normalizeUnicodeSteganography(text string) unicodeNormalization {
 		b.WriteRune(r)
 	}
 
+	if !suspicious && foldedFullwidth {
+		folded := b.String()
+		suspicious = len(matchRules(folded, injectionRules)) > 0 || len(matchRules(folded, dangerousRules)) > 0
+	}
 	if !suspicious {
 		return unicodeNormalization{scanText: text}
 	}
@@ -441,6 +581,13 @@ func normalizeUnicodeSteganography(text string) unicodeNormalization {
 func isInvisibleControl(r rune) bool {
 	switch r {
 	case '\u180e', '\u200b', '\u200c', '\u200d', '\u200e', '\u200f', '\ufeff':
+		return true
+	// Format characters that render as nothing but split a word, so the rule
+	// regexes stop matching while a human and a model still read the original
+	// directive. U+00AD is the one exploited in #6708; the other two are the
+	// remaining invisibles in the same class, added so the gap is closed as a
+	// family rather than one character at a time.
+	case '\u00ad', '\u034f', '\u061c':
 		return true
 	}
 	return (r >= '\u202a' && r <= '\u202e') || (r >= '\u2060' && r <= '\u2064') || (r >= '\u2066' && r <= '\u2069')
@@ -464,11 +611,28 @@ func isSuspiciousVariationSelector(runes []rune, i, total int) bool {
 	return i+1 < len(runes) && isASCIIAlphaNum(runes[i+1])
 }
 
+// touchesASCII reports whether the rune at i sits directly against an ASCII
+// letter or digit. A confusable only disguises a word when it is mixed into
+// ASCII ("\u0456gnore"); inside a word spelled in its own script ("получает")
+// it is ordinary prose, and folding it would withhold every Russian or
+// Ukrainian issue that also carries a Latin command or URL.
+func touchesASCII(runes []rune, i int) bool {
+	return (i > 0 && isASCIIAlphaNum(runes[i-1])) ||
+		(i+1 < len(runes) && isASCIIAlphaNum(runes[i+1]))
+}
+
 func isASCIIAlphaNum(r rune) bool {
 	return (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
 }
 
 func confusableASCII(r rune) (rune, bool) {
+	// Halfwidth and Fullwidth Forms: every ASCII alphanumeric has a fullwidth
+	// twin at a fixed +0xfee0 offset. Enumerating them one at a time is how
+	// #6708 happened — U+FF29 was missing while its 51 siblings were too, so
+	// the whole block is folded arithmetically instead.
+	if folded, ok := fullwidthASCII(r); ok {
+		return folded, true
+	}
 	switch r {
 	case '\u0391', '\u0410': // Greek/Cyrillic A
 		return 'A', true
@@ -520,14 +684,29 @@ func confusableASCII(r rune) (rune, bool) {
 	return 0, false
 }
 
+// fullwidthASCII folds the Halfwidth and Fullwidth Forms block back to ASCII.
+// The mapping is arithmetic: U+FF01..U+FF5E are the printable ASCII range
+// shifted by fullwidthASCIIOffset. Only alphanumerics are folded — punctuation
+// is left alone because fullwidth punctuation is ordinary in CJK prose and
+// folding it would rewrite innocent text.
+func fullwidthASCII(r rune) (rune, bool) {
+	switch {
+	case r >= '\uff21' && r <= '\uff3a', // Ａ-Ｚ
+		r >= '\uff41' && r <= '\uff5a', // ａ-ｚ
+		r >= '\uff10' && r <= '\uff19': // ０-９
+		return r - fullwidthASCIIOffset, true
+	}
+	return 0, false
+}
+
 // scanBase64Instructions decodes standalone base64 blobs and, if the decoded
 // text itself contains injection or dangerous phrasing, reports a finding. This
 // catches instructions smuggled past a naive text scan by encoding them.
 func scanBase64Instructions(text string) []Finding {
 	var out []Finding
 	for _, blob := range base64BlobRe.FindAllString(text, -1) {
-		decoded, ok := tryDecodeBase64(blob)
-		if !ok || len(decoded) < base64MinDecodedLen {
+		decoded, depth := decodeBase64Nested(blob)
+		if depth == 0 || len(decoded) < base64MinDecodedLen {
 			continue
 		}
 		nested := append(matchRules(decoded, injectionRules), matchRules(decoded, dangerousRules)...)

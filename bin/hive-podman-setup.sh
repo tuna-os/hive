@@ -131,6 +131,13 @@ UNITS=(hive.network hive-data.volume hive.container hive-gateway.container)
 # any real unit — it is the only Hive unit wanted by default.target.
 BOOT_UNITS=(hive-boot.target hive-boot-gate.service)
 
+# The upgrade request bridge (#10344), also plain systemd units rather than
+# Quadlet ones: a .path unit watching ${CONF_DIR}/upgrade-requests and the
+# oneshot it activates, which runs bin/hive-upgrade-request.sh on the HOST.
+# Only the .path unit is enabled — enabling the service would run an upgrade at
+# boot.
+BRIDGE_UNITS=(hive-upgrade.service hive-upgrade.path)
+
 # Health confirmation budget. The gateway answering is an END-TO-END check —
 # nginx up, DNS resolving `hive`, Hive serving — so it can legitimately trail
 # `systemctl start` returning by a moment.
@@ -255,6 +262,10 @@ else
 fi
 
 SECRETS_DIR="${CONF_DIR}/secrets"
+# The host side of the upgrade request bridge (#10344). The container side of
+# the same directory is read out of hive.container by
+# unit_upgrade_request_path.
+REQUEST_DIR="${CONF_DIR}/upgrade-requests"
 
 # --- reading the units, rather than repeating them --------------------------
 #
@@ -288,10 +299,64 @@ unit_image() {
   sed -n 's|^Image=\(.*\)$|\1|p' "$1" | head -n1
 }
 
+unit_autoupdate_registry() {
+  grep -Eq '^[[:space:]]*(AutoUpdate=registry|Label=io\.containers\.autoupdate=registry)[[:space:]]*$' "$1"
+}
+
+image_is_digest_pin() {
+  printf '%s\n' "$1" | grep -Eq '@(sha256:[a-f0-9]{64}|sha384:[a-f0-9]{96}|sha512:[a-f0-9]{128})([[:space:]]*)$'
+}
+
+podman_self_image_tracking() {
+  local unit="$1" image="$2"
+  if image_is_digest_pin "$image"; then
+    printf 'pinned\n'
+  elif unit_autoupdate_registry "$unit"; then
+    printf 'registry\n'
+  else
+    printf 'pinned\n'
+  fi
+}
+
+set_hive_env_var() {
+  local file="$1" key="$2" value="$3" tmp out rc
+  tmp="$(mktemp -p "$SRC_DIR" .hive.env.in.XXXXXX)" || return 1
+  out="$(mktemp -p "$SRC_DIR" .hive.env.out.XXXXXX)" || { rm -f "$tmp"; return 1; }
+  if as_owner test -f "$file"; then
+    as_owner cat "$file" >"$tmp" || { rm -f "$tmp" "$out"; return 1; }
+  else
+    : >"$tmp"
+  fi
+  awk -v key="$key" -v value="$value" '
+    BEGIN { line = key "=" value }
+    $0 ~ "^[[:space:]]*" key "=" {
+      if (!wrote) { print line; wrote = 1 }
+      next
+    }
+    { print }
+    END {
+      if (!wrote) { print line }
+    }
+  ' "$tmp" >"$out" || { rm -f "$tmp" "$out"; return 1; }
+  as_owner install -Dm600 "$out" "$file"
+  rc=$?
+  rm -f "$tmp" "$out"
+  return "$rc"
+}
+
 # The volume's real name, read from the unit that creates it rather than a
 # constant that can drift from VolumeName= (#4485).
 unit_volume_name() {
   sed -n 's|^VolumeName=\(.*\)$|\1|p' "$1" | head -n1
+}
+
+# The CONTAINER-side path of the upgrade request bridge mount (#10344), read
+# out of hive.container rather than repeated here. The host side is
+# ${CONF_DIR}/upgrade-requests — the unit spells it `%E/hive/upgrade-requests`,
+# and %E is exactly what CONF_DIR already is in both root modes. Hive is told
+# the container-side spelling, because that is the only one it can see.
+unit_upgrade_request_path() {
+  sed -n 's|^Volume=%E/hive/upgrade-requests:\([^:]*\):.*|\1|p' "$1" | head -n1
 }
 
 # hive.yaml's dashboard.port, read only from inside the `dashboard:` block. A
@@ -393,6 +458,7 @@ HIVE_IMAGE="$(unit_image "${QUADLET_SRC}/hive.container")"
 [ -n "$HEALTH_PORT" ]  || die "$EX_SOFTWARE" "could not read the HealthCmd port from hive.container"
 [ -n "$GATEWAY_PORT" ] || die "$EX_SOFTWARE" "could not read PublishPort from hive-gateway.container"
 [ -n "$HIVE_IMAGE" ]   || die "$EX_SOFTWARE" "could not read Image= from hive.container"
+HIVE_SELF_IMAGE_TRACKING="$(podman_self_image_tracking "${QUADLET_SRC}/hive.container" "$HIVE_IMAGE")"
 ok "read from the units: health port ${HEALTH_PORT}, gateway port ${GATEWAY_PORT}"
 
 # Reported because the two are not interchangeable, and step 4 below couples
@@ -406,6 +472,7 @@ else
   warn "hive.container probes only ${HEALTH_PORT}: it can report healthy while the dashboard is dead (#4476)"
 fi
 info "image: ${HIVE_IMAGE}"
+info "self-image tracking: ${HIVE_SELF_IMAGE_TRACKING}"
 
 # --- step 2: the host preflights, before anything is written ----------------
 step "2/9  Host preflight (engine, root mode, cgroups; subordinate IDs, storage, networking)"
@@ -438,6 +505,7 @@ step "3/9  Configuration in ${CONF_DIR}"
 
 as_owner mkdir -p "$CONF_DIR" || die "$EX_CONFIG" "could not create ${CONF_DIR}"
 as_owner mkdir -p "$SECRETS_DIR" || die "$EX_CONFIG" "could not create ${SECRETS_DIR}"
+as_owner mkdir -p "$REQUEST_DIR" || die "$EX_CONFIG" "could not create ${REQUEST_DIR}"
 
 # Copy an example into place unless the operator already has one. `keep` is the
 # idempotent path and is reported, not silent: an operator re-running this
@@ -476,6 +544,41 @@ else
   warn "openssl not found — set HIVE_DASHBOARD_TOKEN in ${CONF_DIR}/hive.env yourself"
 fi
 info "HIVE_GITHUB_TOKEN is yours to add: see src/docs/github-app-setup.md for the PAT scopes."
+
+if grep -qE '^[[:space:]]*HIVE_DEPLOYMENT_RUNTIME=' "${CONF_DIR}/hive.env" 2>/dev/null; then
+  ok "keep    deployment runtime: HIVE_DEPLOYMENT_RUNTIME already set in hive.env"
+else
+  printf 'HIVE_DEPLOYMENT_RUNTIME=podman-quadlet\n' | as_owner tee -a "${CONF_DIR}/hive.env" >/dev/null \
+    || die "$EX_CONFIG" "could not append HIVE_DEPLOYMENT_RUNTIME to ${CONF_DIR}/hive.env"
+  ok "wrote   deployment runtime: podman-quadlet appended to hive.env"
+fi
+if grep -qE '^[[:space:]]*HIVE_DEPLOYMENT_PODMAN_MODE=' "${CONF_DIR}/hive.env" 2>/dev/null; then
+  ok "keep    deployment mode: HIVE_DEPLOYMENT_PODMAN_MODE already set in hive.env"
+else
+  if [ "$ROOTFUL" -eq 1 ]; then deploy_mode="rootful"; else deploy_mode="rootless"; fi
+  printf 'HIVE_DEPLOYMENT_PODMAN_MODE=%s\n' "$deploy_mode" | as_owner tee -a "${CONF_DIR}/hive.env" >/dev/null \
+    || die "$EX_CONFIG" "could not append HIVE_DEPLOYMENT_PODMAN_MODE to ${CONF_DIR}/hive.env"
+  ok "wrote   deployment mode: ${deploy_mode} appended to hive.env"
+fi
+set_hive_env_var "${CONF_DIR}/hive.env" HIVE_SELF_IMAGE "$HIVE_IMAGE" \
+  || die "$EX_CONFIG" "could not write HIVE_SELF_IMAGE to ${CONF_DIR}/hive.env"
+set_hive_env_var "${CONF_DIR}/hive.env" HIVE_SELF_IMAGE_TRACKING "$HIVE_SELF_IMAGE_TRACKING" \
+  || die "$EX_CONFIG" "could not write HIVE_SELF_IMAGE_TRACKING to ${CONF_DIR}/hive.env"
+ok "wrote   self image metadata to hive.env"
+
+# The upgrade request bridge (#10344). Hive is told the CONTAINER-side path,
+# because that is the only spelling it can see; it is read out of
+# hive.container so this cannot drift from the mount that has to back it. With
+# it set and writable the dashboard Upgrade button works on a rootless host for
+# the first time; without it the button stays disabled with the honest "upgrade
+# from the host" reason, which is what every pre-existing install still gets
+# until it reconciles.
+REQUEST_MOUNT_PATH="$(unit_upgrade_request_path "${QUADLET_SRC}/hive.container")"
+[ -n "$REQUEST_MOUNT_PATH" ] \
+  || die "$EX_SOFTWARE" "could not read the upgrade-requests Volume= from hive.container"
+set_hive_env_var "${CONF_DIR}/hive.env" HIVE_DEPLOYMENT_UPGRADE_REQUEST_DIR "$REQUEST_MOUNT_PATH" \
+  || die "$EX_CONFIG" "could not write HIVE_DEPLOYMENT_UPGRADE_REQUEST_DIR to ${CONF_DIR}/hive.env"
+ok "wrote   upgrade request dir: ${REQUEST_MOUNT_PATH} (host: ${REQUEST_DIR})"
 
 # --- step 4: the #4367 coupling, enforced -----------------------------------
 step "4/9  dashboard.port must equal the unit's HealthCmd port (#4367)"
@@ -526,6 +629,22 @@ else
   ok "container 0:${LAUNCH_GID} via podman unshare chown — rootless does not map identity"
 fi
 info "Nothing under secrets/ is created or overwritten here; put your GitHub App key in it yourself."
+
+# THE ONE DIRECTORY THE CONTAINER MAY WRITE TO (#10344). Same ownership
+# reasoning as secrets/ immediately above — rootful maps identity so chgrp is
+# right, rootless does not and needs `podman unshare` — but mode 770 rather
+# than 750, because a request that cannot be written is a button that silently
+# does nothing. Group, not world: only the hive-launch group inside the
+# container needs it.
+as_owner chmod 770 "$REQUEST_DIR" || die "$EX_CONFIG" "could not chmod 770 ${REQUEST_DIR}"
+if [ "$ROOTFUL" -eq 1 ]; then
+  as_owner chgrp -R "$LAUNCH_GID" "$REQUEST_DIR" \
+    || die "$EX_CONFIG" "could not chgrp -R ${LAUNCH_GID} ${REQUEST_DIR}"
+else
+  pod unshare chown -R "0:${LAUNCH_GID}" "$REQUEST_DIR" \
+    || die "$EX_CONFIG" "could not podman unshare chown -R 0:${LAUNCH_GID} ${REQUEST_DIR}"
+fi
+ok "mode 770, group ${LAUNCH_GID} on ${REQUEST_DIR} — the upgrade request bridge (#10344)"
 
 # --- step 6: the post-write preflight, then the units -----------------------
 step "6/9  Host preflight over what was just written, then install the units"
@@ -579,6 +698,19 @@ for unit in "${BOOT_UNITS[@]}"; do
   ok "installed ${unit}"
 done
 
+# The host half of the upgrade request bridge (#10344). The script goes beside
+# hivectl in BIN_DIR because that is where hive-upgrade.service looks for it,
+# and it must be there before the units are reloaded and the watch is enabled.
+as_owner mkdir -p "$BIN_DIR" || die "$EX_CONFIG" "could not create ${BIN_DIR}"
+as_owner install -Dm755 "${ROOT}/bin/hive-upgrade-request.sh" "${BIN_DIR}/hive-upgrade-request.sh" \
+  || die "$EX_CONFIG" "could not install hive-upgrade-request.sh into ${BIN_DIR}"
+ok "installed hive-upgrade-request.sh into ${BIN_DIR}"
+for unit in "${BRIDGE_UNITS[@]}"; do
+  as_owner install -Dm644 "${SYSTEMD_SRC}/${unit}" "${SYSTEMD_UNIT_DIR}/${unit}" \
+    || die "$EX_CONFIG" "could not install ${unit} into ${SYSTEMD_UNIT_DIR}"
+  ok "installed ${unit}"
+done
+
 sctl daemon-reload || die "$EX_CONFIG" "systemctl daemon-reload failed"
 ok "daemon-reload — the Quadlet generator has run"
 
@@ -586,6 +718,20 @@ ok "daemon-reload — the Quadlet generator has run"
 # works and is what wires the whole deployment to boot.
 sctl enable hive-boot-gate.service || die "$EX_CONFIG" "systemctl enable hive-boot-gate.service failed"
 ok "hive-boot-gate.service enabled — Hive starts at boot without holding the boot (#4478)"
+
+# The .path unit, and NOT hive-upgrade.service: enabling the service would make
+# systemd run an upgrade at every boot. `enable --now` so the watch is live for
+# this boot too, without waiting for a reboot to make the button work.
+#
+# A failure here is a WARNING rather than a death: the deployment is complete
+# and serving without the bridge, it just means the dashboard Upgrade button
+# stays disabled with the "upgrade from the host" reason it had before #10344.
+if sctl enable --now hive-upgrade.path; then
+  ok "hive-upgrade.path enabled — the dashboard Upgrade button reaches the host (#10344)"
+else
+  warn "could not enable hive-upgrade.path; the dashboard Upgrade button will stay disabled"
+  info "Hive is otherwise fully installed. Retry with: ${SCTL_LABEL} enable --now hive-upgrade.path"
+fi
 
 # --- step 7: started is not the same as healthy -----------------------------
 step "7/9  Start, and confirm HEALTHY rather than started"
@@ -827,6 +973,7 @@ else
 fi
 say ""
 say "  Update or roll back:  bin/hive-podman-update.sh status${MODE_FLAG}"
+say "  Upgrade requests:     ${BIN_DIR}/hive-upgrade-request.sh status  (what the dashboard button queued)"
 say "  Remove:               bin/hive-podman-teardown.sh plan"
 say "  Guide:                src/docs/podman-standalone-quadlet.md"
 say ""

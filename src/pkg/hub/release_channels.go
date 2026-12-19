@@ -8,6 +8,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/hivecommons/hive/pkg/imageref"
 )
 
 // Release channels are MOVING container tags published by
@@ -24,8 +26,7 @@ import (
 // branches' "<branch>-latest" tags. When CI re-points a channel, the badge
 // follows on the next cache refresh with no hub code change.
 const (
-	// ReleaseChannelStable is the most conservative track: the newest build
-	// that has been promoted as generally safe.
+	// ReleaseChannelStable chases candidate and is always 24 hours behind it.
 	ReleaseChannelStable = "stable"
 
 	// ReleaseChannelCandidate is the pre-promotion track — a build believed
@@ -57,12 +58,7 @@ func ReleaseChannels() []string {
 // branch — "stable" is a tag, not a ref, so the git-branch existence check
 // would reject it.
 func isReleaseChannel(tag string) bool {
-	for _, c := range releaseChannels {
-		if c == tag {
-			return true
-		}
-	}
-	return false
+	return imageref.IsReleaseChannel(tag)
 }
 
 // upgradeTargetTag maps a branch-switch target to the GHCR tag to pin. A
@@ -91,13 +87,52 @@ type ChannelTarget struct {
 	Branch string `json:"branch,omitempty"`
 
 	// SHA is the short commit SHA displayed for this channel. It comes from the
-	// matched branch's resolved SHA when Branch is set; otherwise it is empty
-	// and the UI falls back to showing the digest.
+	// matched branch's resolved SHA when Branch is set; otherwise from the
+	// image's revision label; empty only when neither is known, and the UI
+	// falls back to showing the digest.
 	SHA string `json:"sha,omitempty"`
+
+	// Message is the first line of SHA's commit message when SHA came from the
+	// revision label (no Branch): the UI has per-branch messages for matched
+	// rows, but nothing keyed by a bare SHA, so the row carries its own.
+	Message string `json:"message,omitempty"`
 
 	// Digest is the registry digest the channel tag resolves to, or "" when the
 	// channel could not be resolved at all (tag absent, or GHCR unreachable).
 	Digest string `json:"digest,omitempty"`
+
+	// CompareTo names the channel this row's distance is measured against —
+	// the stage immediately upstream in the promotion order (see
+	// channel_distance.go). Empty when the distance is unknown or the channel
+	// has no upstream, and the UI then renders no distance rather than
+	// implying the tracks are level.
+	CompareTo string `json:"compare_to,omitempty"`
+
+	// CompareStatus is GitHub's compare verdict against CompareTo:
+	// "identical", "ahead", "behind" or "diverged". Carried alongside the
+	// counts so "identical" stays distinguishable from an unresolved compare,
+	// which also has both counts zero.
+	CompareStatus string `json:"compare_status,omitempty"`
+
+	// Ahead is how many commits this channel has that CompareTo does not.
+	Ahead int `json:"ahead,omitempty"`
+
+	// Behind is how many commits CompareTo has that this channel does not —
+	// i.e. what is queued to be promoted into this channel.
+	Behind int `json:"behind,omitempty"`
+
+	// CommittedAt is when SHA landed (committer date, RFC3339 UTC), or "" when
+	// unknown. Lets the dashboard stamp each channel row and, for a row that
+	// is purely behind its upstream, say how OLD the promoted build is
+	// relative to what is waiting — a commit count alone cannot tell "12
+	// commits from this morning" apart from "12 commits over three weeks".
+	CommittedAt string `json:"committed_at,omitempty"`
+
+	// StablePromotion carries the stable auto-promotion toggle and smoke
+	// summary on the stable row only, so the dashboard can render the
+	// play/pause affordance from the same release-channel payload it already
+	// polls.
+	StablePromotion *StablePromotionStatus `json:"stable_promotion,omitempty"`
 }
 
 // channelDigestTTL bounds how stale a channel→digest association may be. A
@@ -108,15 +143,50 @@ type ChannelTarget struct {
 // imageBranchCacheTTL, the existing registry-derived cache next door.
 const channelDigestTTL = 5 * time.Minute
 
+// channelResolveFailureBackoff is how long the hub waits after a refresh that
+// resolved nothing before it asks GHCR again (#19725). Caching a failed
+// resolve for the full channelDigestTTL latched "unknown" for five minutes,
+// but not caching it at all meant every caller (the My Hives snapshot loop,
+// the dashboard's 30 s polls, the SHA poller) started a fresh resolve, about
+// 930 an hour with one tab open and GHCR unreachable. A minute caps that at
+// 60 an hour and still recovers within a minute of GHCR coming back.
+const channelResolveFailureBackoff = 60 * time.Second
+
 // channelResolveTimeout bounds the whole refresh. GHCR being slow must degrade
 // to "serve the previous answer", never to a hung dashboard request.
 const channelResolveTimeout = 8 * time.Second
 
 var (
-	channelTargetMu       sync.RWMutex
-	channelTargetCache    []ChannelTarget
-	channelTargetCachedAt time.Time
+	channelTargetMu              sync.RWMutex
+	channelTargetCache           []ChannelTarget
+	channelTargetCachedAt        time.Time
+	channelTargetRefreshInFlight bool
+	// Tests disable request-triggered background refreshes by default so a
+	// resolver cannot outlive the test that stubbed package-level hooks.
+	channelTargetRefreshDisabled bool
+	channelTargetRefreshWG       sync.WaitGroup
+	// channelTargetFailedAt is when the last refresh resolved nothing, or zero
+	// after a good refresh. While it is within channelResolveFailureBackoff
+	// callers get the previous answer or placeholder rows without a new
+	// resolve.
+	channelTargetFailedAt time.Time
+	// channelTargetNow is the clock for the TTL and the failure backoff; a var
+	// so tests can move it instead of sleeping.
+	channelTargetNow = time.Now
 )
+
+// channelTargetInBackoffLocked reports whether a recent failed refresh means
+// callers must not start another one yet. Caller holds channelTargetMu.
+func channelTargetInBackoffLocked(now time.Time) bool {
+	return !channelTargetFailedAt.IsZero() && now.Sub(channelTargetFailedAt) < channelResolveFailureBackoff
+}
+
+// noteChannelTargetFailure starts the failure backoff window.
+func noteChannelTargetFailure() {
+	channelTargetMu.Lock()
+	channelTargetFailedAt = channelTargetNow()
+	channelTargetMu.Unlock()
+}
 
 // ghcrTagDigest returns the registry digest that repo:tag currently resolves
 // to, or "" if the tag does not exist or the registry could not be reached.
@@ -220,25 +290,53 @@ func resolveChannelTargets(branchSHAs map[string]string, logger *slog.Logger) []
 			if b, ok := branchByDigest[t.Digest]; ok {
 				t.Branch = b
 				t.SHA = branchSHAs[b]
+			} else {
+				// No branch tip carries this digest — the channel is pinned to
+				// an older build (stable lags v4-latest by design). The build
+				// still has a commit: read it from the image's revision label,
+				// exactly as reachableUpgradeTarget does for spokes, so the
+				// header shows the SAME SHA the spokes report instead of a
+				// digest prefix that looks like an unrelated commit (#6294).
+				// Branch stays empty: a label names a commit, not a branch.
+				t.SHA = channelRevisionSHA(ch, logger)
+				if t.SHA != "" {
+					t.Message = commitMessageForSHA(t.SHA, logger)
+				}
 			}
 		}
 		out = append(out, t)
 	}
+	// Distances come last: every channel's SHA must be known before any row can
+	// be measured against another.
+	annotateChannelDistances(out, logger)
+	annotateChannelCommitDates(out, logger)
 	return out
 }
 
 // getChannelTargets returns the cached channel→image association, refreshing it
 // when older than channelDigestTTL. On a failed refresh the previous answer is
-// kept: a transient GHCR blip must not blank the channel rows.
+// kept: a transient GHCR blip must not blank the channel rows. After a failed
+// refresh no new one starts for channelResolveFailureBackoff (#19725).
 func getChannelTargets(branchSHAs map[string]string, logger *slog.Logger) []ChannelTarget {
+	if releaseTrackingDisabled() {
+		return channelTargetPlaceholders()
+	}
+	now := channelTargetNow()
 	channelTargetMu.RLock()
-	if channelTargetCache != nil && time.Since(channelTargetCachedAt) < channelDigestTTL {
+	if channelTargetCache != nil && now.Sub(channelTargetCachedAt) < channelDigestTTL {
 		cp := append([]ChannelTarget(nil), channelTargetCache...)
 		channelTargetMu.RUnlock()
 		return cp
 	}
 	stale := append([]ChannelTarget(nil), channelTargetCache...)
+	backoff := channelTargetInBackoffLocked(now)
 	channelTargetMu.RUnlock()
+	if backoff {
+		if len(stale) > 0 {
+			return stale
+		}
+		return channelTargetPlaceholders()
+	}
 
 	fresh := resolveChannelTargets(branchSHAs, logger)
 	// "Resolved nothing at all" means the registry was unreachable, not that
@@ -259,10 +357,12 @@ func getChannelTargets(branchSHAs map[string]string, logger *slog.Logger) []Chan
 		// empty rows WITHOUT caching them. Caching here latched "unknown" for
 		// the full channelDigestTTL, so a hub that lost one refresh showed no
 		// channel association for five minutes and no amount of reloading the
-		// dashboard would fix it. Leaving the cache untouched means the very
-		// next poll retries.
-		logger.Warn("channel resolve: no channel resolved to an image — serving the previous answer if one exists, and retrying on the next poll",
-			"had_previous", len(stale) > 0)
+		// dashboard would fix it. The cache stays untouched; only the short
+		// channelResolveFailureBackoff window starts, so the hub retries
+		// within a minute instead of on every caller (#19725).
+		noteChannelTargetFailure()
+		logger.Warn("channel resolve: no channel resolved to an image, serving the previous answer if one exists and retrying after the backoff",
+			"had_previous", len(stale) > 0, "retry_after", channelResolveFailureBackoff)
 		if len(stale) > 0 {
 			return stale
 		}
@@ -271,7 +371,138 @@ func getChannelTargets(branchSHAs map[string]string, logger *slog.Logger) []Chan
 
 	channelTargetMu.Lock()
 	channelTargetCache = fresh
-	channelTargetCachedAt = time.Now()
+	channelTargetCachedAt = channelTargetNow()
+	channelTargetFailedAt = time.Time{}
 	channelTargetMu.Unlock()
 	return append([]ChannelTarget(nil), fresh...)
+}
+
+func channelTargetPlaceholders() []ChannelTarget {
+	out := make([]ChannelTarget, 0, len(releaseChannels))
+	for _, ch := range releaseChannels {
+		out = append(out, ChannelTarget{Channel: ch})
+	}
+	return out
+}
+
+func cacheResolvedChannelTargets(fresh []ChannelTarget) bool {
+	resolvedAny := false
+	for _, t := range fresh {
+		if t.Digest != "" {
+			resolvedAny = true
+			break
+		}
+	}
+	if !resolvedAny {
+		noteChannelTargetFailure()
+		return false
+	}
+	channelTargetMu.Lock()
+	channelTargetCache = fresh
+	channelTargetCachedAt = channelTargetNow()
+	channelTargetFailedAt = time.Time{}
+	channelTargetMu.Unlock()
+	return true
+}
+
+func refreshChannelTargetsAsync(branchSHAs map[string]string, logger *slog.Logger) {
+	shas := make(map[string]string, len(branchSHAs))
+	for k, v := range branchSHAs {
+		shas[k] = v
+	}
+	if releaseTrackingDisabled() {
+		return
+	}
+	channelTargetMu.Lock()
+	if channelTargetRefreshDisabled || channelTargetRefreshInFlight || channelTargetInBackoffLocked(channelTargetNow()) {
+		channelTargetMu.Unlock()
+		return
+	}
+	channelTargetRefreshInFlight = true
+	channelTargetRefreshWG.Add(1)
+	channelTargetMu.Unlock()
+
+	go func() {
+		defer channelTargetRefreshWG.Done()
+		defer func() {
+			channelTargetMu.Lock()
+			channelTargetRefreshInFlight = false
+			channelTargetMu.Unlock()
+		}()
+		fresh := resolveChannelTargets(shas, logger)
+		if !cacheResolvedChannelTargets(fresh) {
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Warn("channel resolve: async refresh resolved no images — keeping previous channel targets")
+		}
+	}()
+}
+
+func waitForChannelTargetRefreshes() {
+	channelTargetRefreshWG.Wait()
+}
+
+// getChannelTargetsNonBlocking returns the cached channel association without
+// waiting on GHCR or GitHub. If the cache is cold or stale it kicks a single
+// background refresh and returns either the stale answer or placeholder rows.
+// Request handlers use this path so an external registry/API stall cannot hang
+// the authenticated My Hives JSON response.
+func getChannelTargetsNonBlocking(branchSHAs map[string]string, logger *slog.Logger) []ChannelTarget {
+	if releaseTrackingDisabled() {
+		return channelTargetPlaceholders()
+	}
+	channelTargetMu.RLock()
+	cached := append([]ChannelTarget(nil), channelTargetCache...)
+	fresh := channelTargetCache != nil && channelTargetNow().Sub(channelTargetCachedAt) < channelDigestTTL
+	channelTargetMu.RUnlock()
+	if fresh {
+		return cached
+	}
+	refreshChannelTargetsAsync(branchSHAs, logger)
+	if len(cached) > 0 {
+		return cached
+	}
+	return channelTargetPlaceholders()
+}
+
+// peekChannelTargets returns the last resolved channel→image association
+// without refreshing it, or nil before the first successful resolve. For the
+// heartbeat path, which must never wait on a GHCR round-trip; the dashboard
+// and SHA poller keep the cache warm through getChannelTargets.
+func peekChannelTargets() []ChannelTarget {
+	channelTargetMu.RLock()
+	defer channelTargetMu.RUnlock()
+	if channelTargetCache == nil {
+		return nil
+	}
+	return append([]ChannelTarget(nil), channelTargetCache...)
+}
+
+// commitMessageForSHA returns the first line of sha's commit message, serving
+// the SHA-poll cache when it has it and otherwise fetching once and caching.
+// Looked up via the channelCommitMessage hook so tests stay off the network.
+func commitMessageForSHA(sha string, logger *slog.Logger) string {
+	sha = shortSHA(sha)
+	latestSHAMu.RLock()
+	msg, ok := commitMsgBySHA[sha]
+	latestSHAMu.RUnlock()
+	if ok {
+		return msg
+	}
+	msg = channelCommitMessage(sha, logger)
+	if msg == "" {
+		return ""
+	}
+	latestSHAMu.Lock()
+	commitMsgBySHA[sha] = msg
+	latestSHAMu.Unlock()
+	return msg
+}
+
+// channelCommitMessage is the network read behind commitMessageForSHA; a var
+// so tests can stub it.
+var channelCommitMessage = func(sha string, logger *slog.Logger) string {
+	client := hubGitHubHTTPClient()
+	return fetchCommitMessage(client, sha, logger)
 }

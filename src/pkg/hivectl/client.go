@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,6 +26,10 @@ const maxResponseBytes = 16 << 20
 // input past the limit. Checking the encoded size here turns that into a clear
 // client-side error instead of an opaque server-side HTTP 400.
 const maxRequestBytes = 1 << 20
+
+// DefaultUserAgent is the User-Agent a Client sends unless SetUserAgent
+// overrides it.
+const DefaultUserAgent = "hivectl/0.1"
 
 // RequestTooLargeError is returned before sending when the JSON-encoded request
 // body would exceed the Hive API request-size limit.
@@ -80,6 +85,9 @@ type Client struct {
 	// too narrow, and telling that operator to log in again would send them
 	// through a flow that changes nothing.
 	loginHint string
+	// userAgent identifies the caller to the hive; embedders such as the stdio
+	// admin MCP binary set their own so the hub can tell them apart.
+	userAgent string
 	http      *http.Client
 }
 
@@ -89,6 +97,12 @@ type Client struct {
 // in a log. Empty clears the lane and the header is omitted entirely.
 func (c *Client) SetSessionCookie(header string) {
 	c.cookie = strings.TrimSpace(header)
+}
+
+// SetUserAgent overrides the User-Agent header. Empty restores
+// DefaultUserAgent.
+func (c *Client) SetUserAgent(ua string) {
+	c.userAgent = strings.TrimSpace(ua)
 }
 
 // SetLoginHint attaches advice to append to 401 responses — see the field doc.
@@ -108,6 +122,10 @@ func NewClient(server, token string, timeout time.Duration) (*Client, error) {
 		return nil, fmt.Errorf("hive server URL must use http or https")
 	}
 	baseURL.Path = strings.TrimRight(baseURL.Path, "/")
+	// Hostnames are case-insensitive, but net/http's proxy bypass compares
+	// "localhost" case-sensitively: http://LOCALHOST would otherwise be sent
+	// through HTTP_PROXY in clear text.
+	baseURL.Host = strings.ToLower(baseURL.Host)
 	// Give the client its OWN transport rather than sharing the process-wide
 	// http.DefaultTransport (which a nil Transport silently uses).
 	//
@@ -129,8 +147,53 @@ func NewClient(server, token string, timeout time.Duration) (*Client, error) {
 	return &Client{
 		baseURL: baseURL,
 		token:   strings.TrimSpace(token),
-		http:    &http.Client{Timeout: timeout, Transport: transport},
+		http: &http.Client{
+			Timeout:       timeout,
+			Transport:     transport,
+			CheckRedirect: refuseBodyRedirects,
+		},
 	}, nil
+}
+
+// refuseBodyRedirects stops redirects for any request that is not a GET or
+// HEAD. Go re-sends a rewindable body on 307/308 to whatever Location says,
+// including another host or an http downgrade; it drops auth headers on a
+// cross-host hop but still sends the body, which for `github token set` is
+// the PAT itself. The 3xx is returned as-is and surfaces as an APIError.
+// net/http always passes at least the original request in via.
+//
+// Any request also refuses a redirect from https to plain http: net/http
+// keeps Authorization and Cookie on a same-host hop whatever the scheme, so
+// following it would send the dashboard credential in clear text.
+func refuseBodyRedirects(req *http.Request, via []*http.Request) error {
+	if m := via[0].Method; m != http.MethodGet && m != http.MethodHead {
+		return http.ErrUseLastResponse
+	}
+	if via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return errors.New("refusing a redirect from https to plain http")
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
+}
+
+// RequireSecureTransport refuses a plain http:// server unless it is
+// loopback. Callers that send a credential in the request body (`github token
+// set`) check it first, so the credential never crosses a network in clear
+// text. "localhost" and loopback IP literals count as loopback.
+func (c *Client) RequireSecureTransport() error {
+	if c.baseURL.Scheme == "https" {
+		return nil
+	}
+	host := c.baseURL.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return errors.New("refusing to send a credential over plain http to a non-loopback server; use an https:// --server")
 }
 
 func (c *Client) Do(ctx context.Context, method, apiPath string, query url.Values, body any) (any, error) {
@@ -147,6 +210,32 @@ func (c *Client) DoWithHeaders(ctx context.Context, method, apiPath string, quer
 		return nil, err
 	}
 	return decodeResponse(data, contentType)
+}
+
+type ResponseMetadata struct {
+	ContentType   string
+	ContentLength int64
+	Headers       http.Header
+}
+
+func (c *Client) DoDiscard(ctx context.Context, method, apiPath string, query url.Values, body any) (ResponseMetadata, error) {
+	req, err := c.request(ctx, method, apiPath, query, body, nil)
+	if err != nil {
+		return ResponseMetadata{}, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return ResponseMetadata{}, connectionError(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return ResponseMetadata{}, c.responseError(resp.StatusCode, data)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return ResponseMetadata{}, connectionError(err)
+	}
+	return ResponseMetadata{ContentType: resp.Header.Get("Content-Type"), ContentLength: resp.ContentLength, Headers: resp.Header.Clone()}, nil
 }
 
 func decodeResponse(data []byte, contentType string) (any, error) {
@@ -259,7 +348,7 @@ func (c *Client) do(ctx context.Context, method, apiPath string, query url.Value
 
 func (c *Client) request(ctx context.Context, method, apiPath string, query url.Values, body any, headers http.Header) (*http.Request, error) {
 	target := *c.baseURL
-	target.Path = strings.TrimRight(c.baseURL.Path, "/") + "/" + strings.TrimLeft(apiPath, "/")
+	setEscapedPath(&target, strings.TrimRight(c.baseURL.EscapedPath(), "/")+"/"+strings.TrimLeft(apiPath, "/"))
 	target.RawQuery = query.Encode()
 
 	var reader io.Reader
@@ -292,13 +381,31 @@ func (c *Client) request(ctx context.Context, method, apiPath string, query url.
 		// every intermediary between here and the hive.
 		req.Header.Set("Cookie", c.cookie)
 	}
-	req.Header.Set("User-Agent", "hivectl/0.1")
+	ua := c.userAgent
+	if ua == "" {
+		ua = DefaultUserAgent
+	}
+	req.Header.Set("User-Agent", ua)
 	for key, values := range headers {
 		for _, value := range values {
 			req.Header.Add(key, value)
 		}
 	}
 	return req, nil
+}
+
+// setEscapedPath sets u's path from its percent-encoded form. Callers build
+// apiPath with url.PathEscape per segment, so it is the escaped path. Putting
+// it in u.Path alone, which holds the decoded form, made URL.String() escape
+// it a second time: "kiro-api-key%2Fclaude" went out as
+// "kiro-api-key%252Fclaude" and the hive read a name with a literal "%2F" in
+// it. A path that is not a valid encoding (a bare "%") is sent as it always
+// was, escaped whole.
+func setEscapedPath(u *url.URL, escaped string) {
+	u.Path, u.RawPath = escaped, ""
+	if decoded, err := url.PathUnescape(escaped); err == nil {
+		u.Path, u.RawPath = decoded, escaped
+	}
 }
 
 // responseError builds the APIError for a non-2xx response, appending the

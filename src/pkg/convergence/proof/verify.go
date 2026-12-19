@@ -9,9 +9,13 @@ import (
 
 // Convergence mode values, mirroring the convergence.mode /
 // HIVE_CONVERGENCE_MODE toggle surface (#4246, formalised by #4263). The
-// resolution rule is the same default-off one used by config.ConvergenceMode
-// and pkg/convergence/outcome: anything that is not an exact recognised mode
-// is OFF. Callers pass config.ConvergenceMode()'s resolved value through.
+// resolution rule here is: anything that is not an exact recognised mode is
+// OFF. Callers pass config.ConvergenceMode()'s ALREADY-RESOLVED value through,
+// so this layer only ever sees a settled mode and its job is to refuse to
+// invent one. Note that config.ConvergenceMode itself no longer resolves an
+// UNSET mode to off -- since #7260 an unset mode takes the shadow default --
+// so do not read this as "the config layer defaults to off"; it defaults a
+// non-empty unrecognised value to off, which is the property mirrored here.
 const (
 	// ModeOff disables every proof surface: nothing is recorded, verified,
 	// reported, or gated. Byte-identical behavior to today.
@@ -167,6 +171,14 @@ func firstMismatch(got, want Fingerprint) (string, bool) {
 		return fmt.Sprintf("check policy %s != required %s", got.CheckPolicyID, want.CheckPolicyID), true
 	case got.Producer != want.Producer:
 		return fmt.Sprintf("producer %q != required %q", got.Producer, want.Producer), true
+	case got.InspectionBeadID != want.InspectionBeadID:
+		return fmt.Sprintf("inspection bead %q != required %q", got.InspectionBeadID, want.InspectionBeadID), true
+	case got.ReceiptDigest != want.ReceiptDigest:
+		return fmt.Sprintf("receipt digest %q != required %q", got.ReceiptDigest, want.ReceiptDigest), true
+	case got.IssueNumber != want.IssueNumber:
+		return fmt.Sprintf("issue %d != required %d", got.IssueNumber, want.IssueNumber), true
+	case got.FindingHash != want.FindingHash:
+		return fmt.Sprintf("finding hash %q != required %q", got.FindingHash, want.FindingHash), true
 	}
 	return "", false
 }

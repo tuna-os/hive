@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/hivecommons/crux/upstreamproxy"
 )
 
 // Regressions for the client-side half of issue #3875: every JWT/token-mint
@@ -39,12 +41,17 @@ func TestProxyTrustingHTTPClient_SharesTransport(t *testing.T) {
 	// Each client gets its own slow-start wrapper (cheap, stateless beyond the
 	// shared pacing ledger); the SOCKET-POOL guarantee (#3875) lives on the
 	// wrapper's INNER transport, which must be one shared instance.
-	s1, ok1 := c1.Transport.(*slowStartTransport)
-	s2, ok2 := c2.Transport.(*slowStartTransport)
+	o1, ok1 := c1.Transport.(*otelTransport)
+	o2, ok2 := c2.Transport.(*otelTransport)
 	if !ok1 || !ok2 {
-		t.Fatalf("transport types = %T / %T, want *slowStartTransport wrappers", c1.Transport, c2.Transport)
+		t.Fatalf("transport types = %T / %T, want *otelTransport wrappers", c1.Transport, c2.Transport)
 	}
-	if s1.inner != s2.inner {
+	s1, ok1 := o1.inner.(*slowStartTransport)
+	s2, ok2 := o2.inner.(*slowStartTransport)
+	if !ok1 || !ok2 {
+		t.Fatalf("otel inner types = %T / %T, want *slowStartTransport wrappers", o1.inner, o2.inner)
+	}
+	if socketTransportOf(t, c1.Transport) != socketTransportOf(t, c2.Transport) {
 		t.Fatal("mint clients must share ONE inner transport — a transport per call orphans a socket per call (#3875)")
 	}
 	if s1.state != s2.state {
@@ -131,5 +138,46 @@ func TestProxyTrustingHTTPClient_ReusesConnections(t *testing.T) {
 	const maxConns = 2
 	if got := connsOpened.Load(); got > maxConns {
 		t.Fatalf("%d calls opened %d connections (want <= %d) — per-call transports are manufacturing sockets again (#3875)", calls, got, maxConns)
+	}
+}
+
+// TestSetUpstreamProxy_RebuildsSharedTransport asserts that installing (or
+// clearing) an upstream-proxy selector swaps the shared transport's Proxy
+// func without touching the RootCAs pool, and that the rebuild is keyed on
+// the selector so repeated calls with the same selector stay cached.
+func TestSetUpstreamProxy_RebuildsSharedTransport(t *testing.T) {
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "proxy-ca.pem")
+	writeTestCA(t, caPath)
+	withProxyCAPath(t, caPath)
+	t.Cleanup(func() { SetUpstreamProxy(nil) })
+
+	SetUpstreamProxy(nil)
+	before := sharedProxyTrust.sharedTransport()
+
+	sel, err := upstreamproxy.New("http://proxy.corp.example:3128", []string{"ghe.corp.example"}, nil, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetUpstreamProxy(sel)
+	after := sharedProxyTrust.sharedTransport()
+	if after == before {
+		t.Fatal("installing a selector must rebuild the shared transport")
+	}
+	if sharedProxyTrust.sharedTransport() != after {
+		t.Fatal("same selector must keep the rebuilt transport cached")
+	}
+	if after.TLSClientConfig.RootCAs != before.TLSClientConfig.RootCAs {
+		t.Fatal("selector change must not rebuild the RootCAs pool")
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "https://ghe.corp.example/api/v3/user", nil)
+	u, err := after.Proxy(req)
+	if err != nil || u == nil || u.Host != "proxy.corp.example:3128" {
+		t.Fatalf("Proxy(ghe) = %v, %v; want proxy.corp.example:3128", u, err)
+	}
+	req, _ = http.NewRequest(http.MethodGet, "https://api.github.com/user", nil)
+	if u, _ := after.Proxy(req); u != nil {
+		t.Fatalf("Proxy(api.github.com) = %v, want direct", u)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +14,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/hivecommons/hive/pkg/agent"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/cruxtest"
+	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/dashchat"
 	"github.com/hivecommons/hive/pkg/governor"
 )
 
@@ -36,8 +40,10 @@ func testDeps(t *testing.T) *Dependencies {
 	cfg := &config.Config{
 		Project: config.ProjectConfig{Org: "myorg", Repos: []string{"repo1"}, AIAuthor: "bot"},
 		GitHub:  config.GitHubConfig{Token: "tok"},
-		Agents: map[string]config.AgentConfig{
-			"scanner": {Backend: "claude", Model: "sonnet", Enabled: true},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {Backend: "claude", Model: "sonnet", Enabled: true},
+			},
 		},
 		Governor: config.GovernorConfig{
 			EvalIntervalS: 300,
@@ -53,21 +59,30 @@ func testDeps(t *testing.T) *Dependencies {
 	}
 
 	gov := governor.New(cfg.Governor, cfg.Agents, logger)
-	mgr := agent.NewManager(cfg.Agents, logger, agent.ProjectContext{})
+	mgr := cruxtest.NewRuntime(cfg.Agents, logger, crux.ProjectContext{})
 
 	var refreshCalled atomic.Bool
 	var persistCalled atomic.Bool
+	chatBot := dashchat.NewBot(dashchat.Config{}, logger)
 
 	_ = &refreshCalled
 	_ = &persistCalled
 	return &Dependencies{
-		Config:      cfg,
-		AgentMgr:    mgr,
-		Governor:    gov,
-		Logger:      logger,
-		Ctx:         context.Background(),
-		RefreshFunc: func() { refreshCalled.Store(true) },
-		PersistFunc: func() { persistCalled.Store(true) },
+		Config:   cfg,
+		AgentMgr: mgr,
+		Governor: gov,
+		Logger:   logger,
+		Ctx:      context.Background(),
+		// Provider gateways: same real-provider adapters production wires in
+		// cmd/hive, so handler tests exercise identical behavior (#5565).
+		Watsonx:              testWatsonxGateway{},
+		OpenRouter:           testOpenRouterGateway{},
+		NewLinearAgent:       newTestLinearAgentFactory(logger, "", ""),
+		LinearStoredViewerID: testLinearStoredViewerID,
+		DashboardChatSubmit:  dashboardChatSubmitForTest(chatBot),
+		DashboardChatPoll:    chatPollForTest(chatBot),
+		RefreshFunc:          func() { refreshCalled.Store(true) },
+		PersistFunc:          func() { persistCalled.Store(true) },
 	}
 }
 
@@ -78,6 +93,13 @@ func apiServer(t *testing.T) (*Server, *Dependencies) {
 	deps := testDeps(t)
 	s.RegisterAPI(deps)
 	return s, deps
+}
+
+// writableConfig points cfg at a temp source file, so handlers that refuse a
+// save with nowhere to write (409, #19847) can persist in a test.
+func writableConfig(t *testing.T, cfg *config.Config) {
+	t.Helper()
+	cfg.SourcePath = filepath.Join(t.TempDir(), "hive.yaml")
 }
 
 func doGet(s *Server, path string) *httptest.ResponseRecorder {
@@ -210,6 +232,24 @@ func TestHandleVersion(t *testing.T) {
 	}
 }
 
+func TestHandleVersionReportsRelease(t *testing.T) {
+	prevVer, prevCommit := fleetReportBuildInfo()
+	t.Cleanup(func() { SetFleetReportBuildInfo(prevVer, prevCommit) })
+
+	SetFleetReportBuildInfo("5.2.1", "e03e3fc")
+	s, _ := apiServer(t)
+	result := decodeJSON(t, doGet(s, "/api/version"))
+	if result["release"] != "5.2.1" {
+		t.Errorf("release = %v, want 5.2.1", result["release"])
+	}
+
+	SetFleetReportBuildInfo("unknown", "e03e3fc")
+	result = decodeJSON(t, doGet(s, "/api/version"))
+	if _, ok := result["release"]; ok {
+		t.Errorf("release = %v, want omitted when unknown", result["release"])
+	}
+}
+
 func TestHandleConfig(t *testing.T) {
 	s, _ := apiServer(t)
 	rec := doGet(s, "/api/config")
@@ -270,6 +310,40 @@ func TestHandleWidget(t *testing.T) {
 	result := decodeJSON(t, rec)
 	if result["issues"] == nil {
 		t.Error("expected issues key in widget")
+	}
+	for _, key := range []string{"agents", "governor", "acmmLevel", "openPRs", "openIssues", "prThroughput7d", "spoke", "fleetBreaker"} {
+		if result[key] == nil {
+			t.Errorf("expected %s key in widget", key)
+		}
+	}
+}
+
+func TestHandleWidget_AuthHandlingUnchanged(t *testing.T) {
+	const token = "widget-token"
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	s := NewServerWithAuth(0, token, logger)
+	s.RegisterAPI(testDeps(t))
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/widget", nil)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/widget", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bearer status = %d, want 200", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/widget?token=widget-token", nil)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("query token status = %d, want 401", rec.Code)
 	}
 }
 
@@ -527,7 +601,8 @@ func TestHandleGovernorRemoveAgent_NotFound(t *testing.T) {
 }
 
 func TestHandleGovernorRepos(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	rec := doPut(s, "/api/config/governor/repos",
 		map[string]interface{}{"repos": []string{"repo1", "repo2"}, "primaryRepo": "repo1"})
 	if rec.Code != http.StatusOK {
@@ -576,12 +651,14 @@ func TestHandleAgentConfigGet_MultilineDescription(t *testing.T) {
 	cfg := &config.Config{
 		Project: config.ProjectConfig{Org: "myorg", Repos: []string{"repo1"}, AIAuthor: "bot"},
 		GitHub:  config.GitHubConfig{Token: "tok"},
-		Agents: map[string]config.AgentConfig{
-			"scanner": {
-				Backend:     "claude",
-				Model:       "sonnet",
-				Enabled:     true,
-				Description: multilineDesc,
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {
+					Backend:     "claude",
+					Model:       "sonnet",
+					Enabled:     true,
+					Description: multilineDesc,
+				},
 			},
 		},
 		Governor: config.GovernorConfig{
@@ -593,7 +670,7 @@ func TestHandleAgentConfigGet_MultilineDescription(t *testing.T) {
 	}
 
 	gov := governor.New(cfg.Governor, cfg.Agents, logger)
-	mgr := agent.NewManager(cfg.Agents, logger, agent.ProjectContext{})
+	mgr := cruxtest.NewRuntime(cfg.Agents, logger, crux.ProjectContext{})
 
 	s.RegisterAPI(&Dependencies{
 		Config:      cfg,
@@ -655,7 +732,8 @@ func TestHandleAgentConfigGet_MultilineDescription(t *testing.T) {
 }
 
 func TestHandleAgentConfigGeneral(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	enabled := true
 	clearOnKick := false
 	rec := doPut(s, "/api/config/agent/scanner/general",
@@ -674,7 +752,8 @@ func TestHandleAgentConfigGeneral_NotFound(t *testing.T) {
 }
 
 func TestHandleAgentConfigModels(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	rec := doPut(s, "/api/config/agent/scanner/models",
 		map[string]interface{}{"backend": "copilot", "model": "gpt-4o"})
 	if rec.Code != http.StatusOK {
@@ -718,8 +797,268 @@ func TestHandleChat(t *testing.T) {
 		t.Errorf("status = %d, want 200", rec.Code)
 	}
 	result := decodeJSON(t, rec)
-	if result["status"] != "stub" {
-		t.Errorf("status = %v, want stub", result["status"])
+	if result["status"] != "responder_unavailable" {
+		t.Errorf("status = %v, want responder_unavailable", result["status"])
+	}
+	if answer, _ := result["answer"].(string); !strings.Contains(answer, "guide agent") {
+		t.Errorf("answer = %q, want guide agent unavailable message", answer)
+	}
+}
+
+func TestHandleChat_LocalIntentsIgnorePunctuation(t *testing.T) {
+	s := newFullServer(t)
+	if _, err := s.deps.BeadStores["scanner"].Create("fix chat", beads.TypeTask, beads.PriorityMedium, "scanner", ""); err != nil {
+		t.Fatalf("create bead: %v", err)
+	}
+
+	rec := doPost(s, "/api/chat", map[string]interface{}{"query": "beads?"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	result := decodeJSON(t, rec)
+	if result["status"] != "ok" {
+		t.Fatalf("status = %v, want ok", result["status"])
+	}
+	answer, _ := result["answer"].(string)
+	if !strings.Contains(answer, "scanner: 1 bead") {
+		t.Fatalf("answer = %q, want scanner bead count", answer)
+	}
+}
+
+func TestHandleChat_LocalStatusAgentsAndPRs(t *testing.T) {
+	s := newFullServer(t)
+	s.statusMu.Lock()
+	s.status = &StatusPayload{
+		Agents: []FrontendAgent{
+			{Name: "guide", State: "running", Doing: "answering questions"},
+			{Name: "brainstorm", State: "idle", Paused: true},
+		},
+		Beads:      FrontendBeads{Workers: 2, Supervisor: 1},
+		Repos:      []FrontendRepo{{Name: "repo", Full: "myorg/repo", OpenPrs: []any{map[string]any{"number": 7}}}},
+		DeepHealth: map[string]any{"status": "ready"},
+	}
+	s.statusMu.Unlock()
+
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{query: "AGENTS!!!", want: "brainstorm: idle (paused)"},
+		{query: "prs?", want: "myorg/repo#7"},
+		{query: "status", want: "Hive status: ready"},
+		{query: "Show recent kick failures", want: "No recent kick failures"},
+		{query: "spek: spec runs", want: "No active spec runs"},
+		{query: "help", want: "Try `beads`"},
+	} {
+		rec := doPost(s, "/api/chat", map[string]interface{}{"query": tc.query})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", tc.query, rec.Code)
+		}
+		result := decodeJSON(t, rec)
+		answer, _ := result["answer"].(string)
+		if !strings.Contains(answer, tc.want) {
+			t.Fatalf("%s: answer = %q, want to contain %q", tc.query, answer, tc.want)
+		}
+	}
+}
+
+func TestHandleChat_BangCommandsStillUseDashboardBot(t *testing.T) {
+	s, bot := chatTestServer(t)
+	rec := doPost(s, "/api/chat", map[string]interface{}{"query": "!help"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	result := decodeJSON(t, rec)
+	if result["accepted"] != true {
+		t.Fatalf("accepted = %v, want true", result["accepted"])
+	}
+	if got := bot.Drain(0); len(got) != 1 || got[0].Text != "!help" || got[0].Role != "user" {
+		t.Fatalf("outbox = %+v, want queued !help user message", got)
+	}
+}
+
+func TestHandleChat_SpekCommandsUseRunDataWithoutProbe(t *testing.T) {
+	// Completed runs come from the process-wide lifecycle timeline; journeys
+	// recorded by earlier tests would otherwise leak into the run listing.
+	resetLifecycleStore()
+	t.Cleanup(resetLifecycleStore)
+	s := newFullServer(t)
+	s.SetSpektacularStatus(FrontendSpektacular{Present: false, Binary: "spektacular"})
+	rec := doPost(s, "/api/chat", map[string]interface{}{"query": "spek: spec runs"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	result := decodeJSON(t, rec)
+	if answer, _ := result["answer"].(string); !strings.Contains(answer, "No active spec runs") {
+		t.Fatalf("answer = %q, want run listing diagnostic when probe is absent", answer)
+	}
+
+	s.SetSpektacularStatus(FrontendSpektacular{Present: true, Binary: "spektacular"})
+	rec = doPost(s, "/api/chat", map[string]interface{}{"query": "spek: spec runs"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("present status = %d, want 200", rec.Code)
+	}
+	result = decodeJSON(t, rec)
+	if answer, _ := result["answer"].(string); !strings.Contains(answer, "No active spec runs") {
+		t.Fatalf("answer = %q, want empty run listing when probe is present", answer)
+	}
+}
+
+func TestHandleChat_CommandHintsReturnConcreteAnswers(t *testing.T) {
+	s := newFullServer(t)
+	if _, err := s.deps.BeadStores["scanner"].Create("urgent release blocker", beads.TypeBug, beads.PriorityHigh, "scanner", ""); err != nil {
+		t.Fatalf("create high priority bead: %v", err)
+	}
+	s.deps.Config.Governor.WorkSource.Type = "linear"
+	s.deps.Config.Governor.WorkSource.Linear.SessionAgent = "scanner"
+	s.deps.Config.Governor.WorkSource.Linear.AssignedOnly = true
+	s.statusMu.Lock()
+	s.status = &StatusPayload{
+		Agents: []FrontendAgent{
+			{Name: "scanner", State: "running", Doing: "scanning", NextKick: "2026-09-25T21:00:00Z"},
+			{Name: "builder", State: "idle", Paused: true, PausedReason: "manual maintenance", LastError: "backend auth failed"},
+		},
+		Repos: []FrontendRepo{{Name: "repo", Full: "myorg/repo", OpenPrs: []any{map[string]any{"number": 7}}}},
+		Runs: []Run{{
+			Key: "myorg/repo#9", Title: "Spec thing", Repo: "myorg/repo", State: "active", Stage: StagePlan, Gen: 3, Assignee: "alice",
+		}},
+		DeepHealth: map[string]any{"status": "ready"},
+	}
+	s.statusMu.Unlock()
+
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		// Agent and PR rows are answered by the v5 deterministic matchers (#14408/#14409);
+		// a paused agent is not "stuck" there.
+		{query: "/agents stuck", want: "No blocked agents right now (2 agents total)"},
+		{query: "agents: scanner status", want: "**scanner** — running"},
+		{query: "Which agent completed last?", want: "No agent has a recorded completed run yet"},
+		{query: "beads: high priority", want: "urgent release blocker"},
+		{query: "prs: waiting on review", want: "**myorg/repo** (1)"},
+		{query: "Summarize open release blockers", want: "Open release blockers"},
+		{query: "governor: next kick", want: "scanner"},
+		{query: "Why is the governor paused?", want: "manual maintenance"},
+		{query: "Show recent kick failures", want: "backend auth failed"},
+		{query: "knowledge: work sources", want: "Linear"},
+		{query: "Search docs for relay setup", want: "Knowledge search is unavailable"},
+		{query: "What changed in v5?", want: "Knowledge search is unavailable"},
+		{query: "/who", want: "Who is online"},
+		{query: "/jam who is online?", want: "contributor agents online"},
+		{query: "Show contributor activity", want: "No contributor activity"},
+		{query: "spek: active campaigns", want: "Active campaigns"},
+		{query: "spek: spec runs", want: "Spec runs (1)"},
+		{query: "Explain inception relay state", want: "Inception relay state"},
+	} {
+		rec := doPost(s, "/api/chat", map[string]interface{}{"query": tc.query})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d body=%s, want 200", tc.query, rec.Code, rec.Body.String())
+		}
+		result := decodeJSON(t, rec)
+		if result["status"] != "ok" {
+			t.Fatalf("%s: status = %v, want ok", tc.query, result["status"])
+		}
+		answer, _ := result["answer"].(string)
+		if !strings.Contains(answer, tc.want) {
+			t.Errorf("%s: answer = %q, want to contain %q", tc.query, answer, tc.want)
+		}
+	}
+}
+
+func TestHandleChat_RoutesFreeTextToConfiguredResponder(t *testing.T) {
+	s, deps := apiServer(t)
+	deps.ChatResponder = func(ctx context.Context, query string, history []any) (string, error) {
+		if query != "what changed?" {
+			t.Fatalf("query = %q, want what changed?", query)
+		}
+		if len(history) != 1 {
+			t.Fatalf("history len = %d, want 1", len(history))
+		}
+		return "Responder answer", nil
+	}
+
+	rec := doPost(s, "/api/chat", map[string]interface{}{
+		"query":   "what changed?",
+		"history": []map[string]string{{"role": "user", "text": "hello"}},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	result := decodeJSON(t, rec)
+	if result["status"] != "ok" || result["answer"] != "Responder answer" {
+		t.Fatalf("result = %#v, want responder answer", result)
+	}
+}
+
+func TestHandleChat_ScrubsConfiguredResponderAnswer(t *testing.T) {
+	s, deps := apiServer(t)
+	ghToken := "ghp_" + strings.Repeat("a", 36)
+	jwtValue := "eyJ" + strings.Repeat("b", 21) + "." + strings.Repeat("c", 21) + "." + strings.Repeat("d", 21)
+	bearerValue := "Bearer " + strings.Repeat("e", 24)
+	rawValues := []string{ghToken, jwtValue, bearerValue}
+	deps.ChatResponder = func(ctx context.Context, query string, history []any) (string, error) {
+		return strings.Join(rawValues, " "), nil
+	}
+
+	rec := doPost(s, "/api/chat", map[string]interface{}{"query": "what changed?"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	result := decodeJSON(t, rec)
+	answer, _ := result["answer"].(string)
+	for _, raw := range rawValues {
+		if strings.Contains(answer, raw) {
+			t.Fatalf("answer kept raw value: %q", answer)
+		}
+	}
+	if !strings.Contains(answer, "[REDACTED]") {
+		t.Fatalf("answer = %q, want redaction marker", answer)
+	}
+}
+
+func TestHandleChat_ScrubsKickFailureAnswer(t *testing.T) {
+	s, _ := apiServer(t)
+	raw := "Bearer " + strings.Repeat("f", 24)
+	s.statusMu.Lock()
+	s.status = &StatusPayload{
+		Agents: []FrontendAgent{{
+			Name:      "scanner",
+			LastError: "push failed with " + raw,
+		}},
+	}
+	s.statusMu.Unlock()
+
+	rec := doPost(s, "/api/chat", map[string]interface{}{"query": "Show recent kick failures"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 body=%s", rec.Code, rec.Body.String())
+	}
+	result := decodeJSON(t, rec)
+	answer, _ := result["answer"].(string)
+	if strings.Contains(answer, raw) {
+		t.Fatalf("answer kept raw value: %q", answer)
+	}
+	if !strings.Contains(answer, "[REDACTED]") {
+		t.Fatalf("answer = %q, want redaction marker", answer)
+	}
+}
+
+func TestHandleChat_ConfiguredResponderErrorIsVisible(t *testing.T) {
+	s, deps := apiServer(t)
+	deps.ChatResponder = func(ctx context.Context, query string, history []any) (string, error) {
+		return "", errors.New("paused")
+	}
+
+	rec := doPost(s, "/api/chat", map[string]interface{}{"query": "what changed?"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	result := decodeJSON(t, rec)
+	if result["status"] != "responder_unavailable" {
+		t.Fatalf("status = %v, want responder_unavailable", result["status"])
+	}
+	if errText, _ := result["error"].(string); !strings.Contains(errText, "paused") {
+		t.Fatalf("error = %q, want paused to be visible", errText)
 	}
 }
 
@@ -806,7 +1145,7 @@ func TestHandleNousMode_Empty(t *testing.T) {
 func TestHandleNousScope(t *testing.T) {
 	s, deps := apiServer(t)
 	deps.Nous = &NousState{}
-	rec := doPut(s, "/api/nous/scope", map[string]interface{}{"scope": "org"})
+	rec := doPut(s, "/api/nous/scope", map[string]interface{}{"scope": "repo"})
 	if rec.Code != http.StatusOK {
 		t.Errorf("status = %d", rec.Code)
 	}
@@ -1106,7 +1445,8 @@ func TestHandlePane_WithLines(t *testing.T) {
 }
 
 func TestHandleAgentConfigCadences(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	body := map[string]int64{"idle": 900, "busy": 300}
 	rec := doPut(s, "/api/config/agent/scanner/cadences", body)
 	if rec.Code != http.StatusOK {
@@ -1123,7 +1463,8 @@ func TestHandleAgentConfigCadences_NotFound(t *testing.T) {
 }
 
 func TestHandleAgentConfigCadences_Pause(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	body := map[string]int64{"idle": 0}
 	rec := doPut(s, "/api/config/agent/scanner/cadences", body)
 	if rec.Code != http.StatusOK {
@@ -1132,7 +1473,8 @@ func TestHandleAgentConfigCadences_Pause(t *testing.T) {
 }
 
 func TestHandleAgentConfigCadences_StructuredTimesRoundTrip(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	body := map[string]any{"idle": map[string]any{
 		"times": []string{"09:00", "17:00"},
 		"days":  []string{"mon", "tue", "wed", "thu", "fri"},
@@ -1151,6 +1493,24 @@ func TestHandleAgentConfigCadences_StructuredTimesRoundTrip(t *testing.T) {
 	idle := cadences["idle"].(map[string]any)
 	if idle["tz"] != "America/New_York" || len(idle["times"].([]any)) != 2 {
 		t.Fatalf("idle cadence = %#v", idle)
+	}
+}
+
+func TestHandleAgentConfigCadences_ContinuousRoundTrip(t *testing.T) {
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
+	rec := doPut(s, "/api/config/agent/scanner/cadences", map[string]any{"surge": "continuous"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	rec = doGet(s, "/api/config/agent/scanner")
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	cadences := got["cadences"].(map[string]any)
+	if cadences["surge"] != "continuous" {
+		t.Fatalf("surge cadence = %#v, want continuous", cadences["surge"])
 	}
 }
 
@@ -1479,5 +1839,67 @@ func TestSanitizeString(t *testing.T) {
 				t.Errorf("sanitizeString(%q) = %q, want %q", tt.input, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestGovernorNotificationsRoundTripEventsAndSlack(t *testing.T) {
+	s, _ := apiServer(t)
+	rec := doPut(s, "/api/governor/notifications", map[string]any{
+		"discordWebhook": "https://discord.com/api/webhooks/one/two",
+		"slackWebhook":   "https://hooks.slack.com/services/T/B/C",
+		"events":         []string{"sweep_completed", "stage_completed"},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	got := doOwnerGet(s, "/api/governor/notifications")
+	if got.Code != http.StatusOK {
+		t.Fatalf("GET status = %d body=%s", got.Code, got.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(got.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["hasDiscord"] != true || payload["hasSlack"] != true {
+		t.Fatalf("webhook flags not round-tripped: %#v", payload)
+	}
+	events := payload["events"].([]any)
+	if len(events) != 2 || events[0] != "sweep_completed" || events[1] != "stage_completed" {
+		t.Fatalf("events = %#v", events)
+	}
+	if len(s.deps.Config.Hooks) != 2 {
+		t.Fatalf("managed notify hooks = %d, want 2", len(s.deps.Config.Hooks))
+	}
+}
+
+func TestGovernorNotificationsRejectsBadURL(t *testing.T) {
+	s, _ := apiServer(t)
+	rec := doPut(s, "/api/governor/notifications", map[string]any{"discordWebhook": "http://discord.invalid/hook"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGovernorNotificationsRejectsNonOwner(t *testing.T) {
+	s, _ := apiServer(t)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/governor/notifications", strings.NewReader(`{"events":["sweep_completed"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Hive-Role", "read-write")
+	s.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+}
+
+func TestChatKnowledgeSearchTerms(t *testing.T) {
+	for _, tc := range []struct{ query, want string }{
+		{"Search docs for relay setup", "relay setup"},
+		{"What changed in v5?", "v5"},
+		{"search docs for", ""},
+	} {
+		if got := chatKnowledgeSearchTerms(tc.query); got != tc.want {
+			t.Errorf("chatKnowledgeSearchTerms(%q) = %q, want %q", tc.query, got, tc.want)
+		}
 	}
 }

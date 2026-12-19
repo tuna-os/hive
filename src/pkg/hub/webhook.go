@@ -39,6 +39,9 @@ type installationEvent struct {
 			Login string `json:"login"`
 		} `json:"account"`
 		AppID int64 `json:"app_id"`
+		// Permissions maps a permission name to the access level the
+		// installation granted ("read", "write" or "admin").
+		Permissions map[string]string `json:"permissions"`
 	} `json:"installation"`
 	Repositories []struct {
 		Name     string `json:"name"`
@@ -73,7 +76,15 @@ func (s *HubServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) 
 	// /data/saas/webhook-secret.key) with the same secret set on the GitHub App.
 	secret := loadWebhookSecret()
 	if secret == "" {
-		s.logger.Warn("webhook rejected: no webhook secret configured (set GITHUB_WEBHOOK_SECRET to enable signed webhooks)")
+		const msg = "webhook rejected: no webhook secret configured (set GITHUB_WEBHOOK_SECRET to enable signed webhooks)"
+		warned := false
+		s.webhookNoSecretOnce.Do(func() {
+			warned = true
+			s.logger.Warn(msg)
+		})
+		if !warned {
+			s.logger.Debug(msg)
+		}
 		http.Error(w, `{"error":"webhooks disabled: no secret configured"}`, http.StatusServiceUnavailable)
 		return
 	}
@@ -87,6 +98,8 @@ func (s *HubServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) 
 	switch event {
 	case "installation", "installation_repositories":
 		s.handleInstallationEvent(body)
+	case "pull_request", "pull_request_review", "pull_request_review_comment", "check_suite", "check_run", "workflow_run", "workflow_job", "status", "issue_comment", "issues", "push":
+		s.relayWebhookToSpoke(event, r.Header, body)
 	default:
 		s.logger.Debug("ignoring webhook event", "event", event)
 	}
@@ -95,12 +108,137 @@ func (s *HubServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) 
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
 
+// spokeWebhookPath is the spoke dashboard's GitHub webhook receiver. It is the
+// same constant the hub's auth-check waves through (spokeWebhookRelayPath in
+// saas_auth.go); keep them one value so a relay can never target a path the
+// hosted Ingress gate turns into a login redirect (#13231).
+const spokeWebhookPath = spokeWebhookRelayPath
+
+// spokeWebhookRelayGuard refuses relay targets whose host is or resolves to a
+// private/internal address. DashboardURL is self-reported by the spoke over
+// the heartbeat, so without this any enrolled spoke could point the hub at a
+// cluster-internal service or the cloud metadata endpoint and have the hub
+// POST to it on every delivery for that spoke's repos. Same guard and same
+// test seam as the hive config proxy (hiveConfigSSRFGuard).
+var spokeWebhookRelayGuard = isPrivateURL
+
+// spokeWebhookRelayClient never follows redirects: a public DashboardURL that
+// answers 30x to an internal host would otherwise re-open the SSRF the guard
+// above closes. The spoke receiver is a fixed path, so a redirect is never
+// legitimate here.
+//
+// Its transport dials only an address spokeWebhookRelayGuard passed, so a
+// DashboardURL whose name rebinds between the guard and the dial is refused
+// instead of reached (#18992).
+var spokeWebhookRelayClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	Transport: pinnedFetchTransport(func(ctx context.Context, rawURL string) bool {
+		return spokeWebhookRelayGuard(ctx, rawURL)
+	}),
+}
+
+// relayWebhookToSpoke forwards a verified PR-shaped delivery, byte for byte
+// and with its original signature, to the hive that manages the repository so
+// the spoke can invalidate its cached PR state (hivecommons/hive#11177). A
+// self-hosted spoke re-verifies X-Hub-Signature-256 with its own copy of the
+// App webhook secret; a hosted spoke never holds that secret, so the hub also
+// signs each relay with the target hive's own relay key
+// (signWebhookRelayHeaders) and the spoke verifies that instead.
+// Best effort and asynchronous: GitHub's delivery must not wait on a spoke.
+func (s *HubServer) relayWebhookToSpoke(event string, header http.Header, body []byte) {
+	var evt struct {
+		Repository struct {
+			Name     string `json:"name"`
+			FullName string `json:"full_name"`
+			Owner    struct {
+				Login string `json:"login"`
+			} `json:"owner"`
+		} `json:"repository"`
+	}
+	if err := json.Unmarshal(body, &evt); err != nil || evt.Repository.FullName == "" {
+		s.logger.Debug("ignoring webhook without repository", "event", event)
+		return
+	}
+	org := evt.Repository.Owner.Login
+	if org == "" {
+		org, _, _ = strings.Cut(evt.Repository.FullName, "/")
+	}
+	repos := []string{evt.Repository.FullName}
+	if evt.Repository.Name != "" {
+		repos = append(repos, evt.Repository.Name)
+	}
+	hives := s.findHivesByOrgRepos(org, repos)
+	if len(hives) == 0 {
+		s.logger.Debug("ignoring webhook for unmanaged repository", "event", event, "repo", evt.Repository.FullName)
+		return
+	}
+	type relayTarget struct{ hiveID, dashboardURL string }
+	targets := make([]relayTarget, 0, len(hives))
+	skipped := 0
+	s.mu.RLock()
+	for _, h := range hives {
+		if h.DashboardURL == "" {
+			skipped++
+			continue
+		}
+		targets = append(targets, relayTarget{h.ID, h.DashboardURL})
+	}
+	s.mu.RUnlock()
+	if skipped > 0 {
+		s.logger.Debug("skipping webhook relay to hives without a dashboard URL", "event", event, "skipped", skipped)
+	}
+	forward := http.Header{}
+	for _, h := range []string{"X-GitHub-Event", "X-GitHub-Delivery", "X-GitHub-Hook-ID", "X-Hub-Signature-256", "Content-Type"} {
+		if v := header.Get(h); v != "" {
+			forward.Set(h, v)
+		}
+	}
+	delivery := header.Get("X-GitHub-Delivery")
+	for _, t := range targets {
+		hiveID, dashboardURL := t.hiveID, t.dashboardURL
+		spokeURL := strings.TrimRight(dashboardURL, "/") + spokeWebhookPath
+		relayKey := webhookRelayKeyForHive(hiveID)
+		s.logger.Info("relaying webhook to spoke", "hive_id", hiveID, "spoke_url", spokeURL, "event", event, "delivery", delivery, "relay_signed", relayKey != "")
+		payload := append([]byte(nil), body...)
+		hdr := forward.Clone()
+		if relayKey != "" {
+			signWebhookRelayHeaders(hdr, relayKey, time.Now(), delivery, payload)
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), webhookPushTimeout)
+			defer cancel()
+			if spokeWebhookRelayGuard(ctx, dashboardURL) {
+				s.logger.Warn("refusing webhook relay: spoke dashboard URL is private or unresolvable", "hive_id", hiveID, "event", event)
+				return
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, spokeURL, bytes.NewReader(payload))
+			if err != nil {
+				s.logger.Warn("failed to build spoke webhook relay request", "hive_id", hiveID, "error", err)
+				return
+			}
+			req.Header = hdr
+			resp, err := spokeWebhookRelayClient.Do(req)
+			if err != nil {
+				s.logger.Warn("spoke webhook relay failed", "hive_id", hiveID, "event", event, "error", err)
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode >= http.StatusBadRequest {
+				s.logger.Warn("spoke rejected webhook relay", "hive_id", hiveID, "event", event, "status", resp.StatusCode)
+			}
+		}()
+	}
+}
+
 func (s *HubServer) handleInstallationEvent(body []byte) {
 	var evt installationEvent
 	if err := json.Unmarshal(body, &evt); err != nil {
 		s.logger.Warn("failed to parse installation event", "error", err)
 		return
 	}
+
+	s.recordInstallationGrant(&evt)
 
 	if evt.Action != "created" && evt.Action != "added" {
 		s.logger.Debug("ignoring installation event", "action", evt.Action)
@@ -166,6 +304,15 @@ func (s *HubServer) handleInstallationEvent(body []byte) {
 }
 
 func (s *HubServer) findHiveByOrgRepos(org string, repos []string) *RegistryEntry {
+	if hives := s.findHivesByOrgRepos(org, repos); len(hives) > 0 {
+		return hives[0]
+	}
+	return nil
+}
+
+// findHivesByOrgRepos returns every hive in org tracking one of repos, in
+// registry order. When repos is empty it falls back to every hive in the org.
+func (s *HubServer) findHivesByOrgRepos(org string, repos []string) []*RegistryEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -174,31 +321,28 @@ func (s *HubServer) findHiveByOrgRepos(org string, repos []string) *RegistryEntr
 		repoSet[strings.ToLower(r)] = true
 	}
 
-	var orgMatch *RegistryEntry
+	var matches, orgMatches []*RegistryEntry
 	for i := range s.registry.Hives {
 		h := &s.registry.Hives[i]
 		if !strings.EqualFold(h.Org, org) {
 			continue
 		}
-		// Exact repo match takes priority
+		orgMatches = append(orgMatches, h)
+		if repoSet[strings.ToLower(h.PrimaryRepo)] {
+			matches = append(matches, h)
+			continue
+		}
 		for _, hiveRepo := range h.Repos {
 			if repoSet[strings.ToLower(hiveRepo)] {
-				return h
+				matches = append(matches, h)
+				break
 			}
 		}
-		if repoSet[strings.ToLower(h.PrimaryRepo)] {
-			return h
-		}
-		// Track org-only match as fallback
-		if orgMatch == nil {
-			orgMatch = h
-		}
 	}
-	// Fall back to org-only match when repos list is empty
-	if len(repos) == 0 && orgMatch != nil {
-		return orgMatch
+	if len(repos) == 0 {
+		return orgMatches
 	}
-	return nil
+	return matches
 }
 
 func (s *HubServer) pushGitHubConfigToSpoke(hive *RegistryEntry, appID, installationID int64) {
@@ -280,6 +424,7 @@ func (s *HubServer) pushGitHubConfigToSpoke(hive *RegistryEntry, appID, installa
 }
 
 const sharedKeyNamespace = "hive-shared"
+
 const sharedKeySecretName = "hive-app-key"
 
 func (s *HubServer) loadAppPrivateKey(hive *RegistryEntry) string {
@@ -349,6 +494,11 @@ func (s *HubServer) loadAppPrivateKey(hive *RegistryEntry) string {
 	return decoded
 }
 
+// spokeAuthTokenLoadTimeout bounds the kubectl secret read on the auth-check
+// request path, so a hung kubectl can never hold a signed-in request until
+// nginx gives up with a 504.
+const spokeAuthTokenLoadTimeout = 5 * time.Second
+
 func (s *HubServer) loadSpokeAuthToken(hive *RegistryEntry) string {
 	ns := "hive-hosted-" + hive.ID
 	clusterID := hive.ClusterID
@@ -361,9 +511,15 @@ func (s *HubServer) loadSpokeAuthToken(hive *RegistryEntry) string {
 		return ""
 	}
 
-	out, err := kubectlForCluster(&cluster, "get", "secret", "hive-secrets", "-n", ns,
+	ctx, cancel := context.WithTimeout(context.Background(), spokeAuthTokenLoadTimeout)
+	defer cancel()
+	out, err := kubectlForClusterContext(ctx, &cluster, "get", "secret", "hive-secrets", "-n", ns,
 		"-o", "jsonpath={.data.dashboard-token}").Output()
-	if err != nil || len(out) == 0 {
+	if err != nil {
+		s.logger.Warn("spoke auth token load failed", "hive", hive.ID, "cluster_id", clusterID, "error", err)
+		return ""
+	}
+	if len(out) == 0 {
 		return ""
 	}
 
@@ -473,4 +629,74 @@ func (s *HubServer) checkPendingWebhookMatch(org, hiveID string) {
 		InstallationID: pw.InstallationID,
 		PrivateKey:     privateKey,
 	})
+}
+
+// installationGrant is what one GitHub App installation has granted, as last
+// reported by a verified installation webhook. Later fleet steps (#22480)
+// compare it with the permissions the App asks for.
+type installationGrant struct {
+	InstallationID int64             `json:"installation_id"`
+	Account        string            `json:"account"`
+	AppID          int64             `json:"app_id"`
+	Permissions    map[string]string `json:"permissions"`
+	Suspended      bool              `json:"suspended,omitempty"`
+	UpdatedAt      time.Time         `json:"updated_at"`
+}
+
+// recordInstallationGrant updates installationGrants from a verified
+// installation event. created, unsuspend and new_permissions_accepted store
+// the installation's current grant; suspend stores it marked suspended;
+// deleted drops it. Other actions (including installation_repositories added/removed) leave
+// the record alone.
+func (s *HubServer) recordInstallationGrant(evt *installationEvent) {
+	id := evt.Installation.ID
+	if id == 0 {
+		return
+	}
+	s.installationGrantsMu.Lock()
+	defer s.installationGrantsMu.Unlock()
+	switch evt.Action {
+	case "created", "unsuspend", "new_permissions_accepted", "suspend":
+		if s.installationGrants == nil {
+			s.installationGrants = make(map[int64]*installationGrant)
+		}
+		perms := make(map[string]string, len(evt.Installation.Permissions))
+		for k, v := range evt.Installation.Permissions {
+			perms[k] = v
+		}
+		s.installationGrants[id] = &installationGrant{
+			InstallationID: id,
+			Account:        evt.Installation.Account.Login,
+			AppID:          evt.Installation.AppID,
+			Permissions:    perms,
+			Suspended:      evt.Action == "suspend",
+			UpdatedAt:      time.Now(),
+		}
+		s.logger.Info("recorded github app installation grant",
+			"action", evt.Action,
+			"installation_id", id,
+			"account", evt.Installation.Account.Login,
+			"app_id", evt.Installation.AppID,
+			"permissions", len(perms),
+		)
+	case "deleted":
+		delete(s.installationGrants, id)
+	}
+}
+
+// installationGrantFor returns a copy of the recorded grant for an
+// installation, or false when none is recorded.
+func (s *HubServer) installationGrantFor(id int64) (installationGrant, bool) {
+	s.installationGrantsMu.Lock()
+	defer s.installationGrantsMu.Unlock()
+	g, ok := s.installationGrants[id]
+	if !ok {
+		return installationGrant{}, false
+	}
+	out := *g
+	out.Permissions = make(map[string]string, len(g.Permissions))
+	for k, v := range g.Permissions {
+		out.Permissions[k] = v
+	}
+	return out, true
 }

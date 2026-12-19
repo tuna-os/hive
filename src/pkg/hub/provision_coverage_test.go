@@ -2,6 +2,7 @@ package hub
 
 import (
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/hivecommons/hive/pkg/config"
@@ -25,7 +26,7 @@ func dynamicCluster() *ClusterConfig {
 		IngressType:  "nginx",
 		IngressClass: "nginx",
 		CertIssuer:   "letsencrypt-prod",
-		Domain:       "hive.kubestellar.io",
+		Domain:       "hive.hivecommons.dev",
 	}
 }
 
@@ -39,6 +40,30 @@ func TestProvisionHiveSuccess(t *testing.T) {
 
 	if err := provisionHive(h, req, dynamicCluster(), nil, slog.Default()); err != nil {
 		t.Fatalf("provisionHive: %v", err)
+	}
+}
+
+func TestProvisionManifestIncludesNodeHealthRBAC(t *testing.T) {
+	for _, want := range []string{
+		"cluster_id: {{.ClusterID}}",
+		"name: HIVE_CLUSTER_ID",
+		"kind: ClusterRole",
+		"name: hive-node-health-reader-{{.Namespace}}",
+		`resources: ["nodes"]`,
+		`apiGroups: ["metrics.k8s.io"]`,
+		"kind: ClusterRoleBinding",
+	} {
+		if !strings.Contains(k8sManifestTemplate, want) {
+			t.Fatalf("k8sManifestTemplate missing %q", want)
+		}
+	}
+	start := strings.Index(k8sManifestTemplate, "# hive-node-health-reader")
+	end := strings.Index(k8sManifestTemplate[start:], "\n---")
+	role := k8sManifestTemplate[start : start+end]
+	for _, forbidden := range []string{`resources: ["nodes/proxy"]`, `resources: ["pods"]`} {
+		if strings.Contains(role, forbidden) {
+			t.Fatalf("tenant node health role contains unsafe grant %q", forbidden)
+		}
 	}
 }
 

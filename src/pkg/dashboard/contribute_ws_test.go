@@ -25,7 +25,17 @@ func setupWSTest(t *testing.T) (*Server, *httptest.Server) {
 	t.Cleanup(func() { taskLedgerPersistenceEnabled = oldLedgerPersistence })
 
 	s := NewServer(0, slog.Default())
+	// Registered after the redirect so it runs first: a status publish starts a
+	// background review-question sweep that reads the redirected globals.
+	t.Cleanup(s.reviewQuestionAuto.wg.Wait)
 	s.registerContributeRoutes()
+	// Registered BEFORE the Close cleanup (cleanups run LIFO) so the order at
+	// teardown is: hub Close, then wait for every HandleWS to unwind, and only
+	// then the earlier cleanups — restored globals and TempDir removal. A
+	// hijacked handler's deferred task-run/decision writes otherwise race
+	// both ("TempDir RemoveAll cleanup: directory not empty").
+	t.Cleanup(func() { s.contributeHub.handlers.Wait() })
+	t.Cleanup(s.contributeHub.Close)
 	ts := httptest.NewServer(s.mux)
 	return s, ts
 }
@@ -109,6 +119,9 @@ func TestWSAuthValid(t *testing.T) {
 	}
 	if authOk.ContributorID == "" {
 		t.Fatal("missing contributor_id")
+	}
+	if authOk.ConnectionID == "" {
+		t.Fatal("missing connection_id for relay/hub close-log correlation")
 	}
 	if authOk.TrustTier != "newcomer" {
 		t.Fatalf("expected newcomer, got %s", authOk.TrustTier)

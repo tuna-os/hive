@@ -27,7 +27,7 @@ func TestHivePRObservationsExcludesHumanAuthors(t *testing.T) {
 		{Repo: "hive", Number: 5, Author: "renovate[bot]", HeadSHA: "eee"},
 	}}}
 
-	obs := hivePRObservations(cfg, actionable)
+	obs := hivePRObservations(cfg, actionable, nil)
 
 	if len(obs) != 2 {
 		t.Fatalf("got %d observations, want 2 (agent + non-dependency bot only): %+v", len(obs), obs)
@@ -54,7 +54,7 @@ func TestHivePRObservationsQualifiesRepos(t *testing.T) {
 		{Repo: "otherorg/console", Number: 2, Author: "hive-bee"},
 	}}}
 
-	obs := hivePRObservations(cfg, actionable)
+	obs := hivePRObservations(cfg, actionable, nil)
 
 	if len(obs) != 2 {
 		t.Fatalf("got %d observations, want 2", len(obs))
@@ -80,7 +80,7 @@ func TestHivePRObservationsRedRequiresFailingCheck(t *testing.T) {
 		{Repo: "hive", Number: 3, Author: "hive-bee", HeadSHA: "ccc", CIStatus: "success"},
 	}}}
 
-	obs := hivePRObservations(cfg, actionable)
+	obs := hivePRObservations(cfg, actionable, nil)
 
 	if len(obs) != 3 {
 		t.Fatalf("got %d observations, want 3", len(obs))
@@ -96,83 +96,96 @@ func TestHivePRObservationsRedRequiresFailingCheck(t *testing.T) {
 	}
 }
 
-// A required check failing on every conclusive PR, including an unrelated
-// human-authored control, is repo-wide evidence. It must hold the agent PR as
-// pending instead of consuming its fix budget or escalating needs-human.
-func TestHivePRObservationsHoldsRepoWideFailures(t *testing.T) {
+// A matching failure on an unrelated human PR proves the check is broken
+// repository-wide, so the agent PR must not consume its fix-loop budget.
+func TestHivePRObservationsHoldsFailureWithIndependentControl(t *testing.T) {
 	cfg := observationsTestConfig()
 	actionable := &github.ActionableResult{PRs: github.PRResult{Items: []github.PullRequest{
-		{Repo: "hive", Number: 1, Author: "hive-bee", HeadSHA: "agent",
-			CIStatus: "failure", FailingChecks: []string{"Plain E2E stable"}},
-		{Repo: "hive", Number: 2, Author: "human-dev", HeadSHA: "control",
-			CIStatus: "failure", FailingChecks: []string{"Plain E2E stable"}},
+		{Repo: "hive", Number: 1, Author: "hive-bee", AuthorNonHuman: true,
+			CIStatus: "failure", FailingChecks: []string{"test"}},
+		{Repo: "hive", Number: 2, Author: "human-dev",
+			CIStatus: "failure", FailingChecks: []string{"test"}},
 	}}}
 
-	obs := hivePRObservations(cfg, actionable)
-	if len(obs) != 1 {
-		t.Fatalf("got %d observations, want the one agent PR", len(obs))
-	}
-	if obs[0].Red || !obs[0].Pending {
-		t.Fatalf("repo-wide failure projected as PR-specific red: %+v", obs[0])
+	obs := hivePRObservations(cfg, actionable, nil)
+
+	if len(obs) != 1 || !obs[0].Shared {
+		t.Fatalf("agent observation = %+v, want one shared failure", obs)
 	}
 }
 
-func TestHivePRObservationsKeepsFailuresThatAreNotRepoWide(t *testing.T) {
+// Held PRs remain open CI evidence even though the hold gate excludes them
+// from escalation candidates.
+func TestHivePRObservationsUsesHeldIndependentControl(t *testing.T) {
 	cfg := observationsTestConfig()
-	tests := []struct {
-		name string
-		prs  []github.PullRequest
-	}{
-		{
-			name: "a green control disproves a repo-wide outage",
-			prs: []github.PullRequest{
-				{Repo: "hive", Number: 1, Author: "hive-bee", CIStatus: "failure", FailingChecks: []string{"test"}},
-				{Repo: "hive", Number: 2, Author: "human-dev", CIStatus: "success"},
-			},
-		},
-		{
-			name: "agent PRs alone are not an independent control",
-			prs: []github.PullRequest{
-				{Repo: "hive", Number: 1, Author: "hive-bee", CIStatus: "failure", FailingChecks: []string{"test"}},
-				{Repo: "hive", Number: 2, Author: "copilot-swe-agent[bot]", CIStatus: "failure", FailingChecks: []string{"test"}},
-			},
-		},
-		{
-			name: "dependency bot is not an independent human control",
-			prs: []github.PullRequest{
-				{Repo: "hive", Number: 1, Author: "hive-bee", CIStatus: "failure", FailingChecks: []string{"test"}},
-				{Repo: "hive", Number: 2, Author: "renovate[bot]", CIStatus: "failure", FailingChecks: []string{"test"}},
-			},
-		},
-		{
-			name: "missing author is not an independent human control",
-			prs: []github.PullRequest{
-				{Repo: "hive", Number: 1, Author: "hive-bee", CIStatus: "failure", FailingChecks: []string{"test"}},
-				{Repo: "hive", Number: 2, CIStatus: "failure", FailingChecks: []string{"test"}},
-			},
-		},
-		{
-			name: "a PR-specific failure remains after shared checks are removed",
-			prs: []github.PullRequest{
-				{Repo: "hive", Number: 1, Author: "hive-bee", CIStatus: "failure", FailingChecks: []string{"infra", "unit"}},
-				{Repo: "hive", Number: 2, Author: "human-dev", CIStatus: "failure", FailingChecks: []string{"infra"}},
-			},
-		},
+	actionable := &github.ActionableResult{PRs: github.PRResult{
+		Items: []github.PullRequest{{
+			Repo: "hive", Number: 1, Author: "hive-bee", AuthorNonHuman: true,
+			CIStatus: "failure", FailingChecks: []string{"test"},
+		}},
+		Held: []github.PullRequest{{
+			Repo: "hive", Number: 2, Author: "human-dev",
+			CIStatus: "failure", FailingChecks: []string{"test"},
+		}},
+	}}
+
+	obs := hivePRObservations(cfg, actionable, nil)
+
+	if len(obs) != 1 || !obs[0].Shared {
+		t.Fatalf("agent observation = %+v, want held PR to confirm shared failure", obs)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			obs := hivePRObservations(cfg, &github.ActionableResult{PRs: github.PRResult{Items: tt.prs}})
-			if len(obs) == 0 || !obs[0].Red {
-				t.Fatalf("PR-specific failure was suppressed: %+v", obs)
-			}
-		})
+}
+
+// Neither another Hive PR nor a human-authored contributor-relay PR is
+// independent evidence of a repository-wide outage: both can carry the same
+// generated defect.
+func TestHivePRObservationsKeepsFailureWithoutIndependentControl(t *testing.T) {
+	cfg := observationsTestConfig()
+	actionable := &github.ActionableResult{PRs: github.PRResult{Items: []github.PullRequest{
+		{Repo: "hive", Number: 1, Author: "hive-bee", AuthorNonHuman: true,
+			CIStatus: "failure", FailingChecks: []string{"test"}},
+		{Repo: "hive", Number: 2, Author: "copilot-swe-agent[bot]", AuthorNonHuman: true,
+			CIStatus: "failure", FailingChecks: []string{"test"}},
+		{Repo: "hive", Number: 3, Author: "relay-user", HiveAttributed: true,
+			CIStatus: "failure", FailingChecks: []string{"test"}},
+	}}}
+
+	obs := hivePRObservations(cfg, actionable, nil)
+
+	if len(obs) != 2 || obs[0].Shared || obs[1].Shared {
+		t.Fatalf("agent observations = %+v, want two PR-local failures", obs)
+	}
+}
+
+// Pending must be threaded through so a CI-in-flight window is a no-op
+// observation for the escalation ledger (#5617, gap G2) — neither red (no
+// attempt counted) nor green (no history/staleness wiped).
+func TestHivePRObservationsMarksPendingWindows(t *testing.T) {
+	cfg := observationsTestConfig()
+	actionable := &github.ActionableResult{PRs: github.PRResult{Items: []github.PullRequest{
+		{Repo: "hive", Number: 1, Author: "hive-bee", HeadSHA: "aaa", CIStatus: "pending"},
+		{Repo: "hive", Number: 2, Author: "hive-bee", HeadSHA: "bbb", CIStatus: "success"},
+		{Repo: "hive", Number: 3, Author: "hive-bee", HeadSHA: "ccc",
+			CIStatus: "failure", FailingChecks: []string{"build"}},
+	}}}
+
+	obs := hivePRObservations(cfg, actionable, nil)
+
+	if len(obs) != 3 {
+		t.Fatalf("got %d observations, want 3", len(obs))
+	}
+	if !obs[0].Pending || obs[0].Red {
+		t.Errorf("CI-pending PR must project as Pending, not Red: %+v", obs[0])
+	}
+	if obs[1].Pending || obs[2].Pending {
+		t.Error("settled (green/red) PRs must not project as Pending")
 	}
 }
 
 // A nil enumeration yields nil — the eval cycle calls this before the first
 // successful GitHub pass.
 func TestHivePRObservationsNilActionable(t *testing.T) {
-	if obs := hivePRObservations(observationsTestConfig(), nil); obs != nil {
+	if obs := hivePRObservations(observationsTestConfig(), nil, nil); obs != nil {
 		t.Errorf("hivePRObservations(nil) = %v, want nil", obs)
 	}
 }

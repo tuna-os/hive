@@ -13,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hivecommons/crux/upstreamproxy"
+	"github.com/hivecommons/hive/pkg/netguard"
 )
 
 const (
@@ -49,6 +52,18 @@ type GitSource struct {
 	logger   *slog.Logger
 	mu       sync.RWMutex
 	ready    bool
+	// stopSync cancels the context the sync loop runs on; nil until bound.
+	stopSync context.CancelFunc
+	// syncDone is closed when the bound sync loop goroutine returns.
+	syncDone chan struct{}
+
+	// syncFailingSince is when the current run of consecutive sync failures
+	// began; zero while the last sync succeeded. Guarded by mu.
+	syncFailingSince time.Time
+
+	// unshallowFailedAt is when the last history fetch failed (zero after
+	// a success); see ensureHistory.
+	unshallowFailedAt time.Time
 }
 
 // NewGitSource creates a git source. Call Init() to clone the repo and start
@@ -87,16 +102,21 @@ func (g *GitSource) Init(ctx context.Context) error {
 	if err := g.ensureCloned(ctx); err != nil {
 		return fmt.Errorf("git source %s: clone failed: %w", g.config.Name, err)
 	}
+	g.ensureHistory(ctx)
 
 	if _, err := os.Stat(g.indexDir); err != nil {
 		return fmt.Errorf("git source %s: subpath %q not found after clone: %w",
 			g.config.Name, g.config.Subpath, err)
 	}
 
-	store, err := NewFileStore(g.indexDir, g.config.Name, g.logger)
+	// Freshness comes from each file's last commit, not its mtime (which
+	// is the clone or pull time).
+	commitTimes := newGitCommitTimes(g.cloneDir, g.config.Subpath)
+	store, err := newFileStore(g.indexDir, g.config.Name, g.logger, commitTimes.snapshot)
 	if err != nil {
 		return fmt.Errorf("git source %s: index failed: %w", g.config.Name, err)
 	}
+	g.injectRepoConventions(store)
 
 	g.mu.Lock()
 	g.store = store
@@ -132,6 +152,83 @@ func (g *GitSource) Config() GitSourceConfig {
 	return g.config
 }
 
+// withConfig returns a copy of g that shares its clone, index, store and sync
+// loop but reports cfg, so a metadata edit never mutates a source other
+// goroutines are reading. Only name/layer edits may use it: the clone is not
+// touched. The copy inherits stopSync so stopping it stops the shared loop.
+func (g *GitSource) withConfig(cfg GitSourceConfig) *GitSource {
+	g.mu.RLock()
+	store, ready, stopSync, syncDone := g.store, g.ready, g.stopSync, g.syncDone
+	g.mu.RUnlock()
+	if store != nil {
+		store.SetName(cfg.Name)
+	}
+	return &GitSource{
+		config:   cfg,
+		cloneDir: g.cloneDir,
+		indexDir: g.indexDir,
+		store:    store,
+		logger:   g.logger,
+		ready:    ready,
+		stopSync: stopSync,
+		syncDone: syncDone,
+	}
+}
+
+// bindSyncContext derives the context the sync loop should run on from ctx
+// and remembers its cancel func, so the loop can be stopped when the source is
+// disconnected or replaced instead of running for the server's lifetime. The
+// returned done channel must be closed by the caller when the loop goroutine
+// exits; StopSyncLoop waits on it.
+func (g *GitSource) bindSyncContext(ctx context.Context) (context.Context, chan<- struct{}) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopSync != nil {
+		g.stopSync()
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	g.stopSync = cancel
+	g.syncDone = done
+	return loopCtx, done
+}
+
+// StopSyncLoop cancels the sync loop bound via bindSyncContext and waits for
+// it to return, so a disconnected or replaced source has stopped pulling its
+// remote by the time this returns: a same-identity branch edit can then rename
+// the old clone aside without a `git pull` still writing into it. Safe to
+// call when no loop was bound.
+func (g *GitSource) StopSyncLoop() {
+	g.mu.Lock()
+	stop, done := g.stopSync, g.syncDone
+	g.stopSync, g.syncDone = nil, nil
+	g.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// relocate re-points g at cloneDir. It is used to clone into a staging
+// directory and, once indexed, to follow the rename into the final slug path.
+// Callers must not have published g or started its sync loop yet.
+func (g *GitSource) relocate(cloneDir string) {
+	indexDir := cloneDir
+	if g.config.Subpath != "" {
+		indexDir = filepath.Join(cloneDir, g.config.Subpath)
+	}
+	g.mu.Lock()
+	g.cloneDir = cloneDir
+	g.indexDir = indexDir
+	store := g.store
+	g.mu.Unlock()
+	if store != nil {
+		store.Relocate(indexDir)
+	}
+}
+
 // CloneDir returns the local filesystem path where the repo is cloned.
 func (g *GitSource) CloneDir() string {
 	return g.cloneDir
@@ -143,9 +240,10 @@ func (g *GitSource) Sync(ctx context.Context) error {
 		return fmt.Errorf("clone dir %s is not a git repo", g.cloneDir)
 	}
 
-	if err := gitSourcePull(ctx, g.cloneDir); err != nil {
+	if err := gitSourcePull(ctx, g.cloneDir, g.config.URL); err != nil {
 		return fmt.Errorf("git source %s: pull failed: %w", g.config.Name, err)
 	}
+	g.ensureHistory(ctx)
 
 	g.mu.RLock()
 	store := g.store
@@ -153,8 +251,54 @@ func (g *GitSource) Sync(ctx context.Context) error {
 
 	if store != nil {
 		store.Reindex()
+		g.injectRepoConventions(store)
 	}
 	return nil
+}
+
+func (g *GitSource) injectRepoConventions(store *FileStore) {
+	if store == nil {
+		return
+	}
+	repo := repoNameFromGitSource(g.config)
+	if repo == "" {
+		return
+	}
+	store.InjectDerivedRepoConventions(repo, derivedConventionsBody(g.cloneDir))
+}
+
+func repoNameFromGitSource(cfg GitSourceConfig) string {
+	if cfg.Name != "" && strings.Count(cfg.Name, "/") == 1 {
+		return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cfg.Name), ".git"))
+	}
+	u, err := url.Parse(cfg.URL)
+	if err != nil {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(strings.TrimSuffix(u.Path, ".git"), "/"), "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	return strings.ToLower(parts[len(parts)-2] + "/" + parts[len(parts)-1])
+}
+
+func derivedConventionsBody(repoDir string) string {
+	var b strings.Builder
+	for _, name := range []string{"AGENTS.md", ".github/CODEOWNERS", "CODEOWNERS"} {
+		data, err := os.ReadFile(filepath.Join(repoDir, name))
+		if err != nil {
+			continue
+		}
+		text := strings.TrimSpace(string(data))
+		if text == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		fmt.Fprintf(&b, "## %s\n\n%s", name, text)
+	}
+	return b.String()
 }
 
 // StartSyncLoop runs periodic git pull + reindex until ctx is cancelled.
@@ -167,7 +311,9 @@ func (g *GitSource) StartSyncLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := g.Sync(ctx); err != nil {
+			err := g.Sync(ctx)
+			g.recordSyncResult(err)
+			if err != nil {
 				g.logger.Warn("git source sync failed",
 					"name", g.config.Name,
 					"error", err,
@@ -186,7 +332,7 @@ func (g *GitSource) ensureCloned(ctx context.Context) error {
 			"name", g.config.Name,
 			"dir", g.cloneDir,
 		)
-		return gitSourcePull(ctx, g.cloneDir)
+		return gitSourcePull(ctx, g.cloneDir, g.config.URL)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(g.cloneDir), 0o755); err != nil {
@@ -204,7 +350,11 @@ func (g *GitSource) ensureCloned(ctx context.Context) error {
 
 	args = append(args, "--", g.config.URL, g.cloneDir)
 
-	cmd := exec.CommandContext(cloneCtx, "git", gitCmdArgs(args...)...)
+	pin, err := gitSourcePinArgs(cloneCtx, g.config.URL)
+	if err != nil {
+		return fmt.Errorf("git clone: %w", err)
+	}
+	cmd := exec.CommandContext(cloneCtx, "git", gitCmdArgs(append(pin, args...)...)...)
 	cmd.Env = gitSourceEnv()
 
 	output, err := cmd.CombinedOutput()
@@ -225,6 +375,47 @@ func (g *GitSource) ensureCloned(ctx context.Context) error {
 		"dir", g.cloneDir,
 	)
 	return nil
+}
+
+// gitSourceLsRemote runs `git ls-remote --symref <url> HEAD`; a var so tests
+// can fake the remote.
+var gitSourceLsRemote = func(ctx context.Context, url string) ([]byte, error) {
+	lsCtx, cancel := context.WithTimeout(ctx, gitSourceLookupTimeout*2)
+	defer cancel()
+	pin, err := gitSourcePinArgs(lsCtx, url)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(lsCtx, "git", gitCmdArgs(append(pin, "ls-remote", "--symref", "--", url, "HEAD")...)...)
+	cmd.Env = gitSourceEnv()
+	return cmd.CombinedOutput()
+}
+
+// parseGitSymrefHead extracts <name> from the `ref: refs/heads/<name>\tHEAD`
+// line of `git ls-remote --symref` output.
+func parseGitSymrefHead(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		ref, rest, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		if !ok || strings.TrimSpace(rest) != "HEAD" || !strings.HasPrefix(ref, "ref: refs/heads/") {
+			continue
+		}
+		return strings.TrimPrefix(ref, "ref: refs/heads/")
+	}
+	return ""
+}
+
+// ResolveGitSourceDefaultBranch returns the remote's default branch. It falls
+// back to "main" only when the remote answers without a HEAD symref; a failing
+// ls-remote (unreachable, auth, not found) is returned to the caller.
+func ResolveGitSourceDefaultBranch(ctx context.Context, url string) (string, error) {
+	out, err := gitSourceLsRemote(ctx, url)
+	if err != nil {
+		return "", fmt.Errorf("git ls-remote: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	if branch := parseGitSymrefHead(string(out)); branch != "" {
+		return branch, nil
+	}
+	return "main", nil
 }
 
 // setupSparseCheckout configures sparse-checkout so only the subpath is
@@ -448,7 +639,7 @@ func parseGitSourceIPv4Literal(host string) (net.IP, bool) {
 		return nil, false
 	}
 
-	return net.IPv4(byte(value>>24), byte(value>>16), byte(value>>8), byte(value)), true
+	return net.IPv4(byte(value>>24), byte(value>>16), byte(value>>8), byte(value)), true // #nosec G115 -- value <= 0xffffffff is checked above; each shift-and-truncate extracts one octet by design
 }
 
 func gitURLContainsTransportHelperSeparator(raw string) bool {
@@ -500,15 +691,118 @@ func gitCmdArgs(args ...string) []string {
 	return append(append([]string{}, gitNoRedirectArgs...), args...)
 }
 
+const (
+	// gitHTTPSPort and gitHTTPPort are the ports git dials for a remote URL
+	// that names none.
+	gitHTTPSPort = "443"
+	gitHTTPPort  = "80"
+
+	// gitCurlResolveConfig is the git config key (git 2.37+) that hands
+	// libcurl a CURLOPT_RESOLVE entry, so curl connects to the listed
+	// addresses for host:port instead of looking the name up itself.
+	gitCurlResolveConfig = "http.curloptResolve"
+)
+
+// gitSourceOptInRefusedReasons are the address classes refused even when the
+// operator set HIVE_ALLOW_PRIVATE_GIT_SOURCE. The opt-in exists for an
+// internal Git server on a private, loopback or carrier-grade NAT address; no
+// Git server lives on link-local (cloud instance metadata), multicast or an
+// unspecified address, so those stay refused.
+var gitSourceOptInRefusedReasons = map[string]bool{
+	netguard.ReasonLinkLocal:   true,
+	netguard.ReasonMulticast:   true,
+	netguard.ReasonUnspecified: true,
+	netguard.ReasonThisNetwork: true,
+	netguard.ReasonBroadcast:   true,
+}
+
+// gitSourceRefuse is the dial-time check for a resolved "ip:port" target.
+// By default every class netguard names is refused; with the operator opt-in
+// only gitSourceOptInRefusedReasons are.
+func gitSourceRefuse(_ context.Context, target string) bool {
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		return true
+	}
+	addr, ok := netguard.ParseHostLiteral(host)
+	if !ok {
+		return true
+	}
+	reason := netguard.DenyReason(addr)
+	if allowPrivateGitSource() {
+		return gitSourceOptInRefusedReasons[reason]
+	}
+	return reason != ""
+}
+
+// gitSourcePinArgs closes the rebinding window between validating a git
+// source URL and git connecting to it (#19221, part of #18986).
+// ValidateGitSourceURLContext resolves the host, and git (libcurl) used to
+// resolve it again on every clone, ls-remote and pull, so a name whose
+// answer changed between the two lookups was checked as public and fetched
+// as private. This resolves the host once through gitSourceResolver, refuses
+// the fetch when any answer is barred or the lookup fails or comes back empty
+// (fail closed), and returns the leading `-c http.curloptResolve=...` override
+// that makes curl connect only to the addresses it checked. Redirects are
+// already refused by gitNoRedirectArgs, so the pinned host is the only host
+// the command talks to.
+//
+// An IP-literal host needs no pin (curl does not resolve it); it is still
+// classified here. Behind an upstream forward proxy (gitSourceEnv) curl
+// connects to the proxy and the proxy resolves the target, the same documented
+// limit as netguard.PinnedDialer.Transport.
+func gitSourcePinArgs(ctx context.Context, rawURL string) ([]string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Hostname() == "" {
+		return nil, fmt.Errorf("%w: git URL host is required", netguard.ErrRefused)
+	}
+	host := strings.ToLower(parsed.Hostname())
+	port := parsed.Port()
+	if port == "" {
+		port = gitHTTPSPort
+		if strings.EqualFold(parsed.Scheme, "http") {
+			port = gitHTTPPort
+		}
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, gitSourceLookupTimeout)
+	defer cancel()
+	targets, err := netguard.PinnedDialer{
+		Resolve: func(ctx context.Context, h string) ([]string, error) { return gitSourceResolver(ctx, h) },
+		Refuse:  gitSourceRefuse,
+	}.Targets(lookupCtx, net.JoinHostPort(host, port))
+	if err != nil {
+		return nil, err
+	}
+	if _, literal := netguard.ParseHostLiteral(host); literal {
+		return nil, nil
+	}
+	addrs := make([]string, 0, len(targets))
+	for _, t := range targets {
+		ip, _, err := net.SplitHostPort(t)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", netguard.ErrRefused, err)
+		}
+		if strings.Contains(ip, ":") {
+			ip = "[" + ip + "]"
+		}
+		addrs = append(addrs, ip)
+	}
+	return []string{"-c", gitCurlResolveConfig + "=" + host + ":" + port + ":" + strings.Join(addrs, ",")}, nil
+}
+
 func gitSourceEnv() []string {
 	allowedProtocols := gitAllowedProtocols
 	if allowPrivateGitSource() {
 		allowedProtocols += ":http"
 	}
-	return append(os.Environ(),
+	env := append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_ALLOW_PROTOCOL="+allowedProtocols,
 	)
+	// Chain knowledge-source clones through the configured upstream forward
+	// proxy for the hosts it names (enterprise GitHub behind a corporate
+	// proxy); nil selector appends nothing.
+	return append(env, upstreamproxy.Default().GitEnv()...)
 }
 
 // gitSourceSlug creates a filesystem-safe directory name from a git URL + subpath.

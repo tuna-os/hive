@@ -2,29 +2,15 @@ package hub
 
 import (
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/inferencehealth"
 )
-
-// Hive-health verdict: does this spoke have RECENT OUTPUT back to its work
-// source, banded by ACMM level? Computed on read in handleMyHives from signals
-// already on the registry entry — no new spoke work. The spine (operator's
-// definition): a hive is HEALTHY when it has recent output for the level it is
-// AT. Absence of output a level does not produce is NEVER a fault:
-//
-//	L1 Inception : no output at all      → preconditions only, never red for "no output"
-//	L2 Advisory  : advisory digest       → healthy when advisory is fresh
-//	L3–L5        : issues/PRs CREATED     → healthy when a create is recent; "not merged" is NOT a problem
-//	L6           : creates AND merges     → healthy when a merge is recent (created-but-unmerged + queued = red)
-//
-// Recent output is only POSSIBLE when three preconditions hold — GitHub App
-// green, ≥1 agent logged in, ≥1 agent running at cadence — so when output is
-// absent those three explain WHY. A hive with an empty work queue can't produce
-// and must not be faulted for it (the queue-gate). A hive we cannot see (old
-// spoke / silent) is UNKNOWN, never green.
 
 const (
 	HealthStateGreen   = "green"
@@ -76,6 +62,58 @@ type HealthVerdict struct {
 	// signature is allowed to re-explain. Precondition reds (App, budget,
 	// login) never set it, which is what makes them win by construction.
 	staleOutput bool
+	causeAt     string
+}
+
+type hostedPodIncidentView struct {
+	Reason        string    `json:"reason"`
+	Node          string    `json:"node,omitempty"`
+	Since         time.Time `json:"since"`
+	CSICorrelated bool      `json:"csiCorrelated,omitempty"`
+}
+
+// redactHostedPodIncident drops raw Kubernetes text, node names and
+// cross-hive correlation, which are infrastructure detail only hub admins see.
+func redactHostedPodIncident(incident hostedPodIncident, isAdmin bool) hostedPodIncident {
+	if isAdmin {
+		return incident
+	}
+	return hostedPodIncident{ClusterID: incident.ClusterID, Namespace: incident.Namespace, Since: incident.Since}
+}
+
+func hostedPodView(incident hostedPodIncident, isAdmin bool) *hostedPodIncidentView {
+	incident = redactHostedPodIncident(incident, isAdmin)
+	return &hostedPodIncidentView{
+		Reason:        incident.Reason,
+		Node:          incident.Node,
+		Since:         incident.Since,
+		CSICorrelated: incident.CSICorrelated,
+	}
+}
+
+func hostedPodIncidentReason(incident hostedPodIncident) string {
+	reason := "No ready hosted pods"
+	if incident.Reason != "" {
+		reason += ": " + incident.Reason
+	}
+	if incident.Node != "" {
+		reason += " (node " + incident.Node + ")"
+	}
+	if incident.CSICorrelated {
+		reason += " — FailedMount also affects other hives on this node"
+	}
+	return reason
+}
+
+func hostedPodVerdict(incident hostedPodIncident, isAdmin bool, queuedWork, level int) *HealthVerdict {
+	incident = redactHostedPodIncident(incident, isAdmin)
+	return &HealthVerdict{
+		State:       HealthStateRed,
+		Reason:      hostedPodIncidentReason(incident),
+		OutputKind:  outputKindForLevel(level),
+		QueuedWork:  queuedWork,
+		Remediation: &Remediation{Action: "Inspect the hosted pod and node events", Surface: "Kubernetes"},
+	}
 }
 
 // hiveHealthFor computes the verdict for one registry entry. rollup is the
@@ -89,6 +127,7 @@ type HealthVerdict struct {
 func hiveHealthFor(e RegistryEntry, rollup agentFleetRollup, app GitHubAppHealth, queuedWork int, now time.Time) HealthVerdict {
 	v := hiveHealthBase(e, rollup, app, queuedWork, now)
 	v = applyDetectorStates(v, e)
+	v = applyPRGate(v, e)
 	attachRemediation(&v, e)
 	return v
 }
@@ -96,10 +135,32 @@ func hiveHealthFor(e RegistryEntry, rollup agentFleetRollup, app GitHubAppHealth
 func hiveHealthBase(e RegistryEntry, rollup agentFleetRollup, app GitHubAppHealth, queuedWork int, now time.Time) HealthVerdict {
 	v := HealthVerdict{QueuedWork: queuedWork}
 
+	// Forge egress is broken, not the pod: the github_auth failure it causes
+	// must not read as a hive fault. StatsStale is deliberately NOT cleared
+	// here — cached stats are still cached, and the stale gate below never
+	// asserts health from them; the gate only names the forge as the cause.
+	//
+	// An unassigned, repo-less pool placeholder also has nothing to do on a
+	// forge yet, so an absent or uncovered forge App credential is by design
+	// and must not fail the slot. Once assigned or given repos, the App check
+	// applies again.
+	if e.ForgeUnreachable || isAvailablePlaceholderWithoutRepos(e) {
+		app = GitHubAppHealth{Bucket: ghAppBucketUnknown}
+	}
+
 	// --- Unknown gates first: never claim health for a hive we can't see. ---
 	if !e.Online {
 		v.State = HealthStateUnknown
 		v.Reason = "not reporting (offline)"
+		v.OutputKind = outputKindForLevel(e.ACMMLevel)
+		return v
+	}
+	if e.StatsStale {
+		v.State = HealthStateUnknown
+		v.Reason = "heartbeat stats stale"
+		if e.ForgeUnreachable {
+			v.Reason = "heartbeat stats stale (forge unreachable)"
+		}
 		v.OutputKind = outputKindForLevel(e.ACMMLevel)
 		return v
 	}
@@ -181,6 +242,17 @@ func hiveHealthBase(e RegistryEntry, rollup agentFleetRollup, app GitHubAppHealt
 			v.Reason = "budget exhausted — agents halted"
 			return v
 		}
+		// The spoke asked the provider and was refused (#18732): a revoked
+		// Claude grant whose credential FILE still reads valid. Named ahead of
+		// the generic login-stuck leg because the remedy is exactly one thing
+		// (sign in again) and no restart, automatic or manual, can fix it —
+		// and because the spoke holds its restart budget until that sign-in.
+		if rollup.LoginRevoked > 0 {
+			v.State = HealthStateRed
+			v.cause = causeLoginRevoked
+			v.Reason = fmt.Sprintf("Claude login revoked: sign in again — %d agent(s) at the login prompt", rollup.LoginRevoked)
+			return v
+		}
 		if rollup.Problems > 0 {
 			v.State = HealthStateRed
 			switch {
@@ -258,6 +330,34 @@ func hiveHealthBase(e RegistryEntry, rollup agentFleetRollup, app GitHubAppHealt
 		return v
 	}
 
+	// Run waiting on human is an overlay on the banded verdict, not a gate in
+	// front of it (#9180): it demotes green/unknown/amber to amber, but a red
+	// the band computes (advisory posting failing, advisory stale, stale
+	// create/merge output) stays the headline so the WHY chip names the real
+	// fault instead of pointing at Runs.
+	v = hiveHealthBanded(e, v, queuedWork, now)
+	if stalled, since := stalledRunWaitingOnHuman(e.Runs, runsObservedAt(e, now)); stalled && v.State != HealthStateRed {
+		v.State = HealthStateAmber
+		v.cause = causeRunWaitingOnHuman
+		v.causeAt = since
+		v.staleOutput = false
+		v.Reason = "run waiting on human since " + since
+	}
+	return v
+}
+
+// hiveHealthBanded is the ACMM-banded output-freshness verdict: run-stage
+// output, then the per-level stream (advisory / writes / merges).
+func hiveHealthBanded(e RegistryEntry, v HealthVerdict, queuedWork int, now time.Time) HealthVerdict {
+	advisoryPostFailing := e.ACMMLevel == acmmAdvisoryMax && e.AdvisoryError != "" && !appAwaitingDelivery(e) && !isAvailablePlaceholderWithoutRepos(e)
+	if completedAt := recentRunStageCompletedAt(e.Runs, now); completedAt != "" && e.ACMMLevel > acmmInceptionMax && !advisoryPostFailing {
+		v.State = HealthStateGreen
+		v.OutputKind = "run-stage"
+		v.LastOutputAt = completedAt
+		v.Reason = "run stage completed " + humanizeAge(now.Sub(mustParseRFC3339(completedAt)))
+		return v
+	}
+
 	switch {
 	case e.ACMMLevel <= acmmInceptionMax:
 		// L1 Inception: no output is produced by design. Preconditions were the
@@ -288,7 +388,7 @@ func hiveHealthBase(e RegistryEntry, rollup agentFleetRollup, app GitHubAppHealt
 		// spoke PROVED the digest is wedged. Stale/unknown buckets must not
 		// soften it to "no advisory yet". Onboarding hives (App not delivered
 		// yet) are exempt, mirroring the advisory-staleness pill's gate.
-		if e.AdvisoryError != "" && !appAwaitingDelivery(e) {
+		if e.AdvisoryError != "" && !appAwaitingDelivery(e) && !isAvailablePlaceholderWithoutRepos(e) {
 			v.State = HealthStateRed
 			v.Reason = "advisory posting failing"
 			return v
@@ -354,6 +454,73 @@ func hiveHealthBase(e RegistryEntry, rollup agentFleetRollup, app GitHubAppHealt
 		}
 		return verdict
 	}
+}
+
+// defaultRunWaitAmberSeconds is the human-wait age a run must EXCEED before the
+// verdict ambers. fleet.run_wait_amber_seconds overrides it, then the
+// HIVE_FLEET_RUN_WAIT_AMBER_SECONDS env var. In both sources 0 (and anything
+// unparseable or negative) means "unset, use the default": the YAML key is
+// omitempty, so config cannot tell 0 from absent, and the env var must not
+// give 0 a different meaning (#9180 — env 0 used to amber every waiting run).
+const defaultRunWaitAmberSeconds int64 = 3600
+
+var configuredRunWaitAmberSeconds atomic.Int64
+
+func SetFleetRunWaitAmberSeconds(seconds int64) {
+	if seconds < 0 {
+		seconds = 0
+	}
+	configuredRunWaitAmberSeconds.Store(seconds)
+}
+
+func runWaitAmberSeconds() int64 {
+	if configured := configuredRunWaitAmberSeconds.Load(); configured > 0 {
+		return configured
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("HIVE_FLEET_RUN_WAIT_AMBER_SECONDS")), 10, 64)
+	if err != nil || n <= 0 {
+		return defaultRunWaitAmberSeconds
+	}
+	return n
+}
+
+// runsObservedAt is the instant the entry's RunsSummary describes: the
+// heartbeat that carried it. OldestWaitSeconds is an age AT that beat, so
+// anchoring "since" to the hub's clock instead made it drift forward on every
+// read between beats (#9180). Falls back to now when the beat time is missing,
+// unparseable, or ahead of now (clock skew).
+func runsObservedAt(e RegistryEntry, now time.Time) time.Time {
+	if beat, ok := parseRFC3339(e.LastHeartbeat); ok && !beat.After(now) {
+		return beat
+	}
+	return now
+}
+
+// stalledRunWaitingOnHuman reports whether the oldest human-wait age exceeds
+// the amber threshold, and since when the run has been waiting. observedAt is
+// the time the summary was reported (see runsObservedAt).
+func stalledRunWaitingOnHuman(runs *RunsSummary, observedAt time.Time) (bool, string) {
+	if runs == nil || runs.OldestWaitSeconds == nil || *runs.OldestWaitSeconds <= runWaitAmberSeconds() {
+		return false, ""
+	}
+	since := observedAt.Add(-time.Duration(*runs.OldestWaitSeconds) * time.Second).UTC().Format(time.RFC3339)
+	return true, since
+}
+
+func recentRunStageCompletedAt(runs *RunsSummary, now time.Time) string {
+	if runs == nil || runs.LastStageCompletedAt == nil {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339, *runs.LastStageCompletedAt)
+	if err != nil || t.IsZero() || now.Sub(t) < 0 || now.Sub(t) > healthRecencyWindow {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func mustParseRFC3339(s string) time.Time {
+	t, _ := time.Parse(time.RFC3339, s)
+	return t
 }
 
 func explainOutputFreshness(e RegistryEntry, v HealthVerdict, queuedWork int, now time.Time) HealthVerdict {

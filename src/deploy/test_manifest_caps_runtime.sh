@@ -251,6 +251,11 @@ fi
 dockerfile_arg() { sed -n "s/^ARG $1=\(.*\)$/\1/p" "$DOCKERFILE" | head -1; }
 
 RUNTIME_BASE="$(sed -n 's/^FROM \(.*\) AS runtime$/\1/p' "$DOCKERFILE" | head -1)"
+# The FROM line names its registry through `${BASE_REGISTRY}` so CI can rebuild
+# from docker.io when the mirror throttles; resolve it the way `docker build`
+# would — the environment override first, then the Dockerfile's ARG default.
+BASE_REGISTRY="${BASE_REGISTRY:-$(dockerfile_arg BASE_REGISTRY)}"
+RUNTIME_BASE="${RUNTIME_BASE//\$\{BASE_REGISTRY\}/$BASE_REGISTRY}"
 SU_EXEC_COMMIT="$(dockerfile_arg SU_EXEC_COMMIT)"
 SU_EXEC_SHA256="$(dockerfile_arg SU_EXEC_SHA256)"
 HIVE_LAUNCH_GID="$(dockerfile_arg HIVE_LAUNCH_GID)"
@@ -271,7 +276,7 @@ ENTRY_ID="$(sed -n 's/^[[:space:]]*_SETPRIV_ID="\(.*\)"[[:space:]]*$/\1/p' "$ENT
 AGENT_UID_BASE="$(sed -n 's/^[[:space:]]*HIVE_UID_BASE=\([0-9]\+\)[[:space:]]*$/\1/p' "$ENTRYPOINT" | head -1)"
 # `useradd --system -u "$AGENT_UID" -g node -d /data/home -M ... "hive-${agent_name}"`
 # shellcheck disable=SC2016  # $AGENT_UID is literal text in the entrypoint, not an expansion
-AGENT_GROUP="$(grep -m1 'useradd --system -u "\$AGENT_UID"' "$ENTRYPOINT" | sed -n 's/.*-g \([A-Za-z0-9_-]\+\).*/\1/p')"
+AGENT_GROUP="$(grep -Em1 'useradd --system -u "\$(_agent_uid|AGENT_UID)"' "$ENTRYPOINT" | sed -n 's/.*-g \([A-Za-z0-9_-]\+\).*/\1/p')"
 
 echo "-- runtime: fixture parameters derived from src/Dockerfile + entrypoint.sh --"
 printf '     runtime base = %s\n' "${RUNTIME_BASE:-<none>}"
@@ -533,7 +538,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \\
  && rm -rf /var/lib/apt/lists/*
 ARG SU_EXEC_COMMIT=${SU_EXEC_COMMIT}
 ARG SU_EXEC_SHA256=${SU_EXEC_SHA256}
-RUN curl -fsSL --retry 8 --retry-delay 5 --retry-max-time 300 --retry-connrefused --retry-all-errors \\
+RUN curl -fsSL --retry 30 --retry-delay 10 --retry-max-time 300 --retry-connrefused --retry-all-errors \\
       -o /tmp/su-exec.c "https://raw.githubusercontent.com/ncopa/su-exec/\${SU_EXEC_COMMIT}/su-exec.c" \\
  && echo "\${SU_EXEC_SHA256}  /tmp/su-exec.c" | sha256sum -c - \\
  && gcc -Wall -o /usr/local/bin/su-exec /tmp/su-exec.c \\

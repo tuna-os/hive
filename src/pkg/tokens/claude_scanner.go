@@ -3,6 +3,7 @@ package tokens
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,15 @@ type claudeRawEntry struct {
 	Type      string          `json:"type"`
 	Timestamp string          `json:"timestamp,omitempty"`
 	Message   json.RawMessage `json:"message,omitempty"`
+	// Cwd is the working directory Claude Code recorded for this entry (every
+	// line in a native session file carries it). It is the authoritative
+	// source for agent attribution — hive agents run with cwd under
+	// /data/agents/<name>/ — unlike the project directory NAME under
+	// ~/.claude/projects, whose encoding is Claude's own implementation
+	// detail and not something hive controls or can assume (#10142: a live
+	// hive's project dirs didn't match the assumed "-data-agents-<name>"
+	// pattern, so every session fell through to "unknown").
+	Cwd string `json:"cwd,omitempty"`
 	// Also support the flat format used by the existing collector as a fallback.
 	Role         string `json:"role,omitempty"`
 	Model        string `json:"model,omitempty"`
@@ -28,6 +38,16 @@ type claudeRawEntry struct {
 	OutputTokens int64  `json:"output_tokens,omitempty"`
 	CacheRead    int64  `json:"cache_read,omitempty"`
 	CacheCreate  int64  `json:"cache_creation,omitempty"`
+
+	// Subagent identity (see subagent_attribution.go, hivecommons/hive#21084).
+	// Claude Code sets IsSidechain on every record of a subagent's transcript,
+	// AgentID to the subagent's id, SessionID to the PARENT session's id, and
+	// AttributionAgent to the subagent type. All four are optional: an older or
+	// unknown transcript leaves them zero and stays unattributed.
+	IsSidechain      bool   `json:"isSidechain,omitempty"`
+	AgentID          string `json:"agentId,omitempty"`
+	SessionID        string `json:"sessionId,omitempty"`
+	AttributionAgent string `json:"attributionAgent,omitempty"`
 }
 
 // claudeMessagePayload is the nested message structure in Claude Code's JSONL.
@@ -53,98 +73,6 @@ const (
 	maxScanBufSizeClaude = 10 * 1024 * 1024
 )
 
-// ScanClaudeSessions reads Claude Code's native session JSONL files from the
-// given projects directory and returns an AggregateSummary compatible with the
-// existing collector output. The projectsDir is typically ~/.claude/projects.
-//
-// It scans all *.jsonl files in all subdirectories (project hashes), plus any
-// subagent files in */subagents/*.jsonl.
-func ScanClaudeSessions(projectsDir string, agentDetector func(string) string) (*AggregateSummary, error) {
-	agg := &AggregateSummary{
-		ByAgent:       make(map[string]int64),
-		ByModel:       make(map[string]int64),
-		ByAgentDetail: make(map[string]*AgentModelBucket),
-		ByModelDetail: make(map[string]*AgentModelBucket),
-	}
-
-	if projectsDir == "" {
-		return agg, nil
-	}
-
-	// Find all JSONL files: <projectsDir>/*/*.jsonl and <projectsDir>/*/subagents/*.jsonl
-	patterns := []string{
-		filepath.Join(projectsDir, "*", "*.jsonl"),
-		filepath.Join(projectsDir, "*", "subagents", "*.jsonl"),
-	}
-
-	var files []string
-	for _, pattern := range patterns {
-		matches, err := filepath.Glob(pattern)
-		if err != nil {
-			continue
-		}
-		files = append(files, matches...)
-	}
-
-	now := time.Now()
-	cutoff := now.Add(-maxSessionAgeDays * 24 * time.Hour)
-
-	for _, file := range files {
-		// Skip old files based on modification time
-		info, err := os.Stat(file)
-		if err != nil || info.ModTime().Before(cutoff) {
-			continue
-		}
-
-		summary, err := parseClaudeSessionFile(file, agentDetector)
-		if err != nil || summary == nil {
-			continue
-		}
-		if summary.TotalTokens == 0 {
-			continue
-		}
-
-		agg.Sessions = append(agg.Sessions, *summary)
-		agg.TotalTokens += summary.TotalTokens
-		agg.TotalInput += summary.InputTokens
-		agg.TotalOutput += summary.OutputTokens
-		agg.TotalCacheRead += summary.CacheRead
-		agg.TotalCacheCreate += summary.CacheCreate
-		agg.TotalMessages += summary.Messages
-		agg.ByAgent[summary.Agent] += summary.TotalTokens
-		agg.ByModel[summary.Model] += summary.TotalTokens
-
-		// Per-agent detail
-		ab, ok := agg.ByAgentDetail[summary.Agent]
-		if !ok {
-			ab = &AgentModelBucket{}
-			agg.ByAgentDetail[summary.Agent] = ab
-		}
-		ab.Input += summary.InputTokens
-		ab.Output += summary.OutputTokens
-		ab.CacheRead += summary.CacheRead
-		ab.CacheCreate += summary.CacheCreate
-		ab.Messages += summary.Messages
-		ab.Sessions++
-
-		// Per-model detail
-		mb, ok := agg.ByModelDetail[summary.Model]
-		if !ok {
-			mb = &AgentModelBucket{}
-			agg.ByModelDetail[summary.Model] = mb
-		}
-		mb.Input += summary.InputTokens
-		mb.Output += summary.OutputTokens
-		mb.CacheRead += summary.CacheRead
-		mb.CacheCreate += summary.CacheCreate
-		mb.Messages += summary.Messages
-		mb.Sessions++
-	}
-
-	agg.SessionCount = len(agg.Sessions)
-	return agg, nil
-}
-
 // parseClaudeSessionFile reads a single Claude Code session JSONL file and
 // extracts token usage from the nested message.usage structure.
 func parseClaudeSessionFile(path string, agentDetector func(string) string) (*SessionSummary, error) {
@@ -153,7 +81,13 @@ func parseClaudeSessionFile(path string, agentDetector func(string) string) (*Se
 		return nil, err
 	}
 	defer func() { _ = f.Close() }() // read-only fd; nothing to lose on close error
+	return parseClaudeSessionReader(f, path, agentDetector)
+}
 
+// parseClaudeSessionReader is parseClaudeSessionFile over an already-open
+// stream; path names the session (its base is the session id). The owner-read
+// path (claude_owner_read.go) streams agent-owned files through it.
+func parseClaudeSessionReader(r io.Reader, path string, agentDetector func(string) string) (*SessionSummary, error) {
 	sessionID := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 	summary := &SessionSummary{
 		SessionID: sessionID,
@@ -161,10 +95,11 @@ func parseClaudeSessionFile(path string, agentDetector func(string) string) (*Se
 		Backend:   BackendClaude,
 	}
 
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, maxScanBufSizeClaude), maxScanBufSizeClaude)
 
 	firstHumanMsg := ""
+	firstCwd := ""
 	var firstTimestamp int64
 	var lastTimestamp int64
 	// timeline retains the per-message usage grain that the loop below would
@@ -172,10 +107,58 @@ func parseClaudeSessionFile(path string, agentDetector func(string) string) (*Se
 	// authoritative totals — and bounded by coalescing, not truncation.
 	var timeline usageTimeline
 
+	// Subagent attribution state (subagent_attribution.go). Subagent records
+	// are still summed into the same totals as before; this only retains the
+	// per-subagent split and the transcript's identity.
+	isSubagentFile := filepath.Base(filepath.Dir(path)) == subagentsDirName
+	var (
+		subagents       map[string]*subagentAccum
+		ownAgentID      string
+		ownLabel        string
+		parentSessionID string
+		hasMainUsage    bool
+	)
+	// noteSubagent folds one usage event into its subagent's row when the
+	// record is a sidechain record carrying an agentId. It reports whether the
+	// event was a sidechain event.
+	noteSubagent := func(raw claudeRawEntry, ev UsageEvent) bool {
+		if raw.AgentID != "" && ownAgentID == "" {
+			ownAgentID = raw.AgentID
+		}
+		if raw.AttributionAgent != "" && ownLabel == "" {
+			ownLabel = raw.AttributionAgent
+		}
+		// The record's sessionId is the parent's id; the transcript's own id is
+		// its filename, so only a differing value is a parent link.
+		if raw.SessionID != "" && raw.SessionID != sessionID && parentSessionID == "" {
+			parentSessionID = raw.SessionID
+		}
+		if !raw.IsSidechain || raw.AgentID == "" {
+			return false
+		}
+		if subagents == nil {
+			subagents = make(map[string]*subagentAccum)
+		}
+		a := subagents[raw.AgentID]
+		if a == nil {
+			a = newSubagentAccum(raw.AgentID, raw.AttributionAgent)
+			subagents[raw.AgentID] = a
+		}
+		if a.label == "" && raw.AttributionAgent != "" {
+			a.label = raw.AttributionAgent
+		}
+		a.add(ev)
+		return true
+	}
+
 	for scanner.Scan() {
 		var raw claudeRawEntry
 		if err := json.Unmarshal(scanner.Bytes(), &raw); err != nil {
 			continue
+		}
+
+		if firstCwd == "" && raw.Cwd != "" {
+			firstCwd = raw.Cwd
 		}
 
 		switch raw.Type {
@@ -195,14 +178,18 @@ func parseClaudeSessionFile(path string, agentDetector func(string) string) (*Se
 					// Retain the same numbers at their own timestamp. This is
 					// the ONLY place the per-message time distribution exists;
 					// everything downstream is summed.
-					timeline.add(UsageEvent{
+					ev := UsageEvent{
 						TimestampMs: entryTS,
 						Model:       msg.Model,
 						Input:       msg.Usage.InputTokens,
 						Output:      msg.Usage.OutputTokens,
 						CacheRead:   msg.Usage.CacheReadInputTokens,
 						CacheCreate: msg.Usage.CacheCreationInputTokens,
-					})
+					}
+					timeline.add(ev)
+					if !noteSubagent(raw, ev) {
+						hasMainUsage = true
+					}
 				}
 			}
 			summary.Messages++
@@ -247,14 +234,18 @@ func parseClaudeSessionFile(path string, agentDetector func(string) string) (*Se
 				// A zero stamp is retained deliberately (the tokens are real)
 				// but marks the event as unplaceable in time, so an interval
 				// join must send it to `unattributed` rather than guessing.
-				timeline.add(UsageEvent{
+				ev := UsageEvent{
 					TimestampMs: parseTimestampToUnixMilli(raw.Timestamp),
 					Model:       raw.Model,
 					Input:       raw.InputTokens,
 					Output:      raw.OutputTokens,
 					CacheRead:   raw.CacheRead,
 					CacheCreate: raw.CacheCreate,
-				})
+				}
+				timeline.add(ev)
+				if !noteSubagent(raw, ev) {
+					hasMainUsage = true
+				}
 			}
 			if raw.Role == "user" || raw.Role == "assistant" {
 				summary.Messages++
@@ -279,9 +270,24 @@ func parseClaudeSessionFile(path string, agentDetector func(string) string) (*Se
 	summary.FirstActive = firstTimestamp
 	summary.LastActive = lastTimestamp
 	summary.Usage, summary.UsageCoalesced = timeline.finish()
+	attachSubagentAttribution(summary, isSubagentFile, ownAgentID, ownLabel, parentSessionID, hasMainUsage, subagents)
 
-	if agentDetector != nil && firstHumanMsg != "" {
-		summary.Agent = agentDetector(firstHumanMsg)
+	// Run the detector even without a first human message: current Claude
+	// Code transcripts record the prompt as type "user", which the switch
+	// above does not read, and the path / tree-owner detectors do not need
+	// the message at all. Gating on it left every such session "unknown",
+	// so its spend never reached the agent's per-run line (#19307).
+	// Prefer the cwd Claude Code itself recorded on each entry: it is the
+	// real working directory, not a guess decoded from the project
+	// directory's name (whose encoding is Claude's implementation detail,
+	// see claudeRawEntry.Cwd). Fall back to path/keyword detection only when
+	// no entry carried a cwd (older session files, or non-native formats).
+	if agent := detectAgentFromCwd(firstCwd); agent != "" {
+		summary.Agent = agent
+	} else if agentDetector != nil {
+		if agent := agentDetector(firstHumanMsg); agent != "" {
+			summary.Agent = agent
+		}
 	}
 
 	return summary, nil
@@ -364,31 +370,6 @@ func MergeAggregates(dst, src *AggregateSummary) {
 	dst.SessionCount = len(dst.Sessions)
 }
 
-// EnhancedAgentDetector uses the HIVE_AGENT environment variable that the agent
-// manager sets in each tmux session. The tmux session name is "hive-<agent>",
-// and HIVE_AGENT is set to the agent name. The projectsDir path structure
-// encodes the working directory, which typically contains the agent name.
-func EnhancedAgentDetector(sessionPath string, fallbackDetector func(string) string) func(string) string {
-	return func(firstMsg string) string {
-		// Check if the session path contains an agent name hint
-		// Claude projects dir structure: ~/.claude/projects/<hash-of-working-dir>/
-		// The working dir for agents is typically /data/agents/<agent-name>/
-		lower := strings.ToLower(sessionPath)
-		agents := ConfiguredAgentNames()
-		for _, agent := range agents {
-			if strings.Contains(lower, agent) {
-				return agent
-			}
-		}
-
-		// Fall back to message-based detection
-		if fallbackDetector != nil {
-			return fallbackDetector(firstMsg)
-		}
-		return "unknown"
-	}
-}
-
 // AgentFromTmuxEnv attempts to detect the agent name by checking if the session
 // file's parent directory path contains a known agent work directory pattern.
 // Agent work dirs follow the pattern /data/agents/<name>/, and Claude creates
@@ -430,9 +411,33 @@ func HiveAgentDetector(filePath string) func(string) string {
 	}
 }
 
-// ScanClaudeSessionsWithPathDetection is like ScanClaudeSessions but uses
-// the file path to help determine which agent owns each session.
+// treeAgentDetector is HiveAgentDetector with the tree owner as the fallback
+// instead of the keyword guess: the path hint still wins when present (a
+// session started from another agent's work dir is attributed there).
+func treeAgentDetector(filePath, defaultAgent string) func(string) string {
+	return func(string) string {
+		if agent := AgentFromTmuxEnv(filePath); agent != "" {
+			return agent
+		}
+		return defaultAgent
+	}
+}
+
+// ScanClaudeSessionsWithPathDetection reads Claude Code's native session JSONL
+// files from the given projects directory (typically ~/.claude/projects),
+// using the file path to help determine which agent owns each session. It
+// scans all *.jsonl files in all subdirectories (project hashes), plus any
+// subagent files in */subagents/*.jsonl.
 func ScanClaudeSessionsWithPathDetection(projectsDir string) (*AggregateSummary, error) {
+	return ScanClaudeSessionTree(projectsDir, "")
+}
+
+// ScanClaudeSessionTree is ScanClaudeSessionsWithPathDetection for one tree
+// whose owner is already known: defaultAgent, when non-empty, is the agent
+// whose per-agent HOME holds projectsDir (hivecommons/hive#17031) and is used
+// whenever the project-directory name does not itself encode an agent work
+// dir, instead of the keyword guess from the first user message.
+func ScanClaudeSessionTree(projectsDir, defaultAgent string) (*AggregateSummary, error) {
 	agg := &AggregateSummary{
 		ByAgent:       make(map[string]int64),
 		ByModel:       make(map[string]int64),
@@ -442,6 +447,16 @@ func ScanClaudeSessionsWithPathDetection(projectsDir string) (*AggregateSummary,
 
 	if projectsDir == "" {
 		return agg, nil
+	}
+
+	// A per-UID agent's tree is private to that agent's UID (Claude Code
+	// creates it 0700 with 0600 transcripts), so the hive process cannot
+	// list it and the glob below would silently match nothing. Read it as
+	// its owner instead (hivecommons/hive#19307).
+	if spec, ok, err := claudeTreeOwnerSpec(projectsDir); err != nil {
+		return nil, err
+	} else if ok {
+		return scanClaudeTreeAsOwner(agg, projectsDir, defaultAgent, spec)
 	}
 
 	patterns := []string{
@@ -468,46 +483,55 @@ func ScanClaudeSessionsWithPathDetection(projectsDir string) (*AggregateSummary,
 		}
 
 		detector := HiveAgentDetector(file)
+		if defaultAgent != "" {
+			detector = treeAgentDetector(file, defaultAgent)
+		}
 		summary, err := parseClaudeSessionFile(file, detector)
 		if err != nil || summary == nil || summary.TotalTokens == 0 {
 			continue
 		}
 
-		agg.Sessions = append(agg.Sessions, *summary)
-		agg.TotalTokens += summary.TotalTokens
-		agg.TotalInput += summary.InputTokens
-		agg.TotalOutput += summary.OutputTokens
-		agg.TotalCacheRead += summary.CacheRead
-		agg.TotalCacheCreate += summary.CacheCreate
-		agg.TotalMessages += summary.Messages
-		agg.ByAgent[summary.Agent] += summary.TotalTokens
-		agg.ByModel[summary.Model] += summary.TotalTokens
-
-		ab, ok := agg.ByAgentDetail[summary.Agent]
-		if !ok {
-			ab = &AgentModelBucket{}
-			agg.ByAgentDetail[summary.Agent] = ab
-		}
-		ab.Input += summary.InputTokens
-		ab.Output += summary.OutputTokens
-		ab.CacheRead += summary.CacheRead
-		ab.CacheCreate += summary.CacheCreate
-		ab.Messages += summary.Messages
-		ab.Sessions++
-
-		mb, ok := agg.ByModelDetail[summary.Model]
-		if !ok {
-			mb = &AgentModelBucket{}
-			agg.ByModelDetail[summary.Model] = mb
-		}
-		mb.Input += summary.InputTokens
-		mb.Output += summary.OutputTokens
-		mb.CacheRead += summary.CacheRead
-		mb.CacheCreate += summary.CacheCreate
-		mb.Messages += summary.Messages
-		mb.Sessions++
+		addClaudeSession(agg, summary)
 	}
 
+	linkSubagentSessions(agg)
 	agg.SessionCount = len(agg.Sessions)
 	return agg, nil
+}
+
+// addClaudeSession folds one parsed session into agg's totals and buckets.
+func addClaudeSession(agg *AggregateSummary, summary *SessionSummary) {
+	agg.Sessions = append(agg.Sessions, *summary)
+	agg.TotalTokens += summary.TotalTokens
+	agg.TotalInput += summary.InputTokens
+	agg.TotalOutput += summary.OutputTokens
+	agg.TotalCacheRead += summary.CacheRead
+	agg.TotalCacheCreate += summary.CacheCreate
+	agg.TotalMessages += summary.Messages
+	agg.ByAgent[summary.Agent] += summary.TotalTokens
+	agg.ByModel[summary.Model] += summary.TotalTokens
+
+	ab, ok := agg.ByAgentDetail[summary.Agent]
+	if !ok {
+		ab = &AgentModelBucket{}
+		agg.ByAgentDetail[summary.Agent] = ab
+	}
+	ab.Input += summary.InputTokens
+	ab.Output += summary.OutputTokens
+	ab.CacheRead += summary.CacheRead
+	ab.CacheCreate += summary.CacheCreate
+	ab.Messages += summary.Messages
+	ab.Sessions++
+
+	mb, ok := agg.ByModelDetail[summary.Model]
+	if !ok {
+		mb = &AgentModelBucket{}
+		agg.ByModelDetail[summary.Model] = mb
+	}
+	mb.Input += summary.InputTokens
+	mb.Output += summary.OutputTokens
+	mb.CacheRead += summary.CacheRead
+	mb.CacheCreate += summary.CacheCreate
+	mb.Messages += summary.Messages
+	mb.Sessions++
 }

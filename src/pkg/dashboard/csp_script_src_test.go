@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/dashboard/webstatic"
 )
 
 // csp_script_src_test.go covers the script-src half of kubestellar/hive#3848
@@ -154,7 +155,7 @@ func TestEmbeddedIndexScriptsSatisfyCSPHashes(t *testing.T) {
 	}
 
 	s := &Server{deps: &Dependencies{Config: &config.Config{}}}
-	handler := s.securityHeaders(newIndexDocument(raw, Branding{}))
+	handler := s.securityHeaders(webstatic.NewIndexDocument(raw))
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
@@ -190,16 +191,16 @@ func TestEmbeddedIndexScriptsSatisfyCSPHashes(t *testing.T) {
 	// flyer builds DOM from a string literal containing the bee mark), so the
 	// CSP layer hashes the served document. Assert the real property: every
 	// inline script in the served body is authorised by the header.
-	served := scriptSrcElemSources(body)
-	for _, sc := range extractInlineScripts(body) {
-		if h := cspScriptHash(sc); !strings.Contains(served, h) {
+	served := webstatic.ScriptSrcElemSources(body)
+	for _, sc := range webstatic.ExtractInlineScripts(body) {
+		if h := webstatic.CSPScriptHash(sc); !strings.Contains(served, h) {
 			t.Fatalf("served inline script is not covered by a CSP hash (%s) — "+
 				"the browser would block it", h)
 		}
 	}
 
 	// POSITIVE CONTROL + COUNT FLOOR: the document still contains its scripts.
-	scripts := extractInlineScripts(body)
+	scripts := webstatic.ExtractInlineScripts(body)
 	if len(scripts) != 2 {
 		t.Fatalf("extracted %d inline scripts from static/index.html, want 2 — "+
 			"if the SPA gained or lost a script block, update this floor AND confirm the new "+
@@ -207,7 +208,7 @@ func TestEmbeddedIndexScriptsSatisfyCSPHashes(t *testing.T) {
 	}
 	elem := cspDirective(rec.Header().Get("Content-Security-Policy"), "script-src-elem")
 	for i, script := range scripts {
-		if h := cspScriptHash(script); !strings.Contains(elem, h) {
+		if h := webstatic.CSPScriptHash(script); !strings.Contains(elem, h) {
 			t.Errorf("inline script #%d of the served SPA is not allowlisted (%s missing) — "+
 				"the dashboard would render BLANK in every CSP3 browser\n elem: %s", i, h, elem)
 		}
@@ -231,13 +232,13 @@ func TestEmbeddedIndexScriptsSatisfyCSPHashes(t *testing.T) {
 // in the startup set: the device-flow login page, served with the same base
 // header to every unauthenticated browser path.
 func TestLoginPageScriptSatisfiesCSPHashes(t *testing.T) {
-	scripts := extractInlineScripts([]byte(loginPage))
+	scripts := webstatic.ExtractInlineScripts([]byte(loginPage))
 	if len(scripts) != 1 {
 		t.Fatalf("extracted %d inline scripts from the login page, want 1 — "+
 			"update the floor AND the startup hash set together", len(scripts))
 	}
 	elem := cspDirective(servedCSP(t), "script-src-elem")
-	if h := cspScriptHash(scripts[0]); !strings.Contains(elem, h) {
+	if h := webstatic.CSPScriptHash(scripts[0]); !strings.Contains(elem, h) {
 		t.Errorf("the login page's inline script is not allowlisted (%s missing) — "+
 			"sign-in would break in every CSP3 browser\n elem: %s", h, elem)
 	}
@@ -269,14 +270,14 @@ func TestContributePageScriptsSatisfyPerResponseCSP(t *testing.T) {
 		if strings.Contains(elem, "'unsafe-inline'") {
 			t.Errorf("host %s: script-src-elem must not carry 'unsafe-inline', got %q", host, elem)
 		}
-		scripts := extractInlineScripts(body)
+		scripts := webstatic.ExtractInlineScripts(body)
 		// COUNT FLOOR: the page ships 4 unconditional inline script blocks
 		// today; zero or few means extraction broke and the policy is vacuous.
 		if len(scripts) < 4 {
 			t.Fatalf("host %s: extracted %d inline scripts from /contribute, want >= 4", host, len(scripts))
 		}
 		for i, script := range scripts {
-			if h := cspScriptHash(script); !strings.Contains(elem, h) {
+			if h := webstatic.CSPScriptHash(script); !strings.Contains(elem, h) {
 				t.Errorf("host %s: /contribute inline script #%d not allowlisted (%s missing) — "+
 					"the page would render dead in every CSP3 browser", host, i, h)
 			}
@@ -293,48 +294,6 @@ func TestContributePageScriptsSatisfyPerResponseCSP(t *testing.T) {
 	}
 }
 
-// TestApplyDocumentScriptSrcElem pins the header-rewrite helper the dynamic
-// handlers depend on.
-func TestApplyDocumentScriptSrcElem(t *testing.T) {
-	doc := []byte(`<html><head><script>alert("ours")</script></head></html>`)
-	wantHash := cspScriptHash([]byte(`alert("ours")`))
-
-	rec := httptest.NewRecorder()
-	rec.Header().Set("Content-Security-Policy",
-		"default-src 'self'; script-src 'self' 'unsafe-inline'; script-src-elem 'self' 'sha256-stale='; script-src-attr 'unsafe-inline'; style-src 'self'")
-	applyDocumentScriptSrcElem(rec, doc)
-	csp := rec.Header().Get("Content-Security-Policy")
-
-	elem := cspDirective(csp, "script-src-elem")
-	if !strings.Contains(elem, wantHash) {
-		t.Errorf("rewritten script-src-elem missing the document's hash: %q", elem)
-	}
-	if strings.Contains(elem, "sha256-stale=") {
-		t.Errorf("rewritten script-src-elem kept a stale hash: %q", elem)
-	}
-	// Neighbouring directives must be untouched.
-	for _, want := range []string{"default-src 'self'", "script-src 'self' 'unsafe-inline'", "script-src-attr 'unsafe-inline'", "style-src 'self'"} {
-		if !strings.Contains(csp, want) {
-			t.Errorf("rewrite disturbed a neighbouring directive: %q missing from %q", want, csp)
-		}
-	}
-
-	// A script-free document yields a hash-free (but still closed) directive.
-	rec2 := httptest.NewRecorder()
-	rec2.Header().Set("Content-Security-Policy", "script-src-elem 'self' 'sha256-stale='")
-	applyDocumentScriptSrcElem(rec2, []byte("<html>no scripts</html>"))
-	if got := cspDirective(rec2.Header().Get("Content-Security-Policy"), "script-src-elem"); got != "script-src-elem 'self'" {
-		t.Errorf("script-free document: script-src-elem = %q, want \"script-src-elem 'self'\"", got)
-	}
-
-	// No CSP header (not routed through securityHeaders): leave untouched.
-	rec3 := httptest.NewRecorder()
-	applyDocumentScriptSrcElem(rec3, doc)
-	if got := rec3.Header().Get("Content-Security-Policy"); got != "" {
-		t.Errorf("helper invented a CSP header out of nothing: %q", got)
-	}
-}
-
 // TestDynamicHTMLHandlersStampDocumentCSP asserts the gate IN SOURCE: both
 // handlers that render per-response HTML documents must call
 // applyDocumentScriptSrcElem before writing. The /snapshot lane reads its
@@ -343,15 +302,16 @@ func TestApplyDocumentScriptSrcElem(t *testing.T) {
 // /contribute lane end-to-end as well.
 func TestDynamicHTMLHandlersStampDocumentCSP(t *testing.T) {
 	for file, wantCalls := range map[string]int{
-		"api_contribute.go": 1, // handleContributeLanding
-		"api.go":            1, // handleSnapshotPage
+		"contribute_landing.go": 1, // handleContributeLanding
+		"api_snapshot.go":       1, // handleSnapshotPage
+		"agent_canvas.go":       1, // handleAgentCanvasPage
 	} {
 		src, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatalf("reading %s: %v", file, err)
 		}
-		if got := strings.Count(string(src), "applyDocumentScriptSrcElem(w"); got < wantCalls {
-			t.Errorf("%s calls applyDocumentScriptSrcElem %d times, want >= %d — a rendered "+
+		if got := strings.Count(string(src), "webstatic.ApplyDocumentScriptSrcElem(w"); got < wantCalls {
+			t.Errorf("%s calls webstatic.ApplyDocumentScriptSrcElem %d times, want >= %d — a rendered "+
 				"document served without its per-response hashes renders BLANK in CSP3 browsers", file, got, wantCalls)
 		}
 	}

@@ -5,28 +5,6 @@ import (
 	"strings"
 )
 
-// Work-tracker guidance for non-GitHub work sources.
-//
-// Every shipped policy template is written against GitHub Issues: `gh issue
-// create`, `Fixes #N`, the `hold` label. When the hive's work source is Linear
-// the items in ${ISSUE_LIST} read `owner/repo!TEAM-123` and none of those
-// GitHub recipes apply to the tracker half of the job — only to the PR half,
-// which still lives on GitHub. Rather than fork 36 templates into Linear
-// variants, the scheduler renders ONE tracker section from the existing
-// work_source.linear config (teams → repos, hold labels, states) and injects
-// it at the same post-resolution seam as the held-PR preflight, so config
-// templates, repo-sourced prompts, embedded defaults, and the hardcoded
-// fallbacks all carry it and a customized policy cannot omit it. Templates
-// that want to place it explicitly use ${WORK_TRACKER}; the seam then sees the
-// header already present and appends nothing.
-//
-// The section deliberately does NOT invent a hive-side lifecycle for Linear
-// issues: Linear's own GitHub integration links a PR whose branch name or
-// body cites the identifier, moves the issue to In Progress when the PR
-// opens, and to Done on merge (closing magic words). That is the parity of
-// GitHub's `Fixes #N` auto-close, and agents are told to lean on it rather
-// than mutate issue state by hand.
-
 // workTrackerHeader is the marker the seam checks for before appending.
 const workTrackerHeader = "## Work Tracker: Linear"
 
@@ -70,10 +48,14 @@ func (s *Scheduler) workTrackerSection() string {
 	}
 
 	b.WriteString("- Authentication: the hive placed your Linear credential in the environment, scoped\n")
-	b.WriteString("  to your tier, exactly as it does for GitHub. Use whichever is set:\n")
-	b.WriteString("    LINEAR_ACCESS_TOKEN → header `Authorization: Bearer $LINEAR_ACCESS_TOKEN`\n")
+	b.WriteString("  to your tier, exactly as it does for GitHub. Prefer the first that is set:\n")
+	b.WriteString("    LINEAR_ACCESS_TOKEN → header `Authorization: Bearer $LINEAR_ACCESS_TOKEN`. The\n")
+	b.WriteString("                          connected Hive app's own grant: writes are authored by the\n")
+	b.WriteString("                          Hive app user. ALWAYS use this when it is set.\n")
 	b.WriteString("    LINEAR_API_KEY      → header `Authorization: $LINEAR_API_KEY` (Linear's SDK, MCP\n")
-	b.WriteString("                          server, and CLI read this variable natively)\n")
+	b.WriteString("                          server, and CLI read this variable natively). A personal\n")
+	b.WriteString("                          key: writes are attributed to its human owner. Fallback\n")
+	b.WriteString("                          only, for a hive with no connected app.\n")
 	b.WriteString("  Endpoint: POST https://api.linear.app/graphql (JSON `{\"query\": ..., \"variables\": ...}`).\n")
 	b.WriteString("  Neither set ⇒ you are advisory for Linear: read the work list, write beads, do not\n")
 	b.WriteString("  go looking for, read, or echo any token file. Never put a token on a command line\n")
@@ -91,6 +73,14 @@ func (s *Scheduler) workTrackerSection() string {
 	b.WriteString("    mutation { issueCreate(input: { teamId: \"<id>\", title: \"[agent] …\", description: \"…\" }) { issue { identifier url } } }\n")
 	b.WriteString("  Keep the same `[agent]` title prefix and body structure the policy prescribes for\n")
 	b.WriteString("  GitHub issues. Comment with `commentCreate(input: { issueId, body })`.\n")
+	b.WriteString("- Labels (replaces `--label`): a bare issueCreate lands UNLABELED. Wherever the policy\n")
+	b.WriteString("  labels a GitHub issue, apply the Linear labels of the same names: resolve the ids\n")
+	b.WriteString("  once per kick and pass them on create, or add them afterwards —\n")
+	b.WriteString("    query    { issueLabels(filter: { name: { in: [\"quality\", \"testing\"] } }) { nodes { id name } } }\n")
+	b.WriteString("    create   issueCreate(input: { …, labelIds: [\"<id>\", …], priority: <1 urgent|2 high|3 medium|4 low> })\n")
+	b.WriteString("    or after issueAddLabel(id: \"<issueId>\", labelId: \"<id>\")\n")
+	b.WriteString("  A label the workspace does not have is skipped, not created (issueLabelCreate is an\n")
+	b.WriteString("  admin operation). Set `priority` from the policy's Impact line the same way.\n")
 
 	b.WriteString("- Linking PRs (replaces `Fixes #N`): Linear's GitHub integration auto-links a PR to the\n")
 	b.WriteString("  issue when the identifier appears in the PR TITLE, the BRANCH NAME, or the PR body.\n")
@@ -117,8 +107,8 @@ func (s *Scheduler) workTrackerSection() string {
 	return b.String()
 }
 
-// addWorkTrackerSection appends the tracker guidance to a fully resolved kick
-// message when the work source is Linear and the template did not already
+// addWorkTrackerSection adds the tracker guidance to the static prefix of a
+// fully resolved kick message when the work source is Linear and the template did not already
 // place it via ${WORK_TRACKER}. Empty messages (fail-closed kicks) stay empty.
 func (s *Scheduler) addWorkTrackerSection(message string) string {
 	if message == "" {
@@ -128,5 +118,5 @@ func (s *Scheduler) addWorkTrackerSection(message string) string {
 	if section == "" || strings.Contains(message, workTrackerHeader) {
 		return message
 	}
-	return strings.TrimRight(message, "\n") + "\n\n" + section
+	return insertAfterKickHeader(message, section)
 }

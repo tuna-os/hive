@@ -1,8 +1,17 @@
 name: v2 CI
 
 on:
+  workflow_call:
+    inputs:
+      integration_candidate:
+        description: Run an installed immutable Integration-aware candidate with isolated read-only technical jobs.
+        type: boolean
+        default: false
+  merge_group:
+    types: [checks_requested]
   push:
-    branches: [v2, v4]
+    # buzzsaw/queue/** are the merge queue's disposable batch branches; they need the same CI as v6.
+    branches: [v5, v6, v7, 'buzzsaw/queue/**']
     # bin/** is in scope because the gh wrapper is a SECURITY boundary (it is the
     # merge gate behind the proxy hard-deny) and previously matched no path
     # filter at all — a change to it triggered no CI whatsoever.
@@ -13,20 +22,19 @@ on:
     # not run on the one change that can break it — which is how the quick start
     # shipped broken twice over. src/docs/** already triggers this workflow via
     # src/**, so this is the same rule applied to the docs outside src/.
-    paths: ['src/**', 'bin/**', 'README.md', 'docs/**', '.github/workflows/v2-ci.yml', '.github/workflows/changelog-reminder.yml', '.github/workflows/docker.yml', '.github/workflows/tagged-release.yml']
+    # Protected-branch monitor/gate workflow changes must run required CI so branch protection can merge the PR.
+    # release PRs touch only these; the required contexts must report — #10795
+    paths: ['CHANGELOG.md', 'changelog.d/**', 'src/**', 'bin/**', 'config/**', 'README.md', 'docs/**', '.github/scripts/**', '.github/workflows/**', '.github/integration-candidate.template.yml']
   pull_request:
-    branches: [v2, v4]
-    # bin/** is in scope because the gh wrapper is a SECURITY boundary (it is the
-    # merge gate behind the proxy hard-deny) and previously matched no path
-    # filter at all — a change to it triggered no CI whatsoever.
-    #
-    # README.md and docs/** are in scope for the same reason (#4477): the
-    # default Docker Compose quick start lives in README.md and docs/, and the
-    # gate that asserts it works is below. Without these entries that gate would
-    # not run on the one change that can break it — which is how the quick start
-    # shipped broken twice over. src/docs/** already triggers this workflow via
-    # src/**, so this is the same rule applied to the docs outside src/.
-    paths: ['src/**', 'bin/**', 'README.md', 'docs/**', '.github/workflows/v2-ci.yml', '.github/workflows/changelog-reminder.yml', '.github/workflows/docker.yml', '.github/workflows/tagged-release.yml']
+    branches: [v5, v6, v7, 'buzzsaw/queue/**']
+    # Required contexts from this workflow must appear on every PR head. Keep
+    # the trigger unfiltered and let required-context-scope below skip the
+    # expensive build for out-of-scope diffs.
+  schedule:
+    # Nightly full run: harmless today, and preserves a safety net if the
+    # project later decides to skip duplicate post-merge push runs.
+    - cron: '17 6 * * *'
+
 
 permissions:
   contents: read
@@ -39,31 +47,318 @@ permissions:
 # non-PR group on run_id gives every such run its own group, so they can
 # neither cancel each other nor queue behind one another.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ inputs.integration_candidate && 'integration-ci' || github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ !inputs.integration_candidate && github.event_name == 'pull_request' }}
+
+# A slow cache-segment download must never cost more than a recompile
+# (see v2-tests.yml — observed 16-minute restore steps on some nodes).
+env:
+  ACTIONS_CACHE_SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
+  # Build-cache isolation for the self-hosted pool (see
+  # .github/scripts/go-cache-guard.sh). `job` gives each job its own GOCACHE
+  # under RUNNER_TEMP instead of the cephfs volume every runner pod shares;
+  # GOMODCACHE stays shared. Set the repo variable HIVE_GO_BUILD_CACHE=shared
+  # to go back to the shared build cache without a code change.
+  GO_CACHE_GUARD_BUILD_CACHE: ${{ vars.HIVE_GO_BUILD_CACHE || 'job' }}
 
 jobs:
-  build-and-test:
-    runs-on: ubuntu-24.04
+  required-context-scope:
+    name: required context scope
+    runs-on: ${{ !inputs.integration_candidate && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.HIVE_RUNNER_LABELS_OKE && fromJSON(vars.HIVE_RUNNER_OKE_SHARE || '0') >= (endsWith(github.run_id, '0') && 10 || endsWith(github.run_id, '1') && 20 || endsWith(github.run_id, '2') && 30 || endsWith(github.run_id, '3') && 40 || endsWith(github.run_id, '4') && 50 || endsWith(github.run_id, '5') && 60 || endsWith(github.run_id, '6') && 70 || endsWith(github.run_id, '7') && 80 || endsWith(github.run_id, '8') && 90 || 100) && vars.HIVE_RUNNER_LABELS_OKE || vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    outputs:
+      run-ci: ${{ steps.scope.outputs.run-ci }}
+      # Non-code diff classification: true only on a pull request whose every
+      # changed path is provably outside the Go and runtime surface (see
+      # .github/scripts/non-code-diff.sh). build-go, the docker matrix and
+      # overlayfs-exec-guard read this to report success without running; the
+      # contract and runtime lanes never read it (they police the docs and
+      # deploy surface this classification is allowed to skip over).
+      non-code-diff: ${{ steps.scope.outputs.non-code-diff }}
+    steps:
+      # Sparse checkout of just the classifier so the scope verdict comes from
+      # one shared script instead of per-workflow copies of the allowlist.
+      # PRs only: every other event exits the scope step before the diff is
+      # consulted. A PR that edits the script changes a .github/scripts/**
+      # path, which the allowlist does not match, so its own verdict flips to
+      # code and the heavy lanes run — the classification cannot widen its
+      # own skip.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: ${{ !inputs.integration_candidate }}
+          sparse-checkout: |
+            .github/scripts/non-code-diff.sh
+          fetch-depth: 1
+      - name: Decide whether build-and-test needs the real CI lane
+        id: scope
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SELECTION_SWITCH: ${{ vars.HIVE_AFFECTED_TEST_SELECTION }}
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.integration_candidate }}" = true ] &&
+             { [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [[ "$GITHUB_REF" != refs/tags/hive-integration/* ]]; }; then
+            echo "::error::Integration candidates require an explicitly dispatched immutable candidate tag"
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run-ci=true" >> "$GITHUB_OUTPUT"
+            echo "non-code-diff=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          : > changed-files.txt
+          page=1
+          api_root="${GITHUB_API_URL:-https://api.github.com}"
+          while :; do
+            curl -fsSL               -H "Authorization: Bearer ${GITHUB_TOKEN}"               -H "Accept: application/vnd.github+json"               "${api_root}/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100&page=${page}"               -o changed-files-page.json
+            python3 - <<'PYFILES' >> changed-files.txt
+          import json
+          with open('changed-files-page.json', encoding='utf-8') as f:
+              for item in json.load(f):
+                  print(item['filename'])
+          PYFILES
+            count=$(python3 - <<'PYCOUNT'
+          import json
+          with open('changed-files-page.json', encoding='utf-8') as f:
+              print(len(json.load(f)))
+          PYCOUNT
+          )
+            [ "$count" -lt 100 ] && break
+            page=$((page + 1))
+          done
+          rm -f changed-files-page.json
+          run=false
+          while IFS= read -r path; do
+            case "$path" in
+              CHANGELOG.md|changelog.d/*|src/*|bin/*|config/*|README.md|docs/*|.github/scripts/*|.github/workflows/*|.github/integration-candidate.template.yml)
+                run=true
+                ;;
+            esac
+          done < changed-files.txt
+          echo "run-ci=${run}" >> "$GITHUB_OUTPUT"
+          # Non-code diff classification. HIVE_AFFECTED_TEST_SELECTION=off is
+          # the same kill switch the affected-package selection honors: it
+          # forces the full suite, so it also disables this narrowing.
+          non_code=false
+          if [ "${SELECTION_SWITCH:-}" != off ] &&
+             [ "$(bash "$GITHUB_WORKSPACE/.github/scripts/non-code-diff.sh" < changed-files.txt)" = non-code ]; then
+            non_code=true
+          fi
+          echo "non-code-diff=${non_code}" >> "$GITHUB_OUTPUT"
+          if [ "$run" = true ]; then
+            if [ "$non_code" = true ]; then
+              echo "Diff touches only non-code paths; build-go, the docker matrix and overlayfs-exec-guard will report success without running. Push and scheduled runs test it in full."
+            else
+              echo "v2 build-and-test will run."
+            fi
+          else
+            echo "No v2 CI paths changed; build-and-test will be reported as skipped/success."
+          fi
+
+  build-go:
+    needs: required-context-scope
+    # release-gate/* is created only by tagged-release.yml and carries only CHANGELOG.md/changelog.d changes; report the required context immediately (#10863).
+    if: ${{ always() && (needs.required-context-scope.result != 'success' || needs.required-context-scope.outputs.run-ci == 'true') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-gate/')) }}
+    # Required on v5: keep on the self-hosted pool so a GitHub-hosted runner
+    # outage does not make otherwise-mergeable PRs impossible to merge.
+    runs-on: ${{ !inputs.integration_candidate && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.HIVE_RUNNER_LABELS_OKE && fromJSON(vars.HIVE_RUNNER_OKE_SHARE || '0') >= (endsWith(github.run_id, '0') && 10 || endsWith(github.run_id, '1') && 20 || endsWith(github.run_id, '2') && 30 || endsWith(github.run_id, '3') && 40 || endsWith(github.run_id, '4') && 50 || endsWith(github.run_id, '5') && 60 || endsWith(github.run_id, '6') && 70 || endsWith(github.run_id, '7') && 80 || endsWith(github.run_id, '8') && 90 || 100) && vars.HIVE_RUNNER_LABELS_OKE || vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      # Non-code diff classification: when a PR's every changed path is
+      # provably outside the Go and runtime surface (.github/scripts/
+      # non-code-diff.sh), this lane still runs and reports success — the
+      # required `build-go` context can never go missing — but every step
+      # below is skipped. Push and scheduled runs test it in full. Anything
+      # the classifier cannot reason about runs the lane (fail toward
+      # building).
+      - name: Non-code diff selection
+        id: select
+        working-directory: .
+        env:
+          NON_CODE: ${{ needs.required-context-scope.outputs.non-code-diff }}
+        run: |
+          if [ "$NON_CODE" = true ]; then
+            echo "Non-code diff: the Go tree is not affected by this diff; reporting success without building. Push and scheduled runs test it in full."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.select.outputs.run == 'true'
+        with:
+          persist-credentials: ${{ !inputs.integration_candidate }}
+      - name: Ensure PyYAML on self-hosted runners
+        if: steps.select.outputs.run == 'true'
+        working-directory: .
+        run: |
+          python3 -c "import yaml" 2>/dev/null && exit 0
+          # A stale or unreachable third-party apt index (e.g. a PPA 503) must not block the install.
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq python3-yaml && exit 0
+          # Noble (Python 3.12) refuses --user installs under PEP 668 without --break-system-packages.
+          python3 -m pip install --user -q --break-system-packages pyyaml \
+            || { curl -sS https://bootstrap.pypa.io/get-pip.py | python3 - --user -q --break-system-packages && python3 -m pip install --user -q --break-system-packages pyyaml; }
+
+      - name: Check readonly candidate CI generation
+        if: steps.select.outputs.run == 'true'
+        working-directory: .
+        run: |
+          python3 .github/scripts/generate-integration-ci.py --check
+          python3 .github/scripts/test-generate-integration-ci.py
+
+      # Populate the shared node-local Go tool cache under the runner pods'
+      # node-wide lock before setup-go, so parallel jobs on a cold cache (a
+      # src/go.mod bump) stop clobbering each other's rm -rf + copy (#11175,
+      # #10234). Never fails the job.
+      - name: Warm shared Go tool cache (serialize the cold-cache population)
+        if: steps.select.outputs.run == 'true'
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/go-toolcache-guard.sh"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.select.outputs.run == 'true'
+        with:
+          cache: false
+          go-version-file: src/go.mod
+      - name: Guard shared Go cache (fall back when the runner volume is full)
+        if: steps.select.outputs.run == 'true'
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/go-cache-guard.sh"
+      # Opt-in remote Go build cache (HIVE_GOCACHEPROG, default off): read-only here,
+      # local GOCACHE fallback when the backend is unreachable. See .github/actions/gocacheprog.
+      - name: Remote Go build cache (read-only, flag-gated)
+        if: steps.select.outputs.run == 'true'
+        uses: ./.github/actions/gocacheprog
+        with:
+          mode: read
+          flavor: plain
+          enabled: ${{ vars.HIVE_GOCACHEPROG }}
+          endpoint: ${{ vars.HIVE_GOCACHEPROG_ENDPOINT }}
+          access-key-id: ${{ secrets.HIVE_GOCACHEPROG_RO_KEY }}
+          access-key-secret: ${{ secrets.HIVE_GOCACHEPROG_RO_SECRET }}
+          head-repo: ${{ github.event.pull_request.head.repo.full_name }}
+      # Fill GOMODCACHE up front with bounded retries so a transient
+      # proxy.golang.org stream reset (INTERNAL_ERROR, #14976) cannot fail the
+      # job's first module-fetching step; see .github/actions/go-mod-download-retry.
+      - name: Download Go modules (retry transient proxy resets)
+        if: steps.select.outputs.run == 'true'
+        uses: ./.github/actions/go-mod-download-retry
+
+      # Warm compile cache (#7480 follow-up): the warm-build-cache job on every
+      # v4 push compiles the whole tree (race + norace) and saves GOCACHE keyed
+      # by SHA; PR jobs restore the nearest ancestor via the prefix restore-key,
+      # turning the ~2-minute per-job -race recompile into an incremental one.
+      # Restore-only in PR jobs: balance/miss costs seconds, never correctness.
+      - name: Restore warm Go build cache
+        if: ${{ steps.select.outputs.run == 'true' && (!contains(vars.HIVE_RUNNER_LABELS, 'hive-runners')) }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: hive-go-build-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            hive-go-build-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build
+        if: steps.select.outputs.run == 'true'
+        run: go build ./cmd/hive/
+
+      # The crux binary and the durable Crux lane now come from the external
+      # module github.com/hivecommons/crux (that module's own CI owns their
+      # tests). This line still builds the root-module host and exercises the
+      # Hive participant against the published module.
+      - name: Build crux host and durable participant
+        if: steps.select.outputs.run == 'true'
+        run: |
+          go build -o /dev/null ./cmd/crux
+          go test -race -timeout 3m ./pkg/laneparticipant
+
+      - name: CI install tool apt cache tests
+        if: steps.select.outputs.run == 'true'
+        working-directory: .
+        run: bash .github/scripts/test-ci-install-tool-apt-cache.sh
+
+      - name: Go cache guard tests
+        if: steps.select.outputs.run == 'true'
+        working-directory: .
+        run: bash .github/scripts/test-go-cache-guard.sh
+
+      - name: Go tool cache guard tests
+        if: steps.select.outputs.run == 'true'
+        working-directory: .
+        run: bash .github/scripts/test-go-toolcache-guard.sh
+
+      - name: Runner cache prune tests
+        if: steps.select.outputs.run == 'true'
+        working-directory: .
+        run: python3 .github/scripts/test-runner-cache-prune.py
+
+      - name: Patch coverage script tests
+        if: steps.select.outputs.run == 'true'
+        working-directory: .
+        run: bash .github/scripts/test-patch-coverage.sh
+
+      # Runner-infra classifier, rerun-once guard and rate alert (#9664):
+      # hermetic, real 2026-09-29 log excerpts as fixtures, about a second.
+      - name: CI infra classifier tests
+        if: steps.select.outputs.run == 'true'
+        working-directory: .
+        run: python3 .github/scripts/test-ci-infra.py
+
+      # mirror.gcr.io 429 build retry decision (#20622): hermetic, buildx
+      # output excerpts from real 2026-11-30 failures, under a second.
+      - name: Docker base registry retry tests
+        if: steps.select.outputs.run == 'true'
+        working-directory: .
+        run: python3 .github/scripts/test-docker-base-registry-retry.py
+
+      - name: Docker affected-image selector tests
+        if: steps.select.outputs.run == 'true'
+        working-directory: .
+        run: python3 .github/scripts/test-docker-affected-images.py
+
+      # test-rest selector and non-code diff classification (#23910
+      # follow-up): hermetic bash, exercises the shard skip logic and the
+      # non-code allowlist against the real path shapes of #23896/#23898.
+      - name: Test selection script tests
+        if: steps.select.outputs.run == 'true'
+        working-directory: .
+        run: bash .github/scripts/test-rest-selector.sh
+
+      - name: Vet
+        if: steps.select.outputs.run == 'true'
+        run: go vet ./...
+
+      # The model list-price table behind /api/cost is refreshed weekly by
+      # price-table-refresh.yml (which also re-dates it after 30 quiet days).
+      # If that stops happening the Cost panel silently drifts from reality,
+      # so a table older than 60 days fails here: merge the open
+      # bot/price-table-refresh PR, or run `go run ./internal/tools/pricetable`.
+      - name: Price table staleness guard
+        if: steps.select.outputs.run == 'true'
+        run: go run ./internal/tools/pricetable --check-age 60
+
+  contract-tests:
+    needs: required-context-scope
+    if: ${{ always() && (needs.required-context-scope.result != 'success' || needs.required-context-scope.outputs.run-ci == 'true') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-gate/')) }}
+    runs-on: ${{ !inputs.integration_candidate && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.HIVE_RUNNER_LABELS_OKE && fromJSON(vars.HIVE_RUNNER_OKE_SHARE || '0') >= (endsWith(github.run_id, '0') && 10 || endsWith(github.run_id, '1') && 20 || endsWith(github.run_id, '2') && 30 || endsWith(github.run_id, '3') && 40 || endsWith(github.run_id, '4') && 50 || endsWith(github.run_id, '5') && 60 || endsWith(github.run_id, '6') && 70 || endsWith(github.run_id, '7') && 80 || endsWith(github.run_id, '8') && 90 || 100) && vars.HIVE_RUNNER_LABELS_OKE || vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: src
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Ensure PyYAML on self-hosted runners
-        working-directory: .
-        run: python3 -c "import yaml" 2>/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml; } || { curl -sS https://bootstrap.pypa.io/get-pip.py | python3 - --user -q && python3 -m pip install --user -q pyyaml; }
-
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.11'
-          cache-dependency-path: src/go.sum
-
-      - name: Build
-        run: go build ./cmd/hive/
-
-      - name: Vet
-        run: go vet ./...
+          persist-credentials: ${{ !inputs.integration_candidate }}
+      - name: Ensure PyYAML on self-hosted runners
+        run: |
+          python3 -c "import yaml" 2>/dev/null && exit 0
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq python3-yaml && exit 0
+          python3 -m pip install --user -q --break-system-packages pyyaml \
+            || { curl -sS https://bootstrap.pypa.io/get-pip.py | python3 - --user -q --break-system-packages && python3 -m pip install --user -q --break-system-packages pyyaml; }
 
       # The entrypoint decides which file a hive boots its config from. The
       # hive.yaml.bak -> hive.yaml.runtime migration must keep reading the
@@ -99,6 +394,19 @@ jobs:
           HIVE_TEST_REQUIRE_BEHAVIOURAL: '1'
         run: bash deploy/test_entrypoint_dangling_keyfile.sh
 
+      # #6489: `Open a terminal` 503ed forever on a standalone, non-hub-provisioned
+      # docker-compose spoke — terminalassert.SigningKey() (hub.TerminalSigningKey)
+      # had no lane left once HIVE_TERMINAL_KEY and HIVE_HUB_SECRET+HIVE_ID were
+      # both absent (audit N3 deliberately removed the fleet-uniform fallbacks
+      # that used to sit there). hive_ensure_terminal_signing_key now auto-
+      # provisions a persisted per-instance key and exports it as
+      # HIVE_TERMINAL_KEY before either the Go binary or the Node proxy starts, so
+      # both processes agree on it from their first request. EXECUTES the real
+      # function extracted from the shipped entrypoint, so a regression fails the
+      # PR rather than a standalone hive.
+      - name: Entrypoint standalone terminal-key fallback tests (#6489)
+        run: bash deploy/test_entrypoint_terminal_key_fallback.sh
+
       # #5369: the `chown -R dev:node /data` in the entrypoint's root phase is
       # guarded on `[ "$DATA_OWNER" != "1001" ]`, and the Dockerfile already
       # does that chown at BUILD time — so the guard is false on every normal
@@ -115,6 +423,35 @@ jobs:
       - name: Entrypoint /data ownership invariant (#5369)
         run: bash deploy/test_entrypoint_data_ownership.sh
 
+      # #5525: when /data is a PVC mounted over the image's prepared directory,
+      # recursive UID isolation must run in the background and gate agent launch
+      # on per-UID/revision markers instead of blocking startup on chown.
+      - name: Entrypoint UID-isolation migration (#5525)
+        run: bash deploy/test_entrypoint_uid_isolation.sh
+
+      # #9592: agent UIDs are stable across restarts and roster changes. The
+      # persisted /data map wins, first boot adopts existing PVC owners, and
+      # the guard repairs mismatched per-agent state before launch.
+      - name: Entrypoint stable agent UID allocation (#9592)
+        run: bash deploy/test_entrypoint_uid_stable.sh
+
+      # #13166: replicas: copies exist only in memory, so the entrypoint must
+      # derive <agent>-2 .. <agent>-N from the config to give each one a user,
+      # private token group and readable token cache.
+      - name: Entrypoint replica agent names (#13166)
+        run: bash deploy/test_entrypoint_replica_names.sh
+      - name: Entrypoint reserved agent names (#21648)
+        run: bash deploy/test_entrypoint_reserved_agent_names.sh
+
+      # #6287: the token-access audit log (GET /api/token-access) was
+      # dev:node 0664 while every agent UID is in group node, so the audited
+      # agents could truncate or forge their own trail. Fixed on v5 by #6303
+      # and backported here by #7523. Pins the invariant on the shipped
+      # entrypoint and wrappers: the log is dev-owned 0600, the wrappers write
+      # only to the drop-box spool, and no chmod loosens it.
+      - name: Entrypoint token-access audit log not agent-writable (#6287)
+        run: bash deploy/test_entrypoint_token_access_audit.sh
+
       # #5370: the arm64 lane probed the PUBLISHED image, so on a PR it
       # validated code already on v4 rather than the change proposed — a PR
       # fixing a startup bug stayed red, one introducing a startup bug went
@@ -125,6 +462,14 @@ jobs:
       # (#4336) is untouched.
       - name: arm64 lane probes PR code, not the published image (#5370)
         run: bash deploy/test_arm64_lane_probes_pr_code.sh
+
+      # The hive posts `verify PR contents`, `PR Type` and `PR Issue` as commit
+      # statuses; pr-verifier.yml (a pull_request_target workflow, blocked by
+      # default on public repositories from 2026-12-02) is retired (#19040).
+      # This pins that no workflow comes back as a second source of those
+      # required names, and that the verdict code the Go port replays stays.
+      - name: The hive is the only source of the PR-contents gate (#19040)
+        run: bash deploy/test_pr_verifier_advisory.sh
 
       # Supply-chain pins regress SILENTLY. The PI_VERSION pin (#3443) landed on
       # v2, and a sync/v2-into-v4-* merge resolved the conflict in favour of the
@@ -146,6 +491,25 @@ jobs:
       - name: Stable soak promotion policy (#5974)
         run: bash scripts/test-promote-stable.sh
 
+      # #6588: PRs that resolve somebody else's issue credit the filer with a
+      # Co-authored-by trailer, and scripts/issue-coauthor.sh builds it. A
+      # wrong trailer is worse than none — GitHub silently ignores an address
+      # it cannot resolve, so the credit looks recorded while nothing was
+      # credited. Drives the script against a stubbed API (no network, no
+      # token) over every shape that matters, and pins the invariant that
+      # co-authoring is attribution and never sign-off: a co-authored commit
+      # must still pass DCO, and a commit carrying ONLY a co-author trailer
+      # must still fail it.
+      - name: Issue co-author trailer helper (#6588)
+        run: bash scripts/test-issue-coauthor.sh
+
+      # #9746: an open issue closes when its reporter or a maintainer confirms
+      # the fix in a comment (/fixed, or plain language on a likely-done
+      # issue). Drives the grammar, negation guard and authorisation against a
+      # stubbed API so a false-positive close cannot land unnoticed.
+      - name: Issue confirm-fixed command (#9746)
+        run: bash scripts/test-issue-confirm-fixed.sh
+
       # #5142: v4.0.1 failed to publish twice in a row inside tagged-release.yml's
       # final push — once on GH006 propagation lag (branch protection had not
       # yet ingested the just-earned gate check), once on a non-fast-forward
@@ -156,6 +520,23 @@ jobs:
       # every branch of that state machine with a stubbed git.
       - name: Release push retry/deferral state machine (#5142)
         run: bash scripts/test-release-push-retry.sh
+
+      # #24045: the release merge writes a commit into protected history, so its
+      # sign-off can only be supplied by the merge call and only verified by
+      # reading the commit back. Pin both halves here instead of discovering a
+      # regression a day later on the next v6 -> v7 forward merge, where the
+      # commits are already unrepairable.
+      - name: Release merge commit carries a sign-off (#24045)
+        run: bash scripts/test-tagged-release-signoff.sh
+
+      # #6419: docker.yml's `gate` job calls this helper to refuse a dispatched
+      # `release_sha` that is well-formed hex but not actually reachable from
+      # the branch being built — otherwise any `actions: write` principal could
+      # publish an unreviewed commit under a release line's moving tags. Drive
+      # the helper against real fixture git histories rather than trusting the
+      # workflow's inline call to be correct.
+      - name: release_sha ancestry guard (#6419)
+        run: bash scripts/test-check-release-sha-ancestry.sh
 
       # #5675: changelog entries land as changelog.d/ fragments and
       # tagged-release.yml folds them into CHANGELOG.md's Unreleased section
@@ -170,6 +551,14 @@ jobs:
       - name: Changelog fragment compiler properties (#5675)
         run: bash scripts/test-compile-changelog.sh
 
+      # #24596: changelog-fragment-guard.yml's autofix creates exactly the file
+      # the guard names from the PR title and branch, so pin the naming (title,
+      # then branch, then `changed`), the slug sanitising that keeps a hostile
+      # branch inside changelog.d/, and that only a missing fragment produces a
+      # suggestion.
+      - name: Changelog fragment guard names the fragment (#24596)
+        run: bash scripts/test-check-changelog-fragment.sh
+
       # #5934: a hand-rescued v4.8.0 tag had no GitHub Release, and v4.9.0's
       # dated changelog heading was empty while generated release notes still
       # listed shipped PRs. The tagged release workflow now uses the tagged
@@ -178,6 +567,8 @@ jobs:
       # so tags do not become ledger entries with unusable bodies.
       - name: Release notes extraction fallback (#5934)
         run: bash scripts/test-extract-release-notes.sh
+      - name: Release notes size cap under GitHub's body limit
+        run: bash scripts/test-release-notes-cap.sh
 
       # #4206: the standalone stack's image references live in exactly one
       # place, src/deploy/standalone-images.sh, so the Docker Compose assets
@@ -300,6 +691,10 @@ jobs:
         working-directory: .
         run: bash bin/test_gh_wrapper_gates.sh
 
+      - name: go-wrapper gate tests
+        working-directory: .
+        run: bash bin/go-wrapper.test.sh
+
       # bin/enumerate-actionable.sh writes the actionable.json that
       # merge-gate.sh, kick-agents.sh and the dashboard's contribute lane
       # (src/pkg/dashboard/contribute_ws.go) consume instead of running their
@@ -314,6 +709,37 @@ jobs:
       - name: enumerate-actionable contract tests
         working-directory: .
         run: bash bin/test_enumerate_actionable.sh
+
+      # bin/issue-classifier.sh is the pre-kick stage that stamps every
+      # actionable issue with complexity_tier / model_recommendation /
+      # is_tracker / lane / cluster_key — fields kick-agents.sh inlines into
+      # every kick and agents are told to trust rather than re-derive. The
+      # suite (#7810) EXECUTES a path-rewritten copy against fixture documents
+      # and a harness-owned classification: config; 40 assertions, ~2s.
+      - name: issue-classifier contract tests (tiers, lanes, clustering)
+        working-directory: .
+        run: bash bin/test_issue_classifier.sh
+
+      # bin/nous-hive-gate.py is the agent side of the Nous gate protocol
+      # (RFC #11585 part 3, #11696): it publishes <nous_dir>/gates/pending.json
+      # and waits for the owner's decision.json written by the hive. Before
+      # #11696 it PUT to the owner-only gate-decision endpoint and every gate
+      # silently rejected. Hermetic (temp Nous root, sub-second polling, no
+      # network); 24 assertions, ~5s.
+      - name: nous-hive-gate contract tests (file-based gate protocol)
+        working-directory: .
+        run: bash bin/test_nous_hive_gate.sh
+
+      # bin/hive-gh.sh is the compact `gh --json` projection front for the
+      # common read verbs (#12127). Its one job is to shrink what lands in an
+      # agent's context WITHOUT hiding a field a merge/authorization gate
+      # reads (labels, author, head SHA, mergeable state, review decision,
+      # check conclusions) and WITHOUT closing the explicit full-fetch path.
+      # This EXECUTES the script against a stub gh that applies the real jq
+      # filters and asserts on the argv and the reshaped payload.
+      - name: hive-gh compact projection contract tests
+        working-directory: .
+        run: bash bin/test_hive_gh.sh
 
       # bin/kick-governor.sh (923 lines, called from bin/hive.sh, run every 15
       # min via kick-governor.timer) is the adaptive kick decision engine that
@@ -383,6 +809,18 @@ jobs:
       - name: dibs cutover verification contract (#5925)
         working-directory: .
         run: bash bin/test_dibs_cutover_verify.sh
+
+      # #6430: the anomaly detector fired only on increases (an error event
+      # more than 2x its 7-day baseline). A domain migration collapses real
+      # pages/events instead — not an error event — so nothing in the old
+      # code path could have flagged it, and nothing would flag a recurrence.
+      # This EXECUTES bin/ga4_anomaly_lib.py's compute_anomalies() directly —
+      # no google-analytics-data library, no service account key, no network —
+      # and asserts both arms: the pre-existing spike trigger is unchanged,
+      # and a real page/event falling below the drop floor is now reported.
+      - name: GA4 anomaly detector drop-arm contract (#6430)
+        working-directory: .
+        run: bash bin/test_ga4_anomaly_detector.sh
 
       # #4289: git-credential-hive.sh is the fetch/clone AND push credential
       # source for every agent. Its mode block used to exit 1 in ADVISORY/
@@ -520,6 +958,10 @@ jobs:
         working-directory: .
         run: bash bin/test_hive_podman_setup.sh
 
+      - name: hivectl contributor bootstrap (#8200)
+        working-directory: .
+        run: bash bin/test_hivectl_bootstrap.sh
+
       # #4378: the deliberate manual update and rollback. The unit ships a
       # FLOATING tag, so the pin that makes a rollback possible lives in a
       # Quadlet drop-in; the suite holds the two properties that make it a
@@ -548,13 +990,37 @@ jobs:
         working-directory: .
         run: bash bin/gh-wrapper.test.sh
 
+      - name: repo-toolchain manifest tests (#7925)
+        working-directory: .
+        run: bash bin/repo-toolchain.test.sh
+
       - name: hive-open-issue helper tests
         working-directory: .
         run: bash bin/test_hive_open_issue.sh
 
+      - name: hive-open-pr helper tests
+        working-directory: .
+        run: bash bin/test_hive_open_pr.sh
+
       - name: hive-review helper tests
         working-directory: .
         run: bash bin/test_hive_review.sh
+
+      - name: local reviewer farm trust gate and claim tests
+        working-directory: .
+        run: bash bin/reviewer-farm.test.sh
+
+      - name: hive-topic helper tests
+        working-directory: .
+        run: bash bin/test_hive_topic.sh
+
+      - name: hive-step-done helper tests
+        working-directory: .
+        run: bash bin/test_hive_step_done.sh
+
+      - name: hive-step-progress helper tests
+        working-directory: .
+        run: bash bin/test_hive_step_progress.sh
 
       - name: Shared CI baseline classifier tests
         working-directory: .
@@ -568,22 +1034,115 @@ jobs:
         working-directory: .
         run: bash bin/test_bin_suites_wired.sh
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      # The node half of the same rule (#24949): every bin/**/*.test.js must
+      # be run by a workflow. The agent-pane guard's own node test from
+      # #24886 was not, and only a guard could notice — nothing fails when a
+      # test file is simply never named.
+      - name: Every bin/ node test suite is wired into a workflow (#24949)
+        working-directory: .
+        run: bash bin/test_bin_js_suites_wired.sh
+
+  runtime-tests:
+    needs: required-context-scope
+    if: ${{ always() && (needs.required-context-scope.result != 'success' || needs.required-context-scope.outputs.run-ci == 'true') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-gate/')) }}
+    runs-on: ${{ !inputs.integration_candidate && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.HIVE_RUNNER_LABELS_OKE && fromJSON(vars.HIVE_RUNNER_OKE_SHARE || '0') >= (endsWith(github.run_id, '0') && 10 || endsWith(github.run_id, '1') && 20 || endsWith(github.run_id, '2') && 30 || endsWith(github.run_id, '3') && 40 || endsWith(github.run_id, '4') && 50 || endsWith(github.run_id, '5') && 60 || endsWith(github.run_id, '6') && 70 || endsWith(github.run_id, '7') && 80 || endsWith(github.run_id, '8') && 90 || 100) && vars.HIVE_RUNNER_LABELS_OKE || vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: ${{ !inputs.integration_candidate }}
+      - name: Ensure PyYAML on self-hosted runners
+        run: |
+          python3 -c "import yaml" 2>/dev/null && exit 0
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq python3-yaml && exit 0
+          python3 -m pip install --user -q --break-system-packages pyyaml \
+            || { curl -sS https://bootstrap.pypa.io/get-pip.py | python3 - --user -q --break-system-packages && python3 -m pip install --user -q --break-system-packages pyyaml; }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
+      - name: Guard shared node tool cache (repair a half-written entry)
+        # setup-node reports "Found in cache" for a node/<ver>/x64 entry whose
+        # .complete marker exists but bin/npm does not (#10505, #10518). The
+        # canary repairs this too, but its cron is starved to a ~5h cadence, so
+        # heal the node from the hot path: drop the marker (never the directory,
+        # a sibling job may be mid-run) so the next job re-extracts.
+        if: ${{ always() }}
+        run: |
+          set -u
+          command -v npm >/dev/null 2>&1 && exit 0
+          for marker in "${RUNNER_TOOL_CACHE:-/nonexistent}"/node/*/x64.complete; do
+            [ -e "$marker" ] || continue
+            dir="${marker%.complete}"
+            [ -x "$dir/bin/npm" ] && continue
+            echo "::warning::node tool cache $dir has a .complete marker but no executable bin/npm; removing the marker so the next job on $RUNNER_NAME rebuilds it"
+            rm -f "$marker"
+          done
+          echo "::error::npm is not on PATH after actions/setup-node on $RUNNER_NAME (half-written shared tool cache, see #10518); marker removed, re-run this job"
+          exit 1
 
       - name: Proxy Tests
         run: cd proxy && npm ci && npm test
 
-      # bin/contributor-relay.sh is JavaScript run by node despite the .sh
-      # extension; node --check needs a .js path, so check a copy.
+      # src/pkg/dashboard/*.test.js are node:test helper suites that the
+      # dashboard/ npm test does not cover (#13566).
+      - name: Dashboard helper tests
+        working-directory: .
+        run: node --test src/pkg/dashboard/*.test.js
+
+      # The Commons web page script (src/pkg/hivectl/commands/hives_web_tree.js)
+      # runs in a vm against a fake DOM; keyboard-focus regressions live here.
+      - name: Commons web page tests
+        working-directory: .
+        run: node --test src/pkg/hivectl/commands/*.test.js
+
+      - name: Integration candidate materializer contracts
+        working-directory: .
+        run: node --test .github/scripts/integration-*.test.cjs
+
+      # bin/contributor-relay.js used to carry the source under a misleading
+      # .sh name (kubestellar/hive#6429), which needed a copy trick for
+      # node --check. It is a real .js file now; check it and its lib/ module
+      # directly. bin/contributor-relay.sh is kept only as a thin POSIX-sh
+      # compat wrapper for deployments that still invoke the old path;
+      # bash -n validates it here.
       - name: Contributor Relay Syntax + Tests
         working-directory: .
         run: |
           bash bin/contributor-agent.test.sh
-          cp bin/contributor-relay.sh "${RUNNER_TEMP}/contributor-relay.js"
-          node --check "${RUNNER_TEMP}/contributor-relay.js"
+          node --check bin/contributor-relay.js
+          node --check bin/fakehub/fakehub.js
+          node --check bin/lib/pane-classifier.js
+          node --check bin/lib/relay-audit.js
+          node --check bin/lib/relay-audit-shim.js
+          bash -n bin/contributor-relay.sh
           node bin/contributor-relay.test.js
+          node --test bin/mlx-backend.test.js
+          node --test bin/model-rotation.test.js
+          # bin/lib suites (#24949): the agent-pane guard's own test from
+          # #24886 shipped unwired; no workflow ran it, so a regression in
+          # the node side of the guard would have merged green. Glob the
+          # whole directory so the next bin/lib test cannot be missed the
+          # same way; bin/test_bin_js_suites_wired.sh fails if one ever is.
+          node --test bin/lib/*.test.js
+
+      # bin/vibe-kanban-mirror.js (#10641): report-only hive → vibe-kanban
+      # mirror, exercised against a fake MCP stdio server.
+      - name: vibe-kanban mirror tests
+        working-directory: .
+        run: |
+          node --check bin/vibe-kanban-mirror.js
+          node bin/vibe-kanban-mirror.test.js
+
+      # src/pkg/dashboard/*.test.js lift inline helpers out of
+      # static/index.html and run them under node:test; nothing else
+      # executes them, so run the whole glob here.
+      - name: Dashboard inline JS helper tests
+        working-directory: .
+        run: node --test src/pkg/dashboard/*.test.js
 
       # backend-smoke.yml's failure-issue script runs only on a scheduled
       # failure, in production, and its output is an issue somebody acts on —
@@ -595,6 +1154,17 @@ jobs:
         working-directory: .
         run: bash bin/test_backend_smoke_attribution.sh
 
+      # The other half of "this lane says the true thing" (#6086): it must pin
+      # THIS repository's contributor image, not upstream's. The lane exists to
+      # run the checkout's suite against the CLIs the image ships, and a
+      # hard-coded org made a fork's lane exercise upstream's binaries and stay
+      # green regardless of its own. Extracts the selection step and runs it
+      # against a stubbed podman, because the cases that matter -- lowercasing
+      # an uppercase owner, and the fallback being loud -- a grep cannot see.
+      - name: Backend smoke pins this repository's contributor image
+        working-directory: .
+        run: bash bin/test_backend_smoke_image_owner.sh
+
       # Keyless subset of the backend smoke: backend-list/Dockerfile-pin drift
       # checks plus the stub wire-contract scenarios (real relay, fake hub, a
       # stub CLI binary — no credentials, no network beyond localhost). The
@@ -603,6 +1173,13 @@ jobs:
       - name: Backend smoke (keyless subset)
         working-directory: .
         run: bash bin/test_backend_smoke.sh
+
+      # The published fake-hub fixture's own contract (#24541): the fake hub
+      # + fake-claude + the REAL relay end to end, asserted through
+      # /_fake/state. Keyless, no AI quota, localhost only.
+      - name: Fake-hub fixture contract (#24541)
+        working-directory: .
+        run: bash bin/test_fakehub_fixture.sh
 
       # `just contribute-k8s` now emits a runnable contributor workload (#2549):
       # a headless Deployment (#2660) with a status-file probe. This runs the
@@ -617,16 +1194,22 @@ jobs:
       # had passed. The releases CDN stayed up throughout; a pinned URL with a
       # checksum has no API dependency at all. Bump the version and hash
       # together, deliberately.
+      # The CDN itself still 504s transiently (#17357), hence the curl
+      # --retry flags; sha256sum still gates whatever is fetched.
       - name: Install just
         run: |
           set -euo pipefail
           JUST_VERSION=1.58.0
           JUST_SHA256=4a5cc2f53e6f0f8c59092a6cc38291eb729d46a7dd95d3ae582008881b84931d
-          curl -fsSL -o /tmp/just.tgz "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors -o /tmp/just.tgz "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
           echo "${JUST_SHA256}  /tmp/just.tgz" | sha256sum -c -
           tar -xzf /tmp/just.tgz -C /tmp just
           sudo install -m 0755 /tmp/just /usr/local/bin/just
           just --version
+      - name: Contributor launch admission
+        working-directory: .
+        run: node --test bin/contributor-admission.test.js
+
       - name: Contributor K8s Workload Generation
         working-directory: .
         env:
@@ -661,6 +1244,68 @@ jobs:
         working-directory: .
         run: bash src/deploy/test_ttyd_url_arg.sh
 
+      # #23978 decided the ttyd transport in the entrypoint and exported it as
+      # HIVE_TTYD_TRANSPORT — without assigning it, so the value was empty. The
+      # Go dashboard and the Node proxy then dialed TCP :7681 while ttyd was on
+      # its Unix socket, and every /terminal/ answered 502 "Terminal
+      # unavailable". This runs the real decision block in a child bash and
+      # asserts on the environment that child inherits, for the socket branch
+      # and both TCP paths. The variable name is read out of
+      # src/pkg/dashboard/terminal_proxy.go, so the two cannot drift apart.
+      - name: ttyd transport decision reaches child processes (#23978)
+        working-directory: .
+        run: bash src/deploy/test_ttyd_transport_export.sh
+
+      - name: ttyd attach scrubs the environment before su-exec (GHSA-4gvf-ww8h-xwq9)
+        working-directory: .
+        run: bash src/deploy/test_ttyd_attach_env_scrub.sh
+
+
+      # The browser terminal's attach helper falls back to the DEFAULT tmux
+      # socket when agents share one UID. It assumed that socket lived under
+      # dev's passwd uid (/tmp/tmux-1001), but under OpenShift's restricted
+      # SCC the container runs as an arbitrary uid with no passwd entry, so
+      # every session was alive on /tmp/tmux-<arbitrary>/default while the
+      # dashboard polled /tmp/tmux-1001/default for 900s. This stubs `id`,
+      # starts real tmux servers at the paths each uid layout would use, and
+      # asserts the helper attaches to the right one. Skips where tmux is
+      # absent.
+      - name: ttyd finds the default tmux socket under an arbitrary container UID
+        working-directory: .
+        run: bash src/deploy/test_ttyd_default_socket_uid.sh
+
+      # The browser terminal's attach helper resolved a session by walking
+      # every tmux socket directory and trusting whichever socket carried the
+      # session name, so with per-agent UIDs one agent could plant a socket
+      # named for another agent and have the operator's terminal attach to a
+      # server it controls. The uid map now ties a socket's owner uid to one
+      # agent name and the helper refuses anything else (and fails closed
+      # when the map cannot be read). The cross-uid attach also runs with a
+      # scrubbed environment. Skips where tmux or python3 is absent.
+      - name: ttyd refuses a tmux socket another agent planted
+        working-directory: .
+        run: bash src/deploy/test_ttyd_socket_owner_trust.sh
+
+      - name: ttyd refuses a user-session attach without its per-session token
+        working-directory: .
+        run: bash src/deploy/test_ttyd_session_attach_token.sh
+
+      # The browser terminal's tmux client must end when the browser does:
+      # ttyd's SIGHUP has to reach the attach helper (not be inherited ignored
+      # from the entrypoint) and the helper has to detach its client, or every
+      # reload leaves one more client attached ("26 attached").
+      - name: ttyd-tmux.sh ends its tmux client when ttyd hangs up
+        working-directory: .
+        run: bash src/deploy/test_ttyd_attach_hangup.sh
+
+      - name: ttyd attaches a user session read-only without its write token
+        working-directory: .
+        run: bash src/deploy/test_ttyd_session_readonly_attach.sh
+
+      - name: ttyd-tmux.sh keeps terminal options while any viewer remains (#23428)
+        working-directory: .
+        run: bash src/deploy/test_ttyd_multi_viewer_options.sh
+
       # #5435: hive-discord.service ran `node bot.js` with
       # WorkingDirectory=/tmp/hive/discord, resolving the executed code out of a
       # world-writable parent that is cleared on every reboot — a local user who
@@ -685,6 +1330,13 @@ jobs:
         working-directory: .
         run: bash src/deploy/test_hive_snapshot_unit_contract.sh
 
+      # #5936: hive-deploy.service must use the verified-snapshot copy path so
+      # root-installed files never come straight from the mutable /tmp/hive
+      # worktree.
+      - name: hive-deploy.service does not root-install planted code (#5936)
+        working-directory: .
+        run: bash src/deploy/test_hive_deploy_unit_contract.sh
+
       # #4440: the changelog reminder promises it "always succeeds" and "never
       # blocks a merge", and it did neither on a fork PR — GITHUB_TOKEN is
       # read-only there, the comment POST 403s, and `bash -e` made that a red
@@ -702,11 +1354,25 @@ jobs:
           HIVE_TEST_REQUIRE_BEHAVIOURAL: '1'
         run: bash src/deploy/test_changelog_reminder.sh
 
+      # #24037: the crux port reminder is built on the changelog reminder's
+      # #4440 lesson and promises the same two things — always succeeds, never
+      # blocks a merge — plus one of its own: a PR touching src/crux must be
+      # detected (a missed file is a false all-clear, the one failure mode a
+      # reminder cannot have). This runs the real step scripts against a stub
+      # gh, detection included. Registered individually, like every deploy
+      # test above: an unregistered test silently never runs.
+      - name: Crux port reminder never blocks a merge (#24037)
+        working-directory: .
+        env:
+          # Same #5388 guarantee as the changelog reminder suite above.
+          HIVE_TEST_REQUIRE_BEHAVIOURAL: '1'
+        run: bash src/deploy/test_crux_port_reminder.sh
+
       # #4408: `just contribute-move` relocates an already-registered
       # contributor identity to a new machine. The properties that matter are
       # not visible in the Justfile text — that the positional HIVE_HUB /
       # HIVE_REGISTRATION_TOKEN / CONTRIBUTOR_ID lists come out aligned and in
-      # the same order is a property of the loop, and bin/contributor-relay.sh
+      # the same order is a property of the loop, and bin/contributor-relay.js
       # pairs those lists by index (it refuses to start on a length mismatch and
       # sends the wrong token to the wrong hive on a transposed one). Getting the
       # partial-failure path wrong is worse: a reissued token cannot be
@@ -716,6 +1382,11 @@ jobs:
       - name: Contributor identity relocation (#4408)
         working-directory: .
         run: bash src/deploy/test_contribute_move.sh
+
+      # #19344/#19345: hub Deployment container set and secret env check.
+      - name: "Hub manifest check (#19344, #19345)"
+        working-directory: .
+        run: bash src/deploy/test_check_hub_manifest.sh
 
       # #5145: container mode resolves docker OR podman, but both hints printed
       # from INSIDE the container hardcoded docker — a container cannot see its
@@ -728,6 +1399,80 @@ jobs:
       - name: In-container attach hints name the real runtime (#5145)
         working-directory: .
         run: bash src/deploy/test_attach_hint_runtime.sh
+
+      - name: Isolated contributor Compose contract (#9188)
+        working-directory: .
+        run: |
+          # hive-runners lack python3-venv (ensurepip); the job's first step
+          # already guarantees PyYAML for the system python3, so fall back to it.
+          if python3 -m venv "$RUNNER_TEMP/isolated-contributor-tests" 2>/dev/null; then
+            "$RUNNER_TEMP/isolated-contributor-tests/bin/pip" install PyYAML==6.0.2
+            PY="$RUNNER_TEMP/isolated-contributor-tests/bin/python"
+          else
+            python3 -c "import yaml"
+            PY=python3
+          fi
+          "$PY" src/deploy/test_isolated_contributor_compose.py
+
+      # #20927: the CephFS usage report maps subvolumes to PV claimRefs and
+      # gates orphan deletion; its pure logic is unit-tested here.
+      - name: Ceph usage report logic (#20927)
+        working-directory: .
+        run: python3 -m unittest discover -s src/deploy/vllm-d/ceph-usage-report -p 'test_*.py' -v
+
+      # #6485: the default contributor container had no resource ceiling, so a
+      # healthy coding task could consume enough RAM and zram for systemd-oomd
+      # to kill it (or another process in the contributor's desktop session).
+      # Run the real recipe against stub Docker/Podman CLIs: this verifies the
+      # effective argv, operator overrides, and OOM/SIGKILL diagnostics rather
+      # than merely finding resource-related strings in the Justfile.
+      - name: Contributor containers enforce resource limits (#6485)
+        working-directory: .
+        env:
+          HIVE_TEST_REQUIRE_BEHAVIOURAL: '1'
+        run: bash src/deploy/test_contributor_container_resources.sh
+
+      - name: Contributor runtime selection and rootless Docker (#19076)
+        working-directory: .
+        env:
+          HIVE_TEST_REQUIRE_BEHAVIOURAL: '1'
+        run: bash src/deploy/test_contributor_runtime_selection.sh
+
+      # #22606: the launcher's own failure diagnostics (a container that died
+      # during startup, or exited non-zero after running) printed to the
+      # terminal only — an opted-in hive's console-diagnostics spool stayed
+      # silent on exactly the runs most worth diagnosing. Run the real recipe
+      # against a stub Docker so both reports are piped through
+      # bin/lib/contributor-console.js, and pin that a secret in the
+      # container's logs is sanitized before it reaches the spool.
+      - name: Launcher failure diagnostics reach the console-diagnostics spool (#22606)
+        working-directory: .
+        env:
+          HIVE_TEST_REQUIRE_BEHAVIOURAL: '1'
+        run: bash src/deploy/test_contributor_console_launcher_capture.sh
+
+      # #7836: container mode staged the contributor's ENTIRE ~/.claude — every
+      # transcript on the machine, the prompt history, paste cache, memory and
+      # CLAUDE.md — into the sandbox where third-party test suites run for
+      # real. Run the real recipe against a populated fake ~/.claude and a stub
+      # runtime, and assert what the container actually receives: the
+      # credential and settings files, nothing else. A source grep would pass
+      # on an allowlist that a later `cp -a` quietly undid.
+      - name: Contributor containers stage only the Claude credential and settings (#7836)
+        working-directory: .
+        env:
+          HIVE_TEST_REQUIRE_BEHAVIOURAL: '1'
+        run: bash src/deploy/test_contributor_claude_staging.sh
+      - name: Contributor containers do not stage the Copilot MCP writer lock (#21895)
+        working-directory: .
+        env:
+          HIVE_TEST_REQUIRE_BEHAVIOURAL: '1'
+        run: bash src/deploy/test_contributor_copilot_staging.sh
+      - name: Contributor containers stage env files, not the host's sourced config
+        working-directory: .
+        env:
+          HIVE_TEST_REQUIRE_BEHAVIOURAL: '1'
+        run: bash src/deploy/test_contributor_config_staging.sh
 
       # #5388 item 3: the guard on the skip discipline itself.
       #
@@ -823,9 +1568,47 @@ jobs:
       - name: Every src/deploy/ test suite is wired into a workflow (#5529)
         working-directory: .
         run: bash src/deploy/test_deploy_suites_wired.sh
+
+      # Runner labels must degrade to a GitHub-hosted runner where no fleet
+      # exists (#6083). A fork that inherits a bare [self-hosted, hive] gets
+      # jobs that queue forever, cannot be cancelled, and wedge the workflow's
+      # concurrency group behind them — silently, because a job that never
+      # starts reports nothing. Checked here rather than remembered: the
+      # fork-guarded spelling was added deliberately and three jobs in the same
+      # files were still left bare.
+      - name: Runner labels are fork-portable (#6083)
+        working-directory: .
+        run: bash src/deploy/test_runner_labels_portable.sh
+
+      - name: Build aggregate preserves scope fallback and rejects skipped lanes
+        working-directory: .
+        run: bash src/deploy/test_ci_build_lane_aggregate.sh
+
+  # Preserve the protected check name: every original step still gates it.
+  build-and-test:
+    needs: [required-context-scope, build-go, contract-tests, runtime-tests]
+    if: ${{ always() && !cancelled() && (needs.required-context-scope.result != 'success' || needs.required-context-scope.outputs.run-ci == 'true') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-gate/')) }}
+    runs-on: ${{ !inputs.integration_candidate && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.HIVE_RUNNER_LABELS_OKE && fromJSON(vars.HIVE_RUNNER_OKE_SHARE || '0') >= (endsWith(github.run_id, '0') && 10 || endsWith(github.run_id, '1') && 20 || endsWith(github.run_id, '2') && 30 || endsWith(github.run_id, '3') && 40 || endsWith(github.run_id, '4') && 50 || endsWith(github.run_id, '5') && 60 || endsWith(github.run_id, '6') && 70 || endsWith(github.run_id, '7') && 80 || endsWith(github.run_id, '8') && 90 || 100) && vars.HIVE_RUNNER_LABELS_OKE || vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - name: Require every build and contract lane
+        env:
+          SCOPE_RESULT: ${{ needs.required-context-scope.result }}
+          GO_RESULT: ${{ needs.build-go.result }}
+          CONTRACT_RESULT: ${{ needs.contract-tests.result }}
+          RUNTIME_RESULT: ${{ needs.runtime-tests.result }}
+        run: |
+          for result in "$GO_RESULT" "$CONTRACT_RESULT" "$RUNTIME_RESULT"; do
+            if [ "$result" != success ]; then
+              echo "::error::build-and-test requires successful Go, contract and runtime lanes (scope=$SCOPE_RESULT go=$GO_RESULT contracts=$CONTRACT_RESULT runtime=$RUNTIME_RESULT)"
+              exit 1
+            fi
+          done
+
   create-issue-on-failure:
-    if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/v2'
-    runs-on: ubuntu-24.04
+    if: "!inputs.integration_candidate && failure() && github.event_name == 'push' && github.ref == 'refs/heads/v2'"
+    runs-on: ${{ fromJSON(vars.HIVE_RUNNER_LABELS_OKE && fromJSON(vars.HIVE_RUNNER_OKE_SHARE || '0') >= (endsWith(github.run_id, '0') && 10 || endsWith(github.run_id, '1') && 20 || endsWith(github.run_id, '2') && 30 || endsWith(github.run_id, '3') && 40 || endsWith(github.run_id, '4') && 50 || endsWith(github.run_id, '5') && 60 || endsWith(github.run_id, '6') && 70 || endsWith(github.run_id, '7') && 80 || endsWith(github.run_id, '8') && 90 || 100) && vars.HIVE_RUNNER_LABELS_OKE || vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 10
     needs: build-and-test
     permissions:
       contents: read
@@ -879,15 +1662,151 @@ jobs:
   # `go build` within ~1 min, and a test-only failure lets these two run to
   # completion (~8 wasted runner-minutes). nightly-release still requires
   # BOTH build-and-test and docker, so the v2 nightly gate is unchanged.
+  # Builds every Dockerfile in the repo so a PR cannot break an image that is
+  # only discovered on the base branch. docker.yml builds nothing for feature
+  # branches any more (it used to build all six platform images per push,
+  # ~20 hosted-runner minutes, and that queue contention was the long pole on
+  # every PR) — this matrix is the sole pre-merge image compile gate. amd64
+  # only: the arm64 legs exist to publish, not to prove the Dockerfile builds.
+  # The hub/contributor legs run on pull_request only; on a push to a release
+  # line docker.yml builds and publishes them anyway.
   docker:
-    runs-on: ubuntu-24.04
+    name: docker (${{ matrix.name }})
+    needs: required-context-scope
+    if: ${{ always() && (needs.required-context-scope.result != 'success' || needs.required-context-scope.outputs.run-ci == 'true') }}
+    runs-on: ${{ !inputs.integration_candidate && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.HIVE_RUNNER_LABELS_OKE && fromJSON(vars.HIVE_RUNNER_OKE_SHARE || '0') >= (endsWith(github.run_id, '0') && 10 || endsWith(github.run_id, '1') && 20 || endsWith(github.run_id, '2') && 30 || endsWith(github.run_id, '3') && 40 || endsWith(github.run_id, '4') && 50 || endsWith(github.run_id, '5') && 60 || endsWith(github.run_id, '6') && 70 || endsWith(github.run_id, '7') && 80 || endsWith(github.run_id, '8') && 90 || 100) && vars.HIVE_RUNNER_LABELS_OKE || vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: hive
+            file: src/Dockerfile
+            smoke: "true"
+            cache_from: |
+              type=gha,scope=tmux-linux-amd64
+              type=registry,ref=ghcr.io/${{ github.repository_owner }}/hive-buildcache:whisper-linux-amd64
+          - name: hub
+            file: src/Dockerfile.hub
+            smoke: "false"
+            cache_from: ""
+          - name: contributor
+            file: src/Dockerfile.contributor
+            smoke: "false"
+            cache_from: type=gha,scope=contributor-linux-amd64
+          - name: mx
+            file: src/Dockerfile.mx
+            smoke: "false"
+            cache_from: ""
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Non-code diff classification: when a PR's every changed path is
+      # provably outside the Go and runtime surface (.github/scripts/
+      # non-code-diff.sh), every leg of this matrix still runs and reports
+      # success — the required `docker (contributor)` context can never go
+      # missing — but no image is built. Push and scheduled runs build in
+      # full. Anything the classifier cannot reason about builds (fail toward
+      # building).
+      - name: Non-code diff selection
+        id: select
+        env:
+          NON_CODE: ${{ needs.required-context-scope.outputs.non-code-diff }}
+        run: |
+          if [ "$NON_CODE" = true ]; then
+            echo "Non-code diff: no image source is affected by this diff; reporting success without building images. Push and scheduled runs test it in full."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.select.outputs.run == 'true'
+        with:
+          persist-credentials: ${{ !inputs.integration_candidate }}
+          # Dockerfile.hub does `COPY .git` to stamp the build with a git
+          # describe; a shallow clone makes that describe wrong, not absent.
+          fetch-depth: ${{ matrix.name == 'hub' && 0 || 1 }}
+
+      - name: Skip non-hive images on push
+        if: "!inputs.integration_candidate && github.event_name != 'pull_request' && matrix.name != 'hive'"
+        run: echo "skip=true" >> "$GITHUB_ENV"
+
+      # Go-only diffs: skip the legs whose Dockerfile build targets do not
+      # depend on a changed package (docker-affected-images.py). The leg still
+      # reports success, so every required `docker (...)` context is kept.
+      # Anything unprovable, any error and every non-pull-request run builds.
+      - name: Skip images this diff cannot change
+        if: steps.select.outputs.run == 'true' && !inputs.integration_candidate && github.event_name == 'pull_request' && vars.HIVE_AFFECTED_TEST_SELECTION != 'off'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LEG: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > "$RUNNER_TEMP/changed-files.txt"
+          images=$(python3 .github/scripts/docker-affected-images.py < "$RUNNER_TEMP/changed-files.txt")
+          echo "Affected images: $images"
+          if [ "$images" != all ]; then
+            case " $images " in
+              *" $LEG "*) ;;
+              *) echo "skip=true" >> "$GITHUB_ENV"; echo "No dependency of the $LEG image changed; reporting success without building it." ;;
+            esac
+          fi
+
+      - name: Set up Docker Buildx
+        if: env.skip != 'true' && steps.select.outputs.run == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+
+      - name: Resolve base image registry (mirror.gcr.io with docker.io fallback)
+        if: env.skip != 'true' && steps.select.outputs.run == 'true'
+        uses: ./.github/actions/docker-base-registry
+
+      # Read-only layer caches, same refs overlayfs-exec-guard and docker.yml
+      # use: contributor reads docker.yml's push-written gha scope, hive reads
+      # the tmux gha scope and the whisper registry cache. A miss just builds
+      # the layer; nothing is exported from a pull request.
       - name: Build Docker image
-        run: docker build -f src/Dockerfile -t hive:test .
+        id: build
+        if: env.skip != 'true' && steps.select.outputs.run == 'true'
+        continue-on-error: true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          load: true
+          network: host
+          tags: hive-ci-${{ matrix.name }}:test
+          build-args: |
+            BASE_REGISTRY=${{ env.BASE_REGISTRY }}
+          cache-from: ${{ matrix.cache_from }}
+
+      # #20622: a mirror.gcr.io 429 after the registry probe fails the build's
+      # own GET; rebuild once with docker.io, any other failure fails the job.
+      - name: Retry decision (mirror.gcr.io 429 falls back to docker.io)
+        id: build_mirror_retry
+        if: steps.build.outcome == 'failure'
+        run: python3 .github/scripts/docker_base_registry_retry.py buildx-history
+
+      - name: Build Docker image (docker.io retry)
+        if: steps.build_mirror_retry.outputs.retry == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          load: true
+          network: host
+          tags: hive-ci-${{ matrix.name }}:test
+          build-args: |
+            BASE_REGISTRY=${{ env.BASE_REGISTRY }}
+          cache-from: ${{ matrix.cache_from }}
 
       - name: Smoke test
+        if: env.skip != 'true' && steps.select.outputs.run == 'true' && matrix.smoke == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -902,7 +1821,7 @@ jobs:
           # the entrypoint as an ambient cap; the raw `--version` here needs none.
           # The old `--help || true` form could not fail and asserted nothing.
           timeout --signal=TERM --kill-after=10s 60s \
-            docker run --rm --name "$name" --network none hive:test --version
+            docker run --rm --name "$name" --network none hive-ci-hive:test --version
 
   # #3760 REGRESSION GUARD — overlayfs/containerd in-place exec.
   #
@@ -919,13 +1838,79 @@ jobs:
   # future re-enable of provenance/SBOM or removal of the in-stage rewrite), the
   # binary EPERMs here and the PR is blocked.
   overlayfs-exec-guard:
-    runs-on: ubuntu-24.04
+    # Hosted on purpose: this asserts GitHub-hosted runner containerd/overlayfs
+    # semantics (systemd-managed containerd plus the default overlayfs snapshotter).
+    needs: required-context-scope
+    if: ${{ always() && (needs.required-context-scope.result != 'success' || needs.required-context-scope.outputs.run-ci == 'true') }}
+    runs-on: ubuntu-latest
+    # Sized for the COLD-cache path, not the warm one. Measured 2026-11-16/17
+    # on ubuntu-latest: with the whisper-builder layers served from the gha
+    # cache the job takes 6.5-8 min (buildx step 4.3-5.8 min). But the repo's
+    # Actions cache sits at 12-23 GB against a 10 GB cap, so GitHub evicts LRU
+    # entries continuously (oldest surviving entry ~2 days) and the
+    # whisper-linux-amd64 blobs are regularly gone — docker.yml's own v5 warm
+    # step recompiles whisper several times a day. On a miss this 4-vCPU
+    # runner compiles FFmpeg + whisper.cpp from source: a serial ~8.5 min
+    # chain (apt ~35s, FFmpeg 95-150s, whisper.cpp 210-335s), so the build
+    # step alone is ~10.5 min and the job ~13 min. Every overlayfs-exec-guard
+    # cancellation sampled (#18432 x3, #18446, #18500, #18527) was that path:
+    # the build step cancelled at 9.5 min with whisper still compiling, or
+    # finishing at 7.7 min and the containerd run cut off. 20 min covers the
+    # cold path with ~50% headroom; the warm path is unchanged.
+    timeout-minutes: 20
     # No `needs: build-and-test` — see the note above the `docker` job.
     steps:
+      # Non-code diff classification: same trade as the `docker` matrix above.
+      # This lane is hosted-runner minutes, so a docs-only PR skipping it is
+      # the biggest per-PR saving in this workflow; it still runs and reports
+      # success so its check context never goes missing.
+      - name: Non-code diff selection
+        id: select
+        env:
+          NON_CODE: ${{ needs.required-context-scope.outputs.non-code-diff }}
+        run: |
+          if [ "$NON_CODE" = true ]; then
+            echo "Non-code diff: no image source is affected by this diff; reporting success without building images. Push and scheduled runs test it in full."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.select.outputs.run == 'true'
+        with:
+          persist-credentials: ${{ !inputs.integration_candidate }}
+
+      # Same Go-only-diff trade as the `docker (hive)` leg (docker-affected-
+      # images.py): this guard builds src/Dockerfile, so when no dependency of
+      # that image changed the build is byte-identical and the guard reports
+      # success without rebuilding. Anything unprovable, any error and every
+      # non-pull-request run builds.
+      - name: Skip when the hive image cannot change
+        if: steps.select.outputs.run == 'true' && !inputs.integration_candidate && github.event_name == 'pull_request' && vars.HIVE_AFFECTED_TEST_SELECTION != 'off'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > "$RUNNER_TEMP/changed-files.txt"
+          images=$(python3 .github/scripts/docker-affected-images.py < "$RUNNER_TEMP/changed-files.txt")
+          echo "Affected images: $images"
+          if [ "$images" != all ]; then
+            case " $images " in
+              *" hive "*) ;;
+              *) echo "skip=true" >> "$GITHUB_ENV"; echo "No dependency of the hive image changed; reporting success without rebuilding it." ;;
+            esac
+          fi
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        if: env.skip != 'true' && steps.select.outputs.run == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # Ephemeral hosted runner: tearing the builder container down in the
+          # post step bought nothing and measured 16-36s on every run.
+          cleanup: false
 
       # Build a single-arch image the SAME way docker.yml builds the shipped
       # image — buildx (BuildKit), attestations OFF (provenance:false/sbom:false
@@ -946,8 +1931,29 @@ jobs:
       # tmux-builder (~51s) at its third layer while its own apt layer takes
       # ~20s, so a hit removes ~30s from a ~3.5 min build; a whole-image
       # cache-to would instead ADD the 130-225s export docker.yml measured.
+      #
+      # whisper-builder layers come from docker.yml's GHCR registry cache
+      # (hive-buildcache:whisper-linux-amd64), which v5 pushes export and
+      # which is not subject to the Actions cache cap. Its inputs are pinned,
+      # checksummed tarballs, so the same stale-COPY argument holds. The read
+      # is anonymous; a miss or an unreadable ref just recompiles whisper.
+      - name: Resolve runner ref name
+        id: ref_name
+        if: env.skip != 'true' && steps.select.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          : "${GITHUB_REF_NAME:?GITHUB_REF_NAME is required}"
+          echo "value=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve base image registry (mirror.gcr.io with docker.io fallback)
+        if: env.skip != 'true' && steps.select.outputs.run == 'true'
+        uses: ./.github/actions/docker-base-registry
+
       - name: Build image via buildx (OCI archive, no attestations)
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        id: build
+        if: env.skip != 'true' && steps.select.outputs.run == 'true'
+        continue-on-error: true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: src/Dockerfile
@@ -955,12 +1961,44 @@ jobs:
           provenance: false
           sbom: false
           outputs: type=oci,oci-mediatypes=true,dest=/tmp/hive-oci.tar,tar=true
-          cache-from: type=gha,scope=tmux-linux-amd64
+          cache-from: |
+            type=gha,scope=tmux-linux-amd64
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/hive-buildcache:whisper-linux-amd64
           build-args: |
+            BASE_REGISTRY=${{ env.BASE_REGISTRY }}
             GIT_HASH=${{ github.sha }}
-            GIT_BRANCH=${{ github.ref_name }}
+            GIT_BRANCH=${{ steps.ref_name.outputs.value }}
+
+      # #20622: the registry probe above runs once, before the build, so a
+      # mirror.gcr.io 429 that starts later fails the build's own GET. On
+      # exactly that failure, rebuild once with BASE_REGISTRY=docker.io/library
+      # (the @sha256 pins are unchanged); any other failure fails the job here.
+      - name: Retry decision (mirror.gcr.io 429 falls back to docker.io)
+        id: build_mirror_retry
+        if: steps.build.outcome == 'failure'
+        run: python3 .github/scripts/docker_base_registry_retry.py buildx-history
+
+      - name: Build image via buildx (OCI archive, no attestations) (docker.io retry)
+        id: build_retry
+        if: steps.build_mirror_retry.outputs.retry == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: src/Dockerfile
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          outputs: type=oci,oci-mediatypes=true,dest=/tmp/hive-oci.tar,tar=true
+          cache-from: |
+            type=gha,scope=tmux-linux-amd64
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/hive-buildcache:whisper-linux-amd64
+          build-args: |
+            BASE_REGISTRY=${{ env.BASE_REGISTRY }}
+            GIT_HASH=${{ github.sha }}
+            GIT_BRANCH=${{ steps.ref_name.outputs.value }}
 
       - name: Run under containerd/overlayfs and assert in-place exec
+        if: env.skip != 'true' && steps.select.outputs.run == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -1035,8 +2073,9 @@ jobs:
           echo "OK: hive execs in-place under containerd/overlayfs (no copy, no NET_ADMIN) AND reports the current commit ($REPORTED_COMMIT)."
 
   nightly-release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/v2'
-    runs-on: ubuntu-24.04
+    if: "!inputs.integration_candidate && github.event_name == 'push' && github.ref == 'refs/heads/v2'"
+    runs-on: ${{ fromJSON(vars.HIVE_RUNNER_LABELS_OKE && fromJSON(vars.HIVE_RUNNER_OKE_SHARE || '0') >= (endsWith(github.run_id, '0') && 10 || endsWith(github.run_id, '1') && 20 || endsWith(github.run_id, '2') && 30 || endsWith(github.run_id, '3') && 40 || endsWith(github.run_id, '4') && 50 || endsWith(github.run_id, '5') && 60 || endsWith(github.run_id, '6') && 70 || endsWith(github.run_id, '7') && 80 || endsWith(github.run_id, '8') && 90 || 100) && vars.HIVE_RUNNER_LABELS_OKE || vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 60
     needs: [build-and-test, docker]
     permissions:
       contents: read
@@ -1045,17 +2084,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Resolve base image registry (mirror.gcr.io with docker.io fallback)
+        uses: ./.github/actions/docker-base-registry
 
       - name: Build and push
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        id: build
+        continue-on-error: true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: src/Dockerfile
@@ -1071,6 +2115,37 @@ jobs:
             ghcr.io/${{ github.repository }}:nightly
             ghcr.io/${{ github.repository }}:nightly-${{ github.sha }}
           build-args: |
+            BASE_REGISTRY=${{ env.BASE_REGISTRY }}
+            GIT_HASH=${{ github.sha }}
+            GIT_SHORT=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # #20622: the registry probe above runs once, before the build, so a
+      # mirror.gcr.io 429 that starts later fails the build's own GET. On
+      # exactly that failure, rebuild once with BASE_REGISTRY=docker.io/library
+      # (the @sha256 pins are unchanged); any other failure fails the job here.
+      - name: Retry decision (mirror.gcr.io 429 falls back to docker.io)
+        id: build_mirror_retry
+        if: steps.build.outcome == 'failure'
+        run: python3 .github/scripts/docker_base_registry_retry.py buildx-history
+
+      - name: Build and push (docker.io retry)
+        id: build_retry
+        if: steps.build_mirror_retry.outputs.retry == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: src/Dockerfile
+          push: true
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          sbom: false
+          tags: |
+            ghcr.io/${{ github.repository }}:nightly
+            ghcr.io/${{ github.repository }}:nightly-${{ github.sha }}
+          build-args: |
+            BASE_REGISTRY=${{ env.BASE_REGISTRY }}
             GIT_HASH=${{ github.sha }}
             GIT_SHORT=${{ github.sha }}
           cache-from: type=gha
