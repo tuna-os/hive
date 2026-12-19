@@ -59,7 +59,11 @@ type Config struct {
 		// AllowPublish: a RUN may dispatch a run that publishes (James,
 		// 2026-12-18: "hive-lite can publish without my approval"). Off by
 		// default: RUN then refuses any run that publishes.
-		AllowPublish   bool    `toml:"allow_publish"`
+		AllowPublish bool `toml:"allow_publish"`
+		// AllowWorkflows: agents may change .github/workflows/ (James,
+		// 2026-12-18), behind the workflow safety check (workflows.go). Off by
+		// default: workflows are then a denied path. deny_paths still wins.
+		AllowWorkflows bool    `toml:"allow_workflows"`
 		BudgetUSDDaily float64 `toml:"budget_usd_daily"` // 0 = unlimited
 		MergeMethod    string  `toml:"merge_method"`
 		// PostReviews: "final" posts the reviewer's verdict once, when it
@@ -358,6 +362,9 @@ func (c *Config) defaults() {
 	}
 	if c.DenyPaths == nil {
 		c.DenyPaths = []string{".github/workflows/"}
+		if c.Governor.AllowWorkflows {
+			c.DenyPaths = []string{}
+		}
 	}
 	if c.Commit.Name == "" {
 		c.Commit.Name = "hive-lite"

@@ -663,6 +663,18 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		if ci.State == "failure" {
 			return errors.New("MERGE refused: CI is failing") // the gate holds even for the decider
 		}
+		// a workflow change merges only past the workflow safety check and
+		// with both reviews' approval of this head: the decider is no bypass
+		touched, findings, err := g.roles.WorkflowGate(ctx, b.Repo, pr)
+		if err != nil {
+			return err
+		}
+		if len(findings) > 0 {
+			return errors.New("MERGE refused: workflow safety check: " + strings.Join(findings, "; "))
+		}
+		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
+			return errors.New("MERGE refused: a workflow change needs the reviewer's and the workflow security review's approval of this head")
+		}
 		// The ruling is the maintainer's approval of this head.
 		b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
 		b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
@@ -923,6 +935,14 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			if b.Verdict != "APPROVE" || b.ReviewSHA != p.Head.SHA {
 				continue
+			}
+			if _, findings, err := g.roles.WorkflowGate(ctx, repo, p); err != nil || len(findings) > 0 {
+				if len(findings) > 0 {
+					b.LastError = "workflow safety check: " + strings.Join(findings, "; ")
+					b.Stage, b.Verdict, b.VerdictBody = StPROpen, "REQUEST_CHANGES", wfFindingsBody(findings)
+					_ = g.store.Save(b)
+				}
+				continue // never merged past the workflow gate
 			}
 			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" {
 				continue

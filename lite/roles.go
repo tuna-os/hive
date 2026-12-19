@@ -265,6 +265,8 @@ type Roles struct {
 	used   map[string]time.Time // when each agent last started a run
 	broken map[string]int       // backend failures in a row, per agent
 	pushed map[string]push      // each bead's last push by hive-lite
+
+	wf wfGate // workflow safety check results, per head SHA
 }
 
 type push struct {
@@ -671,7 +673,7 @@ func (r *Roles) verify(ctx context.Context, repo, dir string) error {
 
 func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, dir string) (string, error) {
 	var s strings.Builder
-	fmt.Fprintf(&s, workerRules, b.Repo)
+	fmt.Fprintf(&s, wfRules(r.cfg, workerRules), b.Repo)
 	s.WriteString(r.envNote())
 	if f := facts(r.cfg, dir); f != "" {
 		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", r.cfg.Facts.Path, f)
@@ -740,6 +742,16 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	defer wt.Remove()
 	diff, commits := wt.RangeDiff(ctx, pr.Base.Ref)
+	// a change to CI workflows passes the workflow safety check first
+	touched, findings, err := r.WorkflowGate(ctx, b.Repo, pr)
+	if err != nil {
+		return err
+	}
+	if len(findings) > 0 {
+		b.ReviewSHA, b.Verdict, b.VerdictBody = pr.Head.SHA, "REQUEST_CHANGES", wfFindingsBody(findings)
+		log.Printf("%s: workflow safety check refuses PR #%d: %s", b.ID, pr.Number, strings.Join(findings, "; "))
+		return nil
+	}
 	var s strings.Builder
 	fmt.Fprintf(&s, reviewerRules, b.Repo)
 	s.WriteString(r.envNote())
@@ -777,7 +789,18 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
-		b.ReviewSHA, b.Verdict, b.VerdictBody = pr.Head.SHA, v.Verdict, formatVerdict(v, name)
+		body := formatVerdict(v, name)
+		if touched && v.Verdict == "APPROVE" {
+			// and an independent security review by a decider agent: the
+			// approval counts only with both
+			sv, sname, err := r.securityReview(ctx, b, pr, wt.Dir, diff)
+			if err != nil {
+				return err
+			}
+			v.Verdict = sv.Verdict
+			body += "\n\n---\n" + strings.Replace(formatVerdict(*sv, sname), "hive-lite review", "hive-lite workflow security review", 1)
+		}
+		b.ReviewSHA, b.Verdict, b.VerdictBody = pr.Head.SHA, v.Verdict, body
 		if r.cfg.Governor.PostReviews == "all" || v.Verdict == "APPROVE" {
 			if err := r.forge.PostReview(ctx, runID, b.Repo, pr.Number, pr.Head.SHA, b.VerdictBody); err != nil {
 				log.Printf("%s: post review: %v", b.ID, err)
@@ -789,6 +812,35 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		return nil
 	}
 	return limitedErr(errs, limited, "every reviewer agent is cooling down")
+}
+
+// securityReview is the workflow security review, by a decider agent that
+// did not write the change.
+func (r *Roles) securityReview(ctx context.Context, b *Bead, pr *PRState, dir, diff string) (*verdict, string, error) {
+	var s strings.Builder
+	fmt.Fprintf(&s, securityRules, b.Repo)
+	fmt.Fprintf(&s, "\n## PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 4000))
+	fmt.Fprintf(&s, "\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", pr.Base.Ref, fence(trunc(diff, 80000)))
+	var errs []string
+	limited := true
+	for _, name := range r.order(r.cfg.Roles.Decider) {
+		if name == b.AuthorAgent || r.cooling(name) {
+			continue
+		}
+		res, _ := r.step(ctx, b, "reviewer", r.cfg.Agents[name], dir, s.String(), reviewerSchema)
+		var v verdict
+		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.Verdict == "") {
+			res.Err = fmt.Errorf("no valid verdict (%s)", res.Status)
+		}
+		if res.Err != nil {
+			errs = append(errs, name+": "+res.Err.Error())
+			limited = limited && errors.Is(res.Err, errLimit)
+			continue
+		}
+		log.Printf("%s: workflow security review %s: %s", b.ID, name, v.Verdict)
+		return &v, name, nil
+	}
+	return nil, "", limitedErr(errs, limited, "every decider agent is cooling down (workflow security review)")
 }
 
 // Decide runs the decider on a stuck bead and returns its ruling; the
@@ -810,7 +862,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	defer wt.Remove()
 	var s strings.Builder
-	fmt.Fprintf(&s, deciderRules, b.Repo)
+	fmt.Fprintf(&s, wfRules(r.cfg, deciderRules), b.Repo)
 	if f := facts(r.cfg, wt.Dir); f != "" {
 		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", r.cfg.Facts.Path, f)
 	}
