@@ -544,7 +544,7 @@ func (in *Intake) scan(ctx context.Context, repo string, issues []Issue) {
 	}
 	defer wt.Remove()
 	var s strings.Builder
-	fmt.Fprintf(&s, scanRules, repo, in.cfg.Intake.MaxFindings)
+	fmt.Fprintf(&s, wfRules(in.cfg, scanRules), repo, in.cfg.Intake.MaxFindings)
 	s.WriteString(in.roles.envNote())
 	if len(in.cfg.DenyPaths) > 0 {
 		fmt.Fprintf(&s, "\nhive-lite's agents may not change these paths, so do not report what needs a change there: %s\n", strings.Join(in.cfg.DenyPaths, ", "))

@@ -299,6 +299,24 @@ The item leaves the queue when the maintainer acts:
   fresh rulings.
 - **They remove the needs-human label:** hive-lite tries again from the start.
 
+## Workflow edits and their safety check
+
+By default agents may not change `.github/workflows/`, so CI work goes to a person. With `governor.allow_workflows = true`, agents may change workflows and composite actions (James, 2026-12-18). Every PR that touches `.github/workflows/` or `.github/actions/` then passes two extra checks on its exact head SHA, besides the normal review (`workflows.go`).
+
+**A deterministic gate.** It refuses the change, which triggers a fix round, when the change:
+- adds a `pull_request_target` or `workflow_run` trigger;
+- broadens `permissions` (`write-all`, or a new `: write` scope);
+- puts `${{ github.event.* }}` or `${{ github.head_ref }}` inside a `run:` script;
+- uses new `secrets.*` or `secrets: inherit`;
+- stops producing a check the branch rule requires;
+- adds a third-party action not pinned to a full commit SHA;
+- disables a job with `if: false`;
+- deletes a workflow that runs on `pull_request` or `push`.
+
+**A workflow security review.** A decider agent (never the author) reviews the change for exposed secrets, excess privilege, supply chain, weakened CI gates and cost blowups. Its objection blocks like the reviewer's: the approval counts only when both reviews approve.
+
+The merge gate re-runs the deterministic gate before merging, and a decider MERGE ruling cannot bypass either check. An explicit `deny_paths` still wins over `allow_workflows`.
+
 ## RUN and the plumber: the pipeline unclogs itself
 
 **RUN** is a ruling for items whose next step is a CI run no agent can start or wait for. The decider names a workflow, a ref (the default branch or the PR's head) and inputs. hive-lite refuses a run that would publish: an input that publishes and isn't set to "false", a value that publishes, or publish steps in a workflow that has no input to turn them off (local workflows it calls are checked too). With `governor.allow_publish = true` (karnataka's spokes: James, 2026-12-18) a RUN may publish, and the decider is told to prefer a testing or pre-release target. It then dispatches the run, or waits for the next one GitHub starts (a nightly, say), and gives the decider the run's conclusion, jobs, failed-job log tails and artifact names to rule on again (`plumb.go`).
