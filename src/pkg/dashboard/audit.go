@@ -54,12 +54,17 @@ type AuditEntry struct {
 	// identity key. Stamped at SERVE time only (handleAuditLog) — the ring and
 	// the on-disk log keep the raw key, so history survives name changes.
 	UserName string `json:"user_name,omitempty"`
+	// Kind classifies who decided (operator, scheduler) or reported
+	// (agent_result) the event. Derived at SERVE time by auditEntryKind, never
+	// stored, so history stays valid if the classification is refined.
+	Kind string `json:"kind,omitempty"`
 }
 
 type AuditLog struct {
-	mu     sync.Mutex
-	writer *lumberjack.Logger
-	ring   []AuditEntry
+	mu      sync.Mutex
+	writer  *lumberjack.Logger
+	logPath string
+	ring    []AuditEntry
 	// lastAction maps a REAL username (never a pseudo-user; see
 	// auditPseudoUsers) to the timestamp of their most recent audited action —
 	// config saves, agent restarts, ACMM changes, logins, etc. It is the
@@ -96,6 +101,7 @@ func (a *AuditLog) loadFromDisk() {
 }
 
 func (a *AuditLog) loadFromDiskPath(path string) {
+	a.logPath = path
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
@@ -262,6 +268,26 @@ func auditLogFiles(filePath string) []string {
 	return files
 }
 
+func (a *AuditLog) activeLogPath() string {
+	if a.writer != nil && a.writer.Filename != "" {
+		return a.writer.Filename
+	}
+	return a.logPath
+}
+
+func hasRotatedAuditBackup(filePath string) bool {
+	if filePath == "" {
+		return false
+	}
+	clean := filepath.Clean(filePath)
+	for _, p := range auditLogFiles(filePath) {
+		if filepath.Clean(p) != clean {
+			return true
+		}
+	}
+	return false
+}
+
 // maxAuditFileReadBytes caps how many decompressed bytes readAuditLogFile will
 // load from a single audit file. Lumberjack rotates at auditMaxSizeMB (5MB), so
 // a legitimate file — compressed or not — decompresses to roughly that size.
@@ -312,15 +338,23 @@ func (s *Server) handleAuditLog(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "insufficient access", http.StatusForbidden)
 		return
 	}
-	entries := s.audit.Recent(auditMaxEntries)
-	// Cosmetic: attach display names for opaque OIDC actor keys. Recent()
+	q := parseAuditQuery(r)
+	res := s.audit.Query(q)
+	entries := res.Entries
+	// Cosmetic: attach display names for opaque OIDC actor keys. Query
 	// returns copies, so the ring itself is never mutated.
 	for i := range entries {
 		if dn := s.authorizedDisplayName(entries[i].User); dn != "" && dn != entries[i].User {
 			entries[i].UserName = dn
 		}
 	}
-	jsonResponse(w, map[string]any{"entries": entries})
+	jsonResponse(w, map[string]any{
+		"entries":   entries,
+		"count":     len(entries),
+		"matched":   res.Matched,
+		"truncated": res.Truncated,
+		"window":    res.Window,
+	})
 }
 
 // requestUser resolves the acting user behind an authenticated dashboard
