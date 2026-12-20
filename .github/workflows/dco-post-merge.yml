@@ -464,7 +464,12 @@ jobs:
     # A pull_request run is checking the CHECKER, not protected-branch history
     # (the PR's own commits are covered by the pre-merge DCO check), so the
     # monitor half sits out and only the self-test above runs.
-    if: github.event_name != 'pull_request'
+    #
+    # Upstream only: the matrix (v4, v5, v6) checks out upstream's protected
+    # branches and runs the checker from each checkout, but on forks those
+    # branches are stale or missing and have no src/scripts/check-dco-trailers.sh,
+    # so the monitor would only open false issues (tuna-os/hive#408).
+    if: github.event_name != 'pull_request' && github.repository == 'hivecommons/hive'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     # contents: read covers the full-history checkout and the commits API
