@@ -42,3 +42,28 @@ test('completed and running jobs do not raise the alarm', async () => {
     { status: 'in_progress', created_at: ago(20) },
   ]), []);
 });
+
+// Issue #406: the ubuntu-latest fallback must not fail the free-disk check.
+function stepBlock(name) {
+  const lines = workflow.split('\n');
+  const start = lines.findIndex(l => l.trim() === `- name: ${name}`);
+  assert.notEqual(start, -1, `step "${name}" exists`);
+  const indent = lines[start].indexOf('-');
+  let end = start + 1;
+  while (end < lines.length && !(lines[end].trim().startsWith('- ') && lines[end].indexOf('-') <= indent)
+    && !/^\S/.test(lines[end]) && !/^  \S/.test(lines[end])) end++;
+  return lines.slice(start, end).join('\n');
+}
+
+test('Free disk runs only on self-hosted runners', () => {
+  assert.match(stepBlock('Free disk'), /^\s+if: \$\{\{ runner\.environment == 'self-hosted' \}\}$/m);
+});
+
+test('GitHub-hosted runners only get a skip notice', () => {
+  const step = stepBlock('Free disk skipped (GitHub-hosted runner)');
+  assert.match(step, /^\s+if: \$\{\{ runner\.environment != 'self-hosted' \}\}$/m);
+  const run = step.split('\n').filter(l => /^\s+run:/.test(l));
+  assert.equal(run.length, 1);
+  assert.match(run[0], /run: echo "::notice::/);
+  assert.doesNotMatch(step, /exit|df /);
+});
