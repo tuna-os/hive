@@ -509,6 +509,10 @@ jobs:
             "$CHUNK_DIR"/chunk-*.out > coverage-hub-"$IDX".out
           exit "$status"
 
+      - name: Annotate failing tests
+        if: ${{ steps.select.outputs.run == 'true' && always() }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/ci-annotate-failing-tests.sh" "test-hub-${{ matrix.idx }}.log" "hub ${{ matrix.idx }}/4"
+
       - name: Surface flaky reruns
         id: flaky-reruns
         if: ${{ steps.select.outputs.run == 'true' && (always()) }}
@@ -852,6 +856,10 @@ jobs:
             END { print "mode: atomic"; for (key in hits) print key, hits[key] }' \
             "$CHUNK_DIR"/chunk-*.out > coverage-"$LANE"-"$IDX".out
           exit "$status"
+
+      - name: Annotate failing tests
+        if: ${{ steps.select.outputs.run == 'true' && always() }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/ci-annotate-failing-tests.sh" "test-${{ matrix.lane }}-${{ matrix.idx }}.log" "${{ matrix.lane }} ${{ matrix.idx }}/${{ matrix.total }}"
 
       - name: Surface flaky reruns
         id: flaky-reruns
@@ -1372,6 +1380,10 @@ jobs:
             -- -short -race -count=1 -timeout=20m -v $SHUFFLE -coverprofile=coverage-rest-${{ matrix.idx }}.out \
             2>&1 | grep --line-buffered -vE '^=== (RUN|PAUSE|CONT) ' | tee test-rest-${{ matrix.idx }}.log
 
+      - name: Annotate failing tests
+        if: ${{ steps.select.outputs.run == 'true' && always() }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/ci-annotate-failing-tests.sh" "test-rest-${{ matrix.idx }}.log" "rest ${{ matrix.idx }}/${{ matrix.total }}"
+
       - name: Surface flaky reruns
         id: flaky-reruns
         if: ${{ steps.select.outputs.run == 'true' && (always()) }}
@@ -1676,6 +1688,10 @@ jobs:
           # its tests; do not report the first chunk's seed for a later failure.
           echo "::error::pkg/dashboard failed (slice $IDX/$TOTAL); see the failing chunk's -test.shuffle seed in test-dashboard-shuffle-$IDX.log. Reproduce the failing test with: go test ./pkg/dashboard -short -race -count=1 -p 1 -parallel 4 -run '^TestName$' -shuffle=<seed>"
           exit 1
+
+      - name: Annotate failing tests
+        if: ${{ steps.select.outputs.run == 'true' && always() }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/ci-annotate-failing-tests.sh" "test-dashboard-shuffle-${{ matrix.idx }}.log" "dashboard shuffle ${{ matrix.idx }}/5"
 
       - name: Surface flaky reruns
         id: flaky-reruns
@@ -2444,6 +2460,7 @@ jobs:
     timeout-minutes: 10
     needs: [list-packages, test-hub, test-sliced, test-rest, test-dashboard-shuffle]
     permissions:
+      actions: read
       contents: read
       issues: write
     steps:
@@ -2468,6 +2485,58 @@ jobs:
             const kind = wasCancelled ? 'cancelled (likely timed out)' : 'failure';
             const title = `[Tests] ${branch} test ${wasCancelled ? 'cancelled' : 'failure'} on ${sha}`;
 
+            // Name the failed jobs and failing tests so the issue is triageable.
+            // Every API call is best-effort: on any error the issue still carries
+            // the plain run link.
+            let detail = '';
+            try {
+              const jobs = await github.paginate(
+                github.rest.actions.listJobsForWorkflowRunAttempt,
+                {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  run_id: context.runId,
+                  attempt_number: Number(process.env.GITHUB_RUN_ATTEMPT || 1),
+                  per_page: 100,
+                },
+              );
+              const failed = jobs.filter(j => j.conclusion === 'failure' || j.conclusion === 'cancelled');
+              if (failed.length > 0) {
+                detail += '\n\n### Failed jobs\n\n' + failed.slice(0, 30).map(j => `- [${j.name}](${j.html_url}) (${j.conclusion})`).join('\n');
+              }
+              const pattern = /--- FAIL: |^FAIL\s|panic: |::error::/;
+              const seen = new Set();
+              for (const j of failed.slice(0, 6)) {
+                if (seen.size >= 20) break;
+                try {
+                  const res = await github.rest.actions.downloadJobLogsForWorkflowRun({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    job_id: j.id,
+                  });
+                  const text = typeof res.data === 'string' ? res.data : String(res.data);
+                  for (const raw of text.split('\n')) {
+                    // Strip the timestamp prefix and ANSI colour codes.
+                    const line = raw.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s?/, '').replace(/\u001b\[[0-9;]*m/g, '').trim();
+                    if (!pattern.test(line)) continue;
+                    // Skip lines that only echo script source.
+                    if (/\becho |\bprintf |\bgrep |\bsed |\bawk /.test(line)) continue;
+                    seen.add(`[${j.name}] ${line.slice(0, 300)}`);
+                    if (seen.size >= 20) break;
+                  }
+                } catch (e) {
+                  core.warning(`log fetch failed for job ${j.id}: ${e.message}`);
+                }
+              }
+              if (seen.size > 0) {
+                detail += '\n\n### Failing tests / errors\n\n```\n' + [...seen].join('\n').replace(/```/g, '` ` `') + '\n```';
+              }
+            } catch (e) {
+              core.warning(`could not collect failure detail: ${e.message}`);
+              detail = '';
+            }
+            if (detail.length > 50000) detail = detail.slice(0, 50000) + '\n```\n(truncated)';
+
             const existing = await github.rest.issues.listForRepo({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -2481,7 +2550,7 @@ jobs:
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: dup.number,
-                body: `Another ${kind} on \`${sha}\`: ${runUrl}`,
+                body: `Another ${kind} on \`${sha}\`: ${runUrl}${detail}`,
               });
               return;
             }
@@ -2490,7 +2559,7 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               title,
-              body: `## Test ${wasCancelled ? 'Cancelled' : 'Failure'}\n\n- **Commit:** \`${context.sha}\`\n- **Run:** ${runUrl}\n- **Branch:** ${branch}\n\nScheduled test run was ${kind}. See the [workflow run](${runUrl}) for details.`,
+              body: `## Test ${wasCancelled ? 'Cancelled' : 'Failure'}\n\n- **Commit:** \`${context.sha}\`\n- **Run:** ${runUrl}\n- **Branch:** ${branch}\n\nScheduled test run was ${kind}. See the [workflow run](${runUrl}) for details.${detail}`,
               labels: ['ci-failure', 'kind/bug'],
             });
 
