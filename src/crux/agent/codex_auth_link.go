@@ -23,9 +23,12 @@ const codexAuthLinkScript = `if [ -L "$2" ] || [ ! -e "$2" ]; then exec ln -sfn 
 // codexAuthLinkCommand builds the command that runs codexAuthLinkScript as the
 // agent user (the manager cannot write into the agent-owned CODEX_HOME). It is
 // a variable so tests can run the same script without su-exec on synthetic
-// files.
+// files. The process runs as the agent's user, so it gets agentExecEnv and not
+// the hive's environment.
 var codexAuthLinkCommand = func(userSpec, shared, link string) *exec.Cmd {
-	return exec.Command("su-exec", userSpec, "sh", "-c", codexAuthLinkScript, "sh", shared, link)
+	cmd := exec.Command("su-exec", userSpec, "sh", "-c", codexAuthLinkScript, "sh", shared, link)
+	cmd.Env = agentExecEnv()
+	return cmd
 }
 
 // linkCodexAuth runs a codexAuthLinkScript command. kept is true when a

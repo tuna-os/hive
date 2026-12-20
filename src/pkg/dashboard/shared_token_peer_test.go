@@ -6,23 +6,38 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
 )
 
-// withPeerUIDs points the peer lookup at a fixed port→uid table and the agent
-// UID map at a temp file listing agentUID.
+// withPeerUIDs points the peer lookup at a fixed table and the agent UID map at
+// a temp file listing agentUID. A port in ports is a socket on a loopback
+// address; a peer at any other address has no socket there.
 func withPeerUIDs(t *testing.T, ports map[int]int, agentUID int) {
 	t.Helper()
-	oldLookup, oldPaths := peerUIDForPort, agentUIDMapPaths
-	t.Cleanup(func() { peerUIDForPort, agentUIDMapPaths = oldLookup, oldPaths })
-	peerUIDForPort = func(port int) (int, error) {
-		if uid, ok := ports[port]; ok {
-			return uid, nil
+	sockets := map[netip.AddrPort][]int{}
+	for port, uid := range ports {
+		for _, addr := range []string{"127.0.0.1", "::1"} {
+			sockets[netip.AddrPortFrom(netip.MustParseAddr(addr), uint16(port))] = []int{uid}
 		}
-		return -1, errors.New("no socket")
+	}
+	withPeerSockets(t, sockets, agentUID)
+}
+
+// withPeerSockets is withPeerUIDs with the table keyed by address and port,
+// each with the owners of the sockets there.
+func withPeerSockets(t *testing.T, sockets map[netip.AddrPort][]int, agentUID int) {
+	t.Helper()
+	oldLookup, oldPaths := peerUIDsForAddr, agentUIDMapPaths
+	t.Cleanup(func() { peerUIDsForAddr, agentUIDMapPaths = oldLookup, oldPaths })
+	peerUIDsForAddr = func(peer netip.AddrPort) ([]int, error) {
+		if uids, ok := sockets[peer]; ok {
+			return uids, nil
+		}
+		return nil, errors.New("no socket")
 	}
 	path := filepath.Join(t.TempDir(), "uid-map.json")
 	body := `{"agents":{"guide":` + strconv.Itoa(agentUID) + `},"proxy_uid":1001,"base_uid":2001}`
@@ -61,13 +76,65 @@ func TestSharedTokenRefusedFromAgentUser(t *testing.T) {
 		{"X-Hive-Internal from the hive user", "127.0.0.1:50001", "X-Hive-Internal", token, true},
 		{"Bearer from the hive user", "127.0.0.1:50001", "Authorization", "Bearer " + token, true},
 		{"owner unknown fails open", "127.0.0.1:50002", "X-Hive-Internal", token, true},
-		{"non-loopback is not looked up", "10.1.2.3:50000", "X-Hive-Internal", token, true},
+		{"a peer with no socket here is not refused", "10.1.2.3:50000", "X-Hive-Internal", token, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gotRole = ""
 			req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
 			req.RemoteAddr = tc.remote
 			req.Header.Set(tc.header, tc.value)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			isOwner := rec.Code == http.StatusOK && gotRole == "owner"
+			if isOwner != tc.owner {
+				t.Fatalf("status %d role %q: owner=%v, want %v", rec.Code, gotRole, isOwner, tc.owner)
+			}
+		})
+	}
+}
+
+// The API listens on every address, so an agent reaches it through the pod's
+// own address too, and there its peer address is not loopback. The owner of
+// that socket is an agent all the same. And a socket's port alone says nothing:
+// an agent that connects from 127.0.0.2 with the port of the hive's own
+// socket on 127.0.0.1 is still the agent.
+func TestSharedTokenRefusedFromAgentUserOnAnyLocalAddress(t *testing.T) {
+	const (
+		token    = "dash-secret"
+		agentUID = 2005
+		hiveUID  = 1001
+	)
+	at := netip.MustParseAddrPort
+	withPeerSockets(t, map[netip.AddrPort][]int{
+		at("10.89.0.220:50000"): {agentUID},
+		at("127.0.0.1:6060"):    {hiveUID},
+		at("127.0.0.2:6060"):    {agentUID},
+		at("127.0.0.1:50003"):   {hiveUID, agentUID},
+	}, agentUID)
+
+	s := NewServerWithAuth(0, token, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var gotRole string
+	h := s.authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRole = r.Header.Get("X-Hive-Role")
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, tc := range []struct {
+		name   string
+		remote string
+		owner  bool
+	}{
+		{"an agent through the pod address", "10.89.0.220:50000", false},
+		{"an agent with the port of the hive's socket", "127.0.0.2:6060", false},
+		{"the hive's socket itself", "127.0.0.1:6060", true},
+		{"an agent among several owners", "127.0.0.1:50003", false},
+		{"another machine", "203.0.113.9:50000", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRole = ""
+			req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+			req.RemoteAddr = tc.remote
+			req.Header.Set("X-Hive-Internal", token)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			isOwner := rec.Code == http.StatusOK && gotRole == "owner"

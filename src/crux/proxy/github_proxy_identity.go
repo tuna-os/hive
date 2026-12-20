@@ -2,10 +2,9 @@ package proxy
 
 import (
 	"encoding/base64"
-	"fmt"
 	"net"
 	"net/http"
-	"os"
+	"net/netip"
 	"strings"
 
 	"github.com/hivecommons/hive/crux/agent"
@@ -107,23 +106,14 @@ func (p *GitHubProxy) identifyAgentByUID(remoteAddr string) string {
 // uidForRemoteAddr resolves the UID of the process that owns the local socket
 // behind remoteAddr ("host:port" as http.Server and net.Conn report it) via
 // /proc/net/tcp. It is the shared first half of every UID-attribution path.
+// The socket is matched on the peer's address and port together: see
+// LookupUIDByPeer for why the port alone names the wrong owner.
 func uidForRemoteAddr(remoteAddr string) (int, error) {
-	_, portStr, err := net.SplitHostPort(remoteAddr)
+	peer, err := netip.ParseAddrPort(remoteAddr)
 	if err != nil {
 		return -1, err
 	}
-	port := 0
-	const maxPort = 65535
-	for _, c := range portStr {
-		if c < '0' || c > '9' {
-			return -1, fmt.Errorf("remote port %q is not numeric", portStr)
-		}
-		port = port*10 + int(c-'0')
-		if port > maxPort {
-			return -1, fmt.Errorf("remote port %q out of range", portStr)
-		}
-	}
-	return LookupUIDByLocalPort(port)
+	return LookupUIDByPeer(peer)
 }
 
 // extractAgentName reads the agent name from the Proxy-Authorization header.
@@ -158,7 +148,7 @@ func readAgentCaps(agentName string) agent.AgentCapabilities {
 	if agentName == "" {
 		return agent.AgentCapabilities{}
 	}
-	data, err := os.ReadFile(capsFilePrefix + agentName)
+	data, err := agent.ReadAgentStateFile(capsFilePrefix + agentName)
 	if err != nil {
 		return agent.AgentCapabilities{}
 	}
@@ -169,7 +159,7 @@ func readAgentMode(agentName string) agent.AgentMode {
 	if agentName == "" {
 		return agent.ModeAdvisory
 	}
-	data, err := os.ReadFile(modeFilePrefix + agentName)
+	data, err := agent.ReadAgentStateFile(modeFilePrefix + agentName)
 	if err != nil {
 		return agent.ModeAdvisory
 	}

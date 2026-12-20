@@ -291,20 +291,7 @@ func (p *GitHubProxy) attributeTransparentConn(conn net.Conn) string {
 	if p.loadedUIDMap() == nil {
 		return ""
 	}
-	_, portStr, splitErr := net.SplitHostPort(conn.RemoteAddr().String())
-	if splitErr != nil {
-		return ""
-	}
-	port := 0
-	const maxPort = 65535
-	for _, c := range portStr {
-		port = port*10 + int(c-'0')
-		if port > maxPort {
-			port = 0
-			break
-		}
-	}
-	uid, lookupErr := LookupUIDByLocalPort(port)
+	uid, lookupErr := uidForRemoteAddr(conn.RemoteAddr().String())
 	if lookupErr != nil {
 		return ""
 	}

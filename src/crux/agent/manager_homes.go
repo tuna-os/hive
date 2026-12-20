@@ -917,31 +917,3 @@ func writeInferenceConfigFile(path string, data []byte) error {
 	}
 	return f.Close()
 }
-
-func writeAgentStateFile(path string, data []byte) error {
-	f, err := os.OpenFile(path,
-		os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW,
-		agentStateFileMode)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close() // best-effort cleanup; the write error is what's returned
-		return err
-	}
-	// O_CREATE honours the mode only when the file did not already exist (and
-	// umask-filters it even then), so an existing file from a previous release
-	// — 0600 from the #3172 build, or umask-narrowed 0600 (#3882) — keeps its
-	// old, agent-unreadable mode without this; the explicit chmod repairs it on
-	// the next mode change or kick. Chmod through the still-open descriptor:
-	// O_NOFOLLOW only proved the
-	// path was not a symlink at OPEN time, so a path-based os.Chmod after Close
-	// left a window in shared /tmp where the pathname could be swapped for a
-	// symlink and the mode change applied to the link target (TOCTOU, #3175).
-	// f.Chmod acts on the inode we opened, closing that window.
-	if err := f.Chmod(agentStateFileMode); err != nil {
-		_ = f.Close() // best-effort cleanup; the chmod error is what's returned
-		return err
-	}
-	return f.Close()
-}

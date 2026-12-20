@@ -104,6 +104,14 @@ func (s *Server) discoverOmpModels() cliModelResult {
 	return cliModelResult{models: dedupeModels(models), reasoningEfforts: efforts, fallback: false}
 }
 
+// ompModelsNoExtensionsFlag keeps the model listing from loading extensions.
+const ompModelsNoExtensionsFlag = "--no-extensions"
+
+// ompModelsArgs is the argument list of the omp model probe.
+func ompModelsArgs() []string {
+	return []string{ompModelsSubcommand, ompModelsJSONFlag, ompModelsNoExtensionsFlag}
+}
+
 func execOmpModelsProbe(home string) ([]string, map[string][]string, error) {
 	bin, err := exec.LookPath(ompBinaryName)
 	if err != nil {
@@ -111,7 +119,7 @@ func execOmpModelsProbe(home string) ([]string, map[string][]string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), ompModelsProbeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, ompModelsSubcommand, ompModelsJSONFlag)
+	cmd := exec.CommandContext(ctx, bin, ompModelsArgs()...)
 	if st, err := os.Stat(home); err == nil && st.IsDir() {
 		cmd.Env = append(os.Environ(), "HOME="+home)
 		cmd.Dir = home

@@ -123,6 +123,14 @@ func ownerSpecForDir(dir string, info fs.FileInfo) (string, error) {
 	return fmt.Sprintf("%d:%d", st.Uid, st.Gid), nil
 }
 
+// ownerHelperEnv is the environment of the su-exec helpers in this file. They
+// run as the tree owner's UID, so that user can read their
+// /proc/<pid>/environ. It carries only PATH, never the hive process
+// environment.
+func ownerHelperEnv() []string {
+	return []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+}
+
 // ownerRun runs argv as spec through su-exec and returns its stdout. A var so
 // tests can stand in for the privileged helper.
 var ownerRun = func(spec string, timeout time.Duration, argv ...string) ([]byte, error) {
@@ -132,6 +140,7 @@ var ownerRun = func(spec string, timeout time.Duration, argv ...string) ([]byte,
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, suExecBinary, append([]string{spec}, argv...)...)
+	cmd.Env = ownerHelperEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -150,6 +159,7 @@ var ownerOpen = func(spec, path string) (io.ReadCloser, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), ownerReadTimeout)
 	cmd := exec.CommandContext(ctx, suExecBinary, spec, "cat", "--", path)
+	cmd.Env = ownerHelperEnv()
 	stderr := &bytes.Buffer{}
 	cmd.Stderr = stderr
 	out, err := cmd.StdoutPipe()

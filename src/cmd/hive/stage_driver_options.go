@@ -115,6 +115,9 @@ func applyStageDriverOptions(opts *automerge.Options, cfg, live *config.Config, 
 		enabled, soak, maxPerPass := cfg.MergeGateSelfSatisfy()
 		return automerge.SelfSatisfyPolicy{Enabled: enabled, Soak: soak, MaxPerPass: maxPerPass}
 	}
+	// auto_merge.ci_awareness: every lane's merge step waits for every
+	// workflow run on the head, read on every call so a reload applies.
+	opts.CIAwareness = ciAwarenessPolicyFunc(cfg)
 	opts.SentinelLabel = func() string { return cfg.Sentinel.LabelOrDefault() }
 	opts.HiveSupersedingAutoMerge = func() bool { return cfg.AutoMerge.HiveSuperseding.AutoMergeEnabled() }
 	// commitGreen's required-checks gate: the operator-declared
@@ -227,5 +230,27 @@ func selfSatisfyAuditFunc(server func() *dashboard.Server) func(automerge.SelfSa
 		detail := fmt.Sprintf("repo=%s, pr=%d, head_sha=%s, author=%s, applied=%s, soak=%s",
 			e.Repo, e.Number, e.HeadSHA, e.Author, strings.Join(e.Labels, ","), e.Soak)
 		srv.AuditLogRecord("system", "merge-gate-self-satisfied", detail, "", e.Repo, e.Number)
+	}
+}
+
+// ciAwarenessPolicyFunc reads auto_merge.ci_awareness.* through cfg on every
+// call so a config reload takes effect without a restart.
+func ciAwarenessPolicyFunc(cfg *config.Config) func() automerge.CIAwarenessPolicy {
+	return func() automerge.CIAwarenessPolicy {
+		if cfg == nil {
+			return automerge.CIAwarenessPolicy{}
+		}
+		c := cfg.AutoMerge.CIAwareness
+		return automerge.CIAwarenessPolicy{
+			Enabled:           c.IsEnabled(),
+			LookbackRuns:      c.EffectiveLookbackRuns(),
+			Percentile:        c.EffectivePercentile(),
+			Margin:            time.Duration(c.EffectiveMarginMinutes()) * time.Minute,
+			MaxSoak:           time.Duration(c.EffectiveMaxSoakMinutes()) * time.Minute,
+			BlockOnFailedRuns: c.BlocksOnFailedRuns(),
+			IgnoreWorkflows:   c.EffectiveIgnoreWorkflows(),
+			HoldLabels:        c.EffectiveHoldLabels(),
+			HoldTitleMarkers:  c.EffectiveHoldTitleMarkers(),
+		}
 	}
 }

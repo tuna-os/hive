@@ -165,3 +165,14 @@ func TestCodexAuthLinkCommand_RunsScriptAsAgent(t *testing.T) {
 		}
 	}
 }
+
+// The link script runs as the agent's user, so the agent can read its
+// environment. It must not carry the hive's own.
+func TestCodexAuthLinkCommand_DoesNotInheritHiveEnv(t *testing.T) {
+	setSecretSentinels(t)
+	cmd := codexAuthLinkCommand("agent:agent", "/shared/auth.json", "/home/a/auth.json")
+	if cmd.Env == nil {
+		t.Fatal("the codex auth link command inherits the hive environment (Env is nil)")
+	}
+	assertNoSentinel(t, "codex auth link command", cmd.Env)
+}

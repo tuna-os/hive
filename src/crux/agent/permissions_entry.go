@@ -65,7 +65,8 @@ func fixModeFiles(logger *slog.Logger) {
 
 // fixModeFile applies the fixModeFiles policy to a single path.
 func fixModeFile(path string, logger *slog.Logger) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	// O_NONBLOCK so a non-regular entry cannot stall the watcher tick.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		// ELOOP for a planted symlink, EACCES for a file we do not own: skip.
 		return
