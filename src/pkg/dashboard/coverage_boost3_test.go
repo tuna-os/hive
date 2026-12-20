@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"time"
 
-	"github.com/hivecommons/hive/pkg/agent"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/cruxtest"
 	"github.com/hivecommons/hive/pkg/config"
 	ghpkg "github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/governor"
@@ -420,6 +422,7 @@ func TestHandleKick_ValidAgent(t *testing.T) {
 	body := `{"message":"test kick"}`
 	req := httptest.NewRequest("POST", "/api/kick/scanner", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	markOwnerRequest(req)
 	req.SetPathValue("agent", "scanner")
 	w := httptest.NewRecorder()
 	srv.handleKick(w, req)
@@ -432,6 +435,7 @@ func TestHandleKick_ValidAgent(t *testing.T) {
 func TestHandleKick_EmptyBody(t *testing.T) {
 	srv := newFullServer(t)
 	req := httptest.NewRequest("POST", "/api/kick/scanner", strings.NewReader(""))
+	markOwnerRequest(req)
 	req.SetPathValue("agent", "scanner")
 	w := httptest.NewRecorder()
 	srv.handleKick(w, req)
@@ -448,6 +452,7 @@ func TestHandleRestart_ScannerAgent(t *testing.T) {
 	srv := newFullServer(t)
 	req := httptest.NewRequest("POST", "/api/restart/scanner", strings.NewReader(`{}`))
 	req.Header.Set("Content-Type", "application/json")
+	markOwnerRequest(req)
 	req.SetPathValue("agent", "scanner")
 	w := httptest.NewRecorder()
 	srv.handleRestart(w, req)
@@ -834,10 +839,12 @@ func newFullServerWithAgents(t *testing.T) *Server {
 			Repos: []string{"testrepo"},
 		},
 		Data: config.DataConfig{AgentsDir: t.TempDir()},
-		Agents: map[string]config.AgentConfig{
-			"scanner":    {ID: "scan-001", Role: "scanner", Backend: "claude", Model: "sonnet", DisplayName: "Scanner", Enabled: true},
-			"reviewer":   {ID: "rev-001", Role: "reviewer", Backend: "claude", Model: "sonnet", DisplayName: "Reviewer", Enabled: true},
-			"supervisor": {ID: "sup-001", Role: "supervisor", Backend: "claude", Model: "opus", DisplayName: "Supervisor", Enabled: true, BeadRole: "supervisor"},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner":    {ID: "scan-001", Role: "scanner", Backend: "claude", Model: "sonnet", DisplayName: "Scanner", Enabled: true},
+				"reviewer":   {ID: "rev-001", Role: "reviewer", Backend: "claude", Model: "sonnet", DisplayName: "Reviewer", Enabled: true},
+				"supervisor": {ID: "sup-001", Role: "supervisor", Backend: "claude", Model: "opus", DisplayName: "Supervisor", Enabled: true, BeadRole: "supervisor"},
+			},
 		},
 		GitHub:     config.GitHubConfig{Token: "ghp_test123456789"},
 		SourcePath: t.TempDir() + "/hive.yaml",
@@ -854,9 +861,9 @@ func newFullServerWithAgents(t *testing.T) *Server {
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 	gov := governor.New(cfg.Governor, cfg.Agents, logger)
-	mgr := agent.NewManager(cfg.Agents, logger, agent.ProjectContext{
+	mgr := cruxtest.NewRuntime(cfg.Agents, logger, crux.ProjectContext{
 		Org: "testorg", Repos: []string{"testrepo"}, ACMMLevel: *cfg.ACMMLevel, PRsAllowed: true,
-	})
+	}, cruxtest.WithUIDMapPath(filepath.Join(t.TempDir(), "uid-map.json")))
 
 	srv := NewServer(0, logger)
 	srv.deps = &Dependencies{
@@ -870,6 +877,7 @@ func newFullServerWithAgents(t *testing.T) *Server {
 		SkipReloadFunc: func() {},
 	}
 	srv.RegisterAPI(srv.deps)
+	t.Cleanup(srv.CloseContributeHub)
 	return srv
 }
 

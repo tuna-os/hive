@@ -1,0 +1,674 @@
+#!/usr/bin/env bash
+# test-v7-sync-resolve.sh — exercises .github/scripts/v7-sync-resolve.sh
+# against throwaway repositories that reproduce the v6 -> v7 conflict shape
+# (v7 = v6 with the Crux module cut), plus the cases that must still go to a
+# human, and .github/scripts/v7-sync-stale-pin.sh against captured post-
+# resolve build failures (the stale external Crux pin class, #24038).
+#
+# v7-owned coverage (#25247): a conflicted v7-owned file (a V7_KEEP .go
+# adaptation, a Crux-naming Dockerfile) keeps v7's side of its hunks while
+# v6's non-conflicting changes still merge, and a v7-only .go edit beyond
+# the import rewrite outside V7_KEEP is refused instead of reset silently.
+# Stale-pin coverage: a delta already landed on crux main by hand is
+# detected by shape and not re-ported.
+set -euo pipefail
+
+RESOLVER="$(cd "$(dirname "$0")" && pwd)/v7-sync-resolve.sh"
+DIAG="$(cd "$(dirname "$0")" && pwd)/v7-sync-stale-pin.sh"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+fail=0
+
+expect() {
+  local name="$1" want="$2"
+  shift 2
+  local rc=0
+  ( "$@" ) >"$WORK/$name.log" 2>&1 || rc=$?
+  if { [ "$want" = ok ] && [ "$rc" -ne 0 ]; } || { [ "$want" = fail ] && [ "$rc" -eq 0 ]; }; then
+    echo "FAIL $name (want $want, rc=$rc)"; sed 's/^/  /' "$WORK/$name.log"; fail=1
+  else
+    echo "ok   $name"
+  fi
+}
+
+write_base() {
+  mkdir -p src/crux/agent src/pkg/app src/scripts src/internal/testutil \
+    .github/workflows .github/scripts src/docs/knowledge
+  cat > src/crux/go.mod <<'EOF'
+module github.com/hivecommons/hive/crux
+
+go 1.26.12
+EOF
+  cat > src/crux/agent/m.go <<'EOF'
+package agent
+
+func Name() string { return "agent" }
+EOF
+  cat > src/pkg/app/app.go <<'EOF'
+package app
+
+import "github.com/hivecommons/hive/crux/agent"
+
+func Run() string { return agent.Name() }
+EOF
+  cat > src/go.mod <<'EOF'
+module github.com/hivecommons/hive
+
+go 1.26.12
+
+require github.com/hivecommons/hive/crux v0.0.0-00010101000000-000000000000
+
+replace github.com/hivecommons/hive/crux => ./crux
+EOF
+  cat > src/go.work <<'EOF'
+// Workspace for the two Go modules in src/: the Hive root module and ./crux.
+go 1.26.12
+
+use (
+	.
+	./crux
+)
+EOF
+  echo "github.com/hivecommons/hive/crux" > src/internal/testutil/dashboard_import_allowlist.txt
+  cat > src/internal/testutil/sleep_ratchet_test.go <<'EOF'
+package testutil
+
+// sleepBaseline is the ratchet: the number of time.Sleep calls the tree may
+// carry. v6 counts the nested Crux module's agent tests too.
+const sleepBaseline = 203
+
+// sleepRatchetRoots are the trees the ratchet walks.
+var sleepRatchetRoots = []string{
+	"..",
+	"../crux",
+}
+EOF
+  cat > src/Dockerfile.contributor <<'EOF'
+FROM golang:1.26
+COPY src/go.mod src/go.sum ./
+COPY src/crux/go.mod src/crux/go.sum ./crux/
+RUN go build ./crux/cmd/crux
+EOF
+  cat > .github/workflows/v2-tests.yml <<'EOF'
+name: v2 tests
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "./..."
+EOF
+  printf 'name: crux sync\non:\n  push:\n    branches: [v6]\n' > .github/workflows/crux-sync.yml
+  printf 'name: retired\non: push\n' > .github/workflows/old.yml
+  cat > .github/release-lines.yml <<'EOF'
+release_lines: [v6, v7]
+pinned:
+  # Publishes src/crux to hivecommons/crux.
+  crux-sync.yml: [ -v5]
+  v2-tests.yml: []
+  old.yml: []
+EOF
+  printf "const TRUSTED_SCRIPTS_TREE = '%s';\n" \
+    0000000000000000000000000000000000000000 > .github/scripts/integration-governance.cjs
+  echo "# Changelog" > CHANGELOG.md
+}
+
+pin_governance() {
+  local tree
+  tree="$(git rev-parse HEAD:src/scripts)"
+  printf "const TRUSTED_SCRIPTS_TREE = '%s';\n" "$tree" \
+    > .github/scripts/integration-governance.cjs
+}
+
+drop_crux_entry() {
+  awk '
+    /^  crux-sync\.yml:/ { nb = 0; next }
+    /^  #/ { buf[++nb] = $0; next }
+    { for (i = 1; i <= nb; i++) print buf[i]; nb = 0; print }
+    END { for (i = 1; i <= nb; i++) print buf[i] }
+  ' "$1" > "$1.new"
+  mv "$1.new" "$1"
+}
+
+# new_repo DIR: base -> v7 (crux cut) and base -> v6 (still in-tree). Leaves
+# the checkout on v7.
+new_repo() {
+  local d="$1"
+  git init -q -b base "$d"
+  cd "$d"
+  git config user.name test
+  git config user.email test@example.com
+  write_base
+  git add -A && git commit -qm base
+
+  git checkout -qb v7
+  git rm -q -r src/crux .github/workflows/crux-sync.yml
+  sed -i.bak 's#github.com/hivecommons/hive/crux#github.com/hivecommons/crux#g' \
+    src/pkg/app/app.go src/internal/testutil/dashboard_import_allowlist.txt
+  rm -f src/pkg/app/app.go.bak src/internal/testutil/dashboard_import_allowlist.txt.bak
+  cat > src/go.mod <<'EOF'
+module github.com/hivecommons/hive
+
+go 1.26.12
+
+require github.com/hivecommons/crux v0.4.1-0.20261212080639-08aaf1b8a6a4
+EOF
+  cat > src/go.work <<'EOF'
+// Workspace for the Go module in src/. Crux is the external module.
+go 1.26.12
+
+use (
+	.
+)
+EOF
+  # v7 keeps the current branch's side of the v2-tests hunk.
+  sed -i.bak 's#- run: echo "./..."#- run: echo "./... (crux external)"#' .github/workflows/v2-tests.yml
+  rm -f .github/workflows/v2-tests.yml.bak
+  drop_crux_entry .github/release-lines.yml
+  echo "# go-module-crux-dependency" > src/docs/knowledge/go-module-crux-dependency.md
+  echo "Consumes github.com/hivecommons/crux." >> src/docs/knowledge/go-module-crux-dependency.md
+  pin_governance
+  git add -A && git commit -qm "v7 cuts crux over to the external module"
+
+  git checkout -q base
+  git checkout -qb v6
+  # New in-tree file v7 never had: the merge has nothing to conflict with.
+  cat > src/crux/agent/new.go <<'EOF'
+package agent
+
+func New() string { return "new" }
+EOF
+  # Conflicting import line: v6 keeps the nested module.
+  cat > src/pkg/app/app.go <<'EOF'
+package app
+
+import (
+	"fmt"
+
+	"github.com/hivecommons/hive/crux/agent"
+)
+
+func Run() string { return fmt.Sprint(agent.Name()) }
+EOF
+  # Cleanly added importer of the nested module.
+  cat > src/pkg/app/extra.go <<'EOF'
+package app
+
+import "github.com/hivecommons/hive/crux/agent"
+
+func Extra() string { return agent.Name() + "-extra" }
+EOF
+  # The in-tree agent shard v7 removed.
+  cat > .github/workflows/v2-tests.yml <<'EOF'
+name: v2 tests
+# v6-only comment
+on: push
+jobs:
+  test-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "agent"
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "./..."
+EOF
+  echo "# Changelog" > CHANGELOG.md
+  echo "- v6 entry" >> CHANGELOG.md
+  pin_governance
+  git add -A && git commit -qm "v6 keeps developing src/crux"
+
+  git checkout -q v7
+}
+
+case_resolves() {
+  new_repo "$WORK/ok" && cd "$WORK/ok"
+  git merge --no-ff --no-commit v6 -m merge >/dev/null 2>&1 && { echo "expected conflicts"; return 1; }
+  CRUX_MODULE_VERSION=v0.4.1-test bash "$RESOLVER"
+
+  [ ! -e src/crux ] || { echo "src/crux survived"; return 1; }
+  [ ! -e .github/workflows/crux-sync.yml ] || { echo "crux-sync.yml survived"; return 1; }
+  grep -q 'github.com/hivecommons/crux/agent' src/pkg/app/app.go || { echo "app.go not rewritten"; return 1; }
+  grep -q 'fmt.Sprint' src/pkg/app/app.go || { echo "app.go lost v6's edit"; return 1; }
+  ! grep -q 'hivecommons/hive/crux' src/pkg/app/extra.go || { echo "extra.go not rewritten"; return 1; }
+  ! grep -q '\./crux' src/go.work || { echo "go.work still lists ./crux"; return 1; }
+  ! grep -q 'hivecommons/hive/crux' src/go.mod || { echo "go.mod still nested"; return 1; }
+  grep -q 'github.com/hivecommons/crux v' src/go.mod || { echo "go.mod lacks external require"; return 1; }
+  ! grep -q 'hivecommons/hive/crux' src/internal/testutil/dashboard_import_allowlist.txt \
+    || { echo "allowlist not rewritten"; return 1; }
+  ! grep -q 'crux-sync' .github/release-lines.yml || { echo "crux-sync entry survived"; return 1; }
+  ! grep -q 'test-agent' .github/workflows/v2-tests.yml || { echo "agent shard survived"; return 1; }
+  grep -q 'v6-only comment' .github/workflows/v2-tests.yml || { echo "lost v6's other change"; return 1; }
+  grep -q 'crux external' .github/workflows/v2-tests.yml || { echo "lost v7's hunk"; return 1; }
+  [ -f src/docs/knowledge/go-module-crux-dependency.md ] || { echo "v7-only crux doc dropped"; return 1; }
+  ! grep -rqE '^(<<<<<<<|=======|>>>>>>>)' src .github CHANGELOG.md || { echo "markers remain"; return 1; }
+  grep -qF "const TRUSTED_SCRIPTS_TREE = '$(git rev-parse :src/scripts)';" \
+    .github/scripts/integration-governance.cjs || { echo "pin not re-pinned"; return 1; }
+}
+
+case_no_merge_refused() {
+  new_repo "$WORK/nomerge" && cd "$WORK/nomerge"
+  ! bash "$RESOLVER"
+}
+
+# v7 deleted a workflow v6 kept editing: that is not a Crux deletion, so a
+# human has to decide whether the delete or the edit wins.
+case_unrelated_delete_refused() {
+  new_repo "$WORK/del" && cd "$WORK/del"
+  git checkout -q v7
+  git rm -q .github/workflows/old.yml
+  drop_crux_entry .github/release-lines.yml 2>/dev/null || true
+  sed -i.bak '/old\.yml:/d' .github/release-lines.yml && rm -f .github/release-lines.yml.bak
+  git add -A && git commit -qm "v7 drops old.yml"
+  git checkout -q v6
+  printf 'name: retired\non: push\n# v6 edit\n' > .github/workflows/old.yml
+  git add -A && git commit -qm "v6 edits old.yml"
+  git checkout -q v7
+  git merge --no-ff --no-commit v6 -m merge >/dev/null 2>&1 && { echo "expected conflicts"; return 1; }
+  ! CRUX_MODULE_VERSION=v0.4.1-test bash "$RESOLVER"
+}
+
+# v7 added a file v6 does not have. It is v7-only content the resolver cannot
+# re-apply, so it must refuse instead of deleting it.
+case_v7_only_add_refused() {
+  new_repo "$WORK/add" && cd "$WORK/add"
+  echo 'package app' > src/pkg/app/v7only.go
+  git add -A && git commit -qm "v7-only file"
+  git checkout -q v6
+  echo "- another v6 entry" >> CHANGELOG.md
+  # Force a conflict so the resolver reaches the v7-only addition check
+  # instead of stopping at "no conflicts".
+  cat > src/pkg/app/app.go <<'EOF'
+package app
+
+import "github.com/hivecommons/hive/crux/agent"
+
+func Run() string { return "v6:" + agent.Name() }
+EOF
+  git add -A && git commit -qm "v6 edits app"
+  git checkout -q v7
+  git merge --no-ff --no-commit v6 -m merge >/dev/null 2>&1 && { echo "expected conflicts"; return 1; }
+  ! CRUX_MODULE_VERSION=v0.4.1-test bash "$RESOLVER"
+}
+
+# v7 owns files beyond the import rewrite (the external-module adaptations).
+# When v6 edits the same regions the resolver must keep v7's side of those
+# conflict hunks instead of taking v6's, while v6's changes outside the
+# conflicting hunks still merge (#25247: the adaptations were reset to v6's
+# side on every sync and re-applied by hand four times).
+case_v7_owned_conflict_kept() {
+  new_repo "$WORK/keep" && cd "$WORK/keep"
+  # v7 adapts the sleep ratchet to the external module: a beyond-import
+  # change at a V7_KEEP path.
+  git checkout -q v7
+  cat > src/internal/testutil/sleep_ratchet_test.go <<'EOF'
+package testutil
+
+// sleepBaseline is the ratchet. Crux is the external module
+// github.com/hivecommons/crux on this line, so its agent tests are not in
+// this checkout and the count is lower.
+const sleepBaseline = 141
+
+// sleepRatchetRoots are the trees the ratchet walks: no ../crux here.
+var sleepRatchetRoots = []string{
+	"..",
+}
+
+// probe locates the external module's source checkout.
+func probe() string { return ".crux-src" }
+EOF
+  # v7 adapts Dockerfile.contributor to build crux from the external module.
+  cat > src/Dockerfile.contributor <<'EOF'
+FROM golang:1.26
+COPY src/go.mod src/go.sum ./
+RUN go build github.com/hivecommons/crux/cmd/crux
+EOF
+  git add -A && git commit -qm "v7 adapts the ratchet and the contributor image"
+  # v6 bumps its own baseline (conflicts with the adaptation) and adds an
+  # unrelated helper (must survive the merge).
+  git checkout -q v6
+  cat > src/internal/testutil/sleep_ratchet_test.go <<'EOF'
+package testutil
+
+// sleepBaseline is the ratchet: the number of time.Sleep calls the tree may
+// carry. v6 counts the nested Crux module's agent tests too.
+const sleepBaseline = 204
+
+// sleepRatchetRoots are the trees the ratchet walks.
+var sleepRatchetRoots = []string{
+	"..",
+	"../crux",
+}
+
+// helper is v6's unrelated addition to the same file.
+func helper() string { return "v6-helper" }
+EOF
+  # v6 edits the build line (conflicts with v7's external form) and appends
+  # an unrelated stage (must survive the merge).
+  cat > src/Dockerfile.contributor <<'EOF'
+FROM golang:1.26
+COPY src/go.mod src/go.sum ./
+COPY src/crux/go.mod src/crux/go.sum ./crux/
+RUN go build -trimpath ./crux/cmd/crux
+COPY node:26-slim /opt/node
+EOF
+  git add -A && git commit -qm "v6 bumps the baseline and edits the contributor image"
+  git checkout -q v7
+  git merge --no-ff --no-commit v6 -m merge >/dev/null 2>&1 && { echo "expected conflicts"; return 1; }
+  CRUX_MODULE_VERSION=v0.4.1-test bash "$RESOLVER"
+
+  grep -q 'sleepBaseline = 141' src/internal/testutil/sleep_ratchet_test.go \
+    || { echo "v7's ratchet adaptation was reset to v6's side"; return 1; }
+  grep -q '\.crux-src' src/internal/testutil/sleep_ratchet_test.go \
+    || { echo "v7's external-module probe was dropped"; return 1; }
+  ! grep -q '"\.\./crux"' src/internal/testutil/sleep_ratchet_test.go \
+    || { echo "v6's crux ratchet root survived into v7's ratchet"; return 1; }
+  grep -q 'v6-helper' src/internal/testutil/sleep_ratchet_test.go \
+    || { echo "v6's non-conflicting Go change did not merge"; return 1; }
+  ! grep -q 'sleepBaseline = 204' src/internal/testutil/sleep_ratchet_test.go \
+    || { echo "v6's conflicting baseline won over v7's"; return 1; }
+  grep -q 'go build github.com/hivecommons/crux/cmd/crux' src/Dockerfile.contributor \
+    || { echo "v7's external-module build was reset to v6's side"; return 1; }
+  ! grep -q '\-trimpath' src/Dockerfile.contributor \
+    || { echo "v6's conflicting build flag won over v7's"; return 1; }
+  ! grep -q 'COPY src/crux' src/Dockerfile.contributor \
+    || { echo "v6's nested-module COPY survived into v7's image"; return 1; }
+  grep -q 'node:26-slim' src/Dockerfile.contributor \
+    || { echo "v6's non-conflicting Dockerfile change did not merge"; return 1; }
+  ! grep -rqE '^(<<<<<<<|=======|>>>>>>>)' src .github CHANGELOG.md || { echo "markers remain"; return 1; }
+}
+
+# A v7-only .go edit beyond the Crux import rewrite at a path that is not in
+# V7_KEEP: reset-to-v6 would drop it with no diff left to see, so the
+# resolver must refuse instead (#25247).
+case_unknown_go_adaptation_refused() {
+  new_repo "$WORK/unknown" && cd "$WORK/unknown"
+  git checkout -q v7
+  cat >> src/pkg/app/app.go <<'EOF'
+
+// V7Only is a v7-only edit beyond the import rewrite.
+func V7Only() string { return "v7-only" }
+EOF
+  git add -A && git commit -qm "v7-only go edit outside V7_KEEP"
+  git checkout -q v6
+  cat > src/pkg/app/app.go <<'EOF'
+package app
+
+import "github.com/hivecommons/hive/crux/agent"
+
+func Run() string { return "v6:" + agent.Name() }
+EOF
+  git add -A && git commit -qm "v6 edits app"
+  git checkout -q v7
+  git merge --no-ff --no-commit v6 -m merge >/dev/null 2>&1 && { echo "expected conflicts"; return 1; }
+  ! CRUX_MODULE_VERSION=v0.4.1-test bash "$RESOLVER" 2>"$WORK/unknown.err" \
+    || { echo "resolver accepted an unknown v7-only Go edit"; return 1; }
+  grep -q 'not in V7_KEEP' "$WORK/unknown.err" \
+    || { echo "the refusal does not name V7_KEEP"; cat "$WORK/unknown.err"; return 1; }
+}
+
+# The stale-pin diagnostic (#24038): v6 added Crux API the external pin
+# lacks, so the post-resolve build fails on undefined Crux symbols. The
+# diagnostic must name the symbols, the v6 src/crux commits since the pinned
+# version, and the port / pin / NOTICE recipe, and must leave non-Crux
+# undefined symbols out of the Crux list.
+case_stale_pin_diagnosed() {
+  new_repo "$WORK/pin" && cd "$WORK/pin"
+  git merge --no-ff --no-commit v6 -m merge >/dev/null 2>&1 && { echo "expected conflicts"; return 1; }
+  CRUX_MODULE_VERSION=v0.4.1-test bash "$RESOLVER"
+  cat > "$WORK/pin-build.log" <<'EOF'
+# github.com/hivecommons/hive/pkg/app
+pkg/app/app.go:9:15: undefined: agent.HeadlessPromptCommandWithEffort
+pkg/app/extra.go:6:22: c.SetResponseBodyTaint undefined (type agent.Client has no field or method SetResponseBodyTaint)
+pkg/app/app.go:10:9: undefined: localpkg.Missing
+EOF
+  CRUX_PINNED_SUBJECT="base" bash "$DIAG" "$WORK/pin-build.log" > "$WORK/pin-report.md"
+  grep -q 'agent.HeadlessPromptCommandWithEffort' "$WORK/pin-report.md" \
+    || { echo "crux symbol missing from the report"; return 1; }
+  grep -q 'SetResponseBodyTaint' "$WORK/pin-report.md" \
+    || { echo "field/method error missing from the report"; return 1; }
+  ! grep -q 'localpkg.Missing' "$WORK/pin-report.md" \
+    || { echo "non-crux symbol listed as a crux symbol"; return 1; }
+  grep -q 'v6 keeps developing src/crux' "$WORK/pin-report.md" \
+    || { echo "v6 src/crux delta missing from the report"; return 1; }
+  grep -q 'v0.4.1-0.20261212080639-08aaf1b8a6a4' "$WORK/pin-report.md" \
+    || { echo "pinned version missing from the report"; return 1; }
+  grep -q 'crux-publish.sh' "$WORK/pin-report.md" \
+    || { echo "port recipe missing from the report"; return 1; }
+  grep -q 'generate-notice.sh NOTICE' "$WORK/pin-report.md" \
+    || { echo "NOTICE regen missing from the report"; return 1; }
+}
+
+# A build failure that is not about Crux symbols is not the stale-pin class:
+# the diagnostic refuses so the workflow fails with the bare build error.
+case_stale_pin_other_failure_refused() {
+  new_repo "$WORK/nopin" && cd "$WORK/nopin"
+  git merge --no-ff --no-commit v6 -m merge >/dev/null 2>&1 && { echo "expected conflicts"; return 1; }
+  CRUX_MODULE_VERSION=v0.4.1-test bash "$RESOLVER"
+  cat > "$WORK/nopin-build.log" <<'EOF'
+pkg/app/app.go:10:9: undefined: localpkg.Missing
+EOF
+  ! bash "$DIAG" "$WORK/nopin-build.log"
+}
+
+# The pinned crux commit cannot be mapped to a v6 src/crux commit (the
+# subject lookup fails): the report falls back to every v6 src/crux commit
+# since the last sync and says so.
+case_stale_pin_unmapped_fallback() {
+  new_repo "$WORK/unmapped" && cd "$WORK/unmapped"
+  git merge --no-ff --no-commit v6 -m merge >/dev/null 2>&1 && { echo "expected conflicts"; return 1; }
+  CRUX_MODULE_VERSION=v0.4.1-test bash "$RESOLVER"
+  cat > "$WORK/unmapped-build.log" <<'EOF'
+pkg/app/app.go:9:15: undefined: agent.Headless
+EOF
+  CRUX_PINNED_SUBJECT="a subject no v6 commit has" bash "$DIAG" "$WORK/unmapped-build.log" \
+    > "$WORK/unmapped-report.md"
+  grep -q 'v6 keeps developing src/crux' "$WORK/unmapped-report.md" \
+    || { echo "fallback delta missing from the report"; return 1; }
+  grep -q 'since the last sync' "$WORK/unmapped-report.md" \
+    || { echo "fallback caveat missing from the report"; return 1; }
+}
+
+# A bare repository standing in for hivecommons/crux main, seeded with the
+# module as it looked when the v7 pin was cut (the base tree's src/crux).
+make_crux_remote() {
+  local remote="$1" seed="$1.seed"
+  git init -q --bare "$remote"
+  git init -q -b main "$seed"
+  cd "$seed"
+  git config user.name test
+  git config user.email test@example.com
+  mkdir -p agent
+  cat > go.mod <<'EOF'
+module github.com/hivecommons/crux
+
+go 1.26.12
+EOF
+  cat > agent/m.go <<'EOF'
+package agent
+
+func Name() string { return "agent" }
+EOF
+  git add -A && git commit -qm "crux main at the pinned commit"
+  git push -q "$remote" HEAD:main
+  cd - >/dev/null
+}
+
+# Stub toolchain for the --apply path: `go get` records the requested commit
+# in the require line the way the real command does, `gh` returns a PR URL,
+# and each has a failure switch so the test can stop one step at a time.
+make_stubs() {
+  local bin="$1/bin"
+  mkdir -p "$bin"
+  cat > "$bin/go" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  get)
+    [ "${STUB_GO_FAIL:-}" = pin ] && { echo "stub: go get failed" >&2; exit 1; }
+    spec="$2"; sha="${spec##*@}"; mod="${spec%@*}"
+    new="v0.5.0-0.20261215000000-${sha:0:12}"
+    esc="$(printf '%s' "$mod" | sed 's#\.#\\.#g')"
+    sed -i.bak -E "s#^require ${esc} v[^[:space:]]+\$#require ${mod} ${new}#" go.mod
+    rm -f go.mod.bak
+    ;;
+  mod) : ;;
+  build)
+    [ "${STUB_GO_FAIL:-}" = verify ] && { echo "stub: go build failed" >&2; exit 1; }
+    : ;;
+  *) : ;;
+esac
+EOF
+  cat > "$bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "${STUB_GH_FAIL:-}" = 1 ] && { echo "stub: gh failed" >&2; exit 1; }
+echo "https://github.com/hivecommons/crux/pull/1"
+EOF
+  chmod +x "$bin/go" "$bin/gh"
+}
+
+make_notice_stub() {
+  cat > src/scripts/generate-notice.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "${STUB_NOTICE_FAIL:-}" = 1 ] && { echo "stub: generate-notice failed" >&2; exit 1; }
+printf 'NOTICE regenerated by the test stub\n' > "${1:-NOTICE}"
+EOF
+}
+
+stale_pin_fixture() {
+  local d="$1"
+  new_repo "$d" && cd "$d"
+  make_crux_remote "$d.crux"
+  make_stubs "$d"
+  make_notice_stub
+  git merge --no-ff --no-commit v6 -m merge >/dev/null 2>&1 && { echo "expected conflicts"; return 1; }
+  CRUX_MODULE_VERSION=v0.4.1-test bash "$RESOLVER"
+  cat > "$d-build.log" <<'EOF'
+# github.com/hivecommons/hive/pkg/app
+pkg/app/app.go:9:15: undefined: agent.HeadlessPromptCommandWithEffort
+EOF
+}
+
+# --apply: detected stale pin -> delta ported to a crux branch -> pin bumped ->
+# NOTICE regenerated -> build verified. Exit 3 is "applied"; the caller then
+# commits the tree instead of aborting.
+case_stale_pin_applied() {
+  local d="$WORK/applied"
+  stale_pin_fixture "$d" || return 1
+  cd "$d"
+  local rc=0
+  CRUX_PINNED_SUBJECT=base CRUX_REMOTE="$d.crux" \
+    GO_BIN="$d/bin/go" GH_BIN="$d/bin/gh" \
+    bash "$DIAG" "$d-build.log" --apply > "$WORK/applied-report.md" 2> "$WORK/applied.err" || rc=$?
+  [ "$rc" -eq 3 ] || { echo "want rc 3 (applied), got $rc"; cat "$WORK/applied.err"; return 1; }
+
+  local v6sha branch sha
+  v6sha="$(git rev-parse v6)"
+  branch="v6-port-${v6sha:0:12}"
+  git --git-dir="$d.crux" rev-parse --verify -q "refs/heads/${branch}" >/dev/null \
+    || { echo "port branch ${branch} not pushed to the crux remote"; return 1; }
+  sha="$(git --git-dir="$d.crux" rev-parse "refs/heads/${branch}")"
+  git --git-dir="$d.crux" show "refs/heads/${branch}:agent/new.go" | grep -q 'func New' \
+    || { echo "ported delta missing from the crux branch"; return 1; }
+  git --git-dir="$d.crux" show "refs/heads/${branch}:agent/m.go" >/dev/null \
+    || { echo "the crux branch is not rooted on crux main"; return 1; }
+  grep -q "github.com/hivecommons/crux v0.5.0-0.20261215000000-${sha:0:12}" src/go.mod \
+    || { echo "v7 pin was not bumped to the ported commit"; return 1; }
+  [ -f NOTICE ] && grep -q 'NOTICE regenerated by the test stub' NOTICE \
+    || { echo "NOTICE was not regenerated"; return 1; }
+  grep -q 'auto-ported the Crux delta' "$WORK/applied-report.md" \
+    || { echo "applied summary missing"; return 1; }
+  git diff --cached --name-only | grep -qx 'src/go.mod' \
+    || { echo "the pin bump is not staged"; return 1; }
+}
+
+# A failure in any one step stops with a named reason and the report, and
+# never proceeds to commit a half-resolved tree.
+case_stale_pin_apply_failure() {
+  local step d rc extra
+  for step in port port-pr pin notice verify; do
+    d="$WORK/fail-${step}"
+    stale_pin_fixture "$d" || return 1
+    cd "$d"
+    extra=()
+    case "$step" in
+      port) extra=(CRUX_REMOTE="$d/no-such-crux") ;;
+      port-pr) extra=(STUB_GH_FAIL=1) ;;
+      pin) extra=(STUB_GO_FAIL=pin) ;;
+      notice) extra=(STUB_NOTICE_FAIL=1) ;;
+      verify) extra=(STUB_GO_FAIL=verify) ;;
+    esac
+    rc=0
+    env CRUX_PINNED_SUBJECT=base CRUX_REMOTE="$d.crux" \
+      GO_BIN="$d/bin/go" GH_BIN="$d/bin/gh" "${extra[@]}" \
+      bash "$DIAG" "$d-build.log" --apply \
+      > "$WORK/fail-${step}-report.md" 2> "$WORK/fail-${step}.err" || rc=$?
+    [ "$rc" -eq 4 ] || { echo "${step}: want rc 4 (apply failed), got $rc"; return 1; }
+    grep -qF "apply failed at ${step}" "$WORK/fail-${step}.err" \
+      || { echo "${step}: failing step not named on stderr"; cat "$WORK/fail-${step}.err"; return 1; }
+    grep -q 'stale Crux pin' "$WORK/fail-${step}-report.md" \
+      || { echo "${step}: report not written on failure"; return 1; }
+  done
+}
+
+# The delta is already on crux main (ported by hand or by an earlier run):
+# --apply must not re-port it. It skips the port branch and PR, re-bumps the
+# pin to main's tip, regenerates NOTICE, and still proves the build
+# (#25247: the re-port collided on agent/advisor_hook.go and blocked the
+# sync).
+case_stale_pin_already_ported() {
+  local d="$WORK/ported"
+  stale_pin_fixture "$d" || return 1
+  cd "$d"
+  # Land the same delta on crux main by hand: the v6 src/crux delta is the
+  # new agent file, path-rewritten to the crux repo root.
+  git clone -q "$d.crux" "$d.crux-work"
+  mkdir -p "$d.crux-work/agent"
+  cat > "$d.crux-work/agent/new.go" <<'EOF'
+package agent
+
+func New() string { return "new" }
+EOF
+  git -C "$d.crux-work" add -A
+  git -C "$d.crux-work" -c user.name=test -c user.email=test@example.com \
+    commit -qm "port the v6 delta by hand"
+  git -C "$d.crux-work" push -q origin HEAD:main
+  local main_tip v6sha rc
+  main_tip="$(git --git-dir="$d.crux" rev-parse refs/heads/main)"
+  v6sha="$(git rev-parse v6)"
+  rc=0
+  CRUX_PINNED_SUBJECT=base CRUX_REMOTE="$d.crux" \
+    GO_BIN="$d/bin/go" GH_BIN="$d/bin/gh" \
+    bash "$DIAG" "$d-build.log" --apply \
+    > "$WORK/ported-report.md" 2> "$WORK/ported.err" || rc=$?
+  [ "$rc" -eq 3 ] || { echo "want rc 3 (applied), got $rc"; cat "$WORK/ported.err"; return 1; }
+  # No port branch, no port PR: the delta was already there.
+  git --git-dir="$d.crux" rev-parse --verify -q "refs/heads/v6-port-${v6sha:0:12}" >/dev/null 2>&1 \
+    && { echo "a port branch was pushed although the delta was already ported"; return 1; }
+  grep -q "github.com/hivecommons/crux v0.5.0-0.20261215000000-${main_tip:0:12}" src/go.mod \
+    || { echo "v7 pin was not bumped to crux main's tip"; return 1; }
+  [ -f NOTICE ] && grep -q 'NOTICE regenerated by the test stub' NOTICE \
+    || { echo "NOTICE was not regenerated"; return 1; }
+  grep -qi 'already' "$WORK/ported-report.md" \
+    || { echo "the report does not say the delta was already ported"; return 1; }
+  git diff --cached --name-only | grep -qx 'src/go.mod' \
+    || { echo "the pin bump is not staged"; return 1; }
+}
+
+expect resolves case_resolves
+expect no-merge-refused case_no_merge_refused
+expect unrelated-delete-refused case_unrelated_delete_refused
+expect v7-only-add-refused case_v7_only_add_refused
+expect v7-owned-conflict-kept case_v7_owned_conflict_kept
+expect unknown-go-adaptation-refused case_unknown_go_adaptation_refused
+expect stale-pin-diagnosed case_stale_pin_diagnosed
+expect stale-pin-other-failure-refused case_stale_pin_other_failure_refused
+expect stale-pin-unmapped-fallback case_stale_pin_unmapped_fallback
+expect stale-pin-applied case_stale_pin_applied
+expect stale-pin-apply-failure case_stale_pin_apply_failure
+expect stale-pin-already-ported case_stale_pin_already_ported
+
+[ "$fail" -eq 0 ] || exit 1
+echo "v7-sync-resolve: all cases passed"

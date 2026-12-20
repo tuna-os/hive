@@ -177,11 +177,14 @@ func TestSpokeHealthTruthUIWiring(t *testing.T) {
 			why:     "the header pill must render the deep checks from the status payload, not just the repo-workflow health map",
 		},
 		{
-			snippet: "'● Degraded'",
-			why:     "any failing deep check must flip the pill to Degraded",
+			snippet: `ocHealth.innerHTML = '<span class="nav-chip__dot" aria-hidden="true">●</span> <span class="nav-chip__label">Degraded</span>';`,
+			why:     "any failing deep check must flip the navbar chip to Degraded while preserving the shared chip slots",
 		},
 		{
-			snippet: "const isDown = a.state !== 'running' && !isPaused && !isOff && !isOnDemand;",
+			// agentSessionDown is `a.state !== 'running'` for every agent
+			// with a session; only a sandboxed agent (no session between
+			// kicks) derives down from its last run instead.
+			snippet: "const isDown = agentSessionDown(a) && !isPaused && !isOff && !isOnDemand && !isStarting;",
 			why:     "the sidebar dot must treat every non-running, non-paused process state (stopped, failed, idle) as down",
 		},
 		{
@@ -202,8 +205,8 @@ func TestSpokeHealthTruthUIWiring(t *testing.T) {
 			why:     "the pane-poller login signal must remain authoritative — an agent wedged at a login prompt always shows needs-login",
 		},
 		{
-			snippet: ".oc-agent-dot.needs-login { background: transparent; border: 2px solid var(--amber); box-sizing: border-box; }",
-			why:     "the sidebar needs-login dot must render amber (warning), not green or red",
+			snippet: ".oc-agent-dot.needs-login { background: transparent; border: 2px solid var(--status-attention); box-sizing: border-box; }",
+			why:     "the sidebar needs-login dot must render the attention status token, not green or red",
 		},
 		{
 			snippet: "needs login — CLI unauthenticated",

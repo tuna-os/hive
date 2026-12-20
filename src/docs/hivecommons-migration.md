@@ -2,7 +2,7 @@
 
 Hive has transferred public project infrastructure from the historical
 `kubestellar` namespace to the `hivecommons` organization. This page is the
-sequenced umbrella tracker for the migration on the v4 stable line: it records
+sequenced umbrella tracker for the migration on the v5 edge line: it records
 what has moved, the remaining breakages, and the order in which maintainers are
 closing them.
 
@@ -22,13 +22,13 @@ closing them.
   [#5778](https://github.com/hivecommons/hive/issues/5778).
 - The transferred GHCR packages are `ghcr.io/hivecommons/hive`,
   `ghcr.io/hivecommons/hive-hub`, `ghcr.io/hivecommons/hive-contributor`, and
-  `ghcr.io/hivecommons/pr-verifier`; old `ghcr.io/kubestellar/*` image
-  references remain compatibility references while the migration is completed.
+  `ghcr.io/hivecommons/pr-verifier`; the old `ghcr.io/kubestellar/*` images are
+  no longer mirrored and stopped updating on 2026-12-01 (#20944).
 - Any future deprecation of `kubestellar` package names will be announced in the
   changelog, release-channel docs, upgrade guide, and dashboard/operator notices
   before enforcement.
 - Rollback guidance stays digest-based: operators can pin immutable short-SHA
-  tags while both namespaces are kept equivalent.
+  tags. New builds are published only under `ghcr.io/hivecommons/*`.
 
 ## Phase plan
 
@@ -65,6 +65,29 @@ closing them.
    [#5814](https://github.com/hivecommons/hive/issues/5814); PR content
    verification must pull from the transferred `ghcr.io/hivecommons/pr-verifier`
    package instead of the retired `ghcr.io/kubestellar/pr-verifier` reference.
+   The current immutable `v1` mirror contains only `linux/arm64`, not a
+   multi-architecture index. The Hive verifier therefore uses native ARM64:
+   same-repository PRs may use the existing `HIVE_ARM64_RUNNER` override, while
+   forks always use GitHub-hosted `ubuntu-24.04-arm`. No general runner-pool
+   variable is changed. The workflow checks both runner and image platform
+   before executing the verifier. Its upstream v0.4.3 source is
+   `kubernetes-sigs/kubebuilder-release-tools` commit
+   `012269a88fa4c034a0acf1ba84c26b195c0dbab4`; the image provenance names
+   `kubestellar/infra`, and `hivecommons/infra` carries the mirrored consumer.
+   A future multi-architecture replacement needs publication under
+   `ghcr.io/hivecommons/pr-verifier`, verification of its platform manifests
+   and source version, then a reviewed immutable-digest update in Hive's
+   `.github/workflows/pr-verifier.yml` and the infra reusable consumer.
+   Do not substitute an unverified tag or make forks use self-hosted runners.
+   Since [#18764](https://github.com/hivecommons/hive/issues/18764) Hive's own
+   `.github/workflows/pr-verifier.yml` no longer pulls this image: it records
+   `PR Type` and `PR Issue` from the in-repo port of the same v0.4.3 rules
+   (`.github/scripts/pr-verifier.cjs`), so the ARM64 constraint above no
+   longer applies to Hive's verifier. Since
+   [#19040](https://github.com/hivecommons/hive/issues/19040) the workflow
+   and that script are gone: the hive posts `verify PR contents`, `PR Type`
+   and `PR Issue` itself as commit statuses, so Hive's own repository no
+   longer uses the image at all.
 6. **Hosted hub web domain** — In progress under
    [#5951](https://github.com/hivecommons/hive/issues/5951); the canonical hub
    is `https://hive.hivecommons.dev`, while `https://hive.kubestellar.io`
@@ -94,6 +117,8 @@ That only works while the browser sends the cookie to the sibling at all, and it
 does so solely because of the cookie's `Domain` attribute — which the hub derives
 from **the registrable domain of its own canonical host** (`HIVE_HUB_PUBLIC_URL`
 → `sessionCookieDomain`, `src/pkg/hub/saas.go`).
+`HIVE_HUB_SESSION_COOKIE_DOMAIN` can narrow that scope but never widen it, so a
+sibling outside the narrowed scope is signed out too.
 
 So the bridge has a precondition:
 

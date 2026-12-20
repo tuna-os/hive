@@ -7,18 +7,6 @@ import (
 	"time"
 )
 
-// Watermark pool replenisher.
-//
-// The placeholder pool ("Available slot" hives an admin assigns to approved
-// requests) was seeded by hand; when it ran dry, approvals failed with
-// "provision more placeholders". This control loop keeps each cluster's pool
-// at a configured watermark: when clean available placeholders drop below
-// pool_min, it provisions up to pool_target through the bounded provisioning
-// queue, gated by the same capacity checks manual provisioning uses
-// (max_hives, global cap). pool_target == 0 disables the loop for a cluster,
-// which is also the default — nothing changes until an operator opts in via
-// clusters.json.
-
 const (
 	// poolReplenishInterval throttles the replenish sweep on the mega-poller
 	// tick. Co-prime-ish with the other lane periods (7/9/15 min) so the lanes
@@ -68,7 +56,7 @@ func (s *HubServer) replenishPools() {
 			continue // opt-in per cluster
 		}
 		if !cluster.KubectlReachable() {
-			// A pull-only cluster's infra cannot be provisioned from the hub.
+			// A push-reported cluster's infra cannot be provisioned from the hub.
 			s.logger.Warn("pool replenish skipped — cluster not kubectl-reachable", "cluster", id)
 			continue
 		}
@@ -157,9 +145,10 @@ func (s *HubServer) seedPlaceholder(cluster *ClusterConfig) error {
 		// Pool slots track stable and auto-upgrade so inventory never rots on
 		// an old image while waiting to be assigned — same posture as the
 		// hand-seeded fleet.
-		TrackedChannel: "stable",
-		AutoUpgrade:    true,
-		IsPublic:       false,
+		TrackedChannel:  "stable",
+		AutoUpgrade:     true,
+		IsPublic:        false,
+		WebhookRelayKey: newWebhookRelayKey(),
 	}
 	if err := saveSaaSHive(h); err != nil {
 		return fmt.Errorf("save placeholder record: %w", err)
@@ -177,6 +166,7 @@ func (s *HubServer) seedPlaceholder(cluster *ClusterConfig) error {
 	}
 	enqueueProvision(cluster.ID, func() {
 		ph := &seedRecord
+		s.markProvisionAttempt(ph)
 		cl := s.clusterForHive(ph)
 		if cl == nil {
 			ph.Status = "error"

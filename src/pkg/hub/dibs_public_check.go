@@ -1,39 +1,16 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
 )
-
-// This file implements the public-repo verification behind the dibs repo feed
-// (GET /api/saas/dibs/repos, #4233).
-//
-// The feed used to require is_public — an owner opt-in "registry visibility"
-// toggle that is false on every production hive — so the feed could never
-// populate. The feed's actual safety requirement is narrower: it must only
-// expose facts that are ALREADY public. A repo that is public on github.com
-// satisfies that by definition, so the gate is now "verifiably public on
-// github.com right now", checked against the GitHub API:
-//
-//	GET https://api.github.com/repos/{owner}/{repo}
-//
-// 200 with "private": false → public; 404 (GitHub's answer for both private
-// and nonexistent, deliberately indistinguishable to an unauthenticated
-// caller) or "private": true → excluded.
-//
-// The check NEVER runs on the request path. handleDibsRepos consults only the
-// in-memory verdict cache and kicks off bounded, deduplicated background
-// refreshes for missing/expired entries — an unknown repo is simply excluded
-// until its first verdict lands. The first responses after a hub restart are
-// therefore smaller and converge as the cache fills, which is fine: dibs
-// re-syncs every ~5 minutes and merges.
 
 const (
 	// dibsPublicCheckTTL is how long a definitive verdict (public or not) is
@@ -58,18 +35,14 @@ const (
 	dibsPublicCheckParallel = 4
 )
 
-// dibsHubGitHubTokenEnv optionally names a GitHub token the hub uses for the
-// public-repo checks, raising the API rate limit from 60/h (unauthenticated)
-// to 5000/h. No hub-level GitHub token env existed before this (the hub's App
-// credentials are per-installation), so this is a new, optional knob; unset
-// means unauthenticated checks, which the TTL math above fits.
-const dibsHubGitHubTokenEnv = "HIVE_HUB_GITHUB_TOKEN"
-
 // dibsPublicVerdict is one cached answer: whether the repo was public when
 // last checked, and when the answer stops being trusted.
 type dibsPublicVerdict struct {
 	public  bool
 	expires time.Time
+	// unverified marks the excluded placeholder a transient failure leaves
+	// when there was no prior verdict: excluded, but not a known answer.
+	unverified bool
 }
 
 // dibsPublicChecker is the mutex-guarded verdict cache plus the background
@@ -82,7 +55,6 @@ type dibsPublicChecker struct {
 	// slot is acquired under mu in isPublic and released by refresh.
 	sem     chan struct{}
 	apiBase string // test seam; production is https://api.github.com
-	token   string // optional bearer for higher rate limits (env, read once)
 	client  *http.Client
 	logger  *slog.Logger
 	now     func() time.Time // test seam for TTL expiry
@@ -94,8 +66,7 @@ func newDibsPublicChecker(logger *slog.Logger) *dibsPublicChecker {
 		inflight: map[string]bool{},
 		sem:      make(chan struct{}, dibsPublicCheckParallel),
 		apiBase:  "https://api.github.com",
-		token:    strings.TrimSpace(os.Getenv(dibsHubGitHubTokenEnv)),
-		client:   &http.Client{Timeout: dibsPublicCheckTimeout},
+		client:   hubGitHubHTTPClient(),
 		logger:   logger,
 		now:      time.Now,
 	}
@@ -138,9 +109,10 @@ func (c *dibsPublicChecker) isPublic(repoID string) bool {
 	return known && v.public
 }
 
-// refresh performs one GitHub API check and records the verdict. Runs in its
-// own goroutine holding a sem slot acquired by isPublic.
-func (c *dibsPublicChecker) refresh(repoID string) {
+// refresh performs one GitHub API check and records the verdict. It runs
+// holding a sem slot and an inflight mark (acquired by isPublic or
+// verifyUnknown) and releases both. definitive=false is a transient failure.
+func (c *dibsPublicChecker) refresh(repoID string) (definitive bool) {
 	public, definitive := c.check(repoID)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -149,12 +121,90 @@ func (c *dibsPublicChecker) refresh(repoID string) {
 	now := c.now()
 	if definitive {
 		c.verdicts[repoID] = dibsPublicVerdict{public: public, expires: now.Add(dibsPublicCheckTTL)}
-		return
+		return true
 	}
 	// Transient failure: fall back to the prior verdict (zero value = excluded
 	// when there is none) and retry sooner than a full TTL.
-	prior := c.verdicts[repoID]
-	c.verdicts[repoID] = dibsPublicVerdict{public: prior.public, expires: now.Add(dibsPublicCheckErrTTL)}
+	prior, had := c.verdicts[repoID]
+	c.verdicts[repoID] = dibsPublicVerdict{
+		public:     prior.public,
+		expires:    now.Add(dibsPublicCheckErrTTL),
+		unverified: !had || prior.unverified,
+	}
+	return false
+}
+
+// verdict reads the cache and schedules nothing. known reports whether a
+// real verdict exists, fresh or stale (a stale one is still the best answer,
+// as isPublic gives it). The excluded placeholder a transient failure leaves
+// is not a known answer.
+func (c *dibsPublicChecker) verdict(repoID string) (public, known bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.verdicts[repoID]
+	return v.public, ok && !v.unverified
+}
+
+// verifyUnknownMaxFailures is how many transient failures in a row end a
+// verifyUnknown call: enough that one repo GitHub always fails on cannot
+// block the rest, few enough that a rate limit or outage stops it quickly.
+const verifyUnknownMaxFailures = 3
+
+// verifyUnknown checks, in the caller's goroutine, the repos that have no
+// real verdict (none yet, or only a failed check past its retry-after), so
+// a background caller (the LFX Insights project derivation) does not wait on
+// lazy isPublic refreshes that a cold cache admits only
+// dibsPublicCheckParallel at a time. Never-checked repos go before failed
+// ones due a retry, so one repo GitHub always fails on cannot starve the
+// rest. It checks at most limit repos, one at a time through the same
+// concurrency bound, and stops after verifyUnknownMaxFailures transient
+// failures in a row (rate limit, outage), so a cold cache never hammers
+// GitHub: the rest are left for a later call. A repo with a check already in
+// flight is skipped. It returns the number of repos checked.
+func (c *dibsPublicChecker) verifyUnknown(ctx context.Context, repoIDs []string, limit int) int {
+	var fresh, retry []string
+	c.mu.Lock()
+	now := c.now()
+	for _, repoID := range repoIDs {
+		v, had := c.verdicts[repoID]
+		switch {
+		case c.inflight[repoID]:
+		case !had:
+			fresh = append(fresh, repoID)
+		case v.unverified && !now.Before(v.expires):
+			retry = append(retry, repoID)
+		}
+	}
+	c.mu.Unlock()
+	checked, failures := 0, 0
+	for _, repoID := range append(fresh, retry...) {
+		if checked >= limit || failures >= verifyUnknownMaxFailures || ctx.Err() != nil {
+			break
+		}
+		c.mu.Lock()
+		// A lazy check may have answered since the snapshot above.
+		if v, had := c.verdicts[repoID]; c.inflight[repoID] || (had && (!v.unverified || c.now().Before(v.expires))) {
+			c.mu.Unlock()
+			continue
+		}
+		c.inflight[repoID] = true
+		c.mu.Unlock()
+		select {
+		case c.sem <- struct{}{}:
+		case <-ctx.Done():
+			c.mu.Lock()
+			delete(c.inflight, repoID)
+			c.mu.Unlock()
+			return checked
+		}
+		checked++
+		if c.refresh(repoID) {
+			failures = 0
+		} else {
+			failures++
+		}
+	}
+	return checked
 }
 
 // check asks the GitHub API whether repoID ("owner/name") is a public repo.
@@ -166,15 +216,15 @@ func (c *dibsPublicChecker) check(repoID string) (public, definitive bool) {
 		// Not an owner/repo pair at all — permanently excludable, no API call.
 		return false, true
 	}
-	req, err := http.NewRequest(http.MethodGet,
+	ctx, cancel := context.WithTimeout(hubGitHubCallerContext(context.Background(), "dibs_public_check"), dibsPublicCheckTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		c.apiBase+"/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(name), nil)
 	if err != nil {
 		return false, true
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
+	authGitHubRequest(req)
 	resp, err := c.client.Do(req)
 	if err != nil {
 		c.logger.Warn("dibs public check: github unreachable", "repo", repoID, "error", err)

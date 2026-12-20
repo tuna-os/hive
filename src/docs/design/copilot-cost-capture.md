@@ -1,10 +1,12 @@
 # Copilot per-repo cost capture at the MITM proxy (#4836 phase 4)
 
-Status: **investigation — no decision taken.** Nothing here is implemented, and
-nothing here is a commitment to implement. This page exists to record what was
-checked, with citations, so the phase-4 decision is made on evidence rather than
-on the epic's one-line sketch of it. Its conclusion is a recommendation against
-building phase 4 as scoped; see [Recommendation](#recommendation).
+Status: **implemented on v5 for #5802.** The implementation follows the
+timestamps-only path recommended below: Copilot completion usage that the MITM
+proxy already observes is persisted as timestamped live-capture sessions, then
+`/api/repo-cost` joins those events to the existing authenticated audit-log
+`repo=` timeline. The proxy does not invent a repo from adjacent request
+traffic; unsupported historical Copilot shutdown totals still remain in
+`backend_unsupported`.
 
 All citations are against `origin/v4` at `8d21a8aa`.
 
@@ -37,38 +39,54 @@ already shipped.
 The path, end to end:
 
 - The proxy MITMs the Copilot completion hosts. `IsCopilotAPIHost`
-  (`src/pkg/proxy/rules.go:112`) matches `githubcopilot.com` and any
+  (`src/crux/proxy/rules.go:112`) matches `githubcopilot.com` and any
   `.githubcopilot.com` subdomain, covering the enterprise per-account hosts. Two
   call seams dispatch into the sniff path — the explicit-CONNECT seam
-  (`src/pkg/proxy/github_proxy.go:799`) and the iptables-transparent seam
-  (`:461`), both guarded identically by `p.tokenSink != nil && agentName != ""`.
-- `proxyCopilotHTTP` (`src/pkg/proxy/github_proxy.go:2232`) runs a keep-alive
+  (`src/crux/proxy/github_proxy_connect.go:469`) and the iptables-transparent seam
+  (`:160`), both guarded identically by `p.tokenSink != nil && agentName != ""`.
+- `proxyCopilotHTTP` (`src/crux/proxy/github_proxy_copilot.go:129`) runs a keep-alive
   HTTP request/response loop over the terminated TLS connection. It identifies
   completion requests via `isCopilotCompletionsPath`
-  (`src/pkg/proxy/copilot_usage.go:40`, suffix `/chat/completions`), buffers the
+  (`src/crux/proxy/copilot_usage.go:40`, suffix `/chat/completions`), buffers the
   request body, and reads the model id out of it (`:2260`).
 - For streaming requests it rewrites the body to carry
   `stream_options.include_usage=true` (`ensureStreamUsageRequested`,
-  `src/pkg/proxy/copilot_usage.go:63`; call site `github_proxy.go:2262`).
+  `src/crux/proxy/copilot_usage.go:63`; call site `github_proxy.go:2589`).
   Without that hint the OpenAI-compatible endpoint omits the terminal usage
   chunk and streamed completions are uncountable. Note this is the one place the
   proxy alters an agent's request payload.
-- `forwardCopilotResponseWithUsage` (`github_proxy.go:2311`) buffers the response,
+- `forwardCopilotResponseWithUsage` (`github_proxy.go:2642`) buffers the response,
   extracts usage via `extractCopilotUsage`
-  (`src/pkg/proxy/copilot_usage.go:136` — SSE terminal-chunk path at `:104`,
+  (`src/crux/proxy/copilot_usage.go:136` — SSE terminal-chunk path at `:104`,
   non-streaming JSON path via `extractOpenAIUsage`), resolves the concrete model
   when the request pinned the `auto` sentinel
-  (`extractCopilotResponseModel`, `:147`), and records it at `github_proxy.go:2331`.
+  (`extractCopilotResponseModel`, `:147`), and records it at `github_proxy.go:2662`.
 
-So at `github_proxy.go:2331` the proxy holds, per completion response:
+- Claude models: Copilot CLI 1.0.88 and later sends Claude completions to the
+  Anthropic Messages endpoint (`POST …/v1/messages`) instead of
+  `/chat/completions`. `isCopilotCompletionsPath` matches that suffix too
+  (`isCopilotAnthropicMessagesPath`, `src/pkg/proxy/copilot_anthropic_usage.go`),
+  and `forwardCopilotAnthropicResponseWithUsage` tees the response body
+  through a usage parser rather than buffering it, so streams are relayed as
+  they arrive. Usage comes from `usage` on the JSON response, or from
+  `message_start.message.usage` overlaid by `message_delta.usage` on the SSE
+  stream, with the model from `message_start.message.model`. The request is
+  forwarded unmodified (no `stream_options` injection), and the prompt-cache
+  counts (`cache_read_input_tokens`, `cache_creation_input_tokens`) are
+  recorded alongside input/output via `InferenceSink.RecordCopilotWithCache`.
+  Each recorded call keeps its own model in the usage timeline. The agent's
+  pinned model is the one with the most tokens, so the CLI's occasional
+  `gpt-4o-mini` helper calls no longer relabel a Claude agent.
+
+So at `github_proxy.go:2662` the proxy holds, per completion response:
 `(agentName, resolvedModel, inputTokens, outputTokens)`, at a known wall-clock
 moment. That is the per-request grain phase 4 wants, and it already exists.
 
 `liveCaptureSinceMs` comes from exactly one production writer:
 `tokenCollector.SetCopilotLiveCapture(time.Now().UnixMilli())` at
-`src/cmd/hive/main.go:3175`, called immediately after `SetTokenSink`. The
-collector stores it (`src/pkg/tokens/collector.go:162`) and passes it to
-`ScanCopilotSessions` (`collector.go:212`), which zeroes shutdown tokens for
+`src/cmd/hive/main.go:3513`, called shortly after `SetTokenSink`. The
+collector stores it (`src/pkg/tokens/collector.go:273`) and passes it to
+`ScanCopilotSessions` (call at `collector.go:329`; the function itself moved to `copilot_scanner.go:68`), which zeroes shutdown tokens for
 sessions whose `LastActive` is at or after that moment
 (`copilot_scanner.go:108`) — the double-count guard the epic's must-not #1
 names.
@@ -88,7 +106,7 @@ That design is correct for its purpose and was hard-won: `restoreFromDisk`
 (`inference_sink.go:79`) exists because an in-memory-only sink restarted every
 counter at zero and overwrote the persisted file with a lower value — the
 "$18k→$394 regression" the `SetCopilotLiveCapture` comment names
-(`collector.go:150-160`).
+(`collector.go:261-272`).
 
 **So the epic's table row "Inference sink (proxy): cumulative per-agent, no
 timestamps — ❌ impossible" is accurate about the sink, but misattributes the
@@ -105,14 +123,14 @@ recoverable from adjacent traffic. This is the finding that decides the page.
 ### 2a. Not in the Copilot request
 
 The structs the proxy parses out of a completion request are `model`, `stream`,
-and `stream_options` (`copilotUsageRequest`, `src/pkg/proxy/copilot_usage.go:32`).
+and `stream_options` (`copilotUsageRequest`, `src/crux/proxy/copilot_usage.go:32`).
 No repo, workspace, or path field is read, and no request header is inspected
 for one — `proxyCopilotHTTP` forwards headers verbatim and branches solely on
 `req.URL.Path` (`github_proxy.go:2245`). A grep for repo-bearing Copilot
 editor headers (`Editor-Version`, `Copilot-Integration-Id`, `X-GitHub-*`) across
 `src/pkg/proxy/` returns nothing, and the sniff-test fixtures send only `Host`,
 `Content-Type`, `Content-Length`, and `Connection`
-(`src/pkg/proxy/copilot_sniff_test.go:155`, `:253`, `:450`, `:604`, `:682`,
+(`src/crux/proxy/copilot_sniff_test.go:155`, `:253`, `:450`, `:604`, `:682`,
 `:750`).
 
 Whether the live Copilot CLI sends a repo hint in a header or in the `messages`
@@ -122,7 +140,7 @@ repository** — the proxy neither parses nor logs it. See
 
 ### 2b. Not in per-agent proxy state
 
-`GitHubProxy` (`src/pkg/proxy/github_proxy.go:152-207`) holds exactly one
+`GitHubProxy` (`src/crux/proxy/github_proxy.go:152-207`) holds exactly one
 repo-shaped field: `allowedRepos map[string]bool` (`:158`), built once at
 construction from the hive's configured repo list (`NewGitHubProxy`, `:247`,
 loop at `:270-272`). It is a hive-wide allow-set, identical for every agent —
@@ -132,36 +150,36 @@ per-agent "current repo" or "last repo seen" map anywhere in the struct.
 `agentName` itself comes from a UID lookup per connection:
 `LookupUIDByLocalPort` then `p.uidMap.LookupByUID(uid)`
 (`github_proxy.go:461` region; `UIDMap.LookupByUID` at
-`src/pkg/agent/uidmap.go:80`). `UIDMap` maps UID ↔ agent name and nothing else
+`src/crux/agent/uidmap.go:80`). `UIDMap` maps UID ↔ agent name and nothing else
 (`uidmap.go:24`, methods at `:43`, `:60`, `:80`, `:113`, `:129`). It carries no
 repo dimension, and the lookup is per-connection with no cross-connection state.
 
 ### 2c. Not recoverable from adjacent traffic
 
 The proxy *can* extract a repo from a URL path — `ExtractRepo`
-(`src/pkg/proxy/rules.go:290`) matches `^/repos/([^/]+/[^/]+)` (`:279`) and
+(`src/crux/proxy/rules.go:290`) matches `^/repos/([^/]+/[^/]+)` (`:279`) and
 `^/([^/]+/[^/]+)\.git/` (`:281`). Two facts kill this as a phase-4 source:
 
 1. **It has exactly one non-test caller**, `RepoFilterAllowed`
    (`rules.go:300`, call at `:307`), which uses it for an allow/deny decision on
    write methods and discards it. `RepoFilterAllowed` in turn has exactly one
-   non-test caller, `github_proxy.go:975`, reached only when
+   non-test caller, `github_proxy.go:1053`, reached only when
    `len(p.allowedRepos) > 0` — so on a hive with no configured repo list the
    extraction does not run at all. It returns early for every non-write method
    (`rules.go:301-303`), so even where it does run it observes only writes.
    Nothing records the extracted repo, per agent or otherwise; the block path
-   (`recordViolation`, `github_proxy.go:1213`) increments a per-agent counter and
+   (`recordViolation`, `github_proxy.go:1421`) increments a per-agent counter and
    logs method and path, with no repo field and no timestamp.
 2. **The git branch of the regex is effectively dead for clone traffic.**
    `github.com` — where `git clone`/`push` go — is registered in `githubHosts`
-   for awareness (`rules.go:32-36`) but opaquely tunneled, not inspected:
+   for awareness (`rules.go:34-38`) but opaquely tunneled, not inspected:
    `NeedsMITM` returns true only for `api.github.com` and the Linear host
    (`rules.go:78-80`), and `NeedsInspection` (`:91`) is the gate every call seam
-   consults. The comment at `rules.go:67-71` states the intent explicitly, and
-   `github_proxy.go:803-806` repeats it at the CONNECT seam. Such a connection
-   falls to `tunnelDirect` (`github_proxy.go:808`) or the raw relay
-   (`:466`), so the proxy sees only SNI `github.com` (`extractSNI`, `:422`) and
-   never a `/owner/repo.git/info/refs` path. The `gitPathPrefix` branch of
+   consults. The comment at `rules.go:71-77` states the intent explicitly, and
+   `github_proxy.go:882-885` repeats it at the CONNECT seam. Such a connection
+   falls to `tunnelDirect` (`github_proxy.go:887`) or the raw relay
+   (`:484`), so the proxy sees only SNI `github.com` (`extractSNI`, `:660`) and
+   never a `/owner/repo.git/info/refs` path. The `gitPathRepo` branch of
    `ExtractRepo` therefore cannot fire on real clone traffic, and the proxy
    cannot learn the repo the agent cloned.
 
@@ -178,7 +196,7 @@ And it is strictly worse than what phase 3 already does: phase 3 joins against
 the **audit log**, which is a durable, timestamped, mediated record of the
 agent's real outputs (`repo=` k=v pairs at seven emission sites, per the epic's
 corrected citation table, read back via `OutputActionsSince`,
-`src/pkg/dashboard/audit.go:190`, with rotated-backup coverage via
+`src/pkg/dashboard/audit.go:202`, with rotated-backup coverage via
 `auditLogFiles`, `:223`). A proxy-side "last REST repo seen" is an inference
 from read traffic with none of that durability and no rotation-aware reader.
 
@@ -200,10 +218,10 @@ written under that constraint:
 
 - The sniff seams fall through to an opaque tunnel unless a sink is active and
   the agent is identified, "so Copilot traffic is never broken by usage capture"
-  (`github_proxy.go:795-799`).
+  (`github_proxy.go:874-877`).
 - Bodies are buffered under a 32 MiB cap and oversized bodies are still
   forwarded in full, with only usage extraction skipped
-  (`copilotSniffBodyLimit`, `github_proxy.go:2225`).
+  (`copilotSniffBodyLimit`, `github_proxy.go:2552`).
 - Every extraction helper returns a zero value rather than failing on a
   malformed body (`copilot_usage.go:47-53`, `:104-130`, `:147-173`).
 - The one payload mutation, `ensureStreamUsageRequested`, is a documented no-op
@@ -281,7 +299,7 @@ settle them:
    recorded` log lines at `github_proxy.go:2332`, which already carry agent,
    model, and token counts at a known time.
 3. **Would a second file in the metrics dir disturb the collector's scan?** The
-   sink writes into `cfg.Data.MetricsDir` (`main.go:3171`) and the collector
+   sink writes into `cfg.Data.MetricsDir` (`main.go:3341`) and the collector
    globs `*.jsonl` there (`inference_sink.go:15-18`). Whether an append-only
    per-request log can coexist with the cumulative file without being
    double-counted depends on the collector's dedup-by-session-ID behaviour,

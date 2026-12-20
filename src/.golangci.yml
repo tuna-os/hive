@@ -13,9 +13,12 @@
 version: "2"
 
 run:
-  # 5m is comfortably above observed runtime for this module; raise it rather
-  # than dropping linters if a future addition pushes past it.
-  timeout: 5m
+  # 20m gives cold-cache runs headroom under the job's 25m limit. The old 10m
+  # deadline (observed ~4m50s at the previous 5m limit, see #9263) began to
+  # flake as the tree grew: a clean run with 0 issues timed out at 10m39s on a
+  # GitHub-hosted runner in #22943. Raise it rather than dropping linters if a
+  # future addition pushes past it.
+  timeout: 20m
   # Tests are in scope: this repo's tests assert security invariants, so a
   # broken test is a broken guard.
   tests: true
@@ -54,8 +57,18 @@ linters:
     # is now written \u200b: identical bytes, visible in source, so ST1018 is
     # satisfied without weakening the injection test.
     - staticcheck
+    - depguard
 
   settings:
+    depguard:
+      rules:
+        no-hub-from-spoke-dashboard:
+          files:
+            - "pkg/hub/spoke/**"
+            - "pkg/dashboard/**"
+          deny:
+            - pkg: "github.com/hivecommons/hive/pkg/hub"
+              desc: "spoke/dashboard must stay behind the hub boundary; import pkg/hub/spoke or wire types instead"
     staticcheck:
       # The SA* family is the bug detector -- misused stdlib, impossible
       # conditions, ignored results. That is what this gate is for, and the

@@ -12,7 +12,7 @@ operator must get right for the trust boundary to hold.**
 
 **Disabled by default.** An absent `mint:` block, or `enabled: false`, is
 byte-identical to a hive with no mint — the config comment says so
-explicitly (`pkg/config/config.go:213-217`), and this document exists
+explicitly (`pkg/config/mint_config.go:3-7`), and this document exists
 because the feature had zero operator docs before this page.
 
 ## What it issues, and to whom
@@ -50,7 +50,7 @@ configured to accept exactly this audience for hive agent workloads.
 gets a mint token keeps using its GitHub App token for GitHub operations;
 the mint token is an *additional* credential a WIF-aware external system
 (cloud provider, container registry) can accept
-(`main.go:1738-1750`, ADR-0007 "Consequences").
+(`main.go:2152-2164`, ADR-0007 "Consequences").
 
 ## Config shape
 
@@ -62,13 +62,13 @@ mint:
   max_ttl_seconds: 900                # optional — default 900 (15m), hard-capped at 3600 (1h)
 ```
 
-Fields (`MintConfig`, `pkg/config/config.go:218-230`):
+Fields (`MintConfig`, `pkg/config/mint_config.go:8-20`):
 
 | YAML key | Go field | Required (when `enabled: true`) | Default | Notes |
 |---|---|---|---|---|
-| `enabled` | `Enabled` | — | `false` | Turns the service on. `buildAgentMinter` is only invoked when this is `true` (`main.go:1743`). |
-| `key_path` | `KeyPath` | **Yes** | — | PEM path of the RSA signing key. Startup fails with `mint.key_path is required when mint is enabled` if empty while `enabled: true` (`main.go:890-891`). |
-| `issuer` | `Issuer` | **Yes** | — | The `iss` claim, and the identity string WIF providers are configured to trust — typically the hive's public URL. Startup fails with `mint.issuer is required when mint is enabled` if empty (`main.go:893-894`). |
+| `enabled` | `Enabled` | — | `false` | Turns the service on. `buildAgentMinter` is only invoked when this is `true` (`main.go:1870-1871`). |
+| `key_path` | `KeyPath` | **Yes** | — | PEM path of the RSA signing key. Startup fails with `mint.key_path is required when mint is enabled` if empty while `enabled: true` (`main.go:855-857`). |
+| `issuer` | `Issuer` | **Yes** | — | The `iss` claim, and the identity string WIF providers are configured to trust — typically the hive's public URL. Startup fails with `mint.issuer is required when mint is enabled` if empty (`main.go:858-860`). |
 | `max_ttl_seconds` | `MaxTTLSeconds` | No | `900` (15m, `mint.DefaultMaxTTL`) | Bounds a minted token's lifetime. **Clamped, never trusted verbatim**: any configured value is silently clamped into `[MinTTL 1m, HardCapTTL 1h]` (`mint.go:96-111,172-186`) — you cannot configure a token that outlives one hour no matter what you set here. |
 
 There is no field for scopes, entitlements, or a listener address in
@@ -79,7 +79,7 @@ below).
 
 `key_path` is loaded — or, if the file doesn't exist, generated and
 persisted — by `mint.LoadOrCreateKey` (`mint.go:277-353`, called from
-`main.go:896`):
+`main.go:1208`):
 
 - A missing key file causes a **fresh 2048-bit RSA key to be generated** and
   written as PKCS#8 PEM with **`0600` permissions**, atomically (temp file +
@@ -124,7 +124,7 @@ that endpoint.** `pkg/mint/README.md` states this explicitly:
 Confirmed by search: no route registers `jwks` or `well-known` anywhere
 under `pkg/dashboard/` or `cmd/hive/`. Today, `mint.enabled: true` only
 wires the in-process `AgentMinter` that stamps agent-scoped tokens
-(`main.go:1743-1750`) — it does **not** stand up an HTTP `/mint` endpoint or
+(`main.go:1870-1877`) — it does **not** stand up an HTTP `/mint` endpoint or
 a public JWKS endpoint. If your use case needs an *external* WIF broker
 (GCP/AWS/Azure/registry) to independently verify hive-minted tokens over
 HTTP, that transport does not exist yet in this codebase; enabling `mint:`
@@ -137,14 +137,9 @@ turning `mint.enabled: true` on:
 
 1. **Who can obtain a token today**: only in-process callers holding an
    `*mint.AgentMinter` — currently the agent manager, which mints a token
-   per agent on the same refresh cadence as its GitHub App token
-   (`main.go:1747`, `agent.go:80-97`). There is no exposed HTTP endpoint for
-   an external caller to request a mint token from this hive (see JWKS
-   section above) — the "front door" described in `pkg/mint/README.md`
-   (`SharedSecretAuthenticator` / `TokenReviewAuthenticator` /
-   `MultiAuthenticator`) is real code but is not wired into `cmd/hive/main.go`
-   in this branch. Do not assume caller-identity checking is active just
-   because it exists in the package.
+   per agent on the same refresh cadence as its GitHub App token. There is no
+   exposed HTTP endpoint for an external caller to request a mint token from
+   this hive (see JWKS section above).
 2. **What a token grants**: exactly the scopes for the subject's tier —
    never more (fail-closed on unknown tiers, `agent.go:53-58`) — for the
    fixed `hive-agent` audience, for at most `min(max_ttl_seconds,
@@ -161,7 +156,7 @@ turning `mint.enabled: true` on:
    agent's sandbox cannot read. Never commit it, never log it, never put it
    in a ConfigMap — this repo's own dashboard code deliberately omits
    `KeyPath` from every operator-facing status payload for exactly this
-   reason (`status_builder.go:438-447`, `api_governor_features.go:27-29`
+   reason (`status_builder.go:810-815`, `api_governor_features.go:27-29`
    comment: "the dashboard overlay is deliberately secret-free").
 4. **What "leaked" costs you**: bounded blast radius by design (ADR-0007
    Consequences) — a leaked minted token expires within the hour at the
@@ -182,7 +177,7 @@ An owner can toggle `mint.enabled` and `mint.issuer` from the Governor
 config dialog (`POST` handled by `handleGovernorFeatures`,
 `api_governor_features.go:136-139`) — but **not** `key_path`, by design; the
 signing key never appears in any dashboard payload. Status reporting
-(`status_builder.go:438-447`) exposes only `enabled`, `issuer`, and a
+(`status_builder.go:847-856`) exposes only `enabled`, `issuer`, and a
 boolean `keyPresent` (whether the file at `key_path` currently exists) —
 never the key material or the path itself in a form that leaks key location
 semantics beyond presence.

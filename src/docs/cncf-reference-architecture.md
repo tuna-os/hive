@@ -132,7 +132,7 @@ Two ideas define the architecture:
    judgment calls (read code, reason about a fix, write a PR).
 
 2. **Autonomy is a dial, enforced in depth.** An **AI-native Capability Maturity
-   Model (ACMM)** with six levels (advisory → fully autonomous) is the single
+   Model (ACMM)** with six levels (advisory → autonomous) is the single
    control a human turns. Each level maps deterministically to a per-agent
    permission mode, and that mode is enforced at three independent layers: CLI
    tool denial, least-privilege scoped GitHub App tokens, and a network-level
@@ -143,7 +143,7 @@ Two ideas define the architecture:
 flowchart LR
     github["GitHub<br/>issues · PRs"] --> gov["Governor<br/>queue depth → mode → kick"]
     gov --> pipe["Deterministic pipeline<br/>classify · merge-gate · enforce"]
-    pipe --> agents["AI agents (tmux)<br/>Claude · Copilot · Gemini · Goose"]
+    pipe --> agents["AI agents (tmux)<br/>Claude · Copilot · Codex · Antigravity · Goose"]
     agents --> guard["Guardrails<br/>tool deny · scoped token · MITM proxy"]
     guard -->|"gated writes"| github
     agents -.-> beads["Beads ledger<br/>git-backed work items"]
@@ -164,7 +164,7 @@ A fuller technical walkthrough (process model, the governor loop, the guardrail
 layers, the beads ledger, and an end-to-end "issue → merged PR" trace) lives in
 the project's [reference architecture](architecture.md). The autonomy framework
 (ACMM) is described in more depth in the paper
-[*An AI-native Capability Maturity Model*](https://arxiv.org/abs/2604.09388).
+[*The AI Codebase Maturity Model*](https://arxiv.org/abs/2604.09388).
 
 ## Guiding principles
 

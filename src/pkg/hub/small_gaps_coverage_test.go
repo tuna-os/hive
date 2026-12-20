@@ -1,12 +1,16 @@
 package hub
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
 	"time"
+
+	"github.com/hivecommons/hive/pkg/hub/spoke"
 )
 
 // ============================================================
@@ -69,7 +73,7 @@ func TestCreateOCIFileSystemMissingID(t *testing.T) {
 func TestReadingListMediumSource(t *testing.T) {
 	resetRLCache(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"@type":"SocialMediaPosting","headline":"H","datePublished":"2026-05-01T00:00:00Z","mainEntityOfPage":"https://x/1","author":{"name":"A"}}`))
+		w.Write([]byte(rssBody(fmt.Sprintf(rssItem, "H", "https://x/1", "Fri, 01 May 2026 00:00:00 GMT"))))
 	}))
 	defer srv.Close()
 	old := readingListURLVar
@@ -78,8 +82,8 @@ func TestReadingListMediumSource(t *testing.T) {
 
 	s := &HubServer{logger: slog.Default()}
 	arts, _, source := s.readingList()
-	if source != readingListSourceMedium {
-		t.Errorf("expected medium source after good fetch, got %q", source)
+	if source != readingListSourceFeed {
+		t.Errorf("expected substack source after good fetch, got %q", source)
 	}
 	if len(arts) != 1 {
 		t.Errorf("expected 1 article, got %d", len(arts))
@@ -102,31 +106,31 @@ func TestVerifySSOTokenBranches(t *testing.T) {
 	}
 
 	// Wrong key -> bad signature.
-	if _, _, err := VerifySSOToken(otherPub, tok, "hiveA", now); err == nil {
+	if _, _, err := spoke.VerifySSOToken(otherPub, tok, "hiveA", now); err == nil {
 		t.Error("expected bad signature with the wrong public key")
 	}
 	// Empty key -> no verification key error.
-	if _, _, err := VerifySSOToken("", tok, "hiveA", now); err == nil {
+	if _, _, err := spoke.VerifySSOToken("", tok, "hiveA", now); err == nil {
 		t.Error("expected error with empty public key")
 	}
 	// Malformed token.
-	if _, _, err := VerifySSOToken(pub, "no-dot", "hiveA", now); err == nil {
+	if _, _, err := spoke.VerifySSOToken(pub, "no-dot", "hiveA", now); err == nil {
 		t.Error("expected malformed token error")
 	}
 	// Wrong hive.
-	if _, _, err := VerifySSOToken(pub, tok, "hiveB", now); err == nil {
+	if _, _, err := spoke.VerifySSOToken(pub, tok, "hiveB", now); err == nil {
 		t.Error("expected wrong-hive error")
 	}
 	// Expired.
-	if _, _, err := VerifySSOToken(pub, tok, "hiveA", now.Add(10*time.Minute)); err == nil {
+	if _, _, err := spoke.VerifySSOToken(pub, tok, "hiveA", now.Add(10*time.Minute)); err == nil {
 		t.Error("expected expired error")
 	}
 	// Not yet valid.
-	if _, _, err := VerifySSOToken(pub, tok, "hiveA", now.Add(-10*time.Minute)); err == nil {
+	if _, _, err := spoke.VerifySSOToken(pub, tok, "hiveA", now.Add(-10*time.Minute)); err == nil {
 		t.Error("expected not-yet-valid error")
 	}
 	// Valid round trip.
-	u, role, err := VerifySSOToken(pub, tok, "hiveA", now)
+	u, role, err := spoke.VerifySSOToken(pub, tok, "hiveA", now)
 	if err != nil || u != "alice" || role != "owner" {
 		t.Errorf("valid verify failed: u=%q role=%q err=%v", u, role, err)
 	}

@@ -15,8 +15,10 @@ func TestSaveNewFile(t *testing.T) {
 	cfg := &Config{
 		SourcePath: path,
 		Project:    ProjectConfig{Org: "testorg", Name: "test"},
-		Agents: map[string]AgentConfig{
-			"scanner": {Role: "scanner"},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{
+				"scanner": {Role: "scanner"},
+			},
 		},
 		ACMMLevel: &level,
 	}
@@ -43,8 +45,10 @@ func TestSaveExistingFile(t *testing.T) {
 	cfg := &Config{
 		SourcePath: path,
 		Project:    ProjectConfig{Org: "testorg", Name: "test"},
-		Agents: map[string]AgentConfig{
-			"scanner": {Role: "scanner"},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{
+				"scanner": {Role: "scanner"},
+			},
 		},
 		ACMMLevel: &level,
 	}
@@ -65,7 +69,9 @@ func TestSaveExistingFile(t *testing.T) {
 func TestSaveNoSourcePath(t *testing.T) {
 	cfg := &Config{
 		Project: ProjectConfig{Org: "testorg"},
-		Agents:  map[string]AgentConfig{"scanner": {}},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{"scanner": {}},
+		},
 	}
 	err := cfg.Save()
 	if err == nil {
@@ -77,7 +83,9 @@ func TestSaveEmptyOrg(t *testing.T) {
 	cfg := &Config{
 		SourcePath: "/tmp/test.yaml",
 		Project:    ProjectConfig{},
-		Agents:     map[string]AgentConfig{"scanner": {}},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{"scanner": {}},
+		},
 	}
 	err := cfg.Save()
 	if err == nil {
@@ -89,7 +97,9 @@ func TestSaveNoAgents(t *testing.T) {
 	cfg := &Config{
 		SourcePath: "/tmp/test.yaml",
 		Project:    ProjectConfig{Org: "testorg"},
-		Agents:     map[string]AgentConfig{},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{},
+		},
 	}
 	err := cfg.Save()
 	if err == nil {
@@ -97,14 +107,88 @@ func TestSaveNoAgents(t *testing.T) {
 	}
 }
 
+// TestSaveThroughSymlinkKeepsLink pins the write strategy the #17468 fix
+// depends on. On hosted spokes the copy-config init container makes the
+// config path (/etc/hive/hive.yaml, an emptyDir) a symlink to the PVC
+// runtime config. Save() must write THROUGH that link in place: a
+// temp-file+rename would replace the symlink with a regular emptyDir file,
+// and the next pod restart would silently revert the fix.
+func TestSaveThroughSymlinkKeepsLink(t *testing.T) {
+	dir := t.TempDir()
+	etcDir := filepath.Join(dir, "etc", "hive")
+	dataDir := filepath.Join(dir, "data")
+	for _, d := range []string{etcDir, dataDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtimePath := filepath.Join(dataDir, "hive.yaml.runtime")
+	cfgPath := filepath.Join(etcDir, "hive.yaml")
+	if err := os.WriteFile(runtimePath, []byte("old: content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(runtimePath, cfgPath); err != nil {
+		t.Fatal(err)
+	}
+
+	origOverlay, origRuntime := DashboardOverlayFile, RuntimeConfigFile
+	DashboardOverlayFile = filepath.Join(dataDir, "hive.yaml.dashboard")
+	RuntimeConfigFile = runtimePath
+	t.Cleanup(func() { DashboardOverlayFile, RuntimeConfigFile = origOverlay, origRuntime })
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+
+	level := 4
+	cfg := &Config{
+		SourcePath: cfgPath,
+		Project:    ProjectConfig{Org: "testorg", Name: "test"},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		},
+		ACMMLevel: &level,
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("Save through symlinked config path: %v", err)
+	}
+
+	fi, err := os.Lstat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("Save() replaced the config-path symlink with a regular file (#17468) — mode %v", fi.Mode())
+	}
+	if target, err := os.Readlink(cfgPath); err != nil || target != runtimePath {
+		t.Fatalf("config path links to %q (err %v), want %q", target, err, runtimePath)
+	}
+
+	data, err := os.ReadFile(runtimePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) == "old: content\n" || !strings.Contains(string(data), "testorg") {
+		t.Fatalf("runtime config was not written through the link: %q", data)
+	}
+	// What the config path reads is byte-identical to the persisted file.
+	viaLink, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(viaLink) != string(data) {
+		t.Fatal("config path and runtime config diverged after Save()")
+	}
+}
+
 func TestSaveReadOnlyDir(t *testing.T) {
+	breakPVCLayers(t) // with working PVC layers Save() would return nil
 	dir := t.TempDir()
 	readOnlyPath := filepath.Join(dir, "readonly", "config.yaml")
 
 	cfg := &Config{
 		SourcePath: readOnlyPath,
 		Project:    ProjectConfig{Org: "testorg"},
-		Agents:     map[string]AgentConfig{"scanner": {}},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{"scanner": {}},
+		},
 	}
 	err := cfg.Save()
 	if err == nil {
@@ -149,8 +233,10 @@ func TestSaveWritesDashboardOverlayInK8sMode(t *testing.T) {
 	cfg := &Config{
 		SourcePath: filepath.Join(dir, "hive.yaml"),
 		Project:    ProjectConfig{Org: "testorg"},
-		Agents:     map[string]AgentConfig{"scanner": {Role: "scanner"}},
-		GitHub:     GitHubConfig{Token: "ghp_secrettoken12345"},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		},
+		GitHub: GitHubConfig{Token: "ghp_secrettoken12345"},
 	}
 	if err := cfg.Save(); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -178,6 +264,113 @@ func TestSaveWritesDashboardOverlayInK8sMode(t *testing.T) {
 	}
 }
 
+func TestSaveWritesDashboardOverlayBeforeReloadCanSeeOldAgentLayer(t *testing.T) {
+	dir := t.TempDir()
+	sourcePath := filepath.Join(dir, "hive.yaml")
+	overlayPath := filepath.Join(dir, "hive.yaml.dashboard")
+	runtimePath := filepath.Join(dir, "hive.yaml.runtime")
+
+	origOverlay, origRuntime := DashboardOverlayFile, RuntimeConfigFile
+	DashboardOverlayFile, RuntimeConfigFile = overlayPath, runtimePath
+	t.Cleanup(func() { DashboardOverlayFile, RuntimeConfigFile = origOverlay, origRuntime })
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+
+	oldLayer := `
+project:
+  org: testorg
+  repos: [repo1]
+github:
+  token: ghp_test123456789
+agents:
+  quality:
+    backend: copilot
+    enabled: true
+    kick_template: quality-advisory.md
+    mode: ADVISORY
+`
+	if err := os.WriteFile(sourcePath, []byte(oldLayer), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(overlayPath, []byte(oldLayer), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{
+		SourcePath: sourcePath,
+		Project:    ProjectConfig{Org: "testorg", Repos: []string{"repo1"}},
+		GitHub:     GitHubConfig{Token: "ghp_test123456789"},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{
+				"quality": {
+					Backend:      "copilot",
+					Enabled:      true,
+					KickTemplate: "quality-holdgated.md",
+					Mode:         "ISSUES_AND_PRS",
+				},
+			},
+		},
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	merged, err := LoadWithDashboardOverlay(sourcePath)
+	if err != nil {
+		t.Fatalf("LoadWithDashboardOverlay: %v", err)
+	}
+	if got := merged.Agents["quality"].KickTemplate; got != "quality-holdgated.md" {
+		t.Fatalf("merged kick_template = %q, want quality-holdgated.md", got)
+	}
+
+	primary, err := Load(sourcePath)
+	if err != nil {
+		t.Fatalf("Load primary: %v", err)
+	}
+	overlay, err := Load(overlayPath)
+	if err != nil {
+		t.Fatalf("Load overlay: %v", err)
+	}
+	if got := overlay.Agents["quality"].KickTemplate; got != primary.Agents["quality"].KickTemplate {
+		t.Fatalf("overlay kick_template = %q, primary = %q", got, primary.Agents["quality"].KickTemplate)
+	}
+}
+
+func TestSaveWritesDashboardOverlayEvenWhenPrimaryWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	sourcePath := filepath.Join(dir, "hive.yaml")
+	overlayPath := filepath.Join(dir, "hive.yaml.dashboard")
+	runtimePath := filepath.Join(dir, "hive.yaml.runtime")
+	if err := os.Mkdir(sourcePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	origOverlay, origRuntime := DashboardOverlayFile, RuntimeConfigFile
+	DashboardOverlayFile, RuntimeConfigFile = overlayPath, runtimePath
+	t.Cleanup(func() { DashboardOverlayFile, RuntimeConfigFile = origOverlay, origRuntime })
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+
+	cfg := &Config{
+		SourcePath: sourcePath,
+		Project:    ProjectConfig{Org: "testorg", Repos: []string{"repo1"}},
+		GitHub:     GitHubConfig{Token: "ghp_test123456789"},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{
+				"quality": {Backend: "copilot", Enabled: true, KickTemplate: "quality-holdgated.md"},
+			},
+		},
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("Save with durable PVC layers: %v", err)
+	}
+	overlay, err := Load(overlayPath)
+	if err != nil {
+		t.Fatalf("Load overlay: %v", err)
+	}
+	if got := overlay.Agents["quality"].KickTemplate; got != "quality-holdgated.md" {
+		t.Fatalf("overlay kick_template = %q, want quality-holdgated.md", got)
+	}
+}
+
 func TestSaveSkipsDashboardOverlayOutsideK8s(t *testing.T) {
 	dir := t.TempDir()
 	origOverlay, origRuntime := DashboardOverlayFile, RuntimeConfigFile
@@ -197,7 +390,9 @@ func TestSaveSkipsDashboardOverlayOutsideK8s(t *testing.T) {
 	cfg := &Config{
 		SourcePath: filepath.Join(dir, "hive.yaml"),
 		Project:    ProjectConfig{Org: "testorg"},
-		Agents:     map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		},
 	}
 	if err := cfg.Save(); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -245,8 +440,10 @@ func TestSave_RedactsOTelHeadersInSource(t *testing.T) {
 		SourcePath: path,
 		Project:    ProjectConfig{Org: "testorg", Repos: []string{"repo1"}},
 		GitHub:     GitHubConfig{Token: "ghp_test123456789"},
-		Agents:     map[string]AgentConfig{"scanner": {Backend: "copilot", Enabled: true}},
-		OTel:       OTelConfig{Enabled: true, Headers: map[string]string{"authorization": "Bearer save-secret"}},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{"scanner": {Backend: "copilot", Enabled: true}},
+		},
+		OTel: OTelConfig{Enabled: true, Headers: map[string]string{"authorization": "Bearer save-secret"}},
 	}
 
 	if err := cfg.Save(); err != nil {

@@ -47,7 +47,9 @@ func withheldNumbers(items []AdmissionWithheldItem) []int {
 // and blocked work still absent (the pre-existing #3857/#3904 gate is NOT
 // toggled by the diagnostics feature).
 func TestAdmissionDiagnostics_OffModeAddsNothing(t *testing.T) {
-	t.Setenv(config.ConvergenceModeEnvVar, "")
+	// #7260 moved the DEFAULT to shadow, so a test about OFF behaviour has to
+	// select off explicitly rather than rely on an unset value.
+	t.Setenv(config.ConvergenceModeEnvVar, "off")
 	store := depTestStore(t)
 	seedDependentBead(t, store, "gh-projectbluefin/dakota#601")
 	hub, s := depTestHub(t, map[string]*beads.Store{"scanner": store})
@@ -71,7 +73,7 @@ func TestAdmissionDiagnostics_OffModeAddsNothing(t *testing.T) {
 	}
 
 	// Snapshot without diagnostics collects nothing beyond the queue.
-	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, false)
+	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldNone)
 	if snap.withheld != nil {
 		t.Fatalf("withDiagnostics=false must not collect withheld rows, got %v", snap.withheld)
 	}
@@ -91,7 +93,7 @@ func TestAdmissionDiagnostics_BlockedDependencyIsExplained(t *testing.T) {
 	assertQueue(t, hub, 700)
 	assertAssigns(t, hub, 700)
 
-	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, true)
+	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldConvergence)
 	if got := queueNumbers(snap.queue); len(got) != 1 || got[0] != 700 {
 		t.Fatalf("queue offered %v, want [700]", got)
 	}
@@ -149,7 +151,7 @@ func TestAdmissionDiagnostics_UnknownDependencyIsUnknownNotFalse(t *testing.T) {
 	diagShadow(t, s)
 
 	assertQueue(t, hub, 700)
-	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, true)
+	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldConvergence)
 	if got := withheldNumbers(snap.withheld); len(got) != 1 || got[0] != 601 {
 		t.Fatalf("withheld %v, want [601]", got)
 	}
@@ -175,7 +177,7 @@ func TestAdmissionDiagnostics_PositiveControls(t *testing.T) {
 	diagShadow(t, s)
 
 	// #601's dependency is satisfied; #700 has no record. Both admitted.
-	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, true)
+	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldConvergence)
 	if got := queueNumbers(snap.queue); len(got) != 2 || got[0] != 601 || got[1] != 700 {
 		t.Fatalf("queue offered %v, want [601 700]", got)
 	}
@@ -193,7 +195,7 @@ func TestAdmissionDiagnostics_FlipsWithoutRestart(t *testing.T) {
 	hub, s := depTestHub(t, map[string]*beads.Store{"scanner": store})
 	diagShadow(t, s)
 
-	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, true)
+	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldConvergence)
 	if got := withheldNumbers(snap.withheld); len(got) != 1 || got[0] != 601 {
 		t.Fatalf("withheld %v, want [601]", got)
 	}
@@ -201,7 +203,7 @@ func TestAdmissionDiagnostics_FlipsWithoutRestart(t *testing.T) {
 	if err := store.Close(blockerID); err != nil {
 		t.Fatalf("closing blocker: %v", err)
 	}
-	snap = hub.admissionQueueSnapshot(readyQueueDefaultLimit, true)
+	snap = hub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldConvergence)
 	if len(snap.withheld) != 0 {
 		t.Fatalf("withheld %v after satisfaction, want none", snap.withheld)
 	}
@@ -215,7 +217,7 @@ func TestAdmissionDiagnostics_FlipsWithoutRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("reopening blocker: %v", err)
 	}
-	snap = hub.admissionQueueSnapshot(readyQueueDefaultLimit, true)
+	snap = hub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldConvergence)
 	if got := withheldNumbers(snap.withheld); len(got) != 1 || got[0] != 601 {
 		t.Fatalf("withheld %v after reopening, want [601] — no latched status", got)
 	}
@@ -232,7 +234,7 @@ func TestAdmissionDiagnostics_PartialLedgerCoverage(t *testing.T) {
 	s.deps.BeadStoreLoadFailures = 1
 	diagShadow(t, s)
 
-	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, true)
+	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldConvergence)
 	cov := snap.coverage
 	if !cov.Partial || cov.StoresRead != 1 || cov.StoresFailed != 1 {
 		t.Fatalf("coverage %+v, want partial with 1 read / 1 failed", cov)
@@ -311,7 +313,9 @@ func TestAdmissionDiagnostics_SSEHelloCarriesWithheld(t *testing.T) {
 // TestAdmissionDiagnostics_SSEHelloOffModeOmitsFields: with the toggle off the
 // hello frame must not mention the diagnostics keys at all.
 func TestAdmissionDiagnostics_SSEHelloOffModeOmitsFields(t *testing.T) {
-	t.Setenv(config.ConvergenceModeEnvVar, "")
+	// #7260 moved the DEFAULT to shadow, so a test about OFF behaviour has to
+	// select off explicitly rather than rely on an unset value.
+	t.Setenv(config.ConvergenceModeEnvVar, "off")
 	store := depTestStore(t)
 	seedDependentBead(t, store, "gh-projectbluefin/dakota#601")
 	_, s := depTestHub(t, map[string]*beads.Store{"scanner": store})
@@ -345,12 +349,40 @@ func TestAdmissionDiagnostics_OpenPRClaimIsNotAConvergenceDiagnostic(t *testing.
 		return ghpkg.IssueClaim{}, false
 	}
 
-	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, true)
+	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldConvergence)
 	if got := queueNumbers(snap.queue); len(got) != 1 || got[0] != 700 {
 		t.Fatalf("queue %v, want [700]", got)
 	}
 	if len(snap.withheld) != 0 {
 		t.Fatalf("open-PR-claim refusal leaked into convergence withheld: %v", snap.withheld)
+	}
+}
+
+// TestAdmissionDiagnostics_MergedPRClaimIsNotAConvergenceDiagnostic: a claim
+// whose PR merged is the same claim gate as open_pr_claim (it used to report
+// that reason), so it stays off the convergence surface exactly as before.
+// isConvergenceWithheldReason matches convergence reasons by exclusion, so a
+// claim reason missing from its list would leak in here.
+func TestAdmissionDiagnostics_MergedPRClaimIsNotAConvergenceDiagnostic(t *testing.T) {
+	store := depTestStore(t)
+	hub, s := depTestHub(t, map[string]*beads.Store{"scanner": store})
+	diagShadow(t, s)
+	s.deps.IssueClaimed = func(repo string, number int) (ghpkg.IssueClaim, bool) {
+		if number == 601 {
+			return ghpkg.IssueClaim{PRNumber: 999, MergedPR: true, Source: ghpkg.ClaimSourceVerdict}, true
+		}
+		return ghpkg.IssueClaim{}, false
+	}
+
+	snap := hub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldConvergence)
+	if got := queueNumbers(snap.queue); len(got) != 1 || got[0] != 700 {
+		t.Fatalf("queue %v, want [700]", got)
+	}
+	if len(snap.withheld) != 0 {
+		t.Fatalf("merged-PR-claim refusal leaked into convergence withheld: %v", snap.withheld)
+	}
+	if isConvergenceWithheldReason(contributorAdmissionReasonMergedPRClaim) {
+		t.Fatal("merged_pr_claim must not be a convergence reason")
 	}
 }
 
@@ -383,7 +415,7 @@ func TestAdmissionDiagnostics_WithheldIsBounded(t *testing.T) {
 	hub, s := depTestHub(t, map[string]*beads.Store{"scanner": store})
 	diagShadow(t, s)
 
-	snap := hub.admissionQueueSnapshot(1, true)
+	snap := hub.admissionQueueSnapshot(1, withheldConvergence)
 	if len(snap.withheld) > 1 {
 		t.Fatalf("withheld exceeded limit: %d", len(snap.withheld))
 	}

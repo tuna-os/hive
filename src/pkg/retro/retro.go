@@ -12,6 +12,7 @@ import (
 
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/escalation"
+	"github.com/hivecommons/hive/pkg/findingidentity"
 	"github.com/hivecommons/hive/pkg/knowledge"
 	"github.com/hivecommons/hive/pkg/timeline"
 )
@@ -19,29 +20,41 @@ import (
 const (
 	Actor = "retro"
 
-	DefaultScanIntervalS        = 60 * 60
-	DefaultMaxFixAttempts       = 3
-	DefaultMaxKicks             = 5
-	DefaultLongStallDays        = 7
-	defaultLongStallHours       = DefaultLongStallDays * 24
-	metadataAnalyzedAt          = "retro_analyzed_at"
-	metadataFindingType         = "finding_type"
-	metadataAdvisoryAgent       = "advisory_agent"
-	metadataSeverity            = "severity"
-	metadataDetail              = "detail"
-	metadataSourceBead          = "retro_source_bead"
-	metadataSourceActor         = "retro_source_actor"
-	metadataSourcePR            = "retro_source_pr"
-	metadataSourceIssue         = "retro_source_issue"
-	metadataPattern             = "retro_pattern"
-	metadataRecordWallClock     = "retro_wall_clock"
-	metadataAnalysisRootCause   = "retro_analysis_root_cause"
-	metadataAnalysisImprovement = "retro_analysis_improvement"
-	metadataLessonSlug          = "retro_lesson_slug"
-	PatternExcessiveFixAttempts = "excessive_fix_attempts"
-	PatternExcessiveKicks       = "excessive_kicks"
-	PatternLongStall            = "long_stall"
-	PatternDriftPause           = "drift_pause"
+	DefaultScanIntervalS         = 60 * 60
+	DefaultMaxFixAttempts        = 3
+	DefaultMaxKicks              = 5
+	DefaultLongStallDays         = 7
+	defaultLongStallHours        = DefaultLongStallDays * 24
+	metadataAnalyzedAt           = "retro_analyzed_at"
+	metadataFindingType          = "finding_type"
+	metadataAdvisoryAgent        = "advisory_agent"
+	metadataSeverity             = "severity"
+	metadataDetail               = "detail"
+	metadataSourceBead           = "retro_source_bead"
+	metadataSourceActor          = "retro_source_actor"
+	metadataSourcePR             = "retro_source_pr"
+	metadataSourceIssue          = "retro_source_issue"
+	metadataPattern              = "retro_pattern"
+	metadataRecordWallClock      = "retro_wall_clock"
+	metadataAutonomyScopeType    = "autonomy_scope_type"
+	metadataAutonomyScopeValue   = "autonomy_scope_value"
+	metadataAutonomyLevel        = "autonomy_level"
+	metadataAutonomyDirection    = "autonomy_direction"
+	metadataAutonomyRun          = "autonomy_run"
+	metadataAutonomyActor        = "autonomy_actor"
+	metadataAutonomyRepo         = "autonomy_repo"
+	metadataAutonomyChangeClass  = "autonomy_change_class"
+	metadataAnalysisRootCause    = "retro_analysis_root_cause"
+	metadataAnalysisImprovement  = "retro_analysis_improvement"
+	metadataLessonSlug           = "retro_lesson_slug"
+	PatternExcessiveFixAttempts  = "excessive_fix_attempts"
+	PatternExcessiveKicks        = "excessive_kicks"
+	PatternLongStall             = "long_stall"
+	PatternDriftPause            = "drift_pause"
+	PatternPlanAcceptedFirstPass = "plan_accepted_first_pass"
+	PatternPRMergedNoRework      = "pr_merged_no_rework"
+	PatternPRReworkedAfterReview = "pr_reworked_after_review"
+	PatternRunRolledBack         = "run_rolled_back"
 )
 
 type Config struct {
@@ -54,6 +67,11 @@ type Config struct {
 	AnalysisModel       string
 	AnalysisEndpoint    string
 	AnalysisAPIKey      string
+	// LessonConfidenceStep and LessonConfidenceCap tune how far a recorded
+	// repeat raises a retro lesson's stored confidence; zero uses the
+	// knowledge package defaults.
+	LessonConfidenceStep float64
+	LessonConfidenceCap  float64
 }
 
 type Thresholds struct {
@@ -63,34 +81,77 @@ type Thresholds struct {
 }
 
 type RetroRecord struct {
-	BeadID         string
-	Title          string
-	Type           beads.BeadType
-	Status         beads.Status
-	Actor          string
-	ExternalRef    string
-	IssueRef       string
-	PRRef          string
-	PRState        string
-	KicksReceived  int
-	CIFailureCount int
-	FixAttempts    int
-	DriftPauses    int
-	ClaimedAt      time.Time
-	ClosedAt       time.Time
-	ClaimToClose   time.Duration
+	BeadID                      string
+	Title                       string
+	Type                        beads.BeadType
+	Status                      beads.Status
+	Actor                       string
+	ExternalRef                 string
+	IssueRef                    string
+	PRRef                       string
+	PRState                     string
+	KicksReceived               int
+	CIFailureCount              int
+	FixAttempts                 int
+	AdvisorArm                  string
+	AdvisorDecisions            int
+	AdvisorDelivered            int
+	AdvisorHeldOut              int
+	AdvisorRateLimited          int
+	DriftPauses                 int
+	PlanRevisionsBeforeApproval int
+	PRReworkCommitsAfterReview  int
+	RollbackEvents              int
+	PlanRevisionsObserved       bool
+	PRReworkObserved            bool
+	RollbackEventsObserved      bool
+	ScopeUser                   string
+	ScopeRepo                   string
+	ScopeChangeClass            string
+	AutonomyLevel               string
+	ClaimedAt                   time.Time
+	ClosedAt                    time.Time
+	ClaimToClose                time.Duration
 }
 
 type Finding struct {
-	Pattern  string
-	Title    string
-	Detail   string
-	Severity string
+	Pattern       string
+	Title         string
+	Detail        string
+	Severity      string
+	Files         []string
+	SubjectDigest string
+	Predicate     string
+	Location      string
+	Fields        map[string]string
 }
 
 type AttemptReader interface {
 	Attempts(repo string, number int) int
 }
+
+// AdvisorDecision is one knowledge-advisor ranking decision, reduced to the
+// counters the arm comparison needs: the decorator's mode (shadow|rank) and
+// outcome (delivered|held-out|...). It carries no reason or pane text.
+type AdvisorDecision struct {
+	Kick    string
+	Mode    string
+	Outcome string
+}
+
+// AdvisorDecisionReader returns the advisor decisions made for the kicks of an
+// issue, keyed by the same issue ref RetroRecord.IssueRef carries.
+type AdvisorDecisionReader interface {
+	AdvisorDecisions(issueRef string) []AdvisorDecision
+}
+
+const (
+	AdvisorArmNone    = "none"
+	AdvisorArmShadow  = "shadow"
+	AdvisorArmDeliver = "deliver"
+	AdvisorArmHoldout = "holdout"
+	AdvisorArmMixed   = "mixed"
+)
 
 type KnowledgeSink interface {
 	IngestRetroLesson(ctx context.Context, lesson knowledge.RetroLesson) (slug string, created bool, err error)
@@ -101,6 +162,8 @@ type Lane struct {
 	advisoryStore *beads.Store
 	timeline      *timeline.Store
 	attempts      AttemptReader
+	advisor       AdvisorDecisionReader
+	attribution   *AdvisorAttribution
 	analyzer      *Analyzer
 	knowledge     KnowledgeSink
 	logger        *slog.Logger
@@ -108,6 +171,9 @@ type Lane struct {
 	thresholds    Thresholds
 	lastRun       time.Time
 	recentWindow  time.Duration
+	autonomy      *AutonomyPolicyEngine
+	lessonStep    float64
+	lessonCap     float64
 }
 
 func NewLane(stores map[string]*beads.Store, advisoryStore *beads.Store, tl *timeline.Store, attempts AttemptReader, cfg Config, logger *slog.Logger) *Lane {
@@ -132,6 +198,9 @@ func NewLane(stores map[string]*beads.Store, advisoryStore *beads.Store, tl *tim
 		interval:      time.Duration(intervalS) * time.Second,
 		thresholds:    thresholdsFromConfig(cfg),
 		recentWindow:  time.Duration(cfg.RecentClosedWindowS) * time.Second,
+		lessonStep:    cfg.LessonConfidenceStep,
+		lessonCap:     cfg.LessonConfidenceCap,
+		attribution:   NewAdvisorAttribution(stores, advisoryStore, tl, attempts, logger),
 	}
 }
 
@@ -141,6 +210,15 @@ func (l *Lane) SetAnalyzer(analyzer *Analyzer) {
 
 func (l *Lane) SetKnowledgeSink(sink KnowledgeSink) {
 	l.knowledge = sink
+}
+
+func (l *Lane) SetAdvisorDecisions(reader AdvisorDecisionReader) {
+	l.advisor = reader
+	l.attribution.SetAdvisorDecisions(reader)
+}
+
+func (l *Lane) SetAutonomyPolicy(engine *AutonomyPolicyEngine) {
+	l.autonomy = engine
 }
 
 func (l *Lane) Due(now time.Time) bool {
@@ -171,6 +249,7 @@ func (l *Lane) Run(ctx context.Context) int {
 			if !record.HasAssociatedClosedPR() {
 				continue
 			}
+			ApplyAdvisorDecisions(&record, l.advisor)
 			findings := Detect(record, l.thresholds)
 			analysis := l.analyze(ctx, record, findings)
 			l.ingestLesson(ctx, record, analysis)
@@ -183,6 +262,9 @@ func (l *Lane) Run(ctx context.Context) int {
 				l.logger.Warn("retro: failed to mark bead analyzed", "store", storeName, "bead", b.ID, "error", err)
 			}
 		}
+	}
+	if l.autonomy != nil {
+		l.autonomy.Evaluate()
 	}
 	return created
 }
@@ -241,10 +323,12 @@ func (l *Lane) ingestLesson(ctx context.Context, r RetroRecord, analysis *Analys
 		return
 	}
 	slug, created, err := l.knowledge.IngestRetroLesson(ctx, knowledge.RetroLesson{
-		Lesson:     analysis.GeneralizableLesson,
-		SourceBead: r.BeadID,
-		SourcePR:   r.PRRef,
-		SourceDate: r.ClosedAt,
+		Lesson:         analysis.GeneralizableLesson,
+		SourceBead:     r.BeadID,
+		SourcePR:       r.PRRef,
+		SourceDate:     r.ClosedAt,
+		ConfidenceStep: l.lessonStep,
+		ConfidenceCap:  l.lessonCap,
 	})
 	if err != nil {
 		l.logger.Warn("retro: lesson ingestion skipped", "source_bead", r.BeadID, "error", err)
@@ -256,7 +340,8 @@ func (l *Lane) ingestLesson(ctx context.Context, r RetroRecord, analysis *Analys
 }
 
 func (l *Lane) createAdvisory(r RetroRecord, f Finding, analysis *Analysis) bool {
-	if l.openDuplicate(f.Title) {
+	findingKey := retroFindingKey(f)
+	if !isAutonomyPolicyPattern(f.Pattern) && l.openDuplicateFinding(f) {
 		return false
 	}
 	b, err := l.advisoryStore.Create(f.Title, beads.TypeAdvisory, severityToPriority(f.Severity), Actor, r.PRRef)
@@ -275,6 +360,24 @@ func (l *Lane) createAdvisory(r RetroRecord, f Finding, analysis *Analysis) bool
 		metadataSourceIssue:     r.IssueRef,
 		metadataPattern:         f.Pattern,
 		metadataRecordWallClock: r.ClaimToClose.String(),
+	}
+	for k, v := range f.Fields {
+		meta[k] = v
+	}
+	if findingKey != "" {
+		meta[findingidentity.MetaKey] = findingKey
+	}
+	if f.SubjectDigest != "" {
+		meta[findingidentity.MetaSubjectDigest] = f.SubjectDigest
+	}
+	if f.Predicate != "" {
+		meta[findingidentity.MetaPredicate] = f.Predicate
+	}
+	if f.Location != "" {
+		meta[findingidentity.MetaLocation] = f.Location
+	}
+	if len(f.Files) > 0 {
+		meta["file_set"] = strings.Join(normalizeDuplicateFiles(f.Files), ",")
 	}
 	if analysis != nil {
 		meta[metadataAnalysisRootCause] = analysis.RootCauseHypothesis
@@ -307,13 +410,106 @@ func advisoryNotes(f Finding, analysis *Analysis) string {
 	return b.String()
 }
 
-func (l *Lane) openDuplicate(title string) bool {
+func (l *Lane) openDuplicate(title string, files ...[]string) bool {
+	return l.openDuplicateWithKey(title, "", files...)
+}
+
+func (l *Lane) openDuplicateFinding(f Finding) bool {
+	return l.openDuplicateWithKey(f.Title, retroFindingKey(f), f.Files)
+}
+
+func (l *Lane) openDuplicateWithKey(title, findingKey string, files ...[]string) bool {
+	wantFiles := []string(nil)
+	if len(files) > 0 {
+		wantFiles = normalizeDuplicateFiles(files[0])
+	}
+	wantTitle := normalizeDuplicateTitle(title)
+	findingKey = strings.TrimSpace(findingKey)
 	for _, b := range l.advisoryStore.List(beads.ListFilter{}) {
-		if b.Type == beads.TypeAdvisory && b.Title == title && b.Status != beads.StatusClosed && b.Status != beads.StatusDone {
+		if b.Type != beads.TypeAdvisory || b.Status == beads.StatusClosed || b.Status == beads.StatusDone {
+			continue
+		}
+		if findingKey != "" {
+			existingKey := existingFindingKey(b)
+			if existingKey == findingKey {
+				return true
+			}
+			if existingKey != "" {
+				continue
+			}
+		}
+		if len(wantFiles) == 0 {
+			if b.Title == title {
+				return true
+			}
+			continue
+		}
+		if normalizeDuplicateTitle(b.Title) == wantTitle && sameDuplicateFiles(wantFiles, splitDuplicateFiles(metaString(b, "file_set"))) {
 			return true
 		}
 	}
 	return false
+}
+
+func retroFindingKey(f Finding) string {
+	if key := findingidentity.KeyFromFields(f.Fields); key != "" {
+		return key
+	}
+	return findingidentity.Key(findingidentity.Record{
+		SubjectDigest: f.SubjectDigest,
+		Predicate:     f.Predicate,
+		Location:      f.Location,
+	})
+}
+
+func existingFindingKey(b *beads.Bead) string {
+	if b == nil {
+		return ""
+	}
+	if key := strings.TrimSpace(metaString(b, findingidentity.MetaKey)); key != "" {
+		return key
+	}
+	return findingidentity.KeyFromFields(map[string]string{
+		findingidentity.MetaSubjectDigest: metaString(b, findingidentity.MetaSubjectDigest),
+		findingidentity.MetaPredicate:     metaString(b, findingidentity.MetaPredicate),
+		findingidentity.MetaLocation:      metaString(b, findingidentity.MetaLocation),
+		"audit_subject_digest":            metaString(b, "audit_subject_digest"),
+		"audit_predicate":                 metaString(b, "audit_predicate"),
+		"audit_content_hash":              metaString(b, "audit_content_hash"),
+		"content_hash":                    metaString(b, "content_hash"),
+		"path":                            metaString(b, "path"),
+		"file":                            metaString(b, "file"),
+		"normalized_location":             metaString(b, "normalized_location"),
+	})
+}
+
+func normalizeDuplicateTitle(title string) string {
+	return strings.Join(strings.Fields(strings.ToLower(title)), " ")
+}
+
+func normalizeDuplicateFiles(files []string) []string {
+	out := append([]string(nil), files...)
+	sort.Strings(out)
+	return out
+}
+
+func splitDuplicateFiles(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	return normalizeDuplicateFiles(strings.Split(raw, ","))
+}
+
+func sameDuplicateFiles(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func Reconstruct(b *beads.Bead, tl *timeline.Store, attempts AttemptReader) RetroRecord {
@@ -349,6 +545,7 @@ func Reconstruct(b *beads.Bead, tl *timeline.Store, attempts AttemptReader) Retr
 	if r.CIFailureCount < r.FixAttempts {
 		r.CIFailureCount = r.FixAttempts
 	}
+	applyAutonomyScopeMetadata(b, &r)
 	if r.ClaimedAt.IsZero() {
 		r.ClaimedAt = b.CreatedAt.Time
 	}
@@ -356,6 +553,110 @@ func Reconstruct(b *beads.Bead, tl *timeline.Store, attempts AttemptReader) Retr
 		r.ClaimToClose = r.ClosedAt.Sub(r.ClaimedAt)
 	}
 	return r
+}
+
+// AdvisorOutcomeRateLimited is the decision outcome recorded when the model
+// endpoint answered 429 (hivecommons/hive#18151). The agent received nothing
+// and no budget was spent, so it is counted but assigns no arm: it is neither
+// a delivery nor a holdout.
+const AdvisorOutcomeRateLimited = "rate-limited"
+
+// ApplyAdvisorDecisions fills the advisor arm counters from the decisions
+// recorded for the record's issue. Holdout kicks are held-out, shadow-mode
+// kicks are the shadow arm, every other rank-mode decision is the deliver arm
+// except rate-limited ones, which are counted and excluded; kicks in more than
+// one arm make the bead mixed.
+func ApplyAdvisorDecisions(r *RetroRecord, reader AdvisorDecisionReader) {
+	applyAdvisorDecisionRefs(r, reader, r.IssueRef, r.PRRef)
+}
+
+// applyAdvisorDecisionRefs is ApplyAdvisorDecisions over an explicit set of
+// the bead's refs: its issue and its PR, since a kick may prime either.
+func applyAdvisorDecisionRefs(r *RetroRecord, reader AdvisorDecisionReader, refs ...string) {
+	r.AdvisorArm = AdvisorArmNone
+	r.AdvisorDecisions, r.AdvisorDelivered, r.AdvisorHeldOut, r.AdvisorRateLimited = 0, 0, 0, 0
+	arms := map[string]bool{}
+	for _, d := range advisorDecisionsFor(reader, refs) {
+		r.AdvisorDecisions++
+		switch d.Outcome {
+		case AdvisorOutcomeRateLimited:
+			r.AdvisorRateLimited++
+		case "held-out":
+			r.AdvisorHeldOut++
+			arms[AdvisorArmHoldout] = true
+		case "delivered", "fallback-matcher":
+			r.AdvisorDelivered++
+			arms[armOfMode(d.Mode)] = true
+		default:
+			arms[armOfMode(d.Mode)] = true
+		}
+	}
+	switch len(arms) {
+	case 0:
+	case 1:
+		for arm := range arms {
+			r.AdvisorArm = arm
+		}
+	default:
+		r.AdvisorArm = AdvisorArmMixed
+	}
+}
+
+func armOfMode(mode string) string {
+	if mode == "shadow" {
+		return AdvisorArmShadow
+	}
+	return AdvisorArmDeliver
+}
+
+// ArmSummary is the per-arm outcome comparison: bead count and the mean of the
+// counters the retro lane already reconstructs.
+type ArmSummary struct {
+	Arm                string
+	Beads              int
+	MeanFixAttempts    float64
+	MeanCIFailureCount float64
+	MeanKicksReceived  float64
+}
+
+// SummarizeArms groups records by advisor arm and averages their counters. It
+// makes no model call. Arms are ordered none, shadow, deliver, holdout, mixed.
+func SummarizeArms(records []RetroRecord) []ArmSummary {
+	type acc struct{ n, fix, ci, kicks int }
+	byArm := map[string]*acc{}
+	for _, r := range records {
+		arm := firstNonEmpty(r.AdvisorArm, AdvisorArmNone)
+		a := byArm[arm]
+		if a == nil {
+			a = &acc{}
+			byArm[arm] = a
+		}
+		a.n++
+		a.fix += r.FixAttempts
+		a.ci += r.CIFailureCount
+		a.kicks += r.KicksReceived
+	}
+	var out []ArmSummary
+	for _, arm := range []string{AdvisorArmNone, AdvisorArmShadow, AdvisorArmDeliver, AdvisorArmHoldout, AdvisorArmMixed} {
+		a := byArm[arm]
+		if a == nil {
+			continue
+		}
+		n := float64(a.n)
+		out = append(out, ArmSummary{Arm: arm, Beads: a.n, MeanFixAttempts: float64(a.fix) / n, MeanCIFailureCount: float64(a.ci) / n, MeanKicksReceived: float64(a.kicks) / n})
+	}
+	return out
+}
+
+// AdvisorArmSummary reports the per-arm comparison over every closed work
+// bead, with zero model calls.
+func (l *Lane) AdvisorArmSummary() []ArmSummary {
+	return l.AdvisorArmReport().Arms
+}
+
+// AdvisorArmReport is AdvisorArmSummary plus the coverage counters.
+func (l *Lane) AdvisorArmReport() AdvisorArmReport {
+	return l.attribution.Report()
 }
 
 func (r RetroRecord) HasAssociatedClosedPR() bool {
@@ -380,6 +681,50 @@ func Detect(r RetroRecord, t Thresholds) []Finding {
 	}
 	if r.DriftPauses > 0 {
 		findings = append(findings, Finding{Pattern: PatternDriftPause, Severity: "medium", Title: fmt.Sprintf("Retro: %s had trajectory drift pause", r.BeadID), Detail: fmt.Sprintf("Trajectory review paused or flagged drift %d time(s) during PR %s.", r.DriftPauses, r.PRRef)})
+	}
+	if r.PlanRevisionsObserved && r.PlanRevisionsBeforeApproval == 0 {
+		scopeType, scopeValue := autonomyScope(r)
+		level := autonomyLevel(r, "next ACMM level")
+		findings = append(findings, Finding{
+			Pattern:  PatternPlanAcceptedFirstPass,
+			Severity: "low",
+			Title:    fmt.Sprintf("autonomy signal: %s qualifies for %s (first-pass plan)", scopeValue, level),
+			Detail:   fmt.Sprintf("Plan for %s was accepted on the first pass with no revisions before approval.", r.BeadID),
+			Fields:   autonomyFields(r, scopeType, scopeValue, level, "qualifies"),
+		})
+	}
+	if r.PRReworkObserved && strings.ToLower(r.PRState) == "merged" && r.PRReworkCommitsAfterReview == 0 {
+		scopeType, scopeValue := autonomyScope(r)
+		level := autonomyLevel(r, "next ACMM level")
+		findings = append(findings, Finding{
+			Pattern:  PatternPRMergedNoRework,
+			Severity: "low",
+			Title:    fmt.Sprintf("autonomy signal: %s qualifies for %s (no-rework PR)", scopeValue, level),
+			Detail:   fmt.Sprintf("PR %s merged without review-driven rework commits.", r.PRRef),
+			Fields:   autonomyFields(r, scopeType, scopeValue, level, "qualifies"),
+		})
+	}
+	if r.PRReworkObserved && r.PRReworkCommitsAfterReview > 0 {
+		scopeType, scopeValue := autonomyScope(r)
+		level := autonomyLevel(r, "current ACMM level")
+		findings = append(findings, Finding{
+			Pattern:  PatternPRReworkedAfterReview,
+			Severity: "medium",
+			Title:    fmt.Sprintf("autonomy signal: %s should lose %s (review rework)", scopeValue, level),
+			Detail:   fmt.Sprintf("PR %s required %d review-driven rework commit(s).", r.PRRef, r.PRReworkCommitsAfterReview),
+			Fields:   autonomyFields(r, scopeType, scopeValue, level, "should lose"),
+		})
+	}
+	if r.RollbackEvents > 0 {
+		scopeType, scopeValue := autonomyScope(r)
+		level := autonomyLevel(r, "current ACMM level")
+		findings = append(findings, Finding{
+			Pattern:  PatternRunRolledBack,
+			Severity: "medium",
+			Title:    fmt.Sprintf("autonomy signal: %s should lose %s (rollback)", scopeValue, level),
+			Detail:   fmt.Sprintf("Run %s recorded %d rollback event(s).", r.BeadID, r.RollbackEvents),
+			Fields:   autonomyFields(r, scopeType, scopeValue, level, "should lose"),
+		})
 	}
 	return findings
 }
@@ -410,6 +755,25 @@ func applyNumericMetadata(b *beads.Bead, r *RetroRecord) {
 	r.CIFailureCount = maxInt(r.CIFailureCount, metaInt(b, "ci_failure_count"), metaInt(b, "ci_failures"), metaInt(b, "failing_checks"))
 	r.FixAttempts = maxInt(r.FixAttempts, metaInt(b, "fix_attempts"), metaInt(b, "failed_fix_attempts"))
 	r.DriftPauses = maxInt(r.DriftPauses, metaInt(b, "drift_pauses"), metaInt(b, "trajectory_pauses"), metaInt(b, "trajectory_drift_pauses"))
+	if n, ok := firstMetaInt(b, "plan_revisions_before_approval", "plan_revisions", "approval_revisions"); ok {
+		r.PlanRevisionsBeforeApproval = n
+		r.PlanRevisionsObserved = true
+	}
+	if n, ok := firstMetaInt(b, "pr_rework_commits_after_review", "pr_rework_commits", "rework_commits_after_review"); ok {
+		r.PRReworkCommitsAfterReview = n
+		r.PRReworkObserved = true
+	}
+	if n, ok := firstMetaInt(b, "rollback_events", "rollbacks", "rollback_count"); ok {
+		r.RollbackEvents = n
+		r.RollbackEventsObserved = true
+	}
+}
+
+func applyAutonomyScopeMetadata(b *beads.Bead, r *RetroRecord) {
+	r.ScopeUser = firstNonEmpty(r.ScopeUser, metaString(b, "scope_user"), metaString(b, "user"), metaString(b, "owner"))
+	r.ScopeRepo = firstNonEmpty(r.ScopeRepo, metaString(b, "scope_repo"), metaString(b, "repo"), repoPart(r.PRRef), repoPart(r.IssueRef))
+	r.ScopeChangeClass = firstNonEmpty(r.ScopeChangeClass, metaString(b, "scope_change_class"), metaString(b, "change_class"), metaString(b, "risk_tier"), metaString(b, "tier"))
+	r.AutonomyLevel = firstNonEmpty(r.AutonomyLevel, metaString(b, "autonomy_level"), metaString(b, "target_level"), metaString(b, "acmm_level"))
 }
 
 func applyPRMetadata(b *beads.Bead, r *RetroRecord) {
@@ -465,9 +829,68 @@ func applyTimeline(tl *timeline.Store, r *RetroRecord) {
 		if isDriftPauseStage(kind, st) {
 			r.DriftPauses += st.Count
 		}
+		applyAutonomyStageAttrs(st, r)
 		if state := strings.ToLower(firstNonEmpty(stageAttr(st, "pr_state"), stageAttr(st, "state"))); state == "closed" || state == "merged" {
 			r.PRState = state
 		}
+	}
+}
+
+func applyAutonomyStageAttrs(st *timeline.Stage, r *RetroRecord) {
+	if st == nil {
+		return
+	}
+	if n, ok := firstAttrInt(st, "plan_revisions_before_approval", "plan_revisions", "approval_revisions"); ok {
+		r.PlanRevisionsBeforeApproval = n
+		r.PlanRevisionsObserved = true
+	}
+	if n, ok := firstAttrInt(st, "pr_rework_commits_after_review", "pr_rework_commits", "rework_commits_after_review"); ok {
+		r.PRReworkCommitsAfterReview = n
+		r.PRReworkObserved = true
+	}
+	if n, ok := firstAttrInt(st, "rollback_events", "rollbacks", "rollback_count"); ok {
+		r.RollbackEvents = n
+		r.RollbackEventsObserved = true
+	}
+	r.ScopeUser = firstNonEmpty(r.ScopeUser, stageAttr(st, "scope_user"), stageAttr(st, "user"))
+	r.ScopeRepo = firstNonEmpty(r.ScopeRepo, stageAttr(st, "scope_repo"), stageAttr(st, "repo"))
+	r.ScopeChangeClass = firstNonEmpty(r.ScopeChangeClass, stageAttr(st, "scope_change_class"), stageAttr(st, "change_class"), stageAttr(st, "risk_tier"), stageAttr(st, "tier"))
+	r.AutonomyLevel = firstNonEmpty(r.AutonomyLevel, stageAttr(st, "autonomy_level"), stageAttr(st, "target_level"), stageAttr(st, "acmm_level"))
+}
+
+func autonomyScope(r RetroRecord) (string, string) {
+	if r.ScopeUser != "" {
+		return "user", r.ScopeUser
+	}
+	if r.ScopeRepo != "" {
+		return "repo", r.ScopeRepo
+	}
+	if r.ScopeChangeClass != "" {
+		return "change_class", r.ScopeChangeClass
+	}
+	if r.Actor != "" {
+		return "user", r.Actor
+	}
+	return "run", r.BeadID
+}
+
+func autonomyLevel(r RetroRecord, fallback string) string {
+	if r.AutonomyLevel != "" {
+		return r.AutonomyLevel
+	}
+	return fallback
+}
+
+func autonomyFields(r RetroRecord, scopeType, scopeValue, level, direction string) map[string]string {
+	return map[string]string{
+		metadataAutonomyScopeType:   scopeType,
+		metadataAutonomyScopeValue:  scopeValue,
+		metadataAutonomyLevel:       level,
+		metadataAutonomyDirection:   direction,
+		metadataAutonomyRun:         r.BeadID,
+		metadataAutonomyActor:       r.Actor,
+		metadataAutonomyRepo:        r.ScopeRepo,
+		metadataAutonomyChangeClass: r.ScopeChangeClass,
 	}
 }
 
@@ -583,6 +1006,36 @@ func metaInt(b *beads.Bead, key string) int {
 	}
 	n, _ := strconv.Atoi(s)
 	return n
+}
+
+func firstMetaInt(b *beads.Bead, keys ...string) (int, bool) {
+	for _, key := range keys {
+		raw := metaString(b, key)
+		if raw == "" {
+			continue
+		}
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			continue
+		}
+		return n, true
+	}
+	return 0, false
+}
+
+func firstAttrInt(st *timeline.Stage, keys ...string) (int, bool) {
+	for _, key := range keys {
+		raw := stageAttr(st, key)
+		if raw == "" {
+			continue
+		}
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			continue
+		}
+		return n, true
+	}
+	return 0, false
 }
 
 func metaBool(b *beads.Bead, key string) bool {

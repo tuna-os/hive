@@ -2,6 +2,9 @@ package knowledge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -16,6 +19,7 @@ import (
 
 	gh "github.com/google/go-github/v72/github"
 	"github.com/hivecommons/hive/pkg/beads"
+	hgithub "github.com/hivecommons/hive/pkg/github"
 )
 
 const (
@@ -26,9 +30,17 @@ const (
 	beadSynthHighPriorityBoost    = 0.1
 
 	beadSynthMetaKeySynthesizedAt = "synthesized_at"
+	beadSynthMetaKeySkippedAt     = "synthesis_skipped_at"
 
 	prDescriptionMaxLen = 300
 	prEnricherCacheSize = 200
+
+	prEnricherMissCacheSize      = 5000
+	prEnricherMissTTLEnv         = "HIVE_BEAD_SYNTH_MISS_TTL"
+	prEnricherDefaultMissTTL     = 24 * time.Hour
+	prEnricherMaxAPICallsEnv     = "HIVE_BEAD_SYNTH_MAX_API_CALLS"
+	prEnricherDefaultMaxAPICalls = 40
+	prEnricherUnlimitedAPICalls  = 0
 )
 
 // BeadSynthesizer periodically scans completed beads across all agents and
@@ -42,6 +54,7 @@ type BeadSynthesizer struct {
 	enricher         *PREnricher
 	lifecycleManager *BeadLifecycleManager
 	graphStore       *GraphStore
+	publisher        *beadPublishBatch
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -71,6 +84,7 @@ func NewBeadSynthesizer(
 
 	if ghClient != nil && config.Org != "" {
 		s.enricher = NewPREnricher(ghClient, config.Org, config.Repos, logger)
+		s.enricher.maxAPICalls = beadSynthMaxAPICalls(config.MaxAPICallsPerCycle)
 	}
 
 	if config.RetentionPolicy != nil {
@@ -172,6 +186,16 @@ type beadCandidate struct {
 // RunSynthesis scans all bead stores for unsynthesized done/closed beads,
 // classifies them into facts, deduplicates, and ingests into the wiki.
 func (s *BeadSynthesizer) RunSynthesis(ctx context.Context) (int, error) {
+	s.mu.Lock()
+	publisher := s.publisher
+	s.mu.Unlock()
+	// Flush even when there are no new candidates: daily batches and failed
+	// publishes must not depend on another bead completing to be retried.
+	defer func() {
+		if err := publisher.flush(ctx); err != nil {
+			s.logger.Warn("bead fact publish failed; batch retained", "error", err)
+		}
+	}()
 	var candidates []beadCandidate
 
 	for agentName, store := range s.beadStores {
@@ -189,8 +213,15 @@ func (s *BeadSynthesizer) RunSynthesis(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
+	if s.enricher != nil {
+		s.enricher.BeginCycle()
+	}
+
 	var classified []classifiedFact
 	for _, c := range candidates {
+		if s.shouldSkipSynthesisCandidate(c.bead) {
+			continue
+		}
 		factType, confidence := ClassifyBead(c.bead)
 		if factType == "" {
 			continue
@@ -199,8 +230,11 @@ func (s *BeadSynthesizer) RunSynthesis(ctx context.Context) (int, error) {
 			continue
 		}
 
-		body := s.buildEnrichedBody(ctx, c.bead, c.agent)
+		body, markSkipped := s.buildEnrichedBody(ctx, c.bead, c.agent)
 		if body == "" {
+			if markSkipped {
+				s.markSynthesisSkipped(c)
+			}
 			continue
 		}
 
@@ -214,6 +248,7 @@ func (s *BeadSynthesizer) RunSynthesis(ctx context.Context) (int, error) {
 			SourcePR:   fmt.Sprintf("bead:%s/%s", c.agent, c.bead.ID),
 			SourceDate: c.bead.UpdatedAt.Time,
 		}
+		fact.Sensitive = IsSensitiveFact(fact)
 
 		classified = append(classified, classifiedFact{fact: fact, candidate: c})
 	}
@@ -236,6 +271,8 @@ func (s *BeadSynthesizer) RunSynthesis(ctx context.Context) (int, error) {
 			continue
 		}
 
+		publisher.enqueue(cf.fact)
+
 		store := s.beadStores[cf.candidate.agent]
 		if err := store.SetMetadata(cf.candidate.bead.ID, beadSynthMetaKeySynthesizedAt, time.Now().UTC().Format(time.RFC3339)); err != nil {
 			s.logger.Warn("failed to mark bead as synthesized",
@@ -248,6 +285,35 @@ func (s *BeadSynthesizer) RunSynthesis(ctx context.Context) (int, error) {
 	}
 
 	return ingested, nil
+}
+
+func (s *BeadSynthesizer) shouldSkipSynthesisCandidate(b *beads.Bead) bool {
+	if b == nil {
+		return true
+	}
+	skippedAt := strings.TrimSpace(b.Meta(beadSynthMetaKeySkippedAt))
+	if skippedAt == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, skippedAt)
+	if err != nil {
+		return false
+	}
+	return !time.Now().UTC().After(t.Add(beadSynthMissTTL()))
+}
+
+func (s *BeadSynthesizer) markSynthesisSkipped(c beadCandidate) {
+	store := s.beadStores[c.agent]
+	if store == nil {
+		return
+	}
+	if err := store.SetMetadata(c.bead.ID, beadSynthMetaKeySkippedAt, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		s.logger.Warn("failed to mark bead synthesis skipped",
+			"bead_id", c.bead.ID,
+			"agent", c.agent,
+			"error", err,
+		)
+	}
 }
 
 // ClassifyBead maps a bead's type and metadata to a wiki FactType and confidence score.
@@ -324,8 +390,7 @@ func ClassifyBead(b *beads.Bead) (FactType, float64) {
 	return factType, confidence
 }
 
-// classifyByKeywords scans text for knowledge signal keywords, mirroring
-// the approach in curator.go's classifyComment.
+// classifyByKeywords scans text for knowledge signal keywords.
 func classifyByKeywords(text string) (FactType, float64) {
 	if text == "" {
 		return "", 0
@@ -461,7 +526,9 @@ func (s *BeadSynthesizer) ingestFact(ctx context.Context, fact ExtractedFact) er
 	}
 
 	err := s.knowledgeAPI.CreateFact(ctx, req)
-	if err != nil && strings.Contains(err.Error(), "no configured endpoint") {
+	// CreateFact refuses the reserved automation channel, which is this
+	// synthesizer's own target; write it directly like the no-endpoint case.
+	if err != nil && (strings.Contains(err.Error(), "no configured endpoint") || errors.Is(err, ErrReservedChannel)) {
 		return s.writeFactToVault(fact)
 	}
 	return err
@@ -475,24 +542,34 @@ func (s *BeadSynthesizer) writeFactToVault(fact ExtractedFact) error {
 		return fmt.Errorf("creating vault dir: %w", err)
 	}
 
-	slug := slugify(fact.Title)
+	slug := vaultFileSlug(fact.Title)
 	filename := strings.ReplaceAll(slug+".md", "/", "_")
 	path := filepath.Join(dir, filename)
 
 	var buf strings.Builder
 	buf.WriteString("---\n")
-	fmt.Fprintf(&buf, "title: %s\n", fact.Title)
-	fmt.Fprintf(&buf, "type: %s\n", string(fact.Type))
-	fmt.Fprintf(&buf, "layer: %s\n", s.config.TargetLayer)
+	fmt.Fprintf(&buf, "title: %s\n", sanitizeFrontmatterValue(fact.Title))
+	fmt.Fprintf(&buf, "type: %s\n", sanitizeFrontmatterValue(string(fact.Type)))
+	fmt.Fprintf(&buf, "layer: %s\n", sanitizeFrontmatterValue(s.config.TargetLayer))
 	fmt.Fprintf(&buf, "confidence: %.2f\n", fact.Confidence)
 	if len(fact.Tags) > 0 {
-		fmt.Fprintf(&buf, "tags: [%s]\n", strings.Join(fact.Tags, ", "))
+		fmt.Fprintf(&buf, "tags: [%s]\n", sanitizeFrontmatterList(fact.Tags))
 	}
 	if len(fact.Related) > 0 {
-		fmt.Fprintf(&buf, "related: [%s]\n", strings.Join(fact.Related, ", "))
+		fmt.Fprintf(&buf, "related: [%s]\n", sanitizeFrontmatterList(fact.Related))
 	}
-	fmt.Fprintf(&buf, "source: %s\n", fact.SourcePR)
+	fmt.Fprintf(&buf, "source: %s\n", sanitizeFrontmatterValue(fact.SourcePR))
 	fmt.Fprintf(&buf, "synthesized: %s\n", time.Now().UTC().Format(time.RFC3339))
+	// Every synthesized entry carries a verifiable provenance timestamp
+	// (#23961): the source PR's date when it is known, else the synthesis
+	// time. It feeds the same freshness signal the confidence scoring and the
+	// primer's aging gate read, so an entry ages from when it was proven,
+	// not from when this feature shipped.
+	verifiedAt := fact.SourceDate
+	if verifiedAt.IsZero() {
+		verifiedAt = time.Now().UTC()
+	}
+	fmt.Fprintf(&buf, "verified_at: %s\n", verifiedAt.Format(time.RFC3339))
 	buf.WriteString("---\n\n")
 	buf.WriteString(fact.Body)
 
@@ -609,24 +686,28 @@ func (s *BeadSynthesizer) findRelatedByTags(tags []string, seen map[string]bool)
 
 // buildEnrichedBody produces the fact body, enriching with GitHub PR data when possible.
 // Returns empty string if the bead is too low-quality to synthesize.
-func (s *BeadSynthesizer) buildEnrichedBody(ctx context.Context, b *beads.Bead, agent string) string {
+func (s *BeadSynthesizer) buildEnrichedBody(ctx context.Context, b *beads.Bead, agent string) (string, bool) {
 	baseBody := BuildFactBody(b, agent)
 
 	enriched := ""
+	enrichStatus := prFetchMiss
 	if s.enricher != nil && b.ExternalRef != "" {
-		enriched = s.enricher.EnrichBody(ctx, b, agent)
+		enriched, enrichStatus = s.enricher.enrichBody(ctx, b, agent)
 		if enriched != "" {
-			return enriched
+			return enriched, false
+		}
+		if enrichStatus == prFetchBudgetExhausted {
+			return baseBody, false
 		}
 	}
 
 	if isLowQualityBead(b) {
 		s.logger.Debug("skipping low-quality bead",
 			"bead_id", b.ID, "title", b.Title, "enrichment_attempted", enriched == "" && s.enricher != nil)
-		return ""
+		return "", enrichStatus == prFetchMiss
 	}
 
-	return baseBody
+	return baseBody, false
 }
 
 // isLowQualityBead detects beads with no substantive content beyond the title.
@@ -739,10 +820,31 @@ type PREnricher struct {
 	// 235 GET /repos/*/*/pulls/{n} per minute during a pass, 60% of all API
 	// traffic), and once the allowance is gone every other subsystem 403s for
 	// the rest of the window. Bounded like cache; entries live for the
-	// enricher's lifetime — one synthesizer run — so a PR created mid-run is
-	// picked up next cycle.
-	misses map[string]bool
+	// miss TTL, so dead issue refs do not burn the full repo fan-out every
+	// hourly synthesis cycle while still allowing later-created PRs to be seen.
+	misses      map[string]time.Time
+	now         func() time.Time
+	missTTL     time.Duration
+	maxAPICalls int
+	apiCalls    int
+	// etags survives ClearCache so unchanged PRs revalidate with
+	// If-None-Match; a 304 is not charged against the GitHub rate limit.
+	etags map[string]prETagEntry
 }
+
+type prETagEntry struct {
+	etag string
+	pr   *gh.PullRequest
+}
+
+type prFetchStatus int
+
+const (
+	prFetchFound prFetchStatus = iota
+	prFetchMiss
+	prFetchTransient
+	prFetchBudgetExhausted
+)
 
 var (
 	ghRefPattern   = regexp.MustCompile(`^gh-(\d+)$`)
@@ -752,36 +854,51 @@ var (
 // NewPREnricher creates an enricher with the given GitHub client and repo context.
 func NewPREnricher(client *gh.Client, org string, repos []string, logger *slog.Logger) *PREnricher {
 	return &PREnricher{
-		ghClient: client,
-		org:      org,
-		repos:    repos,
-		logger:   logger,
-		cache:    make(map[string]*gh.PullRequest),
-		misses:   make(map[string]bool),
+		ghClient:    client,
+		org:         org,
+		repos:       repos,
+		logger:      logger,
+		cache:       make(map[string]*gh.PullRequest),
+		misses:      make(map[string]time.Time),
+		now:         time.Now,
+		missTTL:     beadSynthMissTTL(),
+		maxAPICalls: beadSynthMaxAPICalls(0),
+		etags:       make(map[string]prETagEntry),
 	}
 }
 
-// ClearCache resets the in-memory PR cache between synthesis cycles.
+// BeginCycle resets per-cycle API accounting.
+func (e *PREnricher) BeginCycle() {
+	e.mu.Lock()
+	e.apiCalls = 0
+	e.mu.Unlock()
+}
+
+// ClearCache resets the positive in-memory PR cache between synthesis cycles
+// and prunes expired misses. Negative misses intentionally survive cycles.
 func (e *PREnricher) ClearCache() {
 	e.mu.Lock()
 	e.cache = make(map[string]*gh.PullRequest)
-	// Misses clear on the same boundary: a PR opened mid-cycle was legitimately
-	// absent when probed, and must become visible next cycle.
-	e.misses = make(map[string]bool)
+	e.pruneExpiredMissesLocked(e.now())
 	e.mu.Unlock()
 }
 
 // EnrichBody fetches PR data for a bead's ExternalRef and builds a fact body
 // with the PR description, labels, and change stats.
 func (e *PREnricher) EnrichBody(ctx context.Context, b *beads.Bead, agent string) string {
+	body, _ := e.enrichBody(ctx, b, agent)
+	return body
+}
+
+func (e *PREnricher) enrichBody(ctx context.Context, b *beads.Bead, agent string) (string, prFetchStatus) {
 	owner, repo, number := e.parseRef(b.ExternalRef)
 	if number == 0 {
-		return ""
+		return "", prFetchTransient
 	}
 
-	pr := e.fetchPR(ctx, owner, repo, number)
+	pr, status := e.fetchPRWithStatus(ctx, owner, repo, number)
 	if pr == nil {
-		return ""
+		return "", status
 	}
 
 	var buf strings.Builder
@@ -822,7 +939,7 @@ func (e *PREnricher) EnrichBody(ctx context.Context, b *beads.Bead, agent string
 		body = string([]rune(body)[:beadSynthMaxBodyLen]) + "..."
 	}
 
-	return body
+	return body, prFetchFound
 }
 
 // parseRef extracts owner, repo, and PR number from an ExternalRef string.
@@ -849,41 +966,52 @@ func (e *PREnricher) parseRef(ref string) (string, string, int) {
 
 // fetchPR retrieves a PR from GitHub, using the in-memory cache first.
 func (e *PREnricher) fetchPR(ctx context.Context, owner, repo string, number int) *gh.PullRequest {
+	pr, _ := e.fetchPRWithStatus(ctx, owner, repo, number)
+	return pr
+}
+
+func (e *PREnricher) fetchPRWithStatus(ctx context.Context, owner, repo string, number int) (*gh.PullRequest, prFetchStatus) {
 	if e.ghClient == nil {
-		return nil
+		return nil, prFetchTransient
 	}
 	if repo == "" {
-		return e.fetchPRFromRepos(ctx, owner, number)
+		return e.fetchPRFromReposWithStatus(ctx, owner, number)
 	}
 
 	key := fmt.Sprintf("%s/%s#%d", owner, repo, number)
 
 	e.mu.Lock()
+	now := e.now()
 	if cached, ok := e.cache[key]; ok {
 		e.mu.Unlock()
-		return cached
+		return cached, prFetchFound
 	}
-	if e.misses[key] {
+	if e.isMissCachedLocked(key, now) {
 		e.mu.Unlock()
-		return nil
+		return nil, prFetchMiss
+	}
+	if !e.reserveAPICallLocked() {
+		e.mu.Unlock()
+		return nil, prFetchBudgetExhausted
 	}
 	e.mu.Unlock()
 
-	pr, resp, err := e.ghClient.PullRequests.Get(ctx, owner, repo, number)
+	pr, resp, err := e.getPRConditional(ctx, key, owner, repo, number)
 	if err != nil {
 		// Only a definitive 404 is a cacheable miss. A transient failure
 		// (rate limit, network) must stay retryable, or one bad window would
 		// wrongly blacklist real PRs for the rest of the run.
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
 			e.mu.Lock()
-			if len(e.misses) < prEnricherCacheSize {
-				e.misses[key] = true
-			}
+			e.cacheMissLocked(key, e.now())
 			e.mu.Unlock()
 		}
 		e.logger.Debug("failed to fetch PR for enrichment",
 			"owner", owner, "repo", repo, "number", number, "error", err)
-		return nil
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return nil, prFetchMiss
+		}
+		return nil, prFetchTransient
 	}
 
 	e.mu.Lock()
@@ -892,7 +1020,39 @@ func (e *PREnricher) fetchPR(ctx context.Context, owner, repo string, number int
 	}
 	e.mu.Unlock()
 
-	return pr
+	return pr, prFetchFound
+}
+
+// getPRConditional GETs a PR, sending If-None-Match when a previous body is
+// remembered and returning that body on 304.
+func (e *PREnricher) getPRConditional(ctx context.Context, key, owner, repo string, number int) (*gh.PullRequest, *gh.Response, error) {
+	req, err := e.ghClient.NewRequest("GET", fmt.Sprintf("repos/%v/%v/pulls/%d", owner, repo, number), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	e.mu.Lock()
+	prev, hadPrev := e.etags[key]
+	e.mu.Unlock()
+	if hadPrev {
+		req.Header.Set("If-None-Match", prev.etag)
+	}
+
+	pr := new(gh.PullRequest)
+	resp, err := e.ghClient.Do(hgithub.WithRESTCaller(ctx, "hive:bead_synthesizer"), req, pr)
+	if resp != nil && resp.StatusCode == http.StatusNotModified && hadPrev {
+		return prev.pr, resp, nil
+	}
+	if err != nil {
+		return nil, resp, err
+	}
+	if etag := resp.Header.Get("ETag"); etag != "" {
+		e.mu.Lock()
+		if _, ok := e.etags[key]; ok || len(e.etags) < prEnricherMissCacheSize {
+			e.etags[key] = prETagEntry{etag: etag, pr: pr}
+		}
+		e.mu.Unlock()
+	}
+	return pr, resp, nil
 }
 
 // fetchPRFromRepos tries each configured repo to find the PR.
@@ -903,26 +1063,129 @@ func (e *PREnricher) fetchPR(ctx context.Context, owner, repo string, number int
 // of once per bead per cycle; the fan-out-level miss is cached here too so
 // repeated references to the same dead number skip the loop entirely.
 func (e *PREnricher) fetchPRFromRepos(ctx context.Context, owner string, number int) *gh.PullRequest {
+	pr, _ := e.fetchPRFromReposWithStatus(ctx, owner, number)
+	return pr
+}
+
+func (e *PREnricher) fetchPRFromReposWithStatus(ctx context.Context, owner string, number int) (*gh.PullRequest, prFetchStatus) {
 	fanKey := fmt.Sprintf("%s/*#%d", owner, number)
 	e.mu.Lock()
-	if e.misses[fanKey] {
+	if e.isMissCachedLocked(fanKey, e.now()) {
 		e.mu.Unlock()
-		return nil
+		return nil, prFetchMiss
 	}
 	e.mu.Unlock()
 
+	allMisses := true
 	for _, repo := range e.repos {
-		pr := e.fetchPR(ctx, owner, repo, number)
+		pr, status := e.fetchPRWithStatus(ctx, owner, repo, number)
 		if pr != nil {
-			return pr
+			return pr, prFetchFound
+		}
+		switch status {
+		case prFetchBudgetExhausted:
+			return nil, prFetchBudgetExhausted
+		case prFetchMiss:
+		default:
+			allMisses = false
 		}
 	}
-	e.mu.Lock()
-	if len(e.misses) < prEnricherCacheSize {
-		e.misses[fanKey] = true
+	if allMisses {
+		e.mu.Lock()
+		e.cacheMissLocked(fanKey, e.now())
+		e.mu.Unlock()
+		return nil, prFetchMiss
 	}
-	e.mu.Unlock()
-	return nil
+	return nil, prFetchTransient
+}
+
+func (e *PREnricher) isMissCachedLocked(key string, now time.Time) bool {
+	until, ok := e.misses[key]
+	if !ok {
+		return false
+	}
+	if now.After(until) {
+		delete(e.misses, key)
+		return false
+	}
+	return true
+}
+
+func (e *PREnricher) cacheMissLocked(key string, now time.Time) {
+	if e.missTTL <= 0 {
+		return
+	}
+	e.pruneExpiredMissesLocked(now)
+	e.misses[key] = now.Add(e.missTTL)
+	e.evictOldestMissesLocked()
+}
+
+func (e *PREnricher) pruneExpiredMissesLocked(now time.Time) {
+	for key, until := range e.misses {
+		if now.After(until) {
+			delete(e.misses, key)
+		}
+	}
+}
+
+func (e *PREnricher) evictOldestMissesLocked() {
+	for len(e.misses) > prEnricherMissCacheSize {
+		var victim string
+		var oldest time.Time
+		for key, until := range e.misses {
+			if victim == "" || until.Before(oldest) {
+				victim = key
+				oldest = until
+			}
+		}
+		if victim == "" {
+			return
+		}
+		delete(e.misses, victim)
+	}
+}
+
+func (e *PREnricher) reserveAPICallLocked() bool {
+	if e.maxAPICalls == prEnricherUnlimitedAPICalls {
+		return true
+	}
+	if e.apiCalls >= e.maxAPICalls {
+		return false
+	}
+	e.apiCalls++
+	return true
+}
+
+func beadSynthMissTTL() time.Duration {
+	raw := strings.TrimSpace(os.Getenv(prEnricherMissTTLEnv))
+	if raw == "" {
+		return prEnricherDefaultMissTTL
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+		return d
+	}
+	if hours, err := strconv.Atoi(raw); err == nil && hours >= 0 {
+		return time.Duration(hours) * time.Hour
+	}
+	return prEnricherDefaultMissTTL
+}
+
+// beadSynthMaxAPICalls resolves the per-cycle cap: the env var wins, then the
+// configured value, then the default.
+func beadSynthMaxAPICalls(configured int) int {
+	fallback := prEnricherDefaultMaxAPICalls
+	if configured > 0 {
+		fallback = configured
+	}
+	raw := strings.TrimSpace(os.Getenv(prEnricherMaxAPICallsEnv))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return fallback
+	}
+	return n
 }
 
 // ParseSynthSchedule converts a schedule string to a duration.
@@ -935,4 +1198,20 @@ func ParseSynthSchedule(schedule string) time.Duration {
 	default:
 		return time.Duration(beadSynthDefaultScheduleHours) * time.Hour
 	}
+}
+
+// maxVaultSlugLen keeps "<slug>.md.tmp" well under the 255-byte NAME_MAX.
+const maxVaultSlugLen = 200
+
+// vaultFileSlug slugs a title for use as a vault filename. Slugs within the
+// limit are unchanged; longer ones are truncated with a short hash suffix of
+// the full slug so distinct long titles stay distinct.
+func vaultFileSlug(title string) string {
+	slug := slugify(title)
+	if len(slug) <= maxVaultSlugLen {
+		return slug
+	}
+	sum := sha256.Sum256([]byte(slug))
+	suffix := hex.EncodeToString(sum[:])[:8]
+	return strings.TrimRight(slug[:maxVaultSlugLen-len(suffix)-1], "-") + "-" + suffix
 }

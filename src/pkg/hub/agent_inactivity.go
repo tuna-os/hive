@@ -5,31 +5,6 @@ import (
 	"time"
 )
 
-// Running-but-inactive agent detection.
-//
-// An agent process being "up" says almost nothing about whether it is doing
-// the job it exists to do. Five situations are visually identical in a status
-// table that only shows State, and diagnosing them by hand has repeatedly cost
-// real time:
-//
-//  1. Session exists, CLI never launched — the operator PAUSED it. Not a
-//     fault. Must never alarm.
-//  2. Session exists, CLI running, but sitting on a login / device-code
-//     prompt. State reads "running" throughout; the agent can do nothing.
-//  3. Session exists, CLI running and authenticated, but producing no output.
-//     A fault only when there is work waiting.
-//  4. Session exists, CLI running and working. Healthy.
-//  5. The manager believes the agent is running but its tmux session is gone —
-//     a zombie.
-//
-// This file decides which of those the hub raises. The governing constraint is
-// that a facet which lights up constantly gets ignored, which is worse than
-// not having the facet at all — so the bar for each rule is "an operator would
-// agree something is wrong" rather than "an agent is not currently busy".
-//
-// The evidence all arrives in the heartbeat's AgentSummary; nothing here
-// re-derives a spoke-side condition, and no second channel exists.
-
 const (
 	// inactiveAgentNeedsLoginGrace is how long an agent may show a login
 	// prompt before it is reported. A CLI briefly renders its auth screen
@@ -108,7 +83,9 @@ func (k agentInactivityKind) label() string {
 // and why.
 //
 // queuedWork is the hive's actionable issue+PR backlog; it gates the idle rule
-// only. now is passed in so the whole evaluation is deterministic under test.
+// only. When the agent reports its own lane queue depth (LaneQueuedWork) that
+// narrower figure is used instead, so an intentionally idle lane is not
+// flagged because of work waiting in other lanes. now is passed in so the whole evaluation is deterministic under test.
 //
 // Returns agentInactiveNone for every agent that is fine — including every
 // paused one, which is checked first and unconditionally.
@@ -163,6 +140,9 @@ func classifyInactiveAgent(a AgentSummary, queuedWork int, now time.Time) agentI
 	// This is the rule most likely to produce noise, so it carries the most
 	// gating: an empty queue means idleness is correct, an on-demand agent is
 	// supposed to be idle, and an unknown activity time is not evidence.
+	if a.LaneQueuedWork != nil {
+		queuedWork = *a.LaneQueuedWork
+	}
 	if onDemand || queuedWork < inactiveAgentMinQueued {
 		return agentInactiveNone
 	}
@@ -171,6 +151,13 @@ func classifyInactiveAgent(a AgentSummary, queuedWork int, now time.Time) agentI
 		// drain queued issues/PRs by design. Their health is the advisory
 		// stream's freshness; counting backlog against a write-incapable agent
 		// turns a healthy fresh digest into "idle with work queued".
+		return agentInactiveNone
+	}
+	if !legacyAgent(a) && !a.ExpectedActive {
+		// A new-protocol spoke that says the agent is not expected active in
+		// the governor's current mode (no cadence, or a paused one — e.g.
+		// redteam in quiet mode) will never kick it; sitting idle is the
+		// configured behaviour, not a fault.
 		return agentInactiveNone
 	}
 	lastActivity, activityOK := parseAgentTime(a.LastActivityAt)

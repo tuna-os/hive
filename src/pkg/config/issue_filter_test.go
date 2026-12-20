@@ -82,3 +82,40 @@ func TestIssueFilterEqual(t *testing.T) {
 		t.Error("two zero filters reported unequal")
 	}
 }
+
+func TestIssueFilterHardSuppressDefaultsAndOverrides(t *testing.T) {
+	var f IssueFilterConfig
+	// hivecommons/hive#12683: the stage label is the decision bucket; the
+	// retired spellings stay recognised as legacy aliases of it.
+	for _, label := range []string{DefaultNeedsDecisionLabel, PRNeedsDecisionStageLabel, "needs-decision", "needs-direction", "Needs-Direction"} {
+		if got := f.HardSuppressIssueBucket([]string{label}); got != DefaultNeedsDecisionLabel {
+			t.Fatalf("default bucket for %q = %q, want %q", label, got, DefaultNeedsDecisionLabel)
+		}
+	}
+
+	f.HardSuppressLabels.NeedsDirection = []string{"direction-needed"}
+	f.HardSuppressLabels.NeedsDecision = []string{"owner-call"}
+	if got := f.HardSuppressIssueBucket([]string{"needs-spec"}); got != DefaultNeedsSpecLabel {
+		t.Fatalf("needs-spec bucket = %q, want %q", got, DefaultNeedsSpecLabel)
+	}
+	// The stage label parks whatever the bucket is configured to.
+	for _, label := range []string{DefaultNeedsDecisionLabel, "Direction-Needed", "owner-call", "needs-direction", "needs-decision"} {
+		if got := f.HardSuppressIssueBucket([]string{label}); got != DefaultNeedsDecisionLabel {
+			t.Fatalf("override bucket for %q = %q, want %q", label, got, DefaultNeedsDecisionLabel)
+		}
+	}
+}
+
+// TestIssueFilterNeedsDecisionLabel: the issue relay parks an agent-filed
+// decision issue with the first configured needs-decision label, falling back
+// to the built-in default (hivecommons/hive#11215).
+func TestIssueFilterNeedsDecisionLabel(t *testing.T) {
+	var f IssueFilterConfig
+	if got := f.NeedsDecisionLabel(); got != DefaultNeedsDecisionLabel {
+		t.Errorf("default NeedsDecisionLabel = %q, want %q", got, DefaultNeedsDecisionLabel)
+	}
+	f.HardSuppressLabels.NeedsDecision = []string{" ", "owner-call", "decide"}
+	if got := f.NeedsDecisionLabel(); got != "owner-call" {
+		t.Errorf("configured NeedsDecisionLabel = %q, want %q", got, "owner-call")
+	}
+}

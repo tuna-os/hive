@@ -8,50 +8,6 @@ import (
 	"github.com/hivecommons/hive/pkg/config"
 )
 
-// ============================================================================
-// THE HIVE IDENTITY RESOLVER — ONE ANSWER TO ONE QUESTION
-// ============================================================================
-//
-// "What GitHub App identity does this hive have?" had FOUR independent answers
-// in this package, and they disagreed:
-//
-//	resolveProvisionAppID   (saas_provision.go) — provisioning.  CORRECT: honours
-//	                                              the hive's public pin over the
-//	                                              cluster default.
-//	appIdentityForCluster   (cluster_app_key.go) — the heartbeat answer.  WRONG:
-//	                                              keys on cluster ID alone.
-//	loadAppPrivateKey       (webhook.go)         — the key lookup.     WRONG:
-//	                                              receives the hive and never
-//	                                              reads hive.GitHubHost.
-//	forgeIdentityForTarget  (forge.go)           — the forge endpoint.
-//
-// Four answers to one question is the bug class. On 2026-07-31 a clusters.json
-// edit stamped the GHE App onto public-GitHub hives on the heartbeat-only cluster; a
-// hand-applied repair to torch-spyre was overwritten six seconds later:
-//
-//	16:44:11  using GitHub App authentication   app_id=3568013   (correct)
-//	16:44:17  hub delivered github app config   app_id=5686      (clobbered)
-//
-// The hive's own recorded intent — meta.json "github_host": "github.com" — was
-// structurally unreachable from the path that decided its identity.
-//
-// # THE SPOKE PULLS; THE HUB ANSWERS
-//
-// The spoke initiates the heartbeat and converges on the response. The hub has
-// no network path to the heartbeat-only cluster's API server at all, so there is no "push" to
-// fix. A spoke-side repair therefore cannot hold — the hub must answer
-// correctly, and every spoke then converges on its own next beat with no
-// per-spoke editing. That is what makes this one change repair the whole set.
-//
-// # WHY THIS KEYS ON app_id
-//
-// Every rule here is expressed in terms of app_id and the hive's recorded host.
-// It deliberately does NOT key on api_url/base_url/app_slug string markers:
-// those are EMPTY on ~41 of ~50 fleet spokes (the healthy console hive on
-// the hub-reachable cluster runs all three empty), so a marker-based rule is unreachable in
-// production while passing happily against hand-built fixtures. app_id is
-// always populated.
-
 // HiveIdentity is the complete App identity the hub believes a hive should
 // have. It is produced only by ResolveHiveIdentity, so no caller has to
 // re-derive any part of it.
@@ -87,6 +43,24 @@ type HiveIdentity struct {
 	// rather than the cluster default. Purely diagnostic — it is what makes the
 	// six-second-overwrite class of bug legible in logs instead of silent.
 	FromHiveIntent bool
+	// CrossForgeAppDropped records that the cluster's DEFAULT App was refused
+	// because it belongs to a different registry than the cluster's positively
+	// stated forge. The identity then carries no App; callers must NOT fill one
+	// in from a build constant on the strength of the cluster's forge alone —
+	// "no App yet, and say so" is the correct answer for a broken cluster
+	// entry. A hive that ELECTED its own (different) forge still gets that
+	// forge's build App, because its host is independent evidence.
+	CrossForgeAppDropped bool
+}
+
+func normalizeHiveIdentity(id HiveIdentity) HiveIdentity {
+	if id.AppSlug != "" && (id.AppID == config.PublicGitHubAppID || isPublicForgeHost(id.Forge)) {
+		id.AppSlug = config.NormalizePublicGitHubAppSlug(id.AppSlug)
+	}
+	if id.AppSlug != "" && (id.AppID == config.EnterpriseGitHubAppID || sameGitHubHost(id.Forge, forgeHostLabel(config.EnterpriseGitHubBaseURL))) {
+		id.AppSlug = config.NormalizeEnterpriseGitHubAppSlug(id.AppSlug)
+	}
+	return id
 }
 
 // ResolveHiveIdentity is the ONE answer to "what identity does this hive have".
@@ -158,6 +132,32 @@ func ResolveHiveIdentity(h *SaaSHive, cluster *ClusterConfig) HiveIdentity {
 	if id.AppSlug == "" {
 		id.AppSlug = config.SlugOfAppID(id.AppID)
 	}
+	id = normalizeHiveIdentity(id)
+
+	// A cluster record can name an App from ANOTHER forge when its own forge
+	// was only implied by silence (a flat github_app_id with blank URLs). If
+	// the cluster states its default forge POSITIVELY (explicit default_forge
+	// or URL fields) and the configured App positively belongs elsewhere, the
+	// pair is not a configuration choice — it is a registry mismatch. Drop the
+	// App rather than inherit it; the caller can then answer with the elected
+	// forge's App (or say "no App yet"), but never with the wrong registry's.
+	//
+	// Silence is still not evidence: an under-backfilled record (flat GHE
+	// app_id, no URLs, no default_forge) keeps its App, exactly as before —
+	// that is the documented heartbeat-only-cluster shape.
+	//
+	// Only a KNOWN forge can be judged this way. A cluster may point its API at
+	// a proxy or a test double (an httptest host), and that host is not an App
+	// registry the build can reason about — refusing the App there would break
+	// legitimate deployments and the tests that exercise them. Unknown is not a
+	// mismatch, exactly as ForgeOfAppID documents.
+	if appForge := config.ForgeOfAppID(id.AppID); appForge != "" &&
+		!sameGitHubHost(appForge, id.Forge) &&
+		config.KnownForge(clusterForge) &&
+		clusterDefaultForgeHasPositiveEvidence(cluster, clusterForge) {
+		id.AppID, id.AppSlug = 0, ""
+		id.CrossForgeAppDropped = true
+	}
 
 	elected := electedForgeForHive(h, cluster)
 	// FORGE IS PER-HIVE, NOT PER-CLUSTER. A CLAIMED hive that records no host
@@ -228,12 +228,12 @@ func ResolveHiveIdentity(h *SaaSHive, cluster *ClusterConfig) HiveIdentity {
 		if elect.AppSlug == "" {
 			elect.AppSlug = config.SlugOfAppID(elect.AppID)
 		}
-		return elect
+		return normalizeHiveIdentity(elect)
 	}
 	// The cluster names no App on the elected forge. Keep the hive's forge —
 	// its recorded intent is still the truth about where its repos live — but
 	// carry no App rather than the other forge's, which would 404.
-	return elect
+	return normalizeHiveIdentity(elect)
 }
 
 // ResolveHiveIdentityInFleet is ResolveHiveIdentity with a fleet-wide fallback
@@ -542,10 +542,23 @@ func clusterAppForForge(c *ClusterConfig, forge string) (clusterAppIdentity, boo
 			// Returning it would hand the caller a half-identity.
 			return clusterAppIdentity{}, false
 		}
-		return clusterAppIdentity{
-			AppID:   id.AppID,
-			AppSlug: strings.TrimSpace(id.AppSlug),
-		}, true
+		// NEVER answer with an App registered on a different forge. The caller
+		// asked for THIS forge; an App ID is only meaningful on the host that
+		// issued it, so a cross-forge pairing here is a hard mismatch, not a
+		// choice. say-nothing is the answer the caller can repair from.
+		if appForge := config.ForgeOfAppID(id.AppID); appForge != "" && !sameGitHubHost(appForge, forge) && config.KnownForge(forge) {
+			return clusterAppIdentity{}, false
+		}
+		appSlug := strings.TrimSpace(id.AppSlug)
+		// One forge decides the slug migration, never app_id — applying both
+		// rules in sequence let a wrong-forge app_id rewrite the slug onto its
+		// own registry. See normalizeHiveIdentity.
+		if isPublicForgeHost(forge) {
+			appSlug = config.NormalizePublicGitHubAppSlug(appSlug)
+		} else if sameGitHubHost(forge, forgeHostLabel(config.EnterpriseGitHubBaseURL)) {
+			appSlug = config.NormalizeEnterpriseGitHubAppSlug(appSlug)
+		}
+		return clusterAppIdentity{AppID: id.AppID, AppSlug: appSlug}, true
 	}
 	return clusterAppIdentity{}, false
 }

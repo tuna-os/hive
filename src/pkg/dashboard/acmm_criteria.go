@@ -8,8 +8,21 @@ type ACMMCriterion struct {
 	Level    int    // 0, 2, 3, 4, 5, 6
 	Category string
 	Name     string
-	Patterns []string // file paths to check (pass if ANY exists)
+	Patterns []string // paths or file-basename globs (pass if ANY exists)
+	// Unscored keeps the criterion on the panel as a recommended practice
+	// but leaves it out of every level total and of CriteriaTotal (#20125).
+	// The zero value means scored, so a criterion counts unless it opts
+	// out here. Read it through Scored.
+	Unscored bool
+	// AnyDepth also matches the directory patterns (test/, tests/,
+	// __tests__/, spec/) below the repo root (for example
+	// kustomization/tests/ for "tests/"), skipping vendored trees and
+	// capped in depth. File patterns and workflow globs stay root-only.
+	AnyDepth bool
 }
+
+// Scored reports whether the criterion counts toward its level's score.
+func (c ACMMCriterion) Scored() bool { return !c.Unscored }
 
 // acmmLevelNames maps numeric ACMM levels to human-readable names. Levels
 // 1-6 mirror the canonical pack names in src/pkg/config/packs/level-*.yaml.
@@ -22,20 +35,20 @@ var acmmLevelNames = map[int]string{
 	3: "Quality-Gated",
 	4: "Security-Aware",
 	5: "Semi-Autonomous",
-	6: "Fully Autonomous",
+	6: "Autonomous",
 }
 
-// universalCriteria contains the 43 repo-universal ACMM criteria ported
+// universalCriteria contains the 40 repo-universal ACMM criteria ported
 // from the console scan API (acmm:* and aef:* sources). CNCF-specific
 // criteria (fullsend:*, claude-reflect:*) are intentionally excluded so
 // that hive spokes running against private/internal repos get meaningful
 // evaluations.
 var universalCriteria = []ACMMCriterion{
 	// ── L0 Prerequisites (8) ──
-	{ID: "acmm:prereq-test-suite", Source: "acmm", Level: 0, Category: "prerequisite", Name: "Test suite",
+	{ID: "acmm:prereq-test-suite", Source: "acmm", Level: 0, Category: "prerequisite", Name: "Test suite", AnyDepth: true,
 		Patterns: []string{"vitest.config.ts", "vitest.config.js", "jest.config.js", "jest.config.ts", "go.mod", "pytest.ini", "pyproject.toml", "test/", "tests/", "__tests__/", "spec/"}},
 	{ID: "acmm:prereq-e2e", Source: "acmm", Level: 0, Category: "prerequisite", Name: "E2E tests",
-		Patterns: []string{"playwright.config.ts", "playwright.config.js", "cypress.config.ts", "e2e/", "web/e2e/", "web/playwright.config.ts", "web/playwright.config.js", "test/e2e/", "tests/e2e/"}},
+		Patterns: []string{"playwright.config.ts", "playwright.config.js", "cypress.config.ts", "e2e/", "web/e2e/", "web/playwright.config.ts", "web/playwright.config.js", "test/e2e/", "tests/e2e/", ".github/workflows/test*-install*.yml", ".github/workflows/test*-install*.yaml", ".github/workflows/test*-boot*.yml", ".github/workflows/test*-boot*.yaml", ".github/workflows/*e2e*.yml", ".github/workflows/*e2e*.yaml"}},
 	{ID: "acmm:prereq-cicd", Source: "acmm", Level: 0, Category: "prerequisite", Name: "CI/CD pipeline",
 		Patterns: []string{".github/workflows/", ".gitlab-ci.yml", "Jenkinsfile", ".circleci/"}},
 	{ID: "acmm:prereq-pr-template", Source: "acmm", Level: 0, Category: "prerequisite", Name: "PR template",
@@ -51,19 +64,17 @@ var universalCriteria = []ACMMCriterion{
 	// broad project manifests would make the criterion match repos with no
 	// code-style configuration at all.
 	{ID: "acmm:prereq-code-style", Source: "acmm", Level: 0, Category: "prerequisite", Name: "Code style config",
-		Patterns: []string{".eslintrc", ".eslintrc.json", ".eslintrc.js", "eslint.config.js", "eslint.config.mjs", ".prettierrc", ".prettierrc.json", "prettier.config.js", "ruff.toml", ".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json", "biome.json", ".shellcheckrc", ".editorconfig", ".clang-format", "checkstyle.xml", "config/checkstyle/checkstyle.xml", ".rubocop.yml", ".rubocop.yaml", "rustfmt.toml", ".rustfmt.toml", "clippy.toml", ".clippy.toml", ".swiftlint.yml", ".stylelintrc", ".stylelintrc.json", ".stylelintrc.yaml", ".stylelintrc.yml"}},
+		Patterns: []string{".eslintrc", ".eslintrc.json", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.yaml", ".eslintrc.yml", "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts", "eslint.config.cts", ".prettierrc", ".prettierrc.json", ".prettierrc.yml", ".prettierrc.yaml", ".prettierrc.json5", ".prettierrc.js", ".prettierrc.cjs", ".prettierrc.mjs", ".prettierrc.ts", ".prettierrc.toml", "prettier.config.js", "prettier.config.cjs", "prettier.config.mjs", "prettier.config.ts", "ruff.toml", ".ruff.toml", ".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json", "biome.json", "biome.jsonc", ".shellcheckrc", ".editorconfig", ".clang-format", "checkstyle.xml", "config/checkstyle/checkstyle.xml", ".rubocop.yml", ".rubocop.yaml", "rustfmt.toml", ".rustfmt.toml", "clippy.toml", ".clippy.toml", ".swiftlint.yml", ".stylelintrc", ".stylelintrc.json", ".stylelintrc.yaml", ".stylelintrc.yml", ".stylelintrc.js", ".stylelintrc.cjs", ".stylelintrc.mjs", "stylelint.config.js", "stylelint.config.cjs", "stylelint.config.mjs"}},
 	{ID: "acmm:prereq-coverage-gate", Source: "acmm", Level: 0, Category: "prerequisite", Name: "Coverage gate",
-		Patterns: []string{"codecov.yml", ".codecov.yml", ".github/workflows/coverage-gate.yml", "coverage.yml", ".coverage-thresholds.json"}},
+		Patterns: []string{"codecov.yml", ".codecov.yml", ".github/codecov.yml", "dev/codecov.yml", ".github/workflows/coverage-gate.yml", ".github/workflows/coverage.yml", "coverage.yml", ".coverage-thresholds.json"}},
 
-	// ── L2 Advisory (8) ──
-	{ID: "acmm:claude-md", Source: "acmm", Level: 2, Category: "feedback-loop", Name: "CLAUDE.md instruction file",
-		Patterns: []string{"CLAUDE.md", ".claude/CLAUDE.md"}},
-	{ID: "acmm:copilot-instructions", Source: "acmm", Level: 2, Category: "feedback-loop", Name: "Copilot instructions",
-		Patterns: []string{".github/copilot-instructions.md"}},
-	{ID: "acmm:agents-md", Source: "acmm", Level: 2, Category: "feedback-loop", Name: "AGENTS.md",
-		Patterns: []string{"AGENTS.md"}},
-	{ID: "acmm:cursor-rules", Source: "acmm", Level: 2, Category: "feedback-loop", Name: "Cursor rules",
-		Patterns: []string{".cursorrules", ".cursor/rules"}},
+	// ── L2 Advisory (5) ──
+	// Any one agent instruction file satisfies the Instructed gate, so a repo
+	// that keeps its instructions in a single tool-agnostic AGENTS.md is not
+	// forced to add vendor-specific copies (matches the console scanner's
+	// acmm:agent-instructions OR-group).
+	{ID: "acmm:agent-instructions", Source: "acmm", Level: 2, Category: "feedback-loop", Name: "Agent instruction file",
+		Patterns: []string{"AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", ".github/copilot-instructions.md", ".cursorrules", ".cursor/rules"}},
 	{ID: "acmm:prompts-catalog", Source: "acmm", Level: 2, Category: "feedback-loop", Name: "Prompts catalog",
 		Patterns: []string{"prompts/", ".prompts/", "docs/prompts/", ".github/prompts/", ".github/agents/"}},
 	{ID: "acmm:editor-config", Source: "acmm", Level: 2, Category: "feedback-loop", Name: "EditorConfig",
@@ -73,7 +84,13 @@ var universalCriteria = []ACMMCriterion{
 	{ID: "acmm:correction-capture", Source: "acmm", Level: 2, Category: "learning", Name: "Correction capture",
 		Patterns: []string{".claude/memory/", ".memory/", "corrections.jsonl"}},
 
-	// ── L3 Quality-Gated (8) ──
+	// ── L3 Quality-Gated (8: 4 scored, 4 practice only) ──
+	// layered-safety, mechanical-enforcement, session-summary and
+	// structural-gates match only .claude/* paths, so a project that does
+	// not use Claude Code could never pass them, while an empty
+	// .claude/settings.json passed three. They stay listed as practices
+	// but are not scored (#20125), as the upstream console scanner has
+	// done since kubestellar/console#8700. L3 is then 3 of 4 scored.
 	{ID: "acmm:pr-acceptance-metric", Source: "acmm", Level: 3, Category: "feedback-loop", Name: "PR acceptance metric",
 		Patterns: []string{"scripts/build-accm-history.mjs", ".github/workflows/accm-history-update.yml", "scripts/pr-metrics.mjs", ".github/workflows/pr-metrics.yml", "docs/metrics.md"}},
 	{ID: "acmm:pr-review-rubric", Source: "acmm", Level: 3, Category: "feedback-loop", Name: "PR review rubric",
@@ -82,13 +99,17 @@ var universalCriteria = []ACMMCriterion{
 		Patterns: []string{"public/analytics.js", "web/public/analytics.js", "web/src/components/analytics/", "docs/quality.md", ".github/workflows/quality-report.yml", "docs/AI-QUALITY-ASSURANCE.md"}},
 	{ID: "acmm:ci-matrix", Source: "acmm", Level: 3, Category: "feedback-loop", Name: "CI test matrix",
 		Patterns: []string{".github/workflows/ci.yml", ".github/workflows/test.yml", ".github/workflows/build.yml"}},
-	{ID: "acmm:layered-safety", Source: "acmm", Level: 3, Category: "governance", Name: "Layered safety model",
+	{ID: "acmm:layered-safety", Source: "acmm", Level: 3, Unscored: true, Category: "governance", Name: "Layered safety model",
 		Patterns: []string{".claude/settings.json", ".claude/settings.local.json"}},
-	{ID: "acmm:mechanical-enforcement", Source: "acmm", Level: 3, Category: "governance", Name: "Mechanical enforcement",
+	{ID: "acmm:mechanical-enforcement", Source: "acmm", Level: 3, Unscored: true, Category: "governance", Name: "Mechanical enforcement",
 		Patterns: []string{".claude/settings.json"}},
-	{ID: "acmm:session-summary", Source: "acmm", Level: 3, Category: "learning", Name: "Session summary artifact",
-		Patterns: []string{".claude/session-summary.md", ".claude/checkpoint.md"}},
-	{ID: "acmm:structural-gates", Source: "acmm", Level: 3, Category: "traceability", Name: "Structural gates",
+	// .claude/sessions/ is the per-PR layout (one file per PR): a single
+	// shared session-summary.md that every PR appends to conflicts across
+	// every concurrent PR (hivecommons/hive#20678), so a repo that keeps
+	// per-PR notes passes too.
+	{ID: "acmm:session-summary", Source: "acmm", Level: 3, Unscored: true, Category: "learning", Name: "Session summary artifact",
+		Patterns: []string{".claude/session-summary.md", ".claude/checkpoint.md", ".claude/sessions/"}},
+	{ID: "acmm:structural-gates", Source: "acmm", Level: 3, Unscored: true, Category: "traceability", Name: "Structural gates",
 		Patterns: []string{".claude/settings.json"}},
 
 	// ── L4 Security-Aware (9) ──
@@ -107,9 +128,9 @@ var universalCriteria = []ACMMCriterion{
 	{ID: "acmm:security-ai-md", Source: "acmm", Level: 4, Category: "governance", Name: "AI security policy",
 		Patterns: []string{"docs/security/SECURITY-AI.md", "SECURITY-AI.md", "docs/SECURITY-AI.md"}},
 	{ID: "acmm:session-continuity", Source: "acmm", Level: 4, Category: "learning", Name: "Session continuity",
-		Patterns: []string{".claude/checkpoint.md", ".claude/session-summary.md"}},
+		Patterns: []string{".claude/checkpoint.md", ".claude/session-summary.md", ".claude/sessions/"}},
 	{ID: "acmm:cross-session-knowledge", Source: "acmm", Level: 4, Category: "learning", Name: "Cross-session knowledge",
-		Patterns: []string{"knowledge.jsonl", ".knowledge/", "docs/reflections/"}},
+		Patterns: []string{"docs/knowledge/", "src/docs/knowledge/", ".knowledge/", "docs/reflections/", "knowledge.jsonl"}},
 
 	// ── L5 Semi-Autonomous (5) ──
 	{ID: "acmm:github-actions-ai", Source: "acmm", Level: 5, Category: "feedback-loop", Name: "GitHub Actions AI integration",
@@ -123,7 +144,7 @@ var universalCriteria = []ACMMCriterion{
 	{ID: "acmm:reflection-log", Source: "acmm", Level: 5, Category: "feedback-loop", Name: "Reflection log",
 		Patterns: []string{".claude/reflections/", "memory/", ".memory/", "docs/reflections/", "REFLECTIONS.md"}},
 
-	// ── L6 Fully Autonomous (6 acmm) ──
+	// ── L6 Autonomous (6 acmm) ──
 	{ID: "acmm:auto-issue-gen", Source: "acmm", Level: 6, Category: "autonomy", Name: "Auto issue generation",
 		Patterns: []string{".github/workflows/auto-issues.yml", ".github/workflows/auto-issue.yml", ".github/workflows/issue-gen.yml", ".github/workflows/auto-generate-issues.yml", "scripts/generate-issues.mjs"}},
 	{ID: "acmm:multi-agent-orchestration", Source: "acmm", Level: 6, Category: "autonomy", Name: "Multi-agent orchestration",

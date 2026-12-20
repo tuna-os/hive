@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -32,7 +34,8 @@ var (
 	// ErrClaimHeld: an overlapping claim is actively held; the waiter
 	// consumes no capacity and simply does not acquire.
 	ErrClaimHeld = errors.New("an overlapping mutation claim is actively held")
-	// ErrNoCapacity: the repository's mutation-writer slots are all consumed.
+	// ErrNoCapacity: the writer scope's mutation-writer slots are all
+	// consumed (the repository by default; see WriterScope).
 	ErrNoCapacity = errors.New("no mutation-writer capacity is available")
 	// ErrStaleEpoch: the presented epoch is not the entry's current epoch, or
 	// the entry is not in a state that epoch may act in. Every stale-owner
@@ -44,6 +47,7 @@ var (
 
 // ledgerFileMode matches the outcome/proof/beads persistence idiom.
 const ledgerFileMode = 0o660
+const ledgerLockFileSuffix = ".lock"
 
 // ledgerFormatVersion is the persisted schema version.
 const ledgerFormatVersion = 1
@@ -51,6 +55,52 @@ const ledgerFormatVersion = 1
 // DefaultMaxWritersPerRepo is the accepted default capacity: one
 // mutation-writer slot per canonical repository.
 const DefaultMaxWritersPerRepo = 1
+
+// DefaultMaxWritersPerTarget is the default capacity of a TargetWriterScope
+// ledger: one mutation-writer slot per target (repo#number).
+const DefaultMaxWritersPerTarget = 1
+
+// WriterScope maps a claim to the capacity bucket its mutation-writer slot is
+// counted in. Claims whose scopes differ never compete for capacity (they
+// still conflict through Overlaps).
+type WriterScope func(Claim) string
+
+// RepoWriterScope counts every claim against its canonical repository: one
+// shared pool of slots per repo. It is the OpenLedger default.
+func RepoWriterScope(c Claim) string { return c.Repo }
+
+// TargetWriterScope counts a claim against the issue or pull request it
+// mutates ("owner/repo#N"), so a label write on one item never waits behind a
+// review, merge or comment on another (hivecommons/hive#14645). It
+// understands both the plain work key ("owner/repo#N") and the boundary's
+// "owner/repo#<kind>/<target>" subject; a claim with no numeric target
+// (branch pushes, issue/PR creation, repo claims, "!" keys) falls back to the
+// repository scope.
+func TargetWriterScope(c Claim) string {
+	if c.Type != ClaimTypeTask || len(c.Subject) <= len(c.Repo)+1 || c.Subject[len(c.Repo)] != '#' {
+		return c.Repo
+	}
+	rest := c.Subject[len(c.Repo)+1:]
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest = rest[i+1:]
+	}
+	if !isDecimal(rest) {
+		return c.Repo
+	}
+	return c.Repo + "#" + rest
+}
+
+func isDecimal(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
 
 // Entry is one durable claim record: the canonical claim, its holder, its
 // monotonic epoch (per key, never reused — it survives Released and Waiting
@@ -82,6 +132,7 @@ type persistedLedger struct {
 type Ledger struct {
 	path       string
 	maxWriters int
+	scope      WriterScope
 	mu         sync.Mutex
 	entries    map[string]*Entry
 }
@@ -101,51 +152,112 @@ func OpenLedger(path string, maxWritersPerRepo int) (*Ledger, error) {
 	if maxWritersPerRepo <= 0 {
 		maxWritersPerRepo = DefaultMaxWritersPerRepo
 	}
-	l := &Ledger{path: path, maxWriters: maxWritersPerRepo, entries: make(map[string]*Entry)}
-	data, err := os.ReadFile(path)
+	return OpenLedgerScoped(path, maxWritersPerRepo, RepoWriterScope)
+}
+
+// OpenLedgerScoped is OpenLedger with an explicit writer scope: maxWriters
+// slots are available per scope bucket rather than per repository. A nil
+// scope selects RepoWriterScope; maxWriters <= 0 selects
+// DefaultMaxWritersPerTarget for TargetWriterScope-style scoping and
+// DefaultMaxWritersPerRepo otherwise (both are 1).
+func OpenLedgerScoped(path string, maxWriters int, scope WriterScope) (*Ledger, error) {
+	if scope == nil {
+		scope = RepoWriterScope
+	}
+	if maxWriters <= 0 {
+		maxWriters = DefaultMaxWritersPerTarget
+	}
+	l := &Ledger{path: path, maxWriters: maxWriters, scope: scope, entries: make(map[string]*Entry)}
+	if err := l.reloadLocked(); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+func (l *Ledger) reloadLocked() error {
+	data, err := os.ReadFile(l.path)
 	if errors.Is(err, os.ErrNotExist) {
-		return l, nil
+		l.entries = make(map[string]*Entry)
+		return nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("reading mutation claim ledger %s: %w", path, err)
+		return fmt.Errorf("reading mutation claim ledger %s: %w", l.path, err)
 	}
 	var persisted persistedLedger
 	if err := json.Unmarshal(data, &persisted); err != nil {
-		return nil, fmt.Errorf("mutation claim ledger %s is unparseable and is left untouched for inspection: %w", path, err)
+		return fmt.Errorf("mutation claim ledger %s is unparseable and is left untouched for inspection: %w", l.path, err)
 	}
+	entries := make(map[string]*Entry, len(persisted.Entries))
 	for i := range persisted.Entries {
 		e := persisted.Entries[i]
 		if err := e.Claim.Validate(); err != nil {
-			return nil, fmt.Errorf("mutation claim ledger %s holds an invalid claim: %w", path, err)
+			return fmt.Errorf("mutation claim ledger %s holds an invalid claim: %w", l.path, err)
 		}
 		key := e.Claim.Key()
-		if _, dup := l.entries[key]; dup {
-			return nil, fmt.Errorf("mutation claim ledger %s holds conflicting entries for %s", path, key)
+		if _, dup := entries[key]; dup {
+			return fmt.Errorf("mutation claim ledger %s holds conflicting entries for %s", l.path, key)
 		}
 		cp := e
-		l.entries[key] = &cp
+		entries[key] = &cp
 	}
-	return l, nil
+	l.entries = entries
+	return nil
+}
+
+func (l *Ledger) lockAndRefreshLocked() (func(), error) {
+	lockPath := l.path + ledgerLockFileSuffix
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o770); err != nil {
+		return nil, fmt.Errorf("creating mutation claim ledger lock directory: %w", err)
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, ledgerFileMode)
+	if err != nil {
+		return nil, fmt.Errorf("opening mutation claim ledger lock %s: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("locking mutation claim ledger %s: %w", lockPath, err)
+	}
+	if err := l.reloadLocked(); err != nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 // reconcileExpiredLocked fences an ActiveMutation entry whose window has
 // passed: it moves to Waiting at its OWN epoch (retained for history), so the
 // old owner is fenced and the slot is freed, but ownership is never silently
 // released. Callers hold l.mu.
-func (l *Ledger) reconcileExpiredLocked(now time.Time) {
+func (l *Ledger) reconcileExpiredLocked(now time.Time) bool {
+	changed := false
 	for _, e := range l.entries {
 		if e.State == StateActiveMutation && now.After(e.ExpiresAt) {
 			e.State = StateWaiting
+			changed = true
 		}
 	}
+	return changed
 }
 
-// activeWritersLocked counts consumed mutation-writer slots in a repo:
-// ONLY ActiveMutation consumes; Waiting and Released are structural zeros.
-func (l *Ledger) activeWritersLocked(repo string) int {
+func (l *Ledger) writerScope(c Claim) string {
+	if l.scope == nil {
+		return c.Repo
+	}
+	return l.scope(c)
+}
+
+// activeWritersLocked counts consumed mutation-writer slots in one writer
+// scope (the repo under RepoWriterScope, repo#number under
+// TargetWriterScope): ONLY ActiveMutation consumes; Waiting and Released are
+// structural zeros.
+func (l *Ledger) activeWritersLocked(scope string) int {
 	n := 0
 	for _, e := range l.entries {
-		if e.State == StateActiveMutation && e.Claim.Repo == repo {
+		if e.State == StateActiveMutation && l.writerScope(e.Claim) == scope {
 			n++
 		}
 	}
@@ -159,9 +271,10 @@ func (l *Ledger) activeWritersLocked(repo string) int {
 //  2. Any actively held overlapping claim refuses acquisition (ErrClaimHeld):
 //     exactly one owner per overlap set. The refused acquirer consumes no
 //     capacity — it simply does not acquire.
-//  3. A repo with all writer slots consumed refuses (ErrNoCapacity), unless
-//     the acquisition is the reacquisition of this exact key (its own prior
-//     hold is the one being replaced).
+//  3. A writer scope (the repo by default, repo#number under
+//     TargetWriterScope) with all writer slots consumed refuses
+//     (ErrNoCapacity), unless the acquisition is the reacquisition of this
+//     exact key (its own prior hold is the one being replaced).
 //  4. Otherwise the entry moves to ActiveMutation at epoch prev+1, persisted
 //     before the grant is returned (durable-before-authoritative).
 func (l *Ledger) Acquire(c Claim, holder string, ttl time.Duration, now time.Time) (Entry, error) {
@@ -174,7 +287,16 @@ func (l *Ledger) Acquire(c Claim, holder string, ttl time.Duration, now time.Tim
 	key := c.Key()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.reconcileExpiredLocked(now)
+	unlock, err := l.lockAndRefreshLocked()
+	if err != nil {
+		return Entry{}, err
+	}
+	defer unlock()
+	if l.reconcileExpiredLocked(now) {
+		if err := l.persistLocked(); err != nil {
+			return Entry{}, err
+		}
+	}
 
 	for otherKey, e := range l.entries {
 		if e.State != StateActiveMutation {
@@ -188,8 +310,11 @@ func (l *Ledger) Acquire(c Claim, holder string, ttl time.Duration, now time.Tim
 				key, otherKey, e.Holder, e.Epoch, ErrClaimHeld)
 		}
 	}
-	if l.activeWritersLocked(c.Repo) >= l.maxWriters {
-		return Entry{}, fmt.Errorf("repo %s writers exhausted (max %d): %w", c.Repo, l.maxWriters, ErrNoCapacity)
+	if scope := l.writerScope(c); l.activeWritersLocked(scope) >= l.maxWriters {
+		if scope == c.Repo {
+			return Entry{}, fmt.Errorf("repo %s writers exhausted (max %d): %w", c.Repo, l.maxWriters, ErrNoCapacity)
+		}
+		return Entry{}, fmt.Errorf("target %s writers exhausted (max %d): %w", scope, l.maxWriters, ErrNoCapacity)
 	}
 
 	var prevEpoch uint64
@@ -221,7 +346,16 @@ func (l *Ledger) Acquire(c Claim, holder string, ttl time.Duration, now time.Tim
 func (l *Ledger) transition(key string, expectedEpoch uint64, from map[string]bool, to string, now time.Time) (Entry, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.reconcileExpiredLocked(now)
+	unlock, err := l.lockAndRefreshLocked()
+	if err != nil {
+		return Entry{}, err
+	}
+	defer unlock()
+	if l.reconcileExpiredLocked(now) {
+		if err := l.persistLocked(); err != nil {
+			return Entry{}, err
+		}
+	}
 	e, ok := l.entries[key]
 	if !ok || e.Epoch != expectedEpoch || !from[e.State] {
 		return Entry{}, fmt.Errorf("%s: expected epoch %d in %v: %w", key, expectedEpoch, keysOf(from), ErrStaleEpoch)
@@ -258,7 +392,16 @@ func (l *Ledger) Release(key string, expectedEpoch uint64, now time.Time) (Entry
 func (l *Ledger) ValidateEpoch(key string, epoch uint64, now time.Time) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.reconcileExpiredLocked(now)
+	unlock, err := l.lockAndRefreshLocked()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if l.reconcileExpiredLocked(now) {
+		if err := l.persistLocked(); err != nil {
+			return err
+		}
+	}
 	e, ok := l.entries[key]
 	if !ok {
 		return fmt.Errorf("%s has no claim entry: %w", key, ErrStaleEpoch)
@@ -276,6 +419,10 @@ func (l *Ledger) ValidateEpoch(key string, epoch uint64, now time.Time) error {
 func (l *Ledger) Get(key string) (Entry, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	unlock, err := l.lockAndRefreshLocked()
+	if err == nil {
+		defer unlock()
+	}
 	e, ok := l.entries[key]
 	if !ok {
 		return Entry{}, false
@@ -293,53 +440,42 @@ func (l *Ledger) persistLocked() error {
 	if err != nil {
 		return fmt.Errorf("marshaling mutation claim ledger: %w", err)
 	}
-	// A UNIQUE temp name per writer (the beads #4742 pattern): a fixed
-	// path+".tmp" lets a second writer on the same path clobber an in-flight
-	// persist, so one rename wins the race and the loser's entries silently
-	// vanish. The ledger mutex serializes writers within one process; the
-	// unique name keeps a non-cooperating process from corrupting a commit.
-	dir := filepath.Dir(l.path)
-	tmp, err := os.CreateTemp(dir, filepath.Base(l.path)+".*.tmp")
+	if err := os.MkdirAll(filepath.Dir(l.path), 0o770); err != nil {
+		return fmt.Errorf("creating mutation claim ledger directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(l.path), filepath.Base(l.path)+".*.tmp")
 	if err != nil {
-		return fmt.Errorf("creating tmp mutation claim ledger: %w", err)
+		return fmt.Errorf("writing tmp mutation claim ledger: %w", err)
 	}
 	tmpPath := tmp.Name()
-	keep := false
+	cleanup := true
 	defer func() {
-		_ = tmp.Close()
-		if !keep {
+		if cleanup {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	// CreateTemp makes 0600; widen to the outcome/proof/beads persistence
-	// idiom the fixed-name os.WriteFile used to apply.
-	if err := tmp.Chmod(ledgerFileMode); err != nil {
-		return fmt.Errorf("protecting tmp mutation claim ledger: %w", err)
-	}
 	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
 		return fmt.Errorf("writing tmp mutation claim ledger: %w", err)
 	}
-	// fsync before rename: Acquire's contract is that an epoch is never
-	// handed out that a restart could forget, and that requires the bytes —
-	// not just the directory entry — to be durable before persistLocked
-	// returns and the caller acts on the new epoch.
+	if err := tmp.Chmod(ledgerFileMode); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod tmp mutation claim ledger: %w", err)
+	}
 	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return fmt.Errorf("syncing tmp mutation claim ledger: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("closing tmp mutation claim ledger: %w", err)
 	}
 	if err := os.Rename(tmpPath, l.path); err != nil {
-		return fmt.Errorf("committing mutation claim ledger: %w", err)
+		return fmt.Errorf("renaming tmp mutation claim ledger: %w", err)
 	}
-	keep = true
-	directory, err := os.Open(dir)
-	if err != nil {
-		return fmt.Errorf("opening mutation claim ledger directory: %w", err)
-	}
-	defer func() { _ = directory.Close() }()
-	if err := directory.Sync(); err != nil {
-		return fmt.Errorf("syncing mutation claim ledger directory: %w", err)
+	cleanup = false
+	if dir, err := os.Open(filepath.Dir(l.path)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
 	}
 	return nil
 }

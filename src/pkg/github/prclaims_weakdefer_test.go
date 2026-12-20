@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -79,12 +80,11 @@ func TestScannerNotReofferedIssueUnderOpenRefsPR(t *testing.T) {
 
 	result := scannerActionable("dakota")
 	suppressed := FilterClaimedIssues(result, ledger, nil, testLogger())
-	if suppressed != 1 {
-		t.Fatalf("suppressed = %d, want 1 — issue #362 must not be re-offered while "+
-			"an open PR references it (the scanner cannot see that PR)", suppressed)
+	if suppressed != 0 {
+		t.Fatalf("suppressed = %d, want 0 — open PR references are surfaced, not hidden", suppressed)
 	}
-	if len(result.Issues.Items) != 0 {
-		t.Fatalf("issue #362 still actionable: %+v", result.Issues.Items)
+	if len(result.Issues.Items) != 1 || !issueHasLabel(result.Issues.Items[0].Labels, CoveredByPRLabel) {
+		t.Fatalf("issue #362 not actionable with covered label: %+v", result.Issues.Items)
 	}
 }
 
@@ -176,8 +176,12 @@ func TestWeakClaimWindowRestartsForADifferentPR(t *testing.T) {
 		t.Fatalf("a different PR must start a new window, got anchor %v (old was %v)",
 			got.FirstObservedAt, old)
 	}
-	if suppressed := FilterClaimedIssues(scannerActionable("projectbluefin/dakota"), ledger, nil, testLogger()); suppressed != 1 {
-		t.Fatalf("suppressed = %d, want 1 — the new PR's window has not elapsed", suppressed)
+	result := scannerActionable("projectbluefin/dakota")
+	if suppressed := FilterClaimedIssues(result, ledger, nil, testLogger()); suppressed != 0 {
+		t.Fatalf("suppressed = %d, want 0 — new open PR stays actionable with context", suppressed)
+	}
+	if !issueHasLabel(result.Issues.Items[0].Labels, CoveredByPRLabel) {
+		t.Fatalf("new open PR claim did not add covered label: %+v", result.Issues.Items[0])
 	}
 }
 
@@ -193,9 +197,10 @@ func TestWeakClaimRedStaleReleasesBeforeWindow(t *testing.T) {
 		ObservedAt: now, FirstObservedAt: now,
 	}}, true)
 
-	// Control: healthy PR, well inside the window, so the issue is deferred.
-	if suppressed := FilterClaimedIssues(scannerActionable("projectbluefin/dakota"), ledger, nil, testLogger()); suppressed != 1 {
-		t.Fatalf("healthy weak claim suppressed %d, want 1", suppressed)
+	// Control: healthy PR, well inside the window, so the issue is annotated and kept.
+	control := scannerActionable("projectbluefin/dakota")
+	if suppressed := FilterClaimedIssues(control, ledger, nil, testLogger()); suppressed != 0 {
+		t.Fatalf("healthy weak claim suppressed %d, want 0", suppressed)
 	}
 
 	redStale := func(prRepo string, prNumber int) bool {
@@ -251,9 +256,10 @@ func TestLoadClaimLedgerAnchorsPreUpgradeClaims(t *testing.T) {
 	if !got.FirstObservedAt.Equal(got.ObservedAt) {
 		t.Fatalf("anchor = %v, want it normalized to ObservedAt %v", got.FirstObservedAt, got.ObservedAt)
 	}
-	// And it behaves: an hour old is well inside the window, so it defers.
-	if suppressed := FilterClaimedIssues(scannerActionable("projectbluefin/dakota"), ledger, nil, testLogger()); suppressed != 1 {
-		t.Fatalf("suppressed = %d, want 1 — a freshly-normalized claim defers", suppressed)
+	// And it behaves: an hour old is well inside the old window, but #8876 keeps it visible.
+	result := scannerActionable("projectbluefin/dakota")
+	if suppressed := FilterClaimedIssues(result, ledger, nil, testLogger()); suppressed != 0 {
+		t.Fatalf("suppressed = %d, want 0 — a freshly-normalized claim is pending, not hidden", suppressed)
 	}
 }
 
@@ -261,6 +267,47 @@ func TestLoadClaimLedgerAnchorsPreUpgradeClaims(t *testing.T) {
 // for as long as it stands. The window applies only to the weak tiers; a PR
 // that says it closes the issue must not start handing the issue back after
 // three days just because the reviewer is slow.
+
+func TestStrongClaimAddsDashboardDetailForSuppressedIssue(t *testing.T) {
+	ledger := NewClaimLedger(filepath.Join(t.TempDir(), "ledger.json"), testLogger())
+	ledger.Reconcile([]IssueClaim{{
+		Repo: "projectbluefin/dakota", Issue: 362,
+		PRNumber: 1411, PRRepo: "projectbluefin/dakota", PRURL: "https://example.test/pull/1411",
+		PRAuthor: "kubestellar-hive[bot]", ObservedAt: time.Now(), FirstObservedAt: time.Now().Add(-time.Hour),
+	}}, true)
+	result := scannerActionable("projectbluefin/dakota")
+	if suppressed := FilterClaimedIssues(result, ledger, nil, testLogger()); suppressed != 1 {
+		t.Fatalf("suppressed = %d, want 1", suppressed)
+	}
+	if len(result.Issues.Items) != 0 {
+		t.Fatalf("kept issues = %+v, want none", result.Issues.Items)
+	}
+	details := result.WorkDetailsByRepo["projectbluefin/dakota"].Issues
+	if len(details) != 1 {
+		t.Fatalf("suppressed details = %+v, want one", details)
+	}
+	if details[0].Number != 362 || details[0].Bucket != "claimed_by_pr" || !strings.Contains(details[0].Reason, "PR #1411") {
+		t.Fatalf("suppressed detail = %+v, want issue 362 claimed_by_pr with PR reason", details[0])
+	}
+}
+
+func TestExternalClaimAddsDashboardDetailForSuppressedIssue(t *testing.T) {
+	ledger := NewClaimLedger(filepath.Join(t.TempDir(), "ledger.json"), testLogger())
+	ledger.Reconcile([]IssueClaim{{
+		Repo: "projectbluefin/dakota", Issue: 362,
+		PRNumber: 1402, PRRepo: "projectbluefin/dakota", PRURL: "https://example.test/pull/1402",
+		PRAuthor: "human", ExternalAuthor: true, ObservedAt: time.Now(), FirstObservedAt: time.Now().Add(-time.Hour),
+	}}, true)
+	result := scannerActionable("projectbluefin/dakota")
+	if suppressed := FilterClaimedIssues(result, ledger, nil, testLogger()); suppressed != 1 {
+		t.Fatalf("suppressed = %d, want 1", suppressed)
+	}
+	details := result.WorkDetailsByRepo["projectbluefin/dakota"].Issues
+	if len(details) != 1 || details[0].Bucket != "claimed_by_pr" || !strings.Contains(details[0].Reason, "external PR #1402") {
+		t.Fatalf("external claim details = %+v, want claimed_by_pr bucket naming external PR", details)
+	}
+}
+
 func TestStrongClaimUnaffectedByWindow(t *testing.T) {
 	ledger := NewClaimLedger(filepath.Join(t.TempDir(), "ledger.json"), testLogger())
 	old := time.Now().Add(-30 * 24 * time.Hour)
@@ -274,4 +321,45 @@ func TestStrongClaimUnaffectedByWindow(t *testing.T) {
 	if suppressed := FilterClaimedIssues(scannerActionable("projectbluefin/dakota"), ledger, nil, testLogger()); suppressed != 1 {
 		t.Fatalf("suppressed = %d, want 1 — a closing claim never expires into a re-offer", suppressed)
 	}
+}
+
+// TestOpenReferenceOnlyClaimStillUsesWeakTimer pins the #7061 asymmetry: only
+// merged weak claims bypass the timer. An open reference-only PR still defers
+// inside the window and releases after it, unchanged from #4929.
+func TestOpenReferenceOnlyClaimStillUsesWeakTimer(t *testing.T) {
+	now := time.Now()
+	base := IssueClaim{
+		Repo: "projectbluefin/dakota", Issue: 362,
+		PRNumber: 1402, PRRepo: "projectbluefin/dakota",
+		PRAuthor: "kubestellar-hive[bot]", Reference: true,
+		ObservedAt: now,
+	}
+
+	t.Run("inside window defers", func(t *testing.T) {
+		ledger := NewClaimLedger(filepath.Join(t.TempDir(), "ledger.json"), testLogger())
+		claim := base
+		claim.FirstObservedAt = now.Add(-time.Hour)
+		ledger.Reconcile([]IssueClaim{claim}, true)
+		result := scannerActionable("projectbluefin/dakota")
+		if suppressed := FilterClaimedIssues(result, ledger, nil, testLogger()); suppressed != 0 {
+			t.Fatalf("suppressed = %d, want 0 for open reference-only claim inside window", suppressed)
+		}
+		if result.Issues.Items[0].ClaimContext == nil {
+			t.Fatal("open reference-only claim missing context")
+		}
+	})
+
+	t.Run("past window releases without merged context", func(t *testing.T) {
+		ledger := NewClaimLedger(filepath.Join(t.TempDir(), "ledger.json"), testLogger())
+		claim := base
+		claim.FirstObservedAt = now.Add(-weakClaimDeferWindow - time.Hour)
+		ledger.Reconcile([]IssueClaim{claim}, true)
+		result := scannerActionable("projectbluefin/dakota")
+		if suppressed := FilterClaimedIssues(result, ledger, nil, testLogger()); suppressed != 0 {
+			t.Fatalf("suppressed = %d, want 0 for open reference-only claim past window", suppressed)
+		}
+		if result.Issues.Items[0].ClaimContext == nil {
+			t.Fatal("open weak claim should carry linked PR context")
+		}
+	})
 }

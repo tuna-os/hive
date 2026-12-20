@@ -269,11 +269,11 @@ func TestForgeIdentityIsAtomic(t *testing.T) {
 
 	// Fully configured clusters resolve a COMPLETE identity — id AND slug.
 	got, missing := s.forgeIdentityForTarget(publicCluster, public)
-	if len(missing) != 0 || got.AppID != publicClusterApp || got.AppSlug != "kubestellar-hive" {
+	if len(missing) != 0 || got.AppID != publicClusterApp || got.AppSlug != "hivecommons-hive" {
 		t.Errorf("github.com cluster: identity = %+v missing = %v, want the configured app id and slug", got, missing)
 	}
 	got, missing = s.forgeIdentityForTarget(gheCluster, ghe)
-	if len(missing) != 0 || got.AppID != gheClusterApp || got.AppSlug != "kubestellar-hive-ghe" {
+	if len(missing) != 0 || got.AppID != gheClusterApp || got.AppSlug != "hivecommons-hive-ghe" {
 		t.Errorf("GHE cluster: identity = %+v missing = %v, want the configured GHE app id and slug", got, missing)
 	}
 
@@ -459,7 +459,7 @@ func TestSwitchForgeSwapsTheWholeIdentity(t *testing.T) {
 	if got.AppID != gheAppID {
 		t.Errorf("queued app_id = %d, want the cluster's GHE app %d", got.AppID, gheAppID)
 	}
-	if got.AppSlug != "kubestellar-hive-ghe" {
+	if got.AppSlug != "hivecommons-hive-ghe" {
 		t.Errorf("queued app_slug = %q, want the GHE slug — an empty slug is what 404s the install link", got.AppSlug)
 	}
 	if got.InstallationID != 0 {
@@ -543,6 +543,7 @@ func TestParseForgeTargetWithKind(t *testing.T) {
 		{"gitlab saas", "gitlab", "gitlab.com", ForgeGitLab, "gitlab.com", "https://gitlab.com", "", false},
 		{"gitlab self-managed from URL", "gitlab", "https://gitlab.example.com/group", ForgeGitLab, "gitlab.example.com", "https://gitlab.example.com", "", false},
 		{"gitea", "gitea", "codeberg.org", ForgeGitea, "codeberg.org", "https://codeberg.org", "", false},
+		{"forgejo", "forgejo", "codeberg.org", ForgeForgejo, "codeberg.org", "https://codeberg.org", "", false},
 		{"gitlab requires a host", "gitlab", "", "", "", "", "", true},
 		{"gitlab rejects a non-host", "gitlab", "not a host", "", "", "", "", true},
 		{"empty kind → public github", "", "github.com", ForgeGitHub, "github.com", "", "", false},

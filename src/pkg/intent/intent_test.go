@@ -266,3 +266,79 @@ func TestEvidence(t *testing.T) {
 		t.Fatalf("same issue number in another repo should not match approved plan: %+v", otherRepoSameNumber)
 	}
 }
+
+func TestHumanMergePathMatches(t *testing.T) {
+	files := []ChangedFile{
+		{Filename: ".claude/settings.json"},
+		{Filename: ".claude/hooks/pre/run.sh"},
+		{Filename: "src/main.go"},
+	}
+	tests := []struct {
+		name     string
+		patterns []string
+		want     []string
+	}{
+		{"exact path", []string{".claude/settings.json"}, []string{".claude/settings.json"}},
+		{"double-star glob", []string{".claude/hooks/**"}, []string{".claude/hooks/pre/run.sh"}},
+		{"no match", []string{"docs/**"}, nil},
+		{"empty patterns", nil, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := HumanMergePathMatches(files, tc.patterns)
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") || (tc.want == nil) != (got == nil) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The files API lists a rename under its new path and names the old one in
+// PreviousFilename, so a path-pattern gate that reads only Filename misses a
+// protected file renamed away (GHSA-g7f3-mc7r-ffvm).
+func TestHumanMergePathMatchesRenamedAwayFile(t *testing.T) {
+	files := []ChangedFile{
+		{Filename: "docs/settings.md", PreviousFilename: ".claude/settings.json", Status: "renamed"},
+		{Filename: "docs/other.md", PreviousFilename: "docs/old.md", Status: "renamed"},
+	}
+	if got := HumanMergePathMatches(files, []string{".claude/settings.json"}); len(got) != 1 {
+		t.Fatalf("a file renamed away from a listed path did not match: %v", got)
+	}
+	if got := HumanMergePathMatches(files, []string{".claude/**"}); len(got) != 1 {
+		t.Fatalf("a file renamed away from a listed glob did not match: %v", got)
+	}
+	if got := HumanMergePathMatches(files, []string{"docs/**"}); len(got) != 2 {
+		t.Fatalf("renaming into a listed path must still match: %v", got)
+	}
+	if got := HumanMergePathMatches(files, []string{"unrelated/**"}); got != nil {
+		t.Fatalf("unrelated rename matched: %v", got)
+	}
+}
+
+func TestPathMatchesAnyDoubleStarGlobs(t *testing.T) {
+	tests := []struct {
+		pattern string
+		path    string
+		want    bool
+	}{
+		{"**/*luks*", "files/usr/bin/tunaos-luks-tpm2-enroll", true},
+		{"**/*luks*", "files/usr/share/ublue-os/just/60-tunaos-luks.just", true},
+		{"**/*luks*", "luks.conf", true},
+		{"**/*luks*", "docs/LUKS-TPM.md", false},
+		{"**/*luks*", "luks-dir/README.md", false},
+		{"files/**/*luks*", "files/usr/bin/tunaos-luks-tpm2-enroll", true},
+		{"files/**/*luks*", "other/usr/bin/tunaos-luks-tpm2-enroll", false},
+		{"files/**/*luks*", "files/usr/bin/enroll", false},
+		{"**/*.go", "src/pkg/intent/intent.go", true},
+		{"**/*.go", "main.go", true},
+		{"**/*.go", "src/pkg/intent/intent.md", false},
+		{"**/secrets/**", "config/secrets/token", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.pattern+" "+tc.path, func(t *testing.T) {
+			if got := PathMatchesAny(tc.path, []string{tc.pattern}); got != tc.want {
+				t.Fatalf("PathMatchesAny(%q, %q) = %v, want %v", tc.path, tc.pattern, got, tc.want)
+			}
+		})
+	}
+}

@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -117,12 +118,19 @@ func TestHandleHealth_Body(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.handleHealth(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
 
-	var payload map[string]string
+	var payload map[string]any
 	if err := json.NewDecoder(rec.Body).Decode(&payload); err != nil {
 		t.Fatalf("decode error: %v", err)
 	}
 	if payload["status"] != "ok" {
 		t.Errorf(`expected {"status":"ok"}, got %v`, payload)
+	}
+	rt, ok := payload["runtime"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected runtime object in health body, got %v", payload["runtime"])
+	}
+	if g, _ := rt["goroutines"].(float64); g < 1 {
+		t.Errorf("runtime.goroutines = %v, want >= 1", rt["goroutines"])
 	}
 }
 
@@ -311,9 +319,10 @@ func TestHandleSSE_Headers(t *testing.T) {
 	defer resp.Body.Close()
 
 	checks := map[string]string{
-		"Content-Type":  "text/event-stream",
-		"Cache-Control": "no-cache",
-		"Connection":    "keep-alive",
+		"Content-Type":      "text/event-stream",
+		"Cache-Control":     "no-cache",
+		"Connection":        "keep-alive",
+		"X-Accel-Buffering": "no",
 	}
 	for header, want := range checks {
 		if got := resp.Header.Get(header); got != want {
@@ -708,7 +717,12 @@ func freePort(t *testing.T) int {
 
 func TestStart_ServesEndpoints(t *testing.T) {
 	const (
-		startReadinessTimeout = 15 * time.Second
+		// Pure headroom, not an expectation: the poll loop exits the moment
+		// /api/health answers (<1s in isolation). Start() now binds before the
+		// ~1.3MB embedded SPA gzip cache is built so a saturated shuffle runner
+		// cannot starve readiness behind BestCompression work (#5775, #8542).
+		// A healthy run never pays this ceiling.
+		startReadinessTimeout = 60 * time.Second
 		startReadinessPoll    = 25 * time.Millisecond
 	)
 
@@ -723,7 +737,12 @@ func TestStart_ServesEndpoints(t *testing.T) {
 	}()
 
 	addr := fmt.Sprintf("http://127.0.0.1:%d", port)
-	client := &http.Client{Timeout: time.Second}
+	client := &http.Client{
+		Timeout: time.Second,
+		Transport: &http.Transport{
+			DisableCompression: true,
+		},
+	}
 	var resp *http.Response
 	deadline := time.Now().Add(startReadinessTimeout)
 	for time.Now().Before(deadline) {
@@ -886,5 +905,25 @@ func TestNoAuth_AllEndpointsAccessible(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("expected 200 when auth is not configured, got %d", resp.StatusCode)
+	}
+}
+
+func TestBroadcast_SlowClientDropsWarnOncePerInterval(t *testing.T) {
+	var buf bytes.Buffer
+	s := newTestServer()
+	s.logger = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	full := make(chan []byte, 1)
+	full <- []byte("old-data")
+	s.sseMu.Lock()
+	s.sseClients[full] = struct{}{}
+	s.sseMu.Unlock()
+
+	for i := 0; i < 20; i++ {
+		s.broadcastFrame("data: {}\n\n")
+	}
+
+	if got := strings.Count(buf.String(), "level=WARN"); got != 1 {
+		t.Errorf("WARN lines: want 1, got %d\n%s", got, buf.String())
 	}
 }

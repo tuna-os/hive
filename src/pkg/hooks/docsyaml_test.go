@@ -57,6 +57,29 @@ func TestDocExamplesValidate(t *testing.T) {
     on: review_rejected
     action: notify
     when: attr(t.attrs, "pr") != ""`,
+		`hooks:
+  - name: plan-stage-owner
+    on: stage_completed
+    action: kick
+    when: t.stage_to == "plan"
+    params:
+      agent: architect`,
+		`hooks:
+  - name: pr-needs-author
+    on: pr_stage_changed
+    action: notify
+    when: attr(t.attrs, "to_stage") == "needs-author" && attr(t.attrs, "from_stage") != "needs-author"
+    params:
+      priority: default
+      title: PR sent back for author fixes`,
+		`hooks:
+  - name: pr-merged-clanker
+    on: pr_merged
+    action: notify
+    when: t.repo == "hivecommons/hive" && attr(t.attrs, "author_kind") == "clanker"
+    params:
+      priority: low
+      title: Clanker PR merged`,
 	}
 	for i, ex := range examples {
 		var cfg config.Config
@@ -66,6 +89,7 @@ func TestDocExamplesValidate(t *testing.T) {
 		if len(cfg.Hooks) == 0 {
 			t.Fatalf("example %d: parsed no hooks (yaml tag mismatch?)", i)
 		}
+		cfg.Agents = map[string]config.AgentConfig{"architect": {}}
 		if _, err := CompileFromConfig(&cfg); err != nil {
 			t.Errorf("example %d (%s): docs example does not validate: %v", i, cfg.Hooks[0].Name, err)
 		}

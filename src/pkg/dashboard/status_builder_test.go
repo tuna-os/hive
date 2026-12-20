@@ -1,17 +1,20 @@
 package dashboard
 
 import (
+	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/pkg/agent"
-	"github.com/hivecommons/hive/pkg/beads"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/cruxtest"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/governor"
+	"github.com/hivecommons/hive/pkg/stagelabels"
 	"github.com/hivecommons/hive/pkg/tokens"
 )
 
@@ -49,10 +52,12 @@ func TestOperabilityAgentsHiddenFromDashboardBelowL5(t *testing.T) {
 	level := 3
 	cfg := &config.Config{
 		ACMMLevel: &level,
-		Agents: map[string]config.AgentConfig{
-			"scanner":    {Backend: "copilot", Enabled: true},
-			"telemetry":  {Backend: "copilot", Enabled: true},
-			"operations": {Backend: "copilot", Enabled: true},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner":    {Backend: "copilot", Enabled: true},
+				"telemetry":  {Backend: "copilot", Enabled: true},
+				"operations": {Backend: "copilot", Enabled: true},
+			},
 		},
 		Governor: config.GovernorConfig{Modes: map[string]config.ModeConfig{
 			"idle": {
@@ -64,7 +69,7 @@ func TestOperabilityAgentsHiddenFromDashboardBelowL5(t *testing.T) {
 			},
 		}},
 	}
-	statuses := map[string]*agent.AgentProcess{
+	statuses := map[string]*crux.Process{
 		"scanner":    {Name: "scanner", Config: cfg.Agents["scanner"]},
 		"telemetry":  {Name: "telemetry", Config: cfg.Agents["telemetry"]},
 		"operations": {Name: "operations", Config: cfg.Agents["operations"]},
@@ -76,7 +81,7 @@ func TestOperabilityAgentsHiddenFromDashboardBelowL5(t *testing.T) {
 	if got := agentNamesFromFrontend(buildAgents(statuses, cfg, governor.State{Mode: governor.ModeIdle})); containsAny(got, "telemetry", "operations") {
 		t.Fatalf("frontend agents below L5 = %v, want no telemetry/operations", got)
 	}
-	if got := agentNamesFromCadence(buildCadenceMatrix(cfg, statuses)); containsAny(got, "telemetry", "operations") {
+	if got := agentNamesFromCadence(buildCadenceMatrix(cfg, statuses, "surge")); containsAny(got, "telemetry", "operations") {
 		t.Fatalf("cadence matrix below L5 = %v, want no telemetry/operations", got)
 	}
 }
@@ -116,77 +121,6 @@ func containsAny(names []string, needles ...string) bool {
 		}
 	}
 	return false
-}
-
-func TestComputeNextKick(t *testing.T) {
-	// off cadence
-	result := computeNextKick(nil, "off")
-	if result != "" {
-		t.Errorf("expected empty for off cadence, got %q", result)
-	}
-
-	// pause cadence
-	result = computeNextKick(nil, "pause")
-	if result != "" {
-		t.Errorf("expected empty for pause cadence, got %q", result)
-	}
-
-	// empty cadence
-	result = computeNextKick(nil, "")
-	if result != "" {
-		t.Errorf("expected empty for empty cadence, got %q", result)
-	}
-
-	// valid cadence with no last kick
-	result = computeNextKick(nil, "15m")
-	if result == "" {
-		t.Error("expected non-empty for valid cadence")
-	}
-
-	// valid cadence with last kick
-	now := time.Now()
-	result = computeNextKick(&now, "15m")
-	if result == "" {
-		t.Error("expected non-empty for valid cadence with last kick")
-	}
-}
-
-func TestLookupCadence(t *testing.T) {
-	cfg := &config.Config{
-		Governor: config.GovernorConfig{
-			Modes: map[string]config.ModeConfig{
-				"idle": {Cadences: map[string]config.Cadence{"scanner": "15m"}},
-			},
-		},
-	}
-	result := lookupCadence("scanner", cfg)
-	if result != "15m" {
-		t.Errorf("lookupCadence = %q, want 15m", result)
-	}
-
-	result = lookupCadence("nonexistent", cfg)
-	if result != "" {
-		t.Errorf("lookupCadence nonexistent = %q, want empty", result)
-	}
-}
-
-func TestLookupCadenceForMode(t *testing.T) {
-	cfg := &config.Config{
-		Governor: config.GovernorConfig{
-			Modes: map[string]config.ModeConfig{
-				"busy": {Cadences: map[string]config.Cadence{"scanner": "5m"}},
-			},
-		},
-	}
-	result := lookupCadenceForMode("scanner", "busy", cfg)
-	if result != "5m" {
-		t.Errorf("got %q, want 5m", result)
-	}
-
-	result = lookupCadenceForMode("scanner", "nonexistent", cfg)
-	if result != "" {
-		t.Errorf("got %q, want empty", result)
-	}
 }
 
 func TestBuildGovernor(t *testing.T) {
@@ -234,6 +168,58 @@ func TestBuildGovernor_DefaultThresholds(t *testing.T) {
 	}
 }
 
+func TestBuildGovernorNextRunAnchorsToLastEval(t *testing.T) {
+	lastEval := time.Date(2026, 9, 25, 16, 10, 0, 0, time.UTC)
+	cfg := &config.Config{
+		Governor: config.GovernorConfig{
+			EvalIntervalS: 60,
+			Modes:         map[string]config.ModeConfig{},
+		},
+	}
+	state := governor.State{Mode: governor.ModeIdle, LastEval: lastEval}
+	result := buildGovernor(state, cfg)
+
+	wantAt := "2026-09-25T16:11:00Z"
+	if result.NextKickAt != wantAt {
+		t.Fatalf("nextKickAt = %q, want %q", result.NextKickAt, wantAt)
+	}
+	if result.NextKick == "" {
+		t.Fatal("nextKick should remain populated for clients that render the absolute timestamp")
+	}
+	if result.NextKickIn == "" {
+		t.Fatal("nextKickIn should be populated so clients can render due/ETA honestly")
+	}
+}
+
+func TestBuildGovernorNextRunUsesEffectiveEvalInterval(t *testing.T) {
+	lastEval := time.Date(2026, 9, 25, 16, 10, 0, 0, time.UTC)
+	cfg := &config.Config{
+		Governor: config.GovernorConfig{
+			EvalIntervalS:              120,
+			EvalIntervalMaxS:           1800,
+			ConserveIntervalMultiplier: 3,
+			Modes:                      map[string]config.ModeConfig{},
+		},
+	}
+	state := governor.State{Mode: governor.ModeIdle, LastEval: lastEval}
+
+	conserve := buildGovernor(state, cfg, map[string]any{"mode": "conserve"})
+	if want := "2026-09-25T16:16:00Z"; conserve.NextKickAt != want {
+		t.Fatalf("conserve nextKickAt = %q, want %q", conserve.NextKickAt, want)
+	}
+
+	critical := buildGovernor(state, cfg, map[string]any{"mode": "critical"})
+	if want := "2026-09-25T16:18:00Z"; critical.NextKickAt != want {
+		t.Fatalf("critical nextKickAt = %q, want %q", critical.NextKickAt, want)
+	}
+
+	cfg.Governor.EvalIntervalMaxS = 300
+	capped := buildGovernor(state, cfg, map[string]any{"mode": "critical"})
+	if want := "2026-09-25T16:15:00Z"; capped.NextKickAt != want {
+		t.Fatalf("capped critical nextKickAt = %q, want %q", capped.NextKickAt, want)
+	}
+}
+
 func TestBuildTokens_NilCollector(t *testing.T) {
 	ft := buildTokens(nil)
 	if ft.LookbackHours != defaultLookbackHours {
@@ -245,6 +231,7 @@ func TestBuildTokens_NilCollector(t *testing.T) {
 }
 
 func TestBuildRepos(t *testing.T) {
+	prUpdatedAt := time.Date(2026, 9, 21, 10, 11, 12, 0, time.UTC)
 	cfg := &config.Config{
 		Project: config.ProjectConfig{Org: "myorg", Repos: []string{"repo1", "repo2"}},
 	}
@@ -256,16 +243,23 @@ func TestBuildRepos(t *testing.T) {
 		},
 		PRs: github.PRResult{
 			Items: []github.PullRequest{
-				{Repo: "repo2", Number: 10, Title: "pr1"},
+				{Repo: "repo2", Number: 10, Title: "pr1", UpdatedAt: prUpdatedAt},
+			},
+			StaleDrafts: []github.PullRequest{
+				{Repo: "repo2", Number: 11, Title: "draft", Draft: true, UpdatedAt: prUpdatedAt.Add(time.Hour)},
 			},
 		},
 		TotalByRepo: map[string]github.RepoCounts{
 			"repo1": {Issues: 1, PRs: 0},
 			"repo2": {Issues: 0, PRs: 1},
 		},
+		WorkBreakdownByRepo: map[string]github.RepoWorkBreakdown{
+			"repo1": {Issues: github.RepoIssueBreakdown{Actionable: 1}},
+			"repo2": {PRs: github.RepoPRBreakdown{Draft: 1}},
+		},
 	}
 
-	repos := buildRepos(cfg, actionable)
+	repos := buildRepos(cfg, actionable, governor.State{RepoModes: map[string]governor.Mode{"repo1": governor.ModeSurge}})
 	if len(repos) != 2 {
 		t.Fatalf("repos len = %d, want 2", len(repos))
 	}
@@ -278,33 +272,40 @@ func TestBuildRepos(t *testing.T) {
 	if repos[0].Issues != 1 {
 		t.Errorf("issues = %d", repos[0].Issues)
 	}
+	if repos[0].WorkBreakdown == nil || repos[0].WorkBreakdown.Issues.Actionable != 1 {
+		t.Errorf("issue breakdown = %+v", repos[0].WorkBreakdown)
+	}
+	if repos[1].WorkBreakdown == nil || repos[1].WorkBreakdown.PRs.Draft != 1 {
+		t.Errorf("PR breakdown = %+v", repos[1].WorkBreakdown)
+	}
+	if repos[0].Mode != "surge" {
+		t.Errorf("mode = %q, want surge", repos[0].Mode)
+	}
+	if len(repos[1].OpenPrs) != 2 {
+		t.Fatalf("open PRs = %d, want 2", len(repos[1].OpenPrs))
+	}
+	body, err := json.Marshal(repos[1].OpenPrs[0])
+	if err != nil {
+		t.Fatalf("marshal frontend PR: %v", err)
+	}
+	if !strings.Contains(string(body), `"updated_at":"2026-09-21T10:11:12Z"`) {
+		t.Fatalf("frontend PR payload missing updated_at: %s", body)
+	}
 }
 
 func TestBuildRepos_NilActionable(t *testing.T) {
 	cfg := &config.Config{
 		Project: config.ProjectConfig{Org: "myorg", Repos: []string{"repo1"}},
 	}
-	repos := buildRepos(cfg, nil)
+	repos := buildRepos(cfg, nil, governor.State{})
 	if len(repos) != 1 {
 		t.Fatalf("repos len = %d", len(repos))
 	}
 	if repos[0].Issues != 0 {
 		t.Errorf("issues = %d", repos[0].Issues)
 	}
-}
-
-func TestBuildBeads(t *testing.T) {
-	// nil stores
-	fb := buildBeads(nil)
-	if fb.Workers != 0 || fb.Supervisor != 0 {
-		t.Error("expected zero beads for nil stores")
-	}
-
-	// with stores
-	stores := map[string]*beads.Store{}
-	fb = buildBeads(stores)
-	if fb.Workers != 0 {
-		t.Errorf("workers = %d", fb.Workers)
+	if repos[0].WorkBreakdown != nil {
+		t.Errorf("work breakdown = %+v, want nil when no classified scan exists", repos[0].WorkBreakdown)
 	}
 }
 
@@ -328,9 +329,11 @@ func TestBuildBudget(t *testing.T) {
 
 func TestBuildCadenceMatrix(t *testing.T) {
 	cfg := &config.Config{
-		Agents: map[string]config.AgentConfig{
-			"scanner":    {Backend: "claude"},
-			"supervisor": {Backend: "claude"},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner":    {Backend: "claude"},
+				"supervisor": {Backend: "claude"},
+			},
 		},
 		Governor: config.GovernorConfig{
 			Modes: map[string]config.ModeConfig{
@@ -341,11 +344,11 @@ func TestBuildCadenceMatrix(t *testing.T) {
 			},
 		},
 	}
-	statuses := map[string]*agent.AgentProcess{
+	statuses := map[string]*crux.Process{
 		"scanner":    {Paused: false},
 		"supervisor": {Paused: true},
 	}
-	matrix := buildCadenceMatrix(cfg, statuses)
+	matrix := buildCadenceMatrix(cfg, statuses, "surge")
 	if len(matrix) != 2 {
 		t.Fatalf("matrix len = %d", len(matrix))
 	}
@@ -412,32 +415,34 @@ func TestBuildGHRateLimits_AppAuth(t *testing.T) {
 
 func TestBuildAgents(t *testing.T) {
 	now := time.Now()
-	buf := agent.NewRingBuffer(10)
+	buf := cruxtest.NewRingBuffer(10)
 	buf.Write("test output line")
 
-	statuses := map[string]*agent.AgentProcess{
+	statuses := map[string]*crux.Process{
 		"scanner": {
 			Name:         "scanner",
 			Config:       config.AgentConfig{Backend: "claude", Model: "sonnet"},
-			State:        agent.StateRunning,
+			State:        crux.StateRunning,
 			LastKick:     &now,
 			OutputBuffer: buf,
 		},
 		"supervisor": {
 			Name:         "supervisor",
 			Config:       config.AgentConfig{Backend: "claude", Model: "opus"},
-			State:        agent.StatePaused,
+			State:        crux.StatePaused,
 			Paused:       true,
 			PinnedCLI:    "claude",
 			PinnedModel:  "opus",
-			OutputBuffer: agent.NewRingBuffer(10),
+			OutputBuffer: cruxtest.NewRingBuffer(10),
 		},
 	}
 
 	cfg := &config.Config{
-		Agents: map[string]config.AgentConfig{
-			"scanner":    {Backend: "claude", Model: "sonnet", SortOrder: 20},
-			"supervisor": {Backend: "claude", Model: "opus", BeadRole: "supervisor", SortOrder: 10},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner":    {Backend: "claude", Model: "sonnet", SortOrder: 20},
+				"supervisor": {Backend: "claude", Model: "opus", BeadRole: "supervisor", SortOrder: 10},
+			},
 		},
 		Governor: config.GovernorConfig{
 			Modes: map[string]config.ModeConfig{
@@ -464,37 +469,80 @@ func TestBuildAgents(t *testing.T) {
 	}
 }
 
+func TestBuildAgents_ShowsGatewayNamedConfiguredAgentWithoutRuntimeStatus(t *testing.T) {
+	cfg := &config.Config{
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"supervisor": {
+					ID:          "supervisor",
+					Backend:     "unsloth-local",
+					Model:       "unsloth/gemma-4-E4B-it-qat-GGUF",
+					Enabled:     true,
+					DisplayName: "Supervisor",
+					SortOrder:   10,
+				},
+			},
+		},
+		Governor: config.GovernorConfig{
+			AgentRuntimeGovernorConfig: config.AgentRuntimeGovernorConfig{
+				Gateways: []config.GatewayConfig{{
+					Name:         "unsloth-local",
+					Kind:         config.GatewayKindCustom,
+					Endpoint:     "http://host.docker.internal:8888",
+					DefaultModel: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+				}},
+			},
+		},
+	}
+
+	agents := buildAgents(map[string]*crux.Process{}, cfg, governor.State{Mode: governor.ModeIdle})
+	if len(agents) != 1 {
+		t.Fatalf("agents len = %d, want 1 for enabled agent using configured gateway backend", len(agents))
+	}
+	if agents[0].Name != "supervisor" {
+		t.Fatalf("agent name = %q, want supervisor", agents[0].Name)
+	}
+	if agents[0].CLI != "unsloth-local" {
+		t.Errorf("agent CLI = %q, want configured gateway backend", agents[0].CLI)
+	}
+	if agents[0].StructuredStatus != "BLOCKED" {
+		t.Errorf("structured status = %q, want BLOCKED to make the missing runtime process visible", agents[0].StructuredStatus)
+	}
+}
+
 // TestBuildAgents_OffByCadence verifies that an agent whose cadence for the
 // current governor mode is a non-kicking value ("pause"/"off") is flagged
 // OffByCadence, while a normally-scheduled agent is not. This is the signal the
 // dashboard uses to paint a hollow-green (alive-but-governor-off) dot for hives
 // stuck in a mode where every cadence is paused (e.g. SURGE).
 func TestBuildAgents_OffByCadence(t *testing.T) {
-	statuses := map[string]*agent.AgentProcess{
+	statuses := map[string]*crux.Process{
 		"scanner": {
 			Name:         "scanner",
 			Config:       config.AgentConfig{Backend: "claude"},
-			State:        agent.StateRunning,
-			OutputBuffer: agent.NewRingBuffer(10),
+			State:        crux.StateRunning,
+			OutputBuffer: cruxtest.NewRingBuffer(10),
 		},
 		"quality": {
 			Name:         "quality",
 			Config:       config.AgentConfig{Backend: "claude"},
-			State:        agent.StateRunning,
-			OutputBuffer: agent.NewRingBuffer(10),
+			State:        crux.StateRunning,
+			OutputBuffer: cruxtest.NewRingBuffer(10),
 		},
 		"brainstorm": {
 			Name:         "brainstorm",
 			Config:       config.AgentConfig{Backend: "claude", OnDemand: true},
-			State:        agent.StateRunning,
-			OutputBuffer: agent.NewRingBuffer(10),
+			State:        crux.StateRunning,
+			OutputBuffer: cruxtest.NewRingBuffer(10),
 		},
 	}
 	cfg := &config.Config{
-		Agents: map[string]config.AgentConfig{
-			"scanner":    {Backend: "claude", SortOrder: 10},
-			"quality":    {Backend: "claude", SortOrder: 20},
-			"brainstorm": {Backend: "claude", OnDemand: true, SortOrder: 30},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner":    {Backend: "claude", SortOrder: 10},
+				"quality":    {Backend: "claude", SortOrder: 20},
+				"brainstorm": {Backend: "claude", OnDemand: true, SortOrder: 30},
+			},
 		},
 		Governor: config.GovernorConfig{
 			Modes: map[string]config.ModeConfig{
@@ -529,8 +577,10 @@ func TestBuildAgents_OffByCadence(t *testing.T) {
 func TestBuildFrontendStatus(t *testing.T) {
 	cfg := &config.Config{
 		Project: config.ProjectConfig{Org: "myorg", Repos: []string{"repo1"}},
-		Agents: map[string]config.AgentConfig{
-			"scanner": {Backend: "claude", Model: "sonnet"},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {Backend: "claude", Model: "sonnet"},
+			},
 		},
 		Governor: config.GovernorConfig{
 			Modes: map[string]config.ModeConfig{
@@ -543,12 +593,12 @@ func TestBuildFrontendStatus(t *testing.T) {
 	gov := governor.New(cfg.Governor, cfg.Agents, nil)
 	govState := gov.GetState()
 
-	statuses := map[string]*agent.AgentProcess{
+	statuses := map[string]*crux.Process{
 		"scanner": {
 			Name:         "scanner",
 			Config:       config.AgentConfig{Backend: "claude", Model: "sonnet"},
-			State:        agent.StateRunning,
-			OutputBuffer: agent.NewRingBuffer(10),
+			State:        crux.StateRunning,
+			OutputBuffer: cruxtest.NewRingBuffer(10),
 		},
 	}
 
@@ -561,6 +611,162 @@ func TestBuildFrontendStatus(t *testing.T) {
 	}
 	if len(payload.Agents) != 1 {
 		t.Errorf("agents len = %d", len(payload.Agents))
+	}
+	if payload.Features.ExperimentLab || payload.Features.StrategyLab {
+		t.Error("features.experiment_lab/strategy_lab = true by default, want false")
+	}
+
+	cfg.Dashboard.ExperimentLab = true
+	payload = BuildFrontendStatus(govState, nil, statuses, cfg, nil, gov, nil, nil, nil, nil)
+	if !payload.Features.ExperimentLab {
+		t.Error("features.experiment_lab = false with dashboard.experiment_lab enabled, want true")
+	}
+	if !payload.Features.StrategyLab {
+		t.Error("features.strategy_lab alias = false with dashboard.experiment_lab enabled, want true for the one-release alias window (#11695)")
+	}
+
+	// The deprecated dashboard.strategy_lab key still lights the feature when
+	// it reaches the builder without passing through applyDefaults.
+	cfg.Dashboard.ExperimentLab = false
+	cfg.Dashboard.StrategyLab = true
+	payload = BuildFrontendStatus(govState, nil, statuses, cfg, nil, gov, nil, nil, nil, nil)
+	if !payload.Features.ExperimentLab {
+		t.Error("features.experiment_lab = false with deprecated dashboard.strategy_lab enabled, want true")
+	}
+}
+
+func TestBuildFrontendStatusPublishesStandbyPauseFacts(t *testing.T) {
+	cfg := &config.Config{
+		Project:  config.ProjectConfig{Org: "org", Repos: []string{"repo"}},
+		Governor: config.GovernorConfig{Modes: map[string]config.ModeConfig{}},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"quality": {},
+			},
+		},
+	}
+	state := governor.State{
+		Mode:             governor.ModeIdle,
+		SuppressedLanes:  []string{"quality"},
+		LanePauseReasons: map[string]string{"quality": "budget_exhausted"},
+	}
+	actionable := &github.ActionableResult{Issues: github.IssueResult{Items: []github.Issue{
+		{Repo: "org/repo", Number: 1, Lane: "quality"},
+		{Repo: "org/repo", Number: 2, Lane: ""},
+	}}}
+	gov := governor.New(cfg.Governor, cfg.Agents, nil)
+	payload := BuildFrontendStatus(state, actionable, nil, cfg, nil, gov, nil, nil, nil, nil)
+	if payload.Governor.LanePauseReasons["quality"] != "budget_exhausted" {
+		t.Fatalf("pause reason = %q, want budget_exhausted", payload.Governor.LanePauseReasons["quality"])
+	}
+	if payload.Governor.LaneQueueDepths["quality"] != 2 {
+		t.Fatalf("lane depth = %d, want 2", payload.Governor.LaneQueueDepths["quality"])
+	}
+}
+
+func TestBuildFrontendStatus_AgentAuthHealthFailsOnProviderAuthBlock(t *testing.T) {
+	cfg := &config.Config{
+		Project: config.ProjectConfig{Org: "myorg", Repos: []string{"repo1"}},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {Backend: "copilot", Model: "gpt-5", Enabled: true},
+				"quality": {Backend: "copilot", Model: "gpt-5", Enabled: true},
+			},
+		},
+		GitHub: config.GitHubConfig{Token: "tok"},
+	}
+	gov := governor.New(cfg.Governor, cfg.Agents, nil)
+	statuses := map[string]*crux.Process{
+		"scanner": {
+			Name:                      "scanner",
+			Config:                    cfg.Agents["scanner"],
+			State:                     crux.StateRunning,
+			OutputBuffer:              cruxtest.NewRingBuffer(10),
+			ProviderErrorClass:        "auth",
+			ProviderErrorLine:         "✗ You are not licensed to use Copilot.",
+			ProviderErrorBackoffUntil: time.Now().Add(time.Minute),
+		},
+		"quality": {
+			Name:         "quality",
+			Config:       cfg.Agents["quality"],
+			State:        crux.StateRunning,
+			OutputBuffer: cruxtest.NewRingBuffer(10),
+		},
+	}
+
+	payload := BuildFrontendStatus(gov.GetState(), nil, statuses, cfg, nil, gov, nil, nil, nil, nil)
+	if got := payload.Health["agent_auth"]; got != 0 {
+		t.Fatalf("health.agent_auth = %v, want 0 while a provider auth block is active", got)
+	}
+}
+
+func TestBuildFrontendStatus_BackendAuthErrorBlocksWithoutLogin(t *testing.T) {
+	cfg := &config.Config{
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {Backend: "claude", Model: "claude-sonnet", Enabled: true},
+			},
+		},
+	}
+	gov := governor.New(cfg.Governor, cfg.Agents, nil)
+	statuses := map[string]*crux.Process{
+		"scanner": {
+			Name:                      "scanner",
+			Config:                    cfg.Agents["scanner"],
+			State:                     crux.StateRunning,
+			OutputBuffer:              cruxtest.NewRingBuffer(10),
+			ProviderErrorClass:        "backend_auth_error",
+			ProviderErrorLine:         "Inference backend outage (401): Error querying the database: FATAL: remaining connection slots are reserved for roles with the SUPERUSER attribute",
+			ProviderErrorBackoffUntil: time.Now().Add(time.Minute),
+			BackendAuth: crux.BackendAuthState{
+				Status:    crux.BackendAuthUnreachable,
+				Since:     time.Now(),
+				LastError: "Inference backend outage (401): Error querying the database",
+			},
+		},
+	}
+
+	payload := BuildFrontendStatus(gov.GetState(), nil, statuses, cfg, nil, gov, nil, nil, nil, nil)
+	a := payload.Agents[0]
+	if a.NeedsLogin {
+		t.Fatal("backend_auth_error must not surface as an interactive login wait")
+	}
+	if a.StructuredStatus != "BLOCKED" || a.Condition != "ProviderError" {
+		t.Fatalf("status/condition = %q/%q, want BLOCKED/ProviderError", a.StructuredStatus, a.Condition)
+	}
+	if !strings.Contains(a.StatusEvidence, "backend_auth_error") || !strings.Contains(a.StatusEvidence, "Inference backend outage") {
+		t.Fatalf("StatusEvidence = %q, want backend auth outage detail", a.StatusEvidence)
+	}
+	if a.BackendAuthStatus != crux.BackendAuthUnreachable || a.BackendAuthLastError == "" {
+		t.Fatalf("backend auth fields = %q/%q, want unreachable with detail", a.BackendAuthStatus, a.BackendAuthLastError)
+	}
+}
+
+func TestBuildFrontendStatus_AgentAuthHealthRecoversWhenProviderBackoffExpires(t *testing.T) {
+	cfg := &config.Config{
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {Backend: "copilot", Model: "gpt-5", Enabled: true},
+			},
+		},
+		GitHub: config.GitHubConfig{Token: "tok"},
+	}
+	gov := governor.New(cfg.Governor, cfg.Agents, nil)
+	statuses := map[string]*crux.Process{
+		"scanner": {
+			Name:                      "scanner",
+			Config:                    cfg.Agents["scanner"],
+			State:                     crux.StateRunning,
+			OutputBuffer:              cruxtest.NewRingBuffer(10),
+			ProviderErrorClass:        "auth",
+			ProviderErrorLine:         "old auth error",
+			ProviderErrorBackoffUntil: time.Now().Add(-time.Minute),
+		},
+	}
+
+	payload := BuildFrontendStatus(gov.GetState(), nil, statuses, cfg, nil, gov, nil, nil, nil, nil)
+	if got := payload.Health["agent_auth"]; got != 1 {
+		t.Fatalf("health.agent_auth = %v, want 1 after provider auth backoff expires", got)
 	}
 }
 
@@ -634,38 +840,34 @@ func TestBuildBudget_NoBudget(t *testing.T) {
 	}
 }
 
-func TestBuildBeads_EmptyStores(t *testing.T) {
-	fb := buildBeads(map[string]*beads.Store{})
-	if fb.Workers != 0 || fb.Supervisor != 0 {
-		t.Errorf("beads = %+v", fb)
-	}
-}
-
-func TestBuildHealth_WithCachedHealth(t *testing.T) {
-	// Seed cached health and then call with nil client; the shared hook
-	// restores the pre-test cache state in t.Cleanup (#5570).
+func TestBuildHealth_IgnoresCachedWorkflowHealth(t *testing.T) {
+	// Legacy workflow-health cache entries must not leak into the dashboard
+	// health payload now that the navbar and diagnostics use real spoke health
+	// plus quality-agent stats instead.
 	setCachedHealth(t, map[string]any{"ci": 95, "tests": 100})
 
 	health := buildHealth(nil, nil)
-	if health["ci"] != 95 {
-		t.Errorf("ci = %v, want 95", health["ci"])
+	if len(health) != 0 {
+		t.Errorf("health = %v, want empty workflow-health payload", health)
 	}
 }
 
 func TestBuildAgents_WithOverrides(t *testing.T) {
-	statuses := map[string]*agent.AgentProcess{
+	statuses := map[string]*crux.Process{
 		"scanner": {
 			Name:            "scanner",
 			Config:          config.AgentConfig{Backend: "claude", Model: "sonnet"},
-			State:           agent.StateRunning,
+			State:           crux.StateRunning,
 			BackendOverride: "aider",
 			ModelOverride:   "opus",
-			OutputBuffer:    agent.NewRingBuffer(10),
+			OutputBuffer:    cruxtest.NewRingBuffer(10),
 		},
 	}
 	cfg := &config.Config{
-		Agents: map[string]config.AgentConfig{
-			"scanner": {Backend: "claude", Model: "sonnet"},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {Backend: "claude", Model: "sonnet"},
+			},
 		},
 		Governor: config.GovernorConfig{
 			Modes: map[string]config.ModeConfig{},
@@ -685,8 +887,10 @@ func TestBuildAgents_WithOverrides(t *testing.T) {
 
 func TestBuildCadenceMatrix_PausedWithCadence(t *testing.T) {
 	cfg := &config.Config{
-		Agents: map[string]config.AgentConfig{
-			"scanner": {},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {},
+			},
 		},
 		Governor: config.GovernorConfig{
 			Modes: map[string]config.ModeConfig{
@@ -697,10 +901,10 @@ func TestBuildCadenceMatrix_PausedWithCadence(t *testing.T) {
 			},
 		},
 	}
-	statuses := map[string]*agent.AgentProcess{
+	statuses := map[string]*crux.Process{
 		"scanner": {Paused: true},
 	}
-	matrix := buildCadenceMatrix(cfg, statuses)
+	matrix := buildCadenceMatrix(cfg, statuses, "surge")
 	if len(matrix) != 1 {
 		t.Fatalf("len = %d", len(matrix))
 	}
@@ -728,46 +932,50 @@ func TestBuildRepos_WithActionable(t *testing.T) {
 			"repo1": {Issues: 5, PRs: 3},
 		},
 	}
-	repos := buildRepos(cfg, actionable)
+	repos := buildRepos(cfg, actionable, governor.State{})
 	if len(repos) != 1 {
 		t.Fatalf("len = %d", len(repos))
 	}
-	if repos[0].Issues != 5 {
-		t.Errorf("issues = %d, want 5", repos[0].Issues)
+	// The card counts the items it can list (the canonical open-items set
+	// the tile, pill and activity monitor share); what TotalByRepo reported
+	// beyond them is kept apart as unlisted, never folded into the total
+	// (hivecommons/hive#13373).
+	if repos[0].Issues != 1 || repos[0].UnlistedIssues != 4 {
+		t.Errorf("issues = %d unlisted %d, want 1 listed + 4 unlisted", repos[0].Issues, repos[0].UnlistedIssues)
 	}
-	if repos[0].PRs != 3 {
-		t.Errorf("prs = %d, want 3", repos[0].PRs)
+	if repos[0].PRs != 1 || repos[0].UnlistedPRs != 2 {
+		t.Errorf("prs = %d unlisted %d, want 1 listed + 2 unlisted", repos[0].PRs, repos[0].UnlistedPRs)
 	}
 }
 
-func TestBuildBeads_WithData(t *testing.T) {
-	dir := t.TempDir()
-	s1, err := beads.NewStore(dir + "/supervisor")
-	if err != nil {
-		t.Fatalf("creating store: %v", err)
+func TestBuildReposGroupsFullRepoWorksourceItemsUnderBareConfigRepo(t *testing.T) {
+	cfg := &config.Config{
+		Project: config.ProjectConfig{Org: "clubanderson", Repos: []string{"hive-runs-e2e"}},
 	}
-	s2, err := beads.NewStore(dir + "/worker")
-	if err != nil {
-		t.Fatalf("creating store: %v", err)
+	actionable := &github.ActionableResult{
+		Issues: github.IssueResult{Items: []github.Issue{{
+			Repo:       "clubanderson/hive-runs-e2e",
+			SourceType: "run",
+			ExternalID: "crustify-fixture:parse-ast",
+			Title:      "implement: Port the AST parser to Rust",
+			Labels:     []string{"wavefront"},
+		}}},
 	}
-	stores := map[string]*beads.Store{
-		"supervisor": s1,
-		"worker":     s2,
+	repos := buildRepos(cfg, actionable, governor.State{})
+	if len(repos) != 1 {
+		t.Fatalf("len = %d", len(repos))
 	}
-	fb := buildBeads(stores)
-	// Empty stores, count should be 0 for both
-	if fb.Supervisor != 0 {
-		t.Errorf("supervisor = %d", fb.Supervisor)
-	}
-	if fb.Workers != 0 {
-		t.Errorf("workers = %d", fb.Workers)
+	if len(repos[0].ActionableIssues) != 1 {
+		t.Fatalf("actionable issues = %+v", repos[0].ActionableIssues)
 	}
 }
 
 func TestBuildFrontendStatus_WithMetrics(t *testing.T) {
 	cfg := &config.Config{
 		Project: config.ProjectConfig{Org: "myorg", Repos: []string{"repo1"}},
-		Agents:  map[string]config.AgentConfig{"scanner": {Backend: "claude"}},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{"scanner": {Backend: "claude"}},
+		},
 		Governor: config.GovernorConfig{
 			Modes: map[string]config.ModeConfig{
 				"idle": {Cadences: map[string]config.Cadence{"scanner": "15m"}},
@@ -777,12 +985,12 @@ func TestBuildFrontendStatus_WithMetrics(t *testing.T) {
 	}
 	gov := governor.New(cfg.Governor, cfg.Agents, nil)
 	govState := gov.GetState()
-	statuses := map[string]*agent.AgentProcess{
+	statuses := map[string]*crux.Process{
 		"scanner": {
 			Name:         "scanner",
 			Config:       config.AgentConfig{Backend: "claude"},
-			State:        agent.StateRunning,
-			OutputBuffer: agent.NewRingBuffer(10),
+			State:        crux.StateRunning,
+			OutputBuffer: cruxtest.NewRingBuffer(10),
 		},
 	}
 	// Test with non-nil metrics collector (just to hit the non-nil branch)
@@ -799,14 +1007,6 @@ func TestBuildFrontendStatus_WithMetrics(t *testing.T) {
 	}
 	if payload.AgentMetrics["outreach"] == nil {
 		t.Error("expected outreach in metrics")
-	}
-}
-
-func TestComputeNextKick_WithDuration(t *testing.T) {
-	// Cover the parseCadenceDuration returning 0 branch
-	result := computeNextKick(nil, "invalid-cadence")
-	if result != "" {
-		t.Errorf("result = %q, want empty", result)
 	}
 }
 
@@ -893,8 +1093,10 @@ func TestLoadStatsConfig_MissingFile(t *testing.T) {
 
 func TestBuildCadenceMatrix_PauseCadence(t *testing.T) {
 	cfg := &config.Config{
-		Agents: map[string]config.AgentConfig{
-			"scanner": {},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {},
+			},
 		},
 		Governor: config.GovernorConfig{
 			Modes: map[string]config.ModeConfig{
@@ -905,8 +1107,8 @@ func TestBuildCadenceMatrix_PauseCadence(t *testing.T) {
 			},
 		},
 	}
-	statuses := map[string]*agent.AgentProcess{}
-	matrix := buildCadenceMatrix(cfg, statuses)
+	statuses := map[string]*crux.Process{}
+	matrix := buildCadenceMatrix(cfg, statuses, "surge")
 	if len(matrix) != 1 {
 		t.Fatalf("len = %d", len(matrix))
 	}
@@ -996,6 +1198,21 @@ func TestBuildBudget_WithTokenCollectorSummary(t *testing.T) {
 	}
 }
 
+func TestBuildBudget_USDOnlyBudget(t *testing.T) {
+	gov := governor.New(config.GovernorConfig{}, map[string]config.AgentConfig{}, nil)
+	gov.SetUSDBudget(5)
+	gov.SeedBudget(0, nil, nil, time.Now())
+	gov.UpdateBudgetFromTotalsCoinsAndUSD(0, nil, nil, 0, 6)
+
+	fb := buildBudget(gov, nil)
+	if !fb.Exhausted || fb.ExhaustedUnit != "usd" {
+		t.Fatalf("budget exhausted=%v unit=%q, want usd exhaustion", fb.Exhausted, fb.ExhaustedUnit)
+	}
+	if fb.USDBudget != 5 || fb.USDUsed != 6 || fb.USDRemaining != 0 || fb.PctUsed != 120 {
+		t.Fatalf("usd budget fields = %+v", fb)
+	}
+}
+
 func TestBuildHealth_NilClient_NoCached(t *testing.T) {
 	// Clear any cached state for the duration of this test only; the shared
 	// hook restores whatever was cached before, so this test cannot erase
@@ -1003,15 +1220,17 @@ func TestBuildHealth_NilClient_NoCached(t *testing.T) {
 	setCachedHealth(t, nil)
 
 	health := buildHealth(nil, nil)
-	if health["ci"] != 100 {
-		t.Errorf("ci = %v, want 100 (default fallback)", health["ci"])
+	if len(health) != 0 {
+		t.Errorf("health = %v, want empty workflow-health payload", health)
 	}
 }
 
 func TestBuildCadenceMatrix_PausedAgent(t *testing.T) {
 	cfg := &config.Config{
-		Agents: map[string]config.AgentConfig{
-			"scanner": {},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {},
+			},
 		},
 		Governor: config.GovernorConfig{
 			Modes: map[string]config.ModeConfig{
@@ -1022,10 +1241,10 @@ func TestBuildCadenceMatrix_PausedAgent(t *testing.T) {
 			},
 		},
 	}
-	statuses := map[string]*agent.AgentProcess{
+	statuses := map[string]*crux.Process{
 		"scanner": {Paused: true},
 	}
-	matrix := buildCadenceMatrix(cfg, statuses)
+	matrix := buildCadenceMatrix(cfg, statuses, "surge")
 	if len(matrix) != 1 {
 		t.Fatalf("len = %d", len(matrix))
 	}
@@ -1042,42 +1261,6 @@ func TestLoadStatsConfig_NoFile(t *testing.T) {
 	stats := loadStatsConfig("nonexistent-agent-xyz")
 	if len(stats) != 0 {
 		t.Errorf("expected empty stats for missing file, got %d", len(stats))
-	}
-}
-
-func TestComputeNextKick_OffCadence(t *testing.T) {
-	result := computeNextKick(nil, "off")
-	if result != "" {
-		t.Errorf("expected empty for off cadence, got %q", result)
-	}
-}
-
-func TestComputeNextKick_PauseCadence(t *testing.T) {
-	result := computeNextKick(nil, "pause")
-	if result != "" {
-		t.Errorf("expected empty for pause cadence, got %q", result)
-	}
-}
-
-func TestComputeNextKick_EmptyCadence(t *testing.T) {
-	result := computeNextKick(nil, "")
-	if result != "" {
-		t.Errorf("expected empty for empty cadence, got %q", result)
-	}
-}
-
-func TestComputeNextKick_ValidCadenceWithLastKick(t *testing.T) {
-	lastKick := time.Now().Add(-5 * time.Minute)
-	result := computeNextKick(&lastKick, "10m")
-	if result == "" {
-		t.Error("expected non-empty result for valid cadence with last kick")
-	}
-}
-
-func TestComputeNextKick_ValidCadenceNoLastKick(t *testing.T) {
-	result := computeNextKick(nil, "15m")
-	if result == "" {
-		t.Error("expected non-empty result for valid cadence without last kick")
 	}
 }
 
@@ -1222,15 +1405,17 @@ func TestBuildSecurity(t *testing.T) {
 		},
 		{
 			name: "empty agents map",
-			cfg:  &config.Config{Agents: map[string]config.AgentConfig{}},
+			cfg:  &config.Config{AgentRuntimeConfig: config.AgentRuntimeConfig{Agents: map[string]config.AgentConfig{}}},
 		},
 		{
 			name: "all sandboxed",
 			cfg: &config.Config{
-				AgentSandbox: config.AgentSandboxConfig{Enabled: true},
-				Agents: map[string]config.AgentConfig{
-					"scanner": {Enabled: true, Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(true)}},
-					"planner": {Enabled: true, Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(true)}},
+				AgentRuntimeConfig: config.AgentRuntimeConfig{
+					AgentSandbox: config.AgentSandboxConfig{Enabled: true},
+					Agents: map[string]config.AgentConfig{
+						"scanner": {Enabled: true, Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(true)}},
+						"planner": {Enabled: true, Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(true)}},
+					},
 				},
 			},
 			wantTotal:     2,
@@ -1239,10 +1424,12 @@ func TestBuildSecurity(t *testing.T) {
 		{
 			name: "none sandboxed",
 			cfg: &config.Config{
-				AgentSandbox: config.AgentSandboxConfig{Enabled: true},
-				Agents: map[string]config.AgentConfig{
-					"scanner": {Enabled: true},
-					"planner": {Enabled: true, Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(false)}},
+				AgentRuntimeConfig: config.AgentRuntimeConfig{
+					AgentSandbox: config.AgentSandboxConfig{Enabled: true},
+					Agents: map[string]config.AgentConfig{
+						"scanner": {Enabled: true},
+						"planner": {Enabled: true, Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(false)}},
+					},
 				},
 			},
 			wantTotal: 2,
@@ -1250,14 +1437,16 @@ func TestBuildSecurity(t *testing.T) {
 		{
 			name: "mixed sandbox and review capabilities",
 			cfg: &config.Config{
-				AgentSandbox: config.AgentSandboxConfig{Enabled: true},
-				Review:       config.ReviewConfig{ReviewerAgents: []string{"explicit-reviewer"}},
-				Agents: map[string]config.AgentConfig{
-					"sandboxed-reviewer": {Enabled: true, Role: "code reviewer", Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(true)}},
-					"explicit-reviewer":  {Enabled: true},
-					"sandboxed-planner":  {Enabled: true, Role: "planner", Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(true)}},
-					"disabled-reviewer":  {Enabled: false, Role: "reviewer", Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(true)}},
+				AgentRuntimeConfig: config.AgentRuntimeConfig{
+					AgentSandbox: config.AgentSandboxConfig{Enabled: true},
+					Agents: map[string]config.AgentConfig{
+						"sandboxed-reviewer": {Enabled: true, Role: "code reviewer", Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(true)}},
+						"explicit-reviewer":  {Enabled: true},
+						"sandboxed-planner":  {Enabled: true, Role: "planner", Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(true)}},
+						"disabled-reviewer":  {Enabled: false, Role: "reviewer", Sandbox: &config.AgentSandboxOverride{Enabled: testBoolPtr(true)}},
+					},
 				},
+				Review: config.ReviewConfig{ReviewerAgents: []string{"explicit-reviewer"}},
 			},
 			wantTotal:         4,
 			wantSandboxed:     3,
@@ -1330,6 +1519,19 @@ func TestDashboardAgentReviewCapable(t *testing.T) {
 			want:  true,
 		},
 		{
+			name:    "replica of allowed reviewer is review capable",
+			agent:   "security-reviewer-2",
+			cfg:     config.AgentConfig{Enabled: true, ReplicaOf: "security-reviewer"},
+			allowed: []string{"security-reviewer"},
+			want:    true,
+		},
+		{
+			name:    "replica of unlisted base is not review capable",
+			agent:   "worker-2",
+			cfg:     config.AgentConfig{Enabled: true, ReplicaOf: "worker"},
+			allowed: []string{"security-reviewer"},
+		},
+		{
 			name:  "paused agent is never review capable",
 			agent: "security-reviewer",
 			cfg:   config.AgentConfig{Enabled: true, Paused: true, Role: "reviewer"},
@@ -1352,5 +1554,186 @@ func TestDashboardAgentReviewCapable(t *testing.T) {
 				t.Errorf("dashboardAgentReviewCapable() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestBuildAgents_RedactsLastErrorAndPausedReason(t *testing.T) {
+	cfg := &config.Config{AgentRuntimeConfig: config.AgentRuntimeConfig{
+		Agents: map[string]config.AgentConfig{
+			"scanner": {ID: "scanner", Backend: "claude", Enabled: true},
+		},
+	}}
+	statuses := map[string]*crux.Process{
+		"scanner": {
+			Name:         "scanner",
+			Config:       config.AgentConfig{Backend: "claude"},
+			State:        crux.StateRunning,
+			OutputBuffer: cruxtest.NewRingBuffer(10),
+			LastError:    "copilot hung: your one-time code: ABCD-1234 | key sk-ant-abcdef123456",
+			PausedReason: "restart storm: ghp_abcdefghijklmnop1234 sk-ant-abcdef123456",
+		},
+	}
+	agents := buildAgents(statuses, cfg, governor.State{Mode: governor.ModeIdle})
+	if len(agents) != 1 {
+		t.Fatalf("agents len = %d, want 1", len(agents))
+	}
+	got := agents[0].LastError + "\n" + agents[0].PausedReason
+	for _, secret := range []string{"ABCD-1234", "sk-ant-abcdef123456", "ghp_abcdefghijklmnop1234"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("status payload leaked %q: %q", secret, got)
+		}
+	}
+	if agents[0].LastError == "" || agents[0].PausedReason == "" {
+		t.Fatalf("lastError/pausedReason should remain populated: %q / %q", agents[0].LastError, agents[0].PausedReason)
+	}
+}
+
+// A repo served from its last-good enumeration after a transient GitHub
+// refusal keeps its counts on the card, is flagged stale, and keeps the
+// Overview KPI snapshot out of history (hosted hive, 2026-10-21).
+func TestBuildRepos_StaleRepoKeepsCountsAndMarksKPIIncomplete(t *testing.T) {
+	cfg := &config.Config{
+		Project: config.ProjectConfig{Org: "myorg", Repos: []string{"repo1", "repo2"}},
+	}
+	// The last-good substitution keeps the repo's whole enumeration — its
+	// work-detail rows included — so the items are there to count.
+	details := func(repo string, issues, prs int) github.RepoWorkDetails {
+		var d github.RepoWorkDetails
+		for n := 1; n <= issues; n++ {
+			d.Issues = append(d.Issues, github.RepoWorkIssue{Repo: repo, Number: n, Bucket: "filtered"})
+		}
+		for n := 1; n <= prs; n++ {
+			d.PRs = append(d.PRs, github.RepoWorkPR{Repo: repo, Number: 100 + n, Bucket: "draft", Draft: true})
+		}
+		return d
+	}
+	actionable := &github.ActionableResult{
+		TotalByRepo: map[string]github.RepoCounts{
+			"repo1": {Issues: 19, PRs: 2},
+			"repo2": {Issues: 1, PRs: 0},
+		},
+		WorkDetailsByRepo: map[string]github.RepoWorkDetails{
+			"repo1": details("repo1", 19, 2),
+			"repo2": details("repo2", 1, 0),
+		},
+		StaleRepos: []string{"repo1"},
+		StaleSince: time.Date(2026, 10, 21, 14, 7, 0, 0, time.UTC),
+	}
+	repos := buildRepos(cfg, actionable, governor.State{})
+	if len(repos) != 2 {
+		t.Fatalf("repos len = %d, want 2", len(repos))
+	}
+	if repos[0].CountsStaleSince != "2026-10-21T14:07:00Z" || repos[1].CountsStaleSince != "" {
+		t.Fatalf("stale-since markers = %q / %q", repos[0].CountsStaleSince, repos[1].CountsStaleSince)
+	}
+	if got := staleSinceRFC3339(actionable); got != "2026-10-21T14:07:00Z" {
+		t.Fatalf("staleSinceRFC3339 = %q", got)
+	}
+	if repos[0].Issues != 19 || repos[0].PRs != 2 {
+		t.Fatalf("stale repo counts = %d/%d, want last-good 19/2", repos[0].Issues, repos[0].PRs)
+	}
+	if !repos[0].CountsStale || repos[0].CountsIncomplete {
+		t.Fatalf("repo1 stale=%v incomplete=%v, want stale only", repos[0].CountsStale, repos[0].CountsIncomplete)
+	}
+	if repos[1].CountsStale {
+		t.Fatal("fresh repo2 must not be marked stale")
+	}
+	if !overviewKPIIncomplete(cfg, actionable) {
+		t.Fatal("a snapshot with a stale repo must be KPI-incomplete so history skips it")
+	}
+	actionable.StaleRepos = nil
+	if overviewKPIIncomplete(cfg, actionable) {
+		t.Fatal("a fully fresh snapshot must be KPI-complete")
+	}
+	if staleSinceRFC3339(actionable) != "" {
+		t.Fatal("fresh snapshot must carry no stale-since marker")
+	}
+}
+
+// A whole-pass failure republishes the current status as stale-as-of
+// instead of leaving figures that look fresh (or dropping to zero).
+func TestMarkStatusStaleRepublishesLastGoodWithMarker(t *testing.T) {
+	s := &Server{}
+	s.MarkStatusStale(time.Now()) // no status yet: no-op
+	s.status = &StatusPayload{Repos: []FrontendRepo{
+		{Name: "repo1", Issues: 19, PRs: 2},
+		{Name: "repo2", Issues: 1, CountsStale: true, CountsStaleSince: "2026-10-21T13:00:00Z"},
+	}}
+	since := time.Date(2026, 10, 21, 14, 7, 0, 0, time.UTC)
+	s.MarkStatusStale(since)
+	got := s.status
+	if got.StaleSince != "2026-10-21T14:07:00Z" || !got.OverviewKPIIncomplete {
+		t.Fatalf("status = since:%q incomplete:%v", got.StaleSince, got.OverviewKPIIncomplete)
+	}
+	if got.Repos[0].Issues != 19 || !got.Repos[0].CountsStale || got.Repos[0].CountsStaleSince != got.StaleSince {
+		t.Fatalf("repo1 = %+v, want last-good counts marked stale", got.Repos[0])
+	}
+	if got.Repos[1].CountsStaleSince != "2026-10-21T13:00:00Z" {
+		t.Fatal("an already-stale repo keeps its own, earlier marker")
+	}
+	s.MarkStatusStale(since)
+	if s.status != got {
+		t.Fatal("same marker must not republish")
+	}
+}
+
+// TestBuildFeaturesSubscriptionGaugeHeader checks that the status frame's feature
+// flags carry dashboard.subscription_gauge_header and nothing derived from usage.
+func TestBuildFeaturesSubscriptionGaugeHeader(t *testing.T) {
+	if buildFeatures(nil).SubscriptionGaugeHeader {
+		t.Fatal("nil config reported subscription_gauge_header = true")
+	}
+	cfg := &config.Config{}
+	if buildFeatures(cfg).SubscriptionGaugeHeader {
+		t.Fatal("default config reported subscription_gauge_header = true")
+	}
+	cfg.Dashboard.SubscriptionGaugeHeader = true
+	f := buildFeatures(cfg)
+	if !f.SubscriptionGaugeHeader {
+		t.Fatal("subscription_gauge_header = false with dashboard.subscription_gauge_header enabled")
+	}
+	if f.ExperimentLab || f.StrategyLab {
+		t.Fatal("subscription_gauge_header leaked into experiment_lab/strategy_lab")
+	}
+	raw, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["subscription_gauge_header"] != true {
+		t.Fatalf("features JSON = %s, want subscription_gauge_header:true", raw)
+	}
+}
+
+// TestBuildLaneQueueDepthsCountsReviewerPRs pins hivecommons/hive#22933: the
+// reviewer lane owes PULL REQUEST reviews, so its depth must not be read off
+// the issue list (which left it at 0 while green PRs waited).
+func TestBuildLaneQueueDepthsCountsReviewerPRs(t *testing.T) {
+	cfg := &config.Config{
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"reviewer": {Enabled: true},
+				"quality":  {Enabled: true},
+			},
+		},
+		Review: config.ReviewConfig{RequireApproval: true, FanOut: true, ReviewerAgents: []string{"reviewer"}},
+	}
+	actionable := &github.ActionableResult{
+		Issues: github.IssueResult{Items: []github.Issue{{Number: 1, Lane: "quality"}}},
+		PRs: github.PRResult{Items: []github.PullRequest{
+			{Number: 10, Labels: []string{stagelabels.ReviewPending.Label()}},
+			{Number: 11, Labels: []string{stagelabels.ReviewPending.Label()}},
+			{Number: 12, Labels: []string{stagelabels.Fixing.Label()}},
+		}},
+	}
+	depths := buildLaneQueueDepths(cfg, actionable)
+	if depths["reviewer"] != 2 {
+		t.Fatalf("reviewer depth = %d, want 2 review-pending PRs", depths["reviewer"])
+	}
+	if depths["quality"] != 1 {
+		t.Fatalf("quality depth = %d, want its issue count", depths["quality"])
 	}
 }
