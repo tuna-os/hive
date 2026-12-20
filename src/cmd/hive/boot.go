@@ -313,10 +313,6 @@ type boot struct {
 
 	// bootProxy
 	githubProxy *proxy.GitHubProxy
-
-	// repoReconciler follows GitHub renames, marks archived repos inactive and
-	// alerts on persistent 404s (#243).
-	repoReconciler *repoReconciler
 	// referenceRepos keeps the derived reference-repo state between the
 	// boot pass, config reloads and the periodic re-derive
 	// (hivecommons/hive#18159); nil until wireReferenceRepos ran.

@@ -3,22 +3,22 @@
 Last reviewed: 2026-10-23
 
 The Hive maintainers take the security of this project seriously. Thank you for
-your help to keep Hive and its users safe. Please tell us about vulnerabilities in a responsible way.
+helping keep Hive and its users safe by disclosing vulnerabilities responsibly.
 
 ## Reporting a Vulnerability
 
-**Do not report security vulnerabilities in public issues,
-pull requests, or discussions.** A public report shows the weakness to
-attackers before a fix is available.
+**Please do not report security vulnerabilities through public GitHub issues,
+pull requests, or discussions.** Public reports expose users to the very
+weakness being reported before a fix is available.
 
-Instead, use **private vulnerability reports**:
+Instead, use **private vulnerability reporting**:
 
 1. Go to the repository's **Security** tab.
-2. Click **Report a vulnerability** (the private advisory process of GitHub).
+2. Click **Report a vulnerability** (GitHub's private security advisory flow).
 3. Provide a description of the issue and how to reproduce it.
 
-If you cannot use private reports, contact a maintainer of the repository
-directly. Do not open a public issue.
+If private reporting is unavailable to you for any reason, contact a repository
+maintainer directly rather than opening a public issue.
 
 Please include, as much as you can:
 
@@ -50,17 +50,14 @@ vulnerability reporting (above) remains the public channel for everyone else.
 ## Scope
 
 Reports about the code in this repository are in scope. When in doubt, report it
-privately and let us triage. We prefer to hear about a non-issue than miss a
+privately and let us triage — we would rather hear about a non-issue than miss a
 real one.
 
 ## Who Responds
 
-The maintainer committee of Hive handles reports. See
-[`src/docs/security-response.md`](src/docs/security-response.md) for these topics:
+Reports are handled by the Hive Maintainer Committee — see
+[`src/docs/security-response.md`](src/docs/security-response.md) for who
+that is today, how a report is triaged and resolved end to end, how
+membership is decided, and what to do if you don't get a response.
 
-- Who is on the committee today.
-- How the committee triages and resolves a report.
-- How the committee chooses its members.
-- What to do if you get no response.
-
-Thank you for your help with the security of Hive.
+Thank you for contributing to the security of Hive.

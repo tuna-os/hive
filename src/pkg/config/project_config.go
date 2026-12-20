@@ -12,8 +12,8 @@ type ProjectConfig struct {
 	Org   string   `yaml:"org"`
 	Name  string   `yaml:"name"`
 	Repos []string `yaml:"repos"`
-	// InactiveRepos lists repos kept in Repos but not polled or offered to
-	// agents (archived or missing on GitHub). Maintained by the repo reconciler.
+	// InactiveRepos lists repos in Repos that hive stops polling (archived on
+	// GitHub). Maintained by the repo reconciler.
 	InactiveRepos []string `yaml:"inactive_repos,omitempty"`
 	AIAuthor      string   `yaml:"ai_author"`
 	PrimaryRepo   string   `yaml:"primary_repo"`

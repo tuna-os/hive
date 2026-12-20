@@ -187,7 +187,7 @@ func (b *boot) applyGitHubClientConfigHooks(client *github.Client) {
 	// Per-repo pause (#6203). A live predicate over the shared config, so a
 	// pause taken in the dashboard narrows the very next enumeration and
 	// automerge sweep without a restart.
-	client.SetRepoPausedFunc(b.cfg.IsRepoQuiet)
+	client.SetRepoPausedFunc(b.cfg.IsRepoPaused)
 	// Red-main circuit breaker threshold (#13630), live per repo.
 	client.SetRedMainThresholdFunc(b.cfg.RepoRedMainThreshold)
 	// Base-read knobs (#22658), live per repo: whether a cancelled base run

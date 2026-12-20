@@ -1926,15 +1926,15 @@ type ActionableResult struct {
 	Clusters            []IssueCluster               `json:"clusters,omitempty"`
 	TotalByRepo         map[string]RepoCounts        `json:"total_by_repo,omitempty"`
 	WorkBreakdownByRepo map[string]RepoWorkBreakdown `json:"work_breakdown_by_repo,omitempty"`
-	WorkDetailsByRepo   map[string]RepoWorkDetails   `json:"work_details_by_repo,omitempty"`
+	// NotFoundRepos lists configured repos whose fetch returned HTTP 404 this
+	// pass; the repo reconciler follows renames or raises an alert for them.
+	NotFoundRepos     []string                   `json:"not_found_repos,omitempty"`
+	WorkDetailsByRepo map[string]RepoWorkDetails `json:"work_details_by_repo,omitempty"`
 	// StaleRepos lists repos whose fetch GitHub refused transiently this pass
 	// (rate limit, 429, 5xx) and whose share of the result is the previous
 	// successful enumeration instead (enumerate_lastgood.go). Consumers must
 	// treat the snapshot as stale, not as a drop in work.
 	StaleRepos []string `json:"stale_repos,omitempty"`
-	// NotFoundRepos lists configured repos whose fetch returned HTTP 404
-	// (renamed, deleted or no longer covered by the App installation).
-	NotFoundRepos []string `json:"not_found_repos,omitempty"`
 	// StaleSince is the time the stale share of the result was last fetched
 	// for real: the data is current as of then. Zero when nothing is stale.
 	StaleSince time.Time `json:"stale_since,omitzero"`
@@ -2426,10 +2426,10 @@ func (c *Client) EnumerateActionable(ctx context.Context) (*ActionableResult, er
 		if err != nil {
 			failedRepos++
 			lastFetchErr = err
-			recordNotFound(repo, err)
 			if !serveLastGood(repo, "issues", err) {
 				c.logger.Warn("failed to fetch issues", "repo", repo, "error", err)
 			}
+			recordNotFound(repo, err)
 			continue
 		}
 

@@ -231,11 +231,6 @@ func (s *Scheduler) activeReposForAgent(agentName string) (active, paused []stri
 	repos := s.cfg.ReposForAgent(agentName)
 	active = make([]string, 0, len(repos))
 	for _, repo := range repos {
-		// Archived/missing repos marked inactive by the reconciler are not
-		// offered to agents at all (neither active nor operator-paused).
-		if s.cfg.Project.IsRepoInactive(repo) {
-			continue
-		}
 		if s.cfg.IsRepoPaused(repo) {
 			paused = append(paused, repo)
 			continue

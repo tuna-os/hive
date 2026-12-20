@@ -90,7 +90,7 @@ func TestRepoReconciler_RenameArchiveAnd404(t *testing.T) {
 	advisoryIssues := map[string]int{"bootc-installer": 42}
 
 	rec := newRepoReconciler(cfg, ghClient, logger)
-	rec.SetConsumers(nil, nil, gov, advisoryIssues, nil)
+	rec.SetConsumers(gov, advisoryIssues, nil)
 	rec.SetDashboard(dashSrv)
 
 	ctx := context.Background()

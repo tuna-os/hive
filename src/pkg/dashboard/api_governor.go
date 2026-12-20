@@ -3770,6 +3770,9 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 		s.deps.Config.AutoMerge.SetCurrentBaseOverride(full, value)
 	}
 	s.deps.Config.PruneRepoPoliciesToWatched()
+	if s.deps.Config.Project.PruneInactiveRepos() && s.deps.GHClient != nil {
+		s.deps.GHClient.SetRepos(s.deps.Config.Project.ActiveRepos())
+	}
 
 	// Applied after the repo guards (which roll back on failure) so a rejected
 	// repo change cannot persist a cap edit that arrived in the same request.
@@ -3784,10 +3787,6 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 	if body.MaxPRsPerKick != nil {
 		v := *body.MaxPRsPerKick
 		s.deps.Config.Governor.KickLimits.MaxPRs = &v
-	}
-
-	if s.deps.Config.Project.PruneInactiveRepos() && s.deps.GHClient != nil {
-		s.deps.GHClient.SetRepos(s.deps.Config.Project.ActiveRepos())
 	}
 
 	if status, err := s.saveConfigStrict(); err != nil {

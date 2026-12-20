@@ -1,1 +1,0 @@
-- Build with Go 1.26.12 and `golang.org/x/net` v0.64.0 to clear the current govulncheck findings.

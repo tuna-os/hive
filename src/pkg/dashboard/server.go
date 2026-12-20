@@ -1717,7 +1717,6 @@ type FrontendReferenceRepo struct {
 type FrontendRepo struct {
 	Name             string `json:"name"`
 	Full             string `json:"full"`
-	Inactive         bool   `json:"inactive,omitempty"`
 	Issues           int    `json:"issues"`
 	PRs              int    `json:"prs"`
 	Mode             string `json:"mode,omitempty"`
@@ -1799,7 +1798,9 @@ type FrontendRepo struct {
 	// from one nobody has gotten to. By/At/Reason answer the question an
 	// unexplained pause always raises a week later (#4041/#4042): who did this,
 	// when, and why.
-	Paused      bool   `json:"paused,omitempty"`
+	Paused bool `json:"paused,omitempty"`
+	// Inactive marks a repo the reconciler stopped polling (archived).
+	Inactive    bool   `json:"inactive,omitempty"`
 	PausedBy    string `json:"pausedBy,omitempty"`
 	PausedAt    string `json:"pausedAt,omitempty"`
 	PauseReason string `json:"pauseReason,omitempty"`

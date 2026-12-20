@@ -77,7 +77,12 @@ func (b *boot) adoptGitHubClient(newClient *github.Client, newAppAuth *github.Ap
 	}
 	b.ghClient = newClient
 	b.appAuth = newAppAuth
-	b.repoReconciler.SetGHClient(newClient)
+	if rec := activeRepoReconciler.Load(); rec != nil {
+		rec.SetGHClient(newClient)
+		if b.ctx != nil {
+			go rec.ReconcileAll(b.ctx)
+		}
+	}
 	// Provider consumers (metrics and fleet-stats collectors, the scheduler's
 	// triage commenter) see the new client on their next read.
 	b.publishGitHubClient(newClient)

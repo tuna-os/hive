@@ -2894,14 +2894,14 @@ func (c *Client) priorBucketIssueCreate(ctx context.Context, claim effects.Claim
 	return res, true
 }
 
-// issueURLTailPattern matches the "…/{owner}/{repo}/issues/{number}" tail of a
+// issueURLPattern matches the "…/{owner}/{repo}/issues/{number}" tail of a
 // GitHub issue URL, host-agnostic like prURLPattern.
-var issueURLTailPattern = regexp.MustCompile(`[^/\s]+/[^/\s]+/issues/(\d+)`)
+var issueURLPattern = regexp.MustCompile(`[^/\s]+/[^/\s]+/issues/(\d+)`)
 
 // parseIssueNumberFromURL extracts the issue number from a GitHub issue URL,
 // the provenance the issue-create effect journals.
 func parseIssueNumberFromURL(issueURL string) (int, error) {
-	m := issueURLTailPattern.FindStringSubmatch(strings.TrimSpace(issueURL))
+	m := issueURLPattern.FindStringSubmatch(strings.TrimSpace(issueURL))
 	if m == nil {
 		return 0, fmt.Errorf("not a recognizable GitHub issue URL: %q", issueURL)
 	}

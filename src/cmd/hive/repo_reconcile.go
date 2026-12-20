@@ -34,10 +34,6 @@ type repoAlert struct {
 	message  string
 }
 
-// activeRepoReconciler is the running hive's reconciler, read by the eval cycle
-// to react to 404s seen during enumeration.
-var activeRepoReconciler atomic.Pointer[repoReconciler]
-
 // repoReconciler checks configured repositories against GitHub on startup,
 // daily, and when enumeration hits 404s. It follows 301 renames into runtime
 // config, marks archived repos inactive automatically, and pauses polling
@@ -49,8 +45,6 @@ type repoReconciler struct {
 	cfg            *config.Config
 	ghClient       *github.Client
 	dashSrv        *dashboard.Server
-	agentMgr       any // optional repoListConsumer
-	githubProxy    any // optional repoAllowlistConsumer
 	gov            *governor.Governor
 	advisoryIssues map[string]int
 	skipNextReload func()
@@ -89,24 +83,7 @@ func (r *repoReconciler) SetDashboard(dashSrv *dashboard.Server) {
 	}
 }
 
-// repoListConsumer is implemented by agent runtimes that cache the active repo
-// list exported to agent sessions.
-type repoListConsumer interface {
-	UpdateProjectRepos(repos []string, primaryRepo string)
-}
-
-// repoAllowlistConsumer is implemented by proxies that enforce a repo
-// allowlist and can swap it at runtime.
-type repoAllowlistConsumer interface {
-	SetRepos(org string, repos []string)
-}
-
-// SetConsumers wires the downstream consumers. agentMgr and githubProxy are
-// optional: each is updated only when it implements the matching interface
-// above (the externalised crux runtime and proxy read the repo list at boot).
 func (r *repoReconciler) SetConsumers(
-	agentMgr any,
-	githubProxy any,
 	gov *governor.Governor,
 	advisoryIssues map[string]int,
 	skipNextReload func(),
@@ -115,8 +92,6 @@ func (r *repoReconciler) SetConsumers(
 		return
 	}
 	r.mu.Lock()
-	r.agentMgr = agentMgr
-	r.githubProxy = githubProxy
 	r.gov = gov
 	r.advisoryIssues = advisoryIssues
 	r.skipNextReload = skipNextReload
@@ -176,23 +151,13 @@ func (r *repoReconciler) SyncConsumers() {
 		return
 	}
 	active := r.effectiveActiveReposLocked()
-	org := r.cfg.Project.Org
-	primary := r.cfg.Project.PrimaryRepo
 	repoCount := r.cfg.Project.RepoCount()
 	ghClient := r.ghClient
-	agentMgr := r.agentMgr
-	githubProxy := r.githubProxy
 	gov := r.gov
 	r.mu.Unlock()
 
 	if ghClient != nil {
 		ghClient.SetRepos(active)
-	}
-	if c, ok := agentMgr.(repoListConsumer); ok && c != nil {
-		c.UpdateProjectRepos(active, primary)
-	}
-	if c, ok := githubProxy.(repoAllowlistConsumer); ok && c != nil {
-		c.SetRepos(org, active)
 	}
 	if gov != nil {
 		gov.SetRepoCount(repoCount)
@@ -509,4 +474,55 @@ func splitRepoFull(full string) (owner, name string) {
 
 func archivedPrimaryAlertMessage(displayFull string) string {
 	return fmt.Sprintf("Primary repository %s is archived — marked inactive. Set another default repo in Settings → Repos so advisory issues can be maintained.", displayFull)
+}
+
+// activeRepoReconciler is the process-wide reconciler, set by
+// bootRepoReconciler. Its methods are nil-safe, so callers that run before
+// boot (or in tests) can use Load() without a guard.
+var activeRepoReconciler atomic.Pointer[repoReconciler]
+
+// bootRepoReconciler builds the reconciler once the GitHub client exists and
+// runs the startup pass, so a renamed or archived repo is corrected before the
+// first enumeration.
+func (b *boot) bootRepoReconciler() {
+	rec := newRepoReconciler(b.cfg, b.ghClient, b.logger)
+	activeRepoReconciler.Store(rec)
+	if b.ghClient == nil {
+		return
+	}
+	parent := b.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, repoReconcileBootTimeout)
+	defer cancel()
+	rec.ReconcileAll(ctx)
+}
+
+// startRepoReconcileLoop wires the late consumers (governor, advisory issue
+// map, config watcher, dashboard) and starts the 24h pass.
+func (b *boot) startRepoReconcileLoop() {
+	rec := activeRepoReconciler.Load()
+	if rec == nil {
+		return
+	}
+	var skip func()
+	if b.configWatcher != nil {
+		skip = b.configWatcher.SkipNext
+	}
+	rec.SetConsumers(b.gov, b.advisoryIssues, skip)
+	rec.SetDashboard(b.dashSrv)
+	go rec.StartDaily(b.ctx)
+}
+
+// syncRepoList pushes the effective active repo list to the GitHub client
+// after the configured list changed (reload, saved override, hub claim).
+func (b *boot) syncRepoList() {
+	if rec := activeRepoReconciler.Load(); rec != nil {
+		rec.SyncAfterReposChanged()
+		return
+	}
+	if b.ghClient != nil {
+		b.ghClient.SetRepos(b.cfg.Project.ActiveRepos())
+	}
 }

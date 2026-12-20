@@ -73,12 +73,12 @@ permissions:
 
 concurrency:
   group: podman-rootless-lane-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   rootless-probe:
     name: rootless startup, exit-77, and egress gate
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 20
 
     steps:

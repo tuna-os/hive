@@ -24,7 +24,7 @@ func TestBuildRepos_MarksInactiveAndContributeSkips(t *testing.T) {
 		},
 	}
 
-	repos := buildRepos(cfg, &github.ActionableResult{})
+	repos := buildRepos(cfg, &github.ActionableResult{}, governor.State{})
 	if len(repos) != 2 {
 		t.Fatalf("len(repos) = %d, want 2", len(repos))
 	}

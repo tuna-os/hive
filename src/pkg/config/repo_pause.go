@@ -99,18 +99,6 @@ func (c *Config) IsRepoPaused(repo string) bool {
 	return paused
 }
 
-// IsRepoQuiet reports whether agent activity on repo is stopped for any reason:
-// an operator pause, or the repo reconciler marking it inactive (archived on
-// GitHub). Enforcement points that gate agent work use this; operator-facing
-// pause surfaces keep IsRepoPaused so an automatic deactivation never reads as
-// an operator decision.
-func (c *Config) IsRepoQuiet(repo string) bool {
-	if c == nil {
-		return false
-	}
-	return c.IsRepoPaused(repo) || c.Project.IsRepoInactive(repo)
-}
-
 // PausedRepoSet returns the org-qualified, lower-cased key of every paused
 // repo. It is for components that want a snapshot rather than a live predicate.
 func (c *Config) PausedRepoSet() map[string]bool {
@@ -168,15 +156,12 @@ func (c *Config) ActiveRepos() []string {
 	if c == nil {
 		return nil
 	}
-	// Inactive repos (archived or missing on GitHub, set by the repo
-	// reconciler) are dropped first; pause then narrows what is left.
-	base := c.Project.ActiveRepos()
 	paused := c.PausedRepoSet()
 	if len(paused) == 0 {
-		return base
+		return c.Project.Repos
 	}
-	out := make([]string, 0, len(base))
-	for _, repo := range base {
+	out := make([]string, 0, len(c.Project.Repos))
+	for _, repo := range c.Project.Repos {
 		if paused[repoPauseKey(c.Project.Org, repo)] {
 			continue
 		}

@@ -79,12 +79,12 @@ permissions:
 
 concurrency:
   group: quadlet-gate-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   quadlet-gate:
     name: quadlet --dryrun, rootful and --user
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
 
     env:

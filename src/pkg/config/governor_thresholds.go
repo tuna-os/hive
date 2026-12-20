@@ -192,7 +192,7 @@ func (g GovernorConfig) EffectiveThreshold(modeName string, repoCount int) int {
 }
 
 // RepoCount returns the number of active repos this hive watches, for threshold
-// scaling. A hive with an empty repos: list still watches at least its primary
+// scaling. A hive with no active repos still watches at least its primary
 // repo, so the floor is 1.
 func (p ProjectConfig) RepoCount() int {
 	if n := len(p.ActiveRepos()); n > 0 {

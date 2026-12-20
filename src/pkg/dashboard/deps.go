@@ -480,8 +480,8 @@ type Dependencies struct {
 	// disables recording, enforcement and the /api/claims routes.
 	IssueClaims *claims.Ledger
 	HookFire    func(context.Context, hooks.Payload)
-	// OnReposUpdated runs after the dashboard saves a changed repo list, so the
-	// repo reconciler can re-sync consumers and re-check GitHub state.
+	// OnReposUpdated runs after the repo list is saved from the dashboard so
+	// the reconciler re-syncs and re-checks the new list.
 	OnReposUpdated func()
 	CELTrigger     func(context.Context, celtrigger.NormalizedEvent, string)
 	// RunBurndown optionally projects cheap convergence progress for one run

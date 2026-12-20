@@ -1362,10 +1362,6 @@ func (b *boot) wireBootClosures() {
 			HookFire: func(ctx context.Context, p hooks.Payload) {
 				hookDispatcher().Fire(ctx, p)
 			},
-			OnReposUpdated: func() {
-				b.repoReconciler.SyncAfterReposChanged()
-				b.repoReconciler.ReconcileAll(b.ctx)
-			},
 			OnACMMLevelChanged: b.onACMMLevelChanged,
 			RunBurndown: func(ctx context.Context, key string) (*dashboard.RunBurndown, error) {
 				w := b.cfg.Governor.WorkSource.Wavefront
@@ -1505,6 +1501,10 @@ func (b *boot) wireBootClosures() {
 				b.syncMentionRuntime()
 				configureEscalationDispatcher(b.ctx, b.cfg, b.notifier, b.dashSrv.AgentAuditSink(), b.logger)
 			},
+			OnReposUpdated: func() {
+				b.syncRepoList()
+				activeRepoReconciler.Load().ReconcileAll(b.ctx)
+			},
 			EnumerateFunc: func() {
 				runEvalCycle(b.evalContext(), b.cfg, b.ghClient, b.gov, b.sched, b.agentMgr, b.dashSrv, b.notifier, b.beadStores, b.tokenCollector, b.metricsCollector, b.nousState, &b.lastActionable, &b.lastMergeVerdicts, b.advisoryStore, b.advisoryIssues, nil, b.approvalDesk, evalSourceEnumerate, b.logger)
 			},
@@ -1629,31 +1629,13 @@ func (b *boot) bootGitHubWith(deps bootGitHubDeps) {
 	// Long-lived consumers read the client through this provider, never a
 	// captured b.ghClient, so every rebuild reaches them (#9621).
 	b.publishGitHubClient(b.ghClient)
+	b.bootRepoReconciler()
 }
 
 // bootGovernor constructs the governor and scheduler, wires the prompt and
 // definition resolvers, restores the persisted history the governor and
 // dashboard sparklines seed from, and enables the knowledge primer.
-// syncWatchedRepos pushes the effective active repo list to the GitHub client
-// and the other consumers that cache it, after config changed it.
-func (b *boot) syncWatchedRepos() {
-	if b.repoReconciler != nil {
-		b.repoReconciler.SyncAfterReposChanged()
-		return
-	}
-	b.ghClient.SetRepos(b.cfg.Project.ActiveRepos())
-}
-
 func (b *boot) bootGovernor() {
-	// Reconcile the configured repo list with GitHub before anything caches it:
-	// a renamed repo is followed, an archived one marked inactive.
-	b.repoReconciler = newRepoReconciler(b.cfg, b.ghClient, b.logger)
-	activeRepoReconciler.Store(b.repoReconciler)
-	if b.ghClient != nil {
-		bootCtx, bootCancel := context.WithTimeout(b.ctx, repoReconcileBootTimeout)
-		b.repoReconciler.ReconcileAll(bootCtx)
-		bootCancel()
-	}
 	// The user write-token client (userGHClient) was removed: every GitHub write
 	// — issues, PRs, comments, merges, and the advisory digest — now goes through
 	// the hive's App installation token (ghClient / hivecommons-hive[bot]). The
@@ -2021,7 +2003,7 @@ func (b *boot) bootAdvisoryWith(deps bootAdvisoryDeps) bool {
 		// pause taken or a scope edited mid-run reaches the next agent launch
 		// without rebuilding this context.
 		Repos:            b.cfg.Project.Repos,
-		RepoPaused:       b.cfg.IsRepoQuiet,
+		RepoPaused:       b.cfg.IsRepoPaused,
 		AgentRepos:       b.cfg.ReposForAgent,
 		AgentPrimaryRepo: b.cfg.PrimaryRepoForAgent,
 		PrimaryRepoName:  b.cfg.Project.PrimaryRepo,
@@ -2891,7 +2873,7 @@ func (b *boot) bootStateWith(deps bootStateDeps) {
 		}
 		if b.saved.ConfigOverrides != nil {
 			applyConfigOverrides(b.cfg, b.saved.ConfigOverrides)
-			b.syncWatchedRepos()
+			b.syncRepoList()
 			b.observeWritebackRepos()
 			b.ghClient.SetHoldLabels(b.githubHoldLabels())
 			b.reconcileClankerModeEntries()
@@ -4586,7 +4568,7 @@ func (b *boot) bootWatchersWith(deps bootWatchersDeps) {
 		nextACMMLevel = b.cfg.ACMMLevelOrZero()
 
 		// Re-sync subsystems that cache config values
-		b.syncWatchedRepos()
+		b.syncRepoList()
 		// project.reference_repos: the file carries only the hand-written
 		// entries, so the derived ones are merged back now and re-listed
 		// from the request issues in the background (hivecommons/hive#18159).
@@ -4753,6 +4735,7 @@ func (b *boot) bootWatchersWith(deps bootWatchersDeps) {
 	// (hivecommons/hive#19561).
 	config.SetExternalChangeObserver(func(string) { b.configWatcher.Trigger() })
 	deps.startConfigWatcher(b.ctx, b.configWatcher)
+	b.startRepoReconcileLoop()
 
 	// Persist operator pause/resume into the on-disk config so it survives
 	// restarts and upgrades. Without this, a pod restart rebuilt every agent
@@ -4954,7 +4937,7 @@ func (b *boot) bootProxyWith(deps bootProxyDeps) {
 		// rests on: whatever an agent believes, a write to a paused repo is
 		// answered with a 403 here. The predicate reads live config, so pausing
 		// a repo in the dashboard takes effect on the next request.
-		b.githubProxy.SetRepoPausedFunc(b.cfg.IsRepoQuiet)
+		b.githubProxy.SetRepoPausedFunc(b.cfg.IsRepoPaused)
 		// Per-repo custom agents (#6204). This is the deterministic refusal the
 		// feature rests on: whatever an agent believes, a write to a repo it is
 		// not scoped to is answered with a 403 here. The predicate reads live
@@ -7040,7 +7023,7 @@ func (b *boot) bootHeartbeatWith(deps bootHeartbeatDeps) {
 				// config-watcher reload path). The issue filter is cached the same
 				// way, so re-install it too — a hub-delivered filter must take
 				// effect on the next enumeration, not the next restart.
-				b.syncWatchedRepos()
+				b.syncRepoList()
 				b.observeWritebackRepos()
 				if b.metricsCollector != nil {
 					b.metricsCollector.SetProjectScope(b.cfg.Project.Org, metricsPrimaryRepo(b.cfg.Project), b.cfg.Project.Repos, b.cfg.EffectiveAIAuthor())
@@ -7335,15 +7318,6 @@ func (b *boot) runLoop() { b.runLoopWith(defaultRunLoopDeps()) }
 // runLoopDeps.
 func (b *boot) runLoopWith(deps runLoopDeps) {
 	b.noteBootPhase(bootPhaseFirstEval)
-	if b.repoReconciler != nil {
-		var skipNext func()
-		if b.configWatcher != nil {
-			skipNext = b.configWatcher.SkipNext
-		}
-		b.repoReconciler.SetConsumers(b.agentMgr, b.githubProxy, b.gov, b.advisoryIssues, skipNext)
-		b.repoReconciler.SetDashboard(b.dashSrv)
-		go b.repoReconciler.StartDaily(b.ctx)
-	}
 	initialEvalInterval, initialMode := evalIntervalAndModeForConfig(b.cfg, b.ghClient, b.logger)
 	b.logger.Info("entering governor loop", "interval_seconds", int(initialEvalInterval.Seconds()), "eval_mode", initialMode)
 	lastEvalInterval := initialEvalInterval
