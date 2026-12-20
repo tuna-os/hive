@@ -20,10 +20,9 @@
 # restored by anything, yet they keep occupying quota and evicting live entries.
 # Measured at the time of writing: ~2.7 GB held by five already-merged branches.
 #
-# Deliberately NOT changing docker.yml's cache strategy. Those exports are
-# already tuned with measurements recorded in comments there (whole-image
-# mode=max was removed for costing 130-225s per job at ~0 reuse). Reclaiming
-# dead-branch entries gets the quota back without touching a tuned hot path.
+# docker.yml's exports (and v2-ci.yml's) moved to the hive-buildcache GHCR
+# registry cache in #375; type=gha remains only as a cache-from fallback for one
+# release. This prune still reclaims the legacy dead-branch entries.
 name: Cache Prune
 
 on:
