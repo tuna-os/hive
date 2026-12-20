@@ -690,13 +690,11 @@ func (l *Lane) checks(ctx context.Context, repo, branch, head string, labels []s
 		}
 		switch ghub.ClassifyRequiredCheck(run.Status, run.Conclusion) {
 		case ghub.CheckFailed:
+			reason := fmt.Sprintf("required check %q finished as %s on head %s", name, run.Conclusion, short(head))
 			if name == E2EProofGateCheck && needsE2EProof(labels) {
-				// The PR is skipped, not dropped, until the proof lands.
-				missing = true
-				waiting = append(waiting, fmt.Sprintf("%s (%s)", name, run.Conclusion))
-				continue
+				reason = fmt.Sprintf("%s: the PR is labelled needs-e2e or e2e-proof-required and its proof gate failed, so it leaves the lane", reason)
 			}
-			return checkVerdict{outcome: ghub.CheckFailed, reason: fmt.Sprintf("required check %q finished as %s on head %s", name, run.Conclusion, short(head))}
+			return checkVerdict{outcome: ghub.CheckFailed, reason: reason}
 		case ghub.CheckWait:
 			if strings.EqualFold(run.Status, "completed") {
 				missing = true
