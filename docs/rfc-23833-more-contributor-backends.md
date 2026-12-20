@@ -121,9 +121,32 @@ Registered as a T3, headless-only, host-installed backend per the re-verificatio
 - Refusal gate: local mode refuses without `HIVE_OPENCLAW_DANGEROUSLY_RUN_UNCONFINED=1`; container mode refuses up front (not in the contributor image, not in K8S_HEADLESS_BACKENDS, per decision 1).
 - Openclaw joins HEADLESS_STREAMING_BACKENDS so the startup deadline bounds the silent bad-credential retry; no end-to-end healthy task run is claimed (no valid credential was available for one, same caveat as slices 1 and 2).
 
+## jcode pilot lane (#380)
+
+Source: the maintainer's comments on tuna-os/hive#380 (issuecomment-7847553673, issuecomment-7857196646, issuecomment-7860044033).
+
+- Upstream: 1jehuang/jcode, MIT, curl installer, v1.10.1, headless `jcode run`.
+- Measured floor: `jcode --version` peaks at 23.3 MiB RSS and 30 ms wall, against pi at 107 MiB and 373 ms.
+- Accounts:
+  - Claude x2: native OAuth and multi-account, yes.
+  - Gemini: Code Assist OAuth, yes. The Ultra tier is unproven.
+  - Muse: two routes (a pay-as-you-go API key and an experimental subscription device flow), unverified, so it stays on pi.
+  - Kiro: jcode has no provider, so it stays on pi.
+- MCP is stdio only.
+- Decision (2026-12-18): jcode becomes a pilot lane for Claude and Gemini accounts only. It runs in an isolated HOME (`~/pilot-homes/jcode`) with a concurrency cap and a slice quota of CPUQuota=400% / MemoryMax=8G. It is not a sole replacement for pi, and there is no production switch without an owner call.
+- Rollback criteria (any one reverts the lane to tmux/pi immediately):
+  - Capture mismatch vs tmux on real harness TUI, or lost input/paste bug
+  - Session loss without re-claim <60s after supervisor crash/kill -9
+  - Supervisor RSS >50MB @50 sessions or marginal >1MB/session
+  - jcode task success materially below pi on same queue (2+ failures attributable to harness, not model/quota)
+  - Load/disk pressure attributable to pilot lane
+- Pending: the 1/10/50-session PSS numbers and the task-success comparison against pi are still to be measured on karnataka and go to #379.
+
+Hive's contributor-backend registry is unchanged. Registering jcode as a host-installed, refusal-gated T3 backend would be its own later slice, one PR, with the flag transcripts that src/docs/backend-support-tiers.md requires, and only after the pilot passes its gate.
+
 ## Out of scope as backends
 
-No headless CLI task shape: Claude Cowork, Roo Code, Continue, Devin, OpenDesign, Cursor desktop. Antigravity IDE and Kiro IDE are reached by 9Router through MITM interception, not by a CLI hive can launch; agy already covers Antigravity CLI. Names with no upstream binary evidence yet (jcode, ForgeCode, Smelt) need a binary and docs link before discussion. CodeWhale has since been identified as the renamed DeepSeek TUI and is registered (slice 2).
+No headless CLI task shape: Claude Cowork, Roo Code, Continue, Devin, OpenDesign, Cursor desktop. Antigravity IDE and Kiro IDE are reached by 9Router through MITM interception, not by a CLI hive can launch; agy already covers Antigravity CLI. Names with no upstream binary evidence yet (ForgeCode, Smelt) need a binary and docs link before discussion. jcode now has binary and docs evidence and is being piloted under tuna-os/hive#380. CodeWhale has since been identified as the renamed DeepSeek TUI and is registered (slice 2).
 
 ## Decisions requested
 
