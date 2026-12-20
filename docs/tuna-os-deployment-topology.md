@@ -108,11 +108,11 @@ cuts a first `v7.x` release. That release must have a `v6 → v7` section in its
 `UPGRADE.md`. Check upstream once a week at most. Comment on the issue only
 when the v7 release state changes.
 
-**Upstream v7 state (checked 2026-12-20).** Upstream has tagged v7 releases
-(v7.0.0 through v7.2.1; v7.2.0 on 2026-12-19, v7.2.1 on 2026-12-20), but
-`UPGRADE.md` at v7.2.1 still ends its version sections at `v4 → v5` and has
-no `v6 → v7` section. The second condition above is not met, so the School and
-Reef move to v7 stays deferred.
+**Upstream v7 state (checked 2026-12-20).** Upstream has tagged v7.0.0 through
+v7.2.1. It released v7.2.0 on 2026-12-19 and v7.2.1 on 2026-12-20. The
+`UPGRADE.md` file at v7.2.1 has no `v6 → v7` section. Its last version section
+is `v4 → v5`. So the second condition above is not met. The School and Reef
+move to v7 stays deferred.
 
 **Order of the v7 move.** When v7 is ready, move School first. Check
 that the contributor relay reconnects and tasks complete, then move Reef.
