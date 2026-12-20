@@ -78,9 +78,9 @@ func TestRepoReconciler_RenameArchiveAnd404(t *testing.T) {
 			Repos:       []string{"bootc-installer", "wootc", "PaperWM"},
 			PrimaryRepo: "bootc-installer",
 		},
-		Agents: map[string]config.AgentConfig{
-			"scanner": {Backend: "claude"},
-		},
+	}
+	cfg.Agents = map[string]config.AgentConfig{
+		"scanner": {Backend: "claude"},
 	}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
