@@ -2504,7 +2504,7 @@ jobs:
               if (failed.length > 0) {
                 detail += '\n\n### Failed jobs\n\n' + failed.slice(0, 30).map(j => `- [${j.name}](${j.html_url}) (${j.conclusion})`).join('\n');
               }
-              const pattern = /--- FAIL: |^FAIL\s|panic: |::error::/;
+              const pattern = /--- FAIL: |^FAIL\s|panic: |::error::|##\[error\]/;
               const seen = new Set();
               for (const j of failed.slice(0, 6)) {
                 if (seen.size >= 20) break;

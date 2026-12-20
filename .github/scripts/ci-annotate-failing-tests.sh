@@ -8,7 +8,7 @@ label="${2:?slice label required}"
 
 [ -s "$log" ] || exit 0
 
-grep -E -- '--- FAIL: ' "$log" 2>/dev/null \
+grep -E -- '^[[:space:]]*--- FAIL: ' "$log" 2>/dev/null \
   | sed -E 's/^[[:space:]]*--- FAIL: ([^[:space:]]+).*/\1/' \
   | awk '!seen[$0]++' \
   | head -n 20 \

@@ -212,6 +212,10 @@ jobs:
       if: steps.select.outputs.run == 'true'
       working-directory: .
       run: bash .github/scripts/test-rest-selector.sh
+    - name: Failing-test annotation script tests
+      if: steps.select.outputs.run == 'true'
+      working-directory: .
+      run: bash .github/scripts/test-ci-annotate-failing-tests.sh
     - name: Vet
       if: steps.select.outputs.run == 'true'
       run: go vet ./...
