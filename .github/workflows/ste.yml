@@ -30,7 +30,7 @@ on:
       - .ste-budget
       - .github/workflows/ste.yml
   push:
-    branches: [v4]
+    branches: [v5, v6, v7]
     paths:
       - '**.md'
       - '**.mdx'
