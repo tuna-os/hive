@@ -212,6 +212,10 @@ jobs:
       if: steps.select.outputs.run == 'true'
       working-directory: .
       run: bash .github/scripts/test-rest-selector.sh
+    - name: Failing-test annotation script tests
+      if: steps.select.outputs.run == 'true'
+      working-directory: .
+      run: bash .github/scripts/test-ci-annotate-failing-tests.sh
     - name: Vet
       if: steps.select.outputs.run == 'true'
       run: go vet ./...
@@ -706,6 +710,7 @@ jobs:
           file: src/Dockerfile
           smoke: 'true'
           cache_from: |
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/hive-buildcache:tmux-linux-amd64
             type=gha,scope=tmux-linux-amd64
             type=registry,ref=ghcr.io/${{ github.repository_owner }}/hive-buildcache:whisper-linux-amd64
         - name: hub
@@ -715,7 +720,9 @@ jobs:
         - name: contributor
           file: src/Dockerfile.contributor
           smoke: 'false'
-          cache_from: type=gha,scope=contributor-linux-amd64
+          cache_from: |
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/hive-buildcache:contributor-linux-amd64
+            type=gha,scope=contributor-linux-amd64
         - name: mx
           file: src/Dockerfile.mx
           smoke: 'false'
@@ -866,6 +873,7 @@ jobs:
         sbom: false
         outputs: type=oci,oci-mediatypes=true,dest=/tmp/hive-oci.tar,tar=true
         cache-from: |
+          type=registry,ref=ghcr.io/${{ github.repository_owner }}/hive-buildcache:tmux-linux-amd64
           type=gha,scope=tmux-linux-amd64
           type=registry,ref=ghcr.io/${{ github.repository_owner }}/hive-buildcache:whisper-linux-amd64
         build-args: |
@@ -888,6 +896,7 @@ jobs:
         sbom: false
         outputs: type=oci,oci-mediatypes=true,dest=/tmp/hive-oci.tar,tar=true
         cache-from: |
+          type=registry,ref=ghcr.io/${{ github.repository_owner }}/hive-buildcache:tmux-linux-amd64
           type=gha,scope=tmux-linux-amd64
           type=registry,ref=ghcr.io/${{ github.repository_owner }}/hive-buildcache:whisper-linux-amd64
         build-args: |

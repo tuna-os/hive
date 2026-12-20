@@ -154,6 +154,7 @@ A terminal agent is a power tool: you hold it, aim it, and it stops when you sto
 - [Monitoring a hive with Prometheus and Grafana](monitoring.md)
 - [Securing your hive: a first-time operator's guide](securing-your-hive.md)
 - [Community and support](community.md)
+- [Agent harness footprint](agent-harness-footprint.md) — research record for #379: per-session memory and CPU of pi, codex, crush and other harnesses, and a script to measure active sessions.
 - [Deprecated knowledge entries](knowledge-deprecations.md) — stale knowledge-store entries and the page that now owns each claim.
 - [Documentation map](documentation-map.md)
 

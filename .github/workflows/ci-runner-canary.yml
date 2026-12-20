@@ -128,7 +128,14 @@ jobs:
           exit $bad
       - name: Docker daemon reachable
         run: timeout 60 docker info --format '{{.ServerVersion}}'
+      # Issue #406: GitHub-hosted runners (the ubuntu-latest fallback when
+      # HIVE_RUNNER_LABELS is unset) have less than MIN_FREE_DISK_GB free by
+      # design, so only measure disk on a self-hosted pool.
+      - name: Free disk skipped (GitHub-hosted runner)
+        if: ${{ runner.environment != 'self-hosted' }}
+        run: echo "::notice::Free-disk check skipped because this job ran on a GitHub-hosted runner (HIVE_RUNNER_LABELS does not select a self-hosted pool)."
       - name: Free disk
+        if: ${{ runner.environment == 'self-hosted' }}
         run: |
           set -u
           for p in "$RUNNER_TEMP" "$GOMODCACHE" "$RUNNER_TOOL_CACHE"; do
