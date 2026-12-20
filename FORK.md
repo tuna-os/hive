@@ -54,6 +54,8 @@ moves to `tuna/v6` or upstream, and is not extended here).
 | `aff6235`, `1b20eb5`, `48b263d`, `469f7f7`, `dbc7aa7`, `e1dae3e`, `d92a453` | Agent onboarding files (#34), root `tests/` runner (#254), e2e smoke test (#255), contract tests for `bin/` scripts, kick-outcome-tracker tests | Upstream candidate |
 | `b63270e`, `f55270163` | TunaOS Hive Constellation hub-front assets; embedded SaaS dashboard asset (#159) | Fork-only (branding); #159 is an upstream candidate |
 | `77b0c5d`, `5a5394780`, `14aa61a`, `b34178c`, `f6d9289` to `c748786`, `fa6506b`, `d286e63`, `fe426bd` and other docs commits | Fork scope, personas, observability notes, fleet records, Tuna OS examples, deployment roles, contribute-page text (#1, #13, #45, #79, #164 to #173, #177, #213, #217, #251, #277, #278, #305) | Fork-only docs, except #45, #251, #277 and #278, which are upstream candidates |
+| `29ce4f0` | `OWNERS` and `.github/CODEOWNERS` name the fork owner (`hanthor`) instead of upstream's maintainers (#19, #374) | Fork-only: ownership of the fork |
+| `e341848`, `fbd1666`, `4ac54cf`, `37984878`, `677ce2f` | Self-reconcile Unknown ops (#285), audit-log correlation (#390), `tools/acp-probe` (#387), coverage thresholds file (#391), daily govulncheck (#394) | Upstream candidate, except #394, which is fork-only (it covers fleet refs and `tools/hive-health`); #390 and #387 are **feature exceptions** awaiting upstreaming |
 
 None of the upstream candidates has an upstream pull request recorded yet; that
 work is tracked in [#2](https://github.com/tuna-os/hive/issues/2).
@@ -81,11 +83,16 @@ current. A fork that is synced by hand is behind by hundreds of commits within
 a week, which means upstream bug fixes and security hardening reach the Tuna OS
 fleet on no defined schedule.
 
-Syncs are manual and on demand. No drift budget or automation is adopted. An
-automated sync is proposed in
-[#18](https://github.com/tuna-os/hive/issues/18). Until it lands, treat "how far
-behind is this fork?" as a question to answer before relying on any upstream fix
-being present.
+Syncs are manual, by hive pull request, and monthly. The drift budget is one
+month: when a sync is due, the fork is at most one month behind. The sync
+procedure and the sync log below are the contract decided in
+[#18](https://github.com/tuna-os/hive/issues/18). A scheduled workflow that
+opens the sync PR is not part of it: it needs a maintainer to add a file under
+`.github/workflows/`, and its text is in a comment on #18.
+
+Upstream froze `v4` on 2026-10-05, so a monthly merge now brings in only the
+commits upstream still back-ports. The fleet runs the `v6` pilot line, which
+has its own rebase cycle. This contract covers `v4` only.
 
 ### Sync procedure
 
@@ -103,7 +110,19 @@ is missing.
    commit. Never squash: a squash re-creates duplicated history. Re-apply the CI
    `runs-on:` delta if the merge overwrites it, and refresh the delta table above.
 3. Open a pull request against `v4`. The normal `v4` CI must pass before merge.
-4. Rollback: revert the merge commit.
+4. Record the ahead/behind count from before and after the merge in the PR
+   description, and add one row to the sync log below.
+5. Rollback: revert the merge commit.
+
+### Sync log
+
+Newest last.
+
+| Date | Behind before | Ahead before | Behind after | Ahead after | PR |
+| --- | --- | --- | --- | --- | --- |
+| 2026-09-02 | 301 | 2 | 357 | 2 | [#9](https://github.com/tuna-os/hive/pull/9) (upstream landed 96 more commits that day) |
+| 2026-09-05 | 357 | 2 | 0 | 7 | [#30](https://github.com/tuna-os/hive/pull/30) |
+| 2026-12-09 (measured, no sync) | 1278 | 96 | — | — | Next sync is due |
 
 ## Where to send things
 
@@ -126,8 +145,6 @@ should go upstream.
 These files are inherited verbatim and are kept unedited so the fork stays cheap
 to rebase. Read them as upstream's, and scope them with this page:
 
-- `OWNERS` — the KubeStellar Maintainer Committee. It governs merges upstream,
-  not in this fork.
 - `GOVERNANCE.md` — upstream's decision-making process, including the RFC and
   supermajority rules.
 - `ROADMAP.md` — upstream's release-line trajectory (v4, v5). This fork has no
@@ -137,6 +154,10 @@ to rebase. Read them as upstream's, and scope them with this page:
 - `SECURITY.md` — upstream's disclosure policy; see the routing table above.
 - `CONTRIBUTING.md` and `CODE_OF_CONDUCT.md` — upstream's, and they apply to
   contributions sent upstream.
+
+`OWNERS` and `.github/CODEOWNERS` are the exception: they name the fork owner
+(hanthor), not upstream's Maintainer Committee, whose roster stays in upstream's
+`GOVERNANCE-HIVE.md` and in the `OWNERS` file of `hivecommons/hive`.
 
 ## Where the fleet runs
 
@@ -156,6 +177,10 @@ the image's own file plus the `bb82aed` change below
 The Matrix pilot also mounts its commit-matched dashboard HTML over
 `/opt/hive/proxy/public/index.html`: replacing only the Go binary leaves the
 public browser UI on the old image's page.
+
+What the `OMP_AUTH_BROKER_TOKEN` handed to agents can do is not yet recorded;
+the [OMP broker token runbook](docs/omp-broker-token-runbook.md) holds the
+grant record and the rotation checklist.
 
 Current pins: Reef and School `e0c044e15`; Hub remains on `230f745`.
 The operator scoped this rollout to passive Code activity on the two spokes.
@@ -186,7 +211,7 @@ Pilot-line patches and upstream dispositions:
 | `bb82aed` | Node proxy admits `POST /api/gh-user-auth/start` and `/poll` and passes `hive_session` requests to the Go API, so device-flow sign-in works on direct-route spokes. Also mounted as `proxy/server.js` | Reported upstream: hivecommons/hive#15872 |
 | `d33143c` | Hub reads spoke proof tokens from `/data/saas/spoke-tokens/<hive-id>` before trying `kubectl`, so hub-proxied single sign-on works for a Compose fleet. Staged, not in use until the hub has a GitHub OAuth app | Pilot |
 | `62dbda5` | `ioscan.classifier.backend: omp`: the semantic classifier runs through omp and the auth broker (school and reef: `anthropic/claude-haiku-4-5`; agents moved from `github-copilot/gpt-6-luna` to `openai-codex/gpt-6-luna` the same night) | Proposed upstream: hivecommons/hive#15873 |
-| `230f745` | `revert_sheriff`: when a merge turns a required check red on the default branch, find the merge, re-run its failing job once, and (propose mode) open a held `hive/revert` + `fixes-main` revert PR ([tuna-os/hive#170](https://github.com/tuna-os/hive/pull/170)). School runs it in **shadow** mode for `tunaos`, `tunaos-packages`, `corral`, `tacklebox` | Pilot (SDLC HIVE-8 / TUNA-4) |
+| `230f745` | `revert_sheriff`: when a merge turns a required check red on the default branch, find the merge, re-run its failing job once, and (propose mode) open a held `hive/revert` + `fixes-main` revert PR ([tuna-os/hive#170](https://github.com/tuna-os/hive/pull/170)). School ran it in **shadow** mode for `tunaos`, `tunaos-packages`, `corral`, `tacklebox` | Ignored on stock upstream v6.80.0 since 2026-12-04: the fleet no longer runs this commit, and School's `revert_sheriff` config key does nothing until upstream has the feature. Kept, not retired: it goes upstream as a generic feature ([#247](https://github.com/tuna-os/hive/issues/247)). Was a pilot (SDLC HIVE-8 / TUNA-4) |
 | `71ce0ef56` | Ambient Matrix pilot: Rain, Cascade, Ghost coder and Terminal effects from upstream #15945, #15946, #15967, #15982, #15977, #16020, #15985 and #16046, adapted to v6. Also gates sheriff CI recovery through upstream's shared `ci_rerun` writeback policy | Upstream feature ports, fork integration [#172](https://github.com/tuna-os/hive/pull/172); opt-in per spoke, no Twitch broadcast |
 | `637bae44f` | Matrix observations use resolved `owner/name`, not a short `project.repos` display name. Short names otherwise fail the exact Matrix allowlist and silently discard every patch | Fork fix with regression case; CI passed, deployed to Reef and School |
 | `e0c044e15` | Passive Code activity: full green additions/red removals, separate in-progress/pushed provenance, managed and isolated-agent-owned temporary workspace snapshots, whole-block privacy/bounds, pause and explicit replay | Fork [#174](https://github.com/tuna-os/hive/pull/174); exact-source CI passed; deployed to Reef and School with separate workspace consent. Proposed upstream as held [RFC #16137](https://github.com/hivecommons/hive/issues/16137) to supersede the Matrix code view, with screenshots; workspace capture is a separate maintainer decision and neither is accepted upstream |

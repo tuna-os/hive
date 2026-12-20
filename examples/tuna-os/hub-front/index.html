@@ -192,7 +192,7 @@
           <option value="copilot">GitHub Copilot</option>
           <option value="codex">Codex</option>
           <option value="goose">Block Goose</option>
-          <option value="gemini">Gemini CLI</option>
+          <option value="agy">Google Antigravity CLI (agy)</option>
           <option value="bob">IBM Bob</option>
           <option value="pi">Pi</option>
         </select>
@@ -204,14 +204,16 @@
         <span>Start or resume — Bash on Linux, macOS, or Windows Git Bash</span>
         <button type="button" class="btn-copy" id="cta-copy-btn" disabled>Copy command</button>
       </div>
-      <pre><code id="cta-code">Loading verified setup bundle…</code></pre>
+      <pre><code id="cta-code">Preparing setup command…</code></pre>
     </div>
     <p class="contribute-lead">Before starting: install <a class="link" href="https://git-scm.com/downloads">Git</a>,
       <a class="link" href="https://cli.github.com/">GitHub CLI (gh)</a>, <a class="link" href="https://jqlang.org/download/">jq</a>,
-      curl, and a running <a class="link" href="https://docs.docker.com/get-started/get-docker/">Docker</a> or
+      <a class="link" href="https://just.systems/man/en/installation.html">just</a>, and a running <a class="link" href="https://docs.docker.com/get-started/get-docker/">Docker</a> or
       <a class="link" href="https://podman.io/docs/installation">Podman</a>. Install and sign in to your selected agent CLI.
-      The wrapper reuses working <code>just</code>, or installs it into <code>~/.local/bin</code>
-      without sudo after verifying the pinned installer. Errors stop setup before the relay starts.</p>
+      If setup asks for a hub, export <code>HIVE_HUB</code> to the value given in the
+      <a class="link" href="https://school.tunaos.org/contribute">School</a> or
+      <a class="link" href="https://reef.tunaos.org/contribute">Reef</a> contribute guide.
+      Errors stop setup before the relay starts.</p>
     <details><summary>What runs, what it costs, and how to stop</summary>
       <p>Your chosen provider bills your usage or consumes your subscription quota. Agents receive work from the hives,
         run inside a container, and may change repositories according to their granted trust tier.
@@ -397,50 +399,28 @@
   poll();
 })();
 
-  /* Bundle bytes and their digest are published together in hub-front. */
   (function(){
-    var beSel=document.getElementById('cta-backend'), release=null;
+    var beSel=document.getElementById('cta-backend');
     var code=document.getElementById('cta-code'), moveCode=document.getElementById('cta-move-code');
     var copy=document.getElementById('cta-copy-btn'), copyMove=document.getElementById('cta-copy-move-btn');
     function command(action){
-      var sha=release.sha256;
+      var be=beSel.value;
       return `(
 set -euo pipefail
-sha=${sha}
-work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
-curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \\
-  --connect-timeout 15 --max-time 120 \\
-  "https://hub.tunaos.org/contributor-$sha.tar.gz" -o "$work/bundle.tar.gz"
-if command -v sha256sum >/dev/null 2>&1; then
-  hash=(sha256sum)
-else
-  hash=(shasum -a 256)
-fi
-printf '%s  %s\\n' "$sha" "$work/bundle.tar.gz" | "\${hash[@]}" -c -
-dir="$HOME/.local/share/tunaos-contributor/$sha"
-mkdir -p "$dir"
-tar -xzf "$work/bundle.tar.gz" -C "$dir"
-bash "$dir/examples/tuna-os/contribute.sh" ${beSel.value}${action==='move'?' move':''}
+dir="$HOME/.local/share/tunaos-contributor/hive"
+if [ -d "$dir/.git" ]; then git -C "$dir" pull --ff-only; else git clone --depth 1 --branch v4 https://github.com/tuna-os/hive.git "$dir"; fi
+cd "$dir"
+` + (action==='move' ? `just contribute-move ${be}` : `just contribute-setup ${be} && just contribute-hive ${be}`) + `
 )`;
     }
     function update(){
-      if(!release)return;
       code.textContent=command('start');moveCode.textContent=command('move');
       document.getElementById('cta-manage-code').textContent=
-        'export PATH="$PATH:$HOME/.local/bin"\n'+
-        'just --justfile "$HOME/.local/share/tunaos-contributor/'+release.sha256+'/Justfile" contribute-status\n'+
-        'just --justfile "$HOME/.local/share/tunaos-contributor/'+release.sha256+'/Justfile" contribute-stop';
+        'just --justfile "$HOME/.local/share/tunaos-contributor/hive/Justfile" contribute-status\n'+
+        'just --justfile "$HOME/.local/share/tunaos-contributor/hive/Justfile" contribute-stop';
       copy.disabled=false;copyMove.disabled=false;
     }
-    fetch('/contributor-release.json',{cache:'no-store'}).then(function(r){
-      if(!r.ok)throw new Error('Bundle manifest unavailable');return r.json();
-    }).then(function(r){
-      if(!/^[a-f0-9]{64}$/.test(r.sha256))throw new Error('Invalid bundle digest');
-      release=r;update();
-    }).catch(function(){
-      code.textContent='Setup bundle unavailable. Reload to retry, or contact the TunaOS maintainers. No command has been copied.';
-    });
+    update();
     beSel.addEventListener('change',update);
     document.getElementById('toggle-move').addEventListener('click',function(e){
       e.preventDefault();var box=document.getElementById('cta-move-box');

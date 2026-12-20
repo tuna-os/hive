@@ -1,0 +1,1 @@
+- `docs/tuna-os-deployment-topology.md` records the decision to defer Hive v7 until upstream's first `v7.x` release with a `v6 → v7` upgrade section, and that backend lane reassignment to muse/kiro/opencode proceeds on the v6 line ([#317](https://github.com/tuna-os/hive/issues/317)).

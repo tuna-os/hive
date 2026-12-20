@@ -1,0 +1,1 @@
+- The docker workflow's GHA cache exports are now non-fatal (`ignore-error=true`), so a full or read-only Actions cache only makes the next build slower and no longer fails build-hub/build-contributor.

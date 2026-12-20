@@ -1,0 +1,1 @@
+- `OWNERS` and `.github/CODEOWNERS` now name the fork owner (`hanthor`) instead of upstream's Maintainer Committee, so agents and reviewers stop treating upstream maintainers as decision owners for `tuna-os/hive` ([#19](https://github.com/tuna-os/hive/issues/19)). Upstream's roster remains in upstream's `GOVERNANCE-HIVE.md` and the `hivecommons/hive` `OWNERS` file.
