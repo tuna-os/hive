@@ -36,7 +36,7 @@ moves to `tuna/v6` or upstream, and is not extended here).
 | Commits | Change | Disposition |
 | --- | --- | --- |
 | `4955b9f` | Publish images to `ghcr.io/${{ github.repository_owner }}` instead of the hardcoded upstream org | Upstream candidate, tracked in [#2](https://github.com/tuna-os/hive/issues/2) and [#10](https://github.com/tuna-os/hive/issues/10) |
-| `1433a16`, `ede93b1` | Run CI on GitHub-hosted runners, pinned to explicit Ubuntu images (#284) | Fork-only: upstream's runner labels do not exist here. This is the "one deliberate delta" in `AGENTS.md` |
+| `1433a16`, `ede93b1` | Run CI on GitHub-hosted runners, pinned to explicit Ubuntu images (#284) | Fork-only: upstream's runner labels do not exist here. This is the "one deliberate delta" named in `AGENTS.md` |
 | `2f6421c` | Point the PR Verifier at the `pr-verifier` image's current org (#29) | Upstream candidate |
 | `3b4fc73`, `01f9ef8` | ACMM evaluation: report "GitHub did not answer" as unknown (#32) | Upstream candidate |
 | `f29a791` | `governor.acmm.repo_roots`: probe a configured sub-root (#35) | Upstream candidate |
