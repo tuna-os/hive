@@ -19,7 +19,7 @@ func TestCIAwarenessDefaultsAreSafe(t *testing.T) {
 	if c.EffectiveLookbackRuns() != 50 || c.EffectivePercentile() != 90 || c.EffectiveMarginMinutes() != 10 || c.EffectiveMaxSoakMinutes() != 360 {
 		t.Fatalf("unset defaults = %d runs p%d +%dm max %dm", c.EffectiveLookbackRuns(), c.EffectivePercentile(), c.EffectiveMarginMinutes(), c.EffectiveMaxSoakMinutes())
 	}
-	if got := c.EffectiveHoldLabels(); !slices.Equal(got, []string{"needs-e2e"}) {
+	if got := c.EffectiveHoldLabels(); !slices.Equal(got, []string{"needs-e2e", "e2e-proof-required"}) {
 		t.Fatalf("hold labels = %v", got)
 	}
 	if got := c.EffectiveHoldTitleMarkers(); !slices.Contains(got, "do not merge") {

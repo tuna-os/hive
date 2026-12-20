@@ -1310,7 +1310,7 @@ func (c *Engine) currentTrustedAuthorPolicy() TrustedAuthorPolicy {
 		p.RequireRole = "merger"
 	}
 	if p.ExcludeLabels == nil {
-		p.ExcludeLabels = map[string]bool{"hold": true, "do-not-merge": true, "needs-human": true, "needs-e2e": true}
+		p.ExcludeLabels = map[string]bool{"hold": true, "do-not-merge": true, "needs-human": true, "needs-e2e": true, "e2e-proof-required": true}
 	}
 	return p
 }

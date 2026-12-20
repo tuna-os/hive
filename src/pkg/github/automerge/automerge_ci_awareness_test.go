@@ -36,7 +36,7 @@ func testCIAwarenessPolicy() CIAwarenessPolicy {
 		Margin:            10 * time.Minute,
 		MaxSoak:           6 * time.Hour,
 		BlockOnFailedRuns: true,
-		HoldLabels:        []string{"needs-e2e"},
+		HoldLabels:        []string{"needs-e2e", "e2e-proof-required"},
 		HoldTitleMarkers:  []string{"do not merge", "do-not-merge"},
 	}
 }
@@ -266,6 +266,7 @@ func TestMergeHoldMarkerReason(t *testing.T) {
 	}{
 		{name: "plain", pr: pr("fix: thing", "bug"), want: ""},
 		{name: "needs-e2e label", pr: pr("fix: thing", "Needs-E2E"), want: "merge-hold:label:needs-e2e"},
+		{name: "e2e-proof-required label", pr: pr("fix: thing", "E2E-Proof-Required"), want: "merge-hold:label:e2e-proof-required"},
 		{name: "DO NOT MERGE title", pr: pr("feat: installer [DO NOT MERGE]"), want: "merge-hold:title:do not merge"},
 		{name: "do-not-merge title", pr: pr("do-not-merge: wip"), want: "merge-hold:title:do-not-merge"},
 		{name: "substring that is not the marker", pr: pr("docs: how to merge"), want: ""},
