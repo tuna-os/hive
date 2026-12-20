@@ -133,8 +133,14 @@ func TestIntegrationProducerWorkflowIsolationAndLegacySeams(t *testing.T) {
 			if len(workflow.Permissions) != 1 || workflow.Permissions["contents"] != "read" {
 				t.Fatal("technical workflow inherited additional authority")
 			}
+			// v2-tests.yml keys non-PR runs on github.ref (#400); the others
+			// still key them on github.run_id.
+			nonPRKey := "github.run_id"
+			if file.name == "v2-tests.yml" {
+				nonPRKey = "github.ref"
+			}
 			if !strings.Contains(workflow.Concurrency.Group, "'"+file.concurrency+"' || github.workflow") ||
-				!strings.Contains(workflow.Concurrency.Group, "github.run_id") ||
+				!strings.Contains(workflow.Concurrency.Group, nonPRKey) ||
 				!strings.Contains(workflow.Concurrency.Cancel, "!inputs.integration_candidate && github.event_name == 'pull_request'") {
 				t.Fatal("candidate callees collide or change legacy/native concurrency")
 			}
