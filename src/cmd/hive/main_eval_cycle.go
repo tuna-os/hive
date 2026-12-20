@@ -659,9 +659,17 @@ func runEvalCycle(
 		}
 		if rec := activeRepoReconciler.Load(); rec != nil {
 			if err != nil && github.IsHTTPNotFound(err) {
-				rec.ReconcileRepos(ctx, rec.EffectiveActiveRepos())
+				go rec.ReconcileRepos(context.WithoutCancel(ctx), rec.EffectiveActiveRepos())
 			} else if fresh != nil && len(fresh.NotFoundRepos) > 0 {
-				rec.ReconcileRepos(ctx, fresh.NotFoundRepos)
+				var gh []string
+				for _, repo := range fresh.NotFoundRepos {
+					if cfg.RepoOnGitHub(repo) {
+						gh = append(gh, repo)
+					}
+				}
+				if len(gh) > 0 {
+					go rec.ReconcileRepos(context.WithoutCancel(ctx), gh)
+				}
 			}
 		}
 		var ok bool

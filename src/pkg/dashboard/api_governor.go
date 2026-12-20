@@ -3588,6 +3588,7 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 	prevReporterTrustHold := s.deps.Config.GitHub.ReporterTrustHold
 	prevProject := s.deps.Config.Project
 	prevProject.Repos = append([]string(nil), prevProject.Repos...)
+	prevProject.InactiveRepos = append([]string(nil), prevProject.InactiveRepos...)
 	prevProject.RepoPolicies = cloneGovernorRepoPolicies(prevProject.RepoPolicies)
 	prevProject.LabelDrivenApprovalLabels = append([]string(nil), prevProject.LabelDrivenApprovalLabels...)
 	prevProject.LabelDrivenTrustedBots = append([]string(nil), prevProject.LabelDrivenTrustedBots...)

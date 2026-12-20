@@ -14,7 +14,7 @@ type ProjectConfig struct {
 	Repos []string `yaml:"repos"`
 	// InactiveRepos lists repos in Repos that hive stops polling (archived on
 	// GitHub). Maintained by the repo reconciler.
-	InactiveRepos []string `yaml:"inactive_repos,omitempty"`
+	InactiveRepos []string `yaml:"inactive_repos,omitempty" json:"inactive_repos,omitempty"`
 	AIAuthor      string   `yaml:"ai_author"`
 	PrimaryRepo   string   `yaml:"primary_repo"`
 	OpenPRs       *bool    `yaml:"open_prs,omitempty"`

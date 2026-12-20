@@ -79,7 +79,7 @@ func TestRepoReconciler_RenameArchiveAnd404(t *testing.T) {
 			PrimaryRepo: "bootc-installer",
 		},
 	}
-	cfg.Agents = map[string]config.AgentConfig{
+	cfg.AgentRuntimeConfig.Agents = map[string]config.AgentConfig{
 		"scanner": {Backend: "claude"},
 	}
 
@@ -87,25 +87,21 @@ func TestRepoReconciler_RenameArchiveAnd404(t *testing.T) {
 	ghClient := github.NewClientForTest(srv.URL, "tuna-os", cfg.Project.Repos, logger)
 	dashSrv := dashboard.NewServer(0, logger)
 	gov := governor.New(config.GovernorConfig{}, cfg.Agents, logger)
-	advisoryIssues := map[string]int{"bootc-installer": 42}
 
 	rec := newRepoReconciler(cfg, ghClient, logger)
-	rec.SetConsumers(gov, advisoryIssues, nil)
+	rec.SetConsumers(gov, nil)
 	rec.SetDashboard(dashSrv)
 
 	ctx := context.Background()
 	rec.ReconcileAll(ctx)
 
-	// 1. Rename persisted in config, PrimaryRepo, and advisoryIssues.
+	// 1. Rename persisted in config, and PrimaryRepo.
 	wantRepos := []string{"installer", "wootc", "PaperWM"}
 	if !reflect.DeepEqual(cfg.Project.Repos, wantRepos) {
 		t.Fatalf("Repos = %v, want %v", cfg.Project.Repos, wantRepos)
 	}
 	if cfg.Project.PrimaryRepo != "installer" {
 		t.Fatalf("PrimaryRepo = %q, want installer", cfg.Project.PrimaryRepo)
-	}
-	if advisoryIssues["installer"] != 42 {
-		t.Fatalf("advisoryIssues = %v, want installer: 42", advisoryIssues)
 	}
 
 	// 2. Archived repo marked inactive and saved to disk.

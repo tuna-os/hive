@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -48,7 +50,12 @@ func TestBuildRepos_MarksInactiveAndContributeSkips(t *testing.T) {
 
 func TestHandleGovernorRepos_PrunesInactiveRepos(t *testing.T) {
 	s := newTestServer()
+	cfgPath := filepath.Join(t.TempDir(), "hive.yaml")
+	if err := os.WriteFile(cfgPath, []byte("project:\n  org: tuna-os\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg := &config.Config{
+		SourcePath: cfgPath,
 		Project: config.ProjectConfig{
 			Org:           "tuna-os",
 			Repos:         []string{"installer", "wootc"},

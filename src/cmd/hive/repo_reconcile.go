@@ -46,7 +46,6 @@ type repoReconciler struct {
 	ghClient       *github.Client
 	dashSrv        *dashboard.Server
 	gov            *governor.Governor
-	advisoryIssues map[string]int
 	skipNextReload func()
 	logger         *slog.Logger
 
@@ -85,7 +84,6 @@ func (r *repoReconciler) SetDashboard(dashSrv *dashboard.Server) {
 
 func (r *repoReconciler) SetConsumers(
 	gov *governor.Governor,
-	advisoryIssues map[string]int,
 	skipNextReload func(),
 ) {
 	if r == nil {
@@ -93,7 +91,6 @@ func (r *repoReconciler) SetConsumers(
 	}
 	r.mu.Lock()
 	r.gov = gov
-	r.advisoryIssues = advisoryIssues
 	r.skipNextReload = skipNextReload
 	r.mu.Unlock()
 	r.SyncConsumers()
@@ -199,7 +196,12 @@ func (r *repoReconciler) ReconcileAll(ctx context.Context) {
 		r.mu.Unlock()
 		return
 	}
-	repos := append([]string(nil), r.cfg.Project.Repos...)
+	repos := make([]string, 0, len(r.cfg.Project.Repos))
+	for _, repo := range r.cfg.Project.Repos {
+		if r.cfg.RepoOnGitHub(repo) {
+			repos = append(repos, repo)
+		}
+	}
 	r.mu.Unlock()
 	r.ReconcileRepos(ctx, repos)
 }
@@ -215,8 +217,17 @@ func (r *repoReconciler) ReconcileRepos(ctx context.Context, repos []string) {
 
 	r.mu.Lock()
 	ghClient := r.ghClient
+	if r.cfg != nil {
+		onGH := make([]string, 0, len(repos))
+		for _, repo := range repos {
+			if r.cfg.RepoOnGitHub(repo) {
+				onGH = append(onGH, repo)
+			}
+		}
+		repos = onGH
+	}
 	r.mu.Unlock()
-	if ghClient == nil {
+	if ghClient == nil || len(repos) == 0 {
 		return
 	}
 
@@ -268,7 +279,6 @@ func (r *repoReconciler) ReconcileRepos(ctx context.Context, repos []string) {
 				if r.cfg.Project.RenameRepo(repo, newRef) {
 					configChanged = true
 				}
-				r.migrateAdvisoryIssueLocked(org, repo, newRef)
 				delete(r.paused404, key)
 				delete(r.paused404, newKey)
 				toClear = append(toClear, r.dropAlertLocked(repoNotFoundAlertID(key))...)
@@ -407,19 +417,6 @@ func (r *repoReconciler) isPrimaryRepoLocked(repo string) bool {
 	return config.CanonicalRepoKey(org, r.cfg.Project.PrimaryRepo) == config.CanonicalRepoKey(org, repo)
 }
 
-func (r *repoReconciler) migrateAdvisoryIssueLocked(org, oldRef, newRef string) {
-	if len(r.advisoryIssues) == 0 {
-		return
-	}
-	oldKey := config.CanonicalRepoKey(org, oldRef)
-	for k, num := range r.advisoryIssues {
-		if config.CanonicalRepoKey(org, k) == oldKey {
-			delete(r.advisoryIssues, k)
-			r.advisoryIssues[newRef] = num
-		}
-	}
-}
-
 func (r *repoReconciler) putAlertLocked(id, severity, message string) repoAlert {
 	a := repoAlert{id: id, severity: severity, message: message}
 	r.alerts[id] = a
@@ -510,7 +507,7 @@ func (b *boot) startRepoReconcileLoop() {
 	if b.configWatcher != nil {
 		skip = b.configWatcher.SkipNext
 	}
-	rec.SetConsumers(b.gov, b.advisoryIssues, skip)
+	rec.SetConsumers(b.gov, skip)
 	rec.SetDashboard(b.dashSrv)
 	go rec.StartDaily(b.ctx)
 }
