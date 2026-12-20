@@ -1770,8 +1770,9 @@ jobs:
         uses: ./.github/actions/docker-base-registry
 
       # Read-only layer caches, same refs overlayfs-exec-guard and docker.yml
-      # use: contributor reads docker.yml's push-written gha scope, hive reads
-      # the tmux gha scope and the whisper registry cache. A miss just builds
+      # use: contributor reads docker.yml's push-written registry cache (gha scope
+      # as fallback), hive reads the tmux and whisper registry caches (tmux gha
+      # scope as fallback). A miss just builds
       # the layer; nothing is exported from a pull request.
       - name: Build Docker image
         id: build
@@ -1920,10 +1921,11 @@ jobs:
       # as in the #3760 fix) — and export it as an OCI archive so containerd
       # imports the real BuildKit layer layout (not the docker daemon's).
       #
-      # cache-from: read docker.yml's `tmux-linux-amd64` gha scope, the same
-      # one its own amd64 build reads. That scope only ever receives
+      # cache-from: read docker.yml's `tmux-linux-amd64` cache (hive-buildcache
+      # registry tag first, gha scope as fallback), the same one its own amd64
+      # build reads. That cache only ever receives
       # `--target tmux-builder` exports (docker.yml's warm step, run on every
-      # PR and every v4 push), and tmux-builder's inputs are a pinned base
+      # v4 push), and tmux-builder's inputs are a pinned base
       # image and a pinned tarball — so no layer carrying /usr/local/bin/hive
       # can be served from it and the stale-COPY hazard the stale-binary guard
       # below exists for cannot arise here. Every other stage is still built
