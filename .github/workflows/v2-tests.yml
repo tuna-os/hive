@@ -10,15 +10,16 @@ on:
   merge_group:
     types: [checks_requested]
   schedule:
-    # Every 6 hours, at :23 — offset from refs-sweep (:00), ci-benchmark (:17),
-    # cache-prune/v7-sync (:37) and quality-report (:53). This schedule is the
+    # Every 6 hours, at :13 — offset from refs-sweep (:00), ci-benchmark (:17),
+    # coverage-hourly (:23), cache-prune/v7-sync (:37) and quality-report (:53);
+    # no other workflow uses minute 13. This schedule is the
     # safety net for the default branch (push and pull_request are the
     # per-commit gates) and keeps create-issue-on-failure armed.
     # It was hourly (and every 15 minutes until #4650), almost always on an
     # unchanged, already-gated SHA; the required-context-scope job now also
     # skips a scheduled run when this workflow already succeeded on the SHA
     # (#400). Other events never skip.
-    - cron: '23 */6 * * *'
+    - cron: '13 */6 * * *'
   workflow_dispatch:
   # Gate PRs, not just the cron. `go test ./pkg/...` runs nowhere else — v2-ci.yml
   # builds and vets but never runs the unit tests — so before this, a Go

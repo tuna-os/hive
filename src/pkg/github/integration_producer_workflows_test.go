@@ -191,6 +191,30 @@ func TestIntegrationProducerWorkflowIsolationAndLegacySeams(t *testing.T) {
 				!strings.Contains(workflow.Jobs["coverage"].If, "inputs.integration_candidate || github.event_name == 'merge_group'") {
 				t.Fatal("candidate or native coverage was dropped")
 			}
+			if file.name == "v2-tests.yml" {
+				script := scopeScript.String()
+				// run-tests=false may only be written inside the schedule branch,
+				// and an API failure must fall back to a full run.
+				if strings.Count(script, `run-tests=false`) != 1 {
+					t.Fatal("run-tests=false must be written exactly once")
+				}
+				start := strings.Index(script, `if [ "${{ github.event_name }}" = schedule ]; then`)
+				skip := strings.Index(script, `run-tests=false`)
+				end := -1
+				if start >= 0 {
+					if i := strings.Index(script[start:], "exit 0"); i >= 0 {
+						end = start + i
+					}
+				}
+				if start < 0 || end < start || skip < start || skip > end {
+					t.Fatal("run-tests=false escaped the schedule-only branch")
+				}
+				branch := script[start:end]
+				if !strings.Contains(branch, "|| echo 0)") || !strings.Contains(branch, "-gt 0 ]") ||
+					!strings.Contains(branch[strings.Index(branch, "else"):], `run-tests=true`) {
+					t.Fatal("schedule skip must fail open to run-tests=true")
+				}
+			}
 		})
 	}
 }
