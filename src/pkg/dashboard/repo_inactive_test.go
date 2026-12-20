@@ -55,8 +55,10 @@ func TestHandleGovernorRepos_PrunesInactiveRepos(t *testing.T) {
 			InactiveRepos: []string{"wootc"},
 			PrimaryRepo:   "installer",
 		},
-		Agents: map[string]config.AgentConfig{
-			"scanner": {Backend: "claude"},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {Backend: "claude"},
+			},
 		},
 	}
 	s.RegisterAPI(&Dependencies{
