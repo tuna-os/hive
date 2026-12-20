@@ -1,6 +1,7 @@
 package mutation
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -40,6 +41,18 @@ type Executor struct {
 	Mode string
 	// Now supplies the clock; nil means time.Now.
 	Now func() time.Time
+	// Observe, when set, queries authoritative external state (for
+	// EffectCreatePR: the open-PR-by-head lookup). Execute uses it to
+	// self-reconcile an Unknown/Planned entry instead of latching forever.
+	Observe func(Effect) (ExternalState, error)
+}
+
+// uncertain reports whether the logical operation for e is an Unknown entry:
+// an effect whose outcome is unresolved. A Planned entry is an attempt that
+// may still be in flight, so it is never released by an observation.
+func (x Executor) uncertain(e Effect) bool {
+	op, ok := x.Journal.Get(e.LogicalID())
+	return ok && op.Status == StatusUnknown
 }
 
 func (x Executor) now() time.Time {
@@ -91,6 +104,23 @@ func (x Executor) Execute(e Effect, epoch uint64, holder string, effect EffectFu
 
 	// Intent before effect, durably.
 	op, err := x.Journal.Begin(e, epoch, holder, now)
+	if errors.Is(err, ErrNeedsReconciliation) && x.Observe != nil && x.uncertain(e) {
+		// Self-reconcile an uncertain (Unknown) effect against authoritative
+		// state: it must not latch retries forever. A Planned entry is an
+		// attempt still in flight, so it keeps the latch. An observer failure
+		// also leaves the latch in place.
+		state, obsErr := x.Observe(e)
+		if obsErr == nil {
+			if _, recErr := x.Journal.Reconcile(e.LogicalID(), state, x.now()); recErr == nil {
+				if done, ok := x.Journal.Get(e.LogicalID()); ok && done.Status == StatusApplied {
+					// The uncertain effect did land: return its recorded
+					// result (PR URL/number) without repeating it.
+					return done, nil
+				}
+				op, err = x.Journal.Begin(e, epoch, holder, x.now())
+			}
+		}
+	}
 	if err != nil {
 		return Operation{}, err
 	}

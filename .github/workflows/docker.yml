@@ -101,6 +101,7 @@ jobs:
   # their head SHA receives the required `gate` check-run (#4965).
   gate:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       push: ${{ steps.decide.outputs.push }}
       cross_org: ${{ steps.registries.outputs.cross_org }}
@@ -199,6 +200,7 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -252,7 +254,8 @@ jobs:
           provenance: false
           sbom: false
           cache-from: type=gha,scope=tmux-${{ steps.slug.outputs.slug }}
-          cache-to: type=gha,scope=tmux-${{ steps.slug.outputs.slug }},mode=max
+          # A cache export failure, such as the org Actions cache budget turning read-only, must not fail the image build.
+          cache-to: type=gha,scope=tmux-${{ steps.slug.outputs.slug }},mode=max,ignore-error=true
 
       - name: Build and push by digest
         id: build
@@ -405,6 +408,7 @@ jobs:
   merge:
     if: needs.gate.outputs.push == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs: [gate, build]
     steps:
       - name: Checkout tag publisher
@@ -549,6 +553,7 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -586,7 +591,8 @@ jobs:
           # Owner-derived image name (dual-publish) — see the main build step.
           outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/hive-contributor,push-by-digest=true,name-canonical=true,push=${{ needs.gate.outputs.push }},oci-mediatypes=false
           cache-from: type=gha,scope=contributor-${{ steps.slug.outputs.slug }}
-          cache-to: type=gha,scope=contributor-${{ steps.slug.outputs.slug }},mode=max
+          # A cache export failure, such as the org Actions cache budget turning read-only, must not fail the image build.
+          cache-to: type=gha,scope=contributor-${{ steps.slug.outputs.slug }},mode=max,ignore-error=true
 
       - name: Export digest
         if: needs.gate.outputs.push == 'true'
@@ -607,6 +613,7 @@ jobs:
   merge-contributor:
     if: needs.gate.outputs.push == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs: [gate, build-contributor]
     steps:
       - name: Checkout tag publisher
@@ -723,6 +730,7 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -769,7 +777,8 @@ jobs:
           # Owner-derived image name (dual-publish) — see the main build step.
           outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/hive-hub,push-by-digest=true,name-canonical=true,push=${{ needs.gate.outputs.push }},oci-mediatypes=false
           cache-from: type=gha,scope=hub-${{ steps.slug.outputs.slug }}
-          cache-to: type=gha,scope=hub-${{ steps.slug.outputs.slug }},mode=max
+          # A cache export failure, such as the org Actions cache budget turning read-only, must not fail the image build.
+          cache-to: type=gha,scope=hub-${{ steps.slug.outputs.slug }},mode=max,ignore-error=true
 
       - name: Export digest
         if: needs.gate.outputs.push == 'true'
@@ -790,6 +799,7 @@ jobs:
   merge-hub:
     if: needs.gate.outputs.push == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs: [gate, build-hub]
     steps:
       - name: Checkout tag publisher
