@@ -1,0 +1,1 @@
+- Refresh the `FORK.md` delta table to cover all 96 fork-only commits on `v4`, with a disposition each. Record the 2026-12-09 drift measurement and fix the `AGENTS.md` fork-policy paragraph that named `runs-on:` as the only delta (#69).
