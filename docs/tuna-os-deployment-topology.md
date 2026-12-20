@@ -108,12 +108,19 @@ cuts a first `v7.x` release. That release must have a `v6 → v7` section in its
 `UPGRADE.md`. Check upstream once a week at most. Comment on the issue only
 when the v7 release state changes.
 
+**Upstream v7 state (checked 2026-12-20).** Upstream has tagged v7.0.0 through
+v7.2.1. It released v7.2.0 on 2026-12-19 and v7.2.1 on 2026-12-20. The
+`UPGRADE.md` file at v7.2.1 has no `v6 → v7` section. Its last version section
+is `v4 → v5`. So the second condition above is not met. The School and Reef
+move to v7 stays deferred.
+
 **Order of the v7 move.** When v7 is ready, move School first. Check
 that the contributor relay reconnects and tasks complete, then move Reef.
 Rollback is the previous image tag.
 
-**Backend lanes do not wait for v7.** Apply them on the current v6 line. The
-Claude backend is on pause for quota until 2026-12-15, so lanes use `muse`, `kiro`
-(through `pi` and `pi-kiro-api`, `KIRO_API_KEY`) or `opencode`. Verify `muse`
-and `opencode` with a live task each. The live lane assignments and cluster
-apply are **not recorded here**; they are operator actions on the host.
+**Backend lanes do not wait for v7:** apply them on the current v6 line. The
+Claude backend was on pause for quota until 2026-12-15. During the pause,
+operators assigned the v6 lanes to `muse`, `kiro` (through `pi` and
+`pi-kiro-api`, `KIRO_API_KEY`) or `opencode`. Verify `muse` and `opencode` with
+a live task each. The live lane assignments and cluster apply are **not
+recorded here**; they are operator actions on the host.
