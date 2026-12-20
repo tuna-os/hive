@@ -66,10 +66,10 @@ func TestHelpOverlayGolden(t *testing.T) {
 func TestHelpListsEveryDesignDocBinding(t *testing.T) {
 	bindings := panes.HelpBindings()
 
-	// The nine rows of src/docs/design/tui.md §4.
+	// The rows of src/docs/design/tui.md §4 plus readability-pass bindings.
 	wantKeys := []string{
-		"tab / shift+tab", "?", "q / ctrl+c", "j / k, ↓ / ↑",
-		"p", "m", "K", "A", "a",
+		"tab / shift+tab", "z / enter", "?", "q / ctrl+c", "j / k, ↓ / ↑",
+		"p", "m", "K", "i", "c", "r", "A", "a", "x", "H", "C", "S", "F", "D", "Q",
 	}
 	if len(bindings) != len(wantKeys) {
 		t.Fatalf("HelpBindings() has %d rows, want %d — the design doc's §4 table", len(bindings), len(wantKeys))
@@ -100,14 +100,25 @@ func TestHelpListsEveryDesignDocBinding(t *testing.T) {
 func TestHelpMarksOnlyWiredBindingsAvailable(t *testing.T) {
 	wantAvailable := map[string]bool{
 		"tab / shift+tab": true, // T3
+		"z / enter":       true, // #8236
 		"?":               true, // T23, this task
 		"q / ctrl+c":      true, // T1
 		"j / k, ↓ / ↑":    true, // T5 and T11
 		"p":               true, // T15
 		"m":               true, // T17
 		"K":               true, // T21
-		"a":               true, // T22
+		"i":               true, // #23376
+		"c":               true, // #23375
+		"r":               true, // #8309
+		"a":               true, // T22 / #8309
+		"x":               true, // #8309
 		"A":               true, // T19
+		"H":               true, // #8128
+		"C":               true, // #23382
+		"S":               true, // #23380
+		"F":               true, // #23374
+		"D":               true, // #23378
+		"Q":               true, // #23377
 	}
 	for _, b := range panes.HelpBindings() {
 		if got := b.Available; got != wantAvailable[b.Keys] {

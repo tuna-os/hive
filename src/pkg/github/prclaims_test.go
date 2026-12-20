@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/hivecommons/hive/pkg/config"
 )
 
 func testLogger() *slog.Logger {
@@ -37,6 +39,21 @@ func TestParseClaimedIssues(t *testing.T) {
 		{"resolves", "Resolves #8", []ClaimedRef{{defaultRepo, 8}}},
 		{"resolved", "resolved #9", []ClaimedRef{{defaultRepo, 9}}},
 
+		{
+			name: "ownerless repo qualifier is not a local reference",
+			text: "The hive closed utah#1857 on 2026-12-04 as superseded after its fix loop gave up.",
+			want: nil,
+		},
+		{
+			name: "ownerless repo qualifier beside a real local claim",
+			text: "The hive closed utah#1857 on 2026-12-04 as superseded.\n\nFixes #12",
+			want: []ClaimedRef{{defaultRepo, 12}},
+		},
+		{
+			name: "bounded prose still reaches a bare reference",
+			text: "Fixes the bug in #12",
+			want: []ClaimedRef{{defaultRepo, 12}},
+		},
 		{
 			name: "case-insensitive mixed case",
 			text: "FiXeS #423",
@@ -116,7 +133,65 @@ func TestParseClaimedIssues(t *testing.T) {
 	}
 }
 
+func TestReviewScopeContract(t *testing.T) {
+	tests := []struct {
+		name        string
+		title       string
+		body        string
+		defaultRepo string
+		runKey      string
+		planRef     string
+		want        string
+	}{
+		{
+			name:        "closing keyword wins",
+			title:       "fix review scope",
+			body:        "Fixes #8662",
+			defaultRepo: "hivecommons/hive",
+			runKey:      "run-1",
+			planRef:     "plan-1",
+			want:        "linked issue hivecommons/hive#8662 from the PR closing keyword",
+		},
+		{
+			name:        "cross repo closing keyword",
+			title:       "fix review scope",
+			body:        "Closes other/repo#7",
+			defaultRepo: "hivecommons/hive",
+			want:        "linked issue other/repo#7 from the PR closing keyword",
+		},
+		{
+			name:        "lease task with plan",
+			defaultRepo: "hivecommons/hive",
+			runKey:      "run-2",
+			planRef:     "plan-2",
+			want:        "lease task Hive-Run run-2 / Hive-Plan plan-2",
+		},
+		{
+			name:        "lease task without plan",
+			defaultRepo: "hivecommons/hive",
+			runKey:      "run-3",
+			want:        "lease task Hive-Run run-3",
+		},
+		{
+			name:        "no contract",
+			defaultRepo: "hivecommons/hive",
+			want:        "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := reviewScopeContract(tt.title, tt.body, tt.defaultRepo, tt.runKey, tt.planRef, "", nil)
+			if got != tt.want {
+				t.Fatalf("reviewScopeContract() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestIssueFromBranchName(t *testing.T) {
+	SetTrackerKeyPrefixes([]string{"CEH", " eng "})
+	t.Cleanup(func() { SetTrackerKeyPrefixes(nil) })
 	tests := []struct {
 		name   string
 		branch string
@@ -136,6 +211,21 @@ func TestIssueFromBranchName(t *testing.T) {
 		{"no digits at all", "feat-pr-dedup-guard", 0, false},
 		{"main", "main", 0, false},
 		{"zero is rejected", "issue-0", 0, false},
+		{"compact date is not an issue", "close-on-merge-20261009", 0, false},
+		{"delimited date is not an issue", "release/2026-10-09", 0, false},
+		{"issue plus date keeps issue", "issue-123-20261009", 123, true},
+		{"configured Jira key is not an issue", "ceh-12725-mcp-confidential-client", 0, false},
+		{"upper-case configured Jira key", "feature/CEH-12725", 0, false},
+		{"configured Linear key", "eng-42", 0, false},
+		{"fix-N is still an issue", "fix-428", 428, true},
+		{"hotfix-N is still an issue", "hotfix-428", 428, true},
+		{"bug-N is still an issue", "bug-428", 428, true},
+		{"feat-N is still an issue", "feat-428", 428, true},
+		{"unconfigured key-like word keeps the claim", "abc-428", 428, true},
+		{"web-editor login-patch-N is not an issue", "castrojo-patch-2", 0, false},
+		{"web-editor login with dashes", "some-user-patch-14", 0, false},
+		{"fix-N-slug still claims", "fix-123-foo", 123, true},
+		{"nested patch-N still claims", "agents/patch-5", 5, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -277,11 +367,9 @@ func TestFilterClaimedIssues(t *testing.T) {
 			wantRemaining:  []int{100},
 		},
 		{
-			// #4929: an EXTERNAL claim (a contributor's PR) now DEFERS agent
-			// work for the bounded window instead of being ignored outright,
-			// so an agent that cannot check for existing PRs is not handed
-			// work a live PR already covers.
-			name:  "external claim defers agent work inside the window",
+			// #8876: an EXTERNAL claim (a contributor's PR) is now surfaced
+			// as a label/link but suppressed to avoid duplicating the open PR.
+			name:  "external open claim is suppressed inside the window",
 			items: []Issue{{Repo: "spyre-inference", Number: 100, AgeMinutes: 5}},
 			claims: []IssueClaim{{
 				Repo: "spyre-inference", Issue: 100,
@@ -296,12 +384,7 @@ func TestFilterClaimedIssues(t *testing.T) {
 			wantRemaining:  nil,
 		},
 		{
-			// #3768's invariant, now expressed as a BOUND rather than an
-			// absence: a stranger's PR delays the hive's own pipeline at most
-			// one window and can never freeze it. An adversary has to keep
-			// opening new PRs to extend the delay, which PR creation itself
-			// rate-limits.
-			name:  "external claim releases agent work past the window",
+			name:  "external open claim is suppressed past the old weak window",
 			items: []Issue{{Repo: "spyre-inference", Number: 100, AgeMinutes: 5}},
 			claims: []IssueClaim{{
 				Repo: "spyre-inference", Issue: 100,
@@ -312,8 +395,8 @@ func TestFilterClaimedIssues(t *testing.T) {
 				FirstObservedAt: time.Now().Add(-weakClaimDeferWindow - time.Hour),
 				ExternalAuthor:  true,
 			}},
-			wantSuppressed: 0,
-			wantRemaining:  []int{100},
+			wantSuppressed: 1,
+			wantRemaining:  nil,
 		},
 		{
 			name: "SLA violations are recounted after suppression",
@@ -373,7 +456,9 @@ func TestClaimLedgerRoundTripThroughDisk(t *testing.T) {
 	original := NewClaimLedger(path, testLogger())
 	original.Reconcile([]IssueClaim{
 		{Repo: "spyre-inference", Issue: 100, PRNumber: 423, PRRepo: "spyre-inference",
-			PRURL: "https://example.test/pull/423", PRAuthor: "clubanderson", ObservedAt: now},
+			PRURL: "https://example.test/pull/423", PRAuthor: "clubanderson",
+			PRState: PRStateMerged, PRHead: "abc123",
+			ObservedAt: now},
 		{Repo: "spyre-inference", Issue: 101, PRNumber: 424, PRRepo: "spyre-inference",
 			PRURL: "https://example.test/pull/424", PRAuthor: "clubanderson", ObservedAt: now},
 	}, true)
@@ -403,6 +488,9 @@ func TestClaimLedgerRoundTripThroughDisk(t *testing.T) {
 	}
 	if !c.ObservedAt.Equal(now) {
 		t.Errorf("ObservedAt = %v, want %v", c.ObservedAt, now)
+	}
+	if c.PRState != PRStateMerged || c.PRHead != "abc123" {
+		t.Errorf("PR state/head lost in round-trip: %+v", c)
 	}
 }
 
@@ -618,8 +706,10 @@ func prClaimServer(t *testing.T, prs []map[string]any, status int) *httptest.Ser
 func pr(number int, author, title, body string) map[string]any {
 	return map[string]any{
 		"number":   number,
+		"state":    "open",
 		"title":    title,
 		"body":     body,
+		"head":     map[string]any{"ref": fmt.Sprintf("branch-pr%dhead", number), "sha": fmt.Sprintf("head-%d", number)},
 		"user":     map[string]any{"login": author},
 		"html_url": fmt.Sprintf("https://github.com/torch-spyre/spyre-inference/pull/%d", number),
 	}
@@ -709,6 +799,9 @@ func TestFetchClaims(t *testing.T) {
 				}
 				if claims[i].PRURL == "" {
 					t.Errorf("claim[%d] missing PRURL — suppression logs would be undebuggable", i)
+				}
+				if claims[i].PRState != PRStateOpen || claims[i].PRHead == "" {
+					t.Errorf("claim[%d] missing PR state/head: %+v", i, claims[i])
 				}
 				if i < len(tt.wantExternal) && claims[i].ExternalAuthor != tt.wantExternal[i] {
 					t.Errorf("claim[%d].ExternalAuthor = %v, want %v (author %q)",
@@ -973,5 +1066,41 @@ func TestClaimLedgerBackCompatPreThreeSevenSixEight(t *testing.T) {
 	result := &ActionableResult{Issues: IssueResult{Count: 1, Items: []Issue{{Repo: "r", Number: 1}}}}
 	if got := FilterClaimedIssues(result, l, nil, testLogger()); got != 1 {
 		t.Fatalf("upgraded ledger stopped suppressing: got %d, want 1", got)
+	}
+}
+
+func TestReviewScopeContractLinear(t *testing.T) {
+	tests := []struct{ name, title, body, branch, run, want string }{
+		{"body", "", "Fixes ONB-3872", "", "", "linked Linear issue ONB-3872"},
+		{"title", "[ONB-3872] fix", "", "", "", "linked Linear issue ONB-3872"},
+		{"branch", "", "", "feature/onb-3872-fix", "", "linked Linear issue ONB-3872"},
+		{"unknown", "[OTHER-42]", "Closes OTHER-42", "other-42-fix", "", ""},
+		{"precedence", "[ONB-2]", "Part of ONB-1", "onb-3-fix", "", "linked Linear issue ONB-1"},
+		{"github wins", "[ONB-2]", "Fixes #42", "", "", "linked issue org/repo#42 from the PR closing keyword"},
+		{"lease wins", "[ONB-2]", "", "", "run", "lease task Hive-Run run"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := reviewScopeContract(tt.title, tt.body, "org/repo", tt.run, "", tt.branch, []string{"ONB"})
+			if got != tt.want {
+				t.Fatalf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLinearScopeTeamsByRepo(t *testing.T) {
+	c := &Client{}
+	c.SetLinearScopeTeams([]config.LinearTeamSourceConfig{
+		{Key: "ONB", Repo: "org/repo", Projects: []config.LinearProjectSourceConfig{{Repo: "org/project"}}},
+		{Key: "OTHER", Repo: "org/other"},
+	})
+	for _, repo := range []string{"org/repo", "ORG/PROJECT"} {
+		if got := reviewScopeContract("[onb-7]", "", repo, "", "", "", c.linearScopeTeams(repo)); got != "linked Linear issue ONB-7" {
+			t.Fatalf("%s: got %q", repo, got)
+		}
+	}
+	if got := reviewScopeContract("[ONB-7]", "", "org/other", "", "", "", c.linearScopeTeams("org/other")); got != "" {
+		t.Fatalf("other repo: got %q", got)
 	}
 }

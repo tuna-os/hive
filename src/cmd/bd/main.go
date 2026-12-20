@@ -67,6 +67,8 @@ func main() {
 		cmdCreate(os.Args[2:])
 	case "update":
 		cmdUpdate(os.Args[2:])
+	case "show":
+		cmdShow(os.Args[2:])
 	case "close":
 		cmdClose(os.Args[2:])
 	case "decompose":
@@ -77,6 +79,8 @@ func main() {
 		cmdRemember(os.Args[2:])
 	case "kb":
 		cmdKB(os.Args[2:])
+	case "topic":
+		cmdTopic(os.Args[2:])
 	case "dolt":
 		cmdDolt(os.Args[2:])
 	case "init":
@@ -95,8 +99,19 @@ func printUsage() {
 
 Commands:
   list   [--json] [--status=<s>] [--actor=<a>]  List beads
+         [--limit <n>] [--sort created|updated|seen] [--reverse]
+         [--fields id,title,... | --brief] [--older-than <dur>]
+                                           Bound, order and project the list
+                                           (seen = last confirmed, else created;
+                                           --brief = --fields id,title)
+  show   <id>                              Print one bead as JSON
   ready  [--json] [--actor=<a>]                List open/unblocked beads
+                                           (plus approved agent_suitable plan
+                                           children from the architect store)
   create --title "..." --type <type> --priority <0-4> --actor <name> [--external-ref <ref>]
+  create --type knowledge --title "..." (--body "..." | --body-file <path|->)
+         [--state draft|approved] [--tag <tag>]... [--layer <channel>] [--fact-type <type>]
+                                           Create a knowledge fact via the dashboard API
   update <id> --claim                      Claim a bead (set in_progress)
   update <id> --status <status>            Change status
   update <id> --set-metadata key=value     Set metadata key
@@ -107,7 +122,13 @@ Commands:
   kb       import-file <path> [--name <n>] Import document from file
   kb       list-docs                      List imported documents
   remember "<fact>"                        Quick-add an advisory bead
-  close  <id>                              Close a bead
+  topic  claim <key> --repo o/r --pr N [--branch B]
+                                           Claim a topic for one PR (refused if held by another PR)
+  topic  get <key> [--json] | list [--json] | release <key>
+                                           Read, list or release topic claims
+  close  <id>...                           Close beads
+  close  --older-than <dur> [--actor <a>] [--dry-run]
+                                           Close open beads not seen within <dur> (e.g. 72h, 7d)
   decompose <epic-id> [--plan <file>] [--actor <lane>]
                                            Decompose an epic into a DAG of child task beads
                                            (Phase 1: reads the planner's task list from --plan or stdin)
@@ -116,7 +137,9 @@ Commands:
   init                                     No-op (store auto-creates)
 
 Environment:
-  BD_DIR   Override beads directory (default: cwd or agent convention)`)
+  BD_DIR       Override beads directory (default: cwd or agent convention)
+  BD_PLAN_DIR  Override the plan store bd ready/update/show/close also read
+               (default: the architect sibling of /data/beads/<agent>)`)
 }
 
 // openStore creates a Store rooted at the resolved directory.
@@ -130,33 +153,6 @@ func openStore() *beads.Store {
 	return store
 }
 
-// ---------- list ----------
-
-func cmdList(args []string) {
-	fs := flag.NewFlagSet("list", flag.ExitOnError)
-	jsonOut := fs.Bool("json", false, "Output as JSON")
-	statusFilter := fs.String("status", "", "Filter by status")
-	actorFilter := fs.String("actor", "", "Filter by actor name")
-	_ = fs.Parse(args)
-
-	store := openStore()
-	filter := beads.ListFilter{}
-	if *statusFilter != "" {
-		s := beads.Status(*statusFilter)
-		filter.Status = &s
-	}
-	if *actorFilter != "" {
-		filter.Actor = actorFilter
-	}
-
-	results := store.List(filter)
-	if *jsonOut {
-		printJSON(ensureSlice(results))
-	} else {
-		printTable(results)
-	}
-}
-
 // ---------- ready ----------
 
 func cmdReady(args []string) {
@@ -167,6 +163,9 @@ func cmdReady(args []string) {
 
 	store := openStore()
 	results := store.Ready(*actor)
+	// Approved plan children live in the architect's store; offer the
+	// agent_suitable ones here too so the fleet can claim them (#24362).
+	results = append(results, fleetReady(results)...)
 	if *jsonOut {
 		printJSON(ensureSlice(results))
 	} else {
@@ -177,9 +176,13 @@ func cmdReady(args []string) {
 // ---------- create ----------
 
 func cmdCreate(args []string) {
+	if createTypeArg(args) == knowledgeCreateType {
+		cmdCreateKnowledge(args)
+		return
+	}
 	fs := flag.NewFlagSet("create", flag.ExitOnError)
 	title := fs.String("title", "", "Bead title (required)")
-	beadType := fs.String("type", "task", "Bead type: bug|feature|task|epic|chore|decision|advisory")
+	beadType := fs.String("type", "task", "Bead type: bug|feature|task|epic|chore|decision|advisory|knowledge")
 	priority := fs.Int("priority", 2, "Priority 0-4 (0=critical, 4=minor)")
 	actor := fs.String("actor", "", "Actor name (required)")
 	extRef := fs.String("external-ref", "", "External reference (e.g. issue URL)")
@@ -237,10 +240,11 @@ func cmdUpdate(args []string) {
 	unsetMeta := fs.String("unset-metadata", "", "Remove metadata key")
 	_ = fs.Parse(args[1:])
 
-	store := openStore()
+	own := openStore()
+	store := writeStoreFor(own, id)
 
 	if *claim {
-		if err := store.Claim(id); err != nil {
+		if err := claimBead(own, id); err != nil {
 			fmt.Fprintf(os.Stderr, "bd update: %v\n", err)
 			os.Exit(1)
 		}
@@ -294,23 +298,6 @@ func cmdUpdate(args []string) {
 	os.Exit(1)
 }
 
-// ---------- close ----------
-
-func cmdClose(args []string) {
-	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "bd close: requires a bead ID")
-		os.Exit(1)
-	}
-
-	store := openStore()
-	id := args[0]
-	if err := store.Close(id); err != nil {
-		fmt.Fprintf(os.Stderr, "bd close: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Printf("Closed bead %s\n", id)
-}
-
 // ---------- reset ----------
 
 func cmdReset(args []string) {
@@ -330,6 +317,20 @@ func cmdReset(args []string) {
 // ---------- dolt push (no-op) ----------
 
 func cmdRemember(args []string) {
+	for i, arg := range args {
+		if arg == "--" {
+			args = append(args[:i], args[i+1:]...)
+			break
+		}
+		if arg == "-h" || arg == "--help" {
+			fmt.Fprintln(os.Stderr, "Usage: bd remember [--] <fact>")
+			return
+		}
+		if strings.HasPrefix(arg, "-") {
+			fmt.Fprintf(os.Stderr, "bd remember: unknown option %q\n", arg)
+			os.Exit(1)
+		}
+	}
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, "bd remember: requires a fact string")
 		os.Exit(1)

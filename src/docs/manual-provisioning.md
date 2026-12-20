@@ -1,27 +1,20 @@
 # Provisioning a Hosted Hive
 
-> **Self-hosting a standalone hive (no hub)?** Most of this guide is about
-> **hub-attached** hosted hives on a managed fleet (a hub-reachable cluster and
-> a heartbeat-only cluster, a shared hub, placeholder pools). If instead you are
-> standing up your **own** hub-less hive on your **own** cluster against your
-> **own** repos, read
-> **[Standalone / self-hosted (no hub)](#standalone--self-hosted-no-hub)** below
-> and skip the hub-only Path A / Path B, `meta.json`, and placeholder-pool
-> sections — none of them apply to you.
+This is a **Kubernetes operator runbook**, including a separate standalone path. If you only want a hosted dashboard, use [Hosted Hive Hub onboarding](hosted-hub.md): request a hive and wait for an administrator to provision it. You do not need cluster credentials.
 
-This guide documents how hosted hives are provisioned, covering both paths:
+## Choose one provisioning task
 
-- **Automated provisioning** — the hub creates everything itself, on any cluster
-  the hub can reach with `kubectl`. This is the normal path.
-- **Manual provisioning** — hand-applied manifests, required when the hub has
-  **no network path** to the target cluster (a *heartbeat-only* cluster). This
-  is the situation on any **heartbeat-only** cluster.
+| Task | Required access and prerequisites | Command location | Finish at |
+|---|---|---|---|
+| [Standalone / self-hosted, no hub](#standalone--self-hosted-no-hub) | Your target cluster's `kubectl` context; permission to create the workload, storage, Secrets, and routing; a GitHub App/OAuth setup and model endpoint. A cluster admin may be needed for CRDs, storage, or capabilities. **No hub access is required.** | Your workstation, in the standalone overlay or your private configuration checkout | [Standalone completion checks](#standalone-completion-checks) |
+| [Path A: hub-reachable cluster](#path-a--automated-provisioning-hub-reachable-cluster) | Hub-operator access to execute in the hub pod, an authenticated/unblocked SaaS account with hosted quota, and a registered cluster the hub can reach. The hub's provisioning credentials must permit the generated resources. | Your workstation with the hub cluster context; the API call executes inside the hub pod | [Path A completion checks](#path-a-completion-checks) |
+| [Path B: heartbeat-only cluster](#path-b--manual-provisioning-heartbeat-only-cluster) | Access to both the target cluster and hub pod/PVC, hub-admin coordination, the hub heartbeat secret, storage/routing, and an administrator for cluster-scoped RBAC/SCC grants | Your workstation with explicit target and hub contexts as shown | [Path B completion checks](#path-b-completion-checks) |
 
-Every command and manifest below was executed and verified while standing up a
-pool of ten placeholder hives — five on a **heartbeat-only** cluster (manual)
-and five on a **hub-reachable** cluster (automated) — so the procedure is real,
-not aspirational. Where a step has a non-obvious failure mode, it is called out
-as a **Gotcha**.
+Use only the prerequisites for your chosen task. A **heartbeat** is an outbound status report from a hive to its hub; a heartbeat-only cluster can send those reports even though the hub cannot run `kubectl` against it.
+
+The manifests and gotchas below record a ten-placeholder deployment across hub-reachable and heartbeat-only clusters. Its example storage classes, inference placement, and OpenShift routing are not requirements for every deployment.
+
+**Reading route:** complete your chosen path, verify it, then return to [Getting started](getting-started.md). [Config precedence](#config-precedence--the-pvc-overlay-is-authoritative) applies to all Kubernetes paths. [Placeholder pools](#placeholder-pools), [identity labels](#mapping-a-namespace-back-to-its-hive-identity-labels), and the [failure-mode reference](#quick-failure-mode-reference) are advanced administration/recovery, not first-install steps.
 
 ---
 
@@ -49,8 +42,10 @@ the target cluster.
 
 ## Prerequisites (both paths)
 
-- `kubectl` access with a context per cluster (one for the hub-reachable
-  cluster, one for the heartbeat-only cluster).
+**Hosted Paths A and B only.** Standalone operators skip this section. You need the context for each cluster you actually administer; two contexts are needed only when target and hub are on different clusters.
+
+- `kubectl` access to the hub cluster for Path A; for Path B, access to the
+  heartbeat-only target as well as the hub cluster.
 - The hub is running on the **hub-reachable** cluster in namespace `hive-hub`,
   backed by a RWX PVC named `hive-hub-data-rwx` mounted at `/data`. The hub's
   SaaS store lives at `/data/saas/hives/<id>/meta.json`; its fleet registry at
@@ -70,9 +65,11 @@ their **own** repos, with **self-hosted inference** (litellm / vllm / llm-d) and
 Path B, `meta.json`, placeholder pools, claiming, upgrade-via-hub) is
 **hub-only** and does **not** apply — skip it.
 
+**Required order:** check the [swap list](#what-you-must-swap), [NET_ADMIN decision](#the-net_admin-decision-stated-precisely), [firewall](#firewall--egress-locked-down-cluster), and [agent backend](#agent-backend); then edit, render, and apply the overlay. Verify with [Standalone completion checks](#standalone-completion-checks). The private-repository examples are optional configuration-management reference, not a second installation you must perform.
+
 ### What "standalone" means
 
-A standalone hive has **no hub**. In `src/pkg/config/config.go` the `hub:` block
+A standalone hive has **no hub**. In `src/pkg/config/hub_config.go` the `hub:` block
 is a `HubConfig` whose zero value has `Enabled: false`, so a config that simply
 omits `hub:` is already hub-less. Concretely, a standalone hive needs **none** of
 the hub plumbing the rest of this guide describes:
@@ -108,6 +105,11 @@ model endpoint out of the box. See the overlay and its README here:
   [github.com/hivecommons/hive/tree/v4/src/deploy/kustomize/overlays/standalone/example-joe-spyre](https://github.com/hivecommons/hive/tree/v4/src/deploy/kustomize/overlays/standalone/example-joe-spyre).
   Every value there is a placeholder — copy the shape, don't apply it verbatim.
 
+Both flows need the Gateway API Inference Extension CRDs on the cluster first.
+The inference base ships an `InferencePool` (`inference.networking.k8s.io/v1`),
+and without the CRDs `kubectl apply -k` creates everything else and then fails
+with `no matches for kind "InferencePool"`.
+
 There are two flows. Pick based on whether you just want to *see it run* or
 you're doing a *real* deployment.
 
@@ -115,7 +117,7 @@ you're doing a *real* deployment.
 GitHub — no clone:
 
 ```bash
-kubectl apply -k "https://github.com/hivecommons/hive//src/deploy/kustomize/overlays/standalone?ref=v4"
+kubectl apply -k "https://github.com/hivecommons/hive//src/deploy/kustomize/overlays/standalone?ref=v5"
 ```
 
 (Note the `//` between the repo and the sub-path — kustomize needs it to find
@@ -131,11 +133,11 @@ swap first.
 because you **must** swap values before it works:
 
 ```bash
-git clone -b v4 https://github.com/hivecommons/hive.git
+git clone -b v5 https://github.com/hivecommons/hive.git
 cd hive/src/deploy/kustomize/overlays/standalone
 # Edit the placeholders — see "What you must swap" below:
 #   patch-configmap.yaml       (org/repos, owner login, OAuth client id, litellm endpoint)
-#   patch-pvc-storageclass.yaml (your storage class — the PVC is RWO; RWX not needed)
+#   patch-pvc-storageclass.yaml (your storage class — RWO is fine, but network-attached, not local-path)
 # Review the rendered manifests, then apply:
 kubectl kustomize .
 kubectl apply -k .
@@ -171,9 +173,40 @@ kubectl apply -k .
 > (200 = exists). Digests always work.
 
 **Storage.** The base `hive-data` PVC is `ReadWriteOnce`. That is correct for
-the single-replica standalone hive — any block storage class works; you do
-**not** need an RWX class. (RWX is only relevant to the hub-provisioned path
-further down, whose template runs a surge rollout.)
+the single-replica standalone hive — any **network-attached** block storage
+class works; you do **not** need an RWX class. (RWX is only relevant to the
+hub-provisioned path further down, whose template runs a surge rollout.) What
+you must avoid on a multi-node cluster is a **node-local** provisioner — see
+the next section.
+
+#### Multi-node clusters: do not put `/data` on node-local storage
+
+`/data` is the hive's whole state (agent homes, config overlay, audit log,
+knowledge). Where it lives decides which nodes the pod can run on:
+
+| Class type | Examples | Effect on the spoke |
+|---|---|---|
+| **Node-local** (`WaitForFirstConsumer` + hostPath) | `local-path` (Talos, k3s default), `openebs-hostpath`, `hostpath` | The PV is a directory on **one node's disk**. The pod is pinned to that node forever, shares the disk with images and every other local-path PV, and the claim's size is only a label — `local-path` caps **cannot be expanded** by editing the PVC. When that node crosses kubelet's eviction threshold, every pod on it is SIGKILLed on start (exit 137) and the ReplicaSet recreates it in a loop. Observed on a 3-node Talos/AWS spoke ([#9868](https://github.com/hivecommons/hive/issues/9868)): 37 GB of local-path PVs on one node, `hive-data` at 88 % of its cap, no way to move it. |
+| **Network-attached RWO** | AWS `ebs-csi` (`gp3`), AKS `managed-csi`, GKE `pd-balanced`, Ceph `rbd`, Longhorn | The volume follows the pod to any node in its zone, the data is off the node disk, and `allowVolumeExpansion: true` classes grow in place. **Use this for a production spoke.** |
+| **RWX** | cephfs, NFS CSI, EFS, Azure Files | Same as above, plus multi-attach — needed only by the hub-provisioned surge rollout; optional here. |
+
+Check before applying:
+
+```bash
+kubectl get storageclass
+# A production spoke wants a network-attached class, ideally with allowVolumeExpansion: true.
+# If the only class is local-path / openebs-hostpath, install a CSI driver for your cloud
+# first — or accept that the hive is pinned to one node and size that node's disk for it.
+```
+
+If a spoke is already on `local-path` and must move: scale the deployment to
+0, create a new PVC on the network class, copy with a one-off pod that mounts
+both (`kubectl run … --overrides` or a small Job running `cp -a /old/. /new/`),
+point the Deployment's `hive-data` volume at the new claim, scale back up, and
+delete the old PVC once the dashboard shows the agents and config intact. The
+hive does not yet split its stateless API from its stateful agent workers, so
+one pod still carries both; keeping that one pod off node-local storage is
+what lets the scheduler place it where there is room.
 
 **On OpenShift.** The standalone overlay does not create a Route or grant any
 SCC. Two more pieces supply the OpenShift-only deltas:
@@ -213,6 +246,11 @@ app-level overlays, two equivalent ways:
   base twice.
 
 ### Keeping your overlay private
+
+<details>
+<summary>Optional operator reference: manage the overlay in a private repository</summary>
+
+This branch covers repository layout, Secrets, storage patches, upgrades, and air-gapped use. For a first installation using the local overlay, skip to [What you must swap](#what-you-must-swap).
 
 The example overlay in the public repo (`example-joe-spyre`) is a *template* —
 it carries placeholder values and is meant to be read, not applied. Your real
@@ -282,9 +320,9 @@ resources:
   # ── Public hive standalone overlay, pinned to a reviewed git ref ──────────
   # kubectl/kustomize fetches this from GitHub at apply time — no local clone.
   # Bump the ref= value in a git commit when you want to upgrade; review the
-  # diff of what changed upstream before you do. A git TAG (v4.0.0) or a full
-  # commit SHA is immutable; a branch (v4) moves under you.
-  - https://github.com/hivecommons/hive//src/deploy/kustomize/overlays/standalone?ref=v4.0.0
+  # diff of what changed upstream before you do. A git TAG (v5.186.4) or a full
+  # commit SHA is immutable; a branch (v5) moves under you.
+  - https://github.com/hivecommons/hive//src/deploy/kustomize/overlays/standalone?ref=v5.186.4
   #
   # OpenShift only: add your Route here alongside the remote base.
   # On plain Kubernetes, use an Ingress resource instead.
@@ -309,8 +347,8 @@ patches:
   # - path: patch-advisory-mode.yaml
 ```
 
-> **`ref=` branch vs tag:** `?ref=v4` follows the branch — every `apply` may
-> get a different manifest from the last one. `?ref=v4.0.0` (a git tag) or
+> **`ref=` branch vs tag:** `?ref=v5` follows the branch — every `apply` may
+> get a different manifest from the last one. `?ref=v5.186.4` (a git tag) or
 > `?ref=<full-sha>` is immutable — the same apply produces the same result
 > every time. For a production cluster, always pin a tag or SHA; bump it
 > deliberately in a git commit so you have a record of every upgrade. Git tags
@@ -346,7 +384,7 @@ data:
       ai_author: your-bot-login        # GitHub login agents use when authoring PRs
       primary_repo: your-repo          # must appear in repos: above
 
-    acmm_level: 2                      # 2 = plan+approve gating; 3 = fully autonomous
+    acmm_level: 2                      # L2 = Advisory (Instructed); no new issues or PRs
 
     hub:
       enabled: false                   # standalone; no hub connection
@@ -409,7 +447,9 @@ To find the right class name:
 ```bash
 kubectl get storageclass
 # Look for one marked (default) or annotated storageclass.kubernetes.io/is-default-class=true
-# The base PVC is ReadWriteOnce, so any block class works (AKS managed-csi, EBS, RBD, ...).
+# The base PVC is ReadWriteOnce, so any NETWORK-ATTACHED block class works (AKS managed-csi, EBS, RBD, ...).
+# Avoid node-local classes (local-path, openebs-hostpath): they pin the pod to one node and cannot
+# be expanded — see "Multi-node clusters: do not put /data on node-local storage" above.
 # On Spyre/ODF clusters, ocs-storagecluster-cephfs (RWX) also works — RWX is allowed, not required.
 ```
 
@@ -467,11 +507,11 @@ To update a key later: `kubectl patch secret hive-secrets -n hive --type=merge -
 
 **Option 2 — Sealed Secrets (safe to commit, GitOps-native)**
 
-If you want everything in git (including secrets), [Bitnami Sealed Secrets](https://github.com/bitnami-labs/sealed-secrets) encrypts Secrets with the cluster's public key — only that cluster can decrypt. The encrypted `SealedSecret` object is safe to commit:
+If you want everything in git (including secrets), [Bitnami Sealed Secrets](https://github.com/bitnami/sealed-secrets) encrypts Secrets with the cluster's public key — only that cluster can decrypt. The encrypted `SealedSecret` object is safe to commit:
 
 ```bash
 # Install controller once (cluster-admin):
-kubectl apply -f https://github.com/bitnami-labs/sealed-secrets/releases/latest/download/controller.yaml
+kubectl apply -f https://github.com/bitnami/sealed-secrets/releases/latest/download/controller.yaml
 
 # Seal your secret:
 kubectl create secret generic hive-secrets -n hive \
@@ -514,12 +554,11 @@ kubectl kustomize overlays/spyre | less
 # Create the secret first (Option 1 above), then apply:
 kubectl apply -k overlays/spyre/
 kubectl -n hive rollout status deploy/hive     # wait for Ready
-kubectl -n hive rollout status deploy/vllm     # inference backend
+kubectl -n hive-inference rollout status deploy/vllm     # inference backend
 ```
 
-**Changing a config value** — e.g. adding an authorized user or changing the
-LiteLLM endpoint. Edit your private repo, commit, push, re-apply — the cluster
-converges:
+**Changing a seed value for future first boots** — e.g. adding an authorized
+user or changing the LiteLLM endpoint. Commit and apply the desired seed:
 
 ```bash
 # Edit overlays/spyre/patch-configmap.yaml, then:
@@ -527,9 +566,15 @@ git add overlays/spyre/patch-configmap.yaml
 git commit -m "Add jane to authorized_users"
 git push
 kubectl apply -k overlays/spyre/
-# The ConfigMap updates in-place; hive picks up the change on its next
-# config reload cycle (or force one: kubectl rollout restart deploy/hive -n hive)
+# This updates the ConfigMap seed, not an existing hive's effective config.
+# A rollout restart alone still boots from /data/hive.yaml.runtime.
 ```
+
+**For a hive already booted**, make the corresponding change through its
+dashboard/settings API and verify the saved value. Keep the private seed in
+sync for disaster recovery, but do not expect applying it to replace PVC
+state. See [Config precedence](#config-precedence--the-pvc-overlay-is-authoritative)
+before any offline repair or deliberate reseed.
 
 **Upgrading hive to a new version:**
 
@@ -602,12 +647,14 @@ Before the first `apply -k`, verify:
 - [ ] If OpenShift: `openshift-netadmin` overlay applied by a cluster-admin, or `patch-advisory-mode.yaml` uncommented (see [The NET_ADMIN decision](#the-net_admin-decision-stated-precisely))
 - [ ] `kubectl kustomize overlays/spyre/ | grep YOUR_` returns nothing
 
+</details>
+
 ### What you must swap
 
 Every value below is a placeholder in the overlay. Cited location is where the
 key is defined (config struct) and where you edit it (overlay file).
 
-| Swap | Default / placeholder | Where you edit it | Config location (`src/pkg/config/config.go`) |
+| Swap | Default / placeholder | Where you edit it | Config location (`src/pkg/config/`) |
 |---|---|---|---|
 | RWX/RWO `storageClassName` | `YOUR_RWX_STORAGE_CLASS` (example uses `ocs-storagecluster-cephfs`) | `patch-pvc-storageclass.yaml` | base `hive-data` PVC (`src/deploy/k8s/pvc.yaml`) — RWO is fine for the default single replica |
 | Route host domain (OpenShift) | `hive.apps.joes-cluster.example.com` (example) | `route.yaml` `spec.host` | `route.openshift.io/v1` Route |
@@ -626,13 +673,15 @@ The base deployment **already requests** the `NET_ADMIN` capability
 (`src/deploy/k8s/deployment.yaml`) — the entrypoint uses it to install the
 forced-proxy-egress `iptables` REDIRECT that enforces the ACMM MITM egress proxy.
 
-- **Cluster GRANTS `NET_ADMIN` (most do):** nothing to do — the full,
-  fail-closed egress gate comes up automatically. This is the recommended
-  default.
+- **Cluster GRANTS `NET_ADMIN`:** retain that grant and verify the full,
+  fail-closed gate starts. The node also needs required netfilter modules and
+  working iptables tools; the capability alone is not sufficient.
 - **Cluster DENIES `NET_ADMIN`:** the entrypoint **FATALs** (refusing to start
   with an advisory-only capability model — `src/deploy/entrypoint.sh`) and the
   pod crash-loops, with **exit code 77** when the missing capability is the
-  cause (see the checks section below for what 77 means and how to read it).
+  cause (see the checks section below for what 77 means and how to read it;
+  since #6003 the same code also fires when the node's kernel lacks a
+  netfilter module the gate needs, which neither remedy here fixes).
   Two remedies:
   1. **Grant the capability (preferred — full gate).** On OpenShift, a
      cluster-admin applies the
@@ -640,7 +689,7 @@ forced-proxy-egress `iptables` REDIRECT that enforces the ACMM MITM egress proxy
      overlay (dedicated `hive-netadmin` SCC + RoleBinding); on plain Kubernetes,
      ensure the namespace's Pod Security admission allows the capability (see
      below).
-  2. **Deliberately run degraded.** Set `HIVE_PROXY_ADVISORY_OK=true` via the
+  2. **Deliberately run with advisory-only egress.** Set `HIVE_PROXY_ADVISORY_OK=true` via the
      **commented-out**
      [`patch-advisory-mode.yaml`](https://github.com/hivecommons/hive/blob/v4/src/deploy/kustomize/overlays/standalone/patch-advisory-mode.yaml)
      — uncomment its `- path: patch-advisory-mode.yaml` line in your
@@ -649,8 +698,9 @@ forced-proxy-egress `iptables` REDIRECT that enforces the ACMM MITM egress proxy
 **Security trade-off (one honest sentence):** in advisory-only mode forced
 proxy egress becomes advisory — the MITM egress gate is best-effort rather than
 enforced, so an agent holding a raw token could bypass the proxy policy —
-acceptable for a single-tenant hive whose owner controls every repo and agent,
-but not a control you should silently disable on a shared one.
+an explicit risk decision even on a single-tenant hive, and not a control you
+should silently disable on a shared one. This is different from degradation of
+the proxy's own connection exemption; see [the capability decision table](net-admin-requirement.md#full-gate-vs-degraded-mode).
 
 ### Does your cluster grant NET_ADMIN?
 
@@ -732,10 +782,31 @@ kubectl -n hive get pod -l app.kubernetes.io/name=hive \
   -o jsonpath='{.items[0].status.containerStatuses[0].lastState.terminated.exitCode}'
 ```
 
-`77` means precisely "grant the capability (or opt into advisory mode)"; any
-*other* cause of the same FATAL (no `iptables` binary, netfilter lock
-contention) exits `1`, since granting `NET_ADMIN` would not fix those. Full
-rationale: [net-admin-requirement.md](net-admin-requirement.md).
+`77` has exactly two causes, and only one of them is the capability. Since
+#6003 the entrypoint probes the kernel's netfilter extension modules in a
+throwaway chain *before* building the real ruleset, and a node whose kernel is
+missing `xt_mark` (the packet-mark exemption) or `xt_REDIRECT` (the `:443`
+redirect) also exits `77`, after a different set of lines:
+
+```
+[entrypoint] ERROR: netfilter REDIRECT target unavailable on this node (kernel module xt_REDIRECT): ...
+[entrypoint] FATAL: this node's kernel is missing netfilter module(s) required by the forced-egress gate: xt_REDIRECT.
+[entrypoint] FATAL: load the module(s) on this node - the durable fix is a MachineConfig writing an /etc/modules-load.d/ drop-in ...
+[entrypoint] FATAL: exiting 77 (EX_NOPERM) rather than 1 - see EXIT_NET_ADMIN_REQUIRED near the top of entrypoint.sh.
+```
+
+Tell them apart by the log, not the code: the module case names the module and
+never prints `Grant NET_ADMIN`; the capability case prints `Grant NET_ADMIN`
+and then the bounding-set line. Granting `NET_ADMIN` does not fix the module
+case (the capability is already there), and the SCC overlay above is the wrong
+remedy for it: load the modules on the node (on OpenShift/RHCOS, a MachineConfig
+writing an `/etc/modules-load.d/` drop-in so they survive a node rebuild) and
+taint or label the node until then. `xt_owner` is probed too but only warns.
+`HIVE_PROXY_ADVISORY_OK=true` is the opt-out for both causes. Any *other*
+cause of the same FATAL (no `iptables` binary, netfilter lock contention) still
+exits `1`, since neither fix would help those. Full rationale and the check
+order:
+[net-admin-requirement.md](net-admin-requirement.md#which-exit-77-do-i-have-the-check-order-since-6003).
 
 ### Firewall / egress (locked-down cluster)
 
@@ -747,6 +818,9 @@ A standalone hive needs **no hub egress**. The minimal outbound allowlist is:
 - **Your inference endpoint** — if it's in-cluster (the shipped
   `src/deploy/inference` backend, or your own litellm/vllm Service) this is
   **cluster-internal traffic, not external egress** at all.
+- **`api.deepgram.com:443`** — only if you enable Inbox transcription
+  (`inbox.transcription.enabled`); see
+  [inbox-transcription.md](inbox-transcription.md).
 
 Hub hosts (`hub.kubestellar.io`) are **not** required. For the full egress matrix
 (ports, hosts, when each is needed) see
@@ -773,7 +847,15 @@ Swap `backend: vllm` to hit `HIVE_VLLM_ENDPOINT` directly. Hive does not
 default this to an in-cluster Service; set it only when the target cluster can
 resolve and reach that endpoint (hosted provisioning injects it from the
 cluster `inference_endpoint` setting). Verify any key against
-`src/pkg/config/config.go` before adding it.
+`src/pkg/config/` before adding it.
+
+### Standalone completion checks
+
+- Both `kubectl -n hive rollout status deploy/hive` and the selected inference backend's rollout succeed. Inspect logs for authentication or egress errors; a running pod is not proof the backend works.
+- Open the dashboard using your configured Route/Ingress, sign in as an allowed owner, and verify the intended repository and model endpoint.
+- Confirm **L2 — Advisory** in the dashboard. L2 workers report findings without creating issues or PRs; reviewer can comment on existing PRs. See the [current policy matrix](acmm-policy-matrix.md).
+- Save one intended setting through the dashboard, restart only in a planned window, and verify it persists. Do not edit the ConfigMap expecting a running hive to reload it.
+- **No hub heartbeat or My Hives entry is expected.** Continue with [Getting started](getting-started.md). If blocked, use the [failure-mode reference](#quick-failure-mode-reference) or [troubleshooting](troubleshooting.md).
 
 ---
 
@@ -785,16 +867,22 @@ and writes the SaaS `meta.json` — all automatically.
 
 ### A.1 Call the API as the hub admin
 
-`handleCreateHive` authenticates via the `hive_hub_user` cookie, whose value is
-simply the username, validated against the SaaS user store. From **inside the
-hub pod** (localhost), that is all you need:
+**Who runs this:** the provisioning operator with access to the hub pod. The
+API requires an authenticated, unblocked SaaS account with hosted-hive quota;
+localhost does **not** bypass authentication. A `hive_hub_user` cookie must be
+a valid signed session cookie, not a bare username. The example uses the
+supported GitHub bearer-token authentication instead. Supply a token for the
+intended authorized account without putting it in the command history; do not
+copy session cookies or tokens into manifests, tickets, or logs.
 
 ```bash
+read -r -s -p "GitHub token for the authorized hub account: " HUB_API_TOKEN
+printf '\n'
 HUB_POD=$(kubectl --context <hub-reachable-cluster> -n hive-hub get pods -l app=hive-hub \
   --no-headers | grep Running | awk '{print $1}' | head -1)
 
-kubectl --context <hub-reachable-cluster> -n hive-hub exec "$HUB_POD" -- curl -s -X POST \
-  -H "Cookie: hive_hub_user=<hub-admin-login>" \
+kubectl --context <hub-reachable-cluster> -n hive-hub exec "$HUB_POD" -c hub -- curl -s -X POST \
+  -H "Authorization: Bearer ${HUB_API_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
         "org": "myorg",
@@ -810,6 +898,7 @@ kubectl --context <hub-reachable-cluster> -n hive-hub exec "$HUB_POD" -- curl -s
         "is_public": false
       }' \
   http://localhost:80/api/saas/hives
+unset HUB_API_TOKEN
 ```
 
 Response:
@@ -847,6 +936,13 @@ The generated ID is `hosted-<org>-<primary_repo>-<4char>`.
 > it to read as `available` instead of `error`, patch the `meta.json` status
 > (see [Placeholder pools](#placeholder-pools)).
 
+### Path A completion checks
+
+1. Record the returned hive ID and verify the workload reaches Ready on its registered target cluster.
+2. Verify its SaaS record exists automatically and the intended owner sees the hive in **My Hives**.
+3. Open that dashboard link; complete App/backend setup and confirm a recent heartbeat, correct `dashboard_url`, and reported version on the hub. An unclaimed placeholder may report the documented App-auth error until installation.
+4. If the link is wrong or health is partial, use the RBAC reference below and the [failure-mode table](#quick-failure-mode-reference). Do not broaden tenant permissions to make a health badge green.
+
 ### A.2 What the automated path creates that the manual path does not
 
 The automated provisioner also provisions an **OCI file-system export** for the
@@ -868,13 +964,64 @@ Remove it and the hub falls back to synthesising `<hiveID>.<hub host>`, which
 under the manual path for the full rationale, the YAML, and the
 ServiceAccount-derivation caveat.
 
+The template also emits a read-only cluster-scoped `hive-node-health-reader-*`
+ClusterRole/ClusterRoleBinding so push-reported spokes can send node health in
+their outbound heartbeat. It grants only `nodes get,list` and
+`metrics.k8s.io/nodes list`. It must not grant `nodes/proxy` (cross-tenant
+kubelet exec) or cluster-wide `pods list` (other tenants' pod specs).
+Live disk usage, pod/hive counts and request-based remaining hive capacity
+are unavailable with this safe tenant role; a pods-API 403 is expected partial
+health, not a reason to broaden access. If metrics-server is absent or
+that last rule is denied, the spoke still reports node count, vCPU, memory and
+disk capacity from the core Node API and carries the precise `node_health_error`
+reason to the hub.
+
 The template binds `hive-sa` on `RequiresSCC` (OpenShift) clusters and `default`
-elsewhere. Namespaces provisioned **before** this Role was added do not have it
-and need it applied retroactively.
+elsewhere. Namespaces provisioned **before** either reader was added do not have
+it and need it applied retroactively. Existing overbroad node-health roles are
+narrowed by the hub's startup/15-minute reconciliation on kubectl-reachable
+clusters. On push-reported clusters, a cluster administrator must replace the
+role's entire `rules` list with the safe rules below (do not merely append them),
+and inspect any orphaned `hive-node-health-reader-*` roles as well. A tenant
+pod upgrade does not revoke old ClusterRole permissions. For each affected
+namespace, an administrator with the cluster's kubeconfig can revoke the legacy
+grants immediately (repeat with the appropriate `NS` on every hosting cluster):
+
+```bash
+kubectl --request-timeout=15s patch clusterrole "hive-node-health-reader-${NS}" \
+  --type=merge -p '{"rules":[{"apiGroups":[""],"resources":["nodes"],"verbs":["get","list"]},{"apiGroups":["metrics.k8s.io"],"resources":["nodes"],"verbs":["list"]}]}'
+kubectl get clusterrole "hive-node-health-reader-${NS}" -o yaml
+```
+
+Verify the resulting role has only the two node rules; it must have no
+`nodes/proxy`, `pods`, wildcard resources, or aggregation rule. Also check
+other bindings to the tenant ServiceAccount: narrowing this role cannot undo
+grants from independently installed roles.
+
+Existing push-reported spokes also need the cluster identity that enables the
+heartbeat `cluster_health` block. If a hive was provisioned before
+`hub.cluster_id`/`HIVE_CLUSTER_ID` were emitted, patch the Deployment and then
+restart the pod (repeat for each namespace):
+
+```bash
+CLUSTER_ID=vllm-d
+kubectl --request-timeout=15s -n "${NS}" set env deploy/hive HIVE_CLUSTER_ID="${CLUSTER_ID}"
+kubectl --request-timeout=15s -n "${NS}" rollout restart deploy/hive
+```
+
+This is in addition to the read-only ClusterRole/ClusterRoleBinding above; RBAC
+alone cannot help if the spoke omits `cluster_health` because its cluster ID is
+blank.
 
 ---
 
 ## Path B — Manual provisioning (heartbeat-only cluster)
+
+**Who runs this:** the target-cluster operator, with a cluster administrator
+for ClusterRole/SCC grants and the hub operator for the final SaaS record.
+Run target commands from your workstation using `$CTX`; hub commands name
+their separate context. Do not attempt cluster-admin actions as the hive's
+tenant ServiceAccount.
 
 The hub cannot reach a heartbeat-only cluster, so every object is applied by hand
 with `kubectl --context <heartbeat-only-cluster>`. The full set, in order:
@@ -882,8 +1029,9 @@ with `kubectl --context <heartbeat-only-cluster>`. The full set, in order:
 1. Namespace
 2. ServiceAccount (`hive-sa`)
 3. RBAC — three Roles (`hive-secrets-writer`, `hive-self-upgrade`,
-   `hive-route-reader`) and four RoleBindings (the three above **plus**
-   `hive-anyuid`)
+   `hive-route-reader`), one ClusterRole (`hive-node-health-reader-${NS}`),
+   four RoleBindings (the three above **plus** `hive-anyuid`), and one
+   ClusterRoleBinding (`hive-node-health-reader-${NS}`)
 4. PVC (`hive-data`, RWX cephfs, 50Gi)
 5. ConfigMap (`hive-config`) — the first-boot config **seed**
 6. Secret (`hive-secrets`) — dashboard token, GitHub App key, LiteLLM key
@@ -977,6 +1125,24 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata: { name: hive-anyuid, namespace: ${NS} }
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: system:openshift:scc:anyuid }
+subjects:
+- { kind: ServiceAccount, name: hive-sa, namespace: ${NS} }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: hive-node-health-reader-${NS} }
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get","list"]
+- apiGroups: ["metrics.k8s.io"]
+  resources: ["nodes"]
+  verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: hive-node-health-reader-${NS} }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: hive-node-health-reader-${NS} }
 subjects:
 - { kind: ServiceAccount, name: hive-sa, namespace: ${NS} }
 YAML
@@ -1109,6 +1275,7 @@ data:
     hub:
       enabled: true
       url: https://hive.hivecommons.dev
+      cluster_id: vllm-d
       dashboard_url: https://${ROUTE_HOST}
       hive_type: hosted
       is_public: false
@@ -1120,7 +1287,7 @@ YAML
 
 > **Gotcha — `github.app_id` cannot be empty.** Config validation requires
 > **either** `github.token` **or** `github.app_id` to be set
-> (`pkg/config/config.go`: `github.token or github.app_id is required`). A hive
+> (`pkg/config/validate.go`: `github.token or github.app_id is required`). A hive
 > awaiting its real App must carry the **placeholder sentinel**
 > `app_id: 999999999` or it will refuse to boot.
 
@@ -1228,15 +1395,15 @@ spec:
       serviceAccountName: hive-sa
       # ── init containers — REQUIRED. The ConfigMap is mounted read-only at
       # /etc/hive-seed and copied into a WRITABLE emptyDir at /etc/hive. The hive
-      # process must WRITE /etc/hive/hive.yaml at runtime (the entrypoint seeds
-      # it, then merges the PVC overlay over it, and the dashboard's Save writes
-      # it). Mounting the ConfigMap DIRECTLY at /etc/hive makes it read-only and
+      # process must WRITE /etc/hive/hive.yaml at runtime (on first boot the entrypoint
+      # seeds it, then merges the PVC overlay over it; later boots link it to
+      # /data/hive.yaml.runtime; the dashboard's Save writes it). Mounting the ConfigMap DIRECTLY at /etc/hive makes it read-only and
       # every config save fails with "open /etc/hive/hive.yaml: read-only file
       # system" — and dashboard-installed GitHub App auth / ACMM changes are lost.
       initContainers:
       - name: copy-config
         image: ${IMAGE}
-        command: ["sh","-c","cp /etc/hive-seed/hive.yaml /etc/hive/hive.yaml && echo configmap-copied; if [ -f /data/hive.yaml.runtime ]; then echo runtime-config-exists-for-recovery; elif [ -f /data/hive.yaml.bak ]; then echo legacy-runtime-config-exists-for-recovery; fi"]
+        command: ["sh","-c","if [ -s /data/hive.yaml.runtime ]; then echo runtime-config-exists-for-recovery; ln -sf /data/hive.yaml.runtime /etc/hive/hive.yaml && echo config-path-linked-to-runtime || echo config-path-link-failed; elif [ -s /data/hive.yaml.bak ]; then echo legacy-runtime-config-exists-for-recovery; else cp /etc/hive-seed/hive.yaml /etc/hive/hive.yaml && echo configmap-copied-first-boot; fi"]
         volumeMounts:
         - { name: config,          mountPath: /etc/hive-seed, readOnly: true }
         - { name: config-writable, mountPath: /etc/hive }
@@ -1280,11 +1447,13 @@ spec:
         - { name: HIVE_HUB_URL,    value: "https://hive.hivecommons.dev" }
         # startupProbe keeps the liveness clock from starting until boot
         # finishes, so a slow start can't race liveness into a restart loop.
+        # Match spoke.HostedStartupBudget: 10s + 118 x 5s = 600s; keep
+        # these timings in sync with its hosted startup probe constants.
         startupProbe:
           httpGet: { path: /api/health, port: 3002 }
           initialDelaySeconds: 10
           periodSeconds: 5
-          failureThreshold: 30
+          failureThreshold: 118
         livenessProbe:
           # /api/livez (NOT /api/health) — it also fails when the heartbeat
           # loop stops *attempting* sends, so a wedged/dead heartbeat
@@ -1367,6 +1536,13 @@ kubectl --context "$CTX" -n "$NS" get pod "$POD" \
   -o jsonpath='{.metadata.annotations.openshift\.io/scc}'
 ```
 
+### Path B completion checks
+
+1. Confirm rollout readiness and the expected SCC. An `anyuid` grant alone does not grant `NET_ADMIN`; follow the [capability decision](#the-net_admin-decision-stated-precisely) and diagnose exit 77 rather than silently bypassing egress enforcement.
+2. Create the [hub SaaS record](#the-hub-saas-record-metajson--required-for-both-paths) below. Verify the owner sees the hive in **My Hives**.
+3. Open the **reported Route URL**, sign in as the allowed owner, and complete App/backend setup. Confirm recent outbound heartbeats and a reported version on the hub; the hub still cannot `kubectl` into this cluster.
+4. If heartbeats work but management says `hive not found`, inspect `meta.json`; if the link 503s, inspect route-reader RBAC and `dashboard_url`. Use the [failure-mode reference](#quick-failure-mode-reference) for recovery.
+
 ---
 
 ## The hub SaaS record (`meta.json`) — required for both paths
@@ -1402,9 +1578,9 @@ cat > /tmp/meta.json <<JSON
 }
 JSON
 
-kubectl --context <hub-reachable-cluster> -n hive-hub exec "$HUB_POD" -- \
+kubectl --context <hub-reachable-cluster> -n hive-hub exec "$HUB_POD" -c hub -- \
   sh -c "mkdir -p /data/saas/hives/${ID}"
-kubectl --context <hub-reachable-cluster> -n hive-hub cp /tmp/meta.json \
+kubectl --context <hub-reachable-cluster> -n hive-hub cp -c hub /tmp/meta.json \
   hive-hub/"$HUB_POD":/data/saas/hives/${ID}/meta.json
 ```
 
@@ -1446,41 +1622,55 @@ if it does not exist.
 
 ## Config precedence — the PVC overlay is authoritative
 
-At runtime the effective config is **not** the ConfigMap. The entrypoint:
+At runtime the effective config is **not** the ConfigMap. On the **first boot**
+(no non-empty `/data/hive.yaml.runtime` or legacy `/data/hive.yaml.bak`) the
+entrypoint:
 
-1. seeds `/etc/hive/hive.yaml` from the `hive-config` ConfigMap on boot, then
+1. seeds `/etc/hive/hive.yaml` from the `hive-config` ConfigMap, then
 2. merges the PVC dashboard overlay `/data/hive.yaml.dashboard` **over** it, and
 3. writes `/data/hive.yaml.runtime`.
 
-The dashboard's `Config.Save()` writes the overlay. Therefore:
+On **every later boot** the init container symlinks `/etc/hive/hive.yaml` to
+`/data/hive.yaml.runtime` (a spoke with only the legacy `.bak` is not linked, and
+the entrypoint copies it over instead) and the hive boots from that; the seed is not used and the overlay
+merge does not run. With neither file and no seed, it exits 1.
+
+The dashboard's `Config.Save()` writes the effective source, the dashboard
+overlay, and `/data/hive.yaml.runtime`. The runtime file is the later-boot
+input, not merely a backup. Therefore:
 
 - **Editing the ConfigMap after first boot does nothing** to the running config —
   the PVC overlay wins.
-- To change a running hive's config, edit `/data/hive.yaml.dashboard` on the PVC
-  (while scaled to 0, or the running process re-saves from memory), **or** clear
-  `/data/hive.yaml.dashboard` + `/data/hive.yaml.runtime` (and the legacy
-  `/data/hive.yaml.bak`, if the hive predates the rename) to let it reseed.
+- To change a running hive, prefer dashboard/settings API saves. Editing only
+  `.dashboard` is not a later-boot repair: `.runtime` wins before that merge.
+- For offline repair, stop the hive first and back up the runtime, dashboard,
+  and legacy files securely. Reconcile the intended change into the runtime
+  boot input and its corresponding overlay, preserving credentials and file
+  permissions. Otherwise an old layer or a live process save can undo it.
+- A deliberate reseed requires no non-empty `.runtime` or legacy `.bak`;
+  a remaining `.dashboard` may still override seed fields. Back up all three
+  before clearing any of them, review the new seed, and plan to restore any
+  dashboard-only state. A rollout restart alone never performs a reseed.
 - Verify effective config by `grep`-ing `/etc/hive/hive.yaml` in the running pod,
   **never** the ConfigMap.
 
-> **Gotcha — access grants (`dashboard.authorized_users`) only take effect on a
-> pod roll.** The overlay merge in step 2 runs **at boot**. When you grant a user
-> in the dashboard's **Manage Access** dialog, `Config.Save()` appends them to
-> `/data/hive.yaml.dashboard`, but the *running* device-flow authorizer keeps the
-> access list it built at startup — config hot-reload does **not** rebuild it.
-> Symptom: the user shows as `read-write` in Manage Access yet the spoke logs
-> `device-flow login rejected: user not authorized for this hive`.
+> **Access-grant verification.** Current device-flow login checks
+> `Config.Dashboard.AuthorizedRole(username)` at login, not a permanently
+> cached startup list. Verify the actual GitHub login and the effective
+> `dashboard.authorized_users` if a new grant is rejected. Editing the
+> ConfigMap or only the PVC overlay is not the same as a live dashboard save.
 >
 > This bites hardest **right after provisioning or a cross-cluster migration onto
 > a fresh PVC**, where the first grants are written after the pod already booted.
-> Always finish provisioning with the verification below.
+> Finish provisioning with the verification below. On an older build or after
+> an offline repair, a planned rollout can be needed to load the repaired
+> runtime state; it is not a way to make a changed ConfigMap authoritative.
 >
 > ```sh
 > # 1. Confirm the grant reached the effective config:
 > kubectl -n hive-hosted-<id> exec deploy/hive -c hive -- \
 >   grep -A6 authorized_users /etc/hive/hive.yaml
-> # 2. If the user is present but still rejected, roll the pod so the authorizer
-> #    rebuilds from the current overlay:
+> # 2. Only if an offline runtime repair or an older build needs a reload:
 > kubectl -n hive-hosted-<id> rollout restart deploy/hive
 > # 3. Confirm no post-roll rejections:
 > kubectl -n hive-hosted-<id> logs deploy/hive -c hive | grep 'not authorized'
@@ -1503,6 +1693,22 @@ provision. Two pools, one per method type:
 - **Hub-reachable-cluster** placeholders serve **public** methods — provisioned
   via the API (Path A) and left running at **`replicas: 1`**.
 
+**Auto-pick on approve.** When an admin approves a provision request without
+choosing a specific placeholder, the hub picks one from the pool matching the
+request's `auth_method`: `private` → the heartbeat-only/GPU pool, anything else
+→ the default hub-reachable pool (`hive-oke`). The **public preference is
+soft**: if the default pool has no `available` placeholder, Auto-pick falls back
+to any *other* cluster registered in `clusters.json` that has one — most
+available first, ties broken by cluster ID — and logs one line
+(`approve: pool hive-oke empty, falling back to lke648397`). Two pins stay
+**hard** and never fall back: a `private` request only ever draws from the GPU
+pool, and the GPU pool is never used to satisfy a public request. Clusters with
+placeholders on disk but no `clusters.json` entry are skipped. The admin's
+explicit pick in the approve modal is strict — if that placeholder is not
+available the approve returns `409`, regardless of capacity elsewhere.
+Only when every eligible pool is empty does Auto-pick return
+`409 no available placeholder hive in pool "hive-oke" or any other registered pool`.
+
 > **Gotcha — placeholder IDs are date + random suffix, NOT sequential integers.**
 > The live pool uses `hosted-available-<cluster>-<YYMMDD>-<suffix>`, where
 > `<suffix>` is a short unique token (4 lowercase base36 chars) — e.g.
@@ -1521,7 +1727,7 @@ provision. Two pools, one per method type:
 > exist — against both the hub meta dirs and the target cluster's namespaces:
 >
 > ```bash
-> kubectl --context <hub-reachable-cluster> -n hive-hub exec "$HUB_POD" -- ls /data/saas/hives/   # existing hive IDs
+> kubectl --context <hub-reachable-cluster> -n hive-hub exec "$HUB_POD" -c hub -- ls /data/saas/hives/   # existing hive IDs
 > kubectl --context <heartbeat-only-cluster> get ns | grep hive-hosted-hosted-available-<cluster>  # existing namespaces
 > ```
 
@@ -1596,7 +1802,7 @@ kubectl --context <heartbeat-only-cluster> -n $NS get pod $POD -o jsonpath='{.st
 kubectl --context <heartbeat-only-cluster> -n $NS exec $POD -c hive -- curl -s -o /dev/null -w '%{http_code}' localhost:3002/api/livez  # must be 200
 kubectl --context <heartbeat-only-cluster> -n $NS get rolebinding hive-anyuid -o jsonpath='{.subjects[0].namespace}'  # must equal $NS
 kubectl --context <heartbeat-only-cluster> -n $NS get pvc hive-data -o jsonpath='{.status.phase}'         # must be Bound
-kubectl --context <hub-reachable-cluster> -n hive-hub exec $HUB_POD -- test -f /data/saas/hives/$ID/meta.json  # must exist
+kubectl --context <hub-reachable-cluster> -n hive-hub exec $HUB_POD -c hub -- test -f /data/saas/hives/$ID/meta.json  # must exist
 ```
 
 > **The `hive-anyuid` subject-namespace check is still load-bearing at apply
@@ -1646,17 +1852,17 @@ never changes:
 
 | Key | Kind | Holds |
 |---|---|---|
-| `hive.kubestellar.io/hive-name` | label | The hive's display name (`ProjectName`), **sanitized** to a valid RFC-1123 label value. |
-| `hive.kubestellar.io/org` | label | The hive's forge org, sanitized the same way. |
-| `hive.kubestellar.io/hive-id` | label | The hive's internal `hive_id`, sanitized the same way. |
-| `hive.kubestellar.io/display-name` | annotation | The **exact, unsanitized** hive name — the recoverable source of truth when the sanitized label value has been lossily transformed. |
+| `hive.hivecommons.dev/hive-name` | label | The hive's display name (`ProjectName`), **sanitized** to a valid RFC-1123 label value. |
+| `hive.hivecommons.dev/org` | label | The hive's forge org, sanitized the same way. |
+| `hive.hivecommons.dev/hive-id` | label | The hive's internal `hive_id`, sanitized the same way. |
+| `hive.hivecommons.dev/display-name` | annotation | The **exact, unsanitized** hive name — the recoverable source of truth when the sanitized label value has been lossily transformed. |
 
 **Sanitization**: label values are lower-cased, restricted to `[a-z0-9.-]`
 (everything else — spaces, underscores, unicode, punctuation — is dropped
 outright rather than transliterated), trimmed of leading/trailing separators,
 and capped at 63 characters (the RFC-1123 label-value limit). So a hive named
 `"TradingAsBuddies"` gets the label value `tradingasbuddies`, while the
-`hive.kubestellar.io/display-name` annotation preserves the original
+`hive.hivecommons.dev/display-name` annotation preserves the original
 `TradingAsBuddies` exactly. A field that sanitizes to empty (or wasn't set
 yet — e.g. a fresh placeholder with no real name/org) is **omitted** from the
 labels rather than written as an empty/invalid label.
@@ -1665,14 +1871,14 @@ Given a hive name, find its namespace:
 
 ```bash
 kubectl --context <hub-reachable-cluster> get ns \
-  -l hive.kubestellar.io/hive-name=tradingasbuddies
+  -l hive.hivecommons.dev/hive-name=tradingasbuddies
 ```
 
 Given a namespace, find the hive that owns it:
 
 ```bash
 kubectl --context <hub-reachable-cluster> get ns hive-hosted-hosted-available-<cluster>-01-placeholder-bb95 \
-  -o jsonpath='{.metadata.annotations.hive\.kubestellar\.io/display-name}'
+  -o jsonpath='{.metadata.annotations.hive\.hivecommons\.dev/display-name}'
 # -> TradingAsBuddies
 ```
 
@@ -1682,7 +1888,7 @@ known or changes, so the namespace never goes stale:
 
 1. **Automatic provisioning** (`provisionHive`, Path A above) — stamps
    whatever is known at namespace-creation time. For a freshly-created pool
-   placeholder this is often just `hive.kubestellar.io/hive-id`, since
+   placeholder this is often just `hive.hivecommons.dev/hive-id`, since
    `org`/`name` are still placeholder values at this point.
 2. **Claim** (`handleApproveProvision`) — the real name/org become known here
    for the first time, so the labels/annotation are (re)written.
@@ -1747,7 +1953,7 @@ hive owner doesn't need `kubectl` at all to find it:
 # delete the workload namespace
 kubectl --context "$CTX" delete ns "$NS"
 # remove the hub SaaS record
-kubectl --context <hub-reachable-cluster> -n hive-hub exec "$HUB_POD" -- \
+kubectl --context <hub-reachable-cluster> -n hive-hub exec "$HUB_POD" -c hub -- \
   rm -rf /data/saas/hives/"$ID"
 # if it ever heartbeated, also drop its registry entry (see the placeholder gotcha)
 ```
@@ -1762,6 +1968,7 @@ kubectl --context <hub-reachable-cluster> -n hive-hub exec "$HUB_POD" -- \
 | Pod `1/1 Running` but hive shows **offline**; spoke logs `hub heartbeat rejected status=401` | No `HIVE_HUB_SECRET` in the deployment env | Add `HIVE_HUB_SECRET` (+ `HIVE_HUB_URL`) env from a working hive; the pod rolls and heartbeats |
 | Pod `1/1 Running` but hive shows **offline**; no 401, heartbeat just stopped | Heartbeat goroutine died; liveness probe on `/api/health` can't detect it | Point livenessProbe at `/api/livez`; restart to revive now |
 | Pod restarting repeatedly (`RESTARTS` climbing) while the app looks fine; hub unreachable/firewalled | Old liveness probe failed on stale *heartbeat success* — a connectivity condition a restart can't fix | Redeploy to pick up the attempt-based `/api/livez` (+ `startupProbe`); check `/api/health/deep` → `hub_heartbeat` for the real connectivity state |
+| Pod SIGKILLed (exit 137) ~2s after every start, `CrashLoopBackOff`; node reports `DiskPressure` or the `/data` PVC is near its cap | `/data` (or the node disk behind a local-path PVC) filled up; kubelet evicts the pod on every start | Before it gets there, `/api/health/deep` → `data_disk` warns at 75%/85% and fails at 95% (the fail raises a hub alert) and the governor pauses agent kicks at the same 95% threshold; see the [DiskPressure recovery runbook](diskpressure-recovery-runbook.md) for what is safe to delete and how to expand |
 | Pod `CrashLoopBackOff` exit 255, SCC `restricted-v2` | `hive-anyuid` RoleBinding subject points at the wrong namespace | Set `subjects[].namespace` to the hive's own `$NS`, delete the pod |
 | Pod won't boot: `github.token or github.app_id is required` | `github.app_id` empty in the seed | Set the placeholder sentinel `app_id: 999999999` — exactly that value, see [Placeholder `app_id`](#placeholder-app_id). Any other stand-in number is treated as a real App |
 | Pod `CrashLoopBackOff` with `failed to init GitHub App auth` / `reading app key ...: no such file`, restarts climbing, hive offline on the hub, rollout stuck with two crashlooping pods | A non-sentinel placeholder `app_id` plus a real `installation_id`, and no private key at `key_file`. Older builds exited before the listener bound, so nothing was visible in the dashboard | Set `app_id` to the real App ID and install the PEM at `key_file` (or set `app_id` to the sentinel `999999999` to park the hive in dashboard-only mode). Patch `/data/hive.yaml.dashboard` and restart. Current builds boot degraded and show the reason in the GitHub App banner instead of crashlooping |

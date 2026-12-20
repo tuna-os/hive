@@ -1,11 +1,13 @@
 package mutation
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/hivecommons/hive/pkg/convergence/proof"
+	"github.com/hivecommons/hive/pkg/effects"
 )
 
 // Convergence mode gating mirrors the proof package's resolved-mode contract
@@ -22,15 +24,22 @@ func JournalingEnabled(mode string) bool { return proof.RecordingEnabled(mode) }
 // reports, never withholds.
 func FencingEnabled(mode string) bool { return proof.EnforcementEnabled(mode) }
 
+// DefinitelyNotApplied distinguishes a confirmed pre-effect refusal from an
+// ambiguous transport failure. It does not infer non-application from absence.
+func DefinitelyNotApplied(err error) bool { return errors.Is(err, effects.ErrNotApplied) }
+
 // EffectFunc performs the one external effect and returns bounded provenance
 // of the applied result (e.g. the created PR URL). An error means the effect
 // outcome is UNCERTAIN — it may or may not have taken place externally — and
-// the operation must be reconciled before any retry.
+// the operation must be reconciled before any retry — unless the error wraps
+// effects.ErrNotApplied (effects.NotApplied), a definite refusal proving the
+// effect did not take place, which authorizes a retry of the same operation.
 type EffectFunc func() (result string, err error)
 
 // Executor binds the durable claim ledger and operation journal around the
-// actual mutation boundary for the selected effect. It adds fencing and
-// idempotency; it never replaces the effect's own guards (CreatePR's
+// actual mutation boundary for the selected effect. In the provisional
+// long-running-run vocabulary, this is the Executor archetype. It adds fencing
+// and idempotency; it never replaces the effect's own guards (CreatePR's
 // open-PR-by-head dedupe and 422 recovery remain mandatory defense-in-depth).
 type Executor struct {
 	Ledger  *Ledger
@@ -41,18 +50,6 @@ type Executor struct {
 	Mode string
 	// Now supplies the clock; nil means time.Now.
 	Now func() time.Time
-	// Observe, when set, queries authoritative external state (for
-	// EffectCreatePR: the open-PR-by-head lookup). Execute uses it to
-	// self-reconcile an Unknown/Planned entry instead of latching forever.
-	Observe func(Effect) (ExternalState, error)
-}
-
-// uncertain reports whether the logical operation for e is an Unknown entry:
-// an effect whose outcome is unresolved. A Planned entry is an attempt that
-// may still be in flight, so it is never released by an observation.
-func (x Executor) uncertain(e Effect) bool {
-	op, ok := x.Journal.Get(e.LogicalID())
-	return ok && op.Status == StatusUnknown
 }
 
 func (x Executor) now() time.Time {
@@ -79,8 +76,20 @@ func (x Executor) now() time.Time {
 // An effect error records Unknown — never NotApplied, because an errored call
 // may still have taken effect externally — and returns the error; Reconcile
 // against authoritative external state then resolves the same logical
-// operation before any retry.
+// operation before any retry. The one exception is an error wrapping
+// effects.ErrNotApplied: the external system definitively refused, so the
+// attempt records NotApplied and the original error returns unchanged.
+//
+// A replay of an already-Applied logical operation skips the effect and
+// returns the recorded Operation together with ErrAlreadyApplied, so the
+// caller can both detect the dedup and read the original typed result. An
+// operation whose latest attempt is Unknown replays as ErrNeedsReconciliation,
+// never as a success carrying an empty result.
 func (x Executor) Execute(e Effect, epoch uint64, holder string, effect EffectFunc) (Operation, error) {
+	return x.ExecuteContext(context.Background(), e, epoch, holder, effect)
+}
+
+func (x Executor) ExecuteContext(ctx context.Context, e Effect, epoch uint64, holder string, effect EffectFunc) (Operation, error) {
 	if !JournalingEnabled(x.Mode) {
 		result, err := effect()
 		if err != nil {
@@ -103,34 +112,42 @@ func (x Executor) Execute(e Effect, epoch uint64, holder string, effect EffectFu
 	}
 
 	// Intent before effect, durably.
-	op, err := x.Journal.Begin(e, epoch, holder, now)
-	if errors.Is(err, ErrNeedsReconciliation) && x.Observe != nil && x.uncertain(e) {
-		// Self-reconcile an uncertain (Unknown) effect against authoritative
-		// state: it must not latch retries forever. A Planned entry is an
-		// attempt still in flight, so it keeps the latch. An observer failure
-		// also leaves the latch in place.
-		state, obsErr := x.Observe(e)
-		if obsErr == nil {
-			if _, recErr := x.Journal.Reconcile(e.LogicalID(), state, x.now()); recErr == nil {
-				if done, ok := x.Journal.Get(e.LogicalID()); ok && done.Status == StatusApplied {
-					// The uncertain effect did land: return its recorded
-					// result (PR URL/number) without repeating it.
-					return done, nil
-				}
-				op, err = x.Journal.Begin(e, epoch, holder, x.now())
+	op, err := x.Journal.BeginContext(ctx, e, epoch, holder, now)
+	if err != nil {
+		if errors.Is(err, ErrAlreadyApplied) {
+			// Dedup replay: the journal already holds this logical operation
+			// as Applied, so the effect is skipped. Hand back the RECORDED
+			// operation alongside the sentinel so the caller sees the same
+			// typed result (status and provenance) the original attempt
+			// produced, not an empty Operation that only says "already done".
+			if recorded, ok := x.Journal.Get(e.LogicalID()); ok {
+				return recorded, err
 			}
 		}
-	}
-	if err != nil {
 		return Operation{}, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		// Physical persistence cannot be interrupted safely. If cancellation
+		// arrived during it, leave the durable intent for reconciliation,
+		// rather than starting an external call after the caller has gone.
+		return Operation{}, fmt.Errorf("mutation canceled after intent; reconciliation required: %w", err)
+	}
 	result, effectErr := effect()
 	after := x.now()
+	// Once the call ran, persist its outcome even if its caller timed out.
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultJournalLockTimeout)
+	defer cancel()
 
+	if effectErr != nil && errors.Is(effectErr, effects.ErrNotApplied) {
+		if _, recErr := x.Journal.RecordResultContext(recordCtx, op.LogicalID, epoch, StatusNotApplied, "", after); recErr != nil {
+			return Operation{}, fmt.Errorf("recording refused effect: %v (effect error: %w)", recErr, effectErr)
+		}
+		return Operation{}, effectErr
+	}
 	if effectErr != nil {
 		// Uncertain: the call failed but the effect may exist externally.
-		if _, recErr := x.Journal.RecordResult(op.LogicalID, epoch, StatusUnknown, "", after); recErr != nil {
+		if _, recErr := x.Journal.RecordResultContext(recordCtx, op.LogicalID, epoch, StatusUnknown, "", after); recErr != nil {
 			return Operation{}, fmt.Errorf("recording uncertain effect: %v (effect error: %w)", recErr, effectErr)
 		}
 		return Operation{}, fmt.Errorf("effect outcome uncertain, reconciliation required: %w", effectErr)
@@ -141,11 +158,11 @@ func (x Executor) Execute(e Effect, epoch uint64, holder string, effect EffectFu
 		// The effect happened but this owner may no longer speak for it:
 		// record Unknown so the CURRENT owner reconciles the same logical
 		// operation from authoritative external state — never a duplicate.
-		if _, recErr := x.Journal.RecordResult(op.LogicalID, epoch, StatusUnknown, "", after); recErr != nil {
+		if _, recErr := x.Journal.RecordResultContext(recordCtx, op.LogicalID, epoch, StatusUnknown, "", after); recErr != nil {
 			return Operation{}, fmt.Errorf("recording unacknowledgeable effect: %v (fence: %w)", recErr, err)
 		}
 		return Operation{}, fmt.Errorf("acknowledgment fenced, reconciliation required: %w", err)
 	}
 
-	return x.Journal.RecordResult(op.LogicalID, epoch, StatusApplied, result, after)
+	return x.Journal.RecordResultContext(recordCtx, op.LogicalID, epoch, StatusApplied, result, after)
 }

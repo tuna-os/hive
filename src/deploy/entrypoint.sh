@@ -64,7 +64,9 @@ EXIT_NET_ADMIN_REQUIRED=77
 # file is the only copy of the live config, and mutating it at boot risks
 # losing owner customisations with no warning. The old name is picked up
 # read-only until the first save writes the new one, after which both
-# exist and the new one wins.
+# exist and the new one wins. Once the new name is the boot source, every
+# clean boot refreshes the old name from it (#17862) so the fallback is
+# never months stale; see hive_refresh_legacy_fallback.
 HIVE_CONFIG_PATH="${HIVE_CONFIG:-/etc/hive/hive.yaml}"
 HIVE_CONFIG_RUNTIME="/data/hive.yaml.runtime"
 HIVE_CONFIG_RUNTIME_LEGACY="/data/hive.yaml.bak"
@@ -75,6 +77,578 @@ HIVE_CONFIG_RUNTIME_LEGACY="/data/hive.yaml.bak"
 # is not the reader of the file — see hive_harden_runtime_config.
 HIVE_RUNTIME_USER="dev"
 HIVE_RUNTIME_GROUP="node"
+
+# UID-isolation ownership migrations are deliberately versioned separately
+# from the image. Keying the marker to every image SHA would turn every edge
+# rollout back into an O(size of PVC) walk; bump this only when the ownership
+# contract itself changes and an existing tree needs another full pass.
+HIVE_UID_ISOLATION_REVISION="2"
+HIVE_UID_MAP_PERSISTED="${HIVE_UID_MAP_PERSISTED:-/data/.hive/uid-map.json}"
+HIVE_UID_MAP_RUNTIME="${HIVE_UID_MAP_RUNTIME:-/var/run/hive/uid-map.json}"
+HIVE_UID_ISOLATION_MARKER_DIR="${HIVE_UID_ISOLATION_MARKER_DIR:-/data/.hive/uid-isolation}"
+export HIVE_UID_ISOLATION_REVISION HIVE_UID_ISOLATION_MARKER_DIR HIVE_UID_MAP_PERSISTED HIVE_UID_MAP_RUNTIME
+
+# hive_agent_name_reserved <name> succeeds when hive-<name> is a system user or
+# group of the image, so provisioning that agent would add it to, or renumber,
+# an identity that is not its own (#21648, #21649):
+#   launch      hive-launch gates the setuid-root su-exec helper (Dockerfile)
+#   transcribe  hive-transcribe is the isolated audio decoder user (Dockerfile)
+# Keep in sync with reservedAgentNames in src/pkg/config/reserved_agent_names.go.
+hive_agent_name_reserved() {
+  case "$1" in
+    launch|transcribe) return 0 ;;
+  esac
+  return 1
+}
+
+hive_uid_isolation_marker_path() {
+  echo "${HIVE_UID_ISOLATION_MARKER_DIR}/agent-$1.ready"
+}
+
+hive_uid_isolation_marker_matches() {
+  [ -f "$1" ] && [ "$(cat "$1" 2>/dev/null || true)" = "$2" ]
+}
+
+hive_publish_uid_isolation_marker() {
+  _marker_path="$1"
+  _marker_value="$2"
+  _marker_tmp="${_marker_path}.tmp.$$"
+  if printf '%s\n' "$_marker_value" > "$_marker_tmp" 2>/dev/null \
+     && chmod 0644 "$_marker_tmp" 2>/dev/null \
+     && mv -f "$_marker_tmp" "$_marker_path" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$_marker_tmp" 2>/dev/null || true
+  echo "[entrypoint] WARN: could not publish UID-isolation marker $_marker_path; the affected agent will remain held rather than enter a partially migrated tree"
+  return 1
+}
+
+# Run every operation whose cost scales with persistent-volume size outside
+# PID 1's startup path. The Go server can therefore bind :3002 and satisfy the
+# startup probe while a version flip repairs a months-old NFS tree. The UID map
+# tells the Go manager which protected markers to await before launching each
+# agent, so making the walk asynchronous does not create a partially-isolated
+# execution window.
+hive_run_uid_isolation_migration() {
+  _home_marker="${HIVE_UID_ISOLATION_MARKER_DIR}/home.ready"
+
+  if [ "${HIVE_HOME_MIGRATION_NEEDED:-false}" = "true" ]; then
+    echo "[entrypoint] UID isolation: repairing shared home in background"
+    chown -R dev:node /data/home/.claude /data/home/.codex /data/home/.gemini /data/home/.bob 2>/dev/null \
+      || echo "[entrypoint] WARN: shared-home chown was incomplete; continuing with the existing fail-open permission policy"
+    if [ "${HIVE_HOME_MODE_REPAIR_NEEDED:-false}" = "true" ]; then
+      chmod -R g+rwX /data/home 2>/dev/null \
+        || echo "[entrypoint] WARN: chmod -R g+rwX /data/home failed — is CAP_FOWNER in the pod's capabilities.add? Continuing; agents may hit EACCES under /data/home"
+      # The shared Claude settings.json stays hive-owned and not group-writable (#17059).
+      [ -L /data/home/.claude/settings.json ] || chmod go-w /data/home/.claude/settings.json 2>/dev/null || true
+      find /data/home -type d -exec chmod g+s {} + 2>/dev/null \
+        || echo "[entrypoint] WARN: chmod g+s on /data/home dirs failed — is CAP_FOWNER/CAP_FSETID in the pod's capabilities.add? Continuing"
+    fi
+    # A marker records that the best-effort pass COMPLETED, matching the old
+    # fail-open behaviour when chown/chmod encounter an NFS race. A command
+    # failure is still logged above; withholding the marker forever would turn
+    # a recoverable permissions warning into a fleet-wide agent outage.
+    hive_publish_uid_isolation_marker "$_home_marker" "$HIVE_UID_ISOLATION_REVISION" || true
+    echo "[entrypoint] UID isolation: shared-home pass complete"
+  fi
+
+  printf '%s\n' "$AGENT_UID_LINES" | while IFS="$(printf '\t')" read -r _agent_name _agent_uid; do
+    [ -n "$_agent_name" ] || continue
+    hive_agent_name_reserved "$_agent_name" && continue
+    _agent_data_root="${HIVE_DATA_ROOT:-/data}"
+    _agent_dir="${_agent_data_root}/agents/${_agent_name}"
+    _agent_marker="$(hive_uid_isolation_marker_path "$_agent_uid")"
+    _agent_expected="${HIVE_UID_ISOLATION_REVISION}:${_agent_uid}"
+    _agent_owner="$(stat -c '%u' "$_agent_dir" 2>/dev/null || echo 0)"
+    _agent_group="$(stat -c '%G' "$_agent_dir" 2>/dev/null || true)"
+
+    # #20162: the group is part of "current". A kubelet fsGroup re-group
+    # (OnRootMismatch) can put the pod fsGroup gid on the whole PVC after the
+    # marker was written; setgid agent dirs then hand that gid to every clone.
+    if hive_uid_isolation_marker_matches "$_agent_marker" "$_agent_expected" \
+       && [ "$_agent_owner" = "$_agent_uid" ] && [ "$_agent_group" = node ]; then
+      echo "[entrypoint] UID isolation: ${_agent_name} already current — skipping"
+    else
+      echo "[entrypoint] UID isolation: repairing ${_agent_name} (uid ${_agent_uid}) in background"
+      hive_reown_agent_paths_if_needed "$_agent_name" "$_agent_uid"
+      if [ -d "$_agent_dir" ] && ! [ -L "$_agent_dir" ]; then
+        chmod g+rwX "$_agent_dir" 2>/dev/null || true
+      fi
+      # #20162: put agent trees back in group node (the layout the re-own,
+      # useradd -g node and forgejwt assume). The synchronous re-own selects
+      # by uid only (kept off the startup path), so entries that kept the
+      # right uid but took the fsGroup gid are regrouped here. `chgrp -h`
+      # never follows a link, matching the re-own; modes are left untouched.
+      # The agent dir's OWN group is part of the "already current" test above,
+      # so it is regrouped LAST and only once everything beneath it (and the
+      # agent's home) regrouped cleanly: a partial pass leaves it off node and
+      # the next boot re-walks instead of trusting the published marker.
+      _agent_home_dir="${_agent_data_root}/home/agents/${_agent_name}"
+      _agent_regroup_ok=true
+      if [ -d "$_agent_home_dir" ] && ! [ -L "$_agent_home_dir" ]; then
+        find "$_agent_home_dir" -xdev \! -group node -exec chgrp -h node {} + 2>/dev/null \
+          || _agent_regroup_ok=false
+      fi
+      if [ -d "$_agent_dir" ] && ! [ -L "$_agent_dir" ]; then
+        find "$_agent_dir" -xdev -mindepth 1 \! -group node -exec chgrp -h node {} + 2>/dev/null \
+          || _agent_regroup_ok=false
+        if [ "$_agent_regroup_ok" = true ] && [ "$(stat -c '%G' "$_agent_dir" 2>/dev/null)" != node ]; then
+          chgrp -h node "$_agent_dir" 2>/dev/null || _agent_regroup_ok=false
+        fi
+      fi
+      [ "$_agent_regroup_ok" = true ] \
+        || echo "[entrypoint] WARN: regroup of ${_agent_name} to node was incomplete; ${_agent_dir} keeps its group so the next boot retries"
+      hive_publish_uid_isolation_marker "$_agent_marker" "$_agent_expected" || true
+      echo "[entrypoint] UID isolation: ${_agent_name} pass complete"
+    fi
+  done
+}
+
+hive_start_uid_isolation_migration() {
+  hive_run_uid_isolation_migration &
+  echo "[entrypoint] UID-isolation migration running in background (PID $!)"
+}
+
+# Build the stable per-agent UID allocation. The persisted map on /data is the
+# source of truth across image upgrades; /var/run receives a runtime copy for
+# the proxy and Go manager. On the first boot after this logic lands, existing
+# PVC ownership is adopted before allocating any new UID, so an already-shifted
+# fleet becomes self-consistent without a full-volume chown.
+hive_build_uid_map() {
+  python3 - <<'PY'
+import json
+import os
+import subprocess
+
+base = int(os.environ.get('HIVE_UID_BASE', '2001'))
+proxy_uid = int(os.environ.get('PROXY_UID', '1001'))
+persisted_path = os.environ.get('HIVE_UID_MAP_PERSISTED', '/data/.hive/uid-map.json')
+runtime_path = os.environ.get('HIVE_UID_MAP_RUNTIME', '/var/run/hive/uid-map.json')
+data_root = os.environ.get('HIVE_DATA_ROOT', '/data').rstrip('/') or '/data'
+names = sorted({n.strip() for n in os.environ.get('AGENT_NAMES', '').splitlines() if n.strip()})
+
+
+def load_map(path):
+    try:
+        with open(path) as f:
+            raw = json.load(f) or {}
+    except FileNotFoundError:
+        return None
+    except (ValueError, OSError) as e:
+        # A 0-byte or truncated map (seen fleet-wide after node crashes on
+        # cephfs-backed /data) must not abort UID isolation for every later
+        # boot; treat it as absent so UIDs are recovered from dir ownership.
+        print('[entrypoint] WARN: persisted UID map %s unreadable (%s); rebuilding' % (path, e), file=os.sys.stderr)
+        return None
+    if not isinstance(raw, dict):
+        print('[entrypoint] WARN: persisted UID map %s is not an object; rebuilding' % path, file=os.sys.stderr)
+        return None
+    agents = {}
+    for name, uid in (raw.get('agents') or {}).items():
+        try:
+            agents[str(name)] = int(uid)
+        except (TypeError, ValueError):
+            pass
+    raw['agents'] = agents
+    return raw
+
+
+def stat_uid(path):
+    try:
+        out = subprocess.check_output(['stat', '-c', '%u', path], stderr=subprocess.DEVNULL, text=True)
+        return int(out.strip())
+    except Exception:
+        return None
+
+uid_map = load_map(persisted_path)
+observed_uids = []
+if uid_map is None:
+    uid_map = {'agents': {}}
+    candidates = {}
+    counts = {}
+    for name in names:
+        for root in ('home/agents', 'agents', 'beads'):
+            uid = stat_uid(f'{data_root}/{root}/{name}')
+            if uid is not None and uid >= base:
+                candidates[name] = uid
+                observed_uids.append(uid)
+                counts[uid] = counts.get(uid, 0) + 1
+                break
+    for name, uid in candidates.items():
+        if counts.get(uid) == 1:
+            uid_map['agents'][name] = uid
+
+agents = uid_map.setdefault('agents', {})
+max_uid = base - 1
+for uid in agents.values():
+    try:
+        uid = int(uid)
+    except (TypeError, ValueError):
+        continue
+    if uid > max_uid:
+        max_uid = uid
+for uid in observed_uids:
+    if uid > max_uid:
+        max_uid = uid
+for name in names:
+    if name not in agents:
+        max_uid += 1
+        agents[name] = max_uid
+
+uid_map['agents'] = {name: int(uid) for name, uid in agents.items()}
+uid_map['proxy_uid'] = proxy_uid
+uid_map['base_uid'] = base
+uid_map['iptables_active'] = False
+uid_map['isolation_marker_dir'] = os.environ['HIVE_UID_ISOLATION_MARKER_DIR']
+uid_map['isolation_revision'] = os.environ['HIVE_UID_ISOLATION_REVISION']
+
+for path in (persisted_path, runtime_path):
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = f'{path}.tmp.{os.getpid()}'
+    with open(tmp, 'w') as f:
+        json.dump(uid_map, f, indent=2)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+print('[entrypoint] UID map written to %s and %s' % (persisted_path, runtime_path), file=os.sys.stderr)
+for name in names:
+    print('%s\t%s' % (name, uid_map['agents'][name]))
+PY
+}
+
+# hive_reown_marker_path <path> prints the per-tree completion marker for the
+# incremental re-own below (#9692). Markers live under /data/.hive (dev:node
+# 0700), NOT inside the agent's own tree: an agent owns its home, so a marker
+# there could be forged by the very uid it vouches for. The path is flattened
+# into a single file name; agent names never contain "/", so two trees cannot
+# map to one marker.
+hive_reown_marker_path() {
+  _reown_marker_dir="${HIVE_REOWN_MARKER_DIR:-${HIVE_DATA_ROOT:-/data}/.hive/reown}"
+  _reown_marker_key="$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"
+  echo "${_reown_marker_dir}/${_reown_marker_key}.done"
+}
+
+# hive_reown_path_if_needed <path> <uid> gives every entry under <path> to
+# <uid>:node, and runs on PID 1's startup path before the server binds.
+#
+# #9692: this used to be a synchronous `chown -R` of the whole tree whenever
+# the top-level owner differed. On the first boot of the per-agent-UID build a
+# large agent home outlasted the hosted spoke's startup probe, kubelet killed
+# the container mid-walk, and the next boot started the whole tree over, so a
+# spoke could crash-loop on its own migration. It is now:
+#
+#   - incremental: `find \! -uid` selects only entries NOT already owned by
+#     <uid>, so a restarted pod resumes where it was killed instead of
+#     re-chowning what it already did. It deliberately ignores the group: this
+#     runs on PID 1's synchronous startup path, and a kubelet fsGroup re-group
+#     (#20162) moves every entry of every tree, so a group predicate here would
+#     re-walk all of them before the server binds. The background UID
+#     isolation worker regroups those entries to node instead;
+#   - skipped once complete: a marker recording <uid> is written only after a
+#     walk finishes with no error. A later boot whose marker matches AND whose
+#     top-level entry is still owned by <uid> costs one stat;
+#   - post-order (-depth): the top-level entry is changed last, so it still
+#     reads as the old owner until every entry below it has been handed over.
+#
+# Symlinks: `chown -R` without -H/-L changes a symlink itself and never follows
+# it (coreutils forces --no-dereference under -R -P). find's default -P plus
+# `chown -h` is the same contract, so this cannot be steered through a link an
+# agent planted in its own home.
+#
+# Killed at any point: entries already chowned stay chowned, the marker is not
+# yet written (or is written atomically via rename), so the next boot walks
+# again and only touches what is left.
+hive_reown_path_if_needed() {
+  _reown_path="$1"
+  _reown_uid="$2"
+  [ -e "$_reown_path" ] || return 0
+  _reown_owner="$(stat -c '%u' "$_reown_path" 2>/dev/null || echo 0)"
+  _reown_marker="$(hive_reown_marker_path "$_reown_path")"
+  if [ "$_reown_owner" = "$_reown_uid" ] && [ -f "$_reown_marker" ] \
+     && [ "$(cat "$_reown_marker" 2>/dev/null || true)" = "$_reown_uid" ]; then
+    return 0
+  fi
+
+  _reown_marker_parent="$(dirname "$_reown_marker")"
+  mkdir -p "$_reown_marker_parent" 2>/dev/null || true
+  chmod 0700 "$_reown_marker_parent" 2>/dev/null || true
+  # The changed-entry list only feeds the progress count. If it cannot be
+  # created the walk must still run, so fall back to /dev/null rather than
+  # letting a failed redirect skip the chown.
+  _reown_list="$(mktemp "${_reown_marker}.changed.XXXXXX" 2>/dev/null || echo /dev/null)"
+  _reown_start="$(date +%s)"
+  _reown_ok=0
+  if find "$_reown_path" -depth \! -uid "$_reown_uid" \
+       -exec chown -h "${_reown_uid}:node" {} + -print > "$_reown_list" 2>/dev/null; then
+    _reown_ok=1
+  fi
+  _reown_elapsed=$(( $(date +%s) - _reown_start ))
+  if [ "$_reown_list" = /dev/null ]; then
+    _reown_changed="?"
+  else
+    _reown_changed="$(wc -l < "$_reown_list" 2>/dev/null | tr -d ' ' || true)"
+    rm -f "$_reown_list" 2>/dev/null || true
+  fi
+  [ -n "$_reown_changed" ] || _reown_changed="?"
+
+  if [ "$_reown_ok" != 1 ]; then
+    echo "[entrypoint] WARN: re-own of ${_reown_path} to ${_reown_uid} incomplete (${_reown_changed} entries attempted, ${_reown_elapsed}s); the next boot resumes with only the entries still mis-owned"
+    return 0
+  fi
+
+  _reown_marker_tmp="$(mktemp "${_reown_marker}.tmp.XXXXXX" 2>/dev/null || true)"
+  if [ -n "$_reown_marker_tmp" ] \
+     && printf '%s\n' "$_reown_uid" > "$_reown_marker_tmp" 2>/dev/null \
+     && mv -f "$_reown_marker_tmp" "$_reown_marker" 2>/dev/null; then
+    :
+  else
+    [ -z "$_reown_marker_tmp" ] || rm -f "$_reown_marker_tmp" 2>/dev/null || true
+    echo "[entrypoint] WARN: could not record re-own marker ${_reown_marker}; the next boot re-walks ${_reown_path} (cheap: nothing left to change)"
+  fi
+
+  if [ "$_reown_owner" != "$_reown_uid" ] || [ "$_reown_changed" != 0 ]; then
+    echo "[entrypoint] re-owned ${_reown_path} ${_reown_owner}→${_reown_uid} (${_reown_changed} entries changed, ${_reown_elapsed}s)"
+  else
+    echo "[entrypoint] re-own: ${_reown_path} already owned by ${_reown_uid} (0 entries changed, ${_reown_elapsed}s)"
+  fi
+}
+
+hive_reown_agent_paths_if_needed() {
+  _reown_agent="$1"
+  _reown_uid="$2"
+  _reown_data_root="${HIVE_DATA_ROOT:-/data}"
+  hive_reown_path_if_needed "${_reown_data_root}/home/agents/${_reown_agent}" "$_reown_uid"
+  hive_reown_path_if_needed "${_reown_data_root}/beads/${_reown_agent}" "$_reown_uid"
+  hive_reown_path_if_needed "${_reown_data_root}/agents/${_reown_agent}" "$_reown_uid"
+}
+
+hive_reown_agent_token_caches_if_needed() {
+  _token_agent="$1"
+  _token_group="$2"
+  _token_root="${HIVE_AGENT_TOKEN_ROOT:-/var/run/hive-metrics/agent-tokens}"
+  _token_expected="$(id -u dev 2>/dev/null || echo 1001):${_token_group}"
+  for _token_path in "$_token_root/gh-token-${_token_agent}.cache" \
+    "$_token_root/gh-token-${_token_agent}.cache".* \
+    "$_token_root/gh-token-${_token_agent}"-[0-9]*.cache; do
+    [ -e "$_token_path" ] || continue
+    _token_owner="$(stat -c '%u:%G' "$_token_path" 2>/dev/null || echo 0:unknown)"
+    if [ "$_token_owner" != "$_token_expected" ]; then
+      chown "dev:${_token_group}" "$_token_path" 2>/dev/null || true
+      chmod 640 "$_token_path" 2>/dev/null || true
+      echo "[entrypoint] re-owned ${_token_path} ${_token_owner}→${_token_expected}"
+    fi
+  done
+}
+
+hive_ensure_agent_user() {
+  _agent_name="$1"
+  _agent_uid="$2"
+  _agent_user="hive-${_agent_name}"
+  _uid_owner="$(getent passwd "$_agent_uid" 2>/dev/null | awk -F: '{print $1}')"
+  if [ -n "$_uid_owner" ] && [ "$_uid_owner" != "$_agent_user" ]; then
+    case "$_uid_owner" in
+      hive-*) userdel "$_uid_owner" 2>/dev/null || true ;;
+    esac
+  fi
+  if id "$_agent_user" >/dev/null 2>&1; then
+    _current_uid="$(id -u "$_agent_user" 2>/dev/null || echo 0)"
+    if [ "$_current_uid" != "$_agent_uid" ]; then
+      usermod -u "$_agent_uid" -g node -d /data/home -s /bin/bash "$_agent_user" 2>/dev/null \
+        || { userdel "$_agent_user" 2>/dev/null || true; useradd --system -u "$_agent_uid" -g node -d /data/home -M -s /bin/bash "$_agent_user" 2>/dev/null || true; }
+    fi
+  else
+    useradd --system -u "$_agent_uid" -g node -d /data/home -M -s /bin/bash "$_agent_user" 2>/dev/null || true
+  fi
+}
+
+# hive_collect_agent_names <config> prints, one per line and sorted, every agent
+# name that needs a per-agent user, private token group and token cache file:
+# the config's agents (map keys or list items), the copies its `replicas:`
+# settings create, and, when an ACMM level is in force, the ACMM pack agents.
+#
+# ACMM packs (#16803): the runtime applies a pack at boot from the config's
+# acmm_level, the level persisted in /data/hive-state.json, or HIVE_LEVEL
+# (planACMMBoot), and the pack apply creates agents such as strategist that
+# need not be in the config yet. Keying the pack lookup on HIVE_LEVEL alone
+# left those agents without a pre-created token cache whenever the level came
+# from the config or persisted state, so their scoped token was unreadable.
+#
+# Replicas (#13166): config.ExpandAgentReplicas derives <agent>-2 ..
+# <agent>-N in memory and MarshalYAML strips them on save, so they never
+# appear as keys here. Without listing them, a replica gets no user, group or
+# pre-created token file: the manager runs it as a bare <uid>:<gid> and the
+# token write creates the cache dev:node 0600, which the replica cannot read,
+# so every gh call is blocked with token_cache_unavailable. The naming and the
+# 2..MaxAgentReplicas (5) bound mirror config.replicaAgentName and
+# ExpandAgentReplicas; an out-of-range count is left for config validation to
+# reject and expands to nothing here.
+#
+# Review heads (#13542): agents.<base>.review_heads derives
+# <base>-<alias>-<n> per head and replica the same way, with alias the head's
+# `alias` or a slug of <backend>-<model>. head_names mirrors
+# config.ReviewHeadAgentName / reviewHeadSlug / ReviewHead.EffectiveAlias.
+#
+# Reviewer autoscale (#14685) and scanner autoscale (#21236) grow a lane's
+# base agent with replicas at runtime, so those names are pre-created here
+# too. autoscale_lane mirrors config.ReviewerAutoscaleAgent (the configured
+# agent, else the first name-sorted enabled role:reviewer agent, else
+# review.reviewer_agents[0]); scanner_autoscale_lane mirrors
+# config.ScannerAutoscaleAgent.
+#
+# Both lanes are provisioned up to MaxAgentReplicas whether or not autoscale
+# is enabled at boot, and whatever `max` says (#21682). The Settings switch,
+# PUT /api/config/scanner and the admin MCP can turn autoscale on and raise
+# `max` without a restart (#21297, #21375), and only this script, running as
+# root at container start, can create the replicas' identities. Gating on the
+# boot-time `enabled` left a lane turned on later with no user, group or
+# token file, so its replicas hit token_cache_unavailable on every gh call.
+# A name a lane never reaches costs an idle user, group, empty agent dir and
+# empty token cache; no token is written until that agent launches.
+hive_collect_agent_names() {
+  HIVE_COLLECT_CONFIG="$1" python3 - <<'PY'
+import glob, json, os, yaml
+
+MAX_REPLICAS = 5  # config.MaxAgentReplicas
+
+def replica_names(name, spec, floor=0):
+    if not isinstance(spec, dict):
+        return []
+    try:
+        n = int(spec.get('replicas') or 0)
+    except (TypeError, ValueError):
+        return []
+    n = max(n, floor)
+    if n < 2 or n > MAX_REPLICAS:
+        return []
+    return ['%s-%d' % (name, i) for i in range(2, n + 1)]
+
+def scanner_autoscale_lane(cfg, agent_specs):
+    # #21236: mirror config.ScannerAutoscaleAgent. #21682: no gate on
+    # `enabled` and the cap is always MaxAgentReplicas (see above).
+    mx = MAX_REPLICAS
+    if 'scanner' in agent_specs:
+        return 'scanner', mx
+    for name in sorted(agent_specs):
+        spec = agent_specs[name]
+        if isinstance(spec, dict) and spec.get('enabled', True) is not False and str(spec.get('role') or '').strip().lower() == 'scanner':
+            return name, mx
+    return None, 0
+
+def autoscale_lane(cfg, agent_specs):
+    review = cfg.get('review') if isinstance(cfg.get('review'), dict) else {}
+    reviewers = review.get('reviewers') if isinstance(review.get('reviewers'), dict) else {}
+    auto = reviewers.get('autoscale') if isinstance(reviewers.get('autoscale'), dict) else {}
+    # #21682: no gate on `enabled` and the cap is always MaxAgentReplicas.
+    mx = MAX_REPLICAS
+    lane = str(auto.get('agent') or '').strip()
+    if lane:
+        return (lane if lane in agent_specs else None), mx
+    for name in sorted(agent_specs):
+        spec = agent_specs[name]
+        if isinstance(spec, dict) and spec.get('enabled', True) is not False and str(spec.get('role') or '').strip().lower() == 'reviewer':
+            return name, mx
+    for name in review.get('reviewer_agents') or []:
+        if name in agent_specs:
+            return name, mx
+    return None, 0
+
+def head_slug(s):
+    out, dash = [], False
+    for ch in str(s or '').strip().lower():
+        if ('a' <= ch <= 'z') or ('0' <= ch <= '9'):
+            out.append(ch)
+            dash = False
+        elif not dash and out:
+            out.append('-')
+            dash = True
+    return ''.join(out).rstrip('-')
+
+def head_alias(h):
+    alias = head_slug(h.get('alias'))
+    if alias:
+        return alias
+    backend, model = head_slug(h.get('backend')), head_slug(h.get('model'))
+    if not backend:
+        return model
+    if model == backend or model.startswith(backend + '-'):
+        return model
+    if not model:
+        return backend
+    return backend + '-' + model
+
+def head_names(name, spec):
+    if not isinstance(spec, dict) or not isinstance(spec.get('review_heads'), list):
+        return []
+    out = []
+    for h in spec['review_heads']:
+        if not isinstance(h, dict) or not str(h.get('backend') or '').strip() or not str(h.get('model') or '').strip():
+            continue
+        alias = head_alias(h)
+        try:
+            n = int(h.get('replicas') or 0) or 1
+        except (TypeError, ValueError):
+            continue
+        if not alias or n < 1 or n > MAX_REPLICAS:
+            continue
+        out += ['%s-%s-%d' % (name, alias, i) for i in range(1, n + 1)]
+    return out
+
+# Mirrors planACMMBoot: any of HIVE_LEVEL, the config's acmm_level or the
+# persisted level makes the runtime apply a pack at boot.
+def acmm_level_set(cfg):
+    if os.environ.get('HIVE_LEVEL', '') or cfg.get('acmm_level'):
+        return True
+    try:
+        with open(os.environ.get('HIVE_STATE_FILE', '/data/hive-state.json')) as sf:
+            state = json.load(sf)
+        return isinstance(state, dict) and bool(state.get('acmm_level'))
+    except Exception:
+        return False
+
+names = set()
+with open(os.environ['HIVE_COLLECT_CONFIG']) as f:
+    cfg = yaml.safe_load(f) or {}
+agents = cfg.get('agents', {})
+agent_specs = {}
+if isinstance(agents, dict):
+    agent_specs = dict(agents)
+elif isinstance(agents, list):
+    agent_specs = {a['name']: a for a in agents if isinstance(a, dict) and 'name' in a}
+lane, lane_max = autoscale_lane(cfg, agent_specs)
+autoscale_max = {}
+if lane:
+    autoscale_max[lane] = lane_max
+scanner_lane, scanner_max = scanner_autoscale_lane(cfg, agent_specs)
+if scanner_lane and scanner_lane not in autoscale_max:
+    autoscale_max[scanner_lane] = scanner_max
+for name, spec in agent_specs.items():
+    names.add(name)
+    names.update(replica_names(name, spec, autoscale_max.get(name, 0)))
+    names.update(head_names(name, spec))
+
+# Also check pack YAML when an ACMM level is in force
+if acmm_level_set(cfg):
+    pack_dirs = os.environ.get('HIVE_PACK_DIRS', '/opt/hive/packs /data/packs').split()
+    for p in [f for d in pack_dirs for f in glob.glob(os.path.join(d, 'level-*.yaml'))]:
+        try:
+            with open(p) as pf:
+                pack = yaml.safe_load(pf) or {}
+            pack_agents = pack.get('agents', [])
+            if isinstance(pack_agents, list):
+                for a in pack_agents:
+                    if isinstance(a, dict) and 'name' in a:
+                        names.add(a['name'])
+            elif isinstance(pack_agents, dict):
+                names.update(pack_agents.keys())
+        except Exception:
+            pass
+print('\n'.join(sorted(names)))
+PY
+}
 
 # hive_harden_runtime_config makes $1 readable by the user that reads it, and
 # by nobody else: chown to dev:node, then chmod 0600.
@@ -155,6 +729,7 @@ hive_harden_runtime_config() {
 #   /data/.hive/proxy-ca-key.pem   — owner-only by design, chowned at its site.
 HIVE_DATA_ROOT_PHASE_PATHS="
 /data/.hive
+/data/.hive/uid-isolation
 /data/secrets
 /data/config
 /data/config/github-copilot
@@ -183,6 +758,9 @@ hive_sweep_root_phase_paths() {
   _sweep_failed=""
   for _p in $HIVE_DATA_ROOT_PHASE_PATHS; do
     [ -e "$_p" ] || continue
+    # Never through a link: chown without -h acts on what the link names, and
+    # /data/home is writable by every agent uid.
+    [ -L "$_p" ] && continue
     # Already owned by the runtime user — the steady state on almost every
     # boot. Skip the syscall entirely so the common path costs one stat.
     [ "$(stat -c '%u' "$_p" 2>/dev/null || echo)" = "1001" ] && continue
@@ -264,16 +842,87 @@ for _cfg in "$HIVE_CONFIG_RUNTIME" "$HIVE_CONFIG_RUNTIME_LEGACY" /data/hive.yaml
 done
 unset _cfg
 
+# hive_file_mtime echoes a file's mtime as epoch seconds (0 when unreadable).
+# Both stat dialects are tried because the image is Debian but the helper
+# must also behave on the BusyBox/macOS shells the tests run under.
+hive_file_mtime() {
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
+}
+
 # hive_runtime_config_read echoes the path to read the persisted runtime
 # config from: the new name when it is present and non-empty, else the
 # legacy name when that is, else empty. Read-only — it never creates,
 # renames or removes anything on the PVC.
+#
+# #17862: falling back to the legacy name is never routine any more. Every
+# clean boot refreshes it from the runtime config (hive_refresh_legacy_fallback),
+# so reaching it means the runtime config was lost or truncated since the
+# last boot. Say so LOUDLY on stderr with both files' ages: a hive that
+# silently booted a 3-month-old hive.yaml.bak (level 3 instead of 6) is the
+# incident this guards against. When the legacy copy is OLDER than the
+# runtime file it is replacing — i.e. the runtime file was written after
+# the last refresh and then damaged — the WARN says the fallback is stale
+# and names the overlay/audit paths an operator can reconstruct from.
 hive_runtime_config_read() {
   if [ -f "$HIVE_CONFIG_RUNTIME" ] && [ -s "$HIVE_CONFIG_RUNTIME" ]; then
     echo "$HIVE_CONFIG_RUNTIME"
   elif [ -f "$HIVE_CONFIG_RUNTIME_LEGACY" ] && [ -s "$HIVE_CONFIG_RUNTIME_LEGACY" ]; then
+    _rt_state="missing"
+    _rt_mtime=0
+    if [ -f "$HIVE_CONFIG_RUNTIME" ]; then
+      _rt_state="present but EMPTY (0 bytes — likely truncated by a kill mid-save)"
+      _rt_mtime="$(hive_file_mtime "$HIVE_CONFIG_RUNTIME")"
+    fi
+    _lg_mtime="$(hive_file_mtime "$HIVE_CONFIG_RUNTIME_LEGACY")"
+    _now="$(date +%s)"
+    _lg_age_h=$(( (_now - _lg_mtime) / 3600 ))
+    echo "[entrypoint] WARN: runtime config $HIVE_CONFIG_RUNTIME is $_rt_state; FALLING BACK to legacy $HIVE_CONFIG_RUNTIME_LEGACY (last refreshed ${_lg_age_h}h ago)." >&2
+    if [ "$_rt_mtime" -gt "$_lg_mtime" ] 2>/dev/null; then
+      echo "[entrypoint] WARN: the legacy fallback is OLDER than the damaged runtime config ($(( (_rt_mtime - _lg_mtime) / 3600 ))h behind). Settings saved since then (acmm_level, agent roster, pauses, models) are NOT in this file — check /data/hive.yaml.dashboard and /data/audit.jsonl before trusting the booted config. See hivecommons/hive#17862." >&2
+    fi
+    unset _rt_state _rt_mtime _lg_mtime _now _lg_age_h
     echo "$HIVE_CONFIG_RUNTIME_LEGACY"
   fi
+}
+
+# hive_refresh_legacy_fallback copies a GOOD runtime config over the legacy
+# fallback name so the fallback is at most one boot stale (#17862). Before
+# this, hive.yaml.bak was frozen at the rename (Aug 2026) on every hive, and
+# a truncated runtime file booted a months-old config.
+#
+# Only runs when THIS boot is reading from the new name (so the legacy file
+# is strictly older, never the only copy — the Docker/LXC worry behind the
+# original never-write rule) and the runtime file parses as YAML with a
+# project section (so a half-written file is never promoted to fallback).
+# Copies to a temp name and renames so the fallback is never itself
+# truncated by a kill. Best-effort: a failure here only means the fallback
+# stays at its previous age.
+hive_refresh_legacy_fallback() {
+  [ "$1" = "$HIVE_CONFIG_RUNTIME" ] || return 0
+  [ -s "$HIVE_CONFIG_RUNTIME" ] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import sys, yaml
+with open(sys.argv[1]) as f:
+    d = yaml.safe_load(f)
+sys.exit(0 if isinstance(d, dict) and isinstance(d.get("project"), dict) else 1)
+' "$HIVE_CONFIG_RUNTIME" 2>/dev/null || {
+      echo "[entrypoint] WARN: $HIVE_CONFIG_RUNTIME does not parse as a hive config; legacy fallback $HIVE_CONFIG_RUNTIME_LEGACY left untouched" >&2
+      return 0
+    }
+  fi
+  if cmp -s "$HIVE_CONFIG_RUNTIME" "$HIVE_CONFIG_RUNTIME_LEGACY" 2>/dev/null; then
+    return 0
+  fi
+  _lg_tmp="${HIVE_CONFIG_RUNTIME_LEGACY}.tmp.$$"
+  if cp "$HIVE_CONFIG_RUNTIME" "$_lg_tmp" 2>/dev/null && mv -f "$_lg_tmp" "$HIVE_CONFIG_RUNTIME_LEGACY" 2>/dev/null; then
+    hive_harden_runtime_config "$HIVE_CONFIG_RUNTIME_LEGACY"
+    echo "[entrypoint] Legacy fallback $HIVE_CONFIG_RUNTIME_LEGACY refreshed from $HIVE_CONFIG_RUNTIME"
+  else
+    rm -f "$_lg_tmp" 2>/dev/null
+    echo "[entrypoint] WARN: could not refresh legacy fallback $HIVE_CONFIG_RUNTIME_LEGACY from $HIVE_CONFIG_RUNTIME" >&2
+  fi
+  unset _lg_tmp
 }
 
 # hive_ghe_git_host echoes this hive's configured GitHub host when it is NOT
@@ -312,6 +961,107 @@ if host and host.lower() != 'api.github.com' and host.lower() != 'github.com':
 " "$_hgh_cfg" 2>/dev/null || true
 }
 
+# hive_git_bot_identity echoes the git identity every agent commits as, as a
+# single "name<TAB>email" line, derived from the SAME config the Go binary uses
+# for Config.EffectiveAIAuthor() (pkg/config/config.go):
+#
+#   1. project.ai_author, when set — the operator's explicit choice, always wins.
+#   2. else, unless github.app_authored_prs is false, the App bot
+#      "<github.app_slug or hivecommons-hive>[bot]" — but ONLY when the App is
+#      usable (real app_id, not the placeholder sentinel, and an
+#      installation_id), mirroring GitHubConfig.HasUsableApp(): a hive with no
+#      installed App has no bot that can author anything.
+#   3. else the legacy "kubestellar-hive <hive-bot@kubestellar.io>" pair, so a
+#      hive that never opted in behaves exactly as before.
+#
+# The email depends on the SHAPE of the login (#6251, #6254):
+#
+#   - A plain login (project.ai_author naming a user) gets
+#     "<login>@users.noreply.github.com", the address GitHub attributes to
+#     that account. It is a syntactically valid address, so DCO accepts it.
+#   - An App bot login ("<slug>[bot]") gets "<slug>@HIVE_GIT_BOT_EMAIL_DOMAIN"
+#     (default hive.kubestellar.io) — the bracket-free form. GitHub's own
+#     address for a bot is "<slug>[bot]@users.noreply.github.com", and that is
+#     exactly what MUST NOT be written here: probot-dco validates the sign-off
+#     email's syntax before it compares it to the author, and "[" "]" in the
+#     local-part fail that check, so every commit authored with the bracketed
+#     address is DCO-red forever — a matching Signed-off-by cannot fix it, a
+#     second human sign-off cannot fix it, and there is no .github/dco.yml to
+#     exempt it (measured on hivecommons/hive#6164: "hive-quality[bot]@users.
+#     noreply.github.com is not a valid email address"). The App still owns the
+#     PR (hive-open-pr) and the push (the credential helper); only the commit
+#     author/sign-off address has to be a real one. This is the same shape the
+#     agents' PRs that pass DCO already carry (quality@hive.kubestellar.io,
+#     sec-check@hive.kubestellar.io), and it is the SAME address git commit -s
+#     writes into the Signed-off-by trailer, so author and sign-off match.
+#
+# HIVE_GIT_BOT_EMAIL_DOMAIN is accepted only as [A-Za-z0-9.-] (it is written
+# to a gitconfig line unquoted); anything else falls back to the default.
+#
+# WHY THIS EXISTS. /etc/gitconfig used to hardcode the public kubestellar-hive
+# identity for every agent on every hive. A self-hosted hive with its own App
+# then authored commits as a bot that does not exist for it, unattributed, and
+# each agent improvised its own fix: one kick set the App login by hand, the
+# next committed as "hive-quality <quality@hive.local>", the next as the
+# hardcoded default — three identities on three consecutive PRs from the same
+# agent. PR authorship (hive-open-pr) was already the App; commit authorship
+# never was.
+#
+# Only [A-Za-z0-9._-] plus the literal "[bot]" suffix are accepted in a login;
+# anything else falls back to the legacy pair rather than reaching a gitconfig
+# line unquoted. Defined here because both boot phases need it — see
+# hive_ghe_git_host.
+hive_git_bot_identity() {
+  _hgbi_cfg="${HIVE_CONFIG:-/etc/hive/hive.yaml}"
+  _hgbi_login=""
+  if [ -f "$_hgbi_cfg" ]; then
+    _hgbi_login="$(python3 -c "
+import re, sys, yaml
+try:
+    with open(sys.argv[1]) as f:
+        cfg = yaml.safe_load(f) or {}
+except Exception:
+    sys.exit(0)
+proj = cfg.get('project') or {}
+gh = cfg.get('github') or {}
+login = (proj.get('ai_author') or '').strip()
+if not login and gh.get('app_authored_prs') is not False:
+    try:
+        app_id = int(gh.get('app_id') or 0)
+        inst_id = int(gh.get('installation_id') or 0)
+    except (TypeError, ValueError):
+        app_id, inst_id = 0, 0
+    # 999999999 is config.PlaceholderAppID — a claimed-but-unprovisioned hive.
+    if app_id and app_id != 999999999 and inst_id:
+        slug = (gh.get('app_slug') or '').strip() or 'hivecommons-hive'
+        if slug.lower() == 'kubestellar-hive':
+            slug = 'hivecommons-hive'
+        if slug.lower() == 'kubestellar-hive-ghe':
+            slug = 'hivecommons-hive-ghe'
+        login = slug + '[bot]'
+if re.fullmatch(r'[A-Za-z0-9._-]+(\\[bot\\])?', login):
+    print(login)
+" "$_hgbi_cfg" 2>/dev/null || true)"
+  fi
+  if [ -n "$_hgbi_login" ]; then
+    case "$_hgbi_login" in
+      *'[bot]')
+        _hgbi_domain="${HIVE_GIT_BOT_EMAIL_DOMAIN:-hive.kubestellar.io}"
+        if [ -z "$_hgbi_domain" ] \
+           || [ "$(printf '%s' "$_hgbi_domain" | tr -cd 'A-Za-z0-9.-')" != "$_hgbi_domain" ]; then
+          _hgbi_domain="hive.kubestellar.io"
+        fi
+        printf '%s\t%s@%s\n' "$_hgbi_login" "${_hgbi_login%\[bot\]}" "$_hgbi_domain"
+        ;;
+      *)
+        printf '%s\t%s@users.noreply.github.com\n' "$_hgbi_login" "$_hgbi_login"
+        ;;
+    esac
+  else
+    printf 'kubestellar-hive\thive-bot@kubestellar.io\n'
+  fi
+}
+
 # hive_write_system_gitconfig writes /etc/gitconfig — the SYSTEM-level git
 # config, read by EVERY UID regardless of $HOME.
 #
@@ -344,6 +1094,9 @@ if host and host.lower() != 'api.github.com' and host.lower() != 'github.com':
 hive_write_system_gitconfig() {
   _hwsg_path="${HIVE_SYSTEM_GITCONFIG:-/etc/gitconfig}"
   _hwsg_host="$(hive_ghe_git_host)"
+  _hwsg_identity="$(hive_git_bot_identity)"
+  _hwsg_name="${_hwsg_identity%%	*}"
+  _hwsg_email="${_hwsg_identity#*	}"
 
   # Refuse a planted symlink: /etc/gitconfig is read by every UID including
   # root, so it must never be redirected somewhere agent-writable.
@@ -356,8 +1109,8 @@ hive_write_system_gitconfig() {
     echo "# System-level so EVERY agent UID reads it regardless of \$HOME. Contains no secret:"
     echo "# it names a helper path; the helper mints the per-agent scoped token."
     echo "[user]"
-    echo "	name = kubestellar-hive"
-    echo "	email = hive-bot@kubestellar.io"
+    echo "	name = ${_hwsg_name}"
+    echo "	email = ${_hwsg_email}"
     echo "[credential]"
     echo "	helper = "
     echo '[credential "https://github.com"]'
@@ -376,6 +1129,7 @@ hive_write_system_gitconfig() {
   else
     echo "[entrypoint] git credential helper wired system-wide in $_hwsg_path (github.com) — readable by every agent UID"
   fi
+  echo "[entrypoint] agents commit as ${_hwsg_name} <${_hwsg_email}> (system gitconfig)"
 }
 
 # Detect Kubernetes vs Docker environment
@@ -406,11 +1160,18 @@ if [ "$IS_KUBERNETES" = "true" ]; then
   # result equal to its own input on every boot.
   HIVE_CONFIG_BOOT="$(hive_runtime_config_read)"
   if [ -n "$HIVE_CONFIG_BOOT" ]; then
+    hive_refresh_legacy_fallback "$HIVE_CONFIG_BOOT"
     # Steady state: boot from what this hive last had. The ConfigMap seed is
     # deliberately NOT merged — it is frozen at provision and every field it
     # could contribute is either already here or re-asserted by the hub on
     # the next heartbeat (~30s), including hub.is_public.
-    if cp "$HIVE_CONFIG_BOOT" "$HIVE_CONFIG_PATH" 2>/dev/null; then
+    #
+    # #17468: on hosted spokes the copy-config init container links the
+    # config path to the runtime config, so the two are one file. cp would
+    # refuse ("are the same file") and land in the read-only branch below.
+    if [ "$HIVE_CONFIG_PATH" -ef "$HIVE_CONFIG_BOOT" ]; then
+      echo "[entrypoint] K8s mode — booting from runtime config $HIVE_CONFIG_BOOT ($HIVE_CONFIG_PATH links to it; ConfigMap is a seed, not merged)"
+    elif cp "$HIVE_CONFIG_BOOT" "$HIVE_CONFIG_PATH" 2>/dev/null; then
       echo "[entrypoint] K8s mode — booting from runtime config $HIVE_CONFIG_BOOT (ConfigMap is a seed, not merged)"
     else
       export HIVE_CONFIG="$HIVE_CONFIG_BOOT"
@@ -559,6 +1320,14 @@ PYEOF
     fi
     # Write the (merged) config as the disaster-recovery snapshot. Always
     # under the new name; the legacy file is left untouched on the PVC.
+    #
+    # Reaching this branch on a hive that USED to have a runtime config means
+    # the safety gates it carried (review.require_labels, paused_repos, …)
+    # are now whatever the seed says — usually nothing (#16438). The Go
+    # binary compares the loaded config against hive.yaml.runtime.bak and
+    # hive.yaml.dashboard at boot and WARNs per dropped gate (fatal with
+    # config.refuse_gate_regression); an operator moving the runtime config
+    # aside should name the copy hive.yaml.runtime.bak so it is found.
     cp "$HIVE_CONFIG_PATH" "$HIVE_CONFIG_RUNTIME" 2>/dev/null || true
     hive_harden_runtime_config "$HIVE_CONFIG_RUNTIME"
     echo "[entrypoint] K8s mode — ConfigMap is the seed, runtime config written to $HIVE_CONFIG_RUNTIME"
@@ -581,6 +1350,7 @@ else
   # first boot on new code seeds hive.yaml.runtime from the legacy content
   # without touching the legacy file itself.
   HIVE_CONFIG_SOURCE="$(hive_runtime_config_read)"
+  hive_refresh_legacy_fallback "$HIVE_CONFIG_SOURCE"
   if [ -f "$HIVE_CONFIG_PATH" ] && [ -s "$HIVE_CONFIG_PATH" ] && [ -z "$HIVE_CONFIG_SOURCE" ]; then
     # First boot: config exists but no PVC runtime config yet — seed it
     cp "$HIVE_CONFIG_PATH" "$HIVE_CONFIG_RUNTIME"
@@ -664,6 +1434,9 @@ if [ "$(id -u)" = "0" ]; then
   # cannot be redirected to an attacker-controlled path.
   mkdir -p /data/.hive && chown dev:node /data/.hive 2>/dev/null || true
   chmod 700 /data/.hive 2>/dev/null || true
+  mkdir -p "$HIVE_UID_ISOLATION_MARKER_DIR"
+  chown dev:node "$HIVE_UID_ISOLATION_MARKER_DIR" 2>/dev/null || true
+  chmod 0700 "$HIVE_UID_ISOLATION_MARKER_DIR" 2>/dev/null || true
   if [ -L /data/.hive/proxy-ca-key.pem ]; then
     rm -f -- /data/.hive/proxy-ca-key.pem 2>/dev/null || true
   fi
@@ -700,6 +1473,18 @@ if [ "$(id -u)" = "0" ]; then
     chmod 440 /data/secrets/bob_api_key 2>/dev/null || true
   fi
 
+  # The ttyd Unix socket's directory (GHSA-4gvf-ww8h-xwq9; see the ttyd
+  # startup block at the bottom of this script): dev-owned and 0700, so only
+  # the hive's own uid — ttyd, the Go dashboard and the Node proxy, all dev —
+  # can traverse to the socket. Group is deliberately NOT node: group node IS
+  # the agents, and the socket is a writable terminal into this container.
+  # Created here because /var/run is root-owned and the dev phase cannot mkdir
+  # under it; the dev phase verifies the mode and falls back to TCP when it is
+  # wrong.
+  _ttyd_sock_dir="$(dirname "${HIVE_TTYD_SOCKET:-/var/run/hive/ttyd.sock}")"
+  mkdir -p "$_ttyd_sock_dir" && chown dev:node "$_ttyd_sock_dir" 2>/dev/null || true
+  chmod 700 "$_ttyd_sock_dir" 2>/dev/null || true
+  unset _ttyd_sock_dir
   mkdir -p /var/run/hive-metrics && chown dev:node /var/run/hive-metrics 2>/dev/null || true
   mkdir -p /var/run/hive-metrics/agent-tokens && chown dev:node /var/run/hive-metrics/agent-tokens 2>/dev/null || true
   # 0755 explicitly, not umask-dependent: gh-wrapper.sh's author gate trusts
@@ -708,6 +1493,29 @@ if [ "$(id -u)" = "0" ]; then
   # group-writable mode would let any agent swap that file and spoof the
   # identity the gate validates against. Re-asserted on every boot.
   chmod 755 /var/run/hive-metrics/agent-tokens 2>/dev/null || true
+  # The token-access audit log (GET /api/token-access) is NOT agent-writable
+  # (#6287). v4 pre-created it dev:node 0664 so the per-UID wrappers could
+  # append to it directly, which handed every agent (all in group node) the
+  # power to truncate or forge the trail of its own token use. The wrappers
+  # now drop one event file each into the spool below and the Go process
+  # (running as dev) ingests them into the log, attributing each event to
+  # the uid that owns the spool file. The log is therefore dev-owned 0600:
+  # no group bit at all, because group node IS the agents. Re-asserted on
+  # every boot so a 0664 file left by an older image is tightened, not
+  # trusted. The Go side (PrepareTokenAccessAudit) creates the spool with
+  # drop-box perms and re-tightens the log on every ingest pass; this is the
+  # root-phase belt to that braces, so the mode holds even if the file is
+  # somehow not dev-owned. NEVER give this file a group or other bit.
+  touch /var/run/hive-metrics/token-access.jsonl 2>/dev/null || true
+  chown dev:node /var/run/hive-metrics/token-access.jsonl 2>/dev/null || true
+  chmod 600 /var/run/hive-metrics/token-access.jsonl 2>/dev/null || true
+  # Drop-box for the wrappers' events: dev-owned, group node can create and
+  # rename its own files but cannot list (0730), setgid so dropped files
+  # inherit group node (readable by dev), sticky so only a file's owner or
+  # dev can unlink it. Mirrors pkg/github's requestDirMode drop-box.
+  mkdir -p /var/run/hive-metrics/token-access-events 2>/dev/null || true
+  chown dev:node /var/run/hive-metrics/token-access-events 2>/dev/null || true
+  chmod 3730 /var/run/hive-metrics/token-access-events 2>/dev/null || true
 
   # Fix permissions on bind-mounted secret files (host may own them as
   # a different UID with mode 600, making them unreadable by dev/UID 1001)
@@ -732,11 +1540,11 @@ if [ "$(id -u)" = "0" ]; then
   # bob silently falls back to the W3ID browser SSO flow that cannot complete
   # in a pod — the fleet-wide "stuck at the auth prompt" bug. Group-read only;
   # never world-readable.
-  for key_file in /secrets/litellm_api_key; do
-    [ -f "$key_file" ] || continue
+  key_file=/secrets/litellm_api_key
+  if [ -f "$key_file" ]; then
     chown dev:node "$key_file" 2>/dev/null || true
     chmod 400 "$key_file" 2>/dev/null || true
-  done
+  fi
   if [ -f /secrets/bob_api_key ]; then
     chown dev:node /secrets/bob_api_key 2>/dev/null || true
     chmod 440 /secrets/bob_api_key 2>/dev/null || true
@@ -759,8 +1567,10 @@ if [ "$(id -u)" = "0" ]; then
   # The seed copy above runs as root, so everything it creates is root-owned.
   # Roster agents get re-chowned to their own hive-<agent> UID in the
   # per-agent loop below, but /data/agents ITSELF and any seeded directory for
-  # an agent no longer in the roster (e.g. the retired "reviewer" seed) stay
-  # root-owned forever. The permissions watcher runs as dev after the
+  # an agent no longer in the roster stay root-owned forever. (The retired
+  # "reviewer" seed that used to be the example here is gone: it was a
+  # byte-copy of ci-maintainer's CI/coverage stat strip and any spoke that
+  # later created a "reviewer" agent inherited it, #7411.) The permissions watcher runs as dev after the
   # privilege drop, cannot chown, and would warn about them on every tick
   # (#4488). This is the one moment we are still root and the chown actually
   # succeeds, so hand root-owned agent-data entries to dev:node NOW.
@@ -772,6 +1582,9 @@ if [ "$(id -u)" = "0" ]; then
     fi
     for _seeded_dir in /data/agents/*/; do
       [ -d "$_seeded_dir" ] || continue
+      # The trailing-slash glob also matches a link to a directory; a
+      # recursive chown/chmod must never start from one.
+      [ -L "${_seeded_dir%/}" ] && continue
       if [ "$(stat -c '%u' "$_seeded_dir" 2>/dev/null || echo 0)" = "0" ]; then
         chown -R dev:node "$_seeded_dir" 2>/dev/null || true
         chmod -R g+rwX "$_seeded_dir" 2>/dev/null || true
@@ -822,13 +1635,35 @@ if [ "$(id -u)" = "0" ]; then
   # Shared CLI auth/cache lives in /data/home (persistent volume).
   # Make it group-writable so all agent UIDs (node group) can use it.
   # The manager sets HOME=/data/home for agent tmux sessions.
-  mkdir -p /data/home/.config /data/home/.copilot /data/home/.claude/session-env /data/home/.codex /data/home/.gemini/antigravity-cli /data/home/.bob/settings /data/config/github-copilot /home/dev/.config
+  mkdir -p /data/home/.config /data/home/.copilot /data/home/.claude/session-env /data/home/.codex /data/home/.gemini/antigravity-cli /data/home/.gemini/antigravity-cli/cache /data/home/.bob/settings /data/config/github-copilot /home/dev/.config
   # $HOME itself must be group-writable, not just its children. bob calls
   # mkdirSync('$HOME/.bob') on first run, which needs write on /data/home — a
   # 0755 root-owned $HOME makes that EACCES even though every child dir below
   # is perfectly writable. 2775 = rwxrwxr-x + setgid (new entries inherit node).
   chmod 2775 /data/home 2>/dev/null || true
   chown dev:node /data/home 2>/dev/null || true
+  # User Sessions (dashboard feature) run each session's tmux server + CLI as
+  # its OWN uid from a reserved range (HIVE_SESSION_UID_BASE, default 20001+),
+  # in neither group node (every agent) nor hive-launch (su-exec). Two filesystem
+  # consequences, both re-asserted every boot:
+  #
+  #  1. Keep that uid OUT of the shared state. /data/home holds the fleet's
+  #     vendor logins and every agent's home; it is group-only (2770) because
+  #     agents and dev are all in group node and nothing else needs it. A
+  #     session uid is "other", so it cannot even traverse /data/home. The
+  #     /data/secrets (710 dev:node), /data/.hive (700) and /secrets/*.pem (600)
+  #     modes already exclude "other"; /data itself only gets o+x (traverse, no
+  #     listing) so the session can reach its own sandbox below.
+  #  2. Create the sandbox root: traverse-only (0711), dev-owned. Each session's
+  #     directory beneath it is created by the Go runtime through su-exec as
+  #     root:hive-launch 0751 with session-owned children (usersession_home.go).
+  chmod 2770 /data/home 2>/dev/null || true
+  chmod o+x /data 2>/dev/null || true
+  _sess_sandbox="${HIVE_SESSIONS_SANDBOX_DIR:-/data/session-sandbox}"
+  mkdir -p "$_sess_sandbox" 2>/dev/null || true
+  chown dev:node "$_sess_sandbox" 2>/dev/null || true
+  chmod 0711 "$_sess_sandbox" 2>/dev/null || true
+  unset _sess_sandbox
   # Per-agent interactive HOMEs live here (#4596): the manager provisions
   # /data/home/agents/<name> per agent at launch, bridged by symlinks back to
   # the shared dot-dirs below. 0755: every agent UID traverses it, none write
@@ -839,13 +1674,41 @@ if [ "$(id -u)" = "0" ]; then
   chmod 2770 /data/home/.copilot 2>/dev/null || true
   chown dev:node /data/home/.copilot 2>/dev/null || true
   chmod 2775 /data/home/.claude /data/home/.claude/session-env 2>/dev/null || true
-  chown -R dev:node /data/home/.claude 2>/dev/null || true
+  chown dev:node /data/home/.claude /data/home/.claude/session-env 2>/dev/null || true
+  # hive_shared_dir_sticky DIR... — add the sticky bit to the shared CLI
+  # directories whose files the root-run perm guard and the in-process Go
+  # writers rename over: in a group-writable directory only the sticky bit
+  # keeps a dev-owned entry from being removed or replaced by another uid.
+  # Under the per-agent home layout every CLI rewrites its own copy inside
+  # /data/home/agents/<name>, so nothing legitimate renames over a dev-owned
+  # file here. The legacy whole-directory layout (HIVE_SHARED_AGENT_HOME=1)
+  # does — each agent uid refreshes the shared file in place — so the bit is
+  # left off there. Group bits are untouched; the existing 2770/2775 stays.
+  # Only directories that are real directories get it: a chmod through a
+  # symlink would land on whatever the link names.
+  hive_shared_dir_sticky() {
+    [ "${HIVE_SHARED_AGENT_HOME:-0}" = "1" ] && return 0
+    for _d; do
+      if [ -d "$_d" ] && ! [ -L "$_d" ]; then
+        chmod +t "$_d" 2>/dev/null || true
+      fi
+    done
+    return 0
+  }
+  hive_shared_dir_sticky /data/home /data/home/.claude /data/home/.copilot
   # Codex (newer method) writes a local sqlite state db under $HOME/.codex —
   # pre-create it group-writable + setgid so every agent UID (node group) can
   # init it, matching .claude/.copilot. Without this, switching an agent to the
   # codex backend fails with "Permission denied" initializing state_N.sqlite.
+  #
+  # Only the directory itself is re-owned here. The recursive pass over the
+  # existing tree (tens of thousands of session/sqlite files on a mature spoke)
+  # runs in hive_run_uid_isolation_migration, off PID 1's startup path: on a
+  # shared NFS server a synchronous `chown -R` here held the fleet's daily
+  # rollout at ~3 min per boot, past the stale 160s startup budget, and 40 LKE
+  # spokes crash-looped in lock-step (2026-10-26).
   chmod 2775 /data/home/.codex 2>/dev/null || true
-  chown -R dev:node /data/home/.codex 2>/dev/null || true
+  chown dev:node /data/home/.codex 2>/dev/null || true
   # Antigravity (`agy`) persists its OAuth session to
   # $HOME/.gemini/antigravity-cli/antigravity-oauth-token. Pre-create the tree
   # group-writable + setgid for the same reason as .codex above.
@@ -868,8 +1731,10 @@ if [ "$(id -u)" = "0" ]; then
   # inotify-tools version's handling of directories created under a recursive
   # watch. Creating it here removes that dependency entirely: the directory is
   # on disk, with the right mode, before any watch is set up.
-  chmod 2770 /data/home/.gemini /data/home/.gemini/antigravity-cli 2>/dev/null || true
-  chown -R dev:node /data/home/.gemini 2>/dev/null || true
+  chmod 2770 /data/home/.gemini /data/home/.gemini/antigravity-cli /data/home/.gemini/antigravity-cli/cache 2>/dev/null || true
+  # Non-recursive for the same reason as .codex above; the tree is re-owned in
+  # the background worker.
+  chown dev:node /data/home/.gemini /data/home/.gemini/antigravity-cli /data/home/.gemini/antigravity-cli/cache 2>/dev/null || true
   # bob writes installation_id, settings.json, trustedFolders.json and tmp/ under
   # $HOME/.bob, plus custom modes under $HOME/.bob/settings. Pre-create both
   # group-writable + setgid so the FIRST agent to launch (a 2001+ UID in group
@@ -877,7 +1742,10 @@ if [ "$(id -u)" = "0" ]; then
   # in #2284/#2253. Pre-creating also removes the ordering dependency on which
   # process touches .bob first. 2770: no world access, these hold auth settings.
   chmod 2770 /data/home/.bob /data/home/.bob/settings 2>/dev/null || true
-  chown -R dev:node /data/home/.bob 2>/dev/null || true
+  chown dev:node /data/home/.bob /data/home/.bob/settings 2>/dev/null || true
+  # Not antigravity-cli/ or its cache/: those are bridged into each agent home
+  # as directories, so agy renames its token there under the agent's own uid.
+  hive_shared_dir_sticky /data/home/.gemini /data/home/.bob
   ln -sfn /data/config/github-copilot /home/dev/.config/github-copilot
   ln -sfn /data/config/github-copilot /data/home/.config/github-copilot
   ln -sfn /data/home/.copilot /home/dev/.copilot
@@ -902,29 +1770,18 @@ if [ "$(id -u)" = "0" ]; then
   else
     NEED_PERM_FIX=true
   fi
-  if [ "$NEED_PERM_FIX" = "true" ]; then
-    # Run synchronously — on fresh provisions /data/home is nearly empty so
-    # this completes in <1s. Running in background caused a race where agents
-    # started before perms were fixed, hitting EACCES on config.json.
-    echo "[entrypoint] Fixing /data/home perms..."
-    # This file runs under `set -e`. chmod on an inode root does not OWN (the
-    # tree is dev-owned) needs CAP_FOWNER, and keeping the setgid bit needs
-    # CAP_FSETID — both are in deployment.yaml's capabilities.add. Before they
-    # were, a failed chmod here exited the container with status 1 right after
-    # the line above and NO error text, crash-looping every fresh PVC. Log and
-    # continue instead: agents may hit EACCES later, but the operator gets a
-    # WARN naming the cause rather than a silent exit.
-    chmod -R g+rwX /data/home 2>/dev/null \
-      || echo "[entrypoint] WARN: chmod -R g+rwX /data/home failed — is CAP_FOWNER in the pod's capabilities.add? Continuing; agents may hit EACCES under /data/home"
-    find /data/home -type d -exec chmod g+s {} + 2>/dev/null \
-      || echo "[entrypoint] WARN: chmod g+s on /data/home dirs failed — is CAP_FOWNER/CAP_FSETID in the pod's capabilities.add? Continuing"
-    if [ "$DATA_OWNER" != "1001" ]; then
-      chown -R dev:node /data/config /data/home 2>/dev/null \
-        || echo "[entrypoint] WARN: chown -R dev:node /data/config /data/home failed — is CAP_CHOWN in the pod's capabilities.add? Continuing"
-    fi
-    echo "[entrypoint] perm fix complete"
+  _home_marker="${HIVE_UID_ISOLATION_MARKER_DIR}/home.ready"
+  HIVE_HOME_MODE_REPAIR_NEEDED="$NEED_PERM_FIX"
+  HIVE_HOME_MIGRATION_NEEDED=false
+  if [ "$NEED_PERM_FIX" = "true" ] \
+     || ! hive_uid_isolation_marker_matches "$_home_marker" "$HIVE_UID_ISOLATION_REVISION"; then
+    # Invalidate synchronously, before the Go process can read the UID map.
+    # The expensive repair itself runs in hive_run_uid_isolation_migration.
+    rm -f "$_home_marker" 2>/dev/null || true
+    HIVE_HOME_MIGRATION_NEEDED=true
+    echo "[entrypoint] /data/home permission migration scheduled in background"
   else
-    echo "[entrypoint] /data/home perms OK — skipping"
+    echo "[entrypoint] /data/home ownership marker and perms OK — skipping"
   fi
   chown dev:node /home/dev/.config 2>/dev/null || true
   # Copilot CLI rewrites config.json with 0600 on every token refresh,
@@ -978,30 +1835,153 @@ if [ "$(id -u)" = "0" ]; then
   # this is an OAuth token. The chown restores dev ownership as well, because
   # that is the invariant the in-process Go permissions watcher depends on — it
   # runs as dev after the privilege drop and can only chmod what dev owns.
+  #
+  # Both single-file repairs go through hive_fix_shared_file, which acts only
+  # on a regular file inside a regular directory: chmod and chown (without -h)
+  # act on whatever a path resolves to, and these directories are writable by
+  # every agent uid. The invariant is that a root-run repair never changes the
+  # mode or owner of anything an agent uid could have pointed the path at.
   hive_fix_shared_credential() {
-    [ -f "$1" ] || return 0
-    chmod g+r "$1" 2>/dev/null || true
-    chown dev:node "$1" 2>/dev/null || true
+    hive_fix_shared_file "$1" g+r
     return 0
   }
 
   # hive_fix_copilot_config — copilot rewrites config.json 0600 on refresh.
   hive_fix_copilot_config() {
-    [ -f /data/home/.copilot/config.json ] || return 0
-    chmod 660 /data/home/.copilot/config.json 2>/dev/null || true
-    chown dev:node /data/home/.copilot/config.json 2>/dev/null || true
+    hive_fix_shared_file /data/home/.copilot/config.json 660
+    return 0
+  }
+
+  # hive_fix_shared_file PATH MODE — chmod MODE and chown dev:node the regular
+  # file at PATH. Nothing is done when PATH is absent. When PATH or its
+  # directory is anything other than a regular file in a regular directory,
+  # nothing is done either, and a WARN is logged once per path per guard
+  # process (HIVE_PERM_GUARD_REFUSED is that process's memory of it).
+  #
+  # The `[ -L ]` tests are the decision; the find runs the chmod and chown
+  # from the same enumeration (`-type f` never matches a link) and `chown -h`
+  # never follows, so the time between the check and each action is as short
+  # as the shell can make it. The sticky bit set on the shared dot-dirs at
+  # boot is what keeps a dev-owned entry from being swapped out from under it.
+  hive_fix_shared_file() {
+    _p="$1"; _m="$2"
+    _dir="${_p%/*}"; _base="${_p##*/}"
+    if [ -d "$_dir" ] && ! [ -L "$_dir" ] && [ -f "$_p" ] && ! [ -L "$_p" ]; then
+      find "$_dir" -maxdepth 1 -name "$_base" -type f ! -type l -exec chmod "$_m" {} + -exec chown -h dev:node {} + 2>/dev/null || true
+      return 0
+    fi
+    # Absent (and not a dangling link): nothing to repair, nothing to say.
+    if ! [ -e "$_p" ] && ! [ -L "$_p" ]; then
+      return 0
+    fi
+    case " ${HIVE_PERM_GUARD_REFUSED:-} " in
+      *" $_p "*) ;;
+      *)
+        HIVE_PERM_GUARD_REFUSED="${HIVE_PERM_GUARD_REFUSED:-} $_p"
+        echo "[entrypoint] WARN: perm guard: $_p is not a regular file in a regular directory; left untouched" >&2
+        ;;
+    esac
+    return 0
+  }
+
+  # The tree repair used to be three independent walks: chmod every entry,
+  # then g+s every directory, then `chown dev:node` every entry (#9226). An
+  # entry an agent created after the chmod walk had passed its directory but
+  # before the chown walk reached it was chowned WITHOUT having been chmodded:
+  # a copilot session file the agent had just created owner-only
+  # (hive-sec-check, 0600) became dev-owned 0600, and its own creator -- no
+  # longer the owner, not granted by the group -- got EACCES appending to it
+  # until a later chmod. The in-process Go watcher (fixEntry) is no reliable
+  # backstop: it chmods only entries dev owns, never an agent-owned one, and
+  # does so from an unbounded 10s walk of the same tree. On the hourly
+  # unbounded pass each walk takes minutes over a large .copilot/session-state,
+  # so the window was minutes wide, and the failed append is a failed
+  # `session.send`, not just lost telemetry.
+  #
+  # Two changes close it, in hive_fix_walk below:
+  #   1. Agent-owned entries are never re-owned. Handing an agent's file to dev
+  #      is what turned a transient mode gap into a lock-out of its creator;
+  #      the group (node) plus g+rw is all any peer needs. Non-root entries are
+  #      only regrouped to node, keeping their owner -- the same rule the Go
+  #      watcher applies (fixEntry: uid 0 -> dev, otherwise keep the uid).
+  #   2. One find enumeration feeds both chmod and chown, so an entry created
+  #      mid-sweep is either in the batch (and chmodded first) or not touched.
+  #
+  # hive_fix_regroup_sh — batch script for non-root entries: chmod MODE,
+  # regroup to node, chmod MODE again, over the whole batch. No ownership
+  # changes here, so a chmod failing for one entry cannot lock anyone out, and
+  # batching keeps the walk to one `sh` per few thousand entries. The trailing
+  # chmod makes a path whose inode an agent replaced by rename mid-batch end
+  # group-writable anyway. `exit 0`: a batch failure is not the guard's.
+  hive_fix_regroup_sh() {
+    # shellcheck disable=SC2016
+    printf '%s' 'm=$1; shift; chmod "$m" "$@" 2>/dev/null; chown -h :node "$@" 2>/dev/null; chmod "$m" "$@" 2>/dev/null; exit 0'
+  }
+
+  # hive_fix_reown_sh — script for ROOT-owned entries, the only ones handed to
+  # dev (dev is the Go watcher's uid, and root-owned files lock every agent
+  # out). Per entry and gated: chown runs only after that entry's chmod
+  # succeeded, so an ownership transfer never produces an owner-only dev file.
+  # Root-owned entries are rare, so the per-entry cost is negligible.
+  hive_fix_reown_sh() {
+    # shellcheck disable=SC2016
+    printf '%s' 'm=$1; shift; for p; do chmod "$m" "$p" 2>/dev/null && chown -h dev:node "$p" 2>/dev/null && chmod "$m" "$p" 2>/dev/null; done; exit 0'
+  }
+
+  # hive_fix_walk DIR [FIND_TESTS...] — one find walk over DIR (restricted by
+  # FIND_TESTS, e.g. `-mmin -10`): directories get g+rwxs, everything else
+  # g+rwX; root-owned entries go to hive_fix_reown_sh, all others to
+  # hive_fix_regroup_sh.
+  #
+  # Symlinks present when find enumerates are skipped: chmod dereferences the
+  # path it is given, and agents can create links in these trees, so passing a
+  # link through would have root group-open its target. This is not a full
+  # no-follow guarantee -- chmod has no no-follow form, so an entry an agent
+  # swaps for a link between enumeration and the chmod is still followed (the
+  # same window `chmod -R` has). `chown -h` never follows.
+  #
+  # The shared Claude settings.json is excluded: it carries hooks and
+  # apiKeyHelper, so it is hive-owned and never group-writable (#17059). The
+  # manager verifies and tightens it before every claude launch.
+  hive_fix_walk() {
+    [ -d "$1" ] || return 0
+    _walk_root="$1"; shift
+    _regroup_sh="$(hive_fix_regroup_sh)"
+    _reown_sh="$(hive_fix_reown_sh)"
+    find "$_walk_root" ! -type l ! -path /data/home/.claude/settings.json "$@" \( -type d -uid 0 -exec sh -c "$_reown_sh" sh g+rwxs {} + -o -type d -exec sh -c "$_regroup_sh" sh g+rwxs {} + -o -uid 0 -exec sh -c "$_reown_sh" sh g+rwX {} + -o -exec sh -c "$_regroup_sh" sh g+rwX {} + \) 2>/dev/null || true
     return 0
   }
 
   # hive_fix_tree DIR — the recursive sweep, for trees that do not churn under
-  # an active CLI. Every arm is `|| true`: `chmod -R` over a live tree returns
+  # an active CLI. Every arm is `|| true`: a walk over a live tree returns
   # non-zero whenever an entry vanishes mid-walk, and that must cost one sweep,
   # never the guard.
   hive_fix_tree() {
-    [ -d "$1" ] || return 0
-    chmod -R g+rwX "$1" 2>/dev/null || true
-    find "$1" -type d -exec chmod g+s {} + 2>/dev/null || true
-    chown -R dev:node "$1" 2>/dev/null || true
+    hive_fix_walk "$1"
+    return 0
+  }
+
+  # hive_fix_tree_recent DIR MINUTES — the same repair as hive_fix_tree, but
+  # only for entries modified in the last MINUTES.
+  #
+  # hive_fix_tree is O(everything ever created), and the shared CLI dot-dirs are
+  # not bounded: .copilot/session-state gains a directory per CLI invocation for
+  # every agent on the spoke. Measured on a live spoke, the full sweep of
+  # /data/home/.copilot took 75s at 970 session directories -- and that spoke had
+  # reached 9,449, where the same sweep runs ~12 minutes against a 5-minute
+  # cycle. A repair pass that cannot finish within its own period is not a
+  # repair pass: newly created files stay group-unwritable for as long as the
+  # backlog takes, and because agent UIDs differ (hive-scanner, hive-sec-check,
+  # ...) while the CLI creates files under a 022 umask, peers get EACCES on each
+  # other's session files the whole time. That is the failure this bounds.
+  #
+  # Only new entries can be wrong, so scoping the repair to recent mtimes costs
+  # nothing in coverage: same spoke, same moment, the bounded pass took 6s and
+  # found 2 entries to fix. hive_fix_full_cycle still runs the unbounded sweep
+  # hourly as a backstop for anything a missed window left behind.
+  hive_fix_tree_recent() {
+    _mins="${2:-10}"
+    hive_fix_walk "$1" -mmin -"$_mins"
     return 0
   }
 
@@ -1011,40 +1991,61 @@ if [ "$(id -u)" = "0" ]; then
   # sweep still happens, on the 5-minute cycle.
   hive_fix_claude_instant() {
     hive_fix_shared_credential /data/home/.claude/.credentials.json
-    chmod g+rwx /data/home/.claude 2>/dev/null || true
+    if [ -d /data/home/.claude ] && ! [ -L /data/home/.claude ]; then
+      chmod g+rwx /data/home/.claude 2>/dev/null || true
+    fi
     return 0
   }
 
   hive_fix_codex_instant() { hive_fix_tree /data/home/.codex; }
 
-  # agy writes antigravity-oauth-token 0600 owned by the agent that signed in,
-  # which locks every other agent UID out of a credential the shared CLI home
-  # exists to share — the same shape as copilot's config.json and claude's
-  # .credentials.json. Re-opening it to the node group is what makes ONE agy
-  # login serve the fleet instead of one login per agent.
+  # agy writes antigravity-oauth-token and cache/onboarding.json 0600 owned by
+  # the agent that refreshed them, which locks every other agent UID out of
+  # shared CLI state. Re-opening them to the node group is what makes ONE agy
+  # login and onboarding state serve the fleet instead of one copy per agent.
   #
   # Credential first and NO tree walk, for the same reason the .claude instant
-  # path has none: this body now runs under a RECURSIVE watch (#5734), so it
-  # fires on writes anywhere under .gemini rather than only on the top level.
-  # The recursive sweep stays on the 5-minute cycle.
+  # path has none. The guard watches antigravity-cli itself, non-recursively,
+  # so agy's churny brain/ tree cannot make every event re-walk thousands of
+  # directories (#8712). The recursive sweep stays on the 5-minute cycle.
   hive_fix_gemini_instant() {
     hive_fix_shared_credential /data/home/.gemini/antigravity-cli/antigravity-oauth-token
-    chmod g+rwx /data/home/.gemini /data/home/.gemini/antigravity-cli 2>/dev/null || true
+    hive_fix_shared_credential /data/home/.gemini/antigravity-cli/cache/onboarding.json
+    for _d in /data/home/.gemini /data/home/.gemini/antigravity-cli /data/home/.gemini/antigravity-cli/cache; do
+      if [ -d "$_d" ] && ! [ -L "$_d" ]; then
+        chmod g+rwx "$_d" 2>/dev/null || true
+      fi
+    done
     return 0
   }
 
-  # hive_fix_credentials_fast — the 5s polling path. Bounded and cheap: the two
-  # files a CLI rewrites owner-only on a token refresh, and no tree walk at all.
-  # This is the backstop that would have repaired #5730 within five seconds.
+  # hive_fix_credentials_fast — the 5s polling path. Bounded and cheap: the
+  # files a CLI rewrites owner-only on token/session refresh, and no tree walk
+  # at all. This is the backstop that would have repaired #5730 and #8713
+  # within five seconds.
   hive_fix_credentials_fast() {
     hive_fix_copilot_config
     hive_fix_shared_credential /data/home/.claude/.credentials.json
     hive_fix_shared_credential /data/home/.gemini/antigravity-cli/antigravity-oauth-token
+    hive_fix_shared_credential /data/home/.gemini/antigravity-cli/cache/onboarding.json
     return 0
   }
 
   hive_fix_slow_cycle() {
     hive_fix_credentials_fast
+    for _t in /data/home/.cache /data/home/.copilot /data/home/.claude /data/home/.codex /data/home/.gemini /data/home/.bob; do
+      hive_fix_tree_recent "$_t" 10
+    done
+    return 0
+  }
+
+  # hive_fix_full_cycle — the unbounded sweep, as an hourly backstop.
+  #
+  # The 5-minute cycle only repairs recent mtimes, so anything written during a
+  # window the poller missed (a restart, a watcher that died, a clock jump)
+  # would otherwise stay broken until its session is pruned. Running the full
+  # sweep hourly bounds that exposure without paying its cost every 5 minutes.
+  hive_fix_full_cycle() {
     for _t in /data/home/.cache /data/home/.copilot /data/home/.claude /data/home/.codex /data/home/.gemini /data/home/.bob; do
       hive_fix_tree "$_t"
     done
@@ -1053,27 +2054,30 @@ if [ "$(id -u)" = "0" ]; then
 
   # hive_watch_once DIR EVENTS RECURSE — block until DIR changes, then return.
   # RECURSE is "-r" to watch subdirectories too, "" for the directory alone.
+  # HIVE_WATCH_ERROR receives stderr when inotifywait fails.
   #
   # The depth matters, and getting it wrong is invisible (hivecommons/hive
   # #5734). `inotifywait` without -r reports events only for entries DIRECTLY
-  # inside the watched directory, so the .gemini guard — watching
-  # /data/home/.gemini/ while agy keeps its token at
-  # .gemini/antigravity-cli/antigravity-oauth-token — could never fire. It was
-  # not merely untested: it was structurally incapable of firing, and it read
-  # as protection the whole time. Measured on a live hive: sixteen minutes and
-  # one token rewrite after boot, the .claude guard's inotifywait pid had
-  # advanced (its credential sits at depth 1) while .gemini's was still the
-  # boot pid.
+  # inside the watched directory, so a nested credential needs either a bounded
+  # direct watch on its parent or recursion. agy's token parent is
+  # antigravity-cli; watching that directory directly avoids the churny brain/
+  # subtree that made the old recursive .gemini guard crash-loop (#8712).
   #
   # Recursion is per-guard, not the default: .claude is 161 MB and 8413 entries
   # on a working hive, and watching it recursively would cost a watch per
   # subdirectory for a credential that sits at the top level anyway.
   hive_watch_once() {
+    HIVE_WATCH_ERROR=""
     if [ -n "$3" ]; then
-      inotifywait -qq -r -e "$2" "$1" 2>/dev/null
+      if HIVE_WATCH_ERROR="$(inotifywait -qq -r -e "$2" "$1" 2>&1)"; then
+        return 0
+      fi
     else
-      inotifywait -qq -e "$2" "$1" 2>/dev/null
+      if HIVE_WATCH_ERROR="$(inotifywait -qq -e "$2" "$1" 2>&1)"; then
+        return 0
+      fi
     fi
+    return 1
   }
 
   # hive_guard_forever LABEL DIR EVENTS BODY_FN [RECURSE] — run BODY_FN every
@@ -1095,7 +2099,9 @@ if [ "$(id -u)" = "0" ]; then
       # Say so — the silence here is what made #5730 undiagnosable — then repair
       # once and try again, so a hive with no working inotify at all is still
       # served by this loop rather than only by the 5s poller.
-      echo "[entrypoint] WARN: perm guard '$_label' watcher exited on $_dir; repairing and retrying in ${_backoff}s"
+      _why=""
+      [ -z "$HIVE_WATCH_ERROR" ] || _why=": $HIVE_WATCH_ERROR"
+      echo "[entrypoint] WARN: perm guard '$_label' watcher exited on $_dir${_why}; repairing and retrying in ${_backoff}s"
       "$_body" || true
       sleep "$_backoff" || true
       [ "$_backoff" -ge 60 ] || _backoff=$((_backoff * 2))
@@ -1107,12 +2113,12 @@ if [ "$(id -u)" = "0" ]; then
     hive_guard_forever copilot /data/home/.copilot/ close_write,moved_to hive_fix_copilot_config &
     hive_guard_forever claude /data/home/.claude/ close_write,moved_to,create hive_fix_claude_instant &
     hive_guard_forever codex /data/home/.codex/ close_write,moved_to,create hive_fix_codex_instant &
-    # -r: agy's token is one directory deeper than this watch (#5734).
-    hive_guard_forever gemini /data/home/.gemini/ close_write,moved_to,create hive_fix_gemini_instant -r &
+    hive_guard_forever gemini /data/home/.gemini/antigravity-cli/ close_write,moved_to,create hive_fix_gemini_instant &
     echo "[entrypoint] inotify perm guard active (copilot + claude + codex + gemini)"
   fi
   (
     CYCLE=0
+    SWEEP=0
     while true; do
       # Fast cycle every 5s: the credential files a CLI rewrites owner-only on a
       # token refresh. Cheap and bounded — no tree walk on this path.
@@ -1122,6 +2128,12 @@ if [ "$(id -u)" = "0" ]; then
       if [ "$CYCLE" -ge 60 ]; then
         hive_fix_slow_cycle
         CYCLE=0
+        # Full unbounded sweep every 12th slow cycle (hourly) as a backstop.
+        SWEEP=$((SWEEP + 1))
+        if [ "$SWEEP" -ge 12 ]; then
+          hive_fix_full_cycle
+          SWEEP=0
+        fi
       fi
       sleep 5 || true
     done
@@ -1136,6 +2148,11 @@ if [ "$(id -u)" = "0" ]; then
   # launch. Falling back to the proxy CA alone if the combined bundle isn't there
   # yet keeps proxied HTTPS working; the combined bundle is strictly safer because
   # it also trusts real public roots for any non-proxied endpoint (advisory mode).
+  # Root writes this file into a directory every agent uid can write to, so
+  # it is only ever written when the path is absent or already a regular file.
+  if [ -L /data/home/.bashrc ]; then
+    echo "[entrypoint] WARN: /data/home/.bashrc is not a regular file; left untouched"
+  else
   cat > /data/home/.bashrc <<'BASHRC' 2>/dev/null || true
 # Hive agent shell environment
 if [ -f /data/proxy-ca-bundle.pem ]; then
@@ -1152,14 +2169,16 @@ BASHRC
   # Written by root via `cat >` above, so it is created root:root. Hand it to
   # dev at the point of creation (#5369): the recursive /data chown is guarded
   # off on every normal boot and cannot be relied on to fix it later.
-  chown dev:node /data/home/.bashrc 2>/dev/null || true
+  chown -h dev:node /data/home/.bashrc 2>/dev/null || true
+  fi
   # Login shells (tmux default-command) read ~/.profile, not ~/.bashrc — chain
   # them so both shell flavors get the same environment.
-  if [ ! -f /data/home/.profile ]; then
+  if [ ! -f /data/home/.profile ] && ! [ -L /data/home/.profile ]; then
+    # shellcheck disable=SC2016
     printf '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n' > /data/home/.profile 2>/dev/null || true
     chmod 644 /data/home/.profile 2>/dev/null || true
     # Same as .bashrc above — created by root, so hand it over here (#5369).
-    chown dev:node /data/home/.profile 2>/dev/null || true
+    chown -h dev:node /data/home/.profile 2>/dev/null || true
   fi
 
   # ── #5369: targeted post-phase ownership sweep ────────────────────────
@@ -1187,40 +2206,11 @@ BASHRC
   HIVE_UID_BASE=2001
   PROXY_UID=1001
 
-  # Collect agent names from hive.yaml (map keys) and pack YAML (list items)
+  # Collect agent names from hive.yaml (map keys, plus replica names) and
+  # pack YAML (list items).
   AGENT_NAMES=""
   if [ -f "$HIVE_CONFIG" ]; then
-    AGENT_NAMES=$(python3 -c "
-import yaml, sys, os
-names = set()
-with open('$HIVE_CONFIG') as f:
-    cfg = yaml.safe_load(f) or {}
-agents = cfg.get('agents', {})
-if isinstance(agents, dict):
-    names.update(agents.keys())
-elif isinstance(agents, list):
-    for a in agents:
-        if isinstance(a, dict) and 'name' in a:
-            names.add(a['name'])
-# Also check pack YAML if HIVE_LEVEL is set
-level = os.environ.get('HIVE_LEVEL', '')
-if level:
-    import glob
-    for p in glob.glob('/opt/hive/packs/level-*.yaml') + glob.glob('/data/packs/level-*.yaml'):
-        try:
-            with open(p) as pf:
-                pack = yaml.safe_load(pf) or {}
-            pack_agents = pack.get('agents', [])
-            if isinstance(pack_agents, list):
-                for a in pack_agents:
-                    if isinstance(a, dict) and 'name' in a:
-                        names.add(a['name'])
-            elif isinstance(pack_agents, dict):
-                names.update(pack_agents.keys())
-        except Exception:
-            pass
-print('\n'.join(sorted(names)))
-" 2>/dev/null) || true
+    AGENT_NAMES=$(hive_collect_agent_names "$HIVE_CONFIG" 2>/dev/null) || true
   fi
 
   # Pre-cleanup: remove stale workspace artifacts from agent dirs.
@@ -1229,7 +2219,7 @@ print('\n'.join(sorted(names)))
   # causing a livelock where the container restarts before cleanup finishes.
   # The Go binary's workspace_cleanup.go handles ongoing cleanup at runtime.
   WORKSPACE_MAX_AGE_SECS=7200
-  if [ -d "$agentWorkspaceRoot" ] 2>/dev/null || [ -d /data/agents ]; then
+  if [ -d "${agentWorkspaceRoot:-}" ] 2>/dev/null || [ -d /data/agents ]; then
     _CLEANUP_ROOT="${agentWorkspaceRoot:-/data/agents}"
     (
       _CLEANUP_DIRS=0
@@ -1261,27 +2251,45 @@ print('\n'.join(sorted(names)))
 
   if [ -n "$AGENT_NAMES" ]; then
     echo "[entrypoint] Creating per-agent users for UID isolation..."
-    mkdir -p /var/run/hive
-    UID_OFFSET=0
-    UID_JSON='{"agents":{'
-    FIRST=true
-    echo "$AGENT_NAMES" | while read -r agent_name; do
+    mkdir -p /var/run/hive /data/.hive
+    export HIVE_UID_BASE PROXY_UID AGENT_NAMES
+    if ! AGENT_UID_LINES="$(hive_build_uid_map)"; then
+      echo "[entrypoint] WARN: Failed to build UID map"
+      AGENT_UID_LINES=""
+    fi
+    export AGENT_UID_LINES
+    printf '%s\n' "$AGENT_UID_LINES" | while IFS="$(printf '\t')" read -r agent_name AGENT_UID; do
       [ -z "$agent_name" ] && continue
-      AGENT_UID=$((HIVE_UID_BASE + UID_OFFSET))
-      if ! id "hive-${agent_name}" >/dev/null 2>&1; then
-        useradd --system -u "$AGENT_UID" -g node -d /data/home -M -s /bin/bash "hive-${agent_name}" 2>/dev/null || true
+      [ -n "$AGENT_UID" ] || continue
+      if hive_agent_name_reserved "$agent_name"; then
+        echo "[entrypoint] ERROR: agent name ${agent_name} is reserved (hive-${agent_name} is a system user or group); not provisioning it, rename the agent"
+        continue
       fi
+      hive_ensure_agent_user "$agent_name" "$AGENT_UID"
       mkdir -p "/data/agents/${agent_name}"
-      # Skip recursive chown if already owned by this agent — avoids NFS
-      # contention during rolling updates when the old pod is still writing.
+      hive_reown_agent_paths_if_needed "$agent_name" "$AGENT_UID"
+      # Invalidate a stale/incomplete marker synchronously, then leave the
+      # recursive work to the background migration. Manager.Start waits for
+      # this protected marker before the agent can enter its tree.
+      # #20162: the dir's group is part of "current", matching the worker's
+      # skip test. A re-grouped tree (pod fsGroup gid, not node) drops the
+      # marker here so the agent is held until the background regroup finishes
+      # instead of running beside it and creating entries mid-walk.
       AGENT_DIR_OWNER=$(stat -c '%u' "/data/agents/${agent_name}" 2>/dev/null || echo "0")
-      if [ "$AGENT_DIR_OWNER" != "$AGENT_UID" ]; then
-        chown -R "hive-${agent_name}:node" "/data/agents/${agent_name}" 2>/dev/null || true
+      AGENT_DIR_GROUP=$(stat -c '%G' "/data/agents/${agent_name}" 2>/dev/null || true)
+      AGENT_ISOLATION_MARKER=$(hive_uid_isolation_marker_path "$AGENT_UID")
+      AGENT_ISOLATION_EXPECTED="${HIVE_UID_ISOLATION_REVISION}:${AGENT_UID}"
+      if [ "$AGENT_DIR_OWNER" != "$AGENT_UID" ] \
+         || [ "$AGENT_DIR_GROUP" != node ] \
+         || ! hive_uid_isolation_marker_matches "$AGENT_ISOLATION_MARKER" "$AGENT_ISOLATION_EXPECTED"; then
+        rm -f "$AGENT_ISOLATION_MARKER" 2>/dev/null || true
       fi
       # Ensure agent dirs are group-writable so the dev user (same node group)
       # can clean up stale workspaces at runtime without root privileges.
-      chmod g+rwX "/data/agents/${agent_name}" 2>/dev/null || true
-      if [ -d "/data/beads/${agent_name}" ]; then
+      if [ -d "/data/agents/${agent_name}" ] && ! [ -L "/data/agents/${agent_name}" ]; then
+        chmod g+rwX "/data/agents/${agent_name}" 2>/dev/null || true
+      fi
+      if [ -d "/data/beads/${agent_name}" ] && ! [ -L "/data/beads/${agent_name}" ]; then
         BEAD_DIR_OWNER=$(stat -c '%u' "/data/beads/${agent_name}" 2>/dev/null || echo "0")
         if [ "$BEAD_DIR_OWNER" != "$AGENT_UID" ]; then
           chown -R "hive-${agent_name}:node" "/data/beads/${agent_name}" 2>/dev/null || true
@@ -1319,7 +2327,9 @@ print('\n'.join(sorted(names)))
       # EACCES on the first agent's token.
       AGENT_TOKEN_GROUP="hive-${agent_name}"
       if ! getent group "$AGENT_TOKEN_GROUP" >/dev/null 2>&1; then
-        groupadd --system "$AGENT_TOKEN_GROUP" 2>/dev/null || true
+        if ! groupadd_err="$(groupadd --system "$AGENT_TOKEN_GROUP" 2>&1)"; then
+          echo "[entrypoint] ERROR: could not create group ${AGENT_TOKEN_GROUP} (${groupadd_err}): ${agent_name} cannot read its token"
+        fi
       fi
       usermod -aG "$AGENT_TOKEN_GROUP" "hive-${agent_name}" 2>/dev/null || true
       AGENT_TOKEN_FILE="/var/run/hive-metrics/agent-tokens/gh-token-${agent_name}.cache"
@@ -1329,30 +2339,17 @@ print('\n'.join(sorted(names)))
       touch "$AGENT_TOKEN_FILE" 2>/dev/null || true
       chown "dev:${AGENT_TOKEN_GROUP}" "$AGENT_TOKEN_FILE" 2>/dev/null || true
       chmod 640 "$AGENT_TOKEN_FILE" 2>/dev/null || true
+      hive_reown_agent_token_caches_if_needed "$agent_name" "$AGENT_TOKEN_GROUP"
       echo "[entrypoint] Agent token cache: ${AGENT_TOKEN_FILE} (dev:${AGENT_TOKEN_GROUP} 0640)"
       echo "[entrypoint] Agent user: hive-${agent_name} (UID ${AGENT_UID})"
-      UID_OFFSET=$((UID_OFFSET + 1))
     done
 
     # Write uid-map.json using python for proper JSON
-    python3 -c "
-import json, os
-names = '''$AGENT_NAMES'''.strip().split('\n')
-names = [n for n in names if n]
-agents = {}
-for i, name in enumerate(sorted(names)):
-    agents[name] = $HIVE_UID_BASE + i
-uid_map = {
-    'agents': agents,
-    'proxy_uid': $PROXY_UID,
-    'base_uid': $HIVE_UID_BASE,
-    'iptables_active': False
-}
-os.makedirs('/var/run/hive', exist_ok=True)
-with open('/var/run/hive/uid-map.json', 'w') as f:
-    json.dump(uid_map, f, indent=2)
-print('[entrypoint] UID map written to /var/run/hive/uid-map.json')
-" 2>/dev/null || echo "[entrypoint] WARN: Failed to write UID map"
+
+    # This returns immediately. The root child keeps the capabilities needed
+    # for chown/chmod while the re-exec below drops PID 1 to dev and starts the
+    # HTTP server. Per-agent launches are held on the markers written here.
+    hive_start_uid_isolation_migration
 
     # Set up iptables: redirect all outbound :443 to the MITM proxy port,
     # except traffic from the proxy itself (UID 1001 / dev user).
@@ -1501,7 +2498,7 @@ print('[entrypoint] UID map written to /var/run/hive/uid-map.json')
         else
         echo "[entrypoint] FATAL: this node's kernel is missing netfilter module(s) required by the forced-egress gate: ${_ipt_missing_modules}." >&2
         echo "[entrypoint] FATAL: without them the HIVE_PROXY chain would redirect nothing, so agents holding raw tokens could reach the network unproxied while the spoke reported healthy. Refusing to start." >&2
-        echo "[entrypoint] FATAL: load the module(s) on this node - the durable fix is a MachineConfig writing an /etc/modules-load.d/ drop-in (for example /etc/modules-load.d/hive-netfilter.conf containing xt_owner and xt_REDIRECT), so they survive a node rebuild. Until then, taint or label the node so hive pods are not scheduled onto it." >&2
+        echo "[entrypoint] FATAL: load the module(s) on this node - the durable fix is a MachineConfig writing an /etc/modules-load.d/ drop-in (for example /etc/modules-load.d/hive-netfilter.conf containing xt_mark, xt_REDIRECT and xt_owner), so they survive a node rebuild; with no node reboot, apply the node-prep DaemonSet src/deploy/k8s/node-prep/hive-netfilter-modules.yaml (see src/docs/net-admin-requirement.md). Until then, taint or label the node so hive pods are not scheduled onto it." >&2
         echo "[entrypoint] FATAL: exiting ${EXIT_NET_ADMIN_REQUIRED} (EX_NOPERM) rather than 1 - see EXIT_NET_ADMIN_REQUIRED near the top of entrypoint.sh." >&2
         exit "$EXIT_NET_ADMIN_REQUIRED"
         fi
@@ -1592,12 +2589,17 @@ print('[entrypoint] UID map written to /var/run/hive/uid-map.json')
           _iptables_ok=true
           # Update uid-map to record iptables active
           python3 -c "
-import json
-with open('/var/run/hive/uid-map.json') as f:
-    m = json.load(f)
-m['iptables_active'] = True
-with open('/var/run/hive/uid-map.json', 'w') as f:
-    json.dump(m, f, indent=2)
+import json, os
+for path in (os.environ.get('HIVE_UID_MAP_PERSISTED', '/data/.hive/uid-map.json'), os.environ.get('HIVE_UID_MAP_RUNTIME', '/var/run/hive/uid-map.json')):
+    try:
+        with open(path) as f:
+            m = json.load(f)
+        m['iptables_active'] = True
+        with open(path, 'w') as f:
+            json.dump(m, f, indent=2)
+            f.write('\n')
+    except Exception:
+        pass
 " 2>/dev/null || true
         else
           hive_flush_iptables_proxy_chain
@@ -1630,9 +2632,8 @@ with open('/var/run/hive/uid-map.json', 'w') as f:
     # redirect above, instead of hanging through a timeout on every dial.
     #
     # sysctl net.ipv6.conf.all.disable_ipv6=1 was REJECTED as the mechanism:
-    # the image depends on IPv6 loopback internally (the gateway nginx binds
-    # `listen [::]:PORT` for ::1 clients — gateway_nginx_dualstack_test.go —
-    # and the proxy's self-lookup reads /proc/net/tcp6), and /proc/sys is
+    # the image depends on IPv6 loopback internally (the proxy's self-lookup
+    # reads /proc/net/tcp6), and /proc/sys is
     # read-only in most container runtimes anyway.
     #
     # A kernel with no IPv6 stack at all (/proc/sys/net/ipv6 absent) has no
@@ -1826,6 +2827,7 @@ with open('/var/run/hive/uid-map.json', 'w') as f:
   # they are the ones whose failure is fatal — an unreadable
   # /data/hive.yaml.runtime is #5360 verbatim, and it is the exact fault this
   # assertion exists to name in one line instead of four merges.
+  # shellcheck disable=SC2086
   hive_assert_runtime_readable $HIVE_DATA_ROOT_PHASE_PATHS \
     "$HIVE_CONFIG_RUNTIME" "$HIVE_CONFIG_RUNTIME_LEGACY" /data/hive.yaml.dashboard
 
@@ -1867,6 +2869,7 @@ with open('/var/run/hive/uid-map.json', 'w') as f:
   # therefore treated as a FAILURE and falls through to the honest gosu path,
   # instead of silently claiming an egress exemption the proxy does not have.
   _setpriv_grants_ambient_net_admin() {
+    # shellcheck disable=SC2086
     _probe_amb="$(setpriv $_SETPRIV_CAPS $_SETPRIV_ID \
       sh -c 'grep -m1 "^CapAmb:" /proc/self/status' 2>/dev/null | awk '{print $2}')"
     [ -n "$_probe_amb" ] && [ $(( 0x${_probe_amb} & 0x1000 )) -ne 0 ]
@@ -1879,6 +2882,7 @@ with open('/var/run/hive/uid-map.json', 'w') as f:
     # ambient set. Drop to dev WITH ambient+effective NET_ADMIN so the Go hive
     # process can SO_MARK its proxy dials.
     echo "[entrypoint] Dropping to dev user (ambient CAP_NET_ADMIN granted for proxy SO_MARK egress-gate)"
+    # shellcheck disable=SC2086
     exec setpriv $_SETPRIV_CAPS $_SETPRIV_ID "$0" "$@"
   elif command -v gosu >/dev/null 2>&1 && gosu dev true 2>/dev/null; then
     if [ "$_cap_net_admin_in_bset" != "true" ]; then
@@ -1892,7 +2896,7 @@ with open('/var/run/hive/uid-map.json', 'w') as f:
       # So do NOT promise it here. Report what is actually in the chain, which is
       # verifiable, instead of asserting a backstop that may not be loaded.
       # The Go proxy logs the unmarked dial once
-      # (src/pkg/proxy/github_proxy.go warnSockMarkOnce).
+      # (src/crux/proxy/github_proxy.go warnSockMarkOnce).
       if iptables -t nat -C HIVE_PROXY -m owner --uid-owner "$PROXY_UID" -j RETURN 2>/dev/null; then
         _owner_backstop="present (xt_owner loaded) — proxy dials still exempt via owner-UID"
       else
@@ -1942,8 +2946,9 @@ mkdir -p /data/vaults/hive-wiki
 # These do not fight: git precedence is system < global < local, and both
 # layers set the SAME helper for the SAME hosts, so the global layer shadows
 # nothing. What went wrong before was having ONLY layer 2.
-git config --global user.name "kubestellar-hive"
-git config --global user.email "hive-bot@kubestellar.io"
+_hgc_identity="$(hive_git_bot_identity)"
+git config --global user.name "${_hgc_identity%%	*}"
+git config --global user.email "${_hgc_identity#*	}"
 git config --global --replace-all credential.helper ""
 git config --global --replace-all "credential.https://github.com.helper" "/usr/local/bin/git-credential-hive.sh"
 
@@ -1990,6 +2995,7 @@ fi
 
 # Generate initial GitHub App token if credentials are available
 if [ -x /usr/local/bin/hive-config.sh ]; then
+  # shellcheck disable=SC1091
   . /usr/local/bin/hive-config.sh 2>/dev/null || true
 fi
 # Use the dev-readable copy if the configured key file isn't readable
@@ -2003,7 +3009,8 @@ if [ -n "${GH_APP_ID:-}" ] && [ -n "${GH_APP_INSTALLATION_ID:-}" ]; then
   /usr/local/bin/gh-app-token.sh >/dev/null 2>&1 && \
     echo "[entrypoint] Token cached at /var/run/hive-metrics/gh-app-token.cache" || \
     echo "[entrypoint] WARN: GitHub App token generation failed"
-  export HIVE_GITHUB_TOKEN="$(cat /var/run/hive-metrics/gh-app-token.cache 2>/dev/null || true)"
+  HIVE_GITHUB_TOKEN="$(cat /var/run/hive-metrics/gh-app-token.cache 2>/dev/null || true)"
+  export HIVE_GITHUB_TOKEN
 fi
 
 # Load Copilot PAT from persistent volume so the Go binary can inject it
@@ -2115,6 +3122,136 @@ if [ -n "${HIVE_CONFIG:-}" ]; then
   set -- "$@" --config "$HIVE_CONFIG"
   echo "[entrypoint] Config path pinned for the Go binary: --config $HIVE_CONFIG"
 fi
+
+# Auto-provision a per-instance terminal signing key on standalone spokes
+# (#6489). `Open a terminal` used to 503 forever on a docker-compose spoke that
+# is not hub-provisioned: hub.TerminalSigningKey() (now
+# terminalassert.SigningKey()) needs either HIVE_TERMINAL_KEY (hub-injected) or
+# HIVE_HUB_SECRET+HIVE_ID (self-derive), and a standalone spoke has neither, by
+# design — audit N3 deliberately left no fleet-uniform or public-value fallback
+# in that resolver.
+#
+# The Go dashboard now has its OWN persisted-random-file fallback lane for this
+# exact case (pkg/terminalassert's fallbackSigningKey, same pattern as
+# pkg/dashboard's invite-key fallback), but it is lazy — it only runs the first
+# time a terminal is actually requested — and the Node proxy
+# (proxy/server.js) resolves TERMINAL_SIGNING_KEY from its environment ONCE, at
+# module load, before it can ever see a file the Go side has not written yet.
+# So this step does the SAME resolution/generation eagerly, right here, before
+# EITHER process starts, and exports the result as HIVE_TERMINAL_KEY so both
+# the Go minter and the Node verifier converge on lane 1 (the hub-injected env
+# var) with an IDENTICAL value from their very first request — never a race
+# between whichever process happens to run first.
+#
+# Deliberately skipped when this hive IS hub-provisioned (either lane already
+# resolves): HIVE_TERMINAL_KEY set, or HIVE_HUB_SECRET+HIVE_ID both set, mean
+# the Go and Node per-hive derivations already agree with no file needed, and a
+# hub-provisioned hive must keep using its per-hive key, never a local
+# standalone-only fallback.
+hive_ensure_terminal_signing_key() {
+  if [ -n "${HIVE_TERMINAL_KEY:-}" ]; then
+    return 0
+  fi
+  if [ -n "${HIVE_HUB_SECRET:-}" ] && [ -n "${HIVE_ID:-}" ]; then
+    return 0
+  fi
+
+  TERMKEY_DIR="${HIVE_TERMINAL_KEY_DIR:-/data/.hive}"
+  TERMKEY_FILE="$TERMKEY_DIR/terminal-key"
+
+  mkdir -p "$TERMKEY_DIR" 2>/dev/null || true
+  chmod 700 "$TERMKEY_DIR" 2>/dev/null || true
+
+  if [ ! -s "$TERMKEY_FILE" ]; then
+    # 32 bytes of /dev/urandom rendered as lowercase hex — same shape as the Go
+    # side's crypto/rand fallback (hex.EncodeToString), and no dependency on
+    # openssl, which the runtime image does not ship.
+    (
+      umask 077
+      head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$TERMKEY_FILE.tmp" \
+        && mv -f "$TERMKEY_FILE.tmp" "$TERMKEY_FILE"
+    ) 2>/dev/null || true
+    chmod 600 "$TERMKEY_FILE" 2>/dev/null || true
+  fi
+
+  if [ -s "$TERMKEY_FILE" ]; then
+    HIVE_TERMINAL_KEY="$(cat "$TERMKEY_FILE" 2>/dev/null)"
+    if [ -n "$HIVE_TERMINAL_KEY" ]; then
+      export HIVE_TERMINAL_KEY
+      echo "[entrypoint] auto-provisioned a per-instance terminal signing key for this standalone spoke (#6489); set HIVE_TERMINAL_KEY to override"
+    fi
+  else
+    echo "[entrypoint] WARN: could not generate/persist a fallback terminal signing key at $TERMKEY_FILE; \"Open a terminal\" may 503 until HIVE_TERMINAL_KEY is set or the Go dashboard's own lazy fallback runs"
+  fi
+}
+hive_ensure_terminal_signing_key
+
+# Per-boot attach key for user-session terminals. ttyd listens on loopback and
+# its credential (when any) is on its command line, which a session uid can
+# read in /proc, so session attaches are gated instead by a per-session token
+# HMAC'd with this key: the dashboard proxy computes it (HIVE_TTYD_ATTACH_KEY in
+# the hive's env), ttyd-tmux.sh verifies it (same env, inherited by ttyd). The
+# key lives only in those two processes' environments, which other uids cannot
+# read, and is never passed to a session. Without it every session attach fails
+# closed. An operator-supplied value wins.
+hive_ensure_ttyd_attach_key() {
+  if [ -z "${HIVE_TTYD_ATTACH_KEY:-}" ]; then
+    HIVE_TTYD_ATTACH_KEY="$(head -c 32 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+  fi
+  if [ -n "$HIVE_TTYD_ATTACH_KEY" ]; then
+    export HIVE_TTYD_ATTACH_KEY
+  else
+    echo "[entrypoint] WARN: could not generate HIVE_TTYD_ATTACH_KEY; user-session terminals will refuse to attach"
+  fi
+}
+hive_ensure_ttyd_attach_key
+
+
+
+# ── ttyd transport decision (GHSA-4gvf-ww8h-xwq9) ──────────────────────
+# SECURITY: ttyd is a WRITABLE terminal into the container that holds the
+# GitHub credentials, so the only path to it is the Node proxy's /terminal
+# route (and the Go dashboard's own /terminal proxy), which authenticate
+# first (cookie on hosted hives, ?token= on self-hosted). By DEFAULT ttyd
+# listens on a Unix socket in a 0700 directory only the hive's own uid can
+# traverse, so no other uid in the container can reach it at all and no
+# credential is needed (ttyd's -c credential used to be the dashboard token,
+# world-readable in /proc/<ttyd-pid>/cmdline). An operator who sets
+# HIVE_TTYD_BIND keeps the legacy TCP mode, credentialed exactly as before.
+# The DECISION is made and exported here, before the Go binary and the Node
+# proxy start, so all three processes pick the same transport; the ttyd
+# launch itself (credential, listen args, respawn loop) happens at the
+# bottom of this script, after the servers are up.
+TTYD_BIND="${HIVE_TTYD_BIND:-}"
+TTYD_SOCKET="${HIVE_TTYD_SOCKET:-/var/run/hive/ttyd.sock}"
+TTYD_TRANSPORT="tcp"
+TTYD_LISTEN_ARGS=""
+if [ -z "$TTYD_BIND" ]; then
+  TTYD_SOCK_DIR="$(dirname "$TTYD_SOCKET")"
+  # 0700 owner-only is the control: the socket grants a writable terminal,
+  # and group node IS the agents, so neither group nor other may traverse.
+  # Both stat dialects so the check also behaves on the shells the tests
+  # run under. Anything not provably 0700-and-writable falls back to TCP.
+  mkdir -p "$TTYD_SOCK_DIR" 2>/dev/null && chmod 700 "$TTYD_SOCK_DIR" 2>/dev/null || true
+  TTYD_SOCK_MODE="$(stat -c %a "$TTYD_SOCK_DIR" 2>/dev/null || stat -f %Lp "$TTYD_SOCK_DIR" 2>/dev/null || echo 000)"
+  if [ -d "$TTYD_SOCK_DIR" ] && [ -w "$TTYD_SOCK_DIR" ] && [ "$TTYD_SOCK_MODE" = "700" ]; then
+    TTYD_TRANSPORT="socket"
+    TTYD_LISTEN_ARGS="-i ${TTYD_SOCKET}"
+  else
+    echo "[entrypoint] WARN: cannot use ttyd socket ${TTYD_SOCKET} (dir missing, unwritable or not 0700); falling back to loopback TCP with the ttyd credential"
+  fi
+fi
+# The LOCAL name is TTYD_TRANSPORT; the name the Go dashboard and the Node
+# proxy read is HIVE_TTYD_TRANSPORT. #23978 ended this block with a bare
+# `export HIVE_TTYD_TRANSPORT` — the right name, never assigned — so an EMPTY
+# value was exported: the Go proxy read "" and, correctly, fell back to TCP
+# :7681 while ttyd was listening on the Unix socket, and every /terminal/
+# request answered 502 "Terminal unavailable". Assign the local INTO the
+# exported name, on BOTH branches (socket AND the TCP fallback), so all three
+# processes always agree. src/deploy/test_ttyd_transport_export.sh asserts on
+# the environment a child process actually inherits.
+export HIVE_TTYD_TRANSPORT="${TTYD_TRANSPORT}"
+
 echo "[entrypoint] Starting Go binary on :${HIVE_API_PORT} (uid=$(id -u))"
 hive "$@" &
 HIVE_PID=$!
@@ -2180,17 +3317,17 @@ cd /opt/hive/proxy && node server.js &
 PROXY_PID=$!
 
 TTYD_PORT="${HIVE_TTYD_PORT:-7681}"
-# SECURITY: ttyd is a WRITABLE terminal into the container that holds the GitHub
-# credentials, so :7681 must NEVER be reachable directly — the only path to it is
-# the Node proxy's /terminal route, which authenticates first (cookie on hosted
-# hives, ?token= on self-hosted). It binds to loopback so nothing on the pod
-# network (or a raw nginx stream proxy) can reach it without going through that
-# gate. As defense in depth, ttyd is additionally credentialed when a dashboard
-# token is available.
-TTYD_BIND="${HIVE_TTYD_BIND:-127.0.0.1}"
-TTYD_CRED="${HIVE_TTYD_CREDENTIAL:-}"
-if [ -z "$TTYD_CRED" ] && [ -n "${HIVE_DASHBOARD_TOKEN:-}" ]; then
-  TTYD_CRED="hive:${HIVE_DASHBOARD_TOKEN}"
+# The ttyd launch. The transport was decided and exported above (before the
+# Go binary and the proxy started); this half only renders the flags.
+TTYD_CRED=""
+if [ "$TTYD_TRANSPORT" = "tcp" ]; then
+  TTYD_CRED="${HIVE_TTYD_CREDENTIAL:-}"
+  if [ -z "$TTYD_CRED" ] && [ -n "${HIVE_DASHBOARD_TOKEN:-}" ]; then
+    TTYD_CRED="hive:${HIVE_DASHBOARD_TOKEN}"
+  fi
+fi
+if [ -n "${HIVE_TTYD_CREDENTIAL:-}" ] && [ "$TTYD_TRANSPORT" = "socket" ]; then
+  echo "[entrypoint] NOTE: HIVE_TTYD_CREDENTIAL is ignored in socket mode — the socket's 0700 directory is the gate, and a -c credential would put its value on ttyd's world-readable argv (GHSA-4gvf-ww8h-xwq9). Set HIVE_TTYD_BIND to run TCP mode with a credential."
 fi
 # CRED_ARGS carries ONLY the credential. --url-arg (-a) is passed unconditionally
 # on the ttyd command line below and must never live in here: #4593 was caused by
@@ -2203,21 +3340,46 @@ CRED_ARGS=""
 if [ -n "$TTYD_CRED" ]; then
   CRED_ARGS="-c ${TTYD_CRED}"
 fi
-echo "[entrypoint] Starting ttyd on ${TTYD_BIND}:${TTYD_PORT}"
+# The listen arguments: a socket path in socket mode, bind address and port
+# in TCP mode (the loopback bind is the TCP-mode control from #2178; the
+# socket's 0700 directory replaces it in socket mode).
+TTYD_ADDR_ARGS="${TTYD_LISTEN_ARGS}"
+if [ "$TTYD_TRANSPORT" != "socket" ]; then
+  [ -z "$TTYD_BIND" ] && TTYD_BIND="127.0.0.1"
+  TTYD_ADDR_ARGS="-i ${TTYD_BIND} -p ${TTYD_PORT}"
+fi
+# The socket path is not a secret: it grants nothing without traverse on the
+# 0700 directory that holds it.
+TTYD_DESC="unix socket ${TTYD_SOCKET}"
+if [ "$TTYD_TRANSPORT" != "socket" ]; then
+  TTYD_DESC="${TTYD_BIND}:${TTYD_PORT}"
+fi
+echo "[entrypoint] Starting ttyd on ${TTYD_DESC}"
 # Wrap ttyd in a respawn loop: ttyd exits on SIGHUP (its close signal),
 # and orphaned LISTEN sockets block rebind, so we wait before retrying.
+#
+# The loop must survive a HUP but must NOT ignore it: an ignored signal is
+# inherited across exec, so `trap '' HUP` here made ttyd AND every
+# ttyd-tmux.sh it spawned ignore SIGHUP (visible as SigIgn on their
+# /proc status). SIGHUP is exactly the signal ttyd sends its child when the
+# browser closes the terminal, and a non-interactive bash can neither trap nor
+# reset a signal it inherited ignored, so no attach ever ended and tmux clients
+# piled up on every session ("26 attached"). A handler that does nothing
+# (`trap ':' HUP`) keeps the loop alive the same way, but a caught signal
+# resets to its default disposition on exec, so ttyd's children see SIGHUP.
 TTYD_RESPAWN_DELAY_SECS=5
 (
-  trap '' HUP
+  trap ':' HUP
   while true; do
     # -a/--url-arg lets ttyd forward the ?arg=<session> that the dashboard puts in
     # every terminal link (src/pkg/dashboard/static/index.html) through to
     # ttyd-tmux.sh. Without it ttyd discards the query, the attach script falls
     # back to its default session name, and the browser terminal dies with
     # "no tmux socket found for session 'supervisor'" (#4593).
-    ttyd -W -a ${CRED_ARGS} -i "${TTYD_BIND}" -p "${TTYD_PORT}" -t fontSize=14 -t disableLeaveAlert=true /usr/local/bin/ttyd-tmux.sh
+    # shellcheck disable=SC2086
+    ttyd -W -a ${CRED_ARGS} ${TTYD_ADDR_ARGS} -t fontSize=14 -t disableLeaveAlert=true /usr/local/bin/ttyd-tmux.sh
     echo "[entrypoint] ttyd exited (rc=$?), respawning in ${TTYD_RESPAWN_DELAY_SECS}s..."
-    sleep "$TTYD_RESPAWN_DELAY_SECS"
+    sleep "$TTYD_RESPAWN_DELAY_SECS}"
   done
 ) &
 TTYD_PID=$!

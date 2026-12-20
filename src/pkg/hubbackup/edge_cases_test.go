@@ -133,8 +133,8 @@ func TestParseSpokeStreamIgnoresUnmarkedOutput(t *testing.T) {
 func TestParseSpokeStreamRecoversEveryFile(t *testing.T) {
 	stream := spokeStream(map[string]string{
 		"hive.yaml.runtime": "config-a",
-		"agents.json":   "config-b",
-		"app-key.pem":   "config-c",
+		"hive-id":           "config-b",
+		"gh-app-key-7.pem":  "config-c",
 	})
 	files, err := parseSpokeStream([]byte(stream))
 	if err != nil {
@@ -146,8 +146,8 @@ func TestParseSpokeStreamRecoversEveryFile(t *testing.T) {
 	if string(files["hive.yaml.runtime"]) != "config-a" {
 		t.Errorf("hive.yaml.runtime = %q", files["hive.yaml.runtime"])
 	}
-	if string(files["app-key.pem"]) != "config-c" {
-		t.Errorf("app-key.pem = %q", files["app-key.pem"])
+	if string(files["gh-app-key-7.pem"]) != "config-c" {
+		t.Errorf("gh-app-key-7.pem = %q", files["gh-app-key-7.pem"])
 	}
 }
 
@@ -239,9 +239,9 @@ func TestPruneContinuesPastDeleteFailure(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/o") {
 			w.Write([]byte(`{"objects":[
-				{"name":"hive-hub-backup-20260101T000000Z.tar.gz.enc"},
-				{"name":"hive-hub-backup-20260102T000000Z.tar.gz.enc"},
-				{"name":"hive-hub-backup-20260731T000000Z.tar.gz.enc"}]}`))
+				{"name":"hive-hub-fleet-backup-20260101T000000Z.tar.gz.enc"},
+				{"name":"hive-hub-fleet-backup-20260102T000000Z.tar.gz.enc"},
+				{"name":"hive-hub-fleet-backup-20260731T000000Z.tar.gz.enc"}]}`))
 			return
 		}
 		if r.Method == http.MethodDelete {

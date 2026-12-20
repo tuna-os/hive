@@ -310,7 +310,9 @@ func TestHiveTableColumnCountsAgree(t *testing.T) {
 	html := dashScript(t)
 
 	// --- header: count <th> cells between the table open and </tr></thead>.
-	start := strings.Index(html, `'<div class="table-wrap"><table class="hive-table"><thead><tr>'`)
+	// The table-wrap div carries the fleet-table experience gate (beginner
+	// replaces the table with cards), so anchor past it.
+	start := strings.Index(html, `'<div class="table-wrap" data-experience-control="fleet-table" data-ux-tier="intermediate"><table class="hive-table"><thead><tr>'`)
 	if start < 0 {
 		t.Fatal("could not find the hive table header")
 	}
@@ -355,17 +357,17 @@ func TestHiveTableColumnCountsAgree(t *testing.T) {
 	//   DRIFT   → a dot on the Version cell (driftBadge, full hover preserved)
 	//   ACMM+JOURNEY  → one Maturity cell (both badges stacked, both sorts kept)
 	//   ISSUES+PRS+CONTRIB → one Activity cell (all 3 stats + sparklines, 3 sorts)
-	// The 13 <th>/<td> cells are: bulk, ⋮ menu, Hive, Location, Uptime, Version,
-	// Repos, Maturity, Agents, Tokens, Mode, Activity, Quadrant.
-	const wantColumns = 13
+	// The 14 <th>/<td> cells are: bulk, ⋮ menu, Hive, Location, Uptime, Version,
+	// Repos, Maturity, Agents, Tokens, Mode, Activity, Quadrant, Compliance.
+	const wantColumns = 14
 	if thCount != wantColumns {
 		t.Errorf("hive table has %d columns, want %d", thCount, wantColumns)
 	}
 	// The colspan constants span the whole table; a stale value leaves the
 	// section separators and the pending-requests row visibly short.
 	for _, decl := range []string{
-		"var TOTAL_COLUMNS = 13;",
-		"var TOTAL_COLUMNS_HEADER = 13;",
+		"var TOTAL_COLUMNS = 14;",
+		"var TOTAL_COLUMNS_HEADER = 14;",
 	} {
 		if !strings.Contains(html, decl) {
 			t.Errorf("missing or stale colspan constant: %s", decl)
@@ -381,7 +383,15 @@ func TestHiveTableColumnCountsAgree(t *testing.T) {
 func TestDriftFoldedIntoVersion(t *testing.T) {
 	html := dashScript(t)
 
-	start := strings.Index(html, `'<div class="table-wrap"><table class="hive-table"><thead><tr>'`)
+	// The table-wrap div carries the fleet-table experience gate
+	// (beginner replaces the table with cards), so anchor past it.
+	start := strings.Index(html, `'<div class="table-wrap" data-experience-control="fleet-table" data-ux-tier="intermediate"><table class="hive-table"><thead><tr>'`)
+	if start < 0 {
+		start = strings.Index(html, `'<div class="table-wrap"><table class="hive-table"><thead><tr>'`)
+	}
+	if start < 0 {
+		t.Fatal("could not isolate the hive table header")
+	}
 	end := strings.Index(html[start:], `</tr></thead><tbody>' + rows`)
 	if start < 0 || end < 0 {
 		t.Fatal("could not isolate the hive table header")

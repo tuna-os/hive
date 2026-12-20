@@ -1,113 +1,24 @@
-# Working in tuna-os/hive
+# Agent instructions for hivecommons/hive
 
-Instructions for coding agents (Claude Code, Copilot, Cursor, Hive's own
-agents) and for humans who want the same short version. Everything here is
-verified against the tree; when the tree and this file disagree, fix this file.
+These rules apply to every AI agent (hive agents, Copilot CLI, Claude Code, Codex, …) working in this repository. Human contributor guidance lives in [CONTRIBUTING.md](CONTRIBUTING.md); where the two differ for agents, this file wins.
 
-## What this repository is
+## Testing: CI runs the tests, you do not
 
-The `tuna-os` fork of [hivecommons/hive](https://github.com/hivecommons/hive),
-deployed at [hive.tunaos.org](https://hive.tunaos.org) to run agents across
-the `tuna-os` organization. Default branch is `v4`, tracking upstream `v4`.
+- **Do not run `go test`, `go build ./...`, `go vet`, `golangci-lint`, or the docs/citation guards locally.** Commit, push, open the PR and read `gh pr checks <n>` plus the failing job log. If CI fails, fix from the log and push again; do not "reproduce locally first". CI is the sole verdict.
+- The only local check worth running is `gofmt -l` on files you changed.
+- **Never run this repository's test suite from inside an agent pane.** Parts of it manage real processes and can kill your own session. Test binaries that run scripts or tmux (`pkg/dashboard`, `pkg/config`, `pkg/tui`, `pkg/hivectl`, `pkg/github`, `pkg/hub`, `cmd/hive`, `crux/agent` and others) and the node tests that spawn processes enforce this: they exit at once with a message when `HIVE_AGENT_SESSION`, `HIVE_AGENT_ID`, `HIVE_AGENT` or `HIVE_CONTRIBUTOR_MODE=true` is set, and they point tmux at a private `TMUX_TMPDIR`; every guarded binary also probes after the run and exits 3 if the caller's tmux server was reachable or its server socket vanished. Humans can override with `HIVE_ALLOW_LOCAL_GO_TEST=1`; CI sets none of these.
 
-Fork policy: keep the delta near zero and send generic changes upstream. The
-one deliberate delta is CI `runs-on:` values (`ubuntu-24.04` /
-`ubuntu-24.04-arm` instead of upstream's `[self-hosted, hive]`), re-applied on
-every sync. Syncs are merges of `upstream/v4` with a merge commit — never a
-squash, which re-creates duplicated history.
+## Working style
 
-## Layout
+- Keep changes surgical and PR-sized; one concern per PR.
+- Sign commits (`git commit -s`); PR titles start with an emoji (`✨` feature, `🐛` fix, `📖` docs or proposal, `🌱` chore, `⚠️` breaking, `🔒` security); `📝` fails the PR Type gate.
+- **Every PR that changes behaviour under `src/` carries a changelog fragment, written before you open the PR.** The required `changelog-fragment-guard` check fails without one, and that red verdict also fails `native-queue-policy`, so a forgotten one-line file costs two red checks and a rework round (#24596).
+  - **Name:** `changelog.d/<category>-<pr-or-issue>-<short-slug>.md` at the repository root, e.g. `changelog.d/fixed-24527-webhook-blocked-by.md`. `<category>` is exactly one of `added`, `changed`, `deprecated`, `fixed`, `security` (it picks the CHANGELOG subsection and the semver bump); `fix-`, `feat-` or `chore-` fail the guard. From inside `src/` (the Go module) the path is `../changelog.d/`; anything written to `src/changelog.d/` is never compiled into `CHANGELOG.md`, fails the guard, and fails the release (#18264).
+  - **Content:** a single `- ` bullet of one or two sentences in the voice of the existing `CHANGELOG.md` entries: what changed for an operator or contributor, why it matters, and the issue link. No headings, no `<!-- release: none -->`. One fragment per PR; if the guard's autofix already pushed one, reword that file rather than adding a second.
+  - **No fragment needed:** docs-, test- and CI-only changes are exempt automatically (exact set: [src/docs/knowledge/changelog-fragment-exemptions.md](src/docs/knowledge/changelog-fragment-exemptions.md)). Any other change that is genuinely not user-visible (refactor, dependency churn, test plumbing) takes the `no-changelog` label instead of a fragment: `gh pr edit <pr> --add-label no-changelog`, or ask a maintainer to add it.
+  - When the guard does fail, its log and PR comment name the exact file to create; create that file (adjusting the category if it guessed wrong) instead of inventing a new name.
+- Do not hand-edit `src/docs` file:line citations; when CI's citation guard reports drift, run `python3 src/scripts/check-docs-citations.py --fix`.
 
-- `src/` — the Go module (`github.com/hivecommons/hive`, Go 1.25.6). Everything
-  buildable lives here: `cmd/hive`, `pkg/`, `internal/`, `test/`.
-- `src/pkg/dashboard/` — dashboard API and the single-file UI
-  `static/index.html`. ACMM evaluation: `acmm_criteria.go`, `api_acmm_eval.go`.
-- `src/policies/` — per-agent, per-mode prompt templates (`<agent>-<mode>.md`).
-- `src/AGENT-DEFINITION.md` — the agent configuration reference.
-- `src/docs/` — operator and design docs; `docs/` — repo-level guides
-  (`development.md`, `troubleshooting.md`).
-- `bin/` — operational shell scripts and their contract tests (`bin/test_*.sh`).
-- `tools/hive-health/` — fork-only, read-only health probe for the live Tuna OS
-  Hives (its own Go module). `hive-health.yml` runs it hourly and files
-  `hive-health` issues; see its README before acting on one.
-- `.github/workflows/` — 30+ workflows; `v2-tests.yml` is the test gate.
+## Project knowledge is scoped, not global
 
-## Build, test, lint
-
-Run from `src/`:
-
-```bash
-cd src
-go build ./...
-go vet ./...
-go test ./...            # unit tests; src/test/ needs -tags integration and a live hive
-golangci-lint run ./...  # config: src/.golangci.yml
-```
-
-Coverage is gated per package in `.github/workflows/v2-tests.yml`: default
-floor 90%, with per-package floors (`dashboard` 84, `hub` 87, `agent` 89).
-New code needs tests or the gate fails.
-
-The dashboard UI is inline JavaScript. Lint it the way CI does:
-
-```bash
-(cd .github/scripts && npm ci --ignore-scripts --no-audit --no-fund)
-node .github/scripts/check-inline-js.js src/pkg/dashboard/static/index.html
-```
-
-Shell scripts under `bin/` have contract tests: run `bash bin/test_<name>.sh`
-for the script you changed.
-
-## Contributing rules that CI enforces
-
-- Every commit carries a DCO sign-off: `git commit -s`.
-- PRs target `v4`. Title uses the emoji convention (`🐛 fix: …`,
-  `✨ feature: …`, `📖 docs: …`).
-- User-visible changes get a changelog fragment
-  `changelog.d/<category>-<pr-or-slug>.md` (see `changelog.d/README.md`); do
-  not edit `CHANGELOG.md`'s `Unreleased` heading directly. Test-only and
-  refactor changes need none.
-- `verify PR contents` (pr-verifier) is the required check; it runs the
-  workflow from the base branch.
-- Never skip, disable or quarantine a test to get green. Never force-push
-  someone else's branch.
-
-## Agents operating on this repository
-
-Hive agents (scanner, quality, ci-maintainer, sec-check, architect,
-strategist, guide, outreach) open issues and PRs here as
-`hanthor-hive-agent[bot]` and label them by agent. Their PRs carry `hold` or
-`needs-human` below full autonomy; a human clears the label. ACMM gap issues
-carry `acmm` + `ai-fix-requested` and name the criterion in
-`**Criterion ID:**` — the same marker the dashboard uses to avoid filing a
-duplicate.
-
-To see how this repository scores against the ACMM criteria without a running
-hive, use the `acmm-evaluate` skill in `.claude/skills/`.
-
-## Working alongside Hive
-
-This repository is worked by Hive, an automated agent fleet that claims
-issues labelled `stage/010-actionable` + `approved-direction`. If you are
-an agent that is not Hive, feed and unblock that pipeline rather than
-running a parallel one. Canonical guidance:
-<https://github.com/tuna-os/.github/blob/main/AGENTS.md#working-alongside-hive>
-
-- Don't implement or open a PR covering a `stage/010-actionable` +
-  `approved-direction` issue unless James explicitly directs you to;
-  skip anything with a live `hive:claim`, `stage/020-claimed`, or
-  `stage/030-pr-in-progress`.
-- Shape Hive-ready issues (problem, evidence, scope, acceptance
-  checklist) instead of writing parallel PRs, and never add
-  `approved-direction` to your own filings — that is a human signal.
-- An open PR covering an issue locks Hive out of it
-  (`stage/040-covered-by-pr`), even if red or abandoned: land promptly
-  or close it and release the issue. Resolve review threads promptly.
-- Be CI-light: never re-run a full suite to check greenness (cancelled
-  ≠ failed), don't push no-op branch updates, batch related changes.
-- Label honestly (`epic` is never-claim; `stage/045-needs-decision`
-  parks for a maintainer ruling) and don't strip Hive's `stage/*`,
-  `agent/*`, or `hive/*` labels.
-- Security-sensitive work (auth, crypto, canonicalisation,
-  account-recovery, sec-check findings) stays human-gated: shape the
-  issue, flag the risk, and stop.
+This file is tone and working style only. Repository facts (module layout, CI guards, exact changelog exemptions, gotchas) each live in one entry under [src/docs/knowledge/](src/docs/knowledge/) with a `scope:` block naming the paths, labels and lanes it applies to. Hive injects matching entries into a kick; from a plain checkout, read the entries whose `scope.paths` match the files you are about to touch. Format: [src/docs/knowledge-entries.md](src/docs/knowledge-entries.md); injection: `src/docs/agent-knowledge-and-memory.md`.

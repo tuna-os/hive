@@ -224,8 +224,8 @@ func TestContributeAgySurface(t *testing.T) {
 	if strings.Contains(body, `HOST_ONLY_BACKENDS=['other','agy']`) {
 		t.Error("agy must not be in HOST_ONLY_BACKENDS — the contributor image now ships the agy binary (#5048)")
 	}
-	if !strings.Contains(body, `var HOST_ONLY_BACKENDS=['other']`) {
-		t.Error("HOST_ONLY_BACKENDS must still cover 'other' — the entry that has no image by definition")
+	if !strings.Contains(body, `var HOST_ONLY_BACKENDS=['other','openhands']`) {
+		t.Error("HOST_ONLY_BACKENDS must cover 'other' and OpenHands, which is not in the stock contributor image")
 	}
 
 	// The host-only fallback (now scoped to "other") must still switch the
@@ -240,5 +240,62 @@ func TestContributeAgySurface(t *testing.T) {
 	// TestContributeK8sHeadlessCapability for the full enumeration).
 	if strings.Contains(body, "K8S_HEADLESS_BACKENDS={claude:1,litellm:1,copilot:1,codex:1,watsonx:1,goose:1,agy:1") {
 		t.Error("agy must stay out of K8S_HEADLESS_BACKENDS — a pod cannot complete agy's sign-in")
+	}
+}
+
+// TestContributeOmpOnboardingSurface pins Oh My Pi (`omp`) as a contributor
+// picker option. The backend already exists in config/backends.conf and the
+// contributor image; this page needs to surface the documented install/sign-in
+// steps, tile metadata, model flag, generated launch commands, and the
+// Kubernetes warning caused by omp staying out of K8S_HEADLESS_BACKENDS.
+func TestContributeOpenHandsOnboardingSurface(t *testing.T) {
+	body := renderContributePage(t)
+	for _, want := range []string{
+		`value="openhands"`,
+		`OpenHands (new experimental)</option>`,
+		`uv tool install openhands --python 3.12`,
+		`HIVE_OPENHANDS_DANGEROUSLY_RUN_UNCONFINED`,
+		`openhands:{name:'OpenHands'`,
+		`openhands:'<svg viewBox="0 0 24 24"`,
+		`var HOST_ONLY_BACKENDS=['other','openhands']`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("OpenHands contributor surface missing %q", want)
+		}
+	}
+}
+
+func TestContributeOmpOnboardingSurface(t *testing.T) {
+	body := renderContributePage(t)
+
+	for _, want := range []string{
+		// The CLI select option and its documented host setup.
+		`<option value="omp"`,
+		`curl -fsSL https://omp.sh/install.sh | sh`,
+		`omp   # run once, finish provider setup with /login, then quit`,
+		`data-model-flag="--model" data-default-model=""`,
+		`Oh My Pi</option>`,
+		`id="omp-confinement-note"`,
+		`HIVE_OMP_DANGEROUSLY_RUN_UNCONFINED`,
+		// Tile metadata + emblem so the find-by-sight picker renders it.
+		`omp:'<svg viewBox="0 0 24 24"`,
+		`omp:{name:'Oh My Pi',tag:'omp'}`,
+		// Generated commands use the selected backend in container and host modes.
+		`just contribute-hive CLI';`,
+		`just contribute-hive CLI local`,
+		`.replace(/CLI/g,backend)`,
+		// Kubernetes mode judges omp through the same allowlist as the page.
+		`K8S_HEADLESS_BACKENDS[backend]`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("omp onboarding surface missing %q", want)
+		}
+	}
+
+	if strings.Contains(body, "K8S_HEADLESS_BACKENDS={claude:1,litellm:1,copilot:1,codex:1,watsonx:1,goose:1,omp:1") {
+		t.Error("omp must stay out of K8S_HEADLESS_BACKENDS — its one-shot pod contract is unverified")
+	}
+	if strings.Contains(body, "K8S_HEADLESS_BACKENDS={claude:1,litellm:1,copilot:1,codex:1,watsonx:1,goose:1,openhands:1") {
+		t.Error("openhands must stay out of K8S_HEADLESS_BACKENDS — the stock pod image does not ship the CLI")
 	}
 }

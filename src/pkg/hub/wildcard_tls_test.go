@@ -43,7 +43,7 @@ func TestWildcardCoversHost(t *testing.T) {
 		// serves.
 		{"a name above the wildcard scope is not covered", "dibs.hivecommons.dev", false},
 
-		{"a different domain is not covered", "hosted-x.hive.kubestellar.io", false},
+		{"a different domain is not covered", "hosted-x.legacy.example.com", false},
 		{"a suffix that is not a label boundary is not covered", "evilhive.hivecommons.dev", false},
 		{"empty host", "", false},
 	}
@@ -112,14 +112,14 @@ func TestServesHostFromWildcardSkipsOpenShiftRoutes(t *testing.T) {
 
 // Coverage is decided per HOST, not per cluster: a host outside the wildcard's
 // single-label scope keeps its own certificate even on an opted-in cluster.
-// This is what keeps hive.kubestellar.io and dibs working while every spoke
+// This is what keeps hive.hivecommons.dev and dibs working while every spoke
 // stops minting.
 func TestServesHostFromWildcardIsPerHost(t *testing.T) {
 	c := wildcardCluster()
 	for _, host := range []string{
 		"hive.hivecommons.dev",     // the apex
 		"a.b.hive.hivecommons.dev", // deeper than one label
-		"hive.kubestellar.io",      // another domain entirely
+		"hive.hivecommons.dev",     // another domain entirely
 		"dibs.hivecommons.dev",     // above the wildcard scope (#5925)
 	} {
 		if c.servesHostFromWildcard(host) {
@@ -158,7 +158,7 @@ func renderManifestWildcard(t *testing.T, useWildcard bool) string {
 	return buf.String()
 }
 
-// ingressBlocks returns the four provisioned nginx Ingress documents by name.
+// ingressBlocks returns the provisioned nginx Ingress documents by name.
 func ingressBlocks(t *testing.T, manifest string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
@@ -166,7 +166,7 @@ func ingressBlocks(t *testing.T, manifest string) map[string]string {
 		if !strings.Contains(block, "kind: Ingress") {
 			continue
 		}
-		for _, name := range []string{"hive-api", "hive-contribute", "hive-terminal", "hive"} {
+		for _, name := range []string{"hive-api-xhr", "hive-api", "hive-widget", "hive-contribute", "hive-terminal", "hive"} {
 			if strings.Contains(block, "name: "+name+"\n") {
 				out[name] = block
 				break
@@ -176,7 +176,7 @@ func ingressBlocks(t *testing.T, manifest string) map[string]string {
 	return out
 }
 
-var provisionedIngresses = []string{"hive", "hive-api", "hive-contribute", "hive-terminal"}
+var provisionedIngresses = []string{"hive", "hive-api-xhr", "hive-api", "hive-widget", "hive-contribute", "hive-terminal"}
 
 // The default must be byte-for-byte the historical behaviour: a cluster that
 // has not opted in keeps every tls: block and every issuer annotation.

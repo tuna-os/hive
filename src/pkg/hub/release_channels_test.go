@@ -8,12 +8,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func testChannelLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func init() {
+	channelTargetRefreshDisabled = true
+	channelImageTargetRefreshDisabled = true
 }
 
 // stubChannelDigests points ghcrTagDigest at a fixed tag→digest table for the
@@ -29,17 +36,150 @@ func stubChannelDigests(t *testing.T, byTag map[string]string) {
 		}
 		return byTag[tag]
 	}
+	// The revision-label fallback is a separate registry read; default it to
+	// "no label" so digest-only tests stay hermetic and stay about digests.
+	// Tests of the fallback override it via stubChannelRevisions
+	// (channel_targeting_test.go).
+	resetChannelRevisionCache(t)
+	origRev := ghcrTagRevision
+	ghcrTagRevision = func(string, string, *slog.Logger) string { return "" }
+	origGen := ghcrTagGeneration
+	ghcrTagGeneration = func(string, string, *slog.Logger) int { return 0 }
+	origMsg := channelCommitMessage
+	channelCommitMessage = func(string, *slog.Logger) string { return "" }
+	// Distance resolution is a THIRD network read that resolveChannelTargets
+	// now performs. Default it to "unresolved" so every existing digest test
+	// stays hermetic and off api.github.com; distance tests opt in via
+	// stubChannelDistances.
+	resetChannelDistanceCache()
+	origDist := fetchCommitCompareCounts
+	fetchCommitCompareCounts = func(base, head string, _ *slog.Logger) (channelDistance, error) {
+		return channelDistance{}, fmt.Errorf("compare not stubbed in this test")
+	}
+	// Commit dates are a FOURTH read (channel_commit_date.go). Same default:
+	// unknown, so rows carry no timestamp unless a test opts in via
+	// stubChannelCommitDates.
+	resetChannelCommitDateCache()
+	origDate := fetchCommitDate
+	fetchCommitDate = func(string, *slog.Logger) (time.Time, error) {
+		return time.Time{}, fmt.Errorf("commit date not stubbed in this test")
+	}
 	t.Cleanup(func() {
+		waitChannelTargetRefreshes(t)
 		ghcrTagDigest = orig
+		ghcrTagRevision = origRev
+		ghcrTagGeneration = origGen
+		channelCommitMessage = origMsg
+		fetchCommitCompareCounts = origDist
+		fetchCommitDate = origDate
+		resetChannelDistanceCache()
+		resetChannelCommitDateCache()
 		resetChannelTargetCache()
 	})
+	t.Cleanup(func() { waitChannelTargetRefreshes(t) })
+}
+
+// stubChannelCommitDates points fetchCommitDate at a fixed SHA→date table for
+// one test, keyed by short SHA.
+func stubChannelCommitDates(t *testing.T, by map[string]time.Time) {
+	t.Helper()
+	resetChannelCommitDateCache()
+	orig := fetchCommitDate
+	fetchCommitDate = func(sha string, _ *slog.Logger) (time.Time, error) {
+		d, ok := by[shortSHA(sha)]
+		if !ok {
+			return time.Time{}, fmt.Errorf("no stubbed date for %s", sha)
+		}
+		return d, nil
+	}
+	t.Cleanup(func() {
+		waitChannelTargetRefreshes(t)
+		fetchCommitDate = orig
+		resetChannelCommitDateCache()
+	})
+	t.Cleanup(func() { waitChannelTargetRefreshes(t) })
+}
+
+func waitChannelTargetRefreshes(t *testing.T) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		waitForChannelTargetRefreshes()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(channelResolveTimeout + 2*time.Second):
+		t.Fatal("timed out waiting for in-flight channel target refresh(es)")
+	}
+}
+
+func resetChannelCommitDateCache() {
+	commitDateMu.Lock()
+	commitDateBySHA = map[string]time.Time{}
+	commitDateBackoffUntil = map[string]time.Time{}
+	commitDateGlobalBackoffUntil = time.Time{}
+	commitDateMu.Unlock()
+}
+
+// stubChannelDistances points fetchCommitCompareCounts at a fixed
+// base→head→distance table for one test. Keyed by the SHAs the channel rows
+// resolve to, so a test states "stable is N behind candidate" in the same
+// terms the dashboard renders.
+func stubChannelDistances(t *testing.T, by map[channelDistanceKey]channelDistance) {
+	t.Helper()
+	resetChannelDistanceCache()
+	orig := fetchCommitCompareCounts
+	fetchCommitCompareCounts = func(base, head string, _ *slog.Logger) (channelDistance, error) {
+		d, ok := by[channelDistanceKey{base: shortSHA(base), head: shortSHA(head)}]
+		if !ok {
+			return channelDistance{}, fmt.Errorf("no stubbed compare for %s...%s", base, head)
+		}
+		return d, nil
+	}
+	t.Cleanup(func() {
+		waitChannelTargetRefreshes(t)
+		fetchCommitCompareCounts = orig
+		resetChannelDistanceCache()
+	})
+	t.Cleanup(func() { waitChannelTargetRefreshes(t) })
+}
+
+func resetChannelDistanceCache() {
+	channelDistanceMu.Lock()
+	channelDistanceCache = map[channelDistanceKey]channelDistance{}
+	channelDistanceMu.Unlock()
 }
 
 func resetChannelTargetCache() {
+	waitForChannelTargetRefreshes()
 	channelTargetMu.Lock()
 	channelTargetCache = nil
 	channelTargetCachedAt = time.Time{}
+	channelTargetFailedAt = time.Time{}
+	channelTargetRefreshInFlight = false
 	channelTargetMu.Unlock()
+}
+
+// stubChannelTargetClock replaces the channel cache clock with one the test
+// moves by hand, so the TTL and the failure backoff can be crossed without
+// sleeping.
+func stubChannelTargetClock(t *testing.T) func(time.Duration) {
+	t.Helper()
+	var mu sync.Mutex
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	orig := channelTargetNow
+	channelTargetNow = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	t.Cleanup(func() { channelTargetNow = orig })
+	return func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
 }
 
 func targetFor(targets []ChannelTarget, channel string) ChannelTarget {
@@ -123,10 +263,57 @@ func TestResolveChannelTargetsUnmatchedDigestGetsNoBranch(t *testing.T) {
 
 	tgt := targetFor(got, ReleaseChannelStable)
 	if tgt.Branch != "" || tgt.SHA != "" {
-		t.Errorf("stable = branch %q sha %q, want both empty — an unmatched digest must not be attributed to a branch", tgt.Branch, tgt.SHA)
+		t.Errorf("stable = branch %q sha %q, want both empty — an unmatched digest with no revision label must not be attributed to anything", tgt.Branch, tgt.SHA)
 	}
 	if tgt.Digest != "sha256:cccc" {
 		t.Errorf("stable digest = %q, want sha256:cccc so the UI can still identify the build", tgt.Digest)
+	}
+}
+
+// TestResolveChannelTargetsUnmatchedDigestFallsBackToRevisionLabel is the
+// 2026-09-09 header: stable pinned to df9b867 (Sept 4) while v4-latest had
+// moved on, so no branch tip carried stable's digest and the header rendered
+// the digest prefix "ef5a603" — which looks like a commit, is not one, and
+// disagreed with every spoke on the channel reporting df9b867. The revision
+// label names the commit; the header must show it. Branch stays empty.
+func TestResolveChannelTargetsUnmatchedDigestFallsBackToRevisionLabel(t *testing.T) {
+	stubChannelDigests(t, map[string]string{
+		"v4-latest":             "sha256:aaaa",
+		ReleaseChannelStable:    "sha256:ef5a603a",
+		ReleaseChannelCandidate: "sha256:aaaa",
+		ReleaseChannelEdge:      "sha256:aaaa",
+	})
+	stubChannelRevisions(t, map[string]string{ReleaseChannelStable: "df9b867"})
+	channelCommitMessage = func(sha string, _ *slog.Logger) string {
+		if sha == "df9b867" {
+			return "fix(release): log which evidence the promotion gate actually saw (#6000)"
+		}
+		return ""
+	}
+
+	got := resolveChannelTargets(map[string]string{"v4": "6d3846d"}, testChannelLogger())
+
+	stable := targetFor(got, ReleaseChannelStable)
+	if stable.SHA != "df9b867" {
+		t.Errorf("stable sha = %q, want df9b867 from the image revision label", stable.SHA)
+	}
+	if !strings.HasPrefix(stable.Message, "fix(release)") {
+		t.Errorf("stable message = %q, want the commit's first line so the row reads like the branch rows", stable.Message)
+	}
+	// Cached: a second resolve must not re-fetch.
+	channelCommitMessage = func(string, *slog.Logger) string { t.Error("commit message re-fetched despite cache"); return "" }
+	if again := targetFor(resolveChannelTargets(map[string]string{"v4": "6d3846d"}, testChannelLogger()), ReleaseChannelStable); again.Message != stable.Message {
+		t.Errorf("second resolve message = %q, want cached %q", again.Message, stable.Message)
+	}
+	if stable.Branch != "" {
+		t.Errorf("stable branch = %q, want empty — a revision label names a commit, not a branch", stable.Branch)
+	}
+	if stable.Digest != "sha256:ef5a603a" {
+		t.Errorf("stable digest = %q, want preserved for the tooltip", stable.Digest)
+	}
+	// Channels that DO match a branch tip must be untouched by the fallback.
+	if cand := targetFor(got, ReleaseChannelCandidate); cand.Branch != "v4" || cand.SHA != "6d3846d" {
+		t.Errorf("candidate = branch %q sha %q, want v4/6d3846d from the digest match", cand.Branch, cand.SHA)
 	}
 }
 
@@ -291,6 +478,7 @@ func TestGhcrTagDigestWarnsOnNonOK(t *testing.T) {
 		var buf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
 		got := ghcrTagDigest(ghcrRepoSpoke, ReleaseChannelStable, logger)
+		waitChannelTargetRefreshes(t)
 		ghcrBase = oldBase
 		srv.Close()
 
@@ -321,7 +509,7 @@ func TestGhcrTagDigestSucceedsAndStaysQuiet(t *testing.T) {
 
 	oldBase := ghcrBase
 	ghcrBase = srv.URL
-	defer func() { ghcrBase = oldBase }()
+	defer func() { waitChannelTargetRefreshes(t); ghcrBase = oldBase }()
 
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
@@ -342,7 +530,8 @@ func TestGhcrTagDigestSucceedsAndStaysQuiet(t *testing.T) {
 func TestGetChannelTargetsEmptyResolveDoesNotPoisonCache(t *testing.T) {
 	resetChannelTargetCache()
 	orig := ghcrTagDigest
-	t.Cleanup(func() { ghcrTagDigest = orig; resetChannelTargetCache() })
+	t.Cleanup(func() { waitChannelTargetRefreshes(t); ghcrTagDigest = orig; resetChannelTargetCache() })
+	advance := stubChannelTargetClock(t)
 
 	// Cold cache, registry dark.
 	ghcrTagDigest = func(string, string, *slog.Logger) string { return "" }
@@ -351,8 +540,10 @@ func TestGetChannelTargetsEmptyResolveDoesNotPoisonCache(t *testing.T) {
 		t.Fatalf("expected an empty first resolve, got %+v", got)
 	}
 
-	// Registry recovers. No TTL manipulation: an empty result must not have
-	// been cached as if it were a good answer.
+	// Registry recovers. Only the short failure backoff passes, far less than
+	// channelDigestTTL: an empty result must not have been cached as if it
+	// were a good answer.
+	advance(channelResolveFailureBackoff + time.Second)
 	ghcrTagDigest = func(_, tag string, _ *slog.Logger) string {
 		if tag == "v4-latest" || tag == ReleaseChannelStable {
 			return "sha256:aaaa"
@@ -362,5 +553,163 @@ func TestGetChannelTargetsEmptyResolveDoesNotPoisonCache(t *testing.T) {
 	got := getChannelTargets(shas, testChannelLogger())
 	if targetFor(got, ReleaseChannelStable).Branch != "v4" {
 		t.Errorf("an empty resolve poisoned the cache: stable = %+v, want branch v4 once the registry recovered", targetFor(got, ReleaseChannelStable))
+	}
+}
+
+func TestGetChannelTargetsNonBlockingDoesNotWaitOnColdResolve(t *testing.T) {
+	resetChannelTargetCache()
+	orig := ghcrTagDigest
+	channelTargetMu.Lock()
+	origDisabled := channelTargetRefreshDisabled
+	channelTargetRefreshDisabled = false
+	channelTargetMu.Unlock()
+	block := make(chan struct{})
+	ghcrTagDigest = func(string, string, *slog.Logger) string {
+		<-block
+		return ""
+	}
+	t.Cleanup(func() {
+		close(block)
+		waitChannelTargetRefreshes(t)
+		ghcrTagDigest = orig
+		channelTargetMu.Lock()
+		channelTargetRefreshDisabled = origDisabled
+		channelTargetMu.Unlock()
+		resetChannelTargetCache()
+	})
+
+	done := make(chan []ChannelTarget, 1)
+	go func() {
+		done <- getChannelTargetsNonBlocking(map[string]string{"v5": "abc1234"}, testChannelLogger())
+	}()
+
+	select {
+	case got := <-done:
+		if targetFor(got, ReleaseChannelStable).Channel != ReleaseChannelStable {
+			t.Fatalf("cold non-blocking resolve should return channel placeholders, got %+v", got)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("non-blocking channel target lookup waited on the registry refresh")
+	}
+}
+
+// TestGetChannelTargetsBacksOffAfterFailedResolve (#19725): with GHCR
+// unreachable, a failed resolve must not be retried by every caller. Within
+// channelResolveFailureBackoff callers get placeholder rows (or the previous
+// answer) with no registry call; once it passes, the next caller resolves
+// again.
+func TestGetChannelTargetsBacksOffAfterFailedResolve(t *testing.T) {
+	resetChannelTargetCache()
+	orig := ghcrTagDigest
+	t.Cleanup(func() { waitChannelTargetRefreshes(t); ghcrTagDigest = orig; resetChannelTargetCache() })
+	advance := stubChannelTargetClock(t)
+
+	var calls int32
+	ghcrTagDigest = func(string, string, *slog.Logger) string {
+		atomic.AddInt32(&calls, 1)
+		return ""
+	}
+	shas := map[string]string{"v5": "abc1234"}
+
+	getChannelTargets(shas, testChannelLogger())
+	first := atomic.LoadInt32(&calls)
+	if first == 0 {
+		t.Fatal("the first resolve made no registry call")
+	}
+
+	for i := 0; i < 5; i++ {
+		advance(5 * time.Second)
+		got := getChannelTargets(shas, testChannelLogger())
+		if len(got) != len(releaseChannels) || targetFor(got, ReleaseChannelStable).Channel != ReleaseChannelStable {
+			t.Fatalf("backoff must serve placeholder rows, got %+v", got)
+		}
+		_ = getChannelTargetsNonBlocking(shas, testChannelLogger())
+	}
+	if n := atomic.LoadInt32(&calls); n != first {
+		t.Fatalf("registry calls during the backoff = %d, want %d (no retry before %s)", n-first, 0, channelResolveFailureBackoff)
+	}
+
+	advance(channelResolveFailureBackoff)
+	getChannelTargets(shas, testChannelLogger())
+	if n := atomic.LoadInt32(&calls); n == first {
+		t.Fatal("no retry after the backoff window passed")
+	}
+}
+
+// TestGetChannelTargetsBackoffServesPreviousAnswer: during the backoff after
+// a failed refresh of an expired cache, callers keep getting the last good
+// answer rather than placeholders.
+func TestGetChannelTargetsBackoffServesPreviousAnswer(t *testing.T) {
+	stubChannelDigests(t, map[string]string{
+		"v4-latest":             "sha256:aaaa",
+		ReleaseChannelStable:    "sha256:aaaa",
+		ReleaseChannelCandidate: "sha256:aaaa",
+		ReleaseChannelEdge:      "sha256:aaaa",
+	})
+	advance := stubChannelTargetClock(t)
+	shas := map[string]string{"v4": "3d31590"}
+	if got := getChannelTargets(shas, testChannelLogger()); targetFor(got, ReleaseChannelStable).Branch != "v4" {
+		t.Fatalf("warm-up failed: %+v", got)
+	}
+
+	var calls int32
+	ghcrTagDigest = func(string, string, *slog.Logger) string {
+		atomic.AddInt32(&calls, 1)
+		return ""
+	}
+	advance(channelDigestTTL + time.Second)
+	getChannelTargets(shas, testChannelLogger())
+	failed := atomic.LoadInt32(&calls)
+
+	advance(10 * time.Second)
+	got := getChannelTargets(shas, testChannelLogger())
+	if targetFor(got, ReleaseChannelStable).Branch != "v4" {
+		t.Errorf("backoff dropped the previous answer: %+v", got)
+	}
+	if n := atomic.LoadInt32(&calls); n != failed {
+		t.Errorf("registry calls during the backoff = %d, want 0", n-failed)
+	}
+}
+
+// TestChannelTargetsReleaseTrackingDisabled (#19726): with
+// HIVE_HUB_RELEASE_TRACKING_DISABLED set the resolver never asks GHCR and the
+// dashboard gets the placeholder ("unknown") rows.
+func TestChannelTargetsReleaseTrackingDisabled(t *testing.T) {
+	resetChannelTargetCache()
+	orig := ghcrTagDigest
+	t.Cleanup(func() { waitChannelTargetRefreshes(t); ghcrTagDigest = orig; resetChannelTargetCache() })
+	channelTargetMu.Lock()
+	origDisabled := channelTargetRefreshDisabled
+	channelTargetRefreshDisabled = false
+	channelTargetMu.Unlock()
+	t.Cleanup(func() {
+		channelTargetMu.Lock()
+		channelTargetRefreshDisabled = origDisabled
+		channelTargetMu.Unlock()
+	})
+	t.Setenv(hubReleaseTrackingDisableEnv, "true")
+
+	var calls int32
+	ghcrTagDigest = func(string, string, *slog.Logger) string {
+		atomic.AddInt32(&calls, 1)
+		return "sha256:aaaa"
+	}
+	shas := map[string]string{"v5": "abc1234"}
+	for _, got := range [][]ChannelTarget{
+		getChannelTargets(shas, testChannelLogger()),
+		getChannelTargetsNonBlocking(shas, testChannelLogger()),
+	} {
+		if len(got) != len(releaseChannels) {
+			t.Fatalf("got %d rows, want %d placeholders", len(got), len(releaseChannels))
+		}
+		for _, row := range got {
+			if row.Digest != "" || row.Branch != "" || row.SHA != "" {
+				t.Errorf("row %+v is not a placeholder", row)
+			}
+		}
+	}
+	waitChannelTargetRefreshes(t)
+	if n := atomic.LoadInt32(&calls); n != 0 {
+		t.Fatalf("registry calls with release tracking disabled = %d, want 0", n)
 	}
 }

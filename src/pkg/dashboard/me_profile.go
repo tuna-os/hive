@@ -1,20 +1,5 @@
 package dashboard
 
-// Central per-user "Me" profile.
-//
-// This endpoint lives on the HUB and returns a single contributor's CENTRAL,
-// cross-hive profile. The stats are aggregated from central hub data — the
-// contributor profile store (listContributorProfiles / loadContributorProfile),
-// the ranked leaderboard (LeaderboardForHub, the SAME ordering the public
-// leaderboard uses), and the federation registry (loadFederationRegistry) — so
-// the "Me" card the Leaderboard tab renders never computes anything per-spoke.
-//
-// It is deliberately READ-ONLY and exposed under the /api/leaderboard/* prefix,
-// which isPublicPath already treats as public (server.go). It returns only data
-// that is ALREADY visible on the public leaderboard (identity, trust tier,
-// task counts, rank) plus the user's hive relationships derived from the public
-// federation registry — no tokens, no rate limits, nothing private.
-
 import (
 	"net/http"
 	"strconv"
@@ -68,12 +53,17 @@ type ContributorProfileResponse struct {
 	AvatarURL      string `json:"avatar_url,omitempty"`
 
 	// ── Level (the trust tier IS the level) ──
-	TrustTier string `json:"trust_tier,omitempty"`
+	TrustTier          string `json:"trust_tier,omitempty"`
+	EligibleForTrusted bool   `json:"eligible_for_trusted,omitempty"`
 
 	// ── Stats (aggregated central counts) ──
 	TasksCompleted int `json:"tasks_completed"`
 	TasksWithPR    int `json:"tasks_with_pr"`
 	TasksFailed    int `json:"tasks_failed"`
+	// StagesCompleted is the run stage completions credited to this
+	// contributor on this spoke's timeline (#8349). Present whenever the
+	// profile is found; a consumer without it renders unknown.
+	StagesCompleted *int `json:"stages_completed,omitempty"`
 
 	// ── Rank (position within the SAME ordering as the public leaderboard) ──
 	Rank  int `json:"rank,omitempty"`
@@ -83,7 +73,9 @@ type ContributorProfileResponse struct {
 	Milestones []ContributorMilestone `json:"milestones"`
 	// NextMilestone is the nearest not-yet-attained milestone, for the
 	// "almost there / X to go" progression cue. Nil when everything is attained.
-	NextMilestone *ContributorMilestone `json:"next_milestone,omitempty"`
+	NextMilestone *ContributorMilestone         `json:"next_milestone,omitempty"`
+	Achievements2 []ContributorAchievement      `json:"achievements_2,omitempty"`
+	Achievement2  ContributorAchievementSummary `json:"achievement_2"`
 
 	// ── My hives (contributes-to + owns), from the central registry ──
 	Hives []ContributorHiveRel `json:"hives"`
@@ -93,6 +85,11 @@ type ContributorProfileResponse struct {
 
 	// RegisteredAt is when the contributor first registered (public).
 	RegisteredAt string `json:"registered_at,omitempty"`
+
+	// FixQueue is the contributor's stage-072 red-PR fix budget as the hub
+	// sees it (hivecommons/hive#12436): queued/in-flight counts plus the
+	// queued PRs in dispatch order. Nil when there is nothing to fix.
+	FixQueue *ContributorFixQueue `json:"fix_queue,omitempty"`
 
 	// FoundingPosition is the contributor's REAL 1-based registration order on
 	// this hive, included only when within the founding cohort (first twenty).
@@ -111,11 +108,13 @@ type ContributorProfileResponse struct {
 	// is pure attribution (never affects tier). Sessions + CurrentTask reflect
 	// the live hub connection state — CurrentTask carries only the safe summary
 	// (title + number), never tokens or repo internals.
-	CLIBackend  string              `json:"cli_backend,omitempty"`
-	Model       string              `json:"model,omitempty"`
-	InvitedBy   string              `json:"invited_by,omitempty"`
-	Sessions    int                 `json:"sessions,omitempty"`
-	CurrentTask *DossierTaskSummary `json:"current_task,omitempty"`
+	CLIBackend      string              `json:"cli_backend,omitempty"`
+	Model           string              `json:"model,omitempty"`
+	KnowledgeLoaded *bool               `json:"knowledge_loaded,omitempty"`
+	KnowledgeError  string              `json:"knowledge_error,omitempty"`
+	InvitedBy       string              `json:"invited_by,omitempty"`
+	Sessions        int                 `json:"sessions,omitempty"`
+	CurrentTask     *DossierTaskSummary `json:"current_task,omitempty"`
 	// LastCompletedTask is the safe summary of the most recent completion the
 	// hub recorded for this contributor — the honest seed for the Field Log
 	// zone (no synthetic activity is ever fabricated client-side).
@@ -342,16 +341,26 @@ func (s *Server) BuildContributorProfile(username string) ContributorProfileResp
 	}
 
 	resp.Found = true
+	resp.FixQueue = s.contributorFixQueue(username)
 	resp.AvatarURL = avatarForUsername(p)
 	resp.TrustTier = p.TrustTier
+	resp.EligibleForTrusted = contributorEligibleForTrusted(p)
 	resp.TasksCompleted = p.TasksCompleted
 	resp.TasksWithPR = p.TasksWithPR
 	resp.TasksFailed = p.TasksFailed
 	resp.RegisteredAt = p.RegisteredAt
+	stageCounts := s.stageCompletionsByIdentity()
+	stages := stageCounts[p.GitHubUsername]
+	if p.ContributorID != "" && p.ContributorID != p.GitHubUsername {
+		stages += stageCounts[p.ContributorID]
+	}
+	resp.StagesCompleted = &stages
 
 	// Loadout + sponsorship (already-stored public-safe profile data).
 	resp.CLIBackend = p.CLIBackend
 	resp.Model = p.Model
+	resp.KnowledgeLoaded = p.KnowledgeLoaded
+	resp.KnowledgeError = p.KnowledgeError
 	resp.InvitedBy = p.InvitedBy
 
 	// Dossier self-service fields (all optional; stored sanitised).
@@ -413,8 +422,13 @@ func (s *Server) BuildContributorProfile(username string) ContributorProfileResp
 	resp.Total = contribRank
 
 	resp.Milestones, resp.NextMilestone = buildMilestones(p)
-	resp.Hives = buildContributorHives(username, s.localHiveIdentity())
+	localHiveID := s.localHiveIdentity()
+	resp.Hives = buildContributorHives(username, localHiveID)
 	resp.Collaborators = sortedCollaborators(p)
+	achievementInputs := s.achievement2BaseInputs()
+	achievementInputs.Hives = resp.Hives
+	achievementInputs.LocalHiveID = localHiveID
+	resp.Achievements2, resp.Achievement2 = buildAchievements2WithInputs(p, achievementInputs)
 
 	// Founding mark: the contributor's real registration order, shown only for
 	// the founding cohort. Derived from stored timestamps — if the order cannot
@@ -477,12 +491,12 @@ func registrationPosition(username string) int {
 }
 
 // avatarForUsername prefers the profile's stored avatar, else the canonical
-// github.com avatar (matching buildLeaderboard).
+// avatar CDN URL (matching buildLeaderboard; see githubAvatarURL).
 func avatarForUsername(p *ContributorProfile) string {
 	if p.AvatarURL != "" {
 		return p.AvatarURL
 	}
-	return "https://github.com/" + p.GitHubUsername + ".png"
+	return githubAvatarURL(p.GitHubUsername)
 }
 
 // handleContributorProfile serves GET /api/leaderboard/contributor/{username}.

@@ -14,19 +14,6 @@ import (
 	"github.com/hivecommons/hive/pkg/reach"
 )
 
-// ============================================================================
-// /api/reach — read-only PR reach telemetry (#3994, phase 2b of #3973)
-// ============================================================================
-//
-// Joins merged PRs (changed files → components, D3) against the per-hive
-// component_reach reports phase 2a (#3993) persists from the heartbeat, via
-// the ancestry rule: a hive counts only when the commit it reports RUNNING
-// contains the PR's merge commit (the #3816 anchoring rule — merged is not
-// deployed). Co-deployed PRs share one window and are labeled shared (D4).
-//
-// Read-only by construction: no GitHub writes, no state mutation beyond the
-// caches the underlying clients already keep.
-
 // reachRepoOwner / reachRepoName pin the repo the reach join is defined
 // over — the same repo commit_order.go compares against.
 const (
@@ -235,6 +222,10 @@ func (r registryReachReporter) LatestReach() map[string][]reach.ComponentReach {
 
 // reachResponse is the /api/reach payload.
 type reachResponse struct {
+	// Enabled is false when the hub has no GitHub PR source (no
+	// HIVE_GITHUB_TOKEN). A disabled feature is an expected state, not a
+	// failure, so it answers 200 with empty lists rather than 503 (#20462).
+	Enabled     bool      `json:"enabled"`
 	GeneratedAt time.Time `json:"generated_at"`
 	// HivesReporting counts hives with a persisted component_reach report —
 	// zero until phase 2a (#3993) merges and is wired.
@@ -259,8 +250,17 @@ func writeReachError(w http.ResponseWriter, status int, msg string) {
 func (s *HubServer) handleReach(w http.ResponseWriter, r *http.Request) {
 	src := s.reachPRSource
 	if src == nil {
-		writeReachError(w, http.StatusServiceUnavailable,
-			"reach: no GitHub PR source configured (hub is running without GitHub credentials)")
+		// Feature off (hub running without GitHub credentials): answer 200
+		// with enabled=false and empty lists so the dashboard renders
+		// nothing and the console stays free of expected errors (#20462).
+		// Real failures below still answer 4xx/5xx.
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(reachResponse{
+			Enabled:         false,
+			GeneratedAt:     time.Now().UTC(),
+			DeployedCommits: []string{},
+			Reports:         []reach.PRReachReport{},
+		})
 		return
 	}
 	reporter := s.reachReporter
@@ -329,6 +329,7 @@ func (s *HubServer) handleReach(w http.ResponseWriter, r *http.Request) {
 	}
 	analyzer := &reach.Analyzer{Ancestry: s.reachAncestry, Reporter: reporter, History: history}
 	resp := reachResponse{
+		Enabled:         true,
 		GeneratedAt:     time.Now().UTC(),
 		HivesReporting:  len(reports),
 		DeployedCommits: deployed,

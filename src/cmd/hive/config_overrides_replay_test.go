@@ -7,7 +7,7 @@ import (
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/github"
-	"github.com/hivecommons/hive/pkg/hub"
+	spoke "github.com/hivecommons/hive/pkg/hub/spoke"
 	"github.com/hivecommons/hive/pkg/snapshot"
 )
 
@@ -27,25 +27,23 @@ func TestApplyConfigOverrides_ReplaysAllFields(t *testing.T) {
 		},
 	}
 	applyConfigOverrides(cfg, &snapshot.ConfigOverrides{
-		ProjectRepos:        []string{"org/repo-a", "org/repo-b"},
-		EvalIntervalS:       intPtr(120),
-		Thresholds:          map[string]int{"active": 7, "unknown-mode": 99},
-		SensingGHRate:       []string{"rate limit hit"},
-		SensingCLIExclude:   []string{"harmless"},
-		SensingTTL:          intPtr(300),
-		SensingPullback:     intPtr(45),
-		ExemptLabels:        []string{"urgent", "security"},
-		NtfyServer:          "https://ntfy.example",
-		NtfyTopic:           "hive-alerts",
-		DiscordWebhook:      "https://discord.example/webhook",
-		HealthcheckInterval: intPtr(240),
-		RestartCooldown:     intPtr(90),
-		ModelLock:           boolPtr(true),
-		LogMaxSizeMB:        intPtr(64),
-		LogMaxAgeDays:       intPtr(14),
-		LogMaxBackups:       intPtr(5),
-		LogCompress:         boolPtr(true),
-		LogLevel:            "debug",
+		ProjectRepos:      []string{"org/repo-a", "org/repo-b"},
+		EvalIntervalS:     intPtr(120),
+		Thresholds:        map[string]int{"active": 7, "unknown-mode": 99},
+		SensingGHRate:     []string{"rate limit hit"},
+		SensingCLIExclude: []string{"harmless"},
+		SensingTTL:        intPtr(300),
+		SensingPullback:   intPtr(45),
+		ExemptLabels:      []string{"urgent", "security"},
+		NtfyServer:        "https://ntfy.example",
+		NtfyTopic:         "hive-alerts",
+		DiscordWebhook:    "https://discord.example/webhook",
+		ModelLock:         boolPtr(true),
+		LogMaxSizeMB:      intPtr(64),
+		LogMaxAgeDays:     intPtr(14),
+		LogMaxBackups:     intPtr(5),
+		LogCompress:       boolPtr(true),
+		LogLevel:          "debug",
 	})
 
 	if got := cfg.Project.Repos; len(got) != 2 || got[0] != "org/repo-a" || got[1] != "org/repo-b" {
@@ -86,12 +84,6 @@ func TestApplyConfigOverrides_ReplaysAllFields(t *testing.T) {
 	}
 	if cfg.Notifications.Discord.Webhook != "https://discord.example/webhook" {
 		t.Errorf("Discord.Webhook = %q", cfg.Notifications.Discord.Webhook)
-	}
-	if cfg.Governor.Health.HealthcheckInterval != 240 {
-		t.Errorf("Health.HealthcheckInterval = %d, want 240", cfg.Governor.Health.HealthcheckInterval)
-	}
-	if cfg.Governor.Health.RestartCooldown != 90 {
-		t.Errorf("Health.RestartCooldown = %d, want 90", cfg.Governor.Health.RestartCooldown)
 	}
 	if !cfg.Governor.Health.ModelLock {
 		t.Error("Health.ModelLock not applied")
@@ -166,9 +158,9 @@ func TestProviderLimitHeartbeatFields_SingleRebuffPhrasing(t *testing.T) {
 	})
 	t.Cleanup(func() { dashboard.SetInferenceBudgetProvider(nil) })
 
-	reason, rebuffs, hiveWide, names := providerLimitHeartbeatFields([]hub.AgentSummary{
+	reason, rebuffs, hiveWide, names := spoke.ProviderLimitHeartbeatFields([]spoke.AgentSummary{
 		{Name: "guide", State: "running", QuotaExhausted: true},
-	})
+	}, dashboard.InferenceBudgetExceeded)
 	if rebuffs != 1 {
 		t.Fatalf("rebuffs = %d, want 1", rebuffs)
 	}
@@ -187,7 +179,7 @@ func TestProviderLimitHeartbeatFields_MultiRebuffPhrasing(t *testing.T) {
 	})
 	t.Cleanup(func() { dashboard.SetInferenceBudgetProvider(nil) })
 
-	reason, rebuffs, hiveWide, names := providerLimitHeartbeatFields(nil)
+	reason, rebuffs, hiveWide, names := spoke.ProviderLimitHeartbeatFields(nil, dashboard.InferenceBudgetExceeded)
 	if rebuffs != 4 {
 		t.Fatalf("rebuffs = %d, want 4", rebuffs)
 	}

@@ -1,15 +1,24 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/hivecommons/hive/pkg/agentaudit"
+	"github.com/hivecommons/hive/pkg/celtrigger"
+	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/hooks"
+	"github.com/hivecommons/hive/pkg/timeline"
 )
 
 // contribute_lease_test.go covers the kubestellar/hive#2568 completion: the hub-owned
@@ -22,17 +31,17 @@ import (
 
 func TestGenerationAccepted_FencesStaleWorker(t *testing.T) {
 	// Current owner's generation is 5.
-	if !generationAccepted(5, 5) {
+	if !generationAccepted(5, 5, true) {
 		t.Fatalf("the current generation must be accepted")
 	}
 	// A stale worker still echoing 3 (its task was revoked and reassigned, bumping
 	// the connection past it) must be rejected — this is the fence.
-	if generationAccepted(3, 5) {
+	if generationAccepted(3, 5, true) {
 		t.Fatalf("a stale generation must be rejected (the Gate)")
 	}
 	// An unversioned relay that never learned a generation echoes 0 and is accepted,
 	// falling back to the pre-existing TaskID identity match (backward compatibility).
-	if !generationAccepted(0, 5) {
+	if !generationAccepted(0, 5, false) {
 		t.Fatalf("an unversioned relay (gen 0) must be accepted for backward compatibility")
 	}
 }
@@ -92,12 +101,12 @@ func TestLeaseExpiry_ClearsPendingCredential(t *testing.T) {
 
 	now := time.Now()
 	wedged := &ContributorConnection{
-		profile:            &ContributorProfile{GitHubUsername: "cred-leak", ContributorID: "c-cred", TrustTier: "contributor"},
-		currentTask:        &WSTaskAssign{TaskID: "t-cred", Repo: "myorg/repo1", Number: 55},
-		currentTaskGen:     9,
-		lastLeaseRenew:     now.Add(-(wsTaskTimeout + time.Minute)),
-		lastPong:           now,
-		pendingToken:       "ghp_LEAKED_TOKEN_12345",
+		profile:             &ContributorProfile{GitHubUsername: "cred-leak", ContributorID: "c-cred", TrustTier: "contributor"},
+		currentTask:         &WSTaskAssign{TaskID: "t-cred", Repo: "myorg/repo1", Number: 55},
+		currentTaskGen:      9,
+		lastLeaseRenew:      now.Add(-(wsTaskTimeout + time.Minute)),
+		lastPong:            now,
+		pendingToken:        "ghp_LEAKED_TOKEN_12345",
 		credentialDelivered: false,
 	}
 	hub.mu.Lock()
@@ -129,12 +138,12 @@ func TestLeaseExpiry_ClearsDeliveredCredentialFlag(t *testing.T) {
 
 	now := time.Now()
 	wedged := &ContributorConnection{
-		profile:            &ContributorProfile{GitHubUsername: "delivered", ContributorID: "c-del", TrustTier: "contributor"},
-		currentTask:        &WSTaskAssign{TaskID: "t-del", Repo: "myorg/repo1", Number: 56},
-		currentTaskGen:     4,
-		lastLeaseRenew:     now.Add(-(wsTaskTimeout + 2*time.Minute)),
-		lastPong:           now,
-		pendingToken:       "",
+		profile:             &ContributorProfile{GitHubUsername: "delivered", ContributorID: "c-del", TrustTier: "contributor"},
+		currentTask:         &WSTaskAssign{TaskID: "t-del", Repo: "myorg/repo1", Number: 56},
+		currentTaskGen:      4,
+		lastLeaseRenew:      now.Add(-(wsTaskTimeout + 2*time.Minute)),
+		lastPong:            now,
+		pendingToken:        "",
 		credentialDelivered: true,
 	}
 	hub.mu.Lock()
@@ -194,12 +203,175 @@ func TestLeaseExpiry_IdleConnectionIgnored(t *testing.T) {
 		profile:  &ContributorProfile{GitHubUsername: "idle", ContributorID: "c-idle", TrustTier: "contributor"},
 		lastPong: time.Now(),
 	}
+
 	hub.mu.Lock()
 	hub.connections["conn-idle"] = idle
 	hub.mu.Unlock()
 	if got := hub.reclaimExpiredLeases(time.Now()); got != 0 {
 		t.Fatalf("an idle connection must not be reclaimed, got %d", got)
 	}
+}
+
+func TestLeaseStageAdvance_RetryAndOrdering(t *testing.T) {
+	hub, _ := covK2Hub(t)
+	now := time.Now()
+	if err := hub.recordLeaseForKeyStage("c-stage", "task-stage", "myorg/repo1", 8297,
+		"myorg/repo1#8297", "contributor", StageSpec, 11, now); err != nil {
+		t.Fatalf("record staged lease: %v", err)
+	}
+
+	advanced, err := hub.advanceLeaseStage("c-stage", "task-stage", StagePlan, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("advance spec -> plan: %v", err)
+	}
+	if advanced.stage != StagePlan || advanced.gen != 12 {
+		t.Fatalf("advance returned stage/gen = %q/%d, want plan and gen 12", advanced.stage, advanced.gen)
+	}
+	if stale := hub.lookupLease("c-stage", "task-stage", "myorg/repo1", 8297, 11, now); stale != nil {
+		t.Fatalf("old generation still re-adopts after stage advance: %+v", stale)
+	}
+	if cur := hub.lookupLease("c-stage", "task-stage", "myorg/repo1", 8297, advanced.gen, now); cur == nil || cur.stage != StagePlan {
+		t.Fatalf("new generation did not re-adopt staged lease: %+v", cur)
+	}
+	entries := srvAuditEntries(t, hub)
+	if len(entries) == 0 || entries[0].Action != agentaudit.AuditLeaseStageAdvanced ||
+		!strings.Contains(entries[0].Detail, "run=myorg/repo1#8297") ||
+		!strings.Contains(entries[0].Detail, "lease_key=myorg/repo1#8297") ||
+		!strings.Contains(entries[0].Detail, "stage_from=spec") ||
+		!strings.Contains(entries[0].Detail, "stage_to=plan") ||
+		!strings.Contains(entries[0].Detail, "gen=") {
+		t.Fatalf("stage advance audit entry missing or malformed: %+v", entries)
+	}
+
+	if _, err := hub.advanceLeaseStage("c-stage", "task-stage", StageSpec, now.Add(2*time.Minute)); err == nil {
+		t.Fatal("plan -> spec rollback accepted; only the owner reset path may roll back")
+	}
+	implemented, err := hub.advanceLeaseStage("c-stage", "task-stage", StageImplement, now.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("plan -> implement should be the next advance: %v", err)
+	}
+	if implemented.gen != 13 {
+		t.Fatalf("plan -> implement gen = %d, want 13", implemented.gen)
+	}
+
+	hub2, _ := covK2Hub(t)
+	if err := hub2.recordLeaseForKeyStage("c-skip", "task-skip", "myorg/repo1", 8297,
+		"myorg/repo1#8297", "contributor", StageSpec, 20, now); err != nil {
+		t.Fatalf("record skip lease: %v", err)
+	}
+	if _, err := hub2.advanceLeaseStage("c-skip", "task-skip", StageImplement, now.Add(time.Minute)); err == nil {
+		t.Fatal("spec -> implement skip accepted")
+	}
+
+	if _, err := hub.retryLeaseStage("c-stage", "task-stage", implemented.gen-1, now.Add(4*time.Minute)); !errors.Is(err, errLeaseStageInvalid) {
+		t.Fatalf("retry of a generation the lease has moved past = %v, want errLeaseStageInvalid", err)
+	}
+	retry, err := hub.retryLeaseStage("c-stage", "task-stage", implemented.gen, now.Add(4*time.Minute))
+	if err != nil {
+		t.Fatalf("retry current stage: %v", err)
+	}
+	if retry.stage != StageImplement {
+		t.Fatalf("retry changed stage to %q, want %q", retry.stage, StageImplement)
+	}
+	if retry.gen != 14 {
+		t.Fatalf("retry gen = %d, want 14", retry.gen)
+	}
+	if _, err := hub.retryLeaseStage("c-stage", "task-stage", implemented.gen, now.Add(5*time.Minute)); !errors.Is(err, errLeaseStageInvalid) {
+		t.Fatalf("second retry of the same generation = %v, want errLeaseStageInvalid", err)
+	}
+}
+
+func TestLeaseStageAdvanceKeepsTaskGenerationCounterAhead(t *testing.T) {
+	hub, _ := covK2Hub(t)
+	now := time.Now()
+	if err := hub.recordLeaseForKeyStage("c-stage", "task-stage", "myorg/repo1", 8297,
+		"myorg/repo1#8297", "contributor", StageSpec, 11, now); err != nil {
+		t.Fatalf("record staged lease: %v", err)
+	}
+	advanced, err := hub.advanceLeaseStage("c-stage", "task-stage", StagePlan, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("advance stage: %v", err)
+	}
+	if advanced.gen != 12 {
+		t.Fatalf("stage gen = %d, want 12", advanced.gen)
+	}
+	if next := hub.nextTaskGen(); next <= advanced.gen {
+		t.Fatalf("next task gen = %d, want greater than stage gen %d", next, advanced.gen)
+	}
+}
+
+func TestLeaseStageAuditUsesCanonicalRunKeyForRunStageLease(t *testing.T) {
+	hub, _ := covK2Hub(t)
+	now := time.Now()
+	const leaseKey = "repo1!repo1#8539:spec"
+	if err := hub.recordLeaseForKeyStage("hive-triage", "task-8539", "repo1", 8539,
+		leaseKey, "triage", StageSpec, 1, now); err != nil {
+		t.Fatalf("record staged lease: %v", err)
+	}
+
+	if _, err := hub.advanceLeaseStage("hive-triage", "task-8539", StagePlan, now.Add(time.Minute)); err != nil {
+		t.Fatalf("advance spec -> plan: %v", err)
+	}
+
+	entries := srvAuditEntries(t, hub)
+	if len(entries) == 0 || entries[0].Action != agentaudit.AuditLeaseStageAdvanced ||
+		!strings.Contains(entries[0].Detail, "run=myorg/repo1#8539") ||
+		!strings.Contains(entries[0].Detail, "lease_key="+leaseKey) {
+		t.Fatalf("stage advance audit entry missing canonical run key: %+v", entries)
+	}
+}
+
+func TestLeaseStageAdvanceEmitsHookCELAndTimeline(t *testing.T) {
+	hub, srv := covK2Hub(t)
+	now := time.Now()
+	capture := &hookCapture{}
+	var celEvents []celtrigger.NormalizedEvent
+	var celReasons []string
+	srv.deps.HookFire = capture.fire
+	srv.deps.CELTrigger = func(_ context.Context, ev celtrigger.NormalizedEvent, reason string) {
+		celEvents = append(celEvents, ev)
+		celReasons = append(celReasons, reason)
+	}
+	if err := hub.recordLeaseForKeyStage("c-stage", "task-stage", "myorg/repo1", 8298,
+		"myorg/repo1#8298", "contributor", StageSpec, 11, now); err != nil {
+		t.Fatalf("record staged lease: %v", err)
+	}
+	advanced, err := hub.advanceLeaseStage("c-stage", "task-stage", StagePlan, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("advance spec -> plan: %v", err)
+	}
+	payloads := capture.all()
+	if len(payloads) != 1 {
+		t.Fatalf("hook payloads = %d, want 1", len(payloads))
+	}
+	p := payloads[0]
+	if p.Transition != hooks.TransitionStageCompleted || p.Run != "task-stage" ||
+		p.StageFrom != StageSpec || p.StageTo != StagePlan || p.Gen != advanced.gen || p.Repo != "myorg/repo1" {
+		t.Fatalf("unexpected hook payload: %+v", p)
+	}
+	if len(celEvents) != 1 || len(celReasons) != 1 {
+		t.Fatalf("cel events/reasons = %d/%d, want 1/1", len(celEvents), len(celReasons))
+	}
+	if celEvents[0].Kind != celtrigger.KindStageCompleted || celEvents[0].StageTo != StagePlan ||
+		celEvents[0].Run != "task-stage" || celEvents[0].Gen != int64(advanced.gen) {
+		t.Fatalf("unexpected CEL event: %+v", celEvents[0])
+	}
+	j, ok := srv.LifecycleTimeline().Journey("myorg/repo1#8298")
+	if !ok {
+		t.Fatal("stage transition not recorded on lifecycle timeline")
+	}
+	stage := j.Stages[timeline.KindStageCompleted]
+	if stage == nil || stage.Attrs["stage_from"] != StageSpec || stage.Attrs["stage_to"] != StagePlan {
+		t.Fatalf("timeline stage missing attrs: %+v", stage)
+	}
+}
+
+func srvAuditEntries(t *testing.T, hub *ContributeWSHub) []AuditEntry {
+	t.Helper()
+	if hub.server == nil || hub.server.audit == nil {
+		t.Fatal("test hub has no audit log")
+	}
+	return hub.server.audit.Recent(0)
 }
 
 // --- operator requeue: reason + generation bump ------------------------------
@@ -474,5 +646,357 @@ func TestAtMostOneAuthoritativeLease(t *testing.T) {
 	msg := hub.selectTask(second)
 	if msg != nil && msg.Type == "task_assign" {
 		t.Fatalf("two authoritative leases on the same issue: %s#%d handed out twice", msg.Repo, msg.Number)
+	}
+}
+
+// --- #8287: revocation is never blocked by disk state ------------------------
+
+// TestLeaseRevoke_SucceedsWhenRegistryUnwritable pins the asymmetry #8287
+// draws: a GRANT that cannot be persisted is refused, but a REVOKE that cannot
+// be persisted still stands, because leaving a stale grant live is the worse
+// outcome. With the lease directory read-only, revokeLease removes the
+// in-memory lease and the lease-TTL backstop still releases a wedged task —
+// the in-memory delete is what fences the released task right now, and the
+// next successful save carries it to disk.
+func TestLeaseRevoke_SucceedsWhenRegistryUnwritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory modes do not stop root; cannot inject a write failure")
+	}
+	hub, _ := covK2Hub(t)
+	dir := filepath.Join(t.TempDir(), "ws-state")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("building leases directory: %v", err)
+	}
+	hub.persistTaskLedgers = true
+	hub.taskLeasesFile = filepath.Join(dir, "task-leases.json")
+
+	now := time.Now()
+	if err := hub.recordLease("c-direct", "t-direct", "myorg/repo1", 41, "contributor", 6, now); err != nil {
+		t.Fatalf("recording lease on a writable registry: %v", err)
+	}
+	if err := hub.recordLease("c-wedged", "t-wedged", "myorg/repo1", 42, "contributor", 7, now); err != nil {
+		t.Fatalf("recording lease on a writable registry: %v", err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("making leases directory read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	// Direct revoke: the lease is gone in memory even though the save failed.
+	hub.revokeLease("c-direct", "t-direct")
+	if hub.lookupLease("c-direct", "t-direct", "myorg/repo1", 41, 6, now) != nil {
+		t.Fatal("#8287: revokeLease left the lease live because the registry could not be written")
+	}
+
+	// Lease-TTL backstop: the wedged task is still auto-released and its lease
+	// revoked; the unwritable registry blocks neither.
+	wedged := &ContributorConnection{
+		profile:        &ContributorProfile{GitHubUsername: "wedged", ContributorID: "c-wedged", TrustTier: "contributor"},
+		currentTask:    &WSTaskAssign{TaskID: "t-wedged", Repo: "myorg/repo1", Number: 42},
+		currentTaskGen: 7,
+		lastLeaseRenew: now.Add(-(wsTaskTimeout + time.Minute)),
+		lastPong:       now,
+	}
+	hub.mu.Lock()
+	hub.connections["conn-wedged"] = wedged
+	hub.mu.Unlock()
+
+	if released := hub.reclaimExpiredLeases(now); released != 1 {
+		t.Fatalf("#8287: expected the wedged task to be reclaimed despite the unwritable registry, got %d", released)
+	}
+	wedged.mu.Lock()
+	still := wedged.currentTask
+	wedged.mu.Unlock()
+	if still != nil {
+		t.Fatalf("#8287: currentTask not cleared on lease expiry: %+v", still)
+	}
+	if hub.lookupLease("c-wedged", "t-wedged", "myorg/repo1", 42, 7, now) != nil {
+		t.Fatal("#8287: the reclaimed task's lease is still re-adoptable")
+	}
+}
+
+// --- owner reset (#8350) ------------------------------------------------------
+
+// resetTestStartGen is the generation the reset tests record their lease under;
+// every successful reset must mint something strictly greater.
+const resetTestStartGen = uint64(11)
+
+// TestLeaseStageReset_Direction proves resetLeaseStage is the one backwards
+// move: any earlier stage is accepted and fences the old generation, while the
+// same stage (that is a retry), a later stage (that is an advance), and an
+// unknown stage are refused with errLeaseStageInvalid and leave the lease as
+// it was.
+func TestLeaseStageReset_Direction(t *testing.T) {
+	tests := []struct {
+		name    string
+		from    string
+		to      string
+		wantErr bool
+	}{
+		{"implement back to plan", StageImplement, StagePlan, false},
+		{"implement back to spec", StageImplement, StageSpec, false},
+		{"plan back to spec", StagePlan, StageSpec, false},
+		{"same stage refused", StagePlan, StagePlan, true},
+		{"forward plan to implement refused", StagePlan, StageImplement, true},
+		{"forward spec to plan refused", StageSpec, StagePlan, true},
+		{"unknown stage refused", StageImplement, "deploy", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			hub, _ := covK2Hub(t)
+			now := time.Now()
+			if err := hub.recordLeaseForKeyStage("c-reset", "task-reset", "myorg/repo1", 8350,
+				"myorg/repo1#8350", "contributor", tc.from, resetTestStartGen, now); err != nil {
+				t.Fatalf("record staged lease: %v", err)
+			}
+
+			got, err := hub.resetLeaseStage("c-reset", "task-reset", tc.to, "plan rejected", now.Add(time.Minute))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("reset %s -> %s accepted, want refusal", tc.from, tc.to)
+				}
+				if !errors.Is(err, errLeaseStageInvalid) {
+					t.Fatalf("reset %s -> %s error = %v, want errLeaseStageInvalid", tc.from, tc.to, err)
+				}
+				cur := hub.lookupLease("c-reset", "task-reset", "myorg/repo1", 8350, resetTestStartGen, now)
+				if cur == nil || cur.stage != tc.from {
+					t.Fatalf("refused reset changed the lease: %+v", cur)
+				}
+				if entries := srvAuditEntries(t, hub); len(entries) != 0 {
+					t.Fatalf("refused reset wrote audit entries: %+v", entries)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("reset %s -> %s: %v", tc.from, tc.to, err)
+			}
+			if got.stage != tc.to || got.gen <= resetTestStartGen {
+				t.Fatalf("reset returned stage/gen = %q/%d, want %q and > %d", got.stage, got.gen, tc.to, resetTestStartGen)
+			}
+			if stale := hub.lookupLease("c-reset", "task-reset", "myorg/repo1", 8350, resetTestStartGen, now); stale != nil {
+				t.Fatalf("old generation still re-adopts after reset: %+v", stale)
+			}
+			cur := hub.lookupLease("c-reset", "task-reset", "myorg/repo1", 8350, got.gen, now)
+			if cur == nil || cur.stage != tc.to {
+				t.Fatalf("new generation did not re-adopt the reset lease: %+v", cur)
+			}
+			entries := srvAuditEntries(t, hub)
+			if len(entries) == 0 || entries[0].Action != agentaudit.AuditLeaseStageReset ||
+				!strings.Contains(entries[0].Detail, "stage_from="+tc.from) ||
+				!strings.Contains(entries[0].Detail, "stage_to="+tc.to) ||
+				!strings.Contains(entries[0].Detail, "reason=plan rejected") ||
+				!strings.Contains(entries[0].Detail, "gen=") {
+				t.Fatalf("stage reset audit entry missing or malformed: %+v", entries)
+			}
+		})
+	}
+}
+
+// TestLeaseStageReset_RequiresReasonAndLiveLease covers the refusals that are
+// not about direction: a blank reason, a lease that does not exist, and a lease
+// whose window has already lapsed.
+func TestLeaseStageReset_RequiresReasonAndLiveLease(t *testing.T) {
+	hub, _ := covK2Hub(t)
+	now := time.Now()
+	if err := hub.recordLeaseForKeyStage("c-reset", "task-reset", "myorg/repo1", 8350,
+		"myorg/repo1#8350", "contributor", StageImplement, resetTestStartGen, now); err != nil {
+		t.Fatalf("record staged lease: %v", err)
+	}
+
+	if _, err := hub.resetLeaseStage("c-reset", "task-reset", StagePlan, "   ", now); !errors.Is(err, errLeaseResetReason) {
+		t.Fatalf("blank reason error = %v, want errLeaseResetReason", err)
+	}
+	if _, err := hub.resetLeaseStage("c-none", "task-none", StagePlan, "plan rejected", now); !errors.Is(err, errLeaseNotFound) {
+		t.Fatalf("missing lease error = %v, want errLeaseNotFound", err)
+	}
+	expiredAt := now.Add(leaseTTL + time.Minute)
+	if _, err := hub.resetLeaseStage("c-reset", "task-reset", StagePlan, "plan rejected", expiredAt); !errors.Is(err, errLeaseExpired) {
+		t.Fatalf("expired lease error = %v, want errLeaseExpired", err)
+	}
+	if cur := hub.lookupLease("c-reset", "task-reset", "myorg/repo1", 8350, resetTestStartGen, now); cur == nil || cur.stage != StageImplement {
+		t.Fatalf("refused resets changed the lease: %+v", cur)
+	}
+}
+
+// TestLeaseStageResetEmitsReasonOnHookCELAndTimeline proves a reset rides the
+// existing stage_completed transition and carries the owner's reason plus the
+// reset marker on the hook payload, the CEL description, and the timeline
+// event the runs API reads history from.
+func TestLeaseStageResetEmitsReasonOnHookCELAndTimeline(t *testing.T) {
+	hub, srv := covK2Hub(t)
+	now := time.Now()
+	capture := &hookCapture{}
+	var celEvents []celtrigger.NormalizedEvent
+	var celReasons []string
+	srv.deps.HookFire = capture.fire
+	srv.deps.CELTrigger = func(_ context.Context, ev celtrigger.NormalizedEvent, reason string) {
+		celEvents = append(celEvents, ev)
+		celReasons = append(celReasons, reason)
+	}
+	if err := hub.recordLeaseForKeyStage("c-reset", "task-reset", "myorg/repo1", 8350,
+		"myorg/repo1#8350", "contributor", StageImplement, resetTestStartGen, now); err != nil {
+		t.Fatalf("record staged lease: %v", err)
+	}
+	reset, err := hub.resetLeaseStage("c-reset", "task-reset", StagePlan, "plan rejected", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("reset implement -> plan: %v", err)
+	}
+	payloads := capture.all()
+	if len(payloads) != 1 {
+		t.Fatalf("hook payloads = %d, want 1", len(payloads))
+	}
+	p := payloads[0]
+	if p.Transition != hooks.TransitionStageCompleted || p.Run != "task-reset" ||
+		p.StageFrom != StageImplement || p.StageTo != StagePlan || p.Gen != reset.gen ||
+		p.Repo != "myorg/repo1" || p.Reason != "plan rejected" || p.Attrs["reset"] != "true" {
+		t.Fatalf("unexpected hook payload: %+v", p)
+	}
+	if len(celEvents) != 1 || len(celReasons) != 1 {
+		t.Fatalf("cel events/reasons = %d/%d, want 1/1", len(celEvents), len(celReasons))
+	}
+	if celEvents[0].Kind != celtrigger.KindStageCompleted || celEvents[0].StageFrom != StageImplement ||
+		celEvents[0].StageTo != StagePlan || celEvents[0].Gen != int64(reset.gen) {
+		t.Fatalf("unexpected CEL event: %+v", celEvents[0])
+	}
+	if !strings.Contains(celReasons[0], "stage_reset") || !strings.Contains(celReasons[0], "plan rejected") {
+		t.Fatalf("CEL description %q does not name the reset and its reason", celReasons[0])
+	}
+	j, ok := srv.LifecycleTimeline().Journey("myorg/repo1#8350")
+	if !ok {
+		t.Fatal("stage reset not recorded on lifecycle timeline")
+	}
+	stage := j.Stages[timeline.KindStageCompleted]
+	if stage == nil || stage.Attrs["stage_from"] != StageImplement || stage.Attrs["stage_to"] != StagePlan ||
+		stage.Attrs["reason"] != "plan rejected" || stage.Attrs["reset"] != "true" {
+		t.Fatalf("timeline stage missing reset attrs: %+v", stage)
+	}
+}
+
+// TestLeaseStageReset_PersistFailureSurfacesAndRollsBack proves a reset the
+// registry could not write is reported as an error and leaves the run exactly
+// where it was: the old generation still resumes at the old stage and nothing
+// is audited, so memory and disk never disagree about a run's stage.
+func TestLeaseStageReset_PersistFailureSurfacesAndRollsBack(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory modes do not stop root; cannot inject a write failure")
+	}
+	hub, _ := covK2Hub(t)
+	dir := filepath.Join(t.TempDir(), "ws-state")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("building leases directory: %v", err)
+	}
+	hub.persistTaskLedgers = true
+	hub.taskLeasesFile = filepath.Join(dir, "task-leases.json")
+
+	now := time.Now()
+	if err := hub.recordLeaseForKeyStage("c-reset", "task-reset", "myorg/repo1", 8350,
+		"myorg/repo1#8350", "contributor", StageImplement, resetTestStartGen, now); err != nil {
+		t.Fatalf("recording lease on a writable registry: %v", err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("making leases directory read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	if _, err := hub.resetLeaseStage("c-reset", "task-reset", StagePlan, "plan rejected", now.Add(time.Minute)); err == nil {
+		t.Fatal("reset reported success although the registry could not be written")
+	}
+	cur := hub.lookupLease("c-reset", "task-reset", "myorg/repo1", 8350, resetTestStartGen, now)
+	if cur == nil || cur.stage != StageImplement {
+		t.Fatalf("failed reset did not roll the lease back: %+v", cur)
+	}
+	for _, e := range srvAuditEntries(t, hub) {
+		if e.Action == agentaudit.AuditLeaseStageReset {
+			t.Fatalf("failed reset was audited as if it happened: %+v", e)
+		}
+	}
+}
+
+// A taker adopting a stage placeholder inherits the budget the stage already
+// spent (#9143): claiming an admission lease that was retried once must not
+// refund that generation.
+func TestRecordLeaseForKeyStage_AdoptingPlaceholderKeepsStageBudget(t *testing.T) {
+	hub, _ := covK2Hub(t)
+	now := time.Now()
+	const key = "myorg/repo1!myorg/repo1#9143:spec"
+	if err := hub.recordLeaseForKeyStage(runAdmissionIdentity, "admit", "myorg/repo1", 9143, key, "triage", StageSpec, 1, now); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := hub.retryLeaseStage(runAdmissionIdentity, "admit", 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.recordLeaseForKeyStage(config.DefaultSpektacularHubExecutorIdentity, "run-hub-9143", "myorg/repo1", 9143, key, "trusted", StageSpec, retried.gen, now); err != nil {
+		t.Fatal(err)
+	}
+	outcome, _, attempts, err := hub.settleStageGeneration(config.DefaultSpektacularHubExecutorIdentity, "run-hub-9143", retried.gen, config.DefaultMaxStageRetries, now)
+	if err != nil || outcome != stageSettleEscalated || attempts != 2 {
+		t.Fatalf("settle after adopting a retried placeholder = %v attempts %d err %v, want escalation on attempt 2", outcome, attempts, err)
+	}
+}
+
+// An escalation settled after a stall long enough to lapse the lease must
+// leave the parked run leased: an expired lease is skipped by the keepalive
+// and dropped by the prune, taking the run with it.
+func TestSettleStageGeneration_EscalationSurvivesStalledLease(t *testing.T) {
+	hub, _ := covK2Hub(t)
+	start := time.Now()
+	if err := hub.recordLeaseForKeyStage(config.DefaultSpektacularHubExecutorIdentity, "run-hub-1", "myorg/repo1", 1, "myorg/repo1!myorg/repo1#1:plan", "trusted", StagePlan, 7, start); err != nil {
+		t.Fatal(err)
+	}
+	stalled := start.Add(leaseTTL + time.Minute)
+	if outcome, _, _, err := hub.settleStageGeneration(config.DefaultSpektacularHubExecutorIdentity, "run-hub-1", 7, 1, stalled); err != nil || outcome != stageSettleEscalated {
+		t.Fatalf("settle = %v, %v", outcome, err)
+	}
+	hub.tickLeaseLifecycle(stalled)
+	if !hub.stageLeaseEscalated(config.DefaultSpektacularHubExecutorIdentity, "run-hub-1") {
+		t.Fatal("escalated lease was pruned by the cleanup tick after a stall")
+	}
+}
+
+func TestLeaseStageAdvanceClearsStaleResetAttrsOnTimeline(t *testing.T) {
+	hub, srv := covK2Hub(t)
+	now := time.Now()
+	if err := hub.recordLeaseForKeyStage("c-reset", "task-reset", "myorg/repo1", 8350,
+		"myorg/repo1#8350", "contributor", StageImplement, resetTestStartGen, now); err != nil {
+		t.Fatalf("record staged lease: %v", err)
+	}
+	reset, err := hub.resetLeaseStage("c-reset", "task-reset", StagePlan, "plan rejected", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("reset implement -> plan: %v", err)
+	}
+	hub.emitLeaseStageTransitionAt(StagePlan, StageImplement, "", false, reset, now.Add(2*time.Minute))
+	j, ok := srv.LifecycleTimeline().Journey("myorg/repo1#8350")
+	if !ok {
+		t.Fatal("journey not recorded")
+	}
+	stage := j.Stages[timeline.KindStageCompleted]
+	if stage == nil || stage.Attrs["stage_to"] != StageImplement || stage.Attrs["reason"] != "" || stage.Attrs["reset"] != "" {
+		t.Fatalf("advance inherited reset attrs: %+v", stage)
+	}
+}
+
+func TestLeaseStageRetryMarksTimelineEvent(t *testing.T) {
+	hub, srv := covK2Hub(t)
+	now := time.Now()
+	if err := hub.recordLeaseForKeyStage("c-retry", "task-retry", "myorg/repo1", 10106,
+		"myorg/repo1#10106", "contributor", StageSpec, resetTestStartGen, now); err != nil {
+		t.Fatalf("record staged lease: %v", err)
+	}
+	l, err := hub.retryLeaseStage("c-retry", "task-retry", resetTestStartGen, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	j, ok := srv.LifecycleTimeline().Journey("myorg/repo1#10106")
+	if !ok {
+		t.Fatal("journey not recorded")
+	}
+	if got := j.Stages[timeline.KindStageCompleted].Attrs["retry"]; got != "true" {
+		t.Fatalf("retry attr = %q, want true", got)
+	}
+	hub.emitLeaseStageTransitionAt(StageSpec, StagePlan, "", false, l, now.Add(2*time.Minute))
+	j, _ = srv.LifecycleTimeline().Journey("myorg/repo1#10106")
+	if got := j.Stages[timeline.KindStageCompleted].Attrs["retry"]; got != "" {
+		t.Fatalf("advance inherited retry attr %q", got)
 	}
 }

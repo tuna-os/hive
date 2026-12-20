@@ -46,9 +46,12 @@ func TestSelfUpgradeGatewayOwnerNoUserIdentityRelaysProof(t *testing.T) {
 	srv.deps = &Dependencies{
 		Config: &config.Config{
 			Project: config.ProjectConfig{Org: "testorg", Name: "test", PrimaryRepo: "testrepo"},
-			Agents:  map[string]config.AgentConfig{},
-			Hub:     config.HubConfig{URL: hub.URL},
-			HiveID:  "hosted-test-hive",
+			AgentRuntimeConfig: config.AgentRuntimeConfig{
+				Agents: map[string]config.AgentConfig{},
+			},
+			Hub:        config.HubConfig{URL: hub.URL},
+			HiveID:     "hosted-test-hive",
+			Deployment: config.DeploymentConfig{Runtime: "kubernetes"},
 		},
 		Logger: slog.Default(),
 	}
@@ -91,9 +94,12 @@ func TestSelfUpgradeWithoutProofOrHubCookieFailsHonestly(t *testing.T) {
 	srv.deps = &Dependencies{
 		Config: &config.Config{
 			Project: config.ProjectConfig{Org: "testorg", Name: "test", PrimaryRepo: "testrepo"},
-			Agents:  map[string]config.AgentConfig{},
-			Hub:     config.HubConfig{URL: hub.URL},
-			HiveID:  "hosted-test-hive",
+			AgentRuntimeConfig: config.AgentRuntimeConfig{
+				Agents: map[string]config.AgentConfig{},
+			},
+			Hub:        config.HubConfig{URL: hub.URL},
+			HiveID:     "hosted-test-hive",
+			Deployment: config.DeploymentConfig{Runtime: "kubernetes"},
 		},
 		Logger: slog.Default(),
 	}
@@ -136,9 +142,12 @@ func TestSelfUpgradeNoProofButHubCookieStillRelays(t *testing.T) {
 	srv.deps = &Dependencies{
 		Config: &config.Config{
 			Project: config.ProjectConfig{Org: "testorg", Name: "test", PrimaryRepo: "testrepo"},
-			Agents:  map[string]config.AgentConfig{},
-			Hub:     config.HubConfig{URL: hub.URL},
-			HiveID:  "hosted-test-hive",
+			AgentRuntimeConfig: config.AgentRuntimeConfig{
+				Agents: map[string]config.AgentConfig{},
+			},
+			Hub:        config.HubConfig{URL: hub.URL},
+			HiveID:     "hosted-test-hive",
+			Deployment: config.DeploymentConfig{Runtime: "kubernetes"},
 		},
 		Logger: slog.Default(),
 	}

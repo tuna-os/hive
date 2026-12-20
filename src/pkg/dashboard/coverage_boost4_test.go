@@ -10,40 +10,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/hive/pkg/agent"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/cruxtest"
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/governor"
 	"github.com/hivecommons/hive/pkg/knowledge"
 )
-
-// --- buildStructureKickMessage ---
-
-func TestBuildStructureKickMessage(t *testing.T) {
-	srv := newFullServer(t)
-	state := &knowledge.InceptionState{
-		IdeaText: "Build a task manager",
-		IdeaSlug: "task-manager",
-		Questions: []knowledge.Question{
-			{ID: "q1", Text: "What database?", Category: "storage"},
-			{ID: "q2", Text: "What framework?", Category: "language"},
-		},
-		Answers: map[string]string{
-			"q1": "PostgreSQL",
-			"q2": "React",
-		},
-	}
-	msg := srv.buildStructureKickMessage(state)
-	if !strings.Contains(msg, "Structure phase") {
-		t.Error("expected Structure phase mention")
-	}
-	if !strings.Contains(msg, "PostgreSQL") {
-		t.Error("expected answer in message")
-	}
-	if !strings.Contains(msg, "task-manager") {
-		t.Error("expected idea slug in message")
-	}
-}
 
 // --- buildAgentLeaderboardEntries ---
 
@@ -137,16 +110,6 @@ func TestHandleAPIDocs_Boost(t *testing.T) {
 	}
 }
 
-// --- clearInceptionBeads ---
-
-func TestClearInceptionBeads(t *testing.T) {
-	srv := newFullServer(t)
-	dir := t.TempDir()
-	store, _ := beads.NewStore(dir)
-	srv.clearInceptionBeads(store)
-	// No open beads, should be a no-op
-}
-
 // --- LeaderboardForHub ---
 
 func TestLeaderboardForHub(t *testing.T) {
@@ -213,6 +176,7 @@ func TestHandleKnowledgeExport_Enabled(t *testing.T) {
 	srv.deps.Knowledge = knowledge.NewKnowledgeAPI(layers, kcfg, srv.deps.Logger)
 
 	req := httptest.NewRequest("GET", "/api/knowledge/export", nil)
+	markOwnerRequest(req)
 	w := httptest.NewRecorder()
 	srv.handleKnowledgeExport(w, req)
 
@@ -373,17 +337,16 @@ func TestHandleKnowledgeCreate_MissingFields_Boost(t *testing.T) {
 	}
 }
 
-// --- buildHealth with cached health ---
+// --- buildHealth ignores legacy cached workflow health ---
 
 func TestBuildHealth_Cached(t *testing.T) {
-	// Seed cached health first; the shared hook restores the pre-test cache
-	// state in t.Cleanup (#5570).
+	// Seed cached workflow health first; the shared hook restores the pre-test
+	// cache state in t.Cleanup (#5570).
 	setCachedHealth(t, map[string]any{"ci": 95, "nightly": 100})
 
-	// Call with nil client to get cached
 	result := buildHealth(nil, nil)
-	if result["ci"] != 95 {
-		t.Errorf("ci = %v, want 95", result["ci"])
+	if len(result) != 0 {
+		t.Errorf("health = %v, want empty workflow-health payload", result)
 	}
 }
 
@@ -406,8 +369,10 @@ func newDeepTestServer(t *testing.T) *Server {
 			Repos: []string{"testrepo"},
 		},
 		Data: config.DataConfig{AgentsDir: agentsDir},
-		Agents: map[string]config.AgentConfig{
-			"scanner": {ID: "scan-001", Role: "scanner", Backend: "claude", Model: "sonnet", DisplayName: "Scanner", Enabled: true},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"scanner": {ID: "scan-001", Role: "scanner", Backend: "claude", Model: "sonnet", DisplayName: "Scanner", Enabled: true},
+			},
 		},
 		GitHub:     config.GitHubConfig{Token: "ghp_test123456789"},
 		SourcePath: t.TempDir() + "/hive.yaml",
@@ -426,7 +391,7 @@ func newDeepTestServer(t *testing.T) *Server {
 	scannerStore, _ := beads.NewStore(dir + "/scanner")
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 	gov := governor.New(cfg.Governor, cfg.Agents, logger)
-	mgr := agent.NewManager(cfg.Agents, logger, agent.ProjectContext{
+	mgr := cruxtest.NewRuntime(cfg.Agents, logger, crux.ProjectContext{
 		Org: "testorg", Repos: []string{"testrepo"}, ACMMLevel: *cfg.ACMMLevel, PRsAllowed: true,
 	})
 

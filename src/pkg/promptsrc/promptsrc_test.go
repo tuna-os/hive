@@ -147,20 +147,6 @@ func TestResolve_NilFetcher(t *testing.T) {
 	}
 }
 
-// TestResolve_TruncatesOversizeBody: a body over the cap is truncated, not rejected.
-func TestResolve_TruncatesOversizeBody(t *testing.T) {
-	huge := strings.Repeat("a", maxPromptBytes+100)
-	f := &stubFetcher{body: huge}
-	r := NewResolver(f, allowAll, nil)
-	res := r.Resolve(context.Background(), fullSource())
-	if !res.Ok {
-		t.Fatalf("oversize body should still resolve, got %+v", res)
-	}
-	if len(res.Body) != maxPromptBytes {
-		t.Errorf("body len = %d, want %d (truncated to cap)", len(res.Body), maxPromptBytes)
-	}
-}
-
 // TestResolve_NilContext: a nil context must not panic (kick callers pass Background,
 // but defense-in-depth).
 func TestResolve_NilContext(t *testing.T) {
@@ -249,20 +235,6 @@ func TestFetchOnce_NilContext(t *testing.T) {
 	}
 }
 
-// TestFetchOnce_TruncatesOversizeBody: FetchOnce enforces the same size cap
-// as Resolve, truncating rather than erroring.
-func TestFetchOnce_TruncatesOversizeBody(t *testing.T) {
-	huge := strings.Repeat("b", maxPromptBytes+50)
-	f := &stubFetcher{body: huge}
-	body, err := FetchOnce(context.Background(), f, allowAll, fullSource())
-	if err != nil {
-		t.Fatalf("oversize body should not error, got %v", err)
-	}
-	if len(body) != maxPromptBytes {
-		t.Errorf("body len = %d, want %d (truncated to cap)", len(body), maxPromptBytes)
-	}
-}
-
 // TestSource_Helpers exercises Slug/valid/key edge cases.
 func TestSource_Helpers(t *testing.T) {
 	if (Source{}).Slug() != "" {
@@ -276,5 +248,40 @@ func TestSource_Helpers(t *testing.T) {
 	b := Source{Owner: "o", Repo: "r", Path: "b.md"}
 	if a.key() == b.key() {
 		t.Error("different paths must not share a cache key")
+	}
+}
+
+// TestResolveCached: the cache-only lookup never fetches. An unset source,
+// a nil resolver and a denied slug are misses, an allowlisted source with
+// nothing cached is a miss, and after one successful Resolve it serves the
+// cached body.
+func TestResolveCached(t *testing.T) {
+	var nilR *Resolver
+	if res := nilR.ResolveCached(fullSource()); res.Ok || res.Source != "unset" {
+		t.Fatalf("nil resolver = %+v, want unset miss", res)
+	}
+	f := &stubFetcher{body: "good prompt"}
+	r := NewResolver(f, allowAll, nil)
+	if res := r.ResolveCached(Source{Owner: "hivecommons"}); res.Ok || res.Source != "unset" {
+		t.Fatalf("unset source = %+v, want unset miss", res)
+	}
+	if res := NewResolver(f, allowNone, nil).ResolveCached(fullSource()); res.Ok || res.Source != "denied" {
+		t.Fatalf("denied source = %+v, want denied miss", res)
+	}
+	if res := r.ResolveCached(fullSource()); res.Ok || res.Source != "no-cache" {
+		t.Fatalf("empty cache = %+v, want no-cache miss", res)
+	}
+	if f.callCount() != 0 {
+		t.Fatalf("ResolveCached fetched %d times, want 0", f.callCount())
+	}
+	if first := r.Resolve(context.Background(), fullSource()); !first.Ok {
+		t.Fatalf("Resolve should succeed, got %+v", first)
+	}
+	res := r.ResolveCached(fullSource())
+	if !res.Ok || res.Body != "good prompt" || !strings.HasPrefix(res.Source, "github-cache:") {
+		t.Fatalf("cached = %+v, want the cached body", res)
+	}
+	if f.callCount() != 1 {
+		t.Fatalf("fetch count = %d, want only Resolve's 1", f.callCount())
 	}
 }

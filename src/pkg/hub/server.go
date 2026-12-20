@@ -7,10 +7,12 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"github.com/hivecommons/hive/pkg/hubtunnel"
 	"html"
 	"io"
 	"log/slog"
 	"math"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -19,20 +21,76 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/openrouter"
 	"github.com/hivecommons/hive/pkg/auth"
+	"github.com/hivecommons/hive/pkg/dashboard/webstatic"
 	"github.com/hivecommons/hive/pkg/delegation"
+	"github.com/hivecommons/hive/pkg/hub/spoke"
 	"github.com/hivecommons/hive/pkg/inferencehealth"
-	"github.com/hivecommons/hive/pkg/openrouter"
+	"github.com/hivecommons/hive/pkg/netguard"
 	"github.com/hivecommons/hive/pkg/reach"
 	"github.com/hivecommons/hive/pkg/tracing"
 )
 
 //go:embed static/*
 var staticFS embed.FS
+
+type hubErrorPageMessage struct {
+	Title       string
+	Message     string
+	Icon        string
+	ShowLogin   bool
+	ShowHome    bool
+	ShowSpinner bool
+	AutoRefresh bool
+}
+
+const (
+	hubErrorPagePath = "/error/"
+	hubLoginPath     = "/login"
+)
+
+var hubErrorPageMessages = map[int]hubErrorPageMessage{
+	http.StatusForbidden: {
+		Title:     "Access Denied",
+		Message:   "You don't have permission to view this page. Try logging in first.",
+		Icon:      "🔒",
+		ShowLogin: true,
+	},
+	http.StatusNotFound: {
+		Title:    "Page Not Found",
+		Message:  "The page you're looking for doesn't exist or has moved.",
+		Icon:     "🔍",
+		ShowHome: true,
+	},
+	http.StatusBadGateway: {
+		Title:       "Hive Upgrading",
+		Message:     "This hive is being upgraded to a new version. It'll be back in a moment.",
+		Icon:        "🐝",
+		ShowSpinner: true,
+		AutoRefresh: true,
+	},
+	http.StatusServiceUnavailable: {
+		Title:       "Hive Restarting",
+		Message:     "This hive is restarting. It'll be back in a few seconds.",
+		Icon:        "🐝",
+		ShowSpinner: true,
+		AutoRefresh: true,
+	},
+	http.StatusGatewayTimeout: {
+		Title:       "Gateway Timeout",
+		Message:     "The hive took too long to respond. It may be under heavy load.",
+		Icon:        "⏱",
+		ShowSpinner: true,
+		AutoRefresh: true,
+	},
+}
 
 // registryPath is the DEFAULT on-disk hub registry file. A var (not a const)
 // so tests can redirect it at a temp file before constructing a server;
@@ -70,6 +128,9 @@ const (
 	registrySaveDelay   = 5 * time.Second
 	maxPayloadBytes     = 1 << 20 // 1MB
 	staleUpgradeTimeout = 10 * time.Minute
+	// maxUpgradeDrainDeadline caps how far ahead a spoke-reported drain
+	// deadline is honoured, so a bogus value cannot mute stuck detection.
+	maxUpgradeDrainDeadline = 6 * time.Hour
 )
 
 type Registry struct {
@@ -113,13 +174,13 @@ type RegistryEntry struct {
 	Name  string   `json:"name"`
 	Org   string   `json:"org"`
 	Repos []string `json:"repos"`
-	// ProjectName is the hive's operator-editable display name, overlaid onto the
-	// registry entry from the authoritative SaaSHive record (sh.ProjectName) on
-	// the heartbeat path — NOT reported by the spoke. It is what the My Hives row
-	// renders as the editable top line; when empty the client falls back to the
-	// org/repo-derived label (see hiveLabel in the dashboard JS), exactly as
-	// before this field existed. handleRenameHive is the only writer.
+	// ProjectName is reported by self-hosted spokes; for hosted hives the
+	// operator-editable SaaS record is authoritative and handleRenameHive
+	// persists changes to that record. The My Hives row renders the name
+	// as its top line; when empty, the client falls back to an org/repo
+	// label. Omission by older spokes preserves the last reported name.
 	ProjectName string `json:"projectName,omitempty"`
+	Description string `json:"description,omitempty"`
 	// AIAuthor is the GitHub account this hive's agents open PRs as, as
 	// reported by the spoke. The hub needs it to echo project config back
 	// without blanking it, and it is the author the fleet-stats counts are
@@ -132,6 +193,12 @@ type RegistryEntry struct {
 	// StartedAt is the spoke process start time, reported over the heartbeat.
 	// Rendered as an uptime pill in My Hives so a crash-looping hive is visible.
 	StartedAt string `json:"startedAt,omitempty"`
+	// AuditChainSeq and AuditChainHead are the newest row of the spoke's
+	// hash-chained audit log as of its last heartbeat (#19439). Carried
+	// forward across a beat that omits them; a seq that goes backwards is
+	// recorded on the timeline (TimelineAuditChainRegressed).
+	AuditChainSeq  int64  `json:"auditChainSeq,omitempty"`
+	AuditChainHead string `json:"auditChainHead,omitempty"`
 	// AdvisoryLastPostedAt is when the spoke last SUCCESSFULLY posted its
 	// advisory digest (RFC3339), reported over the heartbeat. Empty means the
 	// hive has never posted one — not-advisory-mode or an old spoke — which the
@@ -159,6 +226,22 @@ type RegistryEntry struct {
 	InferenceAuthError string `json:"inferenceAuthError,omitempty"`
 	// GatewayHealth is the spoke-reported set of currently failing inference gateways.
 	GatewayHealth []inferencehealth.GatewayStatus `json:"gatewayHealth,omitempty"`
+	// AuthHealth is the hub-COMPUTED fleet-wide agent backend-auth canary
+	// (#6558): ok / degraded / down, derived from this hive's Agents'
+	// BackendAuthStatus/BackendAuthSince by evaluateAuthHealth on every
+	// heartbeat. Unlike InferenceAuthError (spoke-computed, one inference
+	// gateway), this looks at every enabled AGENT's own classified backend
+	// auth state and is what the fleet badge and the down-transition
+	// notification key off. AuthHealthSince is when the current AuthHealth
+	// status began (zero when ok).
+	AuthHealth       string    `json:"authHealth,omitempty"`
+	AuthHealthReason string    `json:"authHealthReason,omitempty"`
+	AuthHealthSince  time.Time `json:"authHealthSince,omitempty"`
+	// Providers is the spoke-reported per-provider roll-up of agent auth and
+	// provider availability (ADR-0024, #12611) — two separate dimensions, so
+	// "not authenticated" never reads as "provider unavailable" or vice
+	// versa. Nil = old spoke or provider status disabled (no signal).
+	Providers []crux.ProviderStatus `json:"providers,omitempty"`
 	// ProviderLimitReason is the spoke-reported provider spending/quota refusal
 	// banner. It is separate from BudgetExhausted, which is hive-local governor
 	// budget; this means the upstream provider is refusing token purchases.
@@ -173,17 +256,38 @@ type RegistryEntry struct {
 	// private-network hives may be unreachable from the public hub while alive
 	// from their own cluster. Nil means an old spoke did not report it.
 	PublicURLSelfCheck *PublicURLSelfCheck `json:"publicUrlSelfCheck,omitempty"`
+	// PublicReachable is the hub-side verdict on the hive's public URL from
+	// the hub's own probe (urlHealthState.publicReachability), the public
+	// vantage that PublicURLSelfCheck lacks (#23490). Derived at read time on
+	// /api/registry copies only, never persisted. Nil means the hub has not
+	// probed it yet.
+	PublicReachable *bool `json:"publicReachable,omitempty"`
 	// RouteExists is the spoke's in-cluster confirmation that an Ingress or
 	// OpenShift Route exists for DashboardURL's host. Nil means an old spoke
 	// did not report it; unknown means it could not verify (for example RBAC).
-	RouteExists      *RouteExistenceCheck `json:"routeExists,omitempty"`
-	SnapshotURL      string               `json:"snapshotUrl,omitempty"`
-	ACMMLevel        int                  `json:"acmmLevel"`
-	AgentCount       int                  `json:"agentCount"`
-	GovernorMode     string               `json:"governorMode"`
-	TotalTokens24h   int64                `json:"totalTokens24h"`
-	ActionableIssues int                  `json:"actionableIssues"`
-	ActionablePRs    int                  `json:"actionablePRs"`
+	RouteExists *RouteExistenceCheck `json:"routeExists,omitempty"`
+	// HubTunnel is the spoke's outbound-tunnel state (hub.tunnel,
+	// hivecommons/hive#24407): a self-hosted hive behind a tailnet or NAT
+	// keeps one outbound, authenticated connection open to the hub, and the
+	// hub forwards contributor relays and owner dashboard requests to it
+	// over /h/<hive-id>/. Nil means the spoke runs no tunnel or is too old
+	// to report it (nothing to show); a non-nil report with Up false means
+	// the tunnel is configured but currently down, so relays and the
+	// tunnelled dashboard answer as offline even though the heartbeat still
+	// arrives. Rebuilt verbatim from each beat.
+	HubTunnel        *spoke.HubTunnelReport `json:"hubTunnel,omitempty"`
+	SnapshotURL      string                 `json:"snapshotUrl,omitempty"`
+	ACMMLevel        int                    `json:"acmmLevel"`
+	AgentCount       int                    `json:"agentCount"`
+	GovernorMode     string                 `json:"governorMode"`
+	TotalTokens24h   int64                  `json:"totalTokens24h"`
+	ActionableIssues int                    `json:"actionableIssues"`
+	ActionablePRs    int                    `json:"actionablePRs"`
+	// OpenIssues/OpenPRs are all open issues and PRs across the hive's repos,
+	// from the heartbeat's governor summary. Zero when an older spoke did not
+	// report them.
+	OpenIssues int `json:"openIssues,omitempty"`
+	OpenPRs    int `json:"openPRs,omitempty"`
 	// Output-freshness telemetry explains L3-L6 "no write" verdicts. Empty
 	// means an older spoke omitted the optional fields and current behavior is
 	// preserved.
@@ -254,19 +358,66 @@ type RegistryEntry struct {
 	//      spokes too old to report it;
 	//   3. "github.com" at render time, so a chip is never blank.
 	// Empty here means "not reported" — resolved on read, never guessed.
-	GitHubHost       string             `json:"githubHost,omitempty"`
-	Agents           []AgentSummary     `json:"agents,omitempty"`
-	Leaderboard      []LeaderboardEntry `json:"leaderboard,omitempty"`
-	Online           bool               `json:"online"`
-	Upgrading        bool               `json:"upgrading,omitempty"`
-	UpgradeTarget    string             `json:"upgradeTarget,omitempty"`
-	UpgradeStartedAt time.Time          `json:"upgradeStartedAt,omitempty"`
+	GitHubHost  string             `json:"githubHost,omitempty"`
+	Agents      []AgentSummary     `json:"agents,omitempty"`
+	Leaderboard []LeaderboardEntry `json:"leaderboard,omitempty"`
+	Online      bool               `json:"online"`
+	// ForgeKind, ForgeBaseURL and ForgeLogin are the spoke-reported forge of
+	// the hive's primary repo (heartbeat_forge.go). For a kind other than
+	// GitHub they, not GitHubHost, drive the Location pill, the repo link and
+	// the "as:" identity line: a Forgejo-only spoke's GitHubHost is the
+	// github.com default of an empty github block (hivecommons/hive#20181).
+	// ForgeBaseURL and ForgeLogin are empty for a GitHub hive.
+	ForgeKind    string `json:"forgeKind,omitempty"`
+	ForgeBaseURL string `json:"forgeBaseUrl,omitempty"`
+	ForgeLogin   string `json:"forgeLogin,omitempty"`
+	// StatsStale marks a liveness beat whose expensive heartbeat stats came
+	// from cache. The hive is online, but health/agent-derived truth must be
+	// rendered as stale/unknown unless the beat explicitly carried a fresh
+	// in-memory agent overlay.
+	StatsStale bool `json:"statsStale,omitempty"`
+	// ForgeUnreachable is the spoke-reported flag that the GitHub host in
+	// GitHubHost cannot be reached from the pod (forge probe timed out or
+	// failed at the transport layer). The pod is healthy; the break is egress,
+	// so the hub labels the row by host and exempts it from health/advisory
+	// penalties. Old spokes omit it (false = today's behaviour).
+	ForgeUnreachable bool      `json:"forgeUnreachable,omitempty"`
+	Upgrading        bool      `json:"upgrading,omitempty"`
+	UpgradeTarget    string    `json:"upgradeTarget,omitempty"`
+	UpgradeStartedAt time.Time `json:"upgradeStartedAt,omitempty"`
+	// UpgradeDrainUntil is the deadline the spoke reported for deferring its
+	// self-upgrade while agent kicks drain. Until it passes the upgrade is
+	// waiting, not stuck. Zero when the spoke is not draining.
+	UpgradeDrainUntil time.Time `json:"upgradeDrainUntil,omitempty"`
+	// SpokeReportedUpgrading is the spoke's own latest heartbeat
+	// payload.Upgrading, unlike Upgrading above, which is also the hub's
+	// durable latch. In-memory only.
+	SpokeReportedUpgrading bool `json:"-"`
+	// SpokeAutoUpgrade is the spoke's own latest heartbeat payload.AutoUpgrade
+	// (its ConfigMap auto_upgrade), shown on a self-hosted hive's My Hives
+	// entry (#24914). In-memory only: the next heartbeat restores it.
+	SpokeAutoUpgrade   bool                            `json:"-"`
+	SelfServiceUpgrade *spoke.SelfServiceUpgradeReport `json:"-"`
 	// UpgradeFailed records that the spoke reported an upgrade it could not
 	// complete, with the cause. Distinct from Upgrading: "failed" is a terminal
 	// state a human must see, not an in-flight one.
 	UpgradeFailed   bool      `json:"upgradeFailed,omitempty"`
 	UpgradeError    string    `json:"upgradeError,omitempty"`
 	UpgradeFailedAt time.Time `json:"upgradeFailedAt,omitempty"`
+	// UpgradeRestartFallback is the spoke's explanation for why it could not
+	// PATCH its own Deployment during the in-flight upgrade and exited so the
+	// kubelet re-pulls its floating tag instead (typically an admission
+	// webhook rejecting or timing out the patch). Not a failure: the latch
+	// stays, no attempt is spent. Carried across beats while Upgrading and
+	// dropped with the latch, so the orphan sweep and the stuck-upgrade alert
+	// can name the real cause instead of guessing at the image tag.
+	UpgradeRestartFallback string `json:"upgradeRestartFallback,omitempty"`
+	// UpgradeDrain is the spoke's latest heartbeat account of an upgrade it is
+	// deliberately holding until in-flight agent kicks finish. Rebuilt from
+	// every beat (nil when the spoke reports no drain), so a non-nil value
+	// means the MOST RECENT beat was still draining. The orphan sweep reads it
+	// to keep a draining attempt latched instead of abandoning it.
+	UpgradeDrain *UpgradeDrainReport `json:"upgradeDrain,omitempty"`
 	// OrphanedUpgradeSweeps counts how many times the orphan sweep has cleared
 	// and re-armed an upgrade for this hive without it ever landing. A spoke
 	// that cannot advance (it restarts, comes back on a SHA that is neither the
@@ -280,6 +431,8 @@ type RegistryEntry struct {
 	GitHubAppRequired        bool         `json:"githubAppRequired,omitempty"`
 	GitHubAppPermIssue       string       `json:"githubAppPermIssue,omitempty"`
 	GitHubAppState           string       `json:"githubAppState,omitempty"`
+	PRGateCause              string       `json:"prGateCause,omitempty"`
+	PRGateDependsOn          bool         `json:"prGateDependsOn,omitempty"`
 	GitHubAppTokenStatus     string       `json:"githubAppTokenStatus,omitempty"`
 	GitHubAppTokenLastMintAt string       `json:"githubAppTokenLastMintAt,omitempty"`
 	GitHubAppTokenError      string       `json:"githubAppTokenError,omitempty"`
@@ -362,6 +515,9 @@ type RegistryEntry struct {
 	RepoActivityCollectedAt      time.Time          `json:"repoActivityCollectedAt,omitempty"`
 	RepoActivityWindowHours      int                `json:"repoActivityWindowHours,omitempty"`
 	RepoActivityCountWindowHours int                `json:"repoActivityCountWindowHours,omitempty"`
+	// Runs is the optional run-state summary reported by v6 spokes. Nil means
+	// old spoke or unavailable projection: unknown, never a substituted zero.
+	Runs *RunsSummary `json:"runs,omitempty"`
 
 	// Quadrant signals reported by the spoke (nil = not reported). These back
 	// the per-hive quadrant score; see quadrant.go for how each is used and
@@ -385,6 +541,8 @@ type RegistryEntry struct {
 	AwaitingReview   *int `json:"awaitingReview,omitempty"`
 	SLAViolations    *int `json:"slaViolations,omitempty"`
 	TasksCompleted7d *int `json:"tasksCompleted7d,omitempty"`
+	// DataVolume is the spoke's /data size and janitor state (#20927).
+	DataVolume *spoke.DataVolumeReport `json:"dataVolume,omitempty"`
 
 	// Remediation-hint detectors (#5577), always the sanitized product of
 	// sanitizeAgentErrorStreaks / sanitizeAgentNameList, never the raw
@@ -410,6 +568,24 @@ type RegistryEntry struct {
 	// data", never "zero reach". Carried forward across beats that omit it so
 	// a spoke restart does not blank the last real report.
 	ComponentReach *tracing.ReachReport `json:"component_reach,omitempty"`
+
+	// Compliance is the spoke's framework profile and latest posture-check
+	// summary (#11083), always the sanitized product of sanitizeCompliance.
+	// nil = the spoke has never reported compliance (old spoke); a non-nil
+	// value with no frameworks = compliance not configured. Carried forward
+	// across beats that omit it.
+	Compliance *HeartbeatCompliance `json:"compliance,omitempty"`
+
+	// Evidence is the spoke's evidence-pipeline summary (#12080), always the
+	// product of sanitizeEvidence. nil = never reported (old spoke).
+	Evidence *HeartbeatEvidence `json:"evidence,omitempty"`
+
+	// Improve is the spoke's Betty improvement summary, always the product
+	// of sanitizeImprove; buildImproveRollup aggregates it read-only. nil =
+	// never reported (old spoke, or the loop is off). Carried forward across
+	// beats that omit it. Its themes derive from attendee questions, so it is
+	// owner/admin-only like Compliance.
+	Improve *HeartbeatImprove `json:"improve,omitempty"`
 	// AgentsWithModel is the spoke-reported count of agents that have a method
 	// (backend) or model assigned. nil = the spoke is too old to report it, so
 	// journey stage 2 is treated as unknown rather than unsatisfied.
@@ -824,7 +1000,10 @@ func validateSingleRepoHost(spokeHost, primaryRepo string, repos []string) error
 
 // isValidRepoRef validates a repo entry, which may be a bare name ("repo")
 // or a cross-org "owner/repo" reference. Both segments must be safe names
-// (no path traversal); at most one slash is allowed. Cross-org repos are a
+// (no path traversal); at most one slash is allowed. "." and ".." pass the
+// safe-name charset but are dot segments that url.JoinPath and friends
+// resolve (owner/.. would become a request for /repos), and GitHub allows
+// neither as a repo or owner name, so both are refused (#18166). Cross-org repos are a
 // supported hive config (e.g. a primary repo in one org plus a secondary in
 // another), so the heartbeat must not 400-reject them — doing so silently
 // took a whole hive offline (no heartbeats → no upgrades, shows offline).
@@ -837,7 +1016,7 @@ func isValidRepoRef(s string) bool {
 		return false
 	}
 	for _, p := range parts {
-		if !isValidName(p) {
+		if !isValidName(p) || p == "." || p == ".." {
 			return false
 		}
 	}
@@ -882,11 +1061,45 @@ type HeartbeatHealthEntry struct {
 }
 
 type HubServer struct {
-	mux      *http.ServeMux
-	registry Registry
-	mu       sync.RWMutex
-	logger   *slog.Logger
-	saveCh   chan struct{}
+	// tunnels holds the outbound spoke tunnels of self-hosted hives (hubtunnel).
+	tunnels hubtunnel.Registry
+	// openGateProbe overrides how the /open gate asks whether a spoke is
+	// serving (#20912). Nil means probeSpokeServing; tests set a stub so no
+	// handler test reaches the network.
+	openGateProbe func(ctx context.Context, base string) int
+
+	// webhookNoSecretOnce limits the missing-webhook-secret warning to once per process (#13666).
+	webhookNoSecretOnce sync.Once
+	selfExperimentFlags sync.Map // hive ID -> nous.SelfFlagAssignment; restart fails closed
+	mux                 *http.ServeMux
+	mailReply           *mailReplier // nil unless the reply DKIM key is configured (#18746)
+	ask                 *hubAsk      // nil unless Ask AI help is enabled and configured (#19180)
+	registry            Registry
+	mu                  sync.RWMutex
+	logger              *slog.Logger
+	hostedPodMu         sync.RWMutex
+	hostedPodIncidents  map[string]hostedPodIncident
+	hostedPodNotified   map[string]time.Time
+	activity            activityStore       // per-hive activity digests, memory only (#15951); leaf lock
+	hubMCPTokens        hubMCPTokenStore    // scoped read-only hub MCP tokens, hashed on disk (#23448); leaf lock
+	hubMCPConfirms      hubMCPConfirmStore  // hub MCP write confirmations this hub issued, memory only (#23472); leaf lock
+	publicActivity      publicActivityCache // short-TTL anonymous activity body (#16111)
+	saveCh              chan struct{}
+	// provisionState* are the in-memory half of the provisioning recovery
+	// markers (provision_recovery.go). The hive record is the durable source of
+	// truth (provision_attempt_at / provision_requeues); these maps only stop
+	// this process from re-requeuing a job it has already queued or attempted
+	// while the record write or the worker pickup is still in flight.
+	provisionStateMu     sync.Mutex
+	provisionAttempts    map[string]time.Time
+	provisionRequeued    map[string]time.Time
+	githubActivityFeed   *GitHubActivityFeed
+	githubActivityMu     sync.Mutex
+	githubActivityCtx    context.Context
+	githubActivityCancel context.CancelFunc
+	configPath           string
+	envGitHubToken       string
+	discordRequests      discordRequestNotificationState
 	// saveLoopStop / saveLoopDone make the debounced saveLoop goroutine
 	// joinable (#4774). A hub built by NewHubServer used to leak its saveLoop
 	// forever: in tests, the loop could wake up to registrySaveDelay after the
@@ -912,10 +1125,21 @@ type HubServer struct {
 	// goroutine — which outlives test servers, since nothing closes saveCh —
 	// only ever sees its own path and cannot race a test redirecting the
 	// global for the next server (the TestLoadRegistry -race failure).
-	registryPath string
-	hubGitHash   string
-	hubGitBranch string
-	hubSecret    string
+	registryPath    string
+	hubGitHash      string
+	hubGitBranch    string
+	sharedAgentPool *sharedAgentPool
+	hubSecret       string
+	// selfService holds owner-registered (byo-) hives and the hashes of their
+	// random heartbeat keys (#18060). Nil on bare test literals; every method
+	// is nil-safe and answers "nothing registered".
+	selfService *selfServiceStore
+	// selfServiceOwnership is the GitHub repo-admin check the registration API
+	// runs with the user's own token (selfservice_api.go). Nil means the
+	// production api.github.com checker; tests inject an httptest stub.
+	selfServiceOwnership *selfServiceOwnershipChecker
+	myHivesCacheMu       sync.Mutex
+	myHivesCache         map[string]myHivesSnapshot
 	// keyGenerations is the ordered set of master generations this hub accepts
 	// (hub_generations.go). Until a rotation happens it holds exactly ONE
 	// generation whose secret IS hubSecret, so every derived key is
@@ -953,7 +1177,9 @@ type HubServer struct {
 	// dashboard instead of only in `kubectl describe` — the `target1` incident
 	// left the hub serving stale code for ~20 minutes with nothing surfaced.
 	hubUpgradeFault string
-	hubUpgradeMu    sync.Mutex // guards lastHubUpgradeTrigger + hubUpgradeTarget + hubUpgradeFault
+	hubUpgradeMu    sync.Mutex // guards lastHubUpgradeTrigger + hubUpgradeTarget + hubUpgradeFault + hubWatcherRunning
+	// hubWatcherRunning is true while a watchHubRollout goroutine is alive.
+	hubWatcherRunning bool
 	// Admin upgrade kill switch (upgrade_pause.go). Lazily loaded from its
 	// durable JSON file on first use so the state survives the hub's own
 	// frequent auto-rolls; guarded by its own mutex because it is consulted on
@@ -963,7 +1189,8 @@ type HubServer struct {
 	upgradePauseMu       sync.Mutex // guards upgradePause + upgradePauseLoaded
 	upgradePauseObserver func(UpgradePauseEvent)
 	httpServer           *http.Server
-	httpMu               sync.Mutex // guards httpServer (Start runs in a goroutine; Shutdown races it)
+	hostedPodWorkersDone <-chan struct{}
+	httpMu               sync.Mutex // guards httpServer and hostedPodWorkersDone
 	clusters             map[string]ClusterConfig
 
 	// vanityHostServable overrides how the retroactive vanity-URL repair makes a
@@ -1015,6 +1242,18 @@ type HubServer struct {
 	// map simply stays empty for them — optional data, never an error.
 	engagedHiveUsers map[string]time.Time
 
+	// topRepoRefreshInFlight de-duplicates asynchronous provider-profile refreshes
+	// kicked by the login path. The cached fields live on
+	// SaaSUser records; this map is only a per-process rate-limit guard.
+	topRepoRefreshInFlight sync.Map // canonical user id → struct{}
+	topRepoRefreshEnabled  bool
+	// colonyAffiliation holds the hivecommons/colony providers the refresh
+	// asks for Affiliation (affiliation_colony.go). Nil skips colony.
+	colonyAffiliation *colonyAffiliator
+	// lfxInsights holds the LFX Insights client the refresh uses
+	// (affiliation_lfx.go). Off unless HIVE_HUB_LFX_INSIGHTS_ENABLED.
+	lfxInsights *lfxAffiliator
+
 	// usageHistory is the sampled fleet-total token trend, appended on
 	// heartbeat at usageSnapshotInterval and bounded to
 	// usageSnapshotMaxPoints (see usage.go). Guarded by usageMu rather than
@@ -1028,6 +1267,11 @@ type HubServer struct {
 	// Key: hive ID, value: target SHA.  Cleared when the spoke reports the
 	// target SHA, proving the upgrade completed.
 	heartbeatUpgrade map[string]string
+	// heartbeatFallbackDirectPatch records direct Deployment patches attempted
+	// after a hub-managed heartbeat fallback stayed armed too long. It is
+	// in-memory throttle state only: a hub restart may try once more, which is
+	// acceptable for an idempotent set-image repair.
+	heartbeatFallbackDirectPatch map[string]heartbeatFallbackDirectPatchRecord
 
 	// uncollectibleUpgradeNoted de-duplicates the timeline entry written when
 	// the hub declines to arm an upgrade a hive cannot collect. Key: hive ID,
@@ -1058,6 +1302,9 @@ type HubServer struct {
 	// most once per netAdminReconcileInterval. Guarded by clusterUnreachableMu
 	// (both are poller-loop-only state; no need for a separate mutex).
 	lastNetAdminReconcile time.Time
+
+	// Guarded by clusterUnreachableMu; repairs legacy tenant ClusterRoles.
+	lastNodeHealthRBACReconcile time.Time
 	// lastPerHiveEnvReconcile throttles the per-hive security env reconcile
 	// (perhive_env_reconcile.go), which ensures HIVE_HEARTBEAT_KEY /
 	// HIVE_TERMINAL_KEY / HIVE_SESSION_KEY / HIVE_SSO_PUBLIC_KEY /
@@ -1065,6 +1312,17 @@ type HubServer struct {
 	// Same rationale and same guarding mutex as lastNetAdminReconcile above:
 	// both are poller-loop-only state.
 	lastPerHiveEnvReconcile time.Time
+	// lastHostAliasesReconcile throttles the per-cluster host_aliases
+	// reconcile (cluster_host_aliases.go). Same mutex, same rationale.
+	lastHostAliasesReconcile time.Time
+	// lastStartupProbeReconcile throttles the template startupProbe / init
+	// image reconcile (startup_probe_reconcile.go). Same mutex, same rationale.
+	lastStartupProbeReconcile time.Time
+	// lastContributeIngressReconcile throttles the hive-contribute Ingress
+	// auth-url reconcile (contribute_ingress_reconcile.go), which puts the
+	// #7457 annotations onto spokes provisioned before that fix (#7517).
+	// Same rationale and same guarding mutex as the two above.
+	lastContributeIngressReconcile time.Time
 	// lastOrphanedPodReap throttles the orphaned Terminating-pod reaper
 	// (orphaned_pod_reaper.go), which force-deletes hive-namespace pods left
 	// behind when a node disappears without draining (#5328). Same rationale
@@ -1117,7 +1375,7 @@ type HubServer struct {
 	perHiveEnvSkippedByStatus int
 	// perHiveEnvUnreachable / perHiveEnvUnreachableClusters record the LAST
 	// sweep's hives that were admitted by status but could not be READ at all —
-	// pull-only cluster, no registry entry, or inside the unreachable-cluster
+	// push-reported cluster, no registry entry, or inside the unreachable-cluster
 	// breaker window. Without these the sweep's skip paths left no trace, so an
 	// unreachable spoke was indistinguishable from one that does not exist and
 	// the surface reported a partially-observed fleet as converged. Guarded by
@@ -1152,11 +1410,34 @@ type HubServer struct {
 	// image to a specific tag (branch switch) via heartbeat, for clusters
 	// the hub can't reach over kubectl. Cleared once the spoke reports it.
 	heartbeatSwitchTag map[string]string
+	// heartbeatSwitchSent records when each hive was last handed its
+	// heartbeatSwitchTag on the wire, keyed by hive ID, so the same tag is
+	// re-sent no more often than switchResendInterval. The OLD pod keeps
+	// heartbeating the old tag while the new pod initializes, and a spoke
+	// that re-patches on every beat kills that pod mid-init each time (the
+	// a-ks-wec2 n0sv loop: 18 ReplicaSets in 8 minutes, none Ready). A
+	// different tag, or a cleared switch, resets the clock.
+	heartbeatSwitchSent map[string]switchSend
+	// heartbeatChannelPinSent records, per hive, the target last sent as
+	// UpgradeTo to a release-channel follower. A follower whose channel lagged
+	// that target pins its Deployment to the target's SHA tag; the tracked-
+	// channel re-arm leaves that pin alone instead of rolling the pod a second
+	// time just to restore the channel tag, and the next upgrade returns it to
+	// the channel (#17978). In memory only: after a hub restart the re-arm
+	// behaves as before.
+	heartbeatChannelPinSent map[string]string
 
 	// pendingWebhooks stores GitHub App installation webhooks that arrived
 	// before the matching spoke heartbeat.  Key: lowercase org name.
 	pendingWebhooks   map[string]*pendingWebhookEntry
 	pendingWebhooksMu sync.Mutex
+
+	// installationGrants records the permissions each GitHub App installation
+	// has actually granted, as reported by verified installation webhooks
+	// (#22482). Key: installation ID. In memory only, like pendingWebhooks:
+	// GitHub re-reports the grant on the next installation event.
+	installationGrants   map[int64]*installationGrant
+	installationGrantsMu sync.Mutex
 
 	// pendingGitHubAppConfigs stores GitHub App config to deliver to spokes
 	// via heartbeat response (bypasses OAuth proxies). Key: hive ID.
@@ -1175,6 +1456,10 @@ type HubServer struct {
 	// spokeProxyAuthMu. See handleSaaSAuthCheck / spokeProxyAuthToken.
 	spokeProxyAuthCache map[string]spokeProxyAuthEntry
 	spokeProxyAuthMu    sync.Mutex
+	// spokeProxyAuthUnresolvedLogged throttles the auth-check's "token could
+	// not be resolved" warning to once per hive per spokeProxyAuthCacheTTL.
+	// Guarded by spokeProxyAuthMu.
+	spokeProxyAuthUnresolvedLogged map[string]time.Time
 
 	// authRolloutSeen records, per hive, which credential FORMAT that spoke last
 	// authenticated with — the readiness signal for #3234.
@@ -1211,6 +1496,18 @@ type HubServer struct {
 	// leaf mutex and is never guarded by s.mu. See timeline.go.
 	timeline *timelineStore
 
+	// upgradeHistory is the per-hive record of upgrade attempts and held
+	// windows with their outcomes (#14856). Leaf mutex; see upgrade_history.go.
+	upgradeHistory *upgradeHistoryStore
+
+	// Serializes upgrade reconciliation, manual starts and schedule changes
+	// so a fire date is read and consumed only once. Acquired before mu.
+	upgradeScheduleMu sync.Mutex
+
+	// upgradeInterrupts holds "Upgrade now (interrupt turns)" requests until
+	// the spoke collects them on its heartbeat (#14950). Leaf mutex.
+	upgradeInterrupts *upgradeInterrupts
+
 	// journey holds per-hive user-journey nudge state: which banner each owner
 	// was last sent and when, plus admin snoozes. Persisted to the PVC.
 	journey *journeyStore
@@ -1240,7 +1537,8 @@ type HubServer struct {
 	// urlHealth remembers how many consecutive times each hive's PUBLIC
 	// dashboard URL failed to serve, so a transient blip can be told apart from
 	// a link that has been dead for hours. Populated by the auth-audit loop,
-	// which already probes those URLs. Carries its own leaf mutex and is never
+	// which already probes those URLs, plus the /contribute portal URL of
+	// landing-listed hives that are not hub-fronted (#23490). Carries its own leaf mutex and is never
 	// touched while s.mu is held — see url_reachability.go.
 	urlHealth *urlHealthState
 
@@ -1248,6 +1546,14 @@ type HubServer struct {
 	// owning account login. Nil means use the fleet App key. Tests replace it
 	// with a fake API.
 	githubInstallationAccount func(context.Context, int64) (string, error)
+
+	// permissionsManifest is the hub-published desired-permissions manifest
+	// (#22483, permissions_manifest.go). Zero value: none loaded.
+	permissionsManifest permissionsManifestState
+
+	// permissionReports queues installations below the manifest for the
+	// deduped fleet report (#22485, permissions_fleet_report.go).
+	permissionReports permissionReportState
 
 	// reachReporter / reachPRSource / reachAncestry are the three injected
 	// dependencies of the read-only /api/reach endpoint (#3994, phase 2b of
@@ -1274,6 +1580,17 @@ type HubServer struct {
 	// field to point at a fake GitHub API before that first call.
 	dibsPublicOnce sync.Once
 	dibsPublic     *dibsPublicChecker
+
+	// Workflow marketplace catalogue (#17620 phase 7, marketplace*.go).
+	// Created lazily by marketplace(); tests pre-set the store/refresher.
+	marketplaceOnce      sync.Once
+	marketplaceStore     *marketplaceStore
+	marketplaceRefresher *marketplaceRefresher
+
+	// Skin marketplace catalogue (RFC #22969, skinmarket*.go). Created
+	// lazily by skinMarketplace(); tests pre-set the store.
+	skinMarketplaceOnce  sync.Once
+	skinMarketplaceStore *skinStore
 }
 
 // HubBannerEntry stores an admin banner targeted at a specific hive.
@@ -1363,7 +1680,10 @@ func (s *HubServer) loadHubBanners() {
 
 func NewHubServer(port int, logger *slog.Logger, gitHash, gitBranch string) *HubServer {
 	if gitBranch == "" || gitBranch == "unknown" {
-		gitBranch = "v2"
+		// Build info missing: assume the stable release line rather than a
+		// retired one (#8061). stableReleaseLine needs the poller caches,
+		// which do not exist yet at construction, so this is the cold fallback.
+		gitBranch = fallbackReleaseLine
 	}
 	secret := os.Getenv("HIVE_HUB_SECRET")
 	if secret == "" {
@@ -1384,37 +1704,47 @@ func NewHubServer(port int, logger *slog.Logger, gitHash, gitBranch string) *Hub
 		logger.Info("generated hub secret", "path", hubSecretPath)
 	}
 	s := &HubServer{
-		mux:          http.NewServeMux(),
-		logger:       logger,
-		saveCh:       make(chan struct{}, 1),
-		saveLoopStop: make(chan struct{}),
-		saveLoopDone: make(chan struct{}),
-		registryPath: registryPath,
-		hubGitHash:   gitHash,
-		hubGitBranch: gitBranch,
-		hubSecret:    secret,
+		mux:             http.NewServeMux(),
+		logger:          logger,
+		saveCh:          make(chan struct{}, 1),
+		saveLoopStop:    make(chan struct{}),
+		saveLoopDone:    make(chan struct{}),
+		registryPath:    registryPath,
+		selfService:     newSelfServiceStore(selfServiceStorePath),
+		hubGitHash:      gitHash,
+		hubGitBranch:    gitBranch,
+		sharedAgentPool: newSharedAgentPool(),
+		hubSecret:       secret,
 		// Provisional single generation holding the existing master. Replaced
 		// immediately below by loadGenerations, which reads any persisted
 		// rotation off the PVC. It is set here too so the field is never nil
 		// between struct construction and that load.
-		keyGenerations:          legacyGenerationSet(secret),
-		clusters:                loadClusters(logger),
-		heartbeatHealth:         make(map[string]*HeartbeatHealthEntry),
-		poolReplenishHold:       make(map[string]time.Time),
-		heartbeatUpgrade:        make(map[string]string),
-		heartbeatSwitchTag:      make(map[string]string),
-		clusterUnreachableUntil: make(map[string]time.Time),
-		pendingWebhooks:         make(map[string]*pendingWebhookEntry),
-		pendingGitHubAppConfigs: make(map[string]*HeartbeatGitHubAppConfig),
-		pendingGateways:         make(map[string]*HeartbeatGatewayConfig),
-		hubBanners:              make(map[string]*HubBannerEntry),
-		spokeProxyAuthCache:     make(map[string]spokeProxyAuthEntry),
-		authRolloutSeen:         make(map[string]authRolloutEntry),
-		timeline:                newTimelineStore(),
-		journey:                 newJourneyStore(),
-		alerts:                  newAlertState(),
-		revokedSessions:         newRevokedSessions(),
-		urlHealth:               newURLHealthState(),
+		keyGenerations:               legacyGenerationSet(secret),
+		clusters:                     loadClusters(logger),
+		heartbeatHealth:              make(map[string]*HeartbeatHealthEntry),
+		poolReplenishHold:            make(map[string]time.Time),
+		heartbeatUpgrade:             make(map[string]string),
+		heartbeatFallbackDirectPatch: make(map[string]heartbeatFallbackDirectPatchRecord),
+		heartbeatSwitchTag:           make(map[string]string),
+		heartbeatSwitchSent:          make(map[string]switchSend),
+		clusterUnreachableUntil:      make(map[string]time.Time),
+		pendingWebhooks:              make(map[string]*pendingWebhookEntry),
+		installationGrants:           make(map[int64]*installationGrant),
+		pendingGitHubAppConfigs:      make(map[string]*HeartbeatGitHubAppConfig),
+		pendingGateways:              make(map[string]*HeartbeatGatewayConfig),
+		hubBanners:                   make(map[string]*HubBannerEntry),
+		spokeProxyAuthCache:          make(map[string]spokeProxyAuthEntry),
+		topRepoRefreshEnabled:        true,
+		colonyAffiliation:            newColonyAffiliator(),
+		lfxInsights:                  newLFXAffiliator(),
+		authRolloutSeen:              make(map[string]authRolloutEntry),
+		timeline:                     newTimelineStore(),
+		upgradeHistory:               newUpgradeHistoryStore(),
+		upgradeInterrupts:            newUpgradeInterrupts(),
+		journey:                      newJourneyStore(),
+		alerts:                       newAlertState(),
+		revokedSessions:              newRevokedSessions(),
+		urlHealth:                    newURLHealthState(),
 		// /api/reach dependencies (#3994): the stub reporter answers an
 		// empty fleet until phase 2a's store is wired via SetReachReporter;
 		// the ancestry backend defaults to the compare-API adapter over
@@ -1451,7 +1781,7 @@ func NewHubServer(port int, logger *slog.Logger, gitHash, gitBranch string) *Hub
 		// Restore the rotation timestamp too, or the cooldown would reset on
 		// every hub roll and stop guarding anything.
 		s.lastKeyRotation = rotatedAt
-		setLiveGenerations(gs, false)
+		installLiveGenerations(gs, secret)
 	case generationsNeverRotated:
 		// Legitimate fallback: keep the provisional legacy set built from
 		// hub-secret.key. This is the state of every hub in the fleet today.
@@ -1462,7 +1792,7 @@ func NewHubServer(port int, logger *slog.Logger, gitHash, gitBranch string) *Hub
 		// byte-identical to the pre-F19 legacyGenerationSet(provisionMasterSecret())
 		// whenever HIVE_HUB_SECRET and hub-secret.key agree, which is the whole
 		// fleet today — so this arm is a no-op in effect, by construction.
-		setLiveGenerations(gs, false)
+		installLiveGenerations(gs, secret)
 	case generationsUntrusted:
 		// FAIL CLOSED. Drop the provisional legacy set rather than serve on it.
 		//
@@ -1481,8 +1811,8 @@ func NewHubServer(port int, logger *slog.Logger, gitHash, gitBranch string) *Hub
 		// So: nil the generation set. Every consumer of it is already
 		// fail-closed on nil by contract — currentGeneration returns
 		// (zero,false), currentSecret returns "", deriveDomainKey returns "" for
-		// an empty master, and acceptableGenerations returns nil — so nothing
-		// mints on a key the hub cannot vouch for. Heartbeat verification and
+		// an empty master, and acceptableGenerations returns nil (signing falls back to
+		// s.hubSecret via mintingSecret, single-master, #20102). Heartbeat verification and
 		// session verification both fall through to their documented
 		// single-master paths (hub_keys.go:287, hub_session_revocation.go:434),
 		// which key off s.hubSecret and are untouched here, so EXISTING SPOKES
@@ -1510,28 +1840,66 @@ func NewHubServer(port int, logger *slog.Logger, gitHash, gitBranch string) *Hub
 	}
 
 	s.loadRegistry()
+	if err := s.selfService.load(); err != nil {
+		// Fail closed: an unreadable store means no self-service hive
+		// authenticates until an operator fixes the file.
+		logger.Warn("self-service registry not loaded; byo- hives will not authenticate", "path", selfServiceStorePath, "error", err)
+	} else if n := len(s.selfService.list()); n > 0 {
+		logger.Info("self-service registry loaded", "hives", n)
+	}
+	logHubGitHubIdentityMode(logger)
 	// Rebuild the in-memory upgrade-delivery map from the durable registry
 	// BEFORE the server takes its first heartbeat, so a hub restart can never
 	// orphan an armed upgrade (#2476).
 	s.recoverArmedUpgrades()
 	s.loadHubBanners()
 	s.timeline.load()
+	s.upgradeHistory.load()
 	if err := s.journey.load(time.Now()); err != nil {
 		// Losing journey state is a soft failure: the worst case is that a few
 		// owners get one duplicate nudge. Never block hub startup on it.
 		logger.Error("failed to load journey nudge state", "error", err)
 	}
 	s.loadAlertAcks()
+	// After the acks, so an ack's FirstSeen wins over the bookkeeping file (#11826).
+	s.loadAlertState()
 	// F10: restore the session revocation set BEFORE the mux starts serving, so
 	// a hub that has just rolled never honours a session revoked before it.
 	s.loadRevokedSessions()
 
+	handleSharedPoolLeases := func(w http.ResponseWriter, r *http.Request) {
+		s.sharedAgentPool.handle(w, r, s)
+	}
+	s.mux.HandleFunc("POST /api/shared-agent-pool/leases", handleSharedPoolLeases)
+	s.mux.HandleFunc("PUT /api/shared-agent-pool/leases", handleSharedPoolLeases)
+	s.mux.HandleFunc("DELETE /api/shared-agent-pool/leases", handleSharedPoolLeases)
 	s.mux.HandleFunc("POST /api/heartbeat", s.handleHeartbeat)
+	// Desired-permissions manifest for hives (#22483): per-hive heartbeat
+	// bearer plus X-Hive-ID, like the ask relay.
+	s.mux.HandleFunc("GET /api/hub/permissions-manifest", s.handlePermissionsManifest)
 	s.mux.HandleFunc("POST /api/task-status", s.handleTaskStatus)
+	// NPS feedback forwarded by spokes (#9610): per-hive heartbeat bearer, the
+	// same credential as /api/task-status. The only read path is the admin-gated
+	// GET registered in registerSaaSRoutes.
+	s.mux.HandleFunc("POST "+npsIngestPath, s.handleNPSIngest)
+	// Fleet benchmark records from spokes (hivecommons/hive#17694).
+	s.mux.HandleFunc("POST "+benchmarksIngestPath, s.handleBenchmarksIngest)
+	s.mux.HandleFunc("GET "+benchmarksStatusPath, s.handleBenchmarksStatus)
+	s.mux.HandleFunc("POST "+feedbackIngestPath, s.handleFeedbackIngest)
+	s.registerTunnelRoutes()
+	s.mux.HandleFunc("POST "+selfReportIngestPath, s.handleSelfReportIngest)
+	s.mux.HandleFunc("GET "+feedbackIssuesPath, s.handleFeedbackIssues)
 	s.mux.HandleFunc("GET /api/registry", s.handleRegistry)
 	s.mux.HandleFunc("GET /api/hub/leaderboard", s.handleLeaderboard)
 	s.mux.HandleFunc("GET /api/hub/stats", s.handleStats)
 	s.mux.HandleFunc("GET /api/fleet-stats", s.handleFleetStats)
+	s.registerRollupRoutes() // compliance and Betty improve exports (admin only)
+	s.mux.HandleFunc("GET "+evidencePath, s.requireAdmin(s.handleEvidence))
+	// Hub-wide activity (#15951): any signed-in user, scoped per hive inside
+	// the handler; read-only.
+	s.mux.HandleFunc("GET "+activityPath, s.requireAuth(s.handleHubActivity))
+	s.mux.HandleFunc("GET "+evidenceReportPath, s.requireAdmin(s.handleEvidenceReport))
+	s.mux.HandleFunc("GET /api/gh-rate-limits", s.requireAdmin(s.handleGHRateLimits))
 	s.mux.HandleFunc("GET /api/hub/version", s.handleHubVersion)
 	// Delegation-chain verification material (JWKS-equivalent). Registered
 	// WITHOUT requireAuth on purpose: the whole point of a verifiable chain is
@@ -1543,19 +1911,54 @@ func NewHubServer(port int, logger *slog.Logger, gitHash, gitBranch string) *Hub
 	// no hub decision reads a chain. See src/docs/delegation-chain.md.
 	s.mux.HandleFunc("GET "+delegation.KeysPath, s.handleDelegationKeys)
 	s.mux.HandleFunc("DELETE /api/hub/registry/{id}", s.handleRegistryDelete)
+	// Self-service (byo-) hive registration (#18060, selfservice_api.go).
+	// Behind HIVE_HUB_SELFSERVICE_REGISTRATION: every route but /status answers
+	// 404 while the flag is off.
+	s.mux.HandleFunc("GET /api/hub/selfservice/status", s.requireAuth(s.handleSelfServiceStatus))
+	s.mux.HandleFunc("GET /api/hub/selfservice/hives", s.requireAuth(s.handleSelfServiceList))
+	s.mux.HandleFunc("POST /api/hub/selfservice/hives", s.requireAuth(s.handleSelfServiceRegister))
+	s.mux.HandleFunc("POST /api/hub/selfservice/hives/{id}/rotate", s.requireAuth(s.handleSelfServiceRotate))
+	s.mux.HandleFunc("DELETE /api/hub/selfservice/hives/{id}", s.requireAuth(s.handleSelfServiceDelete))
+	s.mux.HandleFunc("POST /api/hub/selfservice/hives/{id}/action", s.requireAuth(s.handleSelfServiceOwnerAction))
+	// Hub registration protocol v1 (#18642, selfservice_v1_api.go): discovery
+	// first; the resource routes follow in later steps of the rollout.
+	s.registerHubV1Routes()
 	s.mux.HandleFunc("POST /api/contribute/register", s.handleContributeProxy)
 	s.mux.HandleFunc("GET /api/contribute/status", s.handleContributeStatus)
 	s.mux.HandleFunc("GET /api/contribute/ws", s.handleContributeWSProxy)
 	s.mux.HandleFunc("POST /api/github/webhook", s.handleGitHubWebhook)
+	// hive-mx mail routing (#18395, mail_relay.go); 404 without HIVE_HUB_MAIL_TOKEN.
+	s.registerMailRoutes()
 	s.mux.HandleFunc("GET /gh-setup", s.handleGitHubAppSetupRouter)
 	s.mux.HandleFunc("GET /learn", s.serveStatic("static/learn.html"))
 	s.mux.HandleFunc("GET /get-started", s.serveStatic("static/get-started.html"))
+	s.mux.HandleFunc("GET /contribute", s.handleContributeLanding)
+	s.mux.HandleFunc("GET /contribute/{$}", s.handleContributeLanding)
 	s.mux.HandleFunc("GET /api/docs", s.serveStatic("static/api-docs.html"))
+	s.mux.HandleFunc("GET /tokens.css", s.serveStatic("static/tokens.css"))
+	s.mux.HandleFunc("GET /components.css", s.serveStatic("static/components.css"))
+	// Hub skin engine (RFC #22969, S-32/S-45): the built-in skin catalogue
+	// and compiled skin CSS the My Hives dashboard links, plus the /skins
+	// redirect to the marketplace storefront in hivecommons/docs.
+	s.registerSkinRoutes()
+	// Public skins MCP and authenticated hub inventory MCP.
+	s.registerSkinMCPRoutes()
+	s.mux.HandleFunc("POST /api/hub/mcp", s.handleHubMCP)
+	// Explicit methods: a method-less pattern conflicts with the root catch-all (#23448).
+	s.mux.HandleFunc("GET /api/hub/mcp/tokens", s.handleHubMCPTokens)
+	s.mux.HandleFunc("POST /api/hub/mcp/tokens", s.handleHubMCPTokens)
+	s.mux.HandleFunc("DELETE /api/hub/mcp/tokens", s.handleHubMCPTokens)
 	s.mux.HandleFunc("GET /api/reading-list", s.handleReadingList)
 	s.mux.HandleFunc("GET /reading", s.serveStatic("static/reading.html"))
+	s.mux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
+	s.mux.HandleFunc("GET /sitemap.xml", s.serveStatic("static/sitemap.xml"))
+	s.mux.HandleFunc("GET /llms.txt", s.serveStatic("static/llms.txt"))
+	s.mux.HandleFunc("GET "+hubErrorPagePath+"{code}", s.handleHubErrorPage)
 	// Unlinked page (not in nav, noindex) — direct-URL only. The CNCF End User
 	// reference-architecture draft, shareable without artifact permissions.
 	s.mux.HandleFunc("GET /cncf-reference-architecture", s.serveStatic("static/cncf-reference-architecture.html"))
+	s.mux.HandleFunc("GET /cncf-reference-architecture/console", s.serveStatic("static/cncf-reference-architecture-console.html"))
+	s.mux.HandleFunc("GET /cncf-reference-architecture/bluefin", s.serveStatic("static/cncf-reference-architecture-bluefin.html"))
 	// Fleet-divergence view. The HTML shell is inert (no data) and served
 	// unauthenticated like every other static page; all sensitive data comes
 	// from GET /api/saas/my-hives, which is requireAuth-gated. On a 401 the page
@@ -1578,12 +1981,27 @@ func NewHubServer(port int, logger *slog.Logger, gitHash, gitBranch string) *Hub
 	// unconfigured, which would leave the image 404ing and every unfurled Hive
 	// link showing a blank card.
 	s.mux.HandleFunc("GET /og-card.png", s.handleOGCard)
-	s.mux.Handle("GET /", http.FileServerFS(staticFS))
+	s.mux.Handle("GET /static/", webstatic.FileServer(staticFS))
+	s.mux.HandleFunc("GET /", s.handleHubNotFound)
 
 	s.registerOAuth()
 	s.registerSaaSRoutes()
 	s.registerOpenRouterRoutes()
+	// Fleet activity page (#16063): signed-in, read-only board over
+	// GET /api/hub/activity.
+	s.registerActivityPageRoutes()
+	// Workflow marketplace catalogue (#17620 phase 7).
+	s.registerMarketplaceRoutes()
+	// Skin marketplace catalogue (RFC #22969).
+	s.registerSkinMarketplaceRoutes()
+	// Skin preview renderer and spotlight surfaces (RFC #22969 S-36/S-50).
+	s.registerSkinPreviewRoutes()
+	s.registerSkinSpotlightRoutes()
 	go s.saveLoop()
+	go s.refreshActiveMyHivesSnapshotsLoop()
+	// Derives the LFX Insights project list from the joined hives' repos
+	// (#20968); each pass is a no-op unless that source is on.
+	go s.lfxProjectsLoop()
 
 	return s
 }
@@ -1599,16 +2017,33 @@ func (s *HubServer) Start(port int) error {
 	s.logger.Info("hub server starting", "addr", addr)
 	srv := &http.Server{
 		Addr:         addr,
-		Handler:      s.mux,
+		Handler:      s.Handler(),
 		ReadTimeout:  hubReadTimeout,
 		WriteTimeout: hubWriteTimeout,
 		IdleTimeout:  hubIdleTimeout,
 	}
-	// Start typically runs in its own goroutine while Shutdown is called
-	// from another; guard the handoff of the server handle.
+	// Publish the worker completion channel with the server so Shutdown can
+	// join both startup workers even if it races their launch.
+	done := make(chan struct{})
 	s.httpMu.Lock()
 	s.httpServer = srv
+	s.hostedPodWorkersDone = done
 	s.httpMu.Unlock()
+	go func() {
+		var workers sync.WaitGroup
+		workers.Add(2)
+		go func() {
+			defer workers.Done()
+			s.runHostedPodHealth()
+		}()
+		go func() {
+			defer workers.Done()
+			// #21227: label pods of hosted hives with older templates.
+			s.runHostedPodLabelBackfill()
+		}()
+		workers.Wait()
+		close(done)
+	}()
 	return srv.ListenAndServe()
 }
 
@@ -1616,20 +2051,28 @@ func (s *HubServer) Shutdown(timeout time.Duration) error {
 	// Join the registry save loop first, flushing any pending debounced write
 	// (#4774) — after this, no background registry I/O remains.
 	s.StopSaveLoop()
-	// Flush the reach history's final partial save interval (#3995) — the
-	// same durability courtesy the registry gets from its synchronous saves.
-	// Before the listener check: a server shut down before Start still owes
-	// its history a flush, and SaveNow is nil-safe and dirty-gated.
-	s.reachHistory.SaveNow()
-	s.httpMu.Lock()
-	srv := s.httpServer
-	s.httpMu.Unlock()
-	if srv == nil {
-		return nil
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return srv.Shutdown(ctx)
+	s.httpMu.Lock()
+	srv, workersDone := s.httpServer, s.hostedPodWorkersDone
+	s.httpMu.Unlock()
+	var err error
+	if srv != nil {
+		err = srv.Shutdown(ctx)
+	}
+	if workersDone != nil {
+		select {
+		case <-workersDone:
+		case <-ctx.Done():
+			if err == nil {
+				err = ctx.Err()
+			}
+		}
+	}
+	// Flush after the workers have stopped, including their alert updates.
+	s.reachHistory.SaveNow()
+	s.saveAlertState()
+	return err
 }
 
 func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
@@ -1693,6 +2136,14 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// retained to back GET /api/saas/admin/auth-rollout, where an operator can
 		// confirm no hive regressed after the cutover.
 		s.noteHeartbeatAuthPath(payload.HiveID, s.heartbeatBearerIsPerHive(presentedBearer, payload.HiveID))
+		// A self-service hive's accepted heartbeat is the liveness signal its
+		// registration expiry reads (#18060). Stamped only after the bearer
+		// bound this beat to the claimed ID.
+		if IsSelfServiceHiveID(payload.HiveID) {
+			if err := s.selfService.noteAcceptedHeartbeat(payload.HiveID, time.Now()); err != nil {
+				s.logger.Warn("self-service heartbeat stamp not persisted", "hive", payload.HiveID, "error", err)
+			}
+		}
 	}
 	// Adopt the spoke's reported dashboard-token hash into the hub's stored
 	// record — the reference spoke-relayed upgrade requests verify their proof
@@ -1700,6 +2151,10 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// hive can only set its OWN record), only for hosted hives that have a
 	// record, and only when the value is a well-formed digest that changed.
 	s.adoptSpokeDashboardTokenHash(&payload)
+	// Process owner action acknowledgment from self-service hives.
+	if payload.OwnerActionAck != "" && IsSelfServiceHiveID(payload.HiveID) {
+		s.recordOwnerActionResult(payload.HiveID, payload.OwnerActionAck, payload.OwnerActionResult)
+	}
 	// Normalize the reported SHA to the canonical short length up front so every
 	// downstream comparison is same-length against the hub's 7-char stored SHAs.
 	// (Spokes now build gitShort with `--short=7`; this covers any that predate
@@ -1747,6 +2202,8 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 		payload.Leaderboard[i].GitHubUsername = sanitizeField(lb.GitHubUsername)
 		payload.Leaderboard[i].HiveName = sanitizeField(lb.HiveName)
+		payload.Leaderboard[i].StagesCompleted = clampFleetCount(lb.StagesCompleted)
+		payload.Leaderboard[i].StageCredit = nil
 	}
 	safeOrg := payload.Org
 	safePrimary := payload.PrimaryRepo
@@ -1762,10 +2219,19 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			}
 			return safe
 		}(),
+		ProjectName: func() string {
+			if payload.ProjectName == nil {
+				return ""
+			}
+			return sanitizeProseField(strings.TrimSpace(*payload.ProjectName))
+		}(),
+		Description:       validatedHeartbeatDescription(payload.Description),
 		PrimaryRepo:       safePrimary,
 		AIAuthor:          sanitizeField(payload.AIAuthor),
 		AIAuthorEffective: sanitizeField(payload.AIAuthorEffective),
-		StartedAt:         sanitizeField(payload.StartedAt),
+		StartedAt:         sanitizeHeartbeatTime(payload.StartedAt),
+		AuditChainSeq:     clampInt64(payload.AuditChainSeq, 0, math.MaxInt64),
+		AuditChainHead:    sanitizeAuditChainHead(payload.AuditChainHead),
 		// Duplicate-instance detection. noteReporter returns "" until two
 		// distinct reporters have ALTERNATED (A→B→A), so a normal rollout
 		// (A→B, B stays) never trips it.
@@ -1776,7 +2242,7 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// esc() double-escaped it into "&amp;amp;" artifacts. An empty
 		// AdvisoryLastPostedAt is preserved as empty so the render/gate reads
 		// it as UNKNOWN rather than stale.
-		AdvisoryLastPostedAt:  sanitizeField(payload.AdvisoryLastPostedAt),
+		AdvisoryLastPostedAt:  sanitizeHeartbeatTime(payload.AdvisoryLastPostedAt),
 		AdvisoryFindingCount:  payload.AdvisoryFindingCount,
 		AdvisoryOverflowCount: payload.AdvisoryOverflowCount,
 		AdvisoryError:         sanitizeProseField(payload.AdvisoryError),
@@ -1788,6 +2254,7 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		ProviderLimitRebuffs:  clampInt(payload.ProviderLimitRebuffs, 0, 1_000_000),
 		ProviderLimitHiveWide: payload.ProviderLimitHiveWide,
 		ProviderLimitAgents:   sanitizeAgentNameList(payload.ProviderLimitAgents),
+		Providers:             sanitizeProviderStatuses(payload.Providers),
 		DashboardURL:          payload.DashboardURL,
 		PublicURLSelfCheck:    sanitizePublicURLSelfCheck(payload.PublicURLSelfCheck),
 		RouteExists:           sanitizeRouteExistenceCheck(payload.RouteExists),
@@ -1806,6 +2273,8 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		TotalTokens24h:         clampInt64(payload.Tokens24h, 0, 100_000_000_000),
 		ActionableIssues:       clampInt(payload.Governor.Issues, 0, 10_000),
 		ActionablePRs:          clampInt(payload.Governor.PRs, 0, 10_000),
+		OpenIssues:             clampInt(payload.Governor.OpenIssues, 0, 1_000_000),
+		OpenPRs:                clampInt(payload.Governor.OpenPRs, 0, 1_000_000),
 		LastWriteCapableKickAt: parseHeartbeatTime(payload.LastWriteCapableKickAt),
 		LastKickDisposition:    sanitizeHeartbeatField(payload.LastKickDisposition),
 		LastKickSkipReason:     sanitizeProseField(payload.LastKickSkipReason),
@@ -1814,15 +2283,9 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		ContributorCount:       clampInt(payload.Contributors.Registered, 0, 10_000),
 		ActiveContributors:     clampInt(payload.Contributors.Active, 0, 10_000),
 		Owner:                  sanitizeHeartbeatField(payload.Owner),
-		HiveType: func() string {
-			if payload.HiveType != "" {
-				return sanitizeHeartbeatField(payload.HiveType)
-			}
-			if strings.HasPrefix(payload.HiveID, "hosted-") || strings.HasPrefix(payload.HiveID, "saas-") {
-				return "hosted"
-			}
-			return "local"
-		}(),
+		// byo- hives are typed by the hub from the ID prefix, never from the
+		// payload (#18146); see hubAssignedHiveType.
+		HiveType:      hubAssignedHiveType(payload.HiveID, payload.HiveType),
 		IsPublic:      payload.IsPublic,
 		LastHeartbeat: time.Now().UTC().Format(time.RFC3339),
 		Health:        payload.Health,
@@ -1841,6 +2304,9 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			}
 			return sanitizeHeartbeatField(githubHostLabel(payload.GitHubHost))
 		}(),
+		ForgeKind:    sanitizeHeartbeatForgeKind(payload.ForgeKind),
+		ForgeBaseURL: sanitizeHeartbeatForgeBaseURL(payload.ForgeKind, payload.ForgeBaseURL),
+		ForgeLogin:   sanitizeHeartbeatForgeLogin(payload.ForgeKind, payload.ForgeLogin),
 		Agents: func() []AgentSummary {
 			for i := range payload.Agents {
 				payload.Agents[i].Name = sanitizeHeartbeatField(payload.Agents[i].Name)
@@ -1849,8 +2315,8 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 				// Timestamps are spoke-reported strings like every other field
 				// here. An unparseable value is later read as "unknown" by the
 				// inactive-agent rule, never as evidence of idleness.
-				payload.Agents[i].StartedAt = sanitizeHeartbeatField(payload.Agents[i].StartedAt)
-				payload.Agents[i].LastActivityAt = sanitizeHeartbeatField(payload.Agents[i].LastActivityAt)
+				payload.Agents[i].StartedAt = sanitizeHeartbeatTime(payload.Agents[i].StartedAt)
+				payload.Agents[i].LastActivityAt = sanitizeHeartbeatTime(payload.Agents[i].LastActivityAt)
 				// Pause provenance (#4041). Trigger and actor are identifiers
 				// ("dashboard-api", a GitHub login); the reason is prose the
 				// hover renders to a human; the timestamp keeps its colons via
@@ -1858,25 +2324,35 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 				payload.Agents[i].PausedTrigger = sanitizeHeartbeatField(payload.Agents[i].PausedTrigger)
 				payload.Agents[i].PausedBy = sanitizeHeartbeatField(payload.Agents[i].PausedBy)
 				payload.Agents[i].PausedReason = sanitizeProseField(payload.Agents[i].PausedReason)
-				payload.Agents[i].PausedAt = sanitizeField(payload.Agents[i].PausedAt)
-				// Fleet-divergence signals (#hub-fleet-view). Backend is a spoke-
-				// reported identifier (claude/copilot/gemini/…) and is sanitized
-				// like State/Mode. The remaining new signals — ExpectedActive,
+				payload.Agents[i].PausedAt = sanitizeHeartbeatTime(payload.Agents[i].PausedAt)
+				// Fleet-divergence signals (#hub-fleet-view). Backend and Model are
+				// spoke-reported identifiers (claude/copilot/gemini/…, a model id)
+				// and are sanitized like State/Mode. The remaining new signals — ExpectedActive,
 				// CanOpenIssue, CanOpenPR, CanMerge, Enabled — are bools with no
 				// injectable surface, so they pass through unchanged; they are
 				// acknowledged here so a future reader sees every new field was
 				// considered by the sanitize pass.
 				payload.Agents[i].Backend = sanitizeHeartbeatField(payload.Agents[i].Backend)
+				payload.Agents[i].Model = sanitizeHeartbeatField(payload.Agents[i].Model)
 				payload.Agents[i].Restarts.Total = clampInt(payload.Agents[i].Restarts.Total, 0, 1_000_000)
 				payload.Agents[i].Restarts.Last24h = clampInt(payload.Agents[i].Restarts.Last24h, 0, 1_000_000)
-				payload.Agents[i].Restarts.LastRestartAt = sanitizeField(payload.Agents[i].Restarts.LastRestartAt)
+				payload.Agents[i].Restarts.LastRestartAt = sanitizeHeartbeatTime(payload.Agents[i].Restarts.LastRestartAt)
 				payload.Agents[i].Restarts.LastReason = sanitizeProseField(payload.Agents[i].Restarts.LastReason)
 				payload.Agents[i].Restarts.PodRestarts = clampInt(payload.Agents[i].Restarts.PodRestarts, 0, 1_000_000)
 				payload.Agents[i].StartBlockedReason = sanitizeProseField(payload.Agents[i].StartBlockedReason)
 				payload.Agents[i].StartFailureReason = sanitizeProseField(payload.Agents[i].StartFailureReason)
 				payload.Agents[i].StartFailureCount = clampInt(payload.Agents[i].StartFailureCount, 0, 1_000_000)
-				payload.Agents[i].StartFailureLastAt = sanitizeField(payload.Agents[i].StartFailureLastAt)
+				payload.Agents[i].StartFailureLastAt = sanitizeHeartbeatTime(payload.Agents[i].StartFailureLastAt)
 				payload.Agents[i].StartFailureSignal = sanitizeHeartbeatField(payload.Agents[i].StartFailureSignal)
+				// BackendAuth (#6558): Status is a closed identifier set
+				// (crux.BackendAuthUnlicensed etc.), Since a timestamp, and
+				// LastError prose from the offending pane line — same
+				// treatment as the other three field kinds beside it.
+				payload.Agents[i].BackendAuthStatus = sanitizeHeartbeatField(payload.Agents[i].BackendAuthStatus)
+				payload.Agents[i].BackendAuthSince = sanitizeHeartbeatTime(payload.Agents[i].BackendAuthSince)
+				payload.Agents[i].BackendAuthLastError = sanitizeProseField(payload.Agents[i].BackendAuthLastError)
+				// BackendAuthRefreshable (ADR-0024) is a *bool: no injectable
+				// surface, passes through unchanged.
 			}
 			const maxAgents = 50
 			if len(payload.Agents) > maxAgents {
@@ -1896,6 +2372,8 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			return payload.Leaderboard
 		}(),
 		Online:            true,
+		StatsStale:        payload.StatsStale,
+		ForgeUnreachable:  payload.ForgeUnreachable,
 		GitHubAppRequired: payload.GitHubAppRequired,
 		// GitHubAppPermIssue is a full sentence the drift hover renders
 		// verbatim ("The GitHub App is configured but has no installation.
@@ -1903,6 +2381,8 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// identifier sanitizer stripped every space out of it.
 		GitHubAppPermIssue:       sanitizeProseField(payload.GitHubAppPermIssue),
 		GitHubAppState:           sanitizeHeartbeatField(payload.GitHubAppState),
+		PRGateCause:              sanitizeHeartbeatField(payload.PRGateCause),
+		PRGateDependsOn:          payload.PRGateDependsOn,
 		GitHubAppTokenStatus:     sanitizeHeartbeatField(payload.GitHubAppTokenStatus),
 		GitHubAppTokenLastMintAt: sanitizeField(payload.GitHubAppTokenLastMintAt),
 		GitHubAppTokenError:      sanitizeProseField(payload.GitHubAppTokenError),
@@ -1942,9 +2422,13 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		BudgetExhausted:      payload.BudgetExhausted,
 		BudgetIgnored:        payload.BudgetIgnored,
 		HoldTotal:            clampFleetCount(payload.HoldTotal),
-		AwaitingReview:       clampFleetCount(payload.AwaitingReview),
-		SLAViolations:        clampFleetCount(payload.SLAViolations),
-		TasksCompleted7d:     clampFleetCount(payload.TasksCompleted7d),
+		DataVolume:           payload.DataVolume,
+		// Booleans only, nothing to sanitize; nil (no tunnel / old spoke)
+		// passes through as nil so the row shows nothing (#24407).
+		HubTunnel:        payload.HubTunnel,
+		AwaitingReview:   clampFleetCount(payload.AwaitingReview),
+		SLAViolations:    clampFleetCount(payload.SLAViolations),
+		TasksCompleted7d: clampFleetCount(payload.TasksCompleted7d),
 		// Remediation-hint detectors (#5577): sanitized + clamped, never the
 		// raw payload. nil stays nil ("not measured") and is carried forward
 		// below; a measured empty value stays empty and overwrites.
@@ -1967,6 +2451,9 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// Component reach (#3993): sanitized + clipped, never the raw spoke
 		// report — see sanitizeComponentReach for the bounds. Storage only.
 		ComponentReach: sanitizeComponentReach(payload.ComponentReach),
+		Compliance:     sanitizeCompliance(payload.Compliance),
+		Evidence:       sanitizeEvidence(payload.Evidence),
+		Improve:        sanitizeImprove(payload.Improve),
 		// Per-repo output activity (hive-health): sanitized/clamped, never the
 		// raw payload. The collected-at + window travel with it so the verdict
 		// can age the summary.
@@ -1974,7 +2461,17 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		RepoActivityCollectedAt:      parseHeartbeatTime(payload.RepoActivityCollectedAt),
 		RepoActivityWindowHours:      clampInt(payload.RepoActivityWindowHours, 0, repoActivityMaxWindowHours),
 		RepoActivityCountWindowHours: clampInt(payload.RepoActivityCountWindowHours, 0, repoActivityMaxWindowHours),
+		Runs:                         sanitizeRunsSummary(payload.Runs),
 	}
+
+	// Fleet-wide agent backend-auth canary (#6558): computed hub-side from
+	// the just-sanitized entry.Agents, exactly once per heartbeat, so the
+	// registry always carries the current verdict rather than a stale one
+	// from whenever an operator last looked.
+	authHealth := evaluateAuthHealth(entry.Agents, time.Now())
+	entry.AuthHealth = authHealth.Status
+	entry.AuthHealthReason = authHealth.Reason
+	entry.AuthHealthSince = authHealth.Since
 
 	// Fleet error-rate history (#3995, phase 2c): fold this beat's rolling
 	// window_1h buckets into the hub's per-component retention ring. Runs on
@@ -2004,16 +2501,18 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// spoke's self-report — is what entry.IsPublic must reflect. nil means "no
 	// SaaS record" (a bare/BYO spoke), in which case the spoke's own report stands.
 	var saasVisibility *bool
+	// The cluster the hub's own SaaS record places this hive on — never the
+	// spoke's self-report nor the defaultClusterID fallback. Delivered back to
+	// spokes that report no cluster_id (see heartbeatClusterIDToDeliver).
+	saasClusterID := ""
 	if sh := loadSaaSHive(payload.HiveID); sh != nil {
 		hasSaaSRecord = true
 		clusterID = sh.ClusterID
+		saasClusterID = sh.ClusterID
 		entry.ProvStatus = sh.Status
 		isPub := sh.IsPublic
 		saasVisibility = &isPub
-		// The SaaS store is authoritative for the operator-editable display name
-		// (handleRenameHive persists it here), so overlay it onto the registry
-		// entry the dashboard renders. The spoke never reports this, so a blank
-		// ProjectName simply leaves the client on its org/repo fallback label.
+		// Hosted names remain authoritative over the spoke's report.
 		entry.ProjectName = sh.ProjectName
 		// SECURITY (C1/N3, CWE-639): Owner is an authorization principal — every
 		// saas.go handler gates writes on `h.Owner == username`. The SaaS store is
@@ -2043,6 +2542,15 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if saasVisibility != nil {
 		entry.IsPublic = *saasVisibility
 	}
+	// Self-service (byo-) hives carry their owner's public-directory choice
+	// on the stored record; when set it is authoritative over the spoke's
+	// self-report, mirroring the SaaS overlay above (#23411). Legacy
+	// records without a choice keep the spoke's report.
+	if saasVisibility == nil && IsSelfServiceHiveID(payload.HiveID) && s.selfService != nil {
+		if rec, ok := s.selfService.get(payload.HiveID); ok && rec.IsPublic != nil {
+			entry.IsPublic = *rec.IsPublic
+		}
+	}
 	if clusterID == "" && payload.ClusterID != "" {
 		clusterID = sanitizeHeartbeatField(payload.ClusterID)
 	}
@@ -2054,15 +2562,36 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		entry.ClusterName = c.Name
 	}
 
+	entry.SpokeReportedUpgrading = payload.Upgrading
+	entry.SpokeAutoUpgrade = payload.AutoUpgrade
+	if IsSelfServiceHiveID(payload.HiveID) {
+		entry.SelfServiceUpgrade = sanitizeSelfServiceUpgrade(payload.SelfServiceUpgrade)
+	}
 	if payload.Upgrading {
 		entry.Upgrading = true
 	}
+	// UpgradeDrainUntil is parsed below, once the entry's UpgradeStartedAt is
+	// settled, because its cap is anchored to the start clock.
+	entry.UpgradeDrain = payload.UpgradeDrain
 
 	// A spoke that explicitly reports a FAILED upgrade must not be left showing
 	// the "Upgrading" spinner, and must not be re-instructed on a loop. Record
 	// the cause so operators can see WHY, and drop the pending instruction: the
 	// spoke has already exhausted its own retry budget, so re-sending the same
 	// target every heartbeat only reproduces the failure.
+	if payload.UpgradePendingRestart && !payload.UpgradeFailed {
+		// The spoke could not patch its Deployment but is restarting onto a
+		// floating tag that will re-pull. Still in flight: keep the latch,
+		// keep the cause visible, and spend no failed attempt on it.
+		entry.Upgrading = true
+		entry.UpgradeRestartFallback = sanitizeProseField(payload.UpgradeError)
+		s.logger.Warn("heartbeat: spoke could not patch its Deployment, falling back to a process restart",
+			"hive_id", payload.HiveID,
+			"from", payload.GitHash,
+			"to", payload.UpgradeTargetSHA,
+			"hint", payload.UpgradeError,
+		)
+	}
 	if payload.UpgradeFailed {
 		entry.Upgrading = false
 		entry.UpgradeFailed = true
@@ -2099,6 +2628,12 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			if entry.SnapshotURL == "" {
 				entry.SnapshotURL = h.SnapshotURL
 			}
+			// A beat without the audit chain head (old spoke, minimal
+			// liveness beat) keeps the last one reported, so the next full
+			// beat is compared against it rather than against zero.
+			if entry.AuditChainSeq == 0 {
+				entry.AuditChainSeq, entry.AuditChainHead = h.AuditChainSeq, h.AuditChainHead
+			}
 			// Project-identity carry-forward for DEGRADED beats. Three beat
 			// classes legitimately omit project fields: the pre-restart
 			// "upgrading" beat (a minimal payload, and the LAST beat the hub
@@ -2117,7 +2652,13 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			// the SAME org: a reassignment/reset changes the org (a reset slot
 			// reports its synthetic "available-<id>" org), and the old
 			// tenant's repos must never survive it.
-			if payload.Upgrading || payload.StatsStale || payload.UpgradeFailed {
+			if payload.Upgrading || payload.StatsStale || payload.UpgradeFailed || payload.UpgradePendingRestart {
+				if entry.SelfServiceUpgrade == nil {
+					entry.SelfServiceUpgrade = h.SelfServiceUpgrade
+				}
+				if entry.DashboardURL == "" && h.DashboardURL != "" {
+					entry.DashboardURL = h.DashboardURL
+				}
 				if entry.Org == "" && h.Org != "" {
 					entry.Org = h.Org
 				}
@@ -2128,10 +2669,36 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 					if len(entry.Repos) == 0 && len(h.Repos) > 0 {
 						entry.Repos = h.Repos
 					}
+					// The identity-only minimal beat carries no forge
+					// fields; without this a Forgejo hive falls back to a
+					// github.com pill and link until the next full collect.
+					if entry.ForgeKind == "" && h.ForgeKind != "" {
+						entry.ForgeKind, entry.ForgeBaseURL, entry.ForgeLogin = h.ForgeKind, h.ForgeBaseURL, h.ForgeLogin
+					}
+				}
+				if entry.StartedAt == "" && h.StartedAt != "" {
+					entry.StartedAt = h.StartedAt
 				}
 				// Name was computed from the payload's (possibly empty)
 				// fields at build time — recompute it from the carried ones.
 				entry.Name = entry.Org + "/" + entry.PrimaryRepo
+			}
+			if payload.StatsStale && !payload.FreshAgentStats {
+				entry.Agents = h.Agents
+				entry.AgentCount = h.AgentCount
+				entry.Health = h.Health
+				entry.LastWriteCapableKickAt = h.LastWriteCapableKickAt
+				entry.LastKickDisposition = h.LastKickDisposition
+				entry.LastKickSkipReason = h.LastKickSkipReason
+				entry.NotWritableQueued = h.NotWritableQueued
+				entry.ProviderLimitReason = h.ProviderLimitReason
+				entry.ProviderLimitRebuffs = h.ProviderLimitRebuffs
+				entry.ProviderLimitHiveWide = h.ProviderLimitHiveWide
+				entry.ProviderLimitAgents = h.ProviderLimitAgents
+				entry.Providers = h.Providers
+				entry.AgentErrorStreaks = h.AgentErrorStreaks
+				entry.ConsentWedged = h.ConsentWedged
+				entry.NoCadenceAgents = h.NoCadenceAgents
 			}
 			// SECURITY (C1/N3, CWE-639): for an EXISTING entry, Owner is never taken
 			// from the heartbeat body. When this hive has an authoritative SaaS
@@ -2201,6 +2768,9 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			if entry.HoldTotal == nil && h.HoldTotal != nil {
 				entry.HoldTotal = h.HoldTotal
 			}
+			if entry.DataVolume == nil && h.DataVolume != nil {
+				entry.DataVolume = h.DataVolume
+			}
 			if entry.AwaitingReview == nil && h.AwaitingReview != nil {
 				entry.AwaitingReview = h.AwaitingReview
 			}
@@ -2233,6 +2803,15 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			if entry.ComponentReach == nil && h.ComponentReach != nil {
 				entry.ComponentReach = h.ComponentReach
 			}
+			if entry.Compliance == nil && h.Compliance != nil {
+				entry.Compliance = h.Compliance
+			}
+			if entry.Evidence == nil && h.Evidence != nil {
+				entry.Evidence = h.Evidence
+			}
+			if entry.Improve == nil && h.Improve != nil {
+				entry.Improve = h.Improve
+			}
 			// Carry the last real repo-activity summary forward when this beat
 			// omits it (minimal upgrade-beat, or a spoke whose collector hasn't
 			// re-warmed from /data/activity.json yet). The collected-at and
@@ -2249,10 +2828,7 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			// carryAdvisoryPostTime for why that is the difference between a
 			// wedged digest being flagged and being invisible forever.
 			carryAdvisoryPostTime(&entry, h)
-			branchForLatest := payload.GitBranch
-			if branchForLatest == "" {
-				branchForLatest = "v2"
-			}
+			branchForLatest := s.upgradeBranchOrDefault(payload.GitBranch)
 			registryLatestSHA := getLatestSHAForBranch(branchForLatest)
 			// The orphan-sweep retry budget is HUB-side state and must survive
 			// ordinary heartbeats. The rebuilt entry starts from the payload
@@ -2310,8 +2886,13 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			// hub auto-rolled mid-switch).
 			channelTarget := isReleaseChannel(h.UpgradeTarget)
 			channelSatisfied := imageTagOf(sanitizeImageRef(payload.ImageRef)) == h.UpgradeTarget
+			pendingHeartbeatTarget := s.heartbeatUpgrade[payload.HiveID]
+			pendingHeartbeatSatisfied := pendingHeartbeatTarget == "" ||
+				sameCommit(payload.GitHash, pendingHeartbeatTarget) ||
+				(registryLatestSHA != "" && sameCommit(payload.GitHash, registryLatestSHA)) ||
+				commitAtOrAheadOfTarget(payload.GitHash, pendingHeartbeatTarget, s.logger)
 			floatingAtLatest := h.Upgrading && !payload.Upgrading && imageTagIsMutable(payload.ImageRef) &&
-				(!channelTarget || channelSatisfied)
+				(!channelTarget || channelSatisfied) && pendingHeartbeatSatisfied
 			if floatingAtLatest {
 				entry.Upgrading = false
 				entry.UpgradeTarget = ""
@@ -2381,6 +2962,16 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			// live clock would repeat the #2725 reset-every-retry bug — and
 			// stamp now only when no clock has ever existed.
 			stampObservedUpgrade(&entry, h.UpgradeStartedAt)
+			entry.UpgradeDrainUntil = parseUpgradeDrainUntil(payload.UpgradeDrainUntil, entry.UpgradeStartedAt, time.Now())
+			// The restart-fallback note lives exactly as long as the latch: an
+			// ordinary beat never repeats it, so carry it while the upgrade is
+			// still in flight and let it drop with the latch on completion.
+			if entry.Upgrading && entry.UpgradeRestartFallback == "" {
+				entry.UpgradeRestartFallback = h.UpgradeRestartFallback
+			}
+			if !entry.Upgrading {
+				entry.UpgradeRestartFallback = ""
+			}
 			// Sparkline history: sample every 15 min, keep 7 days (672 points)
 			const sparkSampleInterval = 15 * 60 // seconds
 			const sparkMaxPoints = 672
@@ -2397,6 +2988,15 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 				if len(entry.PRHistory) > sparkMaxPoints {
 					entry.PRHistory = entry.PRHistory[len(entry.PRHistory)-sparkMaxPoints:]
 				}
+			}
+			// Older spokes omit this field; preserve the last reported name.
+			if !hasSaaSRecord && payload.ProjectName == nil {
+				entry.ProjectName = h.ProjectName
+			}
+			// Legacy and degraded beats can omit the field. An explicit empty
+			// string from a current spoke clears the stored description.
+			if payload.Description == nil {
+				entry.Description = h.Description
 			}
 			s.registry.Hives[i] = entry
 			found = true
@@ -2433,9 +3033,15 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// no previous beat to carry a clock from — stamp it now so the badge
 		// never renders without its elapsed counter.
 		stampObservedUpgrade(&entry, time.Time{})
+		entry.UpgradeDrainUntil = parseUpgradeDrainUntil(payload.UpgradeDrainUntil, entry.UpgradeStartedAt, time.Now())
 		s.registry.Hives = append(s.registry.Hives, entry)
 	}
 	s.registry.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	// Activity digest (#15951): stored only once the beat is authenticated and
+	// accepted into the registry. Recorded while still holding s.mu so a
+	// concurrent delete (which forgets under s.mu) cannot leave a stale digest
+	// behind (#16010). activityStore.mu is a leaf lock, so taking it here is safe.
+	activityAck := s.activity.record(payload.HiveID, payload.Activity, time.Now().UTC())
 	s.mu.Unlock()
 
 	// Timeline: record whatever changed on this beat. Nothing is written when
@@ -2445,6 +3051,18 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		s.recordHeartbeatTransitions(&prevEntry, &entry)
 	} else {
 		s.recordTimeline(entry.ID, TimelineCameOnline, "hive registered with the hub for the first time", "")
+	}
+
+	// Auth-health down-transition notification (#6558): ONE Slack DM to the
+	// hive owner the moment auth_health enters "down", reusing the exact
+	// notification plumbing notifyOwnerAccessRequest already uses (there is
+	// no hub-side email sender). prevEntry is the zero value when hadPrev is
+	// false (brand-new hive), whose AuthHealth is "" != down, so a hive that
+	// heartbeats "down" on its very FIRST beat (a fresh restart inheriting an
+	// already-broken credential) still notifies once, while a hive beating
+	// "down" every 2 minutes for hours does not spam.
+	if entry.AuthHealth == AuthHealthDown && prevEntry.AuthHealth != AuthHealthDown {
+		s.notifyOwnerAuthHealthDown(entry)
 	}
 
 	// Sample the fleet-total token trend. Deliberately AFTER s.mu.Unlock():
@@ -2471,16 +3089,24 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// Store heartbeat-reported cluster health so the hub can use it as a
 	// fallback when it cannot reach the cluster directly via kubectl.
 	if payload.ClusterHealth != nil && entry.ClusterID != "" {
+		now := time.Now()
+		stored := false
 		s.heartbeatHealthMu.Lock()
-		s.heartbeatHealth[entry.ClusterID] = &HeartbeatHealthEntry{
-			Report:     payload.ClusterHealth,
-			ReceivedAt: time.Now(),
+		prev := s.heartbeatHealth[entry.ClusterID]
+		if shouldReplaceHeartbeatHealth(prev, payload.ClusterHealth, now) {
+			s.heartbeatHealth[entry.ClusterID] = &HeartbeatHealthEntry{
+				Report:     payload.ClusterHealth,
+				ReceivedAt: now,
+			}
+			stored = true
 		}
 		s.heartbeatHealthMu.Unlock()
-		s.logger.Debug("stored heartbeat cluster health",
+		s.logger.Debug("received heartbeat cluster health",
 			"hive_id", payload.HiveID,
 			"cluster_id", entry.ClusterID,
 			"nodes", len(payload.ClusterHealth.Nodes),
+			"node_health_error", payload.ClusterHealth.NodeHealthError,
+			"stored", stored,
 		)
 	}
 
@@ -2497,16 +3123,18 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	)
 
 	// Build the heartbeat response with version info for all spokes.
-	branch := payload.GitBranch
-	if branch == "" {
-		branch = "v2"
-	}
+	branch := s.upgradeBranchOrDefault(payload.GitBranch)
 	latestSHA := getLatestSHAForBranch(branch)
 	resp := HeartbeatResponse{
 		OK:         true,
 		HubGitHash: s.hubGitHash,
 		LatestSHA:  latestSHA,
 	}
+	resp.SelfExperimentFlag = s.selfExperimentFlagForHeartbeat(payload.HiveID, payload.SelfExperimentsOptIn)
+	resp.ActivityETag = activityAck
+	resp.ActivityEventsAck = s.activity.eventsAck(payload.HiveID)
+	resp.Protocol = heartbeatProtocolAckFor(payload.Protocol)
+	s.applyPermissionsManifest(&resp, &payload)
 
 	if entry.IsPublic != payload.IsPublic {
 		resp.IsPublic = &entry.IsPublic
@@ -2564,7 +3192,7 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// after projectConfigForHiveID would re-send an api_url that has already
 	// landed. No-op (and silent) for every hive with no outstanding switch,
 	// which is all of them until an operator runs one.
-	s.adoptSpokeForge(payload.HiveID, payload.GitHubHost)
+	s.adoptSpokeForgeFromHeartbeat(&payload)
 
 	// Retroactively mint the vanity host for a hive CLAIMED BEFORE the vanity
 	// feature existed. VanityURL is otherwise written only at assign time, so
@@ -2608,6 +3236,21 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			"hive_id", payload.HiveID, "gateway", gw.Name, "default_model", gw.DefaultModel)
 	}
 
+	// Deliver the hub-known cluster id to a spoke that reports none. Spokes
+	// provisioned before the template rendered hub.cluster_id / HIVE_CLUSTER_ID
+	// (#11432) never attach cluster_health, and on pull_only clusters the hub
+	// cannot re-render their Deployments — the heartbeat is the only channel.
+	if cid := heartbeatClusterIDToDeliver(saasClusterID, payload.ClusterID); cid != "" {
+		resp.ClusterID = cid
+		s.logger.Info("heartbeat: delivering cluster_id to spoke that reports none",
+			"hive_id", payload.HiveID, "cluster_id", cid)
+	}
+
+	// Deliver the cluster's host_aliases on every beat so the spoke converges
+	// its own Deployment, including on push-reported clusters the hub cannot
+	// patch (#18637). Keyed on the SaaS record's cluster, never the report.
+	resp.HostAliases = s.hostAliasesForHeartbeat(saasClusterID)
+
 	// Check if the hive should self-upgrade via heartbeat response.
 	//
 	// Three upgrade paths, all controlled by a single toggle:
@@ -2631,6 +3274,12 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// runs (a spoke that already landed somewhere must not stay latched), and
 	// armed targets are left in place so resuming delivers them again.
 	spokePauseSw, spokeUpgradesPausedNow := s.spokeUpgradesPaused()
+	// Digest pin (digest_pin.go, #6267): a pinned hive is held at an immutable
+	// digest by an operator's explicit decision, independent of the admin
+	// pause. Every image directive below - the tracked-channel re-arm, an
+	// armed SwitchToTag, an UpgradeTo of either flavour - is withheld while it
+	// holds. The pin is lifted only by handleUnpinDigest, never by a beat.
+	digestPinnedNow := saasHive.DigestPinned()
 
 	// Pending branch switch (image-tag change) delivered via heartbeat for
 	// clusters the hub can't kubectl-reach. Takes precedence over a plain
@@ -2653,8 +3302,28 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// The pause guard leads: a re-arm IS a delivery decision (the very next
 	// branch would put the tag on the wire), and the aggressive self-healing
 	// here is exactly what an admin reaching for the kill switch needs stopped.
-	if !spokeUpgradesPausedNow && switchTag == "" && saasHive != nil && isReleaseChannel(saasHive.TrackedChannel) &&
-		!payload.Upgrading && payload.ImageRef != "" &&
+	// The pin guard sits beside the pause guard for the same reason: a
+	// digest-pinned Deployment reports no tag at all, so without it every
+	// beat of a rolled-back channel hive read as drift and was "healed" back
+	// onto the channel head - the rollback silently reverting (#6267).
+	if digestPinnedNow && switchTag == "" && isReleaseChannel(saasHive.TrackedChannel) && payload.ImageRef != "" {
+		s.logger.Debug("heartbeat: tracked-channel re-arm skipped - hive is pinned to a digest",
+			"hive_id", payload.HiveID, "channel", saasHive.TrackedChannel,
+			"pinned_digest", saasHive.DigestPin.Digest, "pinned_by", saasHive.DigestPin.By,
+			"reported_image", payload.ImageRef)
+	}
+	// A follower on the SHA tag it was just sent as UpgradeTo pinned there
+	// because its channel lagged the target (#10719). Switching it back now
+	// rolls the pod a second time onto a channel that may still be behind;
+	// the next upgrade returns it to the channel tag in the same roll (#17978).
+	pinnedToSentTarget := saasHive != nil && isReleaseChannel(saasHive.TrackedChannel) &&
+		s.channelPinSentMatches(payload.HiveID, saasHive.TrackedChannel, imageTagOf(sanitizeImageRef(payload.ImageRef)))
+	if pinnedToSentTarget && switchTag == "" && !payload.Upgrading {
+		s.logger.Debug("heartbeat: tracked-channel re-arm skipped - follower is pinned to the upgrade target it was sent",
+			"hive_id", payload.HiveID, "channel", saasHive.TrackedChannel, "reported_image", payload.ImageRef)
+	}
+	if !spokeUpgradesPausedNow && !digestPinnedNow && switchTag == "" && saasHive != nil && isReleaseChannel(saasHive.TrackedChannel) &&
+		!payload.Upgrading && payload.ImageRef != "" && !pinnedToSentTarget &&
 		imageTagOf(sanitizeImageRef(payload.ImageRef)) != saasHive.TrackedChannel {
 		switchTag = saasHive.TrackedChannel
 		s.mu.Lock()
@@ -2674,9 +3343,18 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// re-instructed forever. The branch inference stays as the fallback
 		// for older spokes whose heartbeat omits image_ref.
 		switchDone := payload.ImageRef != "" && imageTagOf(payload.ImageRef) == switchTag
-		if switchDone || (payload.GitBranch != "" && branchToTag(payload.GitBranch)+"-latest" == switchTag) {
+		// git_branch is completion evidence ONLY for a spoke too old to report
+		// its image ref. A release-channel image is built from a branch, so a
+		// :stable spoke reports git_branch "v4" while its Deployment still
+		// tracks :stable; accepting that for a stable→v4 switch declared the
+		// switch complete on the first beat, cleared the latch, and left the
+		// Deployment on :stable forever (kalantar-msb, 2026-09-09) — the
+		// branch tip then looked "27 behind" and could never be reached.
+		legacyBranchDone := payload.ImageRef == "" && payload.GitBranch != "" && branchToTag(payload.GitBranch)+"-latest" == switchTag
+		if switchDone || legacyBranchDone {
 			s.mu.Lock()
 			delete(s.heartbeatSwitchTag, payload.HiveID)
+			delete(s.heartbeatSwitchSent, payload.HiveID)
 			for i := range s.registry.Hives {
 				if s.registry.Hives[i].ID == payload.HiveID {
 					s.clearUpgradeLatch(i)
@@ -2691,8 +3369,30 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			s.logger.Debug("heartbeat: switch instruction withheld — spoke upgrades are paused",
 				"hive_id", payload.HiveID, "tag", switchTag,
 				"paused_by", spokePauseSw.By, "paused_at", spokePauseSw.At)
+		} else if digestPinnedNow {
+			// A switch armed before the pin would overwrite the digest.
+			s.logger.Debug("heartbeat: switch instruction withheld - hive is pinned to a digest",
+				"hive_id", payload.HiveID, "tag", switchTag,
+				"pinned_digest", saasHive.DigestPin.Digest, "pinned_by", saasHive.DigestPin.By)
+		} else if sent, recent := s.switchRecentlySent(payload.HiveID, switchTag, time.Now()); recent {
+			// Already on the wire for this tag within the resend window. The
+			// spoke that answers this beat is the OLD pod — it reports the old
+			// tag until the new pod is Ready and replaces it — so re-sending
+			// now would only re-stamp the Deployment and kill the new pod
+			// mid-init (see heartbeatSwitchSent). A spoke whose PATCH actually
+			// failed gets the tag again once the window elapses.
+			s.logger.Debug("heartbeat: switch instruction withheld — sent recently, letting the rollout land",
+				"hive_id", payload.HiveID, "tag", switchTag, "sent_at", sent.At, "resend_after", switchResendInterval)
 		} else {
 			resp.SwitchToTag = switchTag
+			s.mu.Lock()
+			// Lazily initialised: test fixtures (and any HubServer built
+			// outside NewHubServer) leave this map nil.
+			if s.heartbeatSwitchSent == nil {
+				s.heartbeatSwitchSent = make(map[string]switchSend)
+			}
+			s.heartbeatSwitchSent[payload.HiveID] = switchSend{Tag: switchTag, At: time.Now()}
+			s.mu.Unlock()
 			s.logger.Info("heartbeat: instructing spoke to switch branch image",
 				"hive_id", payload.HiveID, "tag", switchTag)
 		}
@@ -2714,6 +3414,129 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		hbTarget = ""
 	}
 
+	// Delivery-time guard for the hub-managed fallback: whatever armed
+	// hbTarget, a spoke on a release channel can only land on the commit its
+	// channel tag carries. If the armed target is anything else (a branch tip
+	// armed before #6294, or by a path that still reads the tip), re-aim it at
+	// the channel's commit — or drain it when the spoke is already there.
+	// Without this a :stable spoke armed at the v4 tip re-pulls :stable, comes
+	// back on the same commit, and is re-told to upgrade on every beat:
+	// "Upgrading" forever, ✓ on the SHA (12 spokes on 2026-09-09).
+	var hbReach upgradeReachability
+	if hbTarget != "" && payload.GitHash != "" {
+		trackedChannel := ""
+		if saasHive != nil {
+			trackedChannel = saasHive.TrackedChannel
+		}
+		if channel := spokeReleaseChannel(payload.ImageRef, trackedChannel); channel != "" {
+			reach := s.reachableUpgradeTarget(branch, payload.ImageRef, trackedChannel)
+			hbReach = reach
+			switch {
+			case !reach.Resolved || reach.SHA == "":
+				// Unknown reachable set: do not deliver a target we cannot vouch for.
+				s.logger.Warn("heartbeat: hub-managed upgrade withheld — the spoke's release channel did not resolve to a commit",
+					"hive_id", payload.HiveID, "channel", channel, "armed_target", hbTarget)
+				hbTarget = ""
+			case sameCommit(payload.GitHash, reach.SHA) || commitAtOrAheadOfTarget(payload.GitHash, reach.SHA, s.logger):
+				if !sameCommit(payload.GitHash, reach.SHA) {
+					// The armed target is being re-aimed at the channel, and the
+					// spoke already runs a DESCENDANT of what the channel carries.
+					// Delivering the channel commit here would roll the hive
+					// backwards. Refuse explicitly — a silent drain left operators
+					// reading the resulting roll as "rolled externally" with no
+					// record of why.
+					s.logger.Warn("heartbeat: refusing to instruct an older target — the spoke is ahead of its release channel's commit; draining the armed upgrade instead of rolling the hive back",
+						"hive_id", payload.HiveID, "channel", channel,
+						"running", payload.GitHash, "channel_sha", reach.SHA, "armed_target", hbTarget)
+				}
+				s.logger.Info("heartbeat: draining hub-managed upgrade — spoke is at its release channel's commit",
+					"hive_id", payload.HiveID, "channel", channel, "current", payload.GitHash, "armed_target", hbTarget)
+				s.mu.Lock()
+				delete(s.heartbeatUpgrade, payload.HiveID)
+				for i := range s.registry.Hives {
+					if s.registry.Hives[i].ID == payload.HiveID {
+						s.clearUpgradeLatch(i)
+						break
+					}
+				}
+				s.mu.Unlock()
+				hbTarget = ""
+			case !commitOrderProvenNewer(payload.GitHash, reach.SHA, s.logger):
+				// The channel's commit is not provably ahead of what the hive
+				// runs, whether or not the armed target already names it, so
+				// delivering it could hand the spoke a rollback. Withhold this
+				// beat; the resolve this call kicked decides the next one. The
+				// armed entry itself is left intact.
+				s.logger.Debug("heartbeat: hub-managed upgrade withheld — the channel's commit is not proven newer than the running build",
+					"hive_id", payload.HiveID, "channel", channel,
+					"running", payload.GitHash, "channel_sha", reach.SHA, "armed_target", hbTarget)
+				hbTarget = ""
+			default:
+				s.logger.Info("heartbeat: re-aiming hub-managed upgrade at the spoke's release channel",
+					"hive_id", payload.HiveID, "channel", channel, "armed_target", hbTarget, "reachable", reach.SHA)
+				s.mu.Lock()
+				s.heartbeatUpgrade[payload.HiveID] = reach.SHA
+				for i := range s.registry.Hives {
+					if s.registry.Hives[i].ID == payload.HiveID {
+						s.registry.Hives[i].UpgradeTarget = reach.SHA
+						break
+					}
+				}
+				s.mu.Unlock()
+				hbTarget = reach.SHA
+			}
+		}
+	}
+	if hbTarget != "" {
+		var cluster *ClusterConfig
+		if saasHive != nil {
+			cluster = s.clusterForHive(saasHive)
+		}
+		kubectlReachable := cluster != nil && cluster.KubectlReachable()
+		s.mu.RLock()
+		lastDirectPatch := s.heartbeatFallbackDirectPatch[payload.HiveID]
+		s.mu.RUnlock()
+		shouldPatch, directPatchReason := shouldPatchHeartbeatFallbackDirectly(heartbeatFallbackDirectPatchInput{
+			HubManaged:       saasHive != nil && !spokeManaged,
+			Paused:           spokeUpgradesPausedNow,
+			DigestPinned:     digestPinnedNow,
+			KubectlReachable: kubectlReachable,
+			Target:           hbTarget,
+			Current:          payload.GitHash,
+			UpgradeStarted:   entry.UpgradeStartedAt,
+			Now:              time.Now(),
+			LastPatch:        lastDirectPatch,
+		})
+		if shouldPatch {
+			attempts := lastDirectPatch.Attempts + 1
+			now := time.Now()
+			s.mu.Lock()
+			if s.heartbeatFallbackDirectPatch == nil {
+				s.heartbeatFallbackDirectPatch = make(map[string]heartbeatFallbackDirectPatchRecord)
+			}
+			s.heartbeatFallbackDirectPatch[payload.HiveID] = heartbeatFallbackDirectPatchRecord{
+				Target:   hbTarget,
+				At:       now,
+				Attempts: attempts,
+			}
+			s.mu.Unlock()
+			s.logger.Info("heartbeat fallback exhausted — patching Deployment image directly",
+				"hive_id", payload.HiveID,
+				"from", payload.GitHash,
+				"to", hbTarget,
+				"attempts", attempts)
+			if err := s.patchHeartbeatFallbackDirectly(saasHive, cluster, hbTarget); err != nil {
+				s.logger.Warn("heartbeat fallback direct Deployment patch failed",
+					"hive_id", payload.HiveID,
+					"from", payload.GitHash,
+					"to", hbTarget,
+					"attempts", attempts,
+					"reason", directPatchReason,
+					"error", err)
+			}
+		}
+	}
+
 	// Chase-latest target for a spoke-managed hive, resolved through the tag
 	// its Deployment actually tracks (#5994). A spoke on :stable can only ever
 	// land on the digest :stable carries, so answering every beat with branch
@@ -2729,7 +3552,8 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// the armed kubectl-fallback target below, exactly as it did when this was
 	// a single inline condition.
 	spokeManagedTarget, spokeManagedChannel := "", ""
-	if spokeManaged && !spokeUpgradesPausedNow && payload.GitHash != "" {
+	var spokeManagedReach upgradeReachability
+	if spokeManaged && !spokeUpgradesPausedNow && !digestPinnedNow && payload.GitHash != "" {
 		trackedChannel := ""
 		if saasHive != nil {
 			trackedChannel = saasHive.TrackedChannel
@@ -2744,13 +3568,19 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 				"image_ref", payload.ImageRef)
 		case reach.SHA == "" || sameCommit(payload.GitHash, reach.SHA):
 			// Nothing verified to move to, or already there.
-		case reach.Channel != "" && commitAtOrAheadOfTarget(payload.GitHash, reach.SHA, s.logger):
-			// Ahead of the channel it tracks — instructing it would downgrade.
-			s.logger.Debug("heartbeat: no upgrade — spoke is at or ahead of its release channel",
+		case reach.Channel != "" && !commitOrderProvenNewer(payload.GitHash, reach.SHA, s.logger):
+			// Either the spoke is at or ahead of the channel's commit (the
+			// instruction would be a downgrade), or the ancestry is not resolved
+			// yet. Both withhold: a channel target can move backwards (see
+			// channelTargetFloor), so "not resolved yet" must never be read as
+			// permission to roll. The resolve this call kicks answers on the next
+			// beat, so a genuinely-behind hive is at most one beat late.
+			s.logger.Debug("heartbeat: no upgrade — spoke is at or ahead of its release channel, or the comparison is not resolved yet",
 				"hive_id", payload.HiveID, "channel", reach.Channel,
 				"current", payload.GitHash, "channel_sha", reach.SHA)
 		default:
 			spokeManagedTarget, spokeManagedChannel = reach.SHA, reach.Channel
+			spokeManagedReach = reach
 		}
 	}
 
@@ -2763,27 +3593,63 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 				"hive_id", payload.HiveID,
 				"paused_by", spokePauseSw.By, "paused_at", spokePauseSw.At)
 		}
+	} else if digestPinnedNow {
+		// A pinned Deployment must not be told to re-pull: the spoke's
+		// self-upgrade rolls the pod onto whatever the image resolves to, and
+		// an armed hub-managed target would re-tag it off the digest.
+		if hbTarget != "" || spokeManaged {
+			s.logger.Debug("heartbeat: upgrade instruction withheld - hive is pinned to a digest",
+				"hive_id", payload.HiveID,
+				"pinned_digest", saasHive.DigestPin.Digest, "pinned_by", saasHive.DigestPin.By)
+		}
 	} else if spokeManagedTarget != "" {
 		resp.UpgradeTo = spokeManagedTarget
+		if req, ok := s.upgradeInterrupts.pending(payload.HiveID, time.Now()); ok && req.appliesTo(spokeManagedTarget) {
+			resp.UpgradeInterrupt = true
+		}
+		resp.UpgradeChannelTag = s.noteChannelUpgradeSent(payload.HiveID, spokeManagedReach, spokeManagedTarget)
 		s.logger.Info("heartbeat: instructing spoke-managed hive to upgrade",
 			"hive_id", payload.HiveID,
 			"from", payload.GitHash,
 			"to", spokeManagedTarget,
 			"channel", spokeManagedChannel,
+			"channel_tag_carries_target", resp.UpgradeChannelTag != "",
 		)
 	} else if hbTarget != "" && !sameCommit(payload.GitHash, hbTarget) {
 		resp.UpgradeTo = hbTarget
+		if req, ok := s.upgradeInterrupts.pending(payload.HiveID, time.Now()); ok && req.appliesTo(hbTarget) {
+			resp.UpgradeInterrupt = true
+		}
+		resp.UpgradeChannelTag = s.noteChannelUpgradeSent(payload.HiveID, hbReach, hbTarget)
 		s.logger.Info("heartbeat: instructing hub-managed hive to upgrade (kubectl fallback)",
 			"hive_id", payload.HiveID,
 			"from", payload.GitHash,
 			"to", hbTarget,
+			"channel_tag_carries_target", resp.UpgradeChannelTag != "",
 		)
 	}
+
+	// Descriptive upgrade posture for the spoke's dashboard (#7262). Always
+	// computed from the same inputs the instruction chain above used, so the
+	// spoke's "N behind"/target line agrees with the hub card by construction.
+	// Deliberately AFTER the chain: hbTarget here is the re-aimed/drained value.
+	resp.UpgradePolicy = s.heartbeatUpgradePolicy(&payload, saasHive, spokeManaged, spokeUpgradesPausedNow, branch, hbTarget)
 
 	if s.restartSpokeForHeartbeat(payload.HiveID) {
 		resp.RestartSpoke = true
 		s.logger.Info("heartbeat: delivering spoke restart", "hive_id", payload.HiveID, "reporter", payload.Reporter)
 	}
+	// Intent before the kill (#15788): a hub-managed hive learns here that
+	// its pod is being rolled, so its dashboard shows the upgrade animation
+	// with the target instead of a bare "reconnecting" once the pod dies.
+	resp.UpgradeAnnounce = heartbeatUpgradeAnnounce(heartbeatUpgradeAnnounceInput{
+		HubManaged:             saasHive != nil && !spokeManaged,
+		LatchOpen:              entry.Upgrading,
+		Target:                 entry.UpgradeTarget,
+		Current:                payload.GitHash,
+		SpokeReportedUpgrading: payload.Upgrading,
+		Restart:                resp.RestartSpoke,
+	})
 
 	if ghCfg := s.pendingAppIdentityForHeartbeat(&payload); ghCfg != nil {
 		resp.GitHubAppConfig = ghCfg
@@ -2823,6 +3689,21 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		resp.GitHubAppConfig.SecondaryKey = secCfg
 	}
 
+	// Per-hive webhook relay key (#17911), attached the same independent way as
+	// the secondary key: it rides whatever config the branches above produced,
+	// or an otherwise-empty one, and only until the spoke reports holding it.
+	if relayKey := s.webhookRelayKeyForHeartbeat(&payload); relayKey != "" {
+		if resp.GitHubAppConfig == nil {
+			resp.GitHubAppConfig = &HeartbeatGitHubAppConfig{}
+		}
+		resp.GitHubAppConfig.WebhookRelayKey = relayKey
+		s.logger.Info("heartbeat: delivering webhook relay key to spoke",
+			"hive_id", payload.HiveID,
+			"fingerprint", webhookRelayKeyFingerprint(relayKey),
+			"spoke_fingerprint", payload.WebhookRelayKeyFingerprint,
+		)
+	}
+
 	// SECURITY (C1/N3, CWE-200/639): the fleet-wide additional-key broadcast that
 	// once ran here was removed. It attached every OTHER tenant's App private key
 	// to every heartbeat, and — because the handler trusts the body-supplied
@@ -2855,8 +3736,20 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if resets := pendingAgentRestartResetsForHeartbeat(payload.HiveID); len(resets) > 0 {
 		resp.ResetAgentRestarts = resets
 	}
+	resp.Breaker = s.pendingBreakerForHeartbeat(payload.HiveID)
+	// Deliver pending owner action for self-service hives (at most once).
+	if oa := s.pendingOwnerActionForHeartbeat(payload.HiveID); oa != nil {
+		resp.OwnerAction = oa
+	}
+
+	// skin_updates callback (RFC #22969 S-35): fold the spoke's installed
+	// skin report into the catalogue and answer with available updates.
+	if updates := s.noteHeartbeatSkins(payload.HiveID, payload.Skins, payload.SkinApplies, time.Now().UTC()); len(updates) > 0 {
+		resp.SkinUpdates = updates
+	}
 
 	w.Header().Set("Content-Type", "application/json")
+	s.signHeartbeatResponse(w, &resp, payload.HiveID)
 	data, _ := json.Marshal(resp)
 	_, _ = w.Write(data)
 }
@@ -2875,6 +3768,26 @@ const (
 	// implausibly large active-session list (defensive; a real hive has a handful).
 	maxActiveSessionUsers = 200
 )
+
+func shouldReplaceHeartbeatHealth(prev *HeartbeatHealthEntry, next *HeartbeatClusterHealthReport, now time.Time) bool {
+	if next == nil {
+		return false
+	}
+	if prev == nil || prev.Report == nil {
+		return true
+	}
+	if len(next.Nodes) > 0 {
+		if next.NodeHealthError != "" && len(prev.Report.Nodes) > 0 && prev.Report.NodeHealthError == "" &&
+			now.Sub(prev.ReceivedAt) <= heartbeatHealthStaleness {
+			return false
+		}
+		return true
+	}
+	if len(prev.Report.Nodes) == 0 {
+		return true
+	}
+	return now.Sub(prev.ReceivedAt) > heartbeatHealthStaleness
+}
 
 // creditActiveSessionTime accumulates per-user "time in hive" from one heartbeat's
 // active-session report. Each distinct, valid username that had a live session on
@@ -3094,8 +4007,38 @@ func (s *HubServer) isUserEngagedNow(username string) bool {
 }
 
 func (s *HubServer) storePendingGitHubAppConfig(hiveID string, cfg *HeartbeatGitHubAppConfig) {
+	// Queue-time guard: never leave a cross-forge App waiting for a heartbeat.
+	// This is the choke point every queueing path shares (assign, webhooks,
+	// deferred webhook matches), so the invariant holds even when a caller
+	// forgets to check. An unknown hive or unknown forge is silence, not a
+	// mismatch; only positive evidence refuses.
+	if cfg != nil {
+		if h := loadSaaSHive(hiveID); h != nil {
+			forge := electedForgeForHive(h, s.clusterForHive(h))
+			if forge == "" && hiveClaimed(h) {
+				// Empty github_host means public github.com for a CLAIMED hive.
+				forge = publicForgeHost
+			}
+			if msg := crossForgeAppMismatch(forge, cfg.AppID); msg != "" {
+				if s.logger != nil {
+					s.logger.Warn("refusing to queue a cross-forge GitHub App for this hive — nothing was queued",
+						"hive_id", hiveID,
+						"hive_forge", forge,
+						"mismatch", msg,
+						"remedy", "queue the App registered on the hive's own forge",
+					)
+				}
+				return
+			}
+		}
+	}
 	s.pendingGitHubAppConfigsMu.Lock()
 	defer s.pendingGitHubAppConfigsMu.Unlock()
+	// Lazily initialise: some tests and lightweight HubServer literals never
+	// build the map, and queueing a (valid) identity must not panic them.
+	if s.pendingGitHubAppConfigs == nil {
+		s.pendingGitHubAppConfigs = make(map[string]*HeartbeatGitHubAppConfig)
+	}
 	s.pendingGitHubAppConfigs[hiveID] = cfg
 }
 
@@ -3110,29 +4053,88 @@ func (s *HubServer) consumePendingGitHubAppConfig(hiveID string) *HeartbeatGitHu
 	return cfg
 }
 
-func (s *HubServer) handleRegistry(w http.ResponseWriter, r *http.Request) {
+// livePrivateSaaSHiveIDs returns the IDs of the hosted hives whose SaaS
+// record is private now. A registry row carries the SaaS visibility only as
+// of its last heartbeat; the public rule takes the stricter of the two, so a
+// hive made private is hidden at once on every surface (#23626). hives comes
+// from listSaaSHives, which reads the SaaS store: call it without s.mu.
+func livePrivateSaaSHiveIDs(hives []SaaSHive) map[string]bool {
+	private := make(map[string]bool)
+	for _, h := range hives {
+		if !h.IsPublic {
+			private[h.ID] = true
+		}
+	}
+	return private
+}
+
+// sweepStaleHives drops rows past staleRemoveAge and refreshes the stored
+// Online flag, so the public rule reads current rows.
+func (s *HubServer) sweepStaleHives() {
 	s.mu.Lock()
 	offlineEvents := s.markStaleHives()
 	s.mu.Unlock()
 	s.flushOfflineEvents(offlineEvents)
-	s.mu.RLock()
+}
+
+// publicRegistryHivesLocked is the one rule for which registry rows are
+// public. It returns copies of the rows GET /api/registry serves: public
+// hives only (the row's flag and the live SaaS record, livePrivate, must
+// both say public), without a duplicate offline BYO row of a public hosted
+// hive, and without the admin-only fields. The hub MCP's list_registry,
+// contributor_trust_tiers and list_hives read the same rows (#23473,
+// #23626). Online is the stored flag: run sweepStaleHives first. The caller
+// holds s.mu.
+func (s *HubServer) publicRegistryHivesLocked(livePrivate map[string]bool) []RegistryEntry {
+	public := func(h *RegistryEntry) bool { return h.IsPublic && !livePrivate[h.ID] }
 	hostedNames := make(map[string]bool)
-	for _, h := range s.registry.Hives {
-		if h.IsPublic && h.HiveType == "hosted" {
+	for i := range s.registry.Hives {
+		if h := &s.registry.Hives[i]; public(h) && h.HiveType == "hosted" {
 			hostedNames[h.Name] = true
 		}
 	}
-	filtered := Registry{UpdatedAt: s.registry.UpdatedAt}
+	var out []RegistryEntry
 	for _, h := range s.registry.Hives {
-		if !h.IsPublic {
+		if !public(&h) {
 			continue
 		}
 		if h.HiveType != "hosted" && !h.Online && hostedNames[h.Name] {
 			continue
 		}
-		filtered.Hives = append(filtered.Hives, h)
+		// The compliance profile is admin-only (#11083, #12264): the rollup
+		// view is behind requireAdmin and the per-hive row is gated in my-hives,
+		// so it must not ride the unauthenticated public registry. h is a copy,
+		// so the stored entry (and what saveRegistryNow persists) is untouched.
+		h.Compliance = nil
+		// The Betty improvement summary carries theme keys derived from
+		// attendee questions: same admin-only rule as Compliance.
+		h.Improve = nil
+		out = append(out, h)
 	}
-	data, _ := json.Marshal(filtered)
+	return out
+}
+
+func (s *HubServer) handleRegistry(w http.ResponseWriter, r *http.Request) {
+	livePrivate := livePrivateSaaSHiveIDs(listSaaSHives())
+	s.sweepStaleHives()
+	// urlHealth is a leaf lock: read it before s.mu.
+	reach := s.urlHealth.publicReachability()
+	s.mu.RLock()
+	filtered := Registry{UpdatedAt: s.registry.UpdatedAt, Hives: s.publicRegistryHivesLocked(livePrivate)}
+	for i := range filtered.Hives {
+		if ok, probed := reach[filtered.Hives[i].ID]; probed {
+			filtered.Hives[i].PublicReachable = &ok
+		}
+	}
+	// #5691: repo-ownership overlaps, derived from the repo lists already in the
+	// response. Computed over the FILTERED set so the answer is consistent with
+	// the hives the caller can actually see — naming a conflict with a hive that
+	// is not in the payload would be unreadable — and computed at read time
+	// rather than stored, which is why it rides a response wrapper instead of
+	// Registry itself: Registry is what saveRegistryNow persists, and derived
+	// state has no business on disk.
+	resp := registryResponse{Registry: filtered, RepoOverlaps: computeRepoOverlaps(filtered.Hives)}
+	data, _ := json.Marshal(resp)
 	s.mu.RUnlock()
 
 	w.Header().Set("Content-Type", "application/json")
@@ -3202,6 +4204,10 @@ func (s *HubServer) handleTaskStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	for i, lb := range payload.Leaderboard {
 		payload.Leaderboard[i].GitHubUsername = sanitizeField(lb.GitHubUsername)
+		// Same non-negative gate as /api/heartbeat: nil stays unknown, a
+		// negative is garbage and becomes unknown, never zero (#8349).
+		payload.Leaderboard[i].StagesCompleted = clampFleetCount(lb.StagesCompleted)
+		payload.Leaderboard[i].StageCredit = nil
 	}
 
 	hiveName := ""
@@ -3748,6 +4754,10 @@ func (s *HubServer) removeRegistryEntry(id, by string) {
 			break
 		}
 	}
+	// Memory-only activity digests must not outlive the hive (#16002). Forgotten
+	// under s.mu so a heartbeat (which records under s.mu too) cannot slip a
+	// digest in between the removal and the purge (#16010).
+	s.activity.forget(id)
 	s.mu.Unlock()
 	if !removed {
 		return
@@ -3812,6 +4822,10 @@ func (s *HubServer) handleRegistryDelete(w http.ResponseWriter, r *http.Request)
 			break
 		}
 	}
+	// Memory-only activity digests must not outlive the hive (#16002). Forgotten
+	// under s.mu so a heartbeat (which records under s.mu too) cannot slip a
+	// digest in between the removal and the purge (#16010).
+	s.activity.forget(id)
 	s.mu.Unlock()
 	if removed {
 		// Synchronous flush for the same durability reason as removeRegistryEntry.
@@ -3823,6 +4837,27 @@ func (s *HubServer) handleRegistryDelete(w http.ResponseWriter, r *http.Request)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"removed": removed, "id": id})
+}
+
+func (s *HubServer) handleGHRateLimits(w http.ResponseWriter, r *http.Request) {
+	// Without a credential GitHub can only report the unauthenticated limit for
+	// the hub's own address, which says nothing about hub or spoke usage, and a
+	// locked-down egress proxy rejects the call. Skip it and tell the dashboard
+	// to hide the panel (#22976).
+	if !hubGitHubCredentialConfigured() {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"available": false, "reason": "no_github_credential"})
+		return
+	}
+	limits, err := hubGitHubRateLimitsWithBackoff(r.Context(), time.Now())
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(limits)
 }
 
 func (s *HubServer) handleHubVersion(w http.ResponseWriter, r *http.Request) {
@@ -3858,6 +4893,9 @@ func (s *HubServer) handleHubVersion(w http.ResponseWriter, r *http.Request) {
 		"image_statuses":   getImageStatuses(),
 		"image_build_urls": getImageBuildURLs(),
 		"upgrade_state":    s.hubUpgradeState(),
+	}
+	if discordRequestNotifications := s.discordRequestsNotificationSnapshot(); discordRequestNotifications != nil {
+		resp["discord_request_notifications"] = discordRequestNotifications
 	}
 	data, _ := json.Marshal(resp)
 	w.Header().Set("Content-Type", "application/json")
@@ -3903,6 +4941,54 @@ func (s *HubServer) markStaleHives() []offlineSweepEvent {
 	return offline
 }
 
+// LeaderboardStageCreditWeight is how much leaderboard credit one completed
+// run stage earns (#8349). Stage credit is displayed beside completed tasks;
+// the ranking formula (tasks completed) is unchanged, so the weight only
+// scales the stage_credit column.
+const LeaderboardStageCreditWeight = 1
+
+// addStageCount sums two optional stage counts: nil + nil stays nil (no hive
+// reported), otherwise the known counts are added.
+func addStageCount(a, b *int) *int {
+	if a == nil && b == nil {
+		return nil
+	}
+	sum := 0
+	if a != nil {
+		sum += *a
+	}
+	if b != nil {
+		sum += *b
+	}
+	return &sum
+}
+
+// stageCreditFor converts a merged stage count into displayed credit using
+// LeaderboardStageCreditWeight. nil (unknown) stays nil.
+func stageCreditFor(stages *int) *int {
+	if stages == nil {
+		return nil
+	}
+	credit := clampInt(*stages, 0, maxFleetCount/LeaderboardStageCreditWeight) * LeaderboardStageCreditWeight
+	return &credit
+}
+
+// mergeClankerStats combines one clanker's stats from two hives
+// (hivecommons/hive#20604); either side may be absent.
+func mergeClankerStats(a, b *spoke.ClankerStats) *spoke.ClankerStats {
+	switch {
+	case a == nil && b == nil:
+		return nil
+	case a == nil:
+		st := *b
+		return &st
+	case b == nil:
+		return a
+	}
+	st := spoke.MergeClankerStats(*a, *b)
+	return &st
+}
+
 func (s *HubServer) mergeLeaderboards() []LeaderboardEntry {
 	merged := map[string]*LeaderboardEntry{}
 	for _, h := range s.registry.Hives {
@@ -3916,6 +5002,9 @@ func (s *HubServer) mergeLeaderboards() []LeaderboardEntry {
 			if existing, ok := merged[lb.GitHubUsername]; ok {
 				existing.TasksCompleted += lb.TasksCompleted
 				existing.TasksFailed += lb.TasksFailed
+				existing.StagesCompleted = addStageCount(existing.StagesCompleted, lb.StagesCompleted)
+				existing.Abandoned += lb.Abandoned
+				existing.ClankerStats = mergeClankerStats(existing.ClankerStats, lb.ClankerStats)
 				if lb.Active {
 					existing.Active = true
 					existing.CurrentTask = lb.CurrentTask
@@ -3923,15 +5012,25 @@ func (s *HubServer) mergeLeaderboards() []LeaderboardEntry {
 				}
 			} else {
 				entry := lb
+				entry.StagesCompleted = addStageCount(nil, lb.StagesCompleted)
+				if lb.ClankerStats != nil {
+					st := *lb.ClankerStats
+					entry.ClankerStats = &st
+				}
 				merged[lb.GitHubUsername] = &entry
 			}
 		}
 	}
 	result := make([]LeaderboardEntry, 0, len(merged))
 	for _, v := range merged {
-		if v.TasksCompleted == 0 && v.TasksFailed == 0 && !v.Active {
+		stages := 0
+		if v.StagesCompleted != nil {
+			stages = *v.StagesCompleted
+		}
+		if v.TasksCompleted == 0 && v.TasksFailed == 0 && stages == 0 && v.Abandoned == 0 && !v.Active {
 			continue
 		}
+		v.StageCredit = stageCreditFor(v.StagesCompleted)
 		result = append(result, *v)
 	}
 	return result
@@ -3941,12 +5040,120 @@ func (s *HubServer) serveStatic(path string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		data, err := staticFS.ReadFile(path)
 		if err != nil {
-			http.NotFound(w, r)
+			s.writeHubErrorPage(w, http.StatusNotFound)
 			return
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if ct := mime.TypeByExtension(filepath.Ext(path)); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		} else {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		}
+		// These files are embedded in the binary (go:embed) with no build-SHA
+		// versioning, so a browser's heuristic caching can otherwise serve a
+		// pre-upgrade page or stylesheet indefinitely. no-cache forces
+		// revalidation on every load; the ETag (hashed from the exact served
+		// bytes) turns an unchanged file into a 304 with no body
+		// (hivecommons/hive#9674).
+		if webstatic.WriteCacheHeaders(w, r, webstatic.ETagFor(data)) {
+			return
+		}
 		_, _ = w.Write(data)
 	}
+}
+
+func (s *HubServer) handleHubNotFound(w http.ResponseWriter, _ *http.Request) {
+	s.writeHubErrorPage(w, http.StatusNotFound)
+}
+
+func (s *HubServer) handleHubErrorPage(w http.ResponseWriter, r *http.Request) {
+	code, err := strconv.Atoi(r.PathValue("code"))
+	if err != nil {
+		code = http.StatusServiceUnavailable
+	}
+	if _, ok := hubErrorPageMessages[code]; !ok {
+		code = http.StatusServiceUnavailable
+	}
+	s.writeHubErrorPage(w, code)
+}
+
+func (s *HubServer) writeHubErrorPage(w http.ResponseWriter, code int) {
+	msg, ok := hubErrorPageMessages[code]
+	if !ok {
+		code = http.StatusServiceUnavailable
+		msg = hubErrorPageMessages[code]
+	}
+	loginStyle := ` style="display:none"`
+	if msg.ShowLogin {
+		loginStyle = ""
+	}
+	homeStyle := ` style="display:none"`
+	if msg.ShowHome {
+		homeStyle = ""
+	}
+	spinnerStyle := ` style="display:none"`
+	if msg.ShowSpinner {
+		spinnerStyle = ""
+	}
+	refreshScript := ""
+	if msg.AutoRefresh {
+		refreshScript = "<script>setTimeout(function(){location.reload()}, 5000);</script>"
+	}
+	homeURL := hubPublicURL()
+	loginURL := homeURL + hubLoginPath
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(code)
+	_, _ = fmt.Fprintf(w, `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hive — %[2]s</title>
+  <style>
+    *{margin:0;padding:0;box-sizing:border-box}
+    body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#0d1117;color:#e6edf3;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh}
+    .container{text-align:center;max-width:520px;padding:40px 24px}
+    .bee{font-size:64px;margin-bottom:24px}
+    h1{font-size:1.5rem;font-weight:600;margin-bottom:12px}
+    p{font-size:.95rem;color:#8b949e;line-height:1.6;margin-bottom:24px}
+    .code{font-size:3rem;font-weight:700;color:#f0b429;margin-bottom:8px}
+    .spinner{width:32px;height:32px;border:3px solid #30363d;border-top-color:#f0b429;border-radius:50%%;animation:spin 1s linear infinite;margin:0 auto 16px}
+    @keyframes spin{to{transform:rotate(360deg)}}
+    a{color:#58a6ff;text-decoration:none}
+    a:hover{text-decoration:underline}
+    .btn{display:inline-block;padding:10px 24px;background:#f0b429;color:#0d1117;border-radius:8px;font-weight:600;text-decoration:none;margin-top:8px}
+    .btn:hover{background:#d4a017;text-decoration:none}
+    .lf-legal-footer{text-align:center;padding:0 24px 24px;font-size:.8rem}
+    .lf-legal-footer p{margin:0}
+  </style>
+  %[11]s
+</head>
+<body>
+  <div class="container" data-status-code="%[1]d">
+    <div class="bee" id="icon">%[4]s</div>
+    <div class="code" id="code">%[1]d</div>
+    <h1 id="title">%[2]s</h1>
+    <div id="spinner" class="spinner"%[8]s></div>
+    <p id="msg">%[3]s</p>
+    <a id="login-btn" href="%[6]s" class="btn"%[9]s>Login with GitHub</a>
+    <a id="home-btn" href="%[5]s" class="btn"%[10]s>Go to Hive Hub</a>
+  </div>
+  `+lfProjectsLegalFooterHTML+`
+</body>
+</html>
+`,
+		code,
+		html.EscapeString(msg.Title),
+		html.EscapeString(msg.Message),
+		html.EscapeString(msg.Icon),
+		html.EscapeString(homeURL),
+		html.EscapeString(loginURL),
+		"", // kept so explicit indexes below stay stable if the template grows.
+		spinnerStyle,
+		loginStyle,
+		homeStyle,
+		refreshScript,
+	)
 }
 
 func (s *HubServer) loadRegistry() {
@@ -4115,6 +5322,223 @@ func (s *HubServer) findContributeHive() *RegistryEntry {
 	return nil
 }
 
+const contributorRelayDocsURL = "https://docs.hivecommons.dev/docs/hive/contributor-relay"
+
+type contributeLandingHive struct {
+	ID                 string
+	Name               string
+	Org                string
+	URL                string
+	ContributorCount   int
+	ActiveContributors int
+	ActionableIssues   int
+	ActionablePulls    int
+}
+
+func (s *HubServer) handleContributeLanding(w http.ResponseWriter, r *http.Request) {
+	if !isCanonicalHubRequest(r) {
+		s.writeHubErrorPage(w, http.StatusNotFound)
+		return
+	}
+
+	hives := s.contributeLandingHives()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = fmt.Fprintf(w, `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hive — Contribute</title>
+  <style>
+    :root{color-scheme:dark;--bg:#0d1117;--panel:#161b22;--panel2:#0f172a;--text:#e6edf3;--muted:#8b949e;--line:#30363d;--accent:#f0b429;--link:#58a6ff}
+    *{box-sizing:border-box}
+    body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:radial-gradient(circle at top left,#1f2937 0,#0d1117 42rem);color:var(--text)}
+    main{max-width:1080px;margin:0 auto;padding:56px 24px}
+    .hero{padding:40px;border:1px solid var(--line);border-radius:24px;background:linear-gradient(135deg,rgba(240,180,41,.16),rgba(22,27,34,.92))}
+    .eyebrow{text-transform:uppercase;letter-spacing:.12em;color:var(--accent);font-size:.78rem;font-weight:700;margin:0 0 12px}
+    h1{font-size:clamp(2.2rem,6vw,4.5rem);line-height:.95;margin:0 0 18px}
+    p{color:var(--muted);line-height:1.65;font-size:1rem}
+    .lead{max-width:760px;font-size:1.15rem}
+    .actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:26px}
+    .btn{display:inline-flex;align-items:center;gap:8px;padding:12px 18px;border-radius:999px;font-weight:700;text-decoration:none;border:1px solid var(--line);color:var(--text);background:rgba(255,255,255,.04)}
+    .btn.primary{background:var(--accent);color:#0d1117;border-color:var(--accent)}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-top:28px}
+    .card{display:flex;flex-direction:column;gap:12px;padding:22px;border:1px solid var(--line);border-radius:18px;background:rgba(22,27,34,.88)}
+    .card h2{font-size:1.1rem;margin:0}
+    .meta{display:flex;flex-wrap:wrap;gap:8px;color:var(--muted);font-size:.86rem}
+    .pill{border:1px solid var(--line);border-radius:999px;padding:4px 9px;background:rgba(255,255,255,.03)}
+    .empty{padding:24px;border:1px dashed var(--line);border-radius:18px;background:rgba(22,27,34,.65)}
+    a{color:var(--link)}
+    .lf-legal-footer{max-width:1080px;margin:0 auto;padding:0 24px 40px;text-align:center;font-size:.8rem}
+  </style>
+</head>
+<body>
+  <main>
+    <section class="hero">
+      <p class="eyebrow">Contributor relay</p>
+      <h1>Contribute compute to public hives</h1>
+      <p class="lead">Hive's contributor relay, ClankeR, lets you lend your AI CLI to a public hive. Pick a hive below, open its contributor portal, and it will show live queue status plus setup commands for your backend.</p>
+      <div class="actions">
+        <a class="btn primary" href="/get-started#contribute">Contributor quickstart</a>
+        <a class="btn" href="%[1]s">Relay docs</a>
+        <a class="btn" href="https://hivecommons.dev/discord">Discord</a>
+        <a class="btn" href="https://www.twitch.tv/hivecommons">Live stream (Twitch)</a>
+      </div>
+    </section>
+    <section aria-labelledby="hive-list-title">
+      <h2 id="hive-list-title" style="margin:34px 0 0">Public hives accepting contributions</h2>
+      %[2]s
+    </section>
+    <section class="card" id="apple-mlx" aria-labelledby="apple-mlx-title" style="margin-top:28px">
+      <h2 id="apple-mlx-title">Apple MLX: local ClankeR inference</h2>
+      <p>Apple Silicon only: macOS 14+, native arm64 Python 3.10+ and Node 22.19+. Intel Macs and Rosetta are unsupported. MLX-LM runs on your Mac; Pi 1.4.0+ supplies the coding tools in the contributor container. This is optional local inference, not Apple sign-in, a hosted Hive backend or an Apple endorsement.</p>
+      <p>Choose a hive above and select <strong>Apple MLX</strong> on its contributor page for OS-aware installation and copyable commands. Install just, gh, Pi and MLX-LM in a native Python virtualenv as described in the setup guide. Docker Desktop 4.34+ requires you to enable host networking. Podman machine and Kubernetes cannot use this loopback-only Mac route.</p>
+      <pre style="overflow-x:auto"><code># From your Hive source checkout, with HIVE_MLX_PYTHON pointing to your virtualenv:
+# Terminal 1: explicitly load your already-downloaded, tool-capable model:
+just contribute-mlx-serve /Users/YOU/models/tool-coder
+# Terminal 2: explicitly request two bounded tool-call verification turns:
+just contribute-mlx-setup /Users/YOU/models/tool-coder --verify-tools
+export AGENT_MODEL=mlx//Users/YOU/models/tool-coder
+export HIVE_HUB=https://YOUR-CHOSEN-HIVE
+just contribute-check pi
+just contribute-setup pi
+just contribute-mlx</code></pre>
+      <p>Download model weights yourself within your shared-RAM budget; the relay container limit does not cap host inference memory. No automatic weight downloads, public listener, cloud fallback or memory-setting changes. Not every model supports tools; the protocol probe is not a coding-quality benchmark. Live Mac inference is not certified by mock CI.</p>
+      <a href="%[1]s#apple-mlx-local-inference">Complete installation, model requirements and troubleshooting</a>
+    </section>
+  </main>
+  `+lfProjectsLegalFooterHTML+`
+</body>
+</html>
+`, html.EscapeString(contributorRelayDocsURL), renderContributeLandingHiveList(hives))
+}
+
+func isCanonicalHubRequest(r *http.Request) bool {
+	host := strings.ToLower(strings.TrimSpace(r.Host))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	return host == hubCanonicalHost()
+}
+
+// contributeLandingEligible is the heartbeat gate for the /contribute landing.
+// It proves the spoke pod is alive, not that its portal is publicly reachable;
+// contributeLandingHives adds the hub-side probe verdict on top.
+func contributeLandingEligible(h RegistryEntry) bool {
+	return h.Online && h.IsPublic && h.Owner != ""
+}
+
+func (s *HubServer) contributeLandingHives() []contributeLandingHive {
+	// urlHealth is a leaf lock: read it before s.mu.
+	reach := s.urlHealth.publicReachability()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	hives := make([]contributeLandingHive, 0, len(s.registry.Hives))
+	for _, h := range s.registry.Hives {
+		if !contributeLandingEligible(h) {
+			continue
+		}
+		// #23490: a hive whose portal the hub's probe could not reach is not
+		// advertised to public contributors. No probe result yet keeps it
+		// listed.
+		if ok, probed := reach[h.ID]; probed && !ok {
+			continue
+		}
+		contributeURL := registryEntryContributeURL(h)
+		if contributeURL == "" {
+			continue
+		}
+		name := strings.TrimSpace(h.ProjectName)
+		if name == "" {
+			name = strings.TrimSpace(h.Name)
+		}
+		if name == "" {
+			name = strings.TrimSpace(h.Org)
+		}
+		if name == "" {
+			name = h.ID
+		}
+		hives = append(hives, contributeLandingHive{
+			ID:                 h.ID,
+			Name:               name,
+			Org:                h.Org,
+			URL:                contributeURL,
+			ContributorCount:   h.ContributorCount,
+			ActiveContributors: h.ActiveContributors,
+			ActionableIssues:   h.ActionableIssues,
+			ActionablePulls:    h.ActionablePRs,
+		})
+	}
+	sort.Slice(hives, func(i, j int) bool {
+		if hives[i].Name == hives[j].Name {
+			return hives[i].ID < hives[j].ID
+		}
+		return hives[i].Name < hives[j].Name
+	})
+	return hives
+}
+
+func registryEntryContributeURL(h RegistryEntry) string {
+	if dashboardURL := publicDashboardBaseURL(h.DashboardURL); dashboardURL != "" {
+		return dashboardURL + "/contribute"
+	}
+	if h.HiveType == "hosted" && h.ID != "" {
+		return (&url.URL{Scheme: "https", Host: h.ID + "." + hubSpokeDomain(), Path: "/contribute"}).String()
+	}
+	return ""
+}
+
+func publicDashboardBaseURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || host == "localhost" || host == "127.0.0.1" || strings.HasSuffix(host, ".localhost") {
+		return ""
+	}
+	u.Path = ""
+	u.RawPath = ""
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/")
+}
+
+func renderContributeLandingHiveList(hives []contributeLandingHive) string {
+	if len(hives) == 0 {
+		return `<div class="empty"><p>No public hives are currently advertising a contributor portal. Check the quickstart or Discord for help finding the next available queue.</p></div>`
+	}
+	var b strings.Builder
+	b.WriteString(`<div class="grid">`)
+	for _, h := range hives {
+		b.WriteString(`<article class="card">`)
+		b.WriteString(`<div><h2>`)
+		b.WriteString(html.EscapeString(h.Name))
+		b.WriteString(`</h2>`)
+		if h.Org != "" {
+			b.WriteString(`<p style="margin:.35rem 0 0">`)
+			b.WriteString(html.EscapeString(h.Org))
+			b.WriteString(`</p>`)
+		}
+		b.WriteString(`</div><div class="meta">`)
+		b.WriteString(fmt.Sprintf(`<span class="pill">%d registered</span>`, h.ContributorCount))
+		b.WriteString(fmt.Sprintf(`<span class="pill">%d active</span>`, h.ActiveContributors))
+		b.WriteString(fmt.Sprintf(`<span class="pill">%d issues</span>`, h.ActionableIssues))
+		b.WriteString(fmt.Sprintf(`<span class="pill">%d PRs</span>`, h.ActionablePulls))
+		b.WriteString(`</div><a class="btn primary" href="`)
+		b.WriteString(html.EscapeString(h.URL))
+		b.WriteString(`">Open contributor portal</a></article>`)
+	}
+	b.WriteString(`</div>`)
+	return b.String()
+}
+
 func (s *HubServer) handleContributeProxy(w http.ResponseWriter, r *http.Request) {
 	hive := s.findContributeHive()
 	if hive == nil {
@@ -4128,6 +5552,7 @@ func (s *HubServer) handleContributeProxy(w http.ResponseWriter, r *http.Request
 		return
 	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Transport = pinnedOrReplacedDefault(contributeProxyTransport)
 	r.URL.Path = "/api/contribute/register"
 	r.Host = target.Host
 	s.logger.Info("proxying contribute registration", "hive", hive.ID, "target", target.String())
@@ -4165,6 +5590,9 @@ func (s *HubServer) handleContributeWSProxy(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	proxy := newContributeWSReverseProxy(target)
+	if proxy.Transport == nil {
+		proxy.Transport = pinnedOrReplacedDefault(contributeProxyTransport)
+	}
 	r.URL.Path = "/api/contribute/ws"
 	r.Host = target.Host
 	s.logger.Info("proxying contribute WS", "hive", hive.ID, "target", target.String())
@@ -4172,6 +5600,35 @@ func (s *HubServer) handleContributeWSProxy(w http.ResponseWriter, r *http.Reque
 }
 
 var newContributeWSReverseProxy = httputil.NewSingleHostReverseProxy
+
+// contributeProxyTransport carries the contribute registration and WS proxies
+// to the selected hive (#19221, part of #18986). findContributeHive admits a
+// hive only when its self-reported DashboardURL passes isPrivateURL, but
+// httputil's default transport resolved the name again when it dialled, so a
+// DashboardURL whose name rebinds was checked as public and proxied to as
+// private. This transport resolves each dial once, checks every answer with
+// isPrivateURL, and connects only to an address it checked.
+var contributeProxyTransport http.RoundTripper = pinnedFetchTransport(isPrivateURL)
+
+// replacedDefaultTransport reports http.DefaultTransport when it was replaced
+// with something other than *http.Transport (tests and instrumented builds
+// inject a RoundTripper there). Every pinned call site shares this check so
+// they honour the override the same way.
+func replacedDefaultTransport() (http.RoundTripper, bool) {
+	if _, ok := http.DefaultTransport.(*http.Transport); ok {
+		return nil, false
+	}
+	return http.DefaultTransport, true
+}
+
+// pinnedOrReplacedDefault returns pinned, unless http.DefaultTransport was
+// replaced; then that replacement is used.
+func pinnedOrReplacedDefault(pinned http.RoundTripper) http.RoundTripper {
+	if rt, ok := replacedDefaultTransport(); ok {
+		return rt
+	}
+	return pinned
+}
 
 // privateURLDNSTimeout bounds DNS resolution inside the SSRF guard so a
 // slow or malicious DNS server cannot block the caller indefinitely.
@@ -4195,42 +5652,29 @@ func defaultHostResolver(ctx context.Context, host string) ([]string, error) {
 	return (&net.Resolver{}).LookupHost(resolveCtx, host)
 }
 
+// isPrivateURL reports whether rawURL targets a destination that is not
+// globally routable. It delegates to netguard, the one address classifier
+// shared by every isPrivateURL site (#18991): literals in any spelling are
+// classified with net/netip, names are resolved through privateURLResolver,
+// and a resolver failure fails closed.
 func isPrivateURL(ctx context.Context, rawURL string) bool {
-	for _, scheme := range []string{"https://", "http://", "wss://", "ws://"} {
-		if strings.HasPrefix(rawURL, scheme) {
-			rawURL = strings.TrimPrefix(rawURL, scheme)
-			break
-		}
-	}
-	host := rawURL
-	if idx := strings.IndexAny(host, ":/"); idx >= 0 {
-		host = host[:idx]
-	}
-	host = strings.ToLower(host)
-	blocked := []string{"localhost", "127.", "10.", "172.16.", "172.17.", "172.18.", "172.19.",
-		"172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.",
-		"172.28.", "172.29.", "172.30.", "172.31.", "192.168.", "169.254.", "[::1]", "[::ffff:", "0.0.0.0", "0."}
-	for _, p := range blocked {
-		if strings.HasPrefix(host, p) {
-			return true
-		}
-	}
+	return netguard.IsPrivateURL(ctx, rawURL, netguard.Resolver(privateURLResolver))
+}
 
-	// Resolve hostname to catch DNS names that map to private IPs (DNS rebinding).
-	addrs, err := privateURLResolver(ctx, host)
-	if err != nil {
-		// If DNS fails, treat as private (fail-closed) to prevent bypass.
-		return true
-	}
-	for _, addr := range addrs {
-		for _, p := range blocked {
-			if strings.HasPrefix(addr, p) {
-				return true
-			}
-		}
-	}
-
-	return false
+// pinnedFetchTransport returns the transport for a fetch whose URL a remote
+// party chose and that guard already checked (#18992). The pre-fetch guard
+// resolves the name, and a default http.Client resolves it again when it
+// dials, so a self-reported DashboardURL whose name rebinds passed the guard
+// as public and was connected to as private. This transport resolves each
+// dial once through privateURLResolver, runs guard on every answer, and
+// connects to an address it checked, for every connection including redirect
+// hops. guard is called on each dial, not captured, so a test that swaps the
+// guard var behind it reaches its loopback server through the same path.
+func pinnedFetchTransport(guard func(ctx context.Context, rawURL string) bool) *http.Transport {
+	return netguard.PinnedDialer{
+		Resolve: func(ctx context.Context, host string) ([]string, error) { return privateURLResolver(ctx, host) },
+		Refuse:  func(ctx context.Context, target string) bool { return guard(ctx, "http://"+target) },
+	}.Transport()
 }
 
 func clampInt(v, min, max int) int {
@@ -4247,13 +5691,14 @@ func clampInt(v, min, max int) int {
 // malicious or buggy spoke can't inflate the public fleet total with an absurd
 // value. Ten million PRs from one hive is already far beyond plausible.
 const maxFleetCount = 10_000_000
+const maxRunWaitSeconds int64 = 365 * 24 * 60 * 60
 
 // maxQuadrantSpend bounds a hive's reported per-window token spend for the same
-// reason maxFleetCount bounds counts, but the stakes differ: quadrant scores are
-// fleet-RELATIVE percentiles, so one absurd value does not merely look wrong on
-// its own row — it stretches the distribution and pushes every honest hive
-// toward the same end of the axis. A trillion tokens in one budget window is
-// orders of magnitude beyond any real usage.
+// reason maxFleetCount bounds counts: quadrant criteria map it onto fixed
+// curves and the fleet view takes a median, so one absurd value cannot flatten
+// other hives, but it would still render as a nonsense row and feed the
+// per-hive Delta. A trillion tokens in one budget window is orders of magnitude
+// beyond any real usage.
 const maxQuadrantSpend int64 = 1_000_000_000_000
 
 // clampFleetCount validates a spoke-reported fleet count pointer. nil stays nil
@@ -4269,6 +5714,34 @@ func clampFleetCount(v *int) *int {
 	return &c
 }
 
+func sanitizeRunsSummary(in *RunsSummary) *RunsSummary {
+	if in == nil {
+		return nil
+	}
+	out := &RunsSummary{}
+	if in.Active != nil && *in.Active >= 0 {
+		v := clampInt(*in.Active, 0, maxFleetCount)
+		out.Active = &v
+	}
+	if in.WaitingOnHuman != nil && *in.WaitingOnHuman >= 0 {
+		v := clampInt(*in.WaitingOnHuman, 0, maxFleetCount)
+		out.WaitingOnHuman = &v
+	}
+	if in.OldestWaitSeconds != nil && *in.OldestWaitSeconds >= 0 {
+		v := clampInt64(*in.OldestWaitSeconds, 0, maxRunWaitSeconds)
+		out.OldestWaitSeconds = &v
+	}
+	if in.LastStageCompletedAt != nil {
+		if t := sanitizeHeartbeatTime(*in.LastStageCompletedAt); t != "" {
+			out.LastStageCompletedAt = &t
+		}
+	}
+	if out.Active == nil && out.WaitingOnHuman == nil && out.OldestWaitSeconds == nil && out.LastStageCompletedAt == nil {
+		return nil
+	}
+	return out
+}
+
 // clampQuadrantSpend sanitises a reported token spend the same way
 // clampFleetCount handles counts: a negative is nonsense from the spoke and
 // becomes nil ("not reported") rather than zero, so it can never be mistaken
@@ -4276,7 +5749,7 @@ func clampFleetCount(v *int) *int {
 //
 // The upper bound is deliberately generous — this is a token count over a
 // budget window, not a small tally — but it exists so a corrupt payload cannot
-// dominate a fleet-relative percentile and flatten every other hive's score.
+// render as an absurd efficiency reading or skew the fleet median.
 func clampQuadrantSpend(v *int64) *int64 {
 	if v == nil || *v < 0 {
 		return nil
@@ -4351,10 +5824,32 @@ func parseHeartbeatTime(s string) time.Time {
 		return time.Time{}
 	}
 	t, err := time.Parse(time.RFC3339, s)
-	if err != nil {
+	if err != nil || t.IsZero() {
 		return time.Time{}
 	}
 	return t
+}
+
+func sanitizeHeartbeatTime(s string) string {
+	t := parseHeartbeatTime(strings.TrimSpace(s))
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// sanitizeAuditChainHead keeps a heartbeat's audit_chain_head only when it is
+// what the spoke writes, a lowercase hex SHA-256, and drops anything else.
+func sanitizeAuditChainHead(s string) string {
+	if len(s) != 64 {
+		return ""
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return ""
+		}
+	}
+	return s
 }
 
 func clampInt64(v, min, max int64) int64 {
@@ -4545,7 +6040,7 @@ func sanitizeRepoEntry(s string) string {
 // legacy kind retains the original host-based GitHub/GHE inference.
 func forgeAPIURLForHost(kind, host string) string {
 	switch ForgeKind(strings.ToLower(strings.TrimSpace(kind))) {
-	case ForgeGitLab, ForgeGitea:
+	case ForgeGitLab, ForgeGitea, ForgeForgejo:
 		return ""
 	}
 	host = strings.TrimSpace(strings.ToLower(host))
@@ -4553,4 +6048,14 @@ func forgeAPIURLForHost(kind, host string) string {
 		return ""
 	}
 	return "https://" + host + "/api/v3"
+}
+
+// registryResponse is the /api/registry wire shape: the persisted Registry plus
+// read-time derivations. The embedding is deliberate — it flattens, so every
+// existing field keeps its exact place and an old client sees no change.
+type registryResponse struct {
+	Registry
+	// RepoOverlaps lists work items claimed by more than one spoke (#5691).
+	// Omitted entirely when the fleet is clean, so its presence is the signal.
+	RepoOverlaps []RepoOverlap `json:"repoOverlaps,omitempty"`
 }

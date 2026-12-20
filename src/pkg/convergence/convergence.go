@@ -83,6 +83,9 @@ const (
 	// ReasonDependencyUnknown: no dependency is established as unsatisfied, but
 	// at least one could not be resolved, so satisfaction cannot be asserted.
 	ReasonDependencyUnknown = "DependencyUnknown"
+	// ReasonObserverUnavailable: the observation was degraded and its observer
+	// named no reason of its own.
+	ReasonObserverUnavailable = "ObserverUnavailable"
 )
 
 // Subject is the normalised identity of a unit of work. Repo is the canonical
@@ -209,8 +212,9 @@ func (d Decision) Condition(condType string) (Condition, bool) {
 	return Condition{}, false
 }
 
-// Evaluate turns one Observation into an admission Decision. It is pure: no
-// I/O, no clock, no package state.
+// Evaluate turns one Observation into an admission Decision. In the provisional
+// long-running-run vocabulary, this is the Gate archetype. It is pure: no I/O,
+// no clock, no package state.
 //
 // The rules, in the order they are applied:
 //
@@ -255,7 +259,7 @@ func Evaluate(obs Observation) Decision {
 	if obs.Degraded {
 		reason := obs.DegradedReason
 		if reason == "" {
-			reason = "ObserverUnavailable"
+			reason = ReasonObserverUnavailable
 		}
 		d.Conditions = []Condition{
 			{Type: ConditionObserved, Status: ConditionUnknown, Reason: reason,

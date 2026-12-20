@@ -1,45 +1,8 @@
 package hub
 
-import "strings"
-
-// Placeholder (unassigned pool) rows on the My Hives dashboard.
-//
-// An UNCLAIMED pool slot has no GitHub auth BY DESIGN — credentials only
-// arrive when a project is claimed — so the spoke's auth-class health checks
-// (github_auth, and any github_app* variant) legitimately fail on every
-// placeholder. Left alone, that painted the whole "Unassigned Hives" section
-// red: every row carried a degraded dot, a warning icon and a "2 checks
-// failing" pill, burying the one placeholder that is genuinely broken. The
-// maintainer's rule: if unassigned, that is noted in the status, and the
-// hive's overall status is green.
-//
-// sanitizePlaceholderRows therefore rewrites each placeholder's spoke-reported
-// Health payload before it ships to the browser: checks whose non-passing
-// state IS the designed state of an unassigned slot — the auth-class family;
-// the tokens check's zero-consumed warning (no project means no workload to
-// spend on); and the agents check when it fails ONLY because agents await the
-// owner's CLI login (see placeholderDesignedCheckNote and
-// agentsFailIsLoginPending) — are reclassified as "skip" with a note saying why
-// as their detail, and the overall status / fails / warns are recomputed from
-// the surviving checks using the spoke's own thresholds. Genuine
-// placeholder-applicable failures — not ready, agents CRASH-LOOPING (a "down:"
-// agent, distinct from a login-pending one), queue wedged — keep their status
-// untouched and still turn the row red, exactly as drift.go's rule 2 intends
-// ("never flag a placeholder for a claimed-hive concern", and never hide a real
-// one).
-//
-// The agents distinction is why the sanitizer inspects a check's detail, not
-// just its name: on an unclaimed slot, agents "0 running / paused / need login"
-// is the by-design unclaimed state (no owner has claimed the slot or run the
-// CLI login yet) — the exact analogue of github_auth being unconfigured by
-// design. But an agent that is genuinely "down:" (crash-looping / exiting) is a
-// real fault even on a placeholder, so only the login-pending shape is exempted;
-// anything ambiguous stays degrading.
-//
-// Which rows count as placeholders is decided by isPlaceholderEntry
-// (drift.go), the SAME predicate computeDrift and the alert evaluator use, so
-// the row dot, the drift badge and the Attention Needed panel can never
-// disagree about what an unassigned hive is.
+import (
+	"strings"
+)
 
 // placeholderAuthNote is the status-hover text that replaces an auth-class
 // failure's error detail on an unassigned row, so the hover says WHY the check
@@ -97,6 +60,16 @@ const healthCheckAgents = "agents"
 // exactly like github_auth being unconfigured by design.
 const placeholderAgentsNote = "Unassigned — agents await the owner's CLI login by design"
 
+// healthCheckProjectOrg is the spoke's placeholder-org setup check
+// (pkg/dashboard/health_placeholder_org.go). It fails when project.org is a
+// pool-slot placeholder paired with a bare repo — exactly the seed shape of an
+// UNCLAIMED available slot, where it is designed state rather than a
+// misconfiguration. It becomes a real fault the moment the slot is claimed.
+//
+// The constant is declared in alerts.go (healthCheckProjectOrg) and reused
+// here so the row colour and the failing-check alert can never disagree.
+const placeholderProjectOrgNote = "Unassigned — project org set when claimed by design"
+
 // Agents-check detail markers. The spoke's HealthSummary composes the agents
 // detail line from named buckets (pkg/dashboard/server.go): "need login" for
 // an agent whose CLI is simply unauthenticated (owner-actionable), and "down:"
@@ -127,6 +100,30 @@ func agentsFailIsLoginPending(detail string) bool {
 		!strings.Contains(detail, agentsDetailDown)
 }
 
+// isAvailablePlaceholderWithoutRepos reports whether e is an unassigned pool
+// placeholder with no configured repositories. Such a slot has nothing to do
+// on a forge yet, so absent or uncovered forge GitHub App credentials are by
+// design and must not fail its App health check or verdict. ProvStatus ==
+// statusAvailable is authoritative; an empty ProvStatus falls back to the
+// "available-" org prefix, whereas any non-available status (such as
+// statusAssigned) returns false immediately.
+func isAvailablePlaceholderWithoutRepos(e RegistryEntry) bool {
+	if e.ProvStatus != statusAvailable {
+		if e.ProvStatus != "" || !strings.HasPrefix(e.Org, placeholderOrgPrefix) {
+			return false
+		}
+	}
+	if strings.TrimSpace(e.PrimaryRepo) != "" {
+		return false
+	}
+	for _, r := range e.Repos {
+		if strings.TrimSpace(r) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // placeholderDesignedCheckNote reports whether a check's non-passing state is
 // the DESIGNED state of an unassigned pool slot, and if so returns the hover
 // note that replaces its error detail. It takes the check's detail because the
@@ -136,7 +133,12 @@ func agentsFailIsLoginPending(detail string) bool {
 // reported status: ready, stall_detection, template_vars, kick_refusal and
 // queue failures are genuine faults even on a placeholder (it runs a real spoke
 // process), and governor/contribute only ever report pass.
-func placeholderDesignedCheckNote(name, detail string) string {
+//
+// available gates the project_org exemption: only a genuinely UNCLAIMED slot
+// (provStatus "available") is seeded with a placeholder org/bare repo. A
+// claimed slot that still carries the org prefix keeps project_org as a real
+// fault, matching withoutAuthClassChecks(available) in the alert layer.
+func placeholderDesignedCheckNote(name, detail string, available bool) string {
 	switch {
 	case isAuthClassHealthCheck(name):
 		return placeholderAuthNote
@@ -146,6 +148,8 @@ func placeholderDesignedCheckNote(name, detail string) string {
 		return placeholderRepoTargetNote
 	case name == healthCheckAgents && agentsFailIsLoginPending(detail):
 		return placeholderAgentsNote
+	case name == healthCheckProjectOrg && available:
+		return placeholderProjectOrgNote
 	}
 	return ""
 }
@@ -190,8 +194,9 @@ func isFailingCheckStatus(st string) bool {
 // sanitizePlaceholderRows rewrites the Health payload of every UNASSIGNED
 // placeholder row in the My Hives result so designed-state check failures
 // (placeholderDesignedCheckNote: the auth-class family, the zero-consumed
-// tokens warning, and a login-pending agents check) no longer read as
-// degradation, while every other failure keeps its colour. Claimed hives pass through untouched. Called after
+// tokens warning, a login-pending agents check, and the project_org check on a
+// genuinely available slot) no longer read as degradation, while every other
+// failure keeps its colour. Claimed hives pass through untouched. Called after
 // enrichFromSaaSMeta has run on every row (provStatus must be present, or a
 // placeholder that has not yet reported it would be misread as claimed by
 // everything downstream of the org-prefix fallback).
@@ -200,15 +205,20 @@ func sanitizePlaceholderRows(result []MyHiveEntry) {
 		if !isPlaceholderEntry(result[i]) {
 			continue
 		}
-		result[i].Health = placeholderSanitizedHealth(result[i].Health)
+		// Only a genuinely unclaimed slot is seeded with a placeholder
+		// org/bare repo, so only it may drop project_org. A claimed hive that
+		// still carries the org prefix keeps that failure visible.
+		available := result[i].ProvStatus == statusAvailable
+		result[i].Health = placeholderSanitizedHealth(result[i].Health, available)
 	}
 }
 
 // placeholderSanitizedHealth returns a COPY of the health map in which every
-// failing auth-class check is reclassified as "skip" with placeholderAuthNote
-// as its detail, and status / fails / warns are recomputed from the surviving
-// checks with the spoke's own thresholds. When nothing needs neutralising the
-// input is returned as-is.
+// failing designed-state check is reclassified as "skip" with its note as the
+// detail, and status / fails / warns are recomputed from the surviving checks
+// with the spoke's own thresholds. When nothing needs neutralising the input is
+// returned as-is. available enables the project_org exemption; see
+// placeholderDesignedCheckNote.
 //
 // The input is never mutated: RegistryEntry.Health is a map shared by
 // reference with the hub's live registry snapshot (handleMyHives copies the
@@ -220,7 +230,7 @@ func sanitizePlaceholderRows(result []MyHiveEntry) {
 // failingHealthChecks also accepts is left untouched: turning a row green
 // demands positive evidence that only designed-state checks were failing, and
 // an unrecognised shape is not that.
-func placeholderSanitizedHealth(health map[string]any) map[string]any {
+func placeholderSanitizedHealth(health map[string]any, available bool) map[string]any {
 	if health == nil {
 		return nil
 	}
@@ -241,7 +251,7 @@ func placeholderSanitizedHealth(health map[string]any) map[string]any {
 		name, _ := ck["name"].(string)
 		st, _ := ck["status"].(string)
 		detail, _ := ck["detail"].(string)
-		if note := placeholderDesignedCheckNote(name, detail); note != "" && isFailingCheckStatus(st) {
+		if note := placeholderDesignedCheckNote(name, detail, available); note != "" && isFailingCheckStatus(st) {
 			neutralized++
 			replaced := make(map[string]any, len(ck)+1)
 			for k, val := range ck {

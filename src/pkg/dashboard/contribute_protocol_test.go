@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/hivecommons/hive/pkg/config"
 )
 
 // contribute_protocol_test.go covers the ADDITIVE, backward-compatible
@@ -62,10 +63,13 @@ func TestWS_AuthOKCarriesVersionAndCapabilities(t *testing.T) {
 	if len(authOK.ServerCapabilities) == 0 {
 		t.Fatal("auth_ok must advertise server_capabilities")
 	}
+	if authOK.ContributeNeedsDecisionLabel == nil || *authOK.ContributeNeedsDecisionLabel != config.DefaultNeedsDecisionLabel {
+		t.Fatalf("auth_ok decision label = %v, want %s", authOK.ContributeNeedsDecisionLabel, config.DefaultNeedsDecisionLabel)
+	}
 	// The advertised set must include the well-known capability tokens.
 	want := map[string]bool{
 		capTokenRefresh: false, capTaskUnavailableReasons: false,
-		capPromptPreview: false, capCapabilityDeclare: false,
+		capPromptPreview: false, capCapabilityDeclare: false, capNeedsDecisionVerdict: false,
 	}
 	for _, c := range authOK.ServerCapabilities {
 		if _, ok := want[c]; ok {
@@ -435,19 +439,11 @@ func TestContributeStatus_CarriesSurfaceAndVersion(t *testing.T) {
 	}
 }
 
-// ── #2547 DECLARE-half guard: declarations must NEVER influence selection ─────
+// ── #2547 ROUTE: declarations may avoid explicit task mismatches only ─────
 //
-// The accepted design split on kubestellar/hive#2547 is DECLARE only: a client
-// may describe its execution environment, and the hub records and DISPLAYS it —
-// but acting on a declaration when choosing what to assign (the ROUTE half) is
-// explicitly undecided and NOT implemented. The tests below pin that invariant
-// the same way the F14 owner-gate tests do — behaviourally (selection output is
-// identical with and without a declaration) AND at source level (the selection
-// code cannot even see the field) — because the failure mode to defend against
-// is a future change, or a sync merge, quietly wiring the self-reported posture
-// into dispatch. A declaration is unverified self-description; the moment it
-// influences assignment it becomes a value the client controls steering the
-// hub, which #2547 records as an explicit non-goal until ROUTE is decided.
+// ROUTE is now deliberately narrow: a client declaration may only withhold a
+// task whose labels state explicit requirements contradicted by the client.
+// Unlabeled work and undeclared clients preserve the previous assignment path.
 
 // richDeclaration returns a fully-populated, privileged-LOOKING capability
 // declaration. Nothing in it may buy — or cost — an assignment.
@@ -462,12 +458,9 @@ func richDeclaration() *ContributorCapabilities {
 	}
 }
 
-// TestSelectTask_DeclaredCapabilitiesDoNotAffectSelection asserts the ROUTE
-// half is genuinely unimplemented: contributors identical in every input
-// selectTask may legitimately read (tier, role, username, label interests) but
-// differing in what they declared are offered exactly the same work item, and a
-// single contributor's pick does not move when it starts declaring mid-session.
-func TestSelectTask_DeclaredCapabilitiesDoNotAffectSelection(t *testing.T) {
+// TestSelectTask_DeclaredCapabilitiesDoNotAffectUnrequiredWork asserts that
+// plain work is unchanged by a capability declaration.
+func TestSelectTask_DeclaredCapabilitiesDoNotAffectUnrequiredWork(t *testing.T) {
 	hub, s := covK2Hub(t)
 	s.statusMu.Lock()
 	s.status = &StatusPayload{
@@ -501,6 +494,15 @@ func TestSelectTask_DeclaredCapabilitiesDoNotAffectSelection(t *testing.T) {
 	}
 
 	declared := hub.selectTask(mkConn("cap-rich", richDeclaration()))
+	// The first pick's lease now holds its item against every OTHER contributor
+	// for as long as it is re-adoptable (#7773), so the second contributor would
+	// correctly be steered to the next item. This test asks whether DECLARING
+	// changes the pick, not whether two contributors can share one item, so the
+	// first assignment is released — as task_complete/task_failed would — before
+	// the second contributor asks.
+	if declared != nil {
+		hub.revokeLease("c-cap-rich", declared.TaskID)
+	}
 	undeclared := hub.selectTask(mkConn("cap-none", nil))
 	for name, msg := range map[string]*WSMessage{"declared": declared, "undeclared": undeclared} {
 		if msg == nil || msg.Type != "task_assign" {
@@ -532,6 +534,110 @@ func TestSelectTask_DeclaredCapabilitiesDoNotAffectSelection(t *testing.T) {
 	}
 }
 
+// TestSelectTask_IsolationClassNeverGates guards #12200: the isolation class is
+// display-only, so two contributors that differ ONLY in it get the same pick,
+// for work with requirements and without.
+func TestSelectTask_IsolationClassNeverGates(t *testing.T) {
+	hub, s := covK2Hub(t)
+	s.statusMu.Lock()
+	s.status = &StatusPayload{
+		Repos: []FrontendRepo{{
+			Name: "repo1",
+			Full: "myorg/repo1",
+			ActionableIssues: []any{
+				map[string]any{
+					"number": float64(10),
+					"title":  "Needs Docker",
+					"url":    "https://github.com/myorg/repo1/issues/10",
+					"labels": []string{"needs-docker", "os/linux"},
+					"author": "someone",
+				},
+				map[string]any{
+					"number": float64(20),
+					"title":  "Plain work",
+					"url":    "https://github.com/myorg/repo1/issues/20",
+					"author": "someone",
+				},
+			},
+		}},
+	}
+	s.statusMu.Unlock()
+
+	for _, base := range []ContributorCapabilities{
+		*richDeclaration(),
+		{ContainerRuntime: "podman", OS: "linux", Arch: "amd64"},
+	} {
+		krunCaps := base
+		krunCaps.IsolationClass = "microvm-krun"
+		plainCaps := base
+		mkConn := func(user string, caps ContributorCapabilities) *ContributorConnection {
+			return &ContributorConnection{
+				profile:      &ContributorProfile{GitHubUsername: user, ContributorID: "c-" + user, TrustTier: "contributor"},
+				lastPong:     time.Now(),
+				cliBackend:   "copilot",
+				capabilities: &caps,
+			}
+		}
+		krun := hub.selectTask(mkConn("iso-krun-"+base.ContainerRuntime, krunCaps))
+		if krun != nil && krun.Type == "task_assign" {
+			hub.revokeLease("c-iso-krun-"+base.ContainerRuntime, krun.TaskID)
+		}
+		plain := hub.selectTask(mkConn("iso-plain-"+base.ContainerRuntime, plainCaps))
+		if plain != nil && plain.Type == "task_assign" {
+			hub.revokeLease("c-iso-plain-"+base.ContainerRuntime, plain.TaskID)
+		}
+		if krun == nil || plain == nil {
+			t.Fatalf("%s: expected a selection result both times, got krun=%+v plain=%+v", base.ContainerRuntime, krun, plain)
+		}
+		if krun.Type != plain.Type || krun.Reason != plain.Reason || krun.Repo != plain.Repo || krun.Number != plain.Number {
+			t.Fatalf("%s: isolation class changed the selection: krun=%s %s#%d (%s), plain=%s %s#%d (%s)",
+				base.ContainerRuntime, krun.Type, krun.Repo, krun.Number, krun.Reason,
+				plain.Type, plain.Repo, plain.Number, plain.Reason)
+		}
+	}
+}
+
+// TestWS_IsolationClassDoesNotAlterAdmission guards #12200 on the admission
+// side: declaring an isolation class buys no trust tier or permission.
+func TestWS_IsolationClassDoesNotAlterAdmission(t *testing.T) {
+	s, ts := setupWSTest(t)
+	defer ts.Close()
+
+	authOnce := func(username string, caps *ContributorCapabilities) (string, string, []string) {
+		t.Helper()
+		token, _ := registerWSUser(t, s, username)
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL(ts), nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		readMsg(t, conn) // challenge
+		conn.WriteJSON(WSMessage{
+			Type:              "auth_response",
+			RegistrationToken: token,
+			CLIBackend:        "claude",
+			Capabilities:      caps,
+		})
+		authOK := readMsg(t, conn)
+		return authOK.Type, authOK.TrustTier, authOK.Permissions
+	}
+
+	base := ContributorCapabilities{ContainerRuntime: "none", OS: "linux", Arch: "amd64"}
+	krun := base
+	krun.IsolationClass = "microvm-krun"
+	plainType, plainTier, plainPerms := authOnce("iso-admit-plain", &base)
+	krunType, krunTier, krunPerms := authOnce("iso-admit-krun", &krun)
+	if plainType != "auth_ok" || krunType != "auth_ok" {
+		t.Fatalf("expected auth_ok both times, got plain=%s krun=%s", plainType, krunType)
+	}
+	if krunTier != plainTier {
+		t.Fatalf("isolation class altered trust tier: krun=%q, plain=%q", krunTier, plainTier)
+	}
+	if strings.Join(krunPerms, ",") != strings.Join(plainPerms, ",") {
+		t.Fatalf("isolation class altered permissions: krun=%v, plain=%v", krunPerms, plainPerms)
+	}
+}
+
 // selectionFuncBody returns the source of the named ContributeWSHub method,
 // from its func line to the first column-0 closing brace — the same extraction
 // the F14 owner-gate invariant tests use on api_contribute.go.
@@ -539,7 +645,7 @@ func selectionFuncBody(t *testing.T, src, name string) string {
 	t.Helper()
 	i := strings.Index(src, "func (h *ContributeWSHub) "+name+"(")
 	if i < 0 {
-		t.Fatalf("%s not found in contribute_ws.go — it was renamed or removed; update this test deliberately, do not delete the case", name)
+		t.Fatalf("%s not found in the selection sources — it was renamed or removed; update this test deliberately, do not delete the case", name)
 	}
 	j := strings.Index(src[i:], "\n}\n")
 	if j < 0 {
@@ -548,13 +654,200 @@ func selectionFuncBody(t *testing.T, src, name string) string {
 	return src[i : i+j]
 }
 
-// TestSelectionPathsDoNotReadDeclaredCapabilities is the source-level half of
-// the guard: the assignment/selection code paths must not even MENTION the
-// declared capability map. A behavioural test alone could pass while a routing
-// read hides behind config that is off in tests; a merge that wires the field
-// into selectTask trips this immediately (the exact way the F14 owner-gate
-// regression was caught).
-func TestSelectionPathsDoNotReadDeclaredCapabilities(t *testing.T) {
+func TestSelectTask_SkipsExplicitCapabilityMismatch(t *testing.T) {
+	hub, s := covK2Hub(t)
+	s.statusMu.Lock()
+	s.status = &StatusPayload{
+		Repos: []FrontendRepo{{
+			Name: "repo1",
+			Full: "myorg/repo1",
+			ActionableIssues: []any{
+				map[string]any{
+					"number": float64(10),
+					"title":  "Needs containers",
+					"url":    "https://github.com/myorg/repo1/issues/10",
+					"labels": []string{"needs-container"},
+					"author": "someone",
+				},
+				map[string]any{
+					"number": float64(20),
+					"title":  "Plain work",
+					"url":    "https://github.com/myorg/repo1/issues/20",
+					"author": "someone",
+				},
+			},
+		}},
+	}
+	s.statusMu.Unlock()
+
+	conn := &ContributorConnection{
+		profile:      &ContributorProfile{GitHubUsername: "cap-none", ContributorID: "c-cap-none", TrustTier: "contributor"},
+		lastPong:     time.Now(),
+		cliBackend:   "copilot",
+		capabilities: &ContributorCapabilities{ContainerRuntime: "none", OS: "linux", Arch: "amd64"},
+	}
+	msg := hub.selectTask(conn)
+	if msg == nil || msg.Type != "task_assign" {
+		t.Fatalf("expected fallback task_assign, got %+v", msg)
+	}
+	if msg.Number != 20 {
+		t.Fatalf("assigned issue #%d, want #20 after skipping needs-container mismatch", msg.Number)
+	}
+}
+
+func TestSelectTask_AllCapabilityMismatchesReturnsReason(t *testing.T) {
+	hub, s := covK2Hub(t)
+	s.statusMu.Lock()
+	s.status = &StatusPayload{
+		Repos: []FrontendRepo{{
+			Name: "repo1",
+			Full: "myorg/repo1",
+			ActionableIssues: []any{map[string]any{
+				"number": float64(10),
+				"title":  "Needs Docker",
+				"url":    "https://github.com/myorg/repo1/issues/10",
+				"labels": []string{"needs-docker"},
+				"author": "someone",
+			}},
+		}},
+	}
+	s.statusMu.Unlock()
+
+	conn := &ContributorConnection{
+		profile:      &ContributorProfile{GitHubUsername: "podman", ContributorID: "c-podman", TrustTier: "contributor"},
+		lastPong:     time.Now(),
+		cliBackend:   "copilot",
+		capabilities: &ContributorCapabilities{ContainerRuntime: "podman"},
+	}
+	msg := hub.selectTask(conn)
+	if msg == nil || msg.Type != "task_unavailable" || msg.Reason != taskUnavailableCapabilityMismatch {
+		t.Fatalf("expected task_unavailable/%s, got %+v", taskUnavailableCapabilityMismatch, msg)
+	}
+}
+
+func TestSelectTask_RunStageRequiresCapability(t *testing.T) {
+	hub, s := covK2Hub(t)
+	s.statusMu.Lock()
+	s.status = &StatusPayload{Repos: []FrontendRepo{{
+		Name: "repo1",
+		Full: "myorg/repo1",
+		ActionableIssues: []any{map[string]any{
+			"source_type": "run",
+			"external_id": "run-8297:spec",
+			"number":      float64(0),
+			"title":       "spec: staged run",
+			"url":         "https://example.invalid/runs/run-8297",
+			"labels":      []string{"hive-run", "stage/spec"},
+			"author":      "hive",
+			"stage":       StageSpec,
+		}},
+	}}}
+	s.statusMu.Unlock()
+
+	conn := &ContributorConnection{
+		profile:    &ContributorProfile{GitHubUsername: "old", ContributorID: "c-old-run", TrustTier: "contributor"},
+		lastPong:   time.Now(),
+		cliBackend: "copilot",
+	}
+	msg := hub.selectTask(conn)
+	if msg == nil || msg.Type != "task_unavailable" || msg.Reason != taskUnavailableCapabilityMismatch {
+		t.Fatalf("expected task_unavailable/%s, got %+v", taskUnavailableCapabilityMismatch, msg)
+	}
+}
+
+func TestSelectTask_RunStageAssignsStageAndLease(t *testing.T) {
+	hub, s := covK2Hub(t)
+	s.statusMu.Lock()
+	s.status = &StatusPayload{Repos: []FrontendRepo{{
+		Name: "repo1",
+		Full: "myorg/repo1",
+		ActionableIssues: []any{map[string]any{
+			"source_type": "run",
+			"external_id": "run-8297:spec",
+			"number":      float64(0),
+			"title":       "spec: staged run",
+			"url":         "https://example.invalid/runs/run-8297",
+			"labels":      []string{"hive-run", "stage/spec"},
+			"author":      "hive",
+			"stage":       StageSpec,
+		}},
+	}}}
+	s.statusMu.Unlock()
+
+	conn := &ContributorConnection{
+		profile:      &ContributorProfile{GitHubUsername: "new", ContributorID: "c-new-run", TrustTier: "contributor"},
+		lastPong:     time.Now(),
+		cliBackend:   "copilot",
+		capabilities: &ContributorCapabilities{RelayCapabilities: []string{capRunStage}},
+	}
+	msg := hub.selectTask(conn)
+	if msg == nil || msg.Type != "task_assign" {
+		t.Fatalf("expected run-stage task_assign, got %+v", msg)
+	}
+	if msg.Stage != StageSpec || msg.TaskGen == 0 {
+		t.Fatalf("task_assign stage/gen = %q/%d, want spec and nonzero", msg.Stage, msg.TaskGen)
+	}
+	lease := hub.lookupLease(identityOf(conn), msg.TaskID, msg.Repo, msg.Number, msg.TaskGen, time.Now())
+	if lease == nil {
+		t.Fatal("run-stage assignment did not record a re-adoptable lease")
+	}
+	if lease.stage != StageSpec {
+		t.Fatalf("lease stage = %q, want %q", lease.stage, StageSpec)
+	}
+}
+
+func TestSelectTask_UndeclaredCapabilitiesStillReceiveRequiredWork(t *testing.T) {
+	hub, s := covK2Hub(t)
+	s.statusMu.Lock()
+	s.status = &StatusPayload{
+		Repos: []FrontendRepo{{
+			Name: "repo1",
+			Full: "myorg/repo1",
+			ActionableIssues: []any{map[string]any{
+				"number": float64(10),
+				"title":  "Needs Docker",
+				"url":    "https://github.com/myorg/repo1/issues/10",
+				"labels": []string{"needs-docker"},
+				"author": "someone",
+			}},
+		}},
+	}
+	s.statusMu.Unlock()
+
+	conn := &ContributorConnection{
+		profile:    &ContributorProfile{GitHubUsername: "old", ContributorID: "c-old", TrustTier: "contributor"},
+		lastPong:   time.Now(),
+		cliBackend: "copilot",
+	}
+	msg := hub.selectTask(conn)
+	if msg == nil || msg.Type != "task_assign" || msg.Number != 10 {
+		t.Fatalf("undeclared client must keep receiving work, got %+v", msg)
+	}
+}
+
+// selectionSources returns the concatenated source of every file that now holds
+// a selection entry point. selectTask moved to contribute_select.go in the
+// #7491 god-file split while RequeueContributorTask stayed in contribute_ws.go,
+// so the source-level no-routing scans must read both files or they would stop
+// finding their subject (selectionFuncBody fatals in that case, deliberately).
+func selectionSources(t *testing.T) string {
+	t.Helper()
+	var b strings.Builder
+	for _, name := range []string{"contribute_ws.go", "contribute_select.go"} {
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		b.Write(raw)
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// TestSelectionPathsUseDeclaredCapabilitiesOnlyThroughRouteHelper is the
+// source-level guard: selection may consult declarations only through the
+// explicit #2547 fit helper, not through ad-hoc field reads.
+func TestSelectionPathsUseDeclaredCapabilitiesOnlyThroughRouteHelper(t *testing.T) {
 	raw, err := os.ReadFile("contribute_ws.go")
 	if err != nil {
 		t.Fatalf("read contribute_ws.go: %v", err)
@@ -568,17 +861,15 @@ func TestSelectionPathsDoNotReadDeclaredCapabilities(t *testing.T) {
 		t.Fatal("contribute_ws.go no longer stores declared capabilities — the DECLARE-half storage moved; update this test deliberately")
 	}
 
-	for _, name := range []string{"selectTask", "RequeueContributorTask"} {
-		body := selectionFuncBody(t, src, name)
+	for _, name := range []string{"selectTask", "selectTaskPass", "RequeueContributorTask"} {
+		body := selectionFuncBody(t, selectionSources(t), name)
 		// Positive control (b): the extraction really captured the selection body.
-		if name == "selectTask" && !strings.Contains(body, "candidates") {
+		if name == "selectTaskPass" && !strings.Contains(body, "candidates") {
 			t.Fatal("extracted selectTask body has no candidate collection — extraction is wrong; fix the test")
 		}
-		if strings.Contains(strings.ToLower(body), "capabilit") {
-			t.Errorf("%s references the client-declared capability map — ROUTE is intentionally "+
-				"NOT implemented (hivecommons/hive#2547 DECLARE/ROUTE split). If routing has now been "+
-				"decided and recorded by a maintainer, update this test in that same PR; otherwise "+
-				"remove the read.", name)
+		lower := strings.ToLower(body)
+		if strings.Contains(lower, "capabilit") && !strings.Contains(body, "capabilityRoutingInputs") {
+			t.Errorf("%s references client capabilities outside the route helper", name)
 		}
 	}
 }
@@ -597,6 +888,7 @@ func TestOpsPage_DeclaredCapabilitiesLabeledSelfReported(t *testing.T) {
 		"clanker-declares",               // stable hook class for the line
 		"Self-declared by the client",    // labeling at the point of use
 		"never routes, gates, or trusts", // the no-routing / not-a-trust-signal statement
+		"caps.isolation_class",           // the krun isolation class is shown (#12200)
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("ops page missing %q — declared capabilities must stay labeled self-reported (#2547)", want)
@@ -604,5 +896,406 @@ func TestOpsPage_DeclaredCapabilitiesLabeledSelfReported(t *testing.T) {
 	}
 	if !strings.Contains(body, "capabilityLine(c.capabilities)") {
 		t.Error("renderClankers no longer renders capabilityLine(c.capabilities) — the declared posture is stored but not displayed")
+	}
+}
+
+// TestRelayVersionCompare tests the semantic version comparison for relay
+// versions (e.g. "v6.242.0").
+func TestRelayVersionCompare(t *testing.T) {
+	tests := []struct {
+		name     string
+		a, b     string
+		expected int
+	}{
+		{"equal versions", "v6.242.0", "v6.242.0", 0},
+		{"a newer minor", "v6.243.0", "v6.242.0", 1},
+		{"a older minor", "v6.241.0", "v6.242.0", -1},
+		{"a newer patch", "v6.242.1", "v6.242.0", 1},
+		{"a older patch", "v6.242.0", "v6.242.1", -1},
+		{"a newer major", "v7.0.0", "v6.242.0", 1},
+		{"a older major", "v5.0.0", "v6.242.0", -1},
+		{"without v prefix", "6.242.0", "v6.242.0", 0},
+		{"both without v prefix", "6.242.0", "6.241.0", 1},
+		{"empty a", "", "v6.242.0", 0},
+		{"empty b", "v6.242.0", "", 0},
+		{"both empty", "", "", 0},
+		{"malformed a", "v6", "v6.242.0", 0},
+		{"malformed b", "v6.242.0", "v6", 0},
+		{"extra parts a newer", "v6.242.0.1", "v6.242.0", 1},
+		{"extra parts a older", "v6.242.0", "v6.242.0.1", -1},
+		{"trailing zeros equal", "v6.242.0", "v6.242", 0},
+		// Pre-release suffixes make the dotted part non-numeric, so the pair
+		// compares equal — see the RelayVersionCompare doc comment. Relays only
+		// report clean release tags (git describe --tags --abbrev=0), so this is
+		// defensive; pinned here because the #24713 review asked for a decision.
+		{"pre-release a equals release", "v6.242.0-rc1", "v6.242.0", 0},
+		{"pre-release b equals release", "v6.242.0", "v6.242.0-rc1", 0},
+		{"pre-release vs older release", "v6.242.0-rc1", "v6.241.0", 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RelayVersionCompare(tc.a, tc.b)
+			if got != tc.expected {
+				t.Errorf("RelayVersionCompare(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.expected)
+			}
+		})
+	}
+}
+
+// TestRelayVersionBelowFloor tests the floor check for relay versions.
+func TestRelayVersionBelowFloor(t *testing.T) {
+	tests := []struct {
+		name          string
+		relayVersion  string
+		floorVersion  string
+		expectedBelow bool
+	}{
+		{"below floor", "v6.240.0", "v6.242.0", true},
+		{"at floor", "v6.242.0", "v6.242.0", false},
+		{"above floor", "v6.243.0", "v6.242.0", false},
+		{"no floor", "v6.240.0", "", false},
+		{"no relay version", "", "v6.242.0", false},
+		{"both empty", "", "", false},
+		{"malformed relay", "v6", "v6.242.0", false},
+		{"malformed floor", "v6.240.0", "v6", false},
+		// A pre-release of the floor's own release is never below it (equal);
+		// one from an older release still is — the suffix only poisons its own
+		// dotted part, and the minor comparison settles it first.
+		{"pre-release of floor", "v6.242.0-rc1", "v6.242.0", false},
+		{"pre-release below floor", "v6.241.0-rc1", "v6.242.0", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RelayVersionBelowFloor(tc.relayVersion, tc.floorVersion)
+			if got != tc.expectedBelow {
+				t.Errorf("RelayVersionBelowFloor(%q, %q) = %v, want %v", tc.relayVersion, tc.floorVersion, got, tc.expectedBelow)
+			}
+		})
+	}
+}
+
+// TestWS_RelayVersionFloorWarning asserts that when a hub has a minimum
+// relay version floor configured (contribute_min_relay_version), a relay
+// that reports an older version receives a plain-language warning in auth_ok
+// naming the floor and the relay's version. The connection is still admitted
+// (not hard-rejected).
+func TestWS_RelayVersionFloorWarning(t *testing.T) {
+	s, ts := setupWSTest(t)
+	defer ts.Close()
+
+	// Initialize config for the test.
+	s.deps = &Dependencies{Config: &config.Config{}}
+
+	// Set a version floor on the hub.
+	s.deps.Config.Hub.ContributeMinRelayVersion = "v6.242.0"
+
+	token, _ := registerWSUser(t, s, "floor-user")
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL(ts), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	readMsg(t, conn) // challenge
+	// Send auth_response with an old relay version.
+	conn.WriteJSON(WSMessage{
+		Type:              "auth_response",
+		RegistrationToken: token,
+		CLIBackend:        "claude",
+		Capabilities: &ContributorCapabilities{
+			RelayVersion: "v6.240.0", // Below floor
+		},
+	})
+	authOK := readMsg(t, conn)
+	if authOK.Type != "auth_ok" {
+		t.Fatalf("expected auth_ok, got %s: %s", authOK.Type, authOK.Reason)
+	}
+	// The floor warning should be present in auth_ok.
+	if authOK.RelayVersionFloorWarning == "" {
+		t.Fatal("expected RelayVersionFloorWarning in auth_ok for relay below floor")
+	}
+	if !strings.Contains(authOK.RelayVersionFloorWarning, "v6.240.0") ||
+		!strings.Contains(authOK.RelayVersionFloorWarning, "v6.242.0") {
+		t.Errorf("floor warning missing version info: %q", authOK.RelayVersionFloorWarning)
+	}
+}
+
+// TestWS_RelayVersionNoFloorWarning asserts that when no floor is configured,
+// no warning is sent even for old relay versions.
+func TestWS_RelayVersionNoFloorWarning(t *testing.T) {
+	s, ts := setupWSTest(t)
+	defer ts.Close()
+
+	// Initialize config for the test.
+	s.deps = &Dependencies{Config: &config.Config{}}
+
+	// No version floor configured.
+	token, _ := registerWSUser(t, s, "no-floor-user")
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL(ts), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	readMsg(t, conn) // challenge
+	conn.WriteJSON(WSMessage{
+		Type:              "auth_response",
+		RegistrationToken: token,
+		CLIBackend:        "claude",
+		Capabilities: &ContributorCapabilities{
+			RelayVersion: "v1.0.0", // Very old, but no floor set
+		},
+	})
+	authOK := readMsg(t, conn)
+	if authOK.Type != "auth_ok" {
+		t.Fatalf("expected auth_ok, got %s: %s", authOK.Type, authOK.Reason)
+	}
+	if authOK.RelayVersionFloorWarning != "" {
+		t.Errorf("unexpected floor warning when no floor configured: %q", authOK.RelayVersionFloorWarning)
+	}
+}
+
+// TestWS_RelayVersionAtFloorNoWarning asserts that a relay at the floor
+// version does not receive a warning.
+func TestWS_RelayVersionAtFloorNoWarning(t *testing.T) {
+	s, ts := setupWSTest(t)
+	defer ts.Close()
+
+	// Initialize config for the test.
+	s.deps = &Dependencies{Config: &config.Config{}}
+
+	s.deps.Config.Hub.ContributeMinRelayVersion = "v6.242.0"
+
+	token, _ := registerWSUser(t, s, "at-floor-user")
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL(ts), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	readMsg(t, conn) // challenge
+	conn.WriteJSON(WSMessage{
+		Type:              "auth_response",
+		RegistrationToken: token,
+		CLIBackend:        "claude",
+		Capabilities: &ContributorCapabilities{
+			RelayVersion: "v6.242.0", // Exactly at floor
+		},
+	})
+	authOK := readMsg(t, conn)
+	if authOK.Type != "auth_ok" {
+		t.Fatalf("expected auth_ok, got %s: %s", authOK.Type, authOK.Reason)
+	}
+	if authOK.RelayVersionFloorWarning != "" {
+		t.Errorf("unexpected floor warning for relay at floor: %q", authOK.RelayVersionFloorWarning)
+	}
+}
+
+// TestContributorsListIncludesRelayInstances asserts that the /api/contributors
+// endpoint returns relay_instances with version and last-seen info for each
+// connected relay instance.
+func TestContributorsListIncludesRelayInstances(t *testing.T) {
+	s, ts := setupWSTest(t)
+	defer ts.Close()
+
+	// Initialize config for the test.
+	s.deps = &Dependencies{Config: &config.Config{}}
+
+	token, cid := registerWSUser(t, s, "instances-user")
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL(ts), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	readMsg(t, conn) // challenge
+	conn.WriteJSON(WSMessage{
+		Type:              "auth_response",
+		RegistrationToken: token,
+		CLIBackend:        "claude",
+		Capabilities: &ContributorCapabilities{
+			RelayVersion: "v6.242.0",
+		},
+	})
+	authOK := readMsg(t, conn)
+	if authOK.Type != "auth_ok" {
+		t.Fatalf("expected auth_ok, got %s: %s", authOK.Type, authOK.Reason)
+	}
+
+	// The connection is registered in h.connections before auth_ok is sent,
+	// so reading it here means RelayInstances() already sees this relay — no
+	// wait is needed.
+
+	// Call the contributors list API.
+	req := httptest.NewRequest(http.MethodGet, "/api/contributors", nil)
+	w := httptest.NewRecorder()
+	s.mux.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("contributors list returned %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+
+	relayInstances, ok := resp["relay_instances"].(map[string]any)
+	if !ok {
+		t.Fatal("relay_instances not found in response")
+	}
+
+	instances, ok := relayInstances[cid].([]any)
+	if !ok || len(instances) == 0 {
+		t.Fatalf("no relay instances for contributor %s", cid)
+	}
+
+	instance := instances[0].(map[string]any)
+	if instance["relay_version"] != "v6.242.0" {
+		t.Errorf("expected relay_version v6.242.0, got %v", instance["relay_version"])
+	}
+	if instance["relay_version_last_seen"] == "" {
+		t.Error("relay_version_last_seen should be set")
+	}
+}
+
+// TestFleetSnapshotIncludesRelayVersion asserts that the fleet snapshot
+// (FleetClanker) includes the relay version and last-seen time.
+func TestFleetSnapshotIncludesRelayVersion(t *testing.T) {
+	s, ts := setupWSTest(t)
+	defer ts.Close()
+
+	// Initialize config for the test.
+	s.deps = &Dependencies{Config: &config.Config{}}
+
+	token, cid := registerWSUser(t, s, "fleet-version-user")
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL(ts), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	readMsg(t, conn) // challenge
+	conn.WriteJSON(WSMessage{
+		Type:              "auth_response",
+		RegistrationToken: token,
+		CLIBackend:        "claude",
+		Capabilities: &ContributorCapabilities{
+			RelayVersion: "v6.242.0",
+		},
+	})
+	authOK := readMsg(t, conn)
+	if authOK.Type != "auth_ok" {
+		t.Fatalf("expected auth_ok, got %s: %s", authOK.Type, authOK.Reason)
+	}
+
+	// The connection is registered in h.connections before auth_ok is sent,
+	// so reading it here means FleetSnapshot() already sees this relay — no
+	// wait is needed.
+
+	// Get the fleet snapshot.
+	snap := s.contributeHub.FleetSnapshot()
+	if len(snap.Clankers) == 0 {
+		t.Fatal("no clankers in fleet snapshot")
+	}
+
+	var fc *FleetClanker
+	for i := range snap.Clankers {
+		if snap.Clankers[i].ContributorID == cid {
+			fc = &snap.Clankers[i]
+			break
+		}
+	}
+	if fc == nil {
+		t.Fatal("clanker not found in fleet snapshot")
+	}
+	if fc.RelayVersion != "v6.242.0" {
+		t.Errorf("expected RelayVersion v6.242.0, got %q", fc.RelayVersion)
+	}
+	if fc.RelayVersionLastSeen == "" {
+		t.Error("RelayVersionLastSeen should be set")
+	}
+}
+
+// relayVersionLastSeen reads the raw last-seen time for a contributor's live
+// connection, bypassing FleetSnapshot's RFC3339 string: that format truncates
+// to whole seconds, so a ready processed in the same second as the auth that
+// set the initial value is indistinguishable from no update at the string
+// level. The time.Time underneath has nanosecond precision, which makes the
+// comparison deterministic without sleeping past a second boundary.
+func relayVersionLastSeen(t *testing.T, s *Server, cid string) time.Time {
+	t.Helper()
+	h := s.contributeHub
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, c := range h.connections {
+		c.mu.Lock()
+		id := ""
+		if c.profile != nil {
+			id = c.profile.ContributorID
+		}
+		seen := c.relayVersionLastSeen
+		c.mu.Unlock()
+		if id == cid {
+			return seen
+		}
+	}
+	return time.Time{}
+}
+
+// TestRelayReadyUpdatesLastSeen asserts that each ready message updates the
+// relay version last-seen timestamp.
+func TestRelayReadyUpdatesLastSeen(t *testing.T) {
+	s, ts := setupWSTest(t)
+	defer ts.Close()
+
+	// Initialize config for the test.
+	s.deps = &Dependencies{Config: &config.Config{}}
+
+	token, cid := registerWSUser(t, s, "ready-update-user")
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL(ts), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	readMsg(t, conn) // challenge
+	conn.WriteJSON(WSMessage{
+		Type:              "auth_response",
+		RegistrationToken: token,
+		CLIBackend:        "claude",
+		Capabilities: &ContributorCapabilities{
+			RelayVersion: "v6.242.0",
+		},
+	})
+	authOK := readMsg(t, conn)
+	if authOK.Type != "auth_ok" {
+		t.Fatalf("expected auth_ok, got %s: %s", authOK.Type, authOK.Reason)
+	}
+
+	// The connection is registered before auth_ok is sent, so the initial
+	// last-seen (set at auth) is already readable.
+	initial := relayVersionLastSeen(t, s, cid)
+	if initial.IsZero() {
+		t.Fatal("initial last-seen not set")
+	}
+
+	// Send a ready message (with relay_version) - this should update last-seen.
+	conn.WriteJSON(WSMessage{Type: "ready", RelayVersion: "v6.242.0"})
+
+	// Read the ready's reply (task_unavailable here — the hub has no work) to
+	// confirm the ready was processed. handleReady records the new last-seen
+	// before replying, so no wait is needed after this read.
+	readMsg(t, conn)
+
+	updated := relayVersionLastSeen(t, s, cid)
+	if !updated.After(initial) {
+		t.Errorf("RelayVersionLastSeen should have been updated after ready: initial=%v updated=%v", initial, updated)
 	}
 }

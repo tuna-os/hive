@@ -18,11 +18,11 @@ Pluk is installed in the container image as an npm global package
 Hive-authored component; Hive only shells out to it.
 
 When the agent manager creates a tmux session for an agent
-(`pkg/agent/manager.go`), it looks up `pluk` on `PATH` and, if found, attaches
+(`crux/agent/manager.go`), it looks up `pluk` on `PATH` and, if found, attaches
 it to that session's pane with:
 
 ```
-pluk watch <tmux-session> --cli=<backend>
+PLUK_RUN_DIR=/var/run/pluk pluk watch <tmux-session> --cli=<backend> --include-raw [--patterns-dir=/opt/hive/pluk-patterns] >> <session-log>
 ```
 
 via `tmux pipe-pane`. `<backend>` is the agent's configured CLI backend
@@ -30,11 +30,11 @@ via `tmux pipe-pane`. `<backend>` is the agent's configured CLI backend
 is an inference backend. If the `pluk` binary is not on `PATH`, attachment is
 skipped silently — the agent still runs, it just has no peer-visible log.
 
-Pluk also exposes a `send` subcommand. `pkg/dashboard/inception_handlers.go`
-uses `pluk send hive-<session> --text=<message> --enter` as a fallback way to
-deliver a kick message to an agent's pane when the normal `SendKick` path
-fails, because it writes through a named FIFO and confirms delivery via a
-`command_received` event rather than relying on `tmux send-keys`.
+Pluk also exposes a `send` subcommand (`pluk send hive-<session>
+--text=<message> --enter`), which writes through a named FIFO and confirms
+delivery via a `command_received` event rather than relying on `tmux
+send-keys`. Hive no longer calls it: its only caller was the retired inception
+workflow's fallback kick path.
 
 ## Availability conditions
 
@@ -47,7 +47,7 @@ fails, because it writes through a named FIFO and confirms delivery via a
 - The run directory (`/var/run/pluk` — `logs/` and `commands/` subdirectories)
   is created ahead of time in the image (`Dockerfile`) and re-created
   defensively before each attach by `ensurePlukRunDirs`
-  (`pkg/agent/pluk_dirs.go`). Both subdirectories are `0770` plus setgid,
+  (`crux/agent/pluk_dirs.go`). Both subdirectories are `0770` plus setgid,
   owned by the `dev` user and the shared `node` group, so any agent UID in
   that group can read another agent's log without world-readable
   permissions.
@@ -71,7 +71,7 @@ object, newline-delimited (JSONL), appended as the agent produces output.
 The file is written by a shell redirect, not by pluk. `pluk watch` classifies
 its stdin and prints events to stdout; it opens no file of its own. `tmux
 pipe-pane` feeds the pane into that command's stdin but does nothing with its
-stdout, so the publisher invocation in `pkg/agent/manager.go` has to end in
+stdout, so the publisher invocation in `crux/agent/manager.go` has to end in
 `>> /var/run/pluk/logs/<session>.jsonl` for anything to be written at all. It
 did not between [#1759](https://github.com/hivecommons/hive/pull/1759) — which
 replaced the Go `pluk-publish` binary, a publisher that wrote the log itself,
@@ -87,8 +87,7 @@ reads work — leaving creation to the shell's `>>` would take whatever umask th
 pane shell carries and a tight one yields a log no peer can read.
 
 Nothing rotates or caps these files. `hive-panes` only ever reads the last 2000
-lines and the inception subscriber seeks to the end, so no consumer needs the
-history, but the files themselves grow for the life of the container.
+lines, so no consumer needs the history, but the files themselves grow for the life of the container.
 
 The event envelope, as read by Hive's own code, is:
 
@@ -97,14 +96,13 @@ The event envelope, as read by Hive's own code, is:
 ```
 
 `type` is a string discriminator; `data` is a flat string-to-string map whose
-keys depend on `type`. Hive's dashboard subscribes to this stream for the
-`brainstorm` session (`pkg/dashboard/inception_watcher.go`, `plukEvent`) and
-reacts to a subset of event types:
+keys depend on `type`. Hive's dashboard used to subscribe to this stream for
+the `brainstorm` session (the inception watcher, retired with the inception
+workflow); `hive-panes.sh` is the reader today. The event types:
 
 - `raw_output` — captured pane output. The text is on `data.line`, and only
-  there. Both readers now agree: `hive-panes.sh` has always read `data.line`,
-  and the dashboard's Go subscriber (`handlePlukEvent` in
-  `inception_watcher.go`) read `data.message` until
+  there. `hive-panes.sh` has always read `data.line`; the retired dashboard
+  subscriber read `data.message` until
   [#4285](https://github.com/hivecommons/hive/issues/4285) corrected it, which
   had left its whole `raw_output` arm dead. Earlier revisions of this page
   advised new consumers to check both keys; that was wrong, and generalised
@@ -115,21 +113,19 @@ reacts to a subset of event types:
   publisher has to pass `--include-raw` or no such event is ever emitted. It is
   the only event type `hive-panes.sh` consumes, so peer awareness depends on
   that flag.
-- `state_change` — `data.state` is `"working"` or `"idle"`. The inception
-  watcher uses idle transitions to decide when to re-kick a stalled agent or
-  fall back to auto-generating questions/facts.
-- `rate_limit` — `data.message` describes a provider rate limit; the watcher
-  suppresses retries for a cooldown window when it sees this.
-- `error` — `data.message` describes an agent-side error; logged, not acted
-  on beyond that.
-- `tool_call_completed` — no payload used; the watcher treats this as a cue
-  to poll bead state immediately (e.g. after a `bd create`/`bd update`)
-  instead of waiting for the next timer tick.
+- `state_change` — `data.state` is `"working"` or `"idle"`.
+- `rate_limit` — `data.message` describes a provider rate limit.
+- `error` — `data.message` describes an agent-side error.
+- `tool_call_completed` — no payload; emitted after a tool call finishes.
 
-Only the `brainstorm` session is subscribed to for real-time event handling
-today. Other agents' logs exist under the same directory in the same format
-but are not tailed by any in-process Hive consumer — they exist for
-`hive-panes` and manual/operator inspection.
+The meeting persona's jam relay is an in-process consumer: a shared design
+session created for a meeting (the Betty ↔ Spek relay,
+`meetings.persona.actions.spek_jam`) is captured the same way, into
+`/var/run/pluk/logs/hive-sess-<id>.jsonl`, and the meeting engine tails that
+log to relay the session's turns into the meeting. A user session's log is
+handed to the session uid (append) and the hive's reader group (read), since
+the session uid cannot write the shared `dev:node` logs directory. Otherwise
+the logs exist for `hive-panes` and manual/operator inspection.
 
 ## How `hive-panes` reads it
 
@@ -173,13 +169,6 @@ lifetime the files grow unbounded from Hive's side. Any rotation behavior
 `@kubestellar/pluk` version's own behavior if you need to reason about disk
 growth, since Hive does not manage it.
 
-The dashboard's own subscriber (`runPlukSubscriber` in
-`inception_watcher.go`) detects rotation defensively: it compares the open
-file handle's inode against the on-disk file on each idle poll and, if they
-differ, logs `"pluk log rotated, restarting subscriber"` and returns so the
-caller can reopen — but this is a consumer-side safeguard, not evidence that
-Hive itself rotates the file.
-
 ## Using peer awareness as an agent
 
 - Use `hive-panes [lines]` when you need situational awareness of what other
@@ -189,7 +178,7 @@ Hive itself rotates the file.
 - Treat its output as recent raw terminal text, not structured data — it is
   ANSI-stripped CLI output, not a machine-readable event feed. Do not parse
   it for automation; if you need structured events, read the JSONL files
-  directly the way `inception_watcher.go` does.
+  directly.
 - Avoid depending on it being present. It requires `hive-panes.sh` to be
   deployed and `pluk` to have attached successfully; on a deployment that
   omits either, `/var/run/pluk/logs` will not exist and the command exits
@@ -234,18 +223,44 @@ read the logs of the last several runs — not just the latest —
 ([#4296](https://github.com/hivecommons/hive/issues/4296),
 [#4295](https://github.com/hivecommons/hive/issues/4295)):
 
-- **When snapshots happen.** The scrollback is captured to a file *before*
-  it can be destroyed: when the next kick is delivered (the previous kick's
-  output is archived and the tmux history is cleared, so each archive covers
-  exactly one kick), before `kill-session` on an agent restart, and on
-  graceful shutdown (SIGTERM — pod roll or hive upgrade) for every agent
-  with un-archived kick output.
+- **When snapshots happen.** The scrollback is captured to a file as soon
+  as the kick's turn is observed to end (the CLI is back at its idle prompt —
+  the same moment the `kick turn ended` log line and the kick outcome come
+  from), and again *before* it can be destroyed: when the next kick is
+  delivered (the previous kick's output is archived and the tmux history is
+  cleared, so each archive covers exactly one kick), before `kill-session`
+  on an agent restart, and on graceful shutdown (SIGTERM — pod roll or hive
+  upgrade) for every agent with un-archived kick output. There is one
+  archive per kick: the later snapshot of the same kick replaces the
+  turn-end one (latest content wins), so a daily-cadence agent whose
+  container crashes hours after its turn ended — a hard kill that never runs
+  the shutdown snapshot — still has that run under *past kicks*.
 - **Where they live.** `/data/logs/kicks/<agent>/<timestamp>-<reason>.log`
   (override the root with `HIVE_KICK_LOG_DIR`). `/data` is the persistent
   volume on hosted hives, so archives survive agent restarts, pod rolls, and
   hive image upgrades. Each file starts with a small header (agent, archive
-  time, snapshot reason, kick start time, prompt snippet) followed by the raw
-  scrollback. `<reason>` is `kick`, `restart`, or `shutdown`.
+  time, snapshot reason, kick start time, prompt snippet, build/backend/model,
+  `source`) followed by the raw scrollback. `<reason>` is `turn-end`, `kick`,
+  `restart`, or `shutdown` — what wrote the archive, not how the kick ended.
+- **Transcript source.** The scrollback is what the CLI painted, so tool
+  output the CLI collapsed (`(N lines hidden)`) is not in it.
+  `HIVE_KICK_LOG_SOURCE=transcript` (or `auto`) builds the archive and the
+  live full log from the CLI's own transcript instead — Copilot CLI
+  `events.jsonl` and Claude Code session JSONL — rendered as plain text:
+  timestamped turns, every tool call with its full arguments (the shell
+  command on a `$ ` line) and its full output. Only entries since the kick
+  started are included. A missing, stale or unparseable transcript falls back
+  to the scrollback with one warning in the hive log, and the header's
+  `source:` line says which was used. A transcript over
+  `HIVE_KICK_LOG_MAX_BYTES` keeps its head and tail around a
+  `[… N bytes omitted …]` marker. The default, `scrollback`, is unchanged.
+  The source is also a dashboard setting: **Settings → Logging → Kick log
+  source** (config key `governor.logging.kick_log_source`) offers
+  *Scrollback*, *CLI transcript* and *Auto*, applies to the next kick without
+  a restart, and the kick history page shows each archive's `source`. A
+  `HIVE_KICK_LOG_SOURCE` set on the deployment wins over the saved setting;
+  the control is then shown disabled with the effective value and a "set by
+  `HIVE_KICK_LOG_SOURCE`" note.
 - **Retention.** Per agent, the newest **10** archives are kept
   (`HIVE_KICK_LOG_RETENTION`; `0` disables archiving) within a **64 MiB**
   per-agent size cap (`HIVE_KICK_LOG_MAX_BYTES`); the oldest files are pruned
@@ -259,11 +274,27 @@ read the logs of the last several runs — not just the latest —
   `GET /api/agents/{name}/kicks/{id}` (`text/plain`; `?download=1` for an
   attachment). Same auth rule as the full-log endpoint (any authenticated
   role), and archived content passes through the same token redaction.
-- **Limitations.** Sandbox-executor kicks have no tmux session and are not
-  archived here. The archive holds at most the retained scrollback
+- **Sandboxed agents.** A sandboxed kick (`sandbox.enabled: true`, Podman or
+  `runtime: job`) has no tmux session. When the run ends hive archives the
+  container's captured stdout/stderr here instead, as
+  `<kick-start>-sandbox.log` with `source: sandbox-podman` or
+  `source: sandbox-job` and an outcome block (exit code, commits, branch,
+  PR or `pr_withheld` reason, agent-report path and status, error) ahead of
+  the output, followed by one `---- verify: <cmd> (<verdict>) ----` section
+  per `publish.verify` command that ran. For these agents the `📄 full log` / `📋 log text` controls and
+  `GET /api/agents/{name}/log` serve the newest such archive — the only
+  durable copy, since a completed Job is deleted at once and the sandbox
+  workspace is swept after two hours — and an agent that has not run yet
+  gets a plain "no archived run yet" message rather than a pane error.
+  `HIVE_KICK_LOG_RETENTION=0` disables these archives too, and the card
+  then has no log to show.
+- **Limitations.** The archive holds at most the retained scrollback
   (`history-limit`, 50000 lines by default), so an extremely long run
-  self-truncates from the top. A hard kill (SIGKILL, node loss) skips the
-  shutdown snapshot; the previous kicks' archives on `/data` are unaffected.
+  self-truncates from the top. A hard kill (SIGKILL, OOM, node loss) skips the
+  shutdown snapshot, so a turn still running at that moment loses whatever
+  it produced after the last snapshot; turns that had already ended were
+  archived at turn end, and the previous kicks' archives on `/data` are
+  unaffected.
 
 ## Related
 

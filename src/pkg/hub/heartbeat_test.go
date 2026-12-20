@@ -1,26 +1,16 @@
 package hub
 
 import (
-	"context"
-	"errors"
-	"fmt"
-	"net"
+	"encoding/json"
+	"log/slog"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/prnotice"
 )
-
-type timeoutProbeError struct{}
-
-func (timeoutProbeError) Error() string   { return "dial tcp 203.0.113.10:443: i/o timeout" }
-func (timeoutProbeError) Timeout() bool   { return true }
-func (timeoutProbeError) Temporary() bool { return true }
-
-type deadlineIsProbeError struct{}
-
-func (deadlineIsProbeError) Error() string { return "self probe deadline reached without net.Error" }
-func (deadlineIsProbeError) Is(target error) bool {
-	return target == context.DeadlineExceeded
-}
 
 func TestDashboardHostSupplementalCases(t *testing.T) {
 	tests := []struct {
@@ -42,110 +32,125 @@ func TestDashboardHostSupplementalCases(t *testing.T) {
 	}
 }
 
-func TestTerseProbeErrorUnicodeBoundary(t *testing.T) {
-	exact := strings.Repeat("界", 180)
-	if got := terseProbeError(errors.New(exact)); got != exact {
-		t.Fatalf("exactly 180 runes should be preserved; got %d runes", len([]rune(got)))
+func TestHeartbeatPayloadRunsRoundTripOptional(t *testing.T) {
+	raw, err := json.Marshal(HeartbeatPayload{HiveID: "legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) == "" || !json.Valid(raw) {
+		t.Fatalf("invalid json: %s", raw)
+	}
+	var legacy HeartbeatPayload
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Runs != nil {
+		t.Fatalf("legacy runs = %+v, want nil", legacy.Runs)
 	}
 
-	long := strings.Repeat("界", 181)
-	got := terseProbeError(errors.New(long))
-	runes := []rune(got)
-	if len(runes) != 180 {
-		t.Fatalf("truncated length = %d runes, want 180", len(runes))
+	active, waiting := 3, 2
+	oldest := int64(7200)
+	completed := "2026-09-22T10:00:00Z"
+	withRuns := HeartbeatPayload{HiveID: "v6", Runs: &RunsSummary{
+		Active: &active, WaitingOnHuman: &waiting, OldestWaitSeconds: &oldest, LastStageCompletedAt: &completed,
+	}}
+	raw, err = json.Marshal(withRuns)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if runes[179] != '…' {
-		t.Fatalf("last rune = %q, want ellipsis", runes[179])
+	var got HeartbeatPayload
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
 	}
-	if prefix := string(runes[:179]); prefix != strings.Repeat("界", 179) {
-		t.Fatalf("truncated prefix changed: got %q", prefix)
+	if got.Runs == nil || got.Runs.Active == nil || *got.Runs.Active != active ||
+		got.Runs.WaitingOnHuman == nil || *got.Runs.WaitingOnHuman != waiting ||
+		got.Runs.OldestWaitSeconds == nil || *got.Runs.OldestWaitSeconds != oldest ||
+		got.Runs.LastStageCompletedAt == nil || *got.Runs.LastStageCompletedAt != completed {
+		t.Fatalf("runs round trip = %+v", got.Runs)
 	}
 }
 
-func TestPublicURLSelfCheckStatusForErrorWrappedAndNetworkErrors(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want string
-	}{
-		{name: "wrapped context deadline is transient", err: fmt.Errorf("self probe: %w", context.DeadlineExceeded), want: PublicURLSelfCheckUnknown},
-		{name: "deadline identity without net.Error is transient", err: deadlineIsProbeError{}, want: PublicURLSelfCheckUnknown},
-		{name: "net timeout is transient", err: timeoutProbeError{}, want: PublicURLSelfCheckUnknown},
-		{name: "dns port 53 timeout string is transient", err: errors.New("read udp 10.0.0.2:43123->10.0.0.10:53: i/o timeout"), want: PublicURLSelfCheckUnknown},
-		{name: "certificate validation is a real listener failure", err: errors.New("tls: failed to verify certificate: x509: certificate signed by unknown authority"), want: PublicURLSelfCheckFail},
-		{name: "connection reset is a real listener failure", err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, want: PublicURLSelfCheckFail},
+// TestHeartbeatApplyLeavesPRNotificationSettingsUntouched pins the boundary
+// the operator-notice spec draws (hivecommons/hive#25216): the heartbeat is
+// project and runtime telemetry, never settings. Applying a beat reconciles
+// project.org/repos and the runtime summary, but neither the hub-to-spoke
+// response nor the spoke-to-hub payload carries notifications.pr_events or
+// the prnotice store's per-operator preferences and follows, and a reconcile
+// leaves both exactly as they were. A future field that starts shipping them
+// must fail here, not silently overwrite an operator's choices on every beat.
+func TestHeartbeatApplyLeavesPRNotificationSettingsUntouched(t *testing.T) {
+	cfg := &config.Config{
+		Project: config.ProjectConfig{Org: "acme", Repos: []string{"hive"}},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := publicURLSelfCheckStatusForError(tt.err); got != tt.want {
-				t.Fatalf("publicURLSelfCheckStatusForError(%v) = %q, want %q", tt.err, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestGatedPublicURLSelfCheckResetsUnknownAndStoresStableCopy(t *testing.T) {
-	failures := 2
-	stable := &PublicURLSelfCheck{Status: PublicURLSelfCheckOK, HTTPStatus: 204, CheckedAt: "before"}
-	unknown := PublicURLSelfCheck{Status: PublicURLSelfCheckUnknown, Error: "dns lookup deferred", CheckedAt: "now"}
-
-	got := gatedPublicURLSelfCheck(unknown, &failures, &stable)
-	if got != unknown {
-		t.Fatalf("unknown result = %+v, want raw unknown %+v", got, unknown)
-	}
-	if failures != 0 {
-		t.Fatalf("failures after unknown = %d, want 0", failures)
-	}
-	if stable == nil || stable.Status != PublicURLSelfCheckOK || stable.HTTPStatus != 204 {
-		t.Fatalf("unknown should not discard last stable check, got %+v", stable)
+	cfg.Notifications.PREvents = config.PREventsConfig{
+		Enabled:         true,
+		SettleWindow:    3,
+		BurstThreshold:  2,
+		BurstPeriod:     4,
+		AllowedChannels: []string{"ntfy"},
 	}
 
-	ok := PublicURLSelfCheck{Status: PublicURLSelfCheckOK, HTTPStatus: 200, CheckedAt: "ok"}
-	got = gatedPublicURLSelfCheck(ok, &failures, &stable)
-	if got != ok {
-		t.Fatalf("ok result = %+v, want raw ok %+v", got, ok)
+	store := prnotice.OpenStore(filepath.Join(t.TempDir(), "pr-notices.json"), slog.Default())
+	if err := store.SetPrefs(prnotice.UserPrefs{
+		User: "alice",
+		Events: map[string]*prnotice.EventPref{
+			prnotice.EventMerged: {Enabled: true, Channels: []prnotice.ChannelRef{{Kind: prnotice.ChannelNtfy}}},
+		},
+	}); err != nil {
+		t.Fatalf("seeding prefs: %v", err)
 	}
-	if stable == nil || *stable != ok {
-		t.Fatalf("stable copy = %+v, want %+v", stable, ok)
+	if err := store.Watch("alice", "acme/hive#7"); err != nil {
+		t.Fatalf("seeding watch: %v", err)
 	}
-	ok.Status = PublicURLSelfCheckFail
-	if stable.Status != PublicURLSelfCheckOK {
-		t.Fatalf("stable aliases caller-owned raw value; got %+v", stable)
-	}
-}
 
-func TestClonePublicURLSelfCheckCopiesAllFields(t *testing.T) {
-	orig := &PublicURLSelfCheck{Status: PublicURLSelfCheckFail, CheckedAt: "2026-08-08T10:15:00Z", Error: "HTTP 502", HTTPStatus: 502}
-	clone := clonePublicURLSelfCheck(orig)
-	if clone == nil {
-		t.Fatal("clone is nil")
+	// The wire bodies a heartbeat actually moves. Nothing in either may name
+	// a PR notification setting.
+	payload := HeartbeatPayload{HiveID: "h", Org: "acme", Repos: []string{"hive"}, PrimaryRepo: "hive"}
+	payloadRaw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if clone == orig {
-		t.Fatal("clone should not alias original")
+	responseRaw, err := json.Marshal(HeartbeatResponse{OK: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if *clone != *orig {
-		t.Fatalf("clone = %+v, want %+v", clone, orig)
+	for _, forbidden := range []string{
+		"pr_events", "pr-prefs", "pr_prefs", "pr-follow", "prnotice", "watches", "allowed_channels",
+	} {
+		if strings.Contains(string(payloadRaw), forbidden) {
+			t.Errorf("HeartbeatPayload carries %q: %s", forbidden, payloadRaw)
+		}
+		if strings.Contains(string(responseRaw), forbidden) {
+			t.Errorf("HeartbeatResponse carries %q: %s", forbidden, responseRaw)
+		}
 	}
-	clone.Error = "changed"
-	if orig.Error != "HTTP 502" {
-		t.Fatalf("mutating clone changed original: %+v", orig)
-	}
-}
 
-func TestCloneRouteExistenceCheckCopiesAllFields(t *testing.T) {
-	orig := &RouteExistenceCheck{Status: RouteExistenceFound, CheckedAt: "2026-08-08T10:15:00Z", Host: "hive.example.com", Kind: "Ingress", Error: ""}
-	clone := cloneRouteExistenceCheck(orig)
-	if clone == nil {
-		t.Fatal("clone is nil")
+	// Round-trip the beat and apply the fields it does carry, the way a
+	// spoke reconciles a pushed project.
+	var beat HeartbeatPayload
+	if err := json.Unmarshal(payloadRaw, &beat); err != nil {
+		t.Fatal(err)
 	}
-	if clone == orig {
-		t.Fatal("clone should not alias original")
+	before := cfg.Notifications.PREvents
+	beforePrefs, _ := store.Prefs("alice")
+	beforeWatches := store.Watches("alice")
+
+	applied := *cfg
+	if beat.Org != "" {
+		applied.Project.Org = beat.Org
 	}
-	if *clone != *orig {
-		t.Fatalf("clone = %+v, want %+v", clone, orig)
+	if len(beat.Repos) > 0 {
+		applied.Project.Repos = append([]string(nil), beat.Repos...)
 	}
-	clone.Host = "other.example.com"
-	if orig.Host != "hive.example.com" {
-		t.Fatalf("mutating clone changed original: %+v", orig)
+
+	if !reflect.DeepEqual(applied.Notifications.PREvents, before) {
+		t.Fatalf("applying a heartbeat changed pr_events: %+v -> %+v", before, applied.Notifications.PREvents)
+	}
+	afterPrefs, ok := store.Prefs("alice")
+	if !ok || !reflect.DeepEqual(afterPrefs, beforePrefs) {
+		t.Fatalf("applying a heartbeat changed operator prefs: %+v -> %+v", beforePrefs, afterPrefs)
+	}
+	if afterWatches := store.Watches("alice"); !reflect.DeepEqual(afterWatches, beforeWatches) {
+		t.Fatalf("applying a heartbeat changed operator follows: %v -> %v", beforeWatches, afterWatches)
 	}
 }

@@ -6,14 +6,13 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/hivecommons/hive/pkg/agent"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/governor"
-	"github.com/hivecommons/hive/pkg/proxy"
 )
 
 const (
@@ -35,6 +34,10 @@ type repoAlert struct {
 	message  string
 }
 
+// activeRepoReconciler is the running hive's reconciler, read by the eval cycle
+// to react to 404s seen during enumeration.
+var activeRepoReconciler atomic.Pointer[repoReconciler]
+
 // repoReconciler checks configured repositories against GitHub on startup,
 // daily, and when enumeration hits 404s. It follows 301 renames into runtime
 // config, marks archived repos inactive automatically, and pauses polling
@@ -46,8 +49,8 @@ type repoReconciler struct {
 	cfg            *config.Config
 	ghClient       *github.Client
 	dashSrv        *dashboard.Server
-	agentMgr       *agent.Manager
-	githubProxy    *proxy.GitHubProxy
+	agentMgr       any // optional repoListConsumer
+	githubProxy    any // optional repoAllowlistConsumer
 	gov            *governor.Governor
 	advisoryIssues map[string]int
 	skipNextReload func()
@@ -86,9 +89,24 @@ func (r *repoReconciler) SetDashboard(dashSrv *dashboard.Server) {
 	}
 }
 
+// repoListConsumer is implemented by agent runtimes that cache the active repo
+// list exported to agent sessions.
+type repoListConsumer interface {
+	UpdateProjectRepos(repos []string, primaryRepo string)
+}
+
+// repoAllowlistConsumer is implemented by proxies that enforce a repo
+// allowlist and can swap it at runtime.
+type repoAllowlistConsumer interface {
+	SetRepos(org string, repos []string)
+}
+
+// SetConsumers wires the downstream consumers. agentMgr and githubProxy are
+// optional: each is updated only when it implements the matching interface
+// above (the externalised crux runtime and proxy read the repo list at boot).
 func (r *repoReconciler) SetConsumers(
-	agentMgr *agent.Manager,
-	githubProxy *proxy.GitHubProxy,
+	agentMgr any,
+	githubProxy any,
 	gov *governor.Governor,
 	advisoryIssues map[string]int,
 	skipNextReload func(),
@@ -170,11 +188,11 @@ func (r *repoReconciler) SyncConsumers() {
 	if ghClient != nil {
 		ghClient.SetRepos(active)
 	}
-	if agentMgr != nil {
-		agentMgr.UpdateProjectRepos(active, primary)
+	if c, ok := agentMgr.(repoListConsumer); ok && c != nil {
+		c.UpdateProjectRepos(active, primary)
 	}
-	if githubProxy != nil {
-		githubProxy.SetRepos(org, active)
+	if c, ok := githubProxy.(repoAllowlistConsumer); ok && c != nil {
+		c.SetRepos(org, active)
 	}
 	if gov != nil {
 		gov.SetRepoCount(repoCount)

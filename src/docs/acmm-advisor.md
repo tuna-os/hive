@@ -18,23 +18,23 @@ The advisor evaluates a fixed set of six signals (`Signals` struct, `src/pkg/acm
 | `HoldCount` | Count of open PRs still carrying a `hold` label awaiting human review. |
 | `HasQualityAgent` | Whether an active quality/coverage agent is present in the config. |
 
-Levels run L1 (Assisted) through L6 (Fully Autonomous), matching the level pack files and the dashboard's 1–6 bound (`src/pkg/acmmadvisor/acmmadvisor.go:34-42`). The advisor never proposes a target more than one level above the current level — advancement is always incremental (`levelStep = 1`, same file).
+Levels run L1 (Assisted) through L6 (Autonomous), matching the level [pack](acmm-policy-matrix.md#what-is-a-pack) files and the dashboard's 1–6 bound (`src/pkg/acmmadvisor/acmmadvisor.go:34-42`). The advisor never proposes a target more than one level above the current level — advancement is always incremental (`levelStep = 1`, same file).
 
 ### Where the live signals come from
 
 The dashboard assembles `Signals` for the running hive in `buildACMMStatusInputs` (`src/pkg/dashboard/api_acmm_recommendation.go:47-106`):
 
-- `CurrentLevel` and `HasQualityAgent` come from the live config (`detectACMMLevel`, presence of an agent named `quality` in `cfg.Agents`, via `hasQualityAgent` at `src/pkg/dashboard/api_acmm_recommendation.go:110-116`).
+- `CurrentLevel` and `HasQualityAgent` come from the live config (`detectACMMLevel`, presence of an agent named `quality` in `cfg.Agents`, via `hasQualityAgent` at `src/pkg/dashboard/api_acmm_recommendation.go:126-132`).
 - `MergeSuccessRate` is read from the fleet-stats collector's cached 90-day merged/rejected counts (`mergeSuccessRateFromFleetStats`, `src/pkg/dashboard/api_acmm_recommendation.go:135-141`) — no fresh GitHub call is made on the request path.
 - `ActionableIssues` and `HoldCount` come from the most recent published status snapshot (`status.Governor.Issues`, `status.Hold.Total`).
-- `CoveragePct` is read from `status.AgentMetrics["ci-maintainer"]["coverage"]`, the value the coverage badge collector populates (`coverageFromAgentMetrics`, `src/pkg/dashboard/api_acmm_recommendation.go:148-166`).
+- `CoveragePct` is read from `status.AgentMetrics["ci-maintainer"]["coverage"]`, the value the coverage badge collector populates (`coverageFromAgentMetrics`, `src/pkg/dashboard/api_acmm_recommendation.go:164-182`).
 - `GreenStreak` is the count of consecutive non-red completed runs on the primary repo's **default branch**, counting back from the most recent run (`Client.GreenCIStreak`, `src/pkg/github/health.go`). It is measured on the status-build path — the same pass that already fetches workflow health — and cached, so no fresh GitHub call is made on the request path. When no measurement has ever succeeded (no GitHub client, an Actions API failure, or a repo with **no CI history at all**) the signal stays at zero and reads as *unknown / not yet earned* rather than as a measured zero — a repo with no CI must never read as green. A failed refresh leaves the last real reading in place rather than clobbering it with an unknown.
 
 All of the above is nil-safe: a freshly-booted hive with no config, no status snapshot yet, or a nil fleet-stats collector collapses to conservative zero-value signals rather than panicking or fabricating data (comment at `src/pkg/dashboard/api_acmm_recommendation.go:41-45`, confirmed by `TestHandleACMMRecommendationEmpty` in `src/pkg/dashboard/api_acmm_recommendation_test.go`).
 
 ## Thresholds by target level
 
-The advisor computes the checklist for advancing to the level **one above** the current one. Coverage floors rise monotonically and are anchored on the project's own enforced 90% coverage gate (`coverageGate = 90.0`, `src/pkg/acmmadvisor/acmmadvisor.go:47-62`):
+The advisor computes the checklist for advancing to the level **one above** the current one. Coverage floors rise monotonically and are anchored on the project's own enforced 90% coverage gate (`coverageGate = 90.0`, `src/pkg/acmmadvisor/acmmadvisor.go:52-63`):
 
 | Target level | Quality agent | Coverage floor | Green-CI streak | Merge success rate | Actionable-issue ceiling | Open-holds ceiling |
 |---|---|---|---|---|---|---|
@@ -42,9 +42,11 @@ The advisor computes the checklist for advancing to the level **one above** the 
 | L3 (Measured) | required | ≥ 40% | ≥ 3 | — | — | — |
 | L4 (Adaptive) | required | ≥ 60% | ≥ 5 | ≥ 70% | — | — |
 | L5 (Semi-Automated) | required | ≥ 75% | ≥ 8 | ≥ 85% | ≤ 25 | ≤ 15 |
-| L6 (Fully Autonomous) | required | ≥ 90% | ≥ 12 | ≥ 95% | ≤ 10 | ≤ 5 |
+| L6 (Autonomous) | required | ≥ 90% | ≥ 12 | ≥ 95% | ≤ 10 | ≤ 5 |
 
-Source: `criteriaForTarget` and the threshold constants in `src/pkg/acmmadvisor/acmmadvisor.go:47-97,257-330`. All thresholds are compile-time constants; there is no config field or environment variable that overrides them (see [What this does NOT do](#what-this-does-not-do)).
+The L2 pack includes a COMMENT-only `reviewer` as the review-first entry point, and the reviewer ships in every pack from L2 up (L3/L4 review the `hold`-gated queue with no merge power; L5/L6 per [#8023](https://github.com/hivecommons/hive/issues/8023)); the advisor criteria above are unchanged by it. Decision taken by hive: review is part of L2 proper (COMMENT-only); no L2.5 level — a new level would ripple through level enums, advisor and dashboard; keeping L2 triage+review preserves the review-first entry point the vote asked for.
+
+Source: `criteriaForTarget` and the threshold constants in `src/pkg/acmmadvisor/acmmadvisor.go:32-104,259-338`. All thresholds are compile-time constants; there is no config field or environment variable that overrides them (see [What this does NOT do](#what-this-does-not-do)).
 
 If a hive is already at L6, the advisor reports `stay` with `Ready: true` and a rationale stating there is nothing higher to propose (`Recommend`, `src/pkg/acmmadvisor/acmmadvisor.go:206-217`).
 
@@ -68,7 +70,7 @@ A recommendation (`Recommendation` struct, `src/pkg/acmmadvisor/acmmadvisor.go:1
 
 ## The API endpoint
 
-`GET /api/acmm-recommendation` returns the JSON-encoded `Recommendation` computed from the hive's live signals. See the full request/response contract in the [API reference](api-reference.md#packs-and-acmm).
+`GET /api/acmm-recommendation` returns the JSON-encoded `Recommendation` computed from the hive's live signals. See the full request/response contract in the [API reference](api-reference/packs-and-acmm.md).
 
 ## Open questions
 

@@ -1,6 +1,9 @@
 package knowledge
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // LayerType identifies the scope and privacy of a knowledge wiki layer.
 type LayerType string
@@ -92,6 +95,8 @@ type BeadSynthesizerConfig struct {
 	Org              string           `yaml:"org"                  json:"org"`
 	Repos            []string         `yaml:"repos"                json:"repos"`
 	RetentionPolicy  *RetentionPolicy `yaml:"retention_policy"     json:"retention_policy,omitempty"`
+	// MaxAPICallsPerCycle caps charged PR GETs per cycle; 0 uses the default.
+	MaxAPICallsPerCycle int `yaml:"max_api_calls_per_cycle" json:"max_api_calls_per_cycle"`
 }
 
 // RetentionPolicy controls intelligent bead lifecycle management.
@@ -110,7 +115,7 @@ func (b BeadSynthesizerConfig) IsEnabled() bool {
 	return *b.Enabled
 }
 
-// CuratorConfig controls automated knowledge extraction from merged PRs.
+// CuratorConfig controls promotion of verified knowledge facts between layers.
 type CuratorConfig struct {
 	// Enabled gates the scheduled auto-promotion loop and defaults to FALSE
 	// when absent — see config.KnowledgeCurator.Enabled for the reasoning.
@@ -131,11 +136,85 @@ func (c CuratorConfig) IsEnabled() bool {
 	return c.Enabled != nil && *c.Enabled
 }
 
+// ExtractedFact is a fact candidate ready to ingest into a knowledge layer.
+type ExtractedFact struct {
+	Title      string    `json:"title"`
+	Body       string    `json:"body"`
+	Type       FactType  `json:"type"`
+	Confidence float64   `json:"confidence"`
+	Tags       []string  `json:"tags"`
+	Related    []string  `json:"related,omitempty"`
+	SourcePR   string    `json:"source_pr"`
+	SourceDate time.Time `json:"source_date"`
+	// Sensitive marks a fact that must stay inside the hive; repository
+	// publishing skips it (see IsSensitiveFact).
+	Sensitive bool `json:"sensitive,omitempty"`
+	// State is the lifecycle state recorded when the fact is written to a
+	// local vault. Empty writes no `state:` key, which loads as approved.
+	State LifecycleState `json:"state,omitempty"`
+}
+
+func containsAny(s string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTags(comment string) []string {
+	lower := strings.ToLower(comment)
+	var tags []string
+	tagKeywords := map[string]string{
+		"typescript": "typescript",
+		"react":      "react",
+		"go ":        "go",
+		"golang":     "go",
+		"test":       "testing",
+		"ci":         "ci",
+		"docker":     "docker",
+		"kubernetes": "kubernetes",
+		"k8s":        "kubernetes",
+		"helm":       "helm",
+		"security":   "security",
+		"auth":       "auth",
+	}
+	seen := make(map[string]bool)
+	for keyword, tag := range tagKeywords {
+		if strings.Contains(lower, keyword) && !seen[tag] {
+			tags = append(tags, tag)
+			seen[tag] = true
+		}
+	}
+	return tags
+}
+
 // PrimerConfig controls how facts are selected and injected into agent kicks.
 type PrimerConfig struct {
 	MaxFacts      int      `yaml:"max_facts"       json:"max_facts"`
 	Priority      []string `yaml:"priority"        json:"priority"`
 	MergeStrategy string   `yaml:"merge_strategy"  json:"merge_strategy"`
+	// MaxAgeDays is the knowledge-aging threshold (#23961): an approved entry
+	// whose provenance (verified_at, a source date, or the page's update time)
+	// is older than this many days is no longer injected into a kick as plain
+	// fact. It stays in the store, stays searchable, and is rendered marked
+	// stale with its date, ranked after fresh entries. Zero takes
+	// DefaultPrimerMaxAgeDays; the HIVE_KNOWLEDGE_PRIMER_MAX_AGE_DAYS
+	// environment variable overrides both.
+	MaxAgeDays int `yaml:"max_age_days" json:"max_age_days,omitempty"`
+	// IncludeStates admits non-approved lifecycle states (draft, deprecated,
+	// superseded) into primed knowledge. Empty means approved facts only.
+	IncludeStates []LifecycleState `yaml:"include_states" json:"include_states,omitempty"`
+	// MaxBytes caps the rendered primer text injected into a kick. MaxFacts
+	// bounds the count; this bounds the bytes. Facts that do not fit are
+	// dropped whole, in priority order, and the render ends with a visible
+	// "omitted" marker. Zero means DefaultPrimerMaxBytes.
+	MaxBytes int `yaml:"max_bytes" json:"max_bytes,omitempty"`
+	// MMRLambda is λ in the maximal-marginal-relevance selection that picks
+	// the primed facts (#22340): 1 is pure relevance, 0 is pure diversity.
+	// Values outside (0, 1] fall back to DefaultPrimerMMRLambda.
+	MMRLambda float64 `yaml:"mmr_lambda" json:"mmr_lambda,omitempty"`
 }
 
 // FactType categorizes knowledge entries.
@@ -151,6 +230,7 @@ const (
 	FactIntegration FactType = "integration"
 	FactCoverage    FactType = "coverage_rule"
 	FactReference   FactType = "reference"
+	FactConventions FactType = "conventions"
 
 	// Ideation fact types (L1 — project inception)
 	FactIdea         FactType = "idea"
@@ -189,23 +269,86 @@ func (ft FactType) IsIdeation() bool {
 
 // Fact is a single knowledge entry returned by the wiki.
 type Fact struct {
-	Slug       string    `json:"slug"`
-	Title      string    `json:"title"`
-	Type       FactType  `json:"type"`
-	Body       string    `json:"body"`
-	Confidence float64   `json:"confidence"`
-	Status     string    `json:"status"`
-	Tags       []string  `json:"tags"`
-	Layer      LayerType `json:"layer"`
-	Sources    []Source  `json:"sources,omitempty"`
-	Related    []string  `json:"related,omitempty"`
+	Slug       string   `json:"slug"`
+	Title      string   `json:"title"`
+	Type       FactType `json:"type"`
+	Body       string   `json:"body"`
+	Confidence float64  `json:"confidence"`
+	// ConfidenceScored is false when confidence is only a legacy/default value
+	// and should be shown as unscored rather than as a precise percentage.
+	ConfidenceScored bool      `json:"confidence_scored"`
+	ConfidenceReason string    `json:"confidence_reason,omitempty"`
+	Status           string    `json:"status"`
+	Tags             []string  `json:"tags"`
+	Layer            LayerType `json:"layer"`
+	// SourceLayer identifies the concrete source when Layer describes scope.
+	SourceLayer LayerType `json:"source_layer,omitempty"`
+	Sources     []Source  `json:"sources,omitempty"`
+	Related     []string  `json:"related,omitempty"`
+	// Author is the entry's `author:` (or `owner:`) frontmatter: the agent or
+	// person who wrote it. The kick primer uses it to let a draft reach the
+	// agent that owns it (#17076); empty for sources that record no author.
+	Author     string    `json:"author,omitempty"`
 	UsageCount int       `json:"usage_count"`
 	LastUsed   time.Time `json:"last_used,omitempty"`
 
-	// Supersedes links to the fact this one replaced during L1→L2 evolution
-	// (e.g., acceptance → test_scaffold).
-	Supersedes string    `json:"supersedes,omitempty"`
-	Phase      FactPhase `json:"phase,omitempty"`
+	// State is the lifecycle state (draft, approved, deprecated, superseded).
+	// Empty means the fact predates lifecycle states; see EffectiveState.
+	State LifecycleState `json:"state,omitempty"`
+
+	// Supersedes links to the fact this one replaced — either during L1→L2
+	// evolution (e.g., acceptance → test_scaffold) or an explicit
+	// supersession. SupersededBy is the reverse link on the replaced fact.
+	Supersedes   string    `json:"supersedes,omitempty"`
+	SupersededBy string    `json:"superseded_by,omitempty"`
+	Phase        FactPhase `json:"phase,omitempty"`
+
+	// Scope says where the fact applies (the entry's `scope:` block,
+	// #17045). Nil means everywhere; see FactScope.Admits.
+	Scope *FactScope `json:"scope,omitempty"`
+
+	// Updated, BodySize and Origin feed the table of contents (#11103). They
+	// are populated by file-backed stores only and never serialized, so
+	// existing fact payloads are unchanged.
+	Updated  time.Time `json:"-"`
+	BodySize int       `json:"-"`
+	Origin   string    `json:"-"`
+
+	// VerifiedAt is the entry's verifiable provenance timestamp (#23961): the
+	// `verified_at:` frontmatter value, or the legacy `synthesized:` /
+	// `imported:` / `synced:` date the freshness scoring already reads. It is
+	// the same clock confidenceTime scores, exposed so the primer's aging gate
+	// and the dashboard can age entries without a second time source. Zero
+	// means the entry records no provenance date.
+	VerifiedAt time.Time `json:"verified_at,omitempty"`
+	// Stale marks an entry the primer's aging gate found older than the
+	// configured threshold (#23961). It is set on the facts a kick carries so
+	// the render can mark them, and never persisted.
+	Stale bool `json:"stale,omitempty"`
+	// Retires lists entry ids this entry retires from kick injection (#23961):
+	// a registry page in a repository knowledge folder names documented-stale
+	// entries that live in non-writable layers, and the primer withholds
+	// whatever it lists, whatever their age or state. The retired entries stay
+	// in the store and searchable.
+	Retires []string `json:"retires,omitempty"`
+}
+
+// FreshnessTime is when the entry was last verified or proven: the frontmatter
+// provenance date, else the first recorded source date, else the page's update
+// time (file mtime or, for git sources, the last commit that touched the
+// page). The precedence mirrors confidenceTime in confidence.go, so the aging
+// gate ages on the same signal the search layer scores. Zero means unknown,
+// and an entry with unknown freshness is never aged out.
+func (f Fact) FreshnessTime() time.Time {
+	if !f.VerifiedAt.IsZero() {
+		return f.VerifiedAt
+	}
+	for _, s := range f.Sources {
+		if !s.Date.IsZero() {
+			return s.Date
+		}
+	}
+	return f.Updated
 }
 
 // Source tracks where a fact was extracted from.
@@ -216,6 +359,7 @@ type Source struct {
 	Date    time.Time `json:"date"`
 	DocURL  string    `json:"doc_url,omitempty"`
 	DocSlug string    `json:"doc_slug,omitempty"`
+	Ref     string    `json:"ref,omitempty"`
 }
 
 // PrimedKnowledge is the result of priming — ready to inject into an agent kick.
@@ -223,61 +367,43 @@ type PrimedKnowledge struct {
 	Facts     []Fact   `json:"facts"`
 	Hints     []string `json:"hints,omitempty"`
 	QueryTime int64    `json:"query_time_ms"`
+	// MaxBytes bounds the rendered prompt text (PrimerConfig.MaxBytes). Zero
+	// means DefaultPrimerMaxBytes.
+	MaxBytes int `json:"-"`
+	// rendered is the slugs Render kept, in render order, for the mid-task
+	// advisor's "never repeat what the kick carried" rule (#17052).
+	rendered []string
+	// ScopedOut counts relevant facts the kick context excluded because their
+	// scope (paths, labels, lanes) did not match (#17045).
+	ScopedOut int `json:"-"`
+	// Collapsed counts near-duplicate facts the primer folded into a
+	// higher-ranked representative before spending the budget (#22340). Render
+	// reports it in the omission marker.
+	Collapsed int `json:"collapsed,omitempty"`
+	// Stale counts facts the aging gate marked older than the configured
+	// threshold (#23961). They are still carried, marked stale with their
+	// provenance date and ranked after every fresh fact, so the max_facts cap
+	// spends its budget on fresh knowledge first.
+	Stale int `json:"stale,omitempty"`
+	// Retired counts facts withheld from the kick because a registry page in
+	// a knowledge folder lists their id under `retires:` (#23961). Retired
+	// entries stay in the store and searchable; they just never prime a kick.
+	Retired int `json:"retired,omitempty"`
+}
+
+// RenderedSlugs returns the slugs of the facts the last Render kept — the
+// entries the kick actually carried, excluding those the byte cap dropped.
+func (pk *PrimedKnowledge) RenderedSlugs() []string {
+	return append([]string(nil), pk.rendered...)
 }
 
 // FormatForPrompt renders primed facts as markdown for injection into an agent's
 // kick prompt. This runs once during kick preparation; the agent never queries
-// the wiki directly.
+// the wiki directly. The output is bounded by pk.MaxBytes (DefaultPrimerMaxBytes
+// when zero); see Render for the truncation contract.
 func (pk *PrimedKnowledge) FormatForPrompt() string {
-	if len(pk.Facts) == 0 {
-		return ""
-	}
-
-	var b []byte
-	b = append(b, "# Relevant Knowledge\n\n"...)
-
-	typeSections := map[string][]Fact{}
-	typeOrder := []string{}
-	for _, f := range pk.Facts {
-		key := string(f.Type)
-		if _, exists := typeSections[key]; !exists {
-			typeOrder = append(typeOrder, key)
-		}
-		typeSections[key] = append(typeSections[key], f)
-	}
-
-	for _, typ := range typeOrder {
-		facts := typeSections[typ]
-		b = append(b, "## "+typ+"\n\n"...)
-		for _, f := range facts {
-			b = append(b, "- **"+f.Title+"**"...)
-			if f.Confidence < 1.0 {
-				b = append(b, " (confidence: "...)
-				b = append(b, formatConfidence(f.Confidence)...)
-				b = append(b, ")"...)
-			}
-			if docURL := factDocURL(f); docURL != "" {
-				b = append(b, " (source: "...)
-				b = append(b, docURL...)
-				b = append(b, ")"...)
-			}
-			b = append(b, "\n  "...)
-			b = append(b, f.Body...)
-			b = append(b, "\n\n"...)
-		}
-	}
-
-	if len(pk.Hints) > 0 {
-		b = append(b, "## Available Documentation\n\n"...)
-		for _, hint := range pk.Hints {
-			b = append(b, "- "...)
-			b = append(b, hint...)
-			b = append(b, "\n"...)
-		}
-		b = append(b, "\n"...)
-	}
-
-	return string(b)
+	out, _ := pk.Render()
+	return out
 }
 
 func factDocURL(f Fact) string {
@@ -318,19 +444,32 @@ type Question struct {
 
 // InceptionState tracks the progress of a Level 1 ideation workflow.
 type InceptionState struct {
-	Phase             InceptionPhase    `json:"phase"`
-	Mode              InceptionMode     `json:"mode"`
-	IdeaText          string            `json:"idea_text"`
-	IdeaSlug          string            `json:"idea_slug"`
-	RepoURL           string            `json:"repo_url,omitempty"`
-	Questions         []Question        `json:"questions"`
-	Answers           map[string]string `json:"answers"`
-	FactSlugs         []string          `json:"fact_slugs"`
-	StartedAt         time.Time         `json:"started_at"`
-	PhaseChangedAt    *time.Time        `json:"phase_changed_at,omitempty"`
-	WikiName          string            `json:"wiki_name,omitempty"`
-	AutoFactCount     int               `json:"auto_fact_count,omitempty"`
-	AutoQuestionCount int               `json:"auto_question_count,omitempty"`
+	Phase             InceptionPhase       `json:"phase"`
+	Mode              InceptionMode        `json:"mode"`
+	IdeaText          string               `json:"idea_text"`
+	IdeaSlug          string               `json:"idea_slug"`
+	RepoURL           string               `json:"repo_url,omitempty"`
+	Questions         []Question           `json:"questions"`
+	Answers           map[string]string    `json:"answers"`
+	FactSlugs         []string             `json:"fact_slugs"`
+	Transcripts       []TranscriptDocument `json:"transcripts,omitempty"`
+	StartedAt         time.Time            `json:"started_at"`
+	PhaseChangedAt    *time.Time           `json:"phase_changed_at,omitempty"`
+	WikiName          string               `json:"wiki_name,omitempty"`
+	AutoFactCount     int                  `json:"auto_fact_count,omitempty"`
+	AutoQuestionCount int                  `json:"auto_question_count,omitempty"`
+	// KickError is set when the background brainstorm kick failed after the
+	// run started, so the run cannot progress until it is reset.
+	KickError string `json:"kick_error,omitempty"`
+	// AdmittedRunKey is the Spektacular run admitted when the inception was
+	// approved, if any.
+	AdmittedRunKey string `json:"admitted_run_key,omitempty"`
+}
+
+// TranscriptDocument tracks a scrubbed raw transcript stored in the inception wiki vault.
+type TranscriptDocument struct {
+	Path  string `json:"path"`
+	Lines int    `json:"lines"`
 }
 
 // ScaffoldFile is a single generated file in the scaffold output.

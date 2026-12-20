@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -8,9 +9,6 @@ import (
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/escalation"
 	"github.com/hivecommons/hive/pkg/github"
-	"log/slog"
-
-	"io"
 )
 
 // swapEscalationStore points the package's lazily-loaded singleton at a fresh,
@@ -61,6 +59,22 @@ func redPR(repo string, number int, author, headSHA string) github.PullRequest {
 	}
 }
 
+// fakeKicker records the fix kicks a re-engagement path delivers, and can be
+// told to fail delivery — the case that must never spend a PR's budget
+// (hivecommons/hive#9472).
+type fakeKicker struct {
+	kicks []struct{ agent, message string }
+	err   error
+}
+
+func (k *fakeKicker) Kick(agent, message string) error {
+	if k.err != nil {
+		return k.err
+	}
+	k.kicks = append(k.kicks, struct{ agent, message string }{agent, message})
+	return nil
+}
+
 func actionableWith(prs ...github.PullRequest) *github.ActionableResult {
 	a := &github.ActionableResult{}
 	a.PRs.Items = prs
@@ -85,7 +99,9 @@ func TestRecordRedStaleness(t *testing.T) {
 		cfg := escalationTestConfig()
 
 		human := redPR("widgets", 8, "some-human", "def")
-		human.FailingChecks = []string{"unrelated-human-failure"}
+		// Keep the human red while making its failure independent of the
+		// agent's; matching failures now correctly classify as shared CI.
+		human.FailingChecks = []string{"lint"}
 		recordRedStaleness(cfg, actionableWith(
 			redPR("widgets", 7, "hive-agent", "abc"),
 			human,
@@ -158,24 +174,27 @@ func TestMergeReEngageHook(t *testing.T) {
 	t.Run("disabled escalation yields a nil hook", func(t *testing.T) {
 		cfg := escalationTestConfig()
 		cfg.Escalation.Disabled = true
-		if mergeReEngageHook(cfg) != nil {
+		if mergeReEngageHook(cfg, &fakeKicker{}, nil, discardLogger()) != nil {
 			t.Error("hook must be nil when escalation is disabled")
 		}
 	})
 
 	t.Run("re-engagement is capped per red SHA", func(t *testing.T) {
-		store, _ := newTestEscalationStore(t)
+		store, clock := newTestEscalationStore(t)
 		cfg := escalationTestConfig()
 		recordRedStaleness(cfg, actionableWith(redPR("widgets", 7, "hive-agent", "abc")))
 
-		hook := mergeReEngageHook(cfg)
+		hook := mergeReEngageHook(cfg, &fakeKicker{}, nil, discardLogger())
 		if hook == nil {
 			t.Fatal("expected a hook when escalation is enabled")
 		}
+		// Attempts are spaced past ReEngageCooldown: this asserts the cap, not
+		// the pacing (see pkg/escalation/reengage_cooldown_test.go).
 		for i := 0; i < escalation.MaxReEngagements; i++ {
 			if !hook("widgets", 7) {
 				t.Fatalf("re-engagement %d/%d should be allowed", i+1, escalation.MaxReEngagements)
 			}
+			*clock = clock.Add(escalation.ReEngageCooldown + time.Minute)
 		}
 		if hook("widgets", 7) {
 			t.Error("re-engagement past the cap must be refused")
@@ -195,8 +214,8 @@ func TestClaimingPRRedStale(t *testing.T) {
 		}
 	})
 
-	t.Run("release only for red AND stale claiming PRs", func(t *testing.T) {
-		_, clock := newTestEscalationStore(t)
+	t.Run("release only for red AND abandoned claiming PRs", func(t *testing.T) {
+		store, clock := newTestEscalationStore(t)
 		cfg := escalationTestConfig()
 		green := redPR("widgets", 9, "hive-agent", "ggg")
 		green.FailingChecks = nil
@@ -220,17 +239,49 @@ func TestClaimingPRRedStale(t *testing.T) {
 			t.Error("a freshly-red claiming PR must keep suppressing (false)")
 		}
 		*clock = clock.Add(escalation.RedPRStaleAfter + time.Minute)
+		if pred("widgets", 7) {
+			// hivecommons/hive#16522: #16475 fell to 010-actionable under a
+			// live #16492 the reaper was re-engaging a minute later.
+			t.Error("a stale red claiming PR the reaper is still re-engaging must keep suppressing (false)")
+		}
+		for i := 0; i < escalation.MaxReEngagements; i++ {
+			store.RecordReEngagement("acme/widgets", 7)
+		}
 		if !pred("widgets", 7) {
-			t.Error("a red claiming PR stale past the threshold must release (true)")
+			t.Error("a stale red claiming PR with its re-engagement budget spent must release (true)")
 		}
 		if !pred("acme/widgets", 7) {
 			t.Error("the predicate must resolve owner-prefixed claim repos too")
 		}
 	})
+
+	t.Run("escalated or long-abandoned red claiming PRs release", func(t *testing.T) {
+		store, clock := newTestEscalationStore(t)
+		cfg := escalationTestConfig()
+		actionable := actionableWith(
+			redPR("widgets", 7, "hive-agent", "abc"),
+			redPR("widgets", 8, "hive-agent", "def"),
+		)
+		recordRedStaleness(cfg, actionable)
+		pred := claimingPRRedStale(cfg, actionable)
+
+		*clock = clock.Add(escalation.RedPRStaleAfter + time.Minute)
+		store.MarkEscalated("acme/widgets", 7)
+		if !pred("widgets", 7) {
+			t.Error("a stale red claiming PR handed to a human must release (true)")
+		}
+		if pred("widgets", 8) {
+			t.Error("a stale red claiming PR still inside the re-engagement window must keep suppressing (false)")
+		}
+		*clock = clock.Add(escalation.ClaimReleaseAfter)
+		if !pred("widgets", 8) {
+			t.Error("a red claiming PR untouched for the whole re-engagement window must release (true)")
+		}
+	})
 }
 
 func TestReapStuckRedPRs(t *testing.T) {
-	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	discard := discardLogger()
 
 	t.Run("skips escalated, fresh, and green PRs; re-engages stale red up to the cap", func(t *testing.T) {
 		store, clock := newTestEscalationStore(t)
@@ -247,21 +298,27 @@ func TestReapStuckRedPRs(t *testing.T) {
 		escalated := map[string]bool{escalation.Key("acme/widgets", 8): true}
 
 		// First pass: nothing is stale yet — nobody gets re-engaged.
-		reapStuckRedPRs(cfg, actionable, escalated, discard)
+		reapStuckRedPRs(cfg, actionable, escalated, &fakeKicker{}, nil, discard)
 		for _, n := range []int{7, 8, 9, 10} {
 			if got := store.ReEngagements("acme/widgets", n); got != 0 {
 				t.Errorf("fresh pass: PR %d re-engagements = %d, want 0", n, got)
 			}
 		}
 
-		// Age PRs 7 and 8 past the threshold; PR 10's head moves (fresh clock).
+		// Age PRs 7 and 8 past the threshold. PR 10 keeps churning: its head
+		// moves on every pass below, so it is never stale.
 		*clock = clock.Add(escalation.RedPRStaleAfter + time.Minute)
-		moved := redPR("widgets", 10, "hive-agent", "xyz2")
-		actionable = actionableWith(actionable.PRs.Items[0], actionable.PRs.Items[1], moved, green)
-		recordRedStaleness(cfg, actionable)
 
+		// Passes are spaced by more than ReEngageCooldown so the budget can
+		// actually be spent — back-to-back passes are refused by design, which
+		// is the bug the cooldown fixes. PR 10 gets a new head SHA each pass to
+		// keep it in the "actively being fixed" state the assertion is about.
 		for i := 0; i < escalation.MaxReEngagements+2; i++ {
-			reapStuckRedPRs(cfg, actionable, escalated, discard)
+			moved := redPR("widgets", 10, "hive-agent", fmt.Sprintf("xyz%d", i))
+			actionable = actionableWith(actionable.PRs.Items[0], actionable.PRs.Items[1], moved, green)
+			recordRedStaleness(cfg, actionable)
+			reapStuckRedPRs(cfg, actionable, escalated, &fakeKicker{}, nil, discard)
+			*clock = clock.Add(escalation.ReEngageCooldown + time.Minute)
 		}
 		if got := store.ReEngagements("acme/widgets", 7); got != escalation.MaxReEngagements {
 			t.Errorf("stale red PR 7 re-engagements = %d, want capped at %d", got, escalation.MaxReEngagements)
@@ -285,7 +342,7 @@ func TestReapStuckRedPRs(t *testing.T) {
 		*clock = clock.Add(escalation.RedPRStaleAfter + time.Minute)
 
 		cfg.Escalation.Disabled = true
-		reapStuckRedPRs(cfg, actionable, map[string]bool{}, discard)
+		reapStuckRedPRs(cfg, actionable, map[string]bool{}, &fakeKicker{}, nil, discard)
 		if got := store.ReEngagements("acme/widgets", 7); got != 0 {
 			t.Errorf("disabled reaper re-engaged anyway: %d", got)
 		}

@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/hivecommons/hive/pkg/agent"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/github"
@@ -88,15 +87,10 @@ func TestRepoReconciler_RenameArchiveAnd404(t *testing.T) {
 	ghClient := github.NewClientForTest(srv.URL, "tuna-os", cfg.Project.Repos, logger)
 	dashSrv := dashboard.NewServer(0, logger)
 	gov := governor.New(config.GovernorConfig{}, cfg.Agents, logger)
-	agentMgr := agent.NewManager(cfg.Agents, logger, agent.ProjectContext{
-		Org:             cfg.Project.Org,
-		Repos:           cfg.Project.Repos,
-		PrimaryRepoName: cfg.Project.PrimaryRepo,
-	})
 	advisoryIssues := map[string]int{"bootc-installer": 42}
 
 	rec := newRepoReconciler(cfg, ghClient, logger)
-	rec.SetConsumers(agentMgr, nil, gov, advisoryIssues, nil)
+	rec.SetConsumers(nil, nil, gov, advisoryIssues, nil)
 	rec.SetDashboard(dashSrv)
 
 	ctx := context.Background()

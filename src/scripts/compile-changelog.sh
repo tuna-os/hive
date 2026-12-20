@@ -36,10 +36,17 @@
 #     CHANGELOG.md edits therefore keep working alongside fragments, which is
 #     what the 7-day transition window relies on.
 #   - A fragment's first non-blank line must start with `- ` (an entry bullet)
-#     or be a `<!-- release: ... -->` marker, so the escape hatch
-#     derive-release-version.sh honours can also ride in a fragment.
+#     or be a `<!-- release: major|minor|patch -->` marker, so the bump escape
+#     hatch derive-release-version.sh honours can also ride in a fragment.
+#     `<!-- release: none -->` is REJECTED in fragments: a fragment persists
+#     until the release that consumes it, and `none` is what prevents that
+#     release, so one such fragment silently freezes every later merge.
 #   - Each fragment is deleted after a successful compile, so `git add -A
 #     changelog.d` in the release commit records the consumption.
+#   - Any fragment (other than README.md) under src/changelog.d/ next to the
+#     changelog is a LOUD failure before anything else runs: that directory
+#     is never compiled, so its entries would otherwise be lost (#18264).
+#     Override the checked path with STRANDED_FRAGDIR.
 #
 # Usage: src/scripts/compile-changelog.sh [changelog-path] [fragments-dir]
 #   changelog-path  default CHANGELOG.md
@@ -48,6 +55,10 @@ set -euo pipefail
 
 CHANGELOG="${1:-CHANGELOG.md}"
 FRAGDIR="${2:-changelog.d}"
+
+# Shared fence-aware `## Unreleased` scanner (single source of truth, #5939).
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+UNRELEASED_AWK="${script_dir}/lib/changelog-unreleased.awk"
 
 # Canonical subsection order for newly created subsections (keep-a-changelog
 # order; existing subsections keep their position, entries are only appended).
@@ -67,6 +78,30 @@ category_heading() {
 if [[ ! -f "$CHANGELOG" ]]; then
   echo "::error::changelog not found at ${CHANGELOG}" >&2
   exit 1
+fi
+
+# Release-time backstop for misplaced fragments (#11919, #18264). Only the
+# repo-root changelog.d/ is compiled; a fragment under src/changelog.d/ is
+# never read, so its entry silently never reaches CHANGELOG.md. The PR guard
+# rejects such fragments, but twice PRs merged with it red (161 strays cleaned
+# by #11928, 14 more on v5 and 81 on v6 by #18264). Fail loudly here, before
+# the no-op exits below, so a stray shows up as a red release job on the very
+# next merge instead of disappearing for weeks. The directory is resolved next
+# to the changelog so fixture runs in a temp dir never see the real repo.
+STRANDED_FRAGDIR="${STRANDED_FRAGDIR:-$(dirname -- "$CHANGELOG")/src/changelog.d}"
+if [[ -d "$STRANDED_FRAGDIR" ]]; then
+  stranded=0
+  shopt -s nullglob
+  for f in "$STRANDED_FRAGDIR"/*.md; do
+    [[ "$(basename "$f")" == "README.md" ]] && continue
+    echo "::error file=${f}::fragment is under src/changelog.d/, which is never compiled — run: git mv ${f} ${FRAGDIR}/$(basename "$f")" >&2
+    stranded=1
+  done
+  shopt -u nullglob
+  if [[ "$stranded" -ne 0 ]]; then
+    echo "::error::refusing to compile while fragments sit in ${STRANDED_FRAGDIR}/ — move them to ${FRAGDIR}/ (see ${FRAGDIR}/README.md)." >&2
+    exit 1
+  fi
 fi
 
 if [[ ! -d "$FRAGDIR" ]]; then
@@ -91,11 +126,7 @@ fi
 # The Unreleased heading must exist, or the awk below would pass the file
 # through unchanged and the fragments would be deleted without ever landing
 # anywhere — silent data loss, the one failure mode a compiler cannot have.
-if ! awk '
-  /^[[:space:]]*(```|~~~)/ { in_fence = !in_fence }
-  !in_fence && /^## Unreleased[[:space:]]*$/ { found = 1 }
-  END { exit found ? 0 : 1 }
-' "$CHANGELOG"; then
+if ! awk -v mode=exists -f "$UNRELEASED_AWK" "$CHANGELOG"; then
   echo "::error::${CHANGELOG} has no '## Unreleased' heading — refusing to compile fragments into nowhere." >&2
   exit 1
 fi
@@ -117,7 +148,17 @@ for f in "${fragments[@]}"; do
     echo "::error::${f}: fragment is empty" >&2
     bad=1
   elif ! [[ "$first_line" == "- "* || "$first_line" == "<!-- release:"* || "$first_line" == "<!--release:"* ]]; then
-    echo "::error::${f}: a fragment must start with a '- ' entry bullet (or a '<!-- release: ... -->' marker); it is the entry itself, not a section with its own headings" >&2
+    echo "::error::${f}: a fragment must start with a '- ' entry bullet (or a '<!-- release: major|minor|patch -->' marker); it is the entry itself, not a section with its own headings" >&2
+    bad=1
+  fi
+  # `none` is self-deadlocking in a fragment: the fragment lives until the
+  # release that consumes it, and the marker is what forbids that release.
+  # #12928 landed one on 2026-10-19 and every decide job for the next three
+  # weeks (~1,600 commits) skipped on "explicit human override" while nobody
+  # had asked for a freeze. Fail loudly here so the stall shows up as a red
+  # decide job on the very next merge instead of a quiet skip.
+  if grep -qE '<!-- *release: *none *-->' "$f"; then
+    echo "::error::${f}: '<!-- release: none -->' is not allowed in a fragment — it would veto every release until a human deletes it (see changelog.d/README.md). Delete the fragment instead; only major|minor|patch markers may ride in a fragment." >&2
     bad=1
   fi
 done
@@ -158,7 +199,9 @@ for cat in "${CATEGORIES[@]}"; do
   [[ -s "$catfile" ]] || continue
   heading="$(category_heading "$cat")"
   next="${workdir}/CHANGELOG.next"
-  awk -v heading="$heading" -v ef="$catfile" '
+  # Uses lib/changelog-unreleased.awk's canonical fence/heading predicates;
+  # only the rewrite state lives here.
+  awk -v mode=lib -v heading="$heading" -v ef="$catfile" -f "$UNRELEASED_AWK" -f - "$compiled" > "$next" <<'AWK'
     function dump(   line) {
       while ((getline line < ef) > 0) print line
       close(ef)
@@ -167,15 +210,15 @@ for cat in "${CATEGORIES[@]}"; do
       for (i = 0; i < nb; i++) print ""
       nb = 0
     }
-    BEGIN { in_unrel = 0; in_cat = 0; inserted = 0; nb = 0; in_fence = 0 }
+    BEGIN { in_unrel = 0; in_cat = 0; inserted = 0; nb = 0 }
     {
-      if ($0 ~ /^[[:space:]]*(```|~~~)/) in_fence = !in_fence
+      if (changelog_is_fence($0)) in_fence = !in_fence
       if (!in_unrel) {
         print
-        if (!in_fence && $0 ~ /^## Unreleased[[:space:]]*$/) in_unrel = 1
+        if (!in_fence && changelog_is_unreleased_heading($0)) in_unrel = 1
         next
       }
-      if (!in_fence && $0 ~ /^## /) {
+      if (!in_fence && changelog_is_release_heading($0)) {
         # Unreleased ends here. Land the entries first, then exactly one
         # blank line before this next release heading.
         if (in_cat && !inserted) { dump(); inserted = 1; in_cat = 0 }
@@ -187,7 +230,7 @@ for cat in "${CATEGORIES[@]}"; do
         next
       }
       if ($0 ~ /^[[:space:]]*$/) { nb++; next }
-      if (in_cat && !in_fence && $0 ~ /^### /) {
+      if (in_cat && $0 ~ /^### /) {
         # The target subsection ends at the next subsection: append the new
         # entries right after its last existing line, then restore the
         # buffered blank line(s) that preceded this heading.
@@ -198,7 +241,7 @@ for cat in "${CATEGORIES[@]}"; do
       }
       flushblanks()
       print
-      if (!inserted && !in_fence && $0 == heading) in_cat = 1
+      if (!inserted && $0 == heading) in_cat = 1
     }
     END {
       if (in_unrel) {
@@ -207,7 +250,7 @@ for cat in "${CATEGORIES[@]}"; do
         print ""
       }
     }
-  ' "$compiled" > "$next"
+AWK
   mv "$next" "$compiled"
 done
 

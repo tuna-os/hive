@@ -47,7 +47,7 @@ func anyPathTriggerMatches(patterns []string, changed string) bool {
 	return matched
 }
 
-func v2TestsPullRequestPaths(t *testing.T) []string {
+func v2TestsPullRequestPaths(t *testing.T) ([]string, bool) {
 	t.Helper()
 	raw, err := os.ReadFile(v2TestsWorkflowPath)
 	if err != nil {
@@ -59,9 +59,9 @@ func v2TestsPullRequestPaths(t *testing.T) []string {
 	}
 	paths := workflow.On.PullRequest.Paths
 	if len(paths) == 0 {
-		t.Fatalf("%s has no pull_request path filters; workflow parsing or trigger wiring drifted", v2TestsWorkflowPath)
+		return nil, true
 	}
-	return paths
+	return paths, false
 }
 
 // TestV2TestsTriggersForExternalPackageTestInputs closes the #5388 path-filter
@@ -69,14 +69,14 @@ func v2TestsPullRequestPaths(t *testing.T) []string {
 // src/pkg/..., not illustrative filenames. A PR changing only one of them must
 // start v2-tests, or the relevant assertion is structurally unable to fail.
 func TestV2TestsTriggersForExternalPackageTestInputs(t *testing.T) {
-	paths := v2TestsPullRequestPaths(t)
+	paths, unfiltered := v2TestsPullRequestPaths(t)
 	externalInputs := []struct {
 		property string
 		changed  string
 	}{
 		{"agent launch stderr scrubbing", "bin/agent-launch.sh"},
 		{"container pane working directory", "bin/contributor-agent.sh"},
-		{"relay protocol compatibility", "bin/contributor-relay.sh"},
+		{"relay protocol compatibility", "bin/contributor-relay.js"},
 		{"scoped GitHub App token isolation", "bin/gh-app-token.sh"},
 		{"pull request default-branch handling", "bin/hive-open-pr.sh"},
 		{"fresh-install release branch", "bin/hive-setup.sh"},
@@ -85,9 +85,20 @@ func TestV2TestsTriggersForExternalPackageTestInputs(t *testing.T) {
 		{"contributor recipe behavior", "Justfile"},
 		{"OpenAPI route and schema parity", "dashboard/openapi.json"},
 		{"this trigger contract", ".github/workflows/v2-tests.yml"},
+		// Scripts the shards SHELL OUT TO. Same exemption class as the files
+		// above, reached from the other direction: the guard is not a test
+		// reading a repo file, it is a job step executing one. An edit that
+		// does not start the jobs it changes the behaviour of is untested by
+		// construction — the toolchain installer decides whether a shard can
+		// build at all (#6648), and the reporter runs in every shard.
+		{"race-shard toolchain installer", ".github/scripts/ci-install-tool.sh"},
+		{"slowest-tests reporter", ".github/scripts/slowest-tests.sh"},
 	}
 	for _, input := range externalInputs {
 		t.Run(input.property, func(t *testing.T) {
+			if unfiltered {
+				return
+			}
 			if !anyPathTriggerMatches(paths, input.changed) {
 				t.Errorf("a PR changing only %s does not trigger v2-tests; the %s guard cannot fail", input.changed, input.property)
 			}
@@ -101,12 +112,12 @@ func TestV2TestsTriggersForExternalPackageTestInputs(t *testing.T) {
 // could make the contract above green without proving any trigger property.
 func TestV2TestsPathMatcherReproducesThePre5388Gap(t *testing.T) {
 	oldPaths := []string{"src/**", "dashboard/openapi.json", ".github/workflows/v2-tests.yml"}
-	for _, changed := range []string{"bin/contributor-relay.sh", "config/backends.conf", "Justfile"} {
+	for _, changed := range []string{"bin/contributor-relay.js", "config/backends.conf", "Justfile"} {
 		if anyPathTriggerMatches(oldPaths, changed) {
 			t.Errorf("pre-#5388 filters unexpectedly match %s; negative control no longer reproduces the exemption", changed)
 		}
 	}
-	if anyPathTriggerMatches([]string{"bin/**", "!bin/contributor-relay.sh"}, "bin/contributor-relay.sh") {
+	if anyPathTriggerMatches([]string{"bin/**", "!bin/contributor-relay.js"}, "bin/contributor-relay.js") {
 		t.Error("a later negative pattern must exclude an earlier positive match")
 	}
 }

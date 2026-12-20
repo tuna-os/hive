@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,7 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/hive/pkg/agent"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/cruxtest"
+	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/scheduler"
 )
 
 // These tests pin the response contract that makes kubestellar/hive#5325
@@ -97,6 +101,37 @@ func TestKickAcceptedResponseCarriesJSONContentType(t *testing.T) {
 	}
 }
 
+func TestKickBeforeFirstScanReturnsDeferred(t *testing.T) {
+	s, deps := apiServer(t)
+	sandboxOn := true
+	deps.Config.AgentSandbox = config.AgentSandboxConfig{Enabled: true, Image: "agent-image"}
+	deps.Config.Agents["scanner"] = config.AgentConfig{
+		Backend: "claude", Model: "sonnet", Enabled: true,
+		Sandbox: &config.AgentSandboxOverride{Enabled: &sandboxOn},
+	}
+	deps.AgentMgr = cruxtest.NewRuntime(deps.Config.Agents, deps.Logger, crux.ProjectContext{Org: "myorg", Repos: []string{"repo1"}})
+	agentManager(deps.AgentMgr).SetSandboxConfig(deps.Config.AgentSandbox)
+	if err := deps.AgentMgr.Start(context.Background(), "scanner"); err != nil {
+		t.Fatalf("start sandbox scanner: %v", err)
+	}
+	deps.Scheduler = scheduler.New(deps.Config, deps.Logger)
+
+	rec := doPost(s, "/api/kick/scanner", map[string]string{})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("kick before first scan = %d, want 202: %s", rec.Code, rec.Body.String())
+	}
+	body := decodeKickJSON(t, rec.Body.String())
+	if ok, _ := body["ok"].(bool); !ok {
+		t.Fatalf("deferred kick reported ok=false: %v", body)
+	}
+	if got, _ := body["status"].(string); got != kickStatusDeferred {
+		t.Fatalf("status = %q, want %q", got, kickStatusDeferred)
+	}
+	if got, _ := body["reason"].(string); got != "waiting for first governor scan" {
+		t.Fatalf("reason = %q, want first-scan wait reason", got)
+	}
+}
+
 // TestKickPhaseStatusMapsPendingToInFlight pins the mapping the UI branches on.
 // Everything that is not a settled terminal phase must surface as "in-flight",
 // because the issue's core requirement is that an unsettled kick is
@@ -104,11 +139,11 @@ func TestKickAcceptedResponseCarriesJSONContentType(t *testing.T) {
 // mistake this guards against.
 func TestKickPhaseStatusMapsPendingToInFlight(t *testing.T) {
 	cases := map[string]string{
-		agent.KickPhaseDelivered: kickStatusDelivered,
-		agent.KickPhaseFailed:    kickStatusFailed,
-		agent.KickPhasePending:   kickStatusInFlight,
-		"":                       kickStatusInFlight,
-		"something-new":          kickStatusInFlight,
+		crux.KickPhaseDelivered: kickStatusDelivered,
+		crux.KickPhaseFailed:    kickStatusFailed,
+		crux.KickPhasePending:   kickStatusInFlight,
+		"":                      kickStatusInFlight,
+		"something-new":         kickStatusInFlight,
 	}
 	for phase, want := range cases {
 		if got := kickPhaseStatus(phase); got != want {
@@ -122,14 +157,14 @@ func TestKickPhaseStatusMapsPendingToInFlight(t *testing.T) {
 // protection is that handleKick routes through the async entry point. A future
 // edit that reinstates the inline SendKick reinstates the 504.
 func TestKickHandlerDoesNotCallSynchronousSendKick(t *testing.T) {
-	raw, err := os.ReadFile("api.go")
+	raw, err := os.ReadFile("api_agent_control.go")
 	if err != nil {
-		t.Fatalf("read api.go: %v", err)
+		t.Fatalf("read api_agent_control.go: %v", err)
 	}
 	src := string(raw)
 	start := strings.Index(src, "func (s *Server) handleKick(")
 	if start < 0 {
-		t.Fatal("handleKick not found in api.go")
+		t.Fatal("handleKick not found in api_agent_control.go")
 	}
 	// Slice to the next top-level declaration so the assertions see only this
 	// handler and not the whole file.

@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/pkg/agent"
+	"github.com/hivecommons/crux/cruxtest"
+
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/hooks"
 	"github.com/hivecommons/hive/pkg/timeline"
@@ -85,6 +87,26 @@ func TestBuildHookDispatcherKeepsPreviousSetOnInvalidConfig(t *testing.T) {
 	d := hookDispatcher()
 	if d == nil || d.Len() != 1 {
 		t.Error("an invalid reload must keep the previous hook set armed, not disarm it")
+	}
+}
+
+func TestBuildHookDispatcherRevalidatesKickHooksWhenAgentsChange(t *testing.T) {
+	resetHookDispatcher(t)
+	t.Cleanup(func() { resetHookDispatcher(t) })
+
+	cfg := &config.Config{Hooks: []config.HookRule{{
+		Name: "handoff", On: "stage_completed", Action: "kick",
+		Params: map[string]string{"agent": "architect"},
+	}}}
+	buildHookDispatcher(cfg, hookSinks{}, hookTestLogger())
+	if hookDispatcher() != nil {
+		t.Fatal("kick hook targeting an unknown agent should not arm")
+	}
+
+	cfg.Agents = map[string]config.AgentConfig{"architect": {}}
+	buildHookDispatcher(cfg, hookSinks{}, hookTestLogger())
+	if d := hookDispatcher(); d == nil || d.Len() != 1 {
+		t.Fatalf("agent roster change should revalidate and arm the hook, dispatcher=%v", d)
 	}
 }
 
@@ -291,9 +313,9 @@ func TestAgentPausedEmitterCarriesHookCausationAndStopsPauseLoop(t *testing.T) {
 	resetHookDispatcher(t)
 	t.Cleanup(func() { resetHookDispatcher(t) })
 
-	mgr := agent.NewManager(map[string]config.AgentConfig{
+	mgr := cruxtest.NewRuntime(map[string]config.AgentConfig{
 		"scanner": {Backend: "claude"},
-	}, hookTestLogger(), agent.ProjectContext{})
+	}, hookTestLogger(), crux.ProjectContext{})
 	audit := &hookWireAudit{ch: make(chan string, 8)}
 	cfg := &config.Config{Hooks: []config.HookRule{{
 		Name: "pause-again", On: "agent_paused", Action: "pause",

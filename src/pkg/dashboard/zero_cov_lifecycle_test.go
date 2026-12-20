@@ -7,17 +7,18 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/hivecommons/hive/pkg/linearagent"
-	"github.com/hivecommons/hive/pkg/tokens"
 )
 
 // Covers previously 0%-covered exported funcs in pkg/dashboard:
 // SetReleaseChannel (api.go), LinearAgentPROpened (api_linear_agent.go),
-// Server.sampleMetricsInputs + StartContributeMetrics (contribute_metrics.go),
-// and RepoCostCollector.Start + CollectedAt (repo_cost_collector.go).
+// Server.sampleMetricsInputs + StartContributeMetrics (contribute_metrics.go).
+// The RepoCostCollector.Start/CollectedAt tests moved to
+// pkg/dashboard/collect with the collector (kubestellar/hive#5565 slice 2).
 
 // ---- SetReleaseChannel ----
 
@@ -63,12 +64,74 @@ func TestSetReleaseChannel_DoesNotAffectUpstreamBranch(t *testing.T) {
 	}
 }
 
+// TestSetDeploymentImage_VersionResponse exercises the dashboard-facing API
+// contract for all delivery shapes called out in #6321. Classification itself
+// lives in pkg/imageref; this test proves the spoke wires that shared result to
+// /api/version and withholds untrusted refs when provenance is unknown.
+func TestSetDeploymentImage_VersionResponse(t *testing.T) {
+	origSource, origChannel, origBranch := versionImageSource, versionChannel, versionBranch
+	t.Cleanup(func() { versionImageSource, versionChannel, versionBranch = origSource, origChannel, origBranch })
+	SetGitBranch("v5")
+	SetReleaseChannel("stale-channel") // must never override the current image
+	imageRef, calls := "", 0
+	SetDeploymentImageSource(func() string { calls++; return imageRef })
+
+	s, _ := apiServer(t)
+	tests := []struct {
+		name         string
+		imageRef     string
+		wantTracking string
+		wantImageRef bool
+		wantChannel  string
+	}{
+		{name: "initially unavailable", wantTracking: "unknown"},
+		{name: "stable channel", imageRef: "ghcr.io/hivecommons/hive:stable", wantTracking: "floating", wantImageRef: true, wantChannel: "stable"},
+		{name: "candidate channel", imageRef: "ghcr.io/hivecommons/hive:candidate", wantTracking: "floating", wantImageRef: true, wantChannel: "candidate"},
+		{name: "edge channel", imageRef: "ghcr.io/hivecommons/hive:edge", wantTracking: "floating", wantImageRef: true, wantChannel: "edge"},
+		{name: "branch latest", imageRef: "ghcr.io/hivecommons/hive:v5-latest", wantTracking: "floating", wantImageRef: true},
+		{name: "sha tag", imageRef: "ghcr.io/hivecommons/hive:61c5ad7", wantTracking: "pinned", wantImageRef: true},
+		{name: "version tag", imageRef: "ghcr.io/hivecommons/hive:v5.0.0", wantTracking: "pinned", wantImageRef: true},
+		{name: "digest", imageRef: "ghcr.io/hivecommons/hive@sha256:" + strings.Repeat("a", 64), wantTracking: "pinned", wantImageRef: true},
+		{name: "channel with digest pin", imageRef: "ghcr.io/hivecommons/hive:stable@sha256:" + strings.Repeat("a", 64), wantTracking: "pinned", wantImageRef: true, wantChannel: "stable"},
+		{name: "unavailable", imageRef: "", wantTracking: "unknown", wantImageRef: false},
+		{name: "malformed", imageRef: "ghcr.io/hivecommons/hive:not a tag", wantTracking: "unknown", wantImageRef: false},
+		{name: "secret bearing URL", imageRef: "https://user:secret@registry.example/hive:stable", wantTracking: "unknown"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			imageRef = tt.imageRef
+			before := calls
+			result := decodeJSON(t, doGet(s, "/api/version"))
+			if calls != before+1 {
+				t.Fatalf("image lookups = %d, want exactly one per response", calls-before)
+			}
+			if got := result["channel"]; (tt.wantChannel == "" && got != nil) || (tt.wantChannel != "" && got != tt.wantChannel) {
+				t.Errorf("channel = %v, want %q", got, tt.wantChannel)
+			}
+			if result["branch"] != "v5" || upstreamBranch() != "v5" {
+				t.Error("image provenance changed the build/compare branch")
+			}
+			if result["tracking"] != tt.wantTracking {
+				t.Errorf("tracking = %v, want %q", result["tracking"], tt.wantTracking)
+			}
+			gotRef, present := result["imageRef"]
+			if present != tt.wantImageRef {
+				t.Fatalf("imageRef present = %v, want %v (value %v)", present, tt.wantImageRef, gotRef)
+			}
+			if present && gotRef != tt.imageRef {
+				t.Errorf("imageRef = %v, want %q", gotRef, tt.imageRef)
+			}
+		})
+	}
+}
+
 // ---- LinearAgentPROpened ----
 
 // prOpenedServer builds a Server whose lazy linearAgent() returns the given
 // pre-built service, so the test never touches linearagent.DefaultStorePath()
 // on disk (hermetic: no /data reads).
-func prOpenedServer(t *testing.T, svc *linearAgentService) *Server {
+func prOpenedServer(t *testing.T, svc *testLinearService) *Server {
 	t.Helper()
 	s := NewServer(0, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	s.linearAgentSvc = svc
@@ -79,7 +142,7 @@ func prOpenedServer(t *testing.T, svc *linearAgentService) *Server {
 // the Linear agent service exists but has no responder (store-open failure
 // path) — the pr-request watcher calls this unconditionally on every PR.
 func TestLinearAgentPROpened_NilResponder(t *testing.T) {
-	s := prOpenedServer(t, &linearAgentService{})
+	s := prOpenedServer(t, &testLinearService{})
 	// Must not panic.
 	s.LinearAgentPROpened("quality", "org/repo", 42, "https://example.test/pr/42")
 }
@@ -90,7 +153,7 @@ func TestLinearAgentPROpened_NilResponder(t *testing.T) {
 func TestLinearAgentPROpened_NoActiveSession(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	responder := linearagent.NewResponder(nil, nil, nil, linearagent.NewTracker(), logger)
-	s := prOpenedServer(t, &linearAgentService{responder: responder})
+	s := prOpenedServer(t, &testLinearService{responder: responder})
 	// Empty tracker -> HandlePROpened's ActiveSessionForAgent miss -> no-op.
 	s.LinearAgentPROpened("quality", "org/repo", 7, "https://example.test/pr/7")
 }
@@ -191,78 +254,5 @@ func TestStartContributeMetrics_RollsUpAndStopsOnCancel(t *testing.T) {
 	store.mu.Unlock()
 	if final != after {
 		t.Errorf("rollup kept running after ctx cancel: buckets %d -> %d", after, final)
-	}
-}
-
-// ---- RepoCostCollector.Start / CollectedAt ----
-
-// TestRepoCostCollector_StartCollectsAndStops asserts Start performs the
-// up-front collect (Snapshot ready, CollectedAt set), keeps collecting on the
-// ticker, and exits on ctx cancel.
-func TestRepoCostCollector_StartCollectsAndStops(t *testing.T) {
-	origInterval := repoCostCollectInterval
-	repoCostCollectInterval = 5 * time.Millisecond
-	t.Cleanup(func() { repoCostCollectInterval = origInterval })
-
-	audit := &fakeFixedAudit{}
-	rc := NewRepoCostCollector(audit, &fakeTokensSummary{summary: &tokens.AggregateSummary{}}, "", nil)
-
-	if !rc.CollectedAt().IsZero() {
-		t.Fatalf("CollectedAt = %v before any collect, want zero", rc.CollectedAt())
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		rc.Start(ctx)
-		close(done)
-	}()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, ready := rc.Snapshot(); ready {
-			break
-		}
-		if time.Now().After(deadline) {
-			cancel()
-			t.Fatal("Start never produced a ready snapshot")
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	if rc.CollectedAt().IsZero() {
-		t.Error("CollectedAt still zero after a successful collect")
-	}
-
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Start did not return after ctx cancel — goroutine leak")
-	}
-}
-
-// TestRepoCostCollector_StartInertWithoutInputs asserts the documented inert
-// contract: Start returns immediately (rather than spinning a ticker) when
-// either side of the audit/tokens join is missing, and on a nil receiver.
-func TestRepoCostCollector_StartInertWithoutInputs(t *testing.T) {
-	cases := map[string]*RepoCostCollector{
-		"nil collector": nil,
-		"nil audit":     NewRepoCostCollector(nil, &fakeTokensSummary{}, "", nil),
-		"nil tokens":    NewRepoCostCollector(&fakeFixedAudit{}, nil, "", nil),
-	}
-	for name, rc := range cases {
-		done := make(chan struct{})
-		go func() {
-			rc.Start(context.Background())
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("%s: Start must return immediately when inert", name)
-		}
-		if !rc.CollectedAt().IsZero() {
-			t.Errorf("%s: CollectedAt = %v, want zero (no collect must have run)", name, rc.CollectedAt())
-		}
 	}
 }

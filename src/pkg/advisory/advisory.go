@@ -12,8 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hivecommons/crux/logscrub"
 	"github.com/hivecommons/hive/pkg/beads"
-	"github.com/hivecommons/hive/pkg/logscrub"
+	"github.com/hivecommons/hive/pkg/hiveadvisor"
 )
 
 const advisoryDir = "/data/advisory"
@@ -28,6 +29,13 @@ type Finding struct {
 	Detail    string    `json:"detail,omitempty"`
 	File      string    `json:"file,omitempty"`
 	Line      int       `json:"line,omitempty"`
+	// LastSeenAt is the bead's last report time, not evidence verification.
+	// Timestamp retains its original creation-time semantics. Older beads may
+	// have no last-seen time; do not invent one from their creation/update time.
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+	// LinkedWork contains only references explicitly named by this finding.
+	// State is resolved server-side; UNKNOWN means the lookup was inconclusive.
+	LinkedWork []LinkedWork `json:"linked_work,omitempty"`
 	// DuplicateCount is how many ADDITIONAL reports of the same finding were
 	// collapsed into this one by collapseNearDuplicates (0 = reported once).
 	// It is rendered as "(reported N×)" so a recurring problem still reads as
@@ -59,6 +67,10 @@ type Finding struct {
 	// stale claim and the downstream issue refuting it cannot both read as
 	// live work.
 	CachedReplays int `json:"cached_replays,omitempty"`
+	// StaleUnverified is set when the configured staleness window has passed
+	// without a fresh agent re-report. Silence is not proof of resolution, so
+	// the finding stays open and is captioned as unverified.
+	StaleUnverified bool `json:"stale_unverified,omitempty"`
 }
 
 // Snapshot identifies the single commit that a digest's analysis is pinned to.
@@ -73,12 +85,41 @@ type Snapshot struct {
 	SHA    string `json:"sha"`
 }
 
-// ResolvedFinding is a closed advisory bead shown in the "Recently Resolved" section.
+// CloseBasis records what a closed finding's close rests on, which decides
+// whether the digest may call it resolved (#6262).
+type CloseBasis string
+
+const (
+	// CloseBasisHiveVerified: the hive itself re-ran the check the finding
+	// failed and saw it pass (App auth healed, repo access healed). The only
+	// basis the digest reports as resolved.
+	CloseBasisHiveVerified CloseBasis = "hive-verified"
+	// CloseBasisPRTitleMatch: auto-closed because a merged PR's title cleared
+	// prLinkThreshold, a best-effort word-overlap heuristic. A false match
+	// closes a finding the PR never touched.
+	CloseBasisPRTitleMatch CloseBasis = "pr-title-match"
+	// CloseBasisCitedRefsClosed: every GitHub issue or PR the finding cites
+	// has closed. A finding can cite work unrelated to its remedy, and an
+	// issue can close without a fix, so this too is inference.
+	CloseBasisCitedRefsClosed CloseBasis = "cited-refs-closed"
+	// CloseBasisUnverified: nothing behind the close but the closer's word —
+	// typically an advisory agent's LLM re-check and `bd close`.
+	CloseBasisUnverified CloseBasis = "unverified"
+)
+
+// Verified reports whether the close may be presented as a resolution. Every
+// other basis, including the zero value, is rendered as "fix not verified".
+func (c CloseBasis) Verified() bool { return c == CloseBasisHiveVerified }
+
+// ResolvedFinding is a recently closed advisory bead listed in the digest's
+// changelog: struck through as resolved when Basis is verified, otherwise
+// listed as closed with the fix not verified.
 type ResolvedFinding struct {
-	Agent    string    `json:"agent"`
-	Title    string    `json:"title"`
-	ClosedAt time.Time `json:"closed_at"`
-	File     string    `json:"file,omitempty"`
+	Agent    string     `json:"agent"`
+	Title    string     `json:"title"`
+	ClosedAt time.Time  `json:"closed_at"`
+	File     string     `json:"file,omitempty"`
+	Basis    CloseBasis `json:"close_basis,omitempty"`
 }
 
 // Digest is a consolidated summary of findings across agents.
@@ -100,6 +141,10 @@ type Digest struct {
 	// holds what is RENDERED and this carries the part the reader cannot see,
 	// which the renderer announces rather than dropping silently.
 	ResolvedOverflowCount int `json:"resolved_overflow_count,omitempty"`
+	// UnverifiedOverflowCount is how many of those ResolvedOverflowCount
+	// entries are not Basis.Verified(). The renderer needs it so a close
+	// hidden by the cap cannot be summarized as "resolved" (#6262).
+	UnverifiedOverflowCount int `json:"unverified_overflow_count,omitempty"`
 	// AnalyzedSnapshot, when set, pins the digest to a single repo commit: the
 	// latest commit of the target repo as of when this post cycle started. It is
 	// cited in the rendered comment and used by VerifyFindingPaths to detect
@@ -243,6 +288,122 @@ const maxRecentlyResolved = 100
 // kept and the rest collapse into an explicit "…plus N more" line. See the
 // comment at the cap's use in FormatDigestMarkdown.
 const maxFindingsPerAgentType = 5
+
+func formatResolvedAt(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseResolvedAt(s string) (time.Time, bool) {
+	if strings.TrimSpace(s) == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func linkedResolvedAtForBead(b *beads.Bead, opts DigestOptions) (time.Time, bool) {
+	if b == nil || opts.ResolveRef == nil {
+		return time.Time{}, false
+	}
+	owner, repo := opts.snapshotRepo()
+	if owner == "" || repo == "" {
+		owner, repo = opts.Org, opts.PrimaryRepo
+		if parts := strings.Split(repo, "/"); len(parts) == 2 && owner == "" {
+			owner, repo = parts[0], parts[1]
+		}
+	}
+	if owner == "" || repo == "" {
+		return time.Time{}, false
+	}
+	refs := findingIssueRefs(Finding{
+		Title:  b.Title,
+		Detail: b.Notes,
+		File:   b.ExternalRef,
+	}, owner, repo)
+	if len(refs) == 0 {
+		return time.Time{}, false
+	}
+	var latest time.Time
+	for _, r := range refs {
+		st, ok := opts.ResolveRef(r.Owner, r.Repo, r.Number)
+		if !ok || !st.Closed {
+			return time.Time{}, false
+		}
+		if st.ClosedAt.IsZero() {
+			continue
+		}
+		if st.ClosedAt.After(latest) {
+			latest = st.ClosedAt
+		}
+	}
+	if latest.IsZero() {
+		return time.Time{}, false
+	}
+	return latest, true
+}
+
+// closeReasonBasis maps the close_reason values the hive writes to what each
+// close rests on. Any other close — an agent's `bd close`, an operator's
+// `bd update --status` — carries only the closer's word.
+var closeReasonBasis = map[string]CloseBasis{
+	appAuthHealedCloseReason:    CloseBasisHiveVerified,
+	repoAccessHealedCloseReason: CloseBasisHiveVerified,
+	prLinkedCloseReason:         CloseBasisPRTitleMatch,
+}
+
+// resolvedAtForBead reports when a closed bead was resolved and what that
+// close rests on: a check the hive re-ran itself, one of the hive's
+// heuristics (a merged PR's title matched, or every GitHub reference the
+// finding cites closed), or only the closer's say-so.
+// resolvedAtForBeadSince resolves when a closed bead was settled, for a caller
+// that only cares whether it resolved AFTER cutoff (zero cutoff = always look). A persisted resolved_at at or before
+// the cutoff is final without a lookup: the linked-reference pass can only
+// move the timestamp EARLIER (it replaces the persisted value solely when the
+// cited work closed before it), so the answer stays outside the window
+// whatever GitHub says. Before this every closed advisory bead in the store —
+// months of them — cost one live issue GET per governor cycle, which is what
+// drained a 15000/hr installation quota and, under post-reset slow-start
+// pacing, pinned the governor loop for the whole cycle interval.
+func resolvedAtForBeadSince(store *beads.Store, b *beads.Bead, opts DigestOptions, cutoff time.Time) (time.Time, CloseBasis) {
+	persisted, hasPersisted := parseResolvedAt(b.Meta(resolvedAtMetadataKey))
+	reason := b.Meta(closeReasonMetadataKey)
+	basis, ok := closeReasonBasis[reason]
+	if !ok {
+		basis = CloseBasisUnverified
+	}
+	if hasPersisted && reason == prLinkedCloseReason {
+		return persisted, basis
+	}
+	if hasPersisted && !cutoff.IsZero() && !persisted.After(cutoff) {
+		return persisted, basis
+	}
+	if linkedAt, ok := linkedResolvedAtForBead(b, opts); ok {
+		// Only labels a bare close: a hive close reason already names a more
+		// specific basis.
+		if basis == CloseBasisUnverified {
+			basis = CloseBasisCitedRefsClosed
+		}
+		if !hasPersisted || persisted.After(linkedAt) {
+			_ = store.SetMetadata(b.ID, resolvedAtMetadataKey, formatResolvedAt(linkedAt))
+			return linkedAt, basis
+		}
+	}
+	if hasPersisted {
+		return persisted, basis
+	}
+
+	resolvedAt := b.UpdatedAt.Time
+	if b.ClosedAt != nil {
+		resolvedAt = b.ClosedAt.Time
+	}
+	if !resolvedAt.IsZero() {
+		_ = store.SetMetadata(b.ID, resolvedAtMetadataKey, formatResolvedAt(resolvedAt))
+	}
+	return resolvedAt, basis
+}
 
 // nearDuplicateThreshold is the Jaccard similarity at or above which two
 // findings from the SAME agent with the SAME finding type are treated as the
@@ -388,11 +549,16 @@ func collapseNearDuplicates(findings []Finding) []Finding {
 //     nothing re-ran it here (#5130).
 //   - CachedReplays with no provenance — the finding's only "confirmations"
 //     were byte-identical replays of cached text (#5236).
+//   - StaleUnverified — no agent refreshed the finding inside the configured
+//     staleness window, which is absence of evidence rather than a fix.
 //
-// None of the three proves the finding is FIXED, only that it is unconfirmed
+// None of these proves the finding is FIXED, only that it is unconfirmed
 // here, so applyTopN demotes on it rather than dropping.
 func (f Finding) evidenceUnverified() bool {
 	if f.PathStale {
+		return true
+	}
+	if f.StaleUnverified {
 		return true
 	}
 	if f.ProvenanceStale && f.ProvenanceSHA != "" {
@@ -446,6 +612,58 @@ type DigestOptions struct {
 	// file-path refs, only for findings the ranking actually reaches, and at
 	// most once per distinct path. nil disables verification entirely.
 	VerifyPath func(path string) bool
+	// Advice carries the frozen owner-advice epoch shared with the dashboard card.
+	Advice *hiveadvisor.Result
+	// DashboardURL is the dashboard's public origin (dashboard.public_url or
+	// hub.dashboard_url). Advice links are dashboard-relative export paths;
+	// with an origin they render as clickable links, without one as code.
+	DashboardURL string
+
+	// Build identifies the Hive binary that produced the digest (version,
+	// commit and the role that rendered it). The governor fills it from the
+	// same ldflag-stamped build info that --version and the dashboard report
+	// (#21202). Empty fields render as "unknown" rather than being omitted, so
+	// a dev or otherwise unstamped build is still identifiable.
+	Build BuildInfo
+
+	// Instructions identifies the agent instruction set in effect when the
+	// digest was produced: the kick templates for the hive's enabled agents
+	// and the ACMM maturity level. Hash is a stable digest of the same inputs,
+	// so a report can be traced to the exact instructions that shaped it
+	// (#21202). Empty fields render as "unknown".
+	Instructions InstructionsInfo
+
+	// ResolveRef reports whether a GitHub issue or pull request has closed.
+	//
+	// When set, BuildDigestFromBeads uses it to retire findings that were
+	// computed at some OTHER commit and name only GitHub work that has since
+	// closed -- the #6080 case, where a finding sat in the counted open HIGH
+	// list at the exact commit that fixed it. It is consulted only for
+	// provenance-stale findings, and only for references those findings name
+	// themselves. nil disables the check, leaving the pre-#6080 behaviour
+	// exactly: stale findings are captioned and demoted, never retired.
+	ResolveRef ResolveRef
+}
+
+// BuildInfo names the Hive build that produced a digest. Version and Commit
+// come from the existing build stamp (main.version / main.gitShort), and Role
+// names the flow that rendered the comment (for the advisory digest,
+// "governor"). All three are cosmetic identifiers that appear on a PUBLIC
+// comment: they must never carry hostnames, cluster names or user names.
+type BuildInfo struct {
+	Version string
+	Commit  string
+	Role    string
+}
+
+// InstructionsInfo names the instructions/config a digest was produced under:
+// the kick templates of the hive's enabled agents (Name), a stable hash of
+// those templates plus the ACMM level (Hash), and the ACMM level itself
+// (ACMMLevel, 0 = unset).
+type InstructionsInfo struct {
+	Name      string
+	Hash      string
+	ACMMLevel int
 }
 
 // effectiveCap returns the number of findings to render, or 0 for "no cap".
@@ -503,6 +721,16 @@ func (o DigestOptions) resolvedRenderCap() int {
 // resolved on the findings by the time ranking runs, so only the path check
 // needs verify.
 //
+// A finding its own author has WITHDRAWN (findingRetracted) ranks below every
+// finding nobody has withdrawn, in ANY band. This is the one demotion that
+// crosses severity bands, and the reason is the same sentence that keeps the
+// others inside theirs: unverified means nobody re-checked, so an unverified
+// critical may still be the worst thing here. A retraction is the opposite --
+// the reporting agent DID re-check and said the finding does not stand -- so
+// its filed severity is the one claim it no longer makes. It still backfills
+// rather than being dropped, because the bead is open and only a maintainer
+// closes it (hivecommons/hive#2364).
+//
 // verify, when non-nil, reports whether a finding's file path still exists at
 // the analyzed snapshot. Verification is on-demand and ordered: the ranked list
 // is walked from the top and verify is called only until cap findings are in
@@ -543,6 +771,9 @@ func applyTopN(byAgent map[string][]Finding, cap int, verify func(path string) b
 			return
 		}
 		path := splitFilePathRef(f.File)
+		if strings.Contains(path, "..") {
+			return
+		}
 		ok, seen := checked[path]
 		if !seen {
 			ok = verify(path)
@@ -556,6 +787,9 @@ func applyTopN(byAgent map[string][]Finding, cap int, verify func(path string) b
 	// confirmed low — demoting across bands would let a cosmetic nit displace a
 	// security finding whose file was merely renamed.
 	var kept []Finding
+	// Withdrawn findings are collected across ALL bands and placed last -- see
+	// the band-crossing paragraph in the doc comment above.
+	var retracted []Finding
 	for i := 0; i < len(all) && len(kept) < cap; {
 		rank := severityRank(all[i].Severity)
 		j := i
@@ -571,6 +805,13 @@ func applyTopN(byAgent map[string][]Finding, cap int, verify func(path string) b
 			if len(kept) == cap {
 				break
 			}
+			if findingRetracted(f) {
+				// Set aside BEFORE markPathStale: a withdrawn finding is only
+				// reached if slots go unclaimed, and verify is a lookup the
+				// ranking promises not to spend on findings it never renders.
+				retracted = append(retracted, f)
+				continue
+			}
 			markPathStale(&f)
 			if f.evidenceUnverified() {
 				unverified = append(unverified, f)
@@ -582,6 +823,15 @@ func applyTopN(byAgent map[string][]Finding, cap int, verify func(path string) b
 			kept = append(kept, unverified[k])
 		}
 		i = j
+	}
+	// Nothing live is left to show: rather than render a short digest, fill the
+	// remaining slots with the withdrawn findings, in the order they ranked.
+	// They arrive carrying the renderer's withdrawal caption, which is what
+	// tells a maintainer the bead wants closing rather than fixing.
+	for k := 0; len(kept) < cap && k < len(retracted); k++ {
+		f := retracted[k]
+		markPathStale(&f)
+		kept = append(kept, f)
 	}
 
 	capped := make(map[string][]Finding, len(byAgent))
@@ -605,6 +855,18 @@ func BuildDigestFromBeads(stores map[string]*beads.Store, mode string, opts Dige
 	var resolved []ResolvedFinding
 	total := 0
 	cutoff := time.Now().Add(-recentlyResolvedWindow)
+	// One memo cache for the whole build, so an issue cited by many beads
+	// costs one lookup, with a separate lookup budget per pass: the closed-bead
+	// pass below is bounded here, and partitionSettledStale gets a fresh
+	// budget over the same cache so it can never be starved by pass order.
+	// Without this a pathological store fanned out into an unbounded number of
+	// live GitHub calls on the governor goroutine every cycle.
+	staleOpts := opts
+	if opts.ResolveRef != nil {
+		closedPass := newStaleRefResolver(opts.ResolveRef)
+		opts.ResolveRef = closedPass.ResolveRef
+		staleOpts.ResolveRef = closedPass.withFreshBudget().ResolveRef
+	}
 	for agentName, store := range stores {
 		seen := make(map[string]bool)
 		for _, b := range store.List(beads.ListFilter{}) {
@@ -618,18 +880,14 @@ func BuildDigestFromBeads(stores map[string]*beads.Store, mode string, opts Dige
 			// with either status, and a "done" finding lingering in the digest
 			// as if still open is exactly the staleness #2575 is about.
 			if b.Status == beads.StatusClosed || b.Status == beads.StatusDone {
-				// Done beads carry no ClosedAt (only Close sets it); their
-				// UpdatedAt is when the agent marked them done.
-				resolvedAt := b.UpdatedAt.Time
-				if b.ClosedAt != nil {
-					resolvedAt = b.ClosedAt.Time
-				}
+				resolvedAt, basis := resolvedAtForBeadSince(store, b, opts, cutoff)
 				if resolvedAt.After(cutoff) {
 					resolved = append(resolved, ResolvedFinding{
 						Agent:    agentName,
 						Title:    b.Title,
 						ClosedAt: resolvedAt,
 						File:     b.ExternalRef,
+						Basis:    basis,
 					})
 				}
 				continue
@@ -648,6 +906,10 @@ func BuildDigestFromBeads(stores map[string]*beads.Store, mode string, opts Dige
 				Detail:    b.Notes,
 				File:      b.ExternalRef,
 			}
+			if b.LastSeenAt != nil && !b.LastSeenAt.Time.IsZero() {
+				lastSeen := b.LastSeenAt.Time
+				f.LastSeenAt = &lastSeen
+			}
 			if ft := b.Meta("finding_type"); ft != "" {
 				f.Type = ft
 			}
@@ -656,6 +918,7 @@ func BuildDigestFromBeads(stores map[string]*beads.Store, mode string, opts Dige
 			}
 			f.ProvenanceSHA = b.Meta(provenanceSHAMetadataKey)
 			f.CachedReplays, _ = strconv.Atoi(b.Meta(evidenceReplayCountMetadataKey))
+			f.StaleUnverified = b.Meta(staleUnverifiedMetadataKey) != ""
 			f = capCoverageGapSeverity(f)
 			byAgent[agentName] = append(byAgent[agentName], f)
 			total++
@@ -679,6 +942,30 @@ func BuildDigestFromBeads(stores map[string]*beads.Store, mode string, opts Dige
 	if opts.Snapshot != nil {
 		markStaleProvenanceIn(byAgent, opts.Snapshot.SHA)
 	}
+	// Retire the stale findings whose own text names GitHub work that has since
+	// closed (#6080), BEFORE the cap. These were not merely mislabelled: they
+	// were counted, severity-ranked and holding top-N slots, one of them at the
+	// exact commit that fixed it. Retiring them after the cap would leave the
+	// slot spent on a finding nobody needed to read.
+	var settledStale []ResolvedFinding
+	var retiredStale int
+	byAgent, settledStale, retiredStale = partitionSettledStale(byAgent, staleOpts, time.Now())
+	resolved = append(resolved, settledStale...)
+	if retiredStale > 0 {
+		// The header count is recomputed from the survivors for the same reason
+		// collapseNearDuplicates recomputes it: a total that still counts
+		// retired findings misstates how much is open.
+		//
+		// Keyed on how many findings were RETIRED, not on how many are being
+		// announced. A retirement whose closure is older than refClosedWindow
+		// leaves the open set without appearing under Recently Resolved, and
+		// counting len(settledStale) here would leave the header claiming a
+		// finding the digest no longer lists anywhere.
+		total = 0
+		for _, fs := range byAgent {
+			total += len(fs)
+		}
+	}
 	// Cap AFTER collapsing: a top-10 built from uncollapsed restatements would
 	// spend its ten slots on one recurring problem. For the same reason the cap
 	// is staleness-aware (opts.VerifyPath) — a finding whose file no longer
@@ -690,21 +977,27 @@ func BuildDigestFromBeads(stores map[string]*beads.Store, mode string, opts Dige
 	sort.Slice(resolved, func(i, j int) bool {
 		return resolved[i].ClosedAt.After(resolved[j].ClosedAt)
 	})
-	resolvedOverflow := 0
+	resolvedOverflow, unverifiedOverflow := 0, 0
 	if rc := opts.resolvedRenderCap(); len(resolved) > rc {
 		resolvedOverflow = len(resolved) - rc
+		for _, r := range resolved[rc:] {
+			if !r.Basis.Verified() {
+				unverifiedOverflow++
+			}
+		}
 		resolved = resolved[:rc]
 	}
 	d := &Digest{
-		GeneratedAt:           time.Now(),
-		Mode:                  mode,
-		ByAgent:               byAgent,
-		TotalCount:            total,
-		RecentlyResolved:      resolved,
-		Capped:                overflow > 0,
-		OverflowCount:         overflow,
-		ResolvedOverflowCount: resolvedOverflow,
-		AnalyzedSnapshot:      opts.Snapshot,
+		GeneratedAt:             time.Now(),
+		Mode:                    mode,
+		ByAgent:                 byAgent,
+		TotalCount:              total,
+		RecentlyResolved:        resolved,
+		Capped:                  overflow > 0,
+		OverflowCount:           overflow,
+		ResolvedOverflowCount:   resolvedOverflow,
+		UnverifiedOverflowCount: unverifiedOverflow,
+		AnalyzedSnapshot:        opts.Snapshot,
 	}
 	// When the cap was not reached, applyTopN returned early and never verified
 	// anything, so the surviving findings still need their paths checked before
@@ -800,7 +1093,35 @@ func splitInlineRef(ref, org string) (owner, repo string, num int, ok bool) {
 	if owner == "" || repo == "" {
 		return "", "", 0, false
 	}
+	if owner == org && !strings.Contains(ref[:hash], "/") && isRefKeyword(repo) {
+		return "", "", 0, false
+	}
 	return owner, repo, num, true
+}
+
+// isRefKeyword reports whether the "repo" half of a "word#123" token is really
+// a reference kind ("PR#756", "issue#12") rather than a repository name.
+// Treating it as a repo built links like github.com/<org>/PR/issues/756
+// (#8768).
+func isRefKeyword(word string) bool {
+	switch strings.ToLower(word) {
+	case "pr", "prs", "pull", "pulls", "issue", "issues":
+		return true
+	}
+	return false
+}
+
+// keywordRef splits a "PR#756"-style token into its keyword and number.
+func keywordRef(ref string) (keyword string, num int, ok bool) {
+	hash := strings.LastIndex(ref, "#")
+	if hash <= 0 || !isRefKeyword(ref[:hash]) {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(ref[hash+1:])
+	if err != nil {
+		return "", 0, false
+	}
+	return ref[:hash], n, true
 }
 
 // linkifyRefs rewrites "repo#123" / "owner/repo#123" tokens in free text as
@@ -828,6 +1149,13 @@ func linkifyRefs(text, org string) string {
 			}
 		}
 		ref := text[start:end]
+		if kw, num, ok := keywordRef(ref); ok {
+			// A bare "#N" autolinks against the repo the digest is posted to.
+			b.WriteString(text[last:start])
+			fmt.Fprintf(&b, "%s #%d", kw, num)
+			last = end
+			continue
+		}
 		owner, repo, num, ok := splitInlineRef(ref, org)
 		if !ok {
 			continue
@@ -859,9 +1187,17 @@ func formatFindingRef(ref string, line int, org, primaryRepo, title string) stri
 			}
 			return fmt.Sprintf(" [#%d](%s)", num, issueURL(owner, repo, num))
 		}
-		if inlineRefPattern.FindString(ref) == ref {
-			if owner, repo, num, ok := splitInlineRef(ref, org); ok {
-				return fmt.Sprintf(" [%s](%s)", ref, issueURL(owner, repo, num))
+		// The prefix is stripped before the URL is built: beads carry
+		// "gh-<owner>/<repo>#<n>", and the prefix was being read as part of
+		// the OWNER, so every cross-repo reference in the digest pointed at a
+		// github.com/gh-<owner> that does not exist (#6080). Only the link and
+		// its visible text lose the prefix; the stored reference is untouched.
+		if bare := stripGHSourcePrefix(ref); inlineRefPattern.FindString(bare) == bare {
+			if kw, num, ok := keywordRef(bare); ok && primaryRepo != "" {
+				return fmt.Sprintf(" [%s #%d](%s)", kw, num, issueURL(org, primaryRepo, num))
+			}
+			if owner, repo, num, ok := splitInlineRef(bare, org); ok {
+				return fmt.Sprintf(" [%s](%s)", bare, issueURL(owner, repo, num))
 			}
 		}
 	}
@@ -922,9 +1258,10 @@ func splitFilePathRef(ref string) string {
 //
 // exists is called with the bare file path (line suffix stripped) and must
 // report whether that path exists at the snapshot commit. It is only called for
-// file-path refs, so gh-issue/PR refs never trigger a network lookup. If the
-// digest has no AnalyzedSnapshot, or exists is nil, VerifyFindingPaths is a
-// no-op — callers that do not pin a snapshot keep the previous behavior.
+// file-path refs, so gh-issue/PR refs never trigger a network lookup. Paths
+// containing ".." cannot be queried by the GitHub client and are left
+// unverified rather than treated as missing. If the digest has no
+// AnalyzedSnapshot, or exists is nil, this is a no-op.
 func VerifyFindingPaths(d *Digest, exists func(path string) bool) {
 	if d == nil || d.AnalyzedSnapshot == nil || exists == nil {
 		return
@@ -939,6 +1276,9 @@ func VerifyFindingPaths(d *Digest, exists func(path string) bool) {
 				continue
 			}
 			path := splitFilePathRef(f.File)
+			if strings.Contains(path, "..") {
+				continue
+			}
 			ok, seen := checked[path]
 			if !seen {
 				ok = exists(path)
@@ -976,13 +1316,24 @@ func FormatDigestMarkdown(d *Digest, opts DigestOptions) string {
 		b.WriteString(fmt.Sprintf("## 🐝 Advisory Digest — %s\n\n", d.GeneratedAt.Format("2006-01-02 15:04 MST")))
 		b.WriteString("> Automated code review findings from [Hive](https://github.com/hivecommons/hive) agents. ")
 		b.WriteString("This comment is updated periodically.\n\n")
-		if len(d.RecentlyResolved) == 0 {
+		writeAdviceSection(&b, opts.Advice, opts.DashboardURL)
+		_, unverifiedShown := splitResolved(d.RecentlyResolved)
+		unverified := len(unverifiedShown) + d.UnverifiedOverflowCount
+		switch {
+		case len(d.RecentlyResolved) == 0:
 			b.WriteString(fmt.Sprintf("**Findings:** 0 — ✅ No open advisory findings · evaluated %s.\n\n", d.GeneratedAt.Format(time.RFC3339)))
-		} else {
+		case unverified == 0:
 			b.WriteString("**Findings:** 0 — all previously reported findings are resolved. ✅\n\n")
+		default:
+			// Neither a bare close nor a heuristic auto-close is evidence the
+			// condition is gone (#6262), so "all resolved" would overclaim
+			// here. Counted over the uncapped set: a close hidden by the
+			// changelog cap is no more verified.
+			b.WriteString(fmt.Sprintf("**Findings:** 0 — no open advisory findings; %d recently closed without a verified fix.\n\n", unverified))
 		}
 		writeRecentlyResolved(&b, d, org, primaryRepo)
 		writeAnalyzedFooter(&b, d)
+		writeBuildFooter(&b, opts)
 		return NeutralizeMentions(b.String())
 	}
 
@@ -1006,6 +1357,7 @@ func FormatDigestMarkdown(d *Digest, opts DigestOptions) string {
 	b.WriteString(fmt.Sprintf("## 🐝 Advisory Digest — %s\n\n", d.GeneratedAt.Format("2006-01-02 15:04 MST")))
 	b.WriteString("> Automated code review findings from [Hive](https://github.com/hivecommons/hive) agents. ")
 	b.WriteString("Each finding includes a file reference and suggested fix. This comment is updated periodically.\n\n")
+	writeAdviceSection(&b, opts.Advice, opts.DashboardURL)
 	b.WriteString(fmt.Sprintf("**Findings:** %d\n\n", d.TotalCount))
 	writeCapNote(&b, d)
 
@@ -1092,7 +1444,14 @@ func FormatDigestMarkdown(d *Digest, opts DigestOptions) string {
 			// letting it cover this one is the overclaim that got a stale
 			// finding reported as a fabrication.
 			prov := ""
-			if f.ProvenanceStale && f.ProvenanceSHA != "" {
+			if findingRetracted(f) {
+				// The reporting agent withdrew this finding in the detail
+				// rendered directly below, but the bead is still open at this
+				// severity -- only a maintainer closes it. Say which of the two
+				// the reader is looking at, so the entry reads as a bead to
+				// close rather than a problem to fix (#2364).
+				prov = " ⚠️ _(withdrawn by the reporting agent in the detail below — the bead is still open at this severity, so it wants closing rather than fixing)_"
+			} else if f.ProvenanceStale && f.ProvenanceSHA != "" {
 				prov = fmt.Sprintf(" ⚠️ _(evidence computed at `%s`, not re-verified at the analyzed commit)_", shortSHA(f.ProvenanceSHA))
 			} else if f.CachedReplays > 0 && f.ProvenanceSHA == "" {
 				// A no-provenance finding whose only "confirmations" were
@@ -1101,6 +1460,8 @@ func FormatDigestMarkdown(d *Digest, opts DigestOptions) string {
 				// presents a possibly-disproved claim as live work alongside
 				// whatever downstream issue refutes it (#5236).
 				prov = fmt.Sprintf(" ⚠️ _(re-reported %d× from cached evidence, not re-verified)_", f.CachedReplays)
+			} else if f.StaleUnverified {
+				prov = " ⚠️ _(not re-reported within the staleness window — still open, but not recently verified)_"
 			}
 			b.WriteString(fmt.Sprintf("- **[%s]** %s%s%s%s _%s_\n", f.Type, linkifyRefs(title, org), loc, repeat, prov, f.Agent))
 			if detail != "" {
@@ -1113,6 +1474,7 @@ func FormatDigestMarkdown(d *Digest, opts DigestOptions) string {
 
 	writeRecentlyResolved(&b, d, org, primaryRepo)
 	writeAnalyzedFooter(&b, d)
+	writeBuildFooter(&b, opts)
 
 	// Findings quote agent output verbatim and routinely name humans
 	// ("PR #665, by @omerap12"). The digest comment is rewritten every cycle,
@@ -1123,6 +1485,86 @@ func FormatDigestMarkdown(d *Digest, opts DigestOptions) string {
 
 // writeCapNote announces a top-N cap and how to lift it. Rendered only when the
 // digest was actually shortened, so an uncapped digest carries no noise.
+
+func writeAdviceSection(b *strings.Builder, advice *hiveadvisor.Result, dashboardURL string) {
+	if advice == nil || len(advice.Recommendations) == 0 {
+		return
+	}
+	b.WriteString("## Advice\n\n")
+	// Which recommendations show is picked once a week (the epoch); what is
+	// under them is recomputed for every digest. A mode change picks early.
+	kept := "Hive keeps this list until " + advice.Epoch.End.Format("2006-01-02")
+	if !advice.Epoch.Start.IsZero() {
+		kept = "Hive picked this list on " + advice.Epoch.Start.Format("2006-01-02") + " and keeps it until " + advice.Epoch.End.Format("2006-01-02")
+	}
+	b.WriteString(fmt.Sprintf("> %s, so it does not jump around between reports. The numbers, items and links under each one are worked out fresh for every report. If Hive's mode changes from `%s`, it picks a new list sooner.\n",
+		kept, advice.Epoch.Mode))
+	c := advice.Counts
+	b.WriteString(fmt.Sprintf(">\n> Counts quoted: governor actionable queue %d PRs / %d issues (what mode and cadence key on; excludes held, draft, in-review and human-gated items) — Overview chart %d open PRs / %d open issues (every open or held item across repo cards; the queue-health advice counts these).\n\n",
+		c.GovernorPRs, c.GovernorIssues, c.OverviewPRs, c.OverviewIssues))
+	base := strings.TrimRight(strings.TrimSpace(dashboardURL), "/")
+	for _, rec := range advice.Recommendations {
+		if rec.Cleared {
+			b.WriteString(fmt.Sprintf("- ~~**%s**~~ — %s\n", rec.Title, rec.Rationale))
+			continue
+		}
+		// One idea per line: the headline, why the items wait, how to help,
+		// where to start, the full list, and last the raw signals.
+		b.WriteString(fmt.Sprintf("- **%s** — %s\n", rec.Title, rec.Rationale))
+		if len(rec.Why) > 0 {
+			b.WriteString("  - Why they wait:\n")
+			for _, w := range rec.Why {
+				b.WriteString("    - " + w + "\n")
+			}
+		}
+		if rec.Help != "" {
+			b.WriteString("  - **How to help:** " + rec.Help + ".\n")
+		}
+		if len(rec.Items) > 0 {
+			b.WriteString("  - First:\n")
+			for _, it := range rec.Items {
+				ref := fmt.Sprintf("%s#%d", it.Repo, it.Number)
+				if it.URL != "" {
+					ref = fmt.Sprintf("[%s](%s)", ref, it.URL)
+				}
+				if it.Note != "" {
+					ref += " — " + it.Note
+				}
+				b.WriteString("    - " + ref + "\n")
+			}
+		}
+		if len(rec.Links) > 0 {
+			parts := make([]string, 0, len(rec.Links))
+			for _, l := range rec.Links {
+				if base != "" {
+					parts = append(parts, fmt.Sprintf("[%s](%s%s)", l.Label, base, l.URL))
+				} else {
+					parts = append(parts, fmt.Sprintf("%s: `%s`", l.Label, l.URL))
+				}
+			}
+			b.WriteString("  - Full list: " + strings.Join(parts, ", ") + "\n")
+		}
+		if len(rec.Signals) > 0 {
+			parts := make([]string, 0, len(rec.Signals))
+			for _, s := range rec.Signals {
+				parts = append(parts, fmt.Sprintf("%s=%s", s.Name, s.Value))
+			}
+			b.WriteString("  - Numbers behind this: " + strings.Join(parts, ", ") + "\n")
+		}
+	}
+	if len(advice.Bands) > 0 {
+		b.WriteString("\nBands named above (same rules as the Overview chart):\n")
+		for _, band := range advice.Bands {
+			kind := "PRs"
+			if band.Kind == "issue" {
+				kind = "issues"
+			}
+			b.WriteString(fmt.Sprintf("- **%s** (%s): %s\n", band.Label, kind, band.Rule))
+		}
+	}
+	b.WriteString("\n")
+}
+
 func writeCapNote(b *strings.Builder, d *Digest) {
 	if !d.Capped || d.OverflowCount <= 0 {
 		return
@@ -1131,24 +1573,81 @@ func writeCapNote(b *strings.Builder, d *Digest) {
 		d.TotalCount, d.OverflowCount)
 }
 
+// splitResolved partitions recently closed entries into the ones the hive
+// verified itself and the rest, preserving order within each.
+func splitResolved(all []ResolvedFinding) (verified, unverified []ResolvedFinding) {
+	for _, r := range all {
+		if r.Basis.Verified() {
+			verified = append(verified, r)
+		} else {
+			unverified = append(unverified, r)
+		}
+	}
+	return verified, unverified
+}
+
+// unverifiedCloseCaption says why an unverified entry was closed, so a reader
+// can weigh a merged PR's title match above a bare agent close.
+func unverifiedCloseCaption(c CloseBasis) string {
+	switch c {
+	case CloseBasisPRTitleMatch:
+		return "a merged PR's title matched"
+	case CloseBasisCitedRefsClosed:
+		return "the issues/PRs it cites closed"
+	default:
+		return "no evidence recorded"
+	}
+}
+
 // writeRecentlyResolved renders the "Recently Resolved" digest section. Shared
 // by the normal and the zero-findings ("all clear") digest renderings.
+//
+// Only findings the hive re-checked itself (a healed access check) are struck
+// through as resolved. Everything else gets its own section and is NOT struck
+// through: an agent's `bd close` is an LLM judgement, a PR title match is a
+// word-overlap heuristic, and a closed cited ref need not be the remedy.
+// Presenting any of them as a resolution is how the digest reported
+// still-open gaps as fixed (#6262).
 func writeRecentlyResolved(b *strings.Builder, d *Digest, org, primaryRepo string) {
 	if len(d.RecentlyResolved) == 0 {
 		return
 	}
-	fmt.Fprintf(b, "### ✅ Recently Resolved (%d)\n\n", len(d.RecentlyResolved))
-	for _, r := range d.RecentlyResolved {
-		loc := formatFindingRef(r.File, 0, org, primaryRepo, r.Title)
-		fmt.Fprintf(b, "- ~~%s~~%s _%s — resolved %s_\n", linkifyRefs(logscrub.ScrubString(r.Title), org), loc, r.Agent, r.ClosedAt.Format("Jan 2"))
+	verified, unverified := splitResolved(d.RecentlyResolved)
+	if len(verified) > 0 {
+		fmt.Fprintf(b, "### ✅ Recently Resolved (%d)\n\n", len(verified))
+		for _, r := range verified {
+			loc := formatFindingRef(r.File, 0, org, primaryRepo, r.Title)
+			fmt.Fprintf(b, "- ~~%s~~%s _%s — resolved %s_\n", linkifyRefs(logscrub.ScrubString(r.Title), org), loc, r.Agent, r.ClosedAt.Format("Jan 2"))
+		}
+		if len(unverified) > 0 {
+			b.WriteString("\n")
+		}
+	}
+	if len(unverified) > 0 {
+		fmt.Fprintf(b, "### ☑️ Recently Closed — Fix Not Verified (%d)\n\n", len(unverified))
+		b.WriteString("> Closed on an agent's word or a hive heuristic (a merged PR's title matching the finding, or the issues/PRs it cites closing). The hive did not re-check the condition, so it may still hold.\n\n")
+		// r.Agent is the agent that REPORTED the finding; a bead does not
+		// record who closed it, so the caption must not name a closer.
+		for _, r := range unverified {
+			loc := formatFindingRef(r.File, 0, org, primaryRepo, r.Title)
+			fmt.Fprintf(b, "- %s%s _%s — closed %s (%s), fix not verified_\n", linkifyRefs(logscrub.ScrubString(r.Title), org), loc, r.Agent, r.ClosedAt.Format("Jan 2"), unverifiedCloseCaption(r.Basis))
+		}
 	}
 	// The collapsed remainder is named, never merely absent: a changelog that
 	// quietly stops at the cap reads as "this is everything that healed".
 	if d.ResolvedOverflowCount > 0 {
+		// Labelled by what is actually hidden, not by what is visible.
+		what := "resolved"
+		switch {
+		case d.UnverifiedOverflowCount >= d.ResolvedOverflowCount:
+			what = "closed without a verified fix"
+		case d.UnverifiedOverflowCount > 0:
+			what = "resolved or closed without a verified fix"
+		}
 		// The window is read from the constant, not written as "48h": the two
 		// drifting apart would misstate the period the count covers.
-		fmt.Fprintf(b, "- _…plus %d more resolved in the last %dh, collapsed so the open findings above stay readable_\n",
-			d.ResolvedOverflowCount, int(recentlyResolvedWindow.Hours()))
+		fmt.Fprintf(b, "- _…plus %d more %s in the last %dh, collapsed so the open findings above stay readable_\n",
+			d.ResolvedOverflowCount, what, int(recentlyResolvedWindow.Hours()))
 	}
 	b.WriteString("\n")
 }
@@ -1178,6 +1677,49 @@ func writeAnalyzedFooter(b *strings.Builder, d *Digest) {
 	}
 	b.WriteString(" — the latest commit when this digest was generated. File references that no longer exist at this commit are flagged as outdated. " +
 		"Findings marked ⚠️ were computed at an older commit and have NOT been re-verified here.*\n")
+}
+
+// buildFooterHashLen bounds the instructions hash rendered on the public
+// comment; 12 hex chars (48 bits) is plenty to distinguish instruction sets
+// while keeping the footer compact.
+const buildFooterHashLen = 12
+
+// writeBuildFooter stamps the Hive build and instruction set that produced the
+// digest (#21202). It is a compact, static trailer: version and commit identify
+// the binary, "role" names the flow that rendered the comment, and
+// "instructions" names the kick templates plus a short hash and the ACMM level.
+// Empty values render as `unknown` — a dev build must still say so explicitly
+// rather than look like an older comment with no footer.
+//
+// The footer carries only public, non-identifying values (version, commit,
+// role, template file names, ACMM level). It must never include hostnames,
+// cluster names or user names: the digest is posted on a public issue.
+func writeBuildFooter(b *strings.Builder, opts DigestOptions) {
+	unknown := func(s string) string {
+		if s = strings.TrimSpace(s); s == "" {
+			return "unknown"
+		}
+		return s
+	}
+	version := unknown(opts.Build.Version)
+	commit := unknown(opts.Build.Commit)
+	role := unknown(opts.Build.Role)
+	name := unknown(opts.Instructions.Name)
+
+	// Prefix a blank line so the `---` rule cannot be read as a setext heading
+	// for whatever line precedes it (e.g. the analyzed-snapshot footer).
+	b.WriteString("\n---\n")
+	fmt.Fprintf(b, "_🐝 Hive `%s` (commit `%s`) · role `%s` · instructions `%s`", version, commit, role, name)
+	if h := strings.TrimSpace(opts.Instructions.Hash); h != "" {
+		if len(h) > buildFooterHashLen {
+			h = h[:buildFooterHashLen]
+		}
+		fmt.Fprintf(b, " (sha256 `%s`)", h)
+	}
+	if opts.Instructions.ACMMLevel > 0 {
+		fmt.Fprintf(b, " · ACMM L%d", opts.Instructions.ACMMLevel)
+	}
+	b.WriteString("_\n")
 }
 
 // SetLatestDigest stores the most recent digest for dashboard access.
@@ -1232,9 +1774,9 @@ func PersistAsBeads(findings []Finding, stores map[string]*beads.Store) (created
 		// confirmation that the condition still holds. Refreshing LastSeenAt
 		// for it is what let fixed findings outlive their fix: agents re-report
 		// from cached prior findings, PersistAsBeads read that as "still
-		// happening", and PruneStaleAdvisoryBeads never got to age them out
+		// happening", and MarkStaleAdvisoryBeads never got to flag them
 		// (#5130). Skipping the whole finding leaves the staleness clock
-		// running, so silence retires it on the normal schedule.
+		// running, so silence marks it unverified on the normal schedule.
 		//
 		// Gated on an explicit provenance SHA on BOTH sides; findings that
 		// record none take the evidence-identity gate below instead.
@@ -1279,11 +1821,11 @@ func PersistAsBeads(findings []Finding, stores map[string]*beads.Store) (created
 			if b.Title == f.Title && b.Type == beads.TypeAdvisory {
 				// The finding is being re-reported from evidence this bead has
 				// not seen before (identical-provenance re-reports were skipped
-				// above), which is exactly the signal staleness pruning
-				// consumes: stamp it so PruneStaleAdvisoryBeads keeps this bead
-				// alive for another window. Skipping the stamp here would let a
-				// finding an agent reports every single cycle still age out and
-				// be auto-closed.
+				// above), which is exactly the signal staleness marking
+				// consumes: stamp it so MarkStaleAdvisoryBeads knows this bead
+				// was recently verified. Skipping the stamp here would let a
+				// finding an agent reports every single cycle still be marked
+				// stale.
 				_ = store.SetLastSeenAt(b.ID, time.Now())
 				if prov != "" {
 					_ = store.SetMetadata(b.ID, provenanceSHAMetadataKey, prov)
@@ -1293,6 +1835,7 @@ func PersistAsBeads(findings []Finding, stores map[string]*beads.Store) (created
 				// the evidence visibly changed.
 				_ = store.SetMetadata(b.ID, evidenceHashMetadataKey, hash)
 				_ = store.SetMetadata(b.ID, evidenceReplayCountMetadataKey, "0")
+				_ = store.UnsetMetadata(b.ID, staleUnverifiedMetadataKey)
 				dup = true
 				break
 			}
@@ -1336,6 +1879,7 @@ func PersistAsBeads(findings []Finding, stores map[string]*beads.Store) (created
 		for k, v := range meta {
 			_ = store.SetMetadata(b.ID, k, v)
 		}
+		_ = store.UnsetMetadata(b.ID, staleUnverifiedMetadataKey)
 		created++
 	}
 	return created

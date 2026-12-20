@@ -8,45 +8,6 @@ import (
 	"time"
 )
 
-// Per-hive security env reconcile — makes the fleet's key posture code-owned.
-//
-// THE GAP THIS CLOSES. The C2/N1/N2/N3 work moved every spoke off the shared
-// master onto derived, per-hive sub-keys, and the provisioning template
-// (saas_provision.go) renders all five vars. But that template is `kubectl
-// apply`ed ONLY inside provisionHive — at provision/assign time. Hives
-// provisioned BEFORE those vars entered the template never received them, and
-// nothing re-asserts them afterwards.
-//
-// What actually put the vars on the live fleet was an out-of-band `kubectl
-// patch`, not any code path: a live spoke's
-// kubectl.kubernetes.io/last-applied-configuration still lists only the
-// pre-cutover env shape (HIVE_GITHUB_TOKEN, DASHBOARD_AUTH_TOKEN, HIVE_ID,
-// HIVE_LEVEL, HIVE_HUB_URL, HIVE_HUB_SECRET) while the live .spec has the new
-// vars appended after HIVE_HUB_SECRET — and in a different order from the
-// template, which emits them instead of the master. So the fleet's security
-// posture is held in place by a manual edit that no controller maintains: any
-// re-provision, restore, or manifest reapply silently reverts a spoke to
-// master-derived fallbacks (spokeDomainKey / TerminalSigningKey /
-// SpokeSSOPublicKey all fall through to HIVE_HUB_SECRET when their dedicated
-// var is absent, which is precisely the fleet-uniform sharing N1/N3 removed).
-//
-// Four spokes were missed by that manual patch entirely and run on master-only
-// fallbacks today, including a real external user's hive. This sweep repairs
-// them and, more importantly, means the next drift is repaired automatically
-// instead of by hand.
-//
-// SCOPE / SAFETY. This lane is ADDITIVE ONLY. It never removes HIVE_HUB_SECRET.
-// Stripping the master from spoke Deployments is a separate, fleet-visible
-// cutover with its own hard preconditions (every spoke must be on an image that
-// reads the dedicated vars, and the readiness counts below must be zero across
-// a full sweep); doing it here would couple a silent repair to a breaking
-// change.
-//
-// This mirrors the NET_ADMIN reconcile (netadmin_reconcile.go) deliberately:
-// same cluster access path, same unreachable-cluster suppression, same
-// idempotent-check-then-patch shape. Divergence between two sweeps that both
-// mutate the hive Deployment would be its own maintenance hazard.
-
 const (
 	// envSessionPublicKey is the spoke-side env var carrying the Ed25519 PUBLIC
 	// key for hub session cookies (audit N2). Unlike the others there is no Go
@@ -171,6 +132,10 @@ func desiredPerHiveEnv(hiveID string) map[string]string {
 		// Without it in this list a rotation would also never converge the
 		// invite key, leaving it derived from a generation the hub has retired.
 		EnvInviteKey: provisionInviteKey(hiveID),
+		// The customers hub import match key. Hub-hosted spokes never hold the
+		// master, so this is how they obtain it; reconciled so a rotation
+		// converges it to the current generation.
+		EnvCustomerMatchKey: provisionCustomerMatchKey(hiveID),
 		// HIVE_SESSION_KEY is deliberately ABSENT (audit #3234 N2 follow-up).
 		// RESIDUAL-2 made it per-hive as defence-in-depth, but every lane that
 		// ever verified against it — F1 (Go legacy cookie lane), N3 (terminal
@@ -227,6 +192,7 @@ func perHiveEnvNames() []string {
 		EnvHeartbeatKey,
 		EnvTerminalKey,
 		EnvInviteKey,
+		EnvCustomerMatchKey,
 		EnvSSOPublicKey,
 		envSessionPublicKey,
 	}
@@ -596,7 +562,7 @@ type PerHiveEnvStatus struct {
 	ConsideredHives int `json:"considered_hives"`
 	SkippedByStatus int `json:"skipped_by_status"`
 	// UnreachableHives is how many hives the LAST sweep admitted by status but
-	// then could not read at all, because their cluster is pull-only, has no
+	// then could not read at all, because their cluster is push-reported, has no
 	// registry entry, or is inside the unreachable-cluster breaker's window.
 	//
 	// WHY THIS COUNTER EXISTS. Every counter above is sourced from successful
@@ -604,7 +570,7 @@ type PerHiveEnvStatus struct {
 	// recording anything. A hive on an unreachable cluster therefore left NO
 	// trace on this surface: it was absent from ObservedHives, absent from
 	// MissingPerHiveEnv, and absent from every generation bucket. With 44 of 66
-	// hosted spokes on pull-only clusters, the surface reported the 22
+	// hosted spokes on push-reported clusters, the surface reported the 22
 	// reachable ones as a fully converged fleet while two thirds of it was
 	// never examined. "The hub cannot see this spoke" and "this spoke is fine"
 	// rendered identically, which is the condition under which an operator
@@ -706,6 +672,10 @@ func (s *HubServer) PerHiveEnvSnapshot() PerHiveEnvStatus {
 	if s == nil {
 		return out
 	}
+	// Snapshot the generation set BEFORE taking perHiveEnvMu: rotation holds
+	// keyGenerationsMu while it reads perHiveEnvMu (fleetObservation), so
+	// taking them in the other order here could deadlock.
+	gs := s.currentGenerations()
 	s.perHiveEnvMu.RLock()
 	defer s.perHiveEnvMu.RUnlock()
 	out.ConsideredHives = s.perHiveEnvConsidered
@@ -717,7 +687,6 @@ func (s *HubServer) PerHiveEnvSnapshot() PerHiveEnvStatus {
 	// sweep that admitted nobody has observed nothing, and "nothing observed"
 	// is not "everything observed".
 	out.FleetFullyObserved = out.ConsideredHives > 0 && out.UnreachableHives == 0
-	gs := s.keyGenerations
 	now := time.Now()
 	current, hasCurrent := gs.currentGeneration()
 	if hasCurrent {
@@ -922,7 +891,7 @@ func (s *HubServer) reconcilePerHiveEnv() {
 		}
 		// Attribute this hive to a generation from the SAME read that produced
 		// the drift list, so the two can never describe different moments.
-		gen, _ := perHiveEnvGeneration(s.keyGenerations.acceptableGenerations(time.Now()), liveEnv, h.ID)
+		gen, _ := perHiveEnvGeneration(s.currentGenerations().acceptableGenerations(time.Now()), liveEnv, h.ID)
 		// Record the observation from THIS read regardless of whether we go on
 		// to patch — the readiness surface must reflect the whole fleet even
 		// while remediation is rate-limited.
