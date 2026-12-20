@@ -1,0 +1,1 @@
+- The hive-serialized merge lane no longer merges while any check on the head is missing, queued, running or failed; a `needs-e2e` / `e2e-proof-required` PR waits until escape-hatch's `e2e-proof-gate` check reports, and leaves the lane when that check fails so the next PR can proceed (#404).
