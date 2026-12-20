@@ -20,7 +20,7 @@ func TestCIAwarenessPolicyFuncReadsConfig(t *testing.T) {
 	if !p.Enabled || !p.BlockOnFailedRuns || p.LookbackRuns != 50 || p.Percentile != 90 || p.Margin != 10*time.Minute || p.MaxSoak != 6*time.Hour {
 		t.Fatalf("default policy = %+v", p)
 	}
-	if !slices.Equal(p.HoldLabels, []string{"needs-e2e"}) || !slices.Contains(p.HoldTitleMarkers, "do not merge") {
+	if !slices.Equal(p.HoldLabels, []string{"needs-e2e", "e2e-proof-required"}) || !slices.Contains(p.HoldTitleMarkers, "do not merge") {
 		t.Fatalf("default holds = %v / %v", p.HoldLabels, p.HoldTitleMarkers)
 	}
 	off, margin := false, 0
