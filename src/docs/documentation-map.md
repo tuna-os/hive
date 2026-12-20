@@ -248,6 +248,7 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [House style](house-style.md) — the short how-to-change section that opens every kick; repo `HIVE_STYLE.md` > `project.style` > built-in, size-capped and ioscan-checked.
 - [AGENTS.md repo instructions](agents-md.md) — add repository instructions and skills to kicks; requires a configured local checkout.
 - [Agent peer-awareness logging (pluk)](agent-logging.md) — pluk log format, `hive-panes`, availability, and retention.
+- [Agent harness footprint](agent-harness-footprint.md) — research record for #379: measured and vendor-claimed memory/CPU of pi, codex, crush and other harnesses, the tuning-first recommendation, and the `hack/harness-footprint/measure.py` script for measuring active sessions.
 - [Experiment Lab (Nous)](experiment-lab.md) — experiment lifecycle, dashboard/API configuration, fast-fail bounds, and the gate-decision flow. No `nous:` block in `hive.yaml`.
 - [hive-status](hive-status.md) - the supported way for the supervisor agent to read agent health, instead of reading `/data/hive-state.json`.
 - [Jev smart classifier](jev-smart-classifier.md) - **Optional:** TypeSafe AI's Jev as an advisory measurement backend for lane, tier and triage decisions.
