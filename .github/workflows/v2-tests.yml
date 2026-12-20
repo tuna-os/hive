@@ -12,8 +12,8 @@ on:
   schedule:
     # Every 6 hours, at :23 — offset from refs-sweep (:00), ci-benchmark (:17),
     # cache-prune/v7-sync (:37) and quality-report (:53). This schedule is the
-    # post-merge safety net for the default branch (there is no push trigger;
-    # pull_request is the real gate) and keeps create-issue-on-failure armed.
+    # safety net for the default branch (push and pull_request are the
+    # per-commit gates) and keeps create-issue-on-failure armed.
     # It was hourly (and every 15 minutes until #4650), almost always on an
     # unchanged, already-gated SHA; the required-context-scope job now also
     # skips a scheduled run when this workflow already succeeded on the SHA
@@ -83,9 +83,12 @@ env:
 # savings. In-progress scheduled and workflow_dispatch runs are never
 # cancelled (cancel-in-progress is false for them): the scheduled run feeds
 # create-issue-on-failure (the merge-race/flake auto-filer). The non-PR group
-# is per workflow and ref (#400) so same-ref runs queue instead of piling up.
+# is per workflow and ref (#400) for schedule and workflow_dispatch only, so those queue
+# instead of piling up. Push, merge_group and workflow_call runs keep a unique
+# run_id key: GitHub keeps one pending run per group, and a shared key would
+# drop the middle push's v2-tests verdict that stable promotion needs.
 concurrency:
-  group: ${{ inputs.integration_candidate && 'integration-tests' || github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  group: ${{ inputs.integration_candidate && 'integration-tests' || github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref || github.run_id }}
   cancel-in-progress: ${{ !inputs.integration_candidate && github.event_name == 'pull_request' }}
 
 # ── Sharding layout (#4118) ──────────────────────────────────────────────────
@@ -197,12 +200,13 @@ jobs:
             exit 1
           fi
           if [ "${{ github.event_name }}" = schedule ]; then
-            # Scheduled runs only: skip when this workflow already succeeded on
+            # Scheduled runs only: skip when a push run of this workflow (one
+            # that ran the suite, unlike a docs-only PR run) already succeeded on
             # this SHA. A SHA with no green run still runs in full; an API
             # failure also runs in full.
             api_root="${GITHUB_API_URL:-https://api.github.com}"
             ok=$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json" \
-              "${api_root}/repos/${GITHUB_REPOSITORY}/actions/workflows/v2-tests.yml/runs?head_sha=${SHA}&status=success&per_page=1" \
+              "${api_root}/repos/${GITHUB_REPOSITORY}/actions/workflows/v2-tests.yml/runs?head_sha=${SHA}&status=success&event=push&per_page=1" \
               | python3 -c 'import json,sys; print(json.load(sys.stdin).get("total_count",0))' 2>/dev/null || echo 0)
             if [ "${ok:-0}" -gt 0 ]; then
               echo "run-tests=false" >> "$GITHUB_OUTPUT"

@@ -133,11 +133,15 @@ func TestIntegrationProducerWorkflowIsolationAndLegacySeams(t *testing.T) {
 			if len(workflow.Permissions) != 1 || workflow.Permissions["contents"] != "read" {
 				t.Fatal("technical workflow inherited additional authority")
 			}
-			// v2-tests.yml keys non-PR runs on github.ref (#400); the others
-			// still key them on github.run_id.
+			// v2-tests.yml keys schedule/dispatch runs on github.ref (#400) but
+			// keeps push runs on github.run_id so none is dropped as pending.
 			nonPRKey := "github.run_id"
 			if file.name == "v2-tests.yml" {
 				nonPRKey = "github.ref"
+				if !strings.Contains(workflow.Concurrency.Group, "github.event_name == 'schedule'") ||
+					!strings.Contains(workflow.Concurrency.Group, "github.run_id") {
+					t.Fatal("v2-tests push runs must keep a unique run_id concurrency key")
+				}
 			}
 			if !strings.Contains(workflow.Concurrency.Group, "'"+file.concurrency+"' || github.workflow") ||
 				!strings.Contains(workflow.Concurrency.Group, nonPRKey) ||

@@ -1088,12 +1088,13 @@ jobs:
           exit 1
         fi
         if [ "${{ github.event_name }}" = schedule ]; then
-          # Scheduled runs only: skip when this workflow already succeeded on
+          # Scheduled runs only: skip when a push run of this workflow (one
+          # that ran the suite, unlike a docs-only PR run) already succeeded on
           # this SHA. A SHA with no green run still runs in full; an API
           # failure also runs in full.
           api_root="${GITHUB_API_URL:-https://api.github.com}"
           ok=$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json" \
-            "${api_root}/repos/${GITHUB_REPOSITORY}/actions/workflows/v2-tests.yml/runs?head_sha=${SHA}&status=success&per_page=1" \
+            "${api_root}/repos/${GITHUB_REPOSITORY}/actions/workflows/v2-tests.yml/runs?head_sha=${SHA}&status=success&event=push&per_page=1" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin).get("total_count",0))' 2>/dev/null || echo 0)
           if [ "${ok:-0}" -gt 0 ]; then
             echo "run-tests=false" >> "$GITHUB_OUTPUT"
