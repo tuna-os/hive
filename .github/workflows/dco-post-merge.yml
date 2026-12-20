@@ -488,6 +488,16 @@ jobs:
           ref: ${{ matrix.branch }}
           fetch-depth: 0
 
+      # Older branches (v4) do not carry the checker, so take it from this
+      # workflow's own ref and run it against the matrix branch's history.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', matrix.branch)
+        with:
+          ref: ${{ github.sha }}
+          path: .dco-tools
+          sparse-checkout: src/scripts
+          persist-credentials: false
+
       - name: Check recent DCO trailers
         id: dco
         if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', matrix.branch)
@@ -495,7 +505,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set +e
-          src/scripts/check-dco-trailers.sh "${DCO_COMMIT_LIMIT}" HEAD > dco-report.txt 2>&1
+          .dco-tools/src/scripts/check-dco-trailers.sh "${DCO_COMMIT_LIMIT}" HEAD > dco-report.txt 2>&1
           rc=$?
           cat dco-report.txt
           measured_sha=$(git rev-parse HEAD)

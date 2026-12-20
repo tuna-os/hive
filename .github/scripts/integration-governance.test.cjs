@@ -165,3 +165,11 @@ test('real pinned helpers enforce each original member and reject missing signof
     assert.throws(() => check('dco', forgedSource, [pr]), /closure unavailable/);
   } finally { fs.rmSync(workspace, {recursive: true, force: true, maxRetries: 10, retryDelay: 100}); }
 });
+
+test('post-merge DCO monitor runs the checker from the workflow ref, not the measured branch (#407)', () => {
+  const wf = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'dco-post-merge.yml'), 'utf8');
+  const job = wf.slice(wf.indexOf('  dco-post-merge:'));
+  assert.match(job, /ref: \$\{\{ github\.sha \}\}\s+path: \.dco-tools/);
+  assert.match(job, /\.dco-tools\/src\/scripts\/check-dco-trailers\.sh "\$\{DCO_COMMIT_LIMIT\}"/);
+  assert.doesNotMatch(job, /^\s+src\/scripts\/check-dco-trailers\.sh/m);
+});
