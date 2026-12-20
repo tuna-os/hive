@@ -34,7 +34,7 @@ func TestE2EProofGateLabelledPR(t *testing.T) {
 			h.f.setRun("h1", E2EProofGateCheck, "completed", "failure")
 			d := h.advance(1)
 			expectOutcome(t, d, OutcomeLeft, E2EProofGateCheck)
-			if !strings.Contains(d.Reason, "needs-e2e") {
+			if !strings.Contains(d.Reason, label) {
 				t.Fatalf("reason %q must name the label", d.Reason)
 			}
 			if len(h.f.merges) != 0 {
@@ -77,5 +77,22 @@ func TestNonRequiredCheckBlocksMerge(t *testing.T) {
 	expectOutcome(t, h.advance(1), OutcomeLeft, "lint")
 	if len(h.f.merges) != 0 {
 		t.Fatalf("merged %v over a failed check", h.f.merges)
+	}
+}
+
+func TestE2EProofLabel(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		labels []string
+		want   string
+	}{
+		{"nil", nil, ""},
+		{"unrelated", []string{"bug", "docs"}, ""},
+		{"case and space", []string{"bug", " Needs-E2E "}, " Needs-E2E "},
+		{"proof required", []string{"e2e-proof-required"}, "e2e-proof-required"},
+	} {
+		if got := e2eProofLabel(c.labels); got != c.want {
+			t.Errorf("%s: e2eProofLabel(%q) = %q, want %q", c.name, c.labels, got, c.want)
+		}
 	}
 }

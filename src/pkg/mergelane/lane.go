@@ -664,7 +664,7 @@ func (l *Lane) checks(ctx context.Context, repo, branch, head string, labels []s
 	}
 	// A PR that needs E2E proof waits for the proof gate even where branch
 	// rules do not list it (tuna-os/hive#404).
-	if needsE2EProof(labels) {
+	if e2eProofLabel(labels) != "" {
 		required[E2EProofGateCheck] = true
 	}
 	// Every other check reported on the head must also be done and green:
@@ -691,8 +691,8 @@ func (l *Lane) checks(ctx context.Context, repo, branch, head string, labels []s
 		switch ghub.ClassifyRequiredCheck(run.Status, run.Conclusion) {
 		case ghub.CheckFailed:
 			reason := fmt.Sprintf("required check %q finished as %s on head %s", name, run.Conclusion, short(head))
-			if name == E2EProofGateCheck && needsE2EProof(labels) {
-				reason = fmt.Sprintf("%s: the PR is labelled needs-e2e or e2e-proof-required and its proof gate failed, so it leaves the lane", reason)
+			if label := e2eProofLabel(labels); name == E2EProofGateCheck && label != "" {
+				reason = fmt.Sprintf("%s: the PR is labelled %s and its proof gate failed, so it leaves the lane", reason, label)
 			}
 			return checkVerdict{outcome: ghub.CheckFailed, reason: reason}
 		case ghub.CheckWait:
@@ -716,15 +716,16 @@ func (l *Lane) checks(ctx context.Context, repo, branch, head string, labels []s
 // proof run has passed.
 const E2EProofGateCheck = "e2e-proof-gate"
 
-// needsE2EProof reports a PR labelled as needing E2E proof.
-func needsE2EProof(labels []string) bool {
+// e2eProofLabel returns the label, as it appears on the PR, that marks it as
+// needing E2E proof, or "" when it carries none.
+func e2eProofLabel(labels []string) string {
 	for _, l := range labels {
 		switch strings.ToLower(strings.TrimSpace(l)) {
 		case "needs-e2e", "e2e-proof-required":
-			return true
+			return l
 		}
 	}
-	return false
+	return ""
 }
 
 func short(sha string) string {
