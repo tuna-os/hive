@@ -1,0 +1,1 @@
+- The serialized merge lane no longer merges while any check on the head is queued, running or failed, and holds `needs-e2e` / `e2e-proof-required` PRs until escape-hatch's `e2e-proof-gate` check passes (#404).

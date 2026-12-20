@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -644,7 +645,7 @@ type checkVerdict struct {
 
 // checks re-reads the required set and its results on head. An unknown or
 // empty set never passes (Decision #5); missing, queued or running waits.
-func (l *Lane) checks(ctx context.Context, repo, branch, head string) checkVerdict {
+func (l *Lane) checks(ctx context.Context, repo, branch, head string, labels []string) checkVerdict {
 	rules := l.opts.GitHub.RequiredChecks(ctx, repo, branch)
 	if !rules.Known || len(rules.Required) == 0 {
 		reason := rules.Reason
@@ -657,11 +658,30 @@ func (l *Lane) checks(ctx context.Context, repo, branch, head string) checkVerdi
 	if err != nil {
 		return checkVerdict{outcome: ghub.CheckWait, reason: "reading check results failed: " + err.Error()}
 	}
+	required := map[string]bool{}
+	for name := range rules.Required {
+		required[name] = true
+	}
+	// A PR that needs E2E proof waits for the proof gate even where branch
+	// rules do not list it (tuna-os/hive#404).
+	if needsE2EProof(labels) {
+		required[E2EProofGateCheck] = true
+	}
+	// Every other check reported on the head must also be done and green:
+	// nothing merges over a queued, running or failed check.
+	for name := range runs {
+		required[name] = true
+	}
+	names := make([]string, 0, len(required))
+	for name := range required {
+		names = append(names, name)
+	}
+	sort.Strings(names)
 	var waiting []string
 	// missing: some required check has no run, or finished without a
 	// verdict, so the head is not simply waiting on CI.
 	missing := false
-	for _, name := range rules.SortedRequired() {
+	for _, name := range names {
 		run, ok := runs[name]
 		if !ok {
 			missing = true
@@ -670,6 +690,12 @@ func (l *Lane) checks(ctx context.Context, repo, branch, head string) checkVerdi
 		}
 		switch ghub.ClassifyRequiredCheck(run.Status, run.Conclusion) {
 		case ghub.CheckFailed:
+			if name == E2EProofGateCheck && needsE2EProof(labels) {
+				// The PR is skipped, not dropped, until the proof lands.
+				missing = true
+				waiting = append(waiting, fmt.Sprintf("%s (%s)", name, run.Conclusion))
+				continue
+			}
 			return checkVerdict{outcome: ghub.CheckFailed, reason: fmt.Sprintf("required check %q finished as %s on head %s", name, run.Conclusion, short(head))}
 		case ghub.CheckWait:
 			if strings.EqualFold(run.Status, "completed") {
@@ -686,6 +712,21 @@ func (l *Lane) checks(ctx context.Context, repo, branch, head string) checkVerdi
 		}
 	}
 	return checkVerdict{outcome: ghub.CheckPassed}
+}
+
+// E2EProofGateCheck is the escape-hatch check that holds a PR until its E2E
+// proof run has passed.
+const E2EProofGateCheck = "e2e-proof-gate"
+
+// needsE2EProof reports a PR labelled as needing E2E proof.
+func needsE2EProof(labels []string) bool {
+	for _, l := range labels {
+		switch strings.ToLower(strings.TrimSpace(l)) {
+		case "needs-e2e", "e2e-proof-required":
+			return true
+		}
+	}
+	return false
 }
 
 func short(sha string) string {
@@ -756,7 +797,7 @@ func (r *round) run() (Decision, error) {
 		}
 		return r.update(p.Head, tip)
 	}
-	if v := r.l.checks(r.ctx, r.repo, r.branch, p.Head); v.outcome != ghub.CheckPassed {
+	if v := r.l.checks(r.ctx, r.repo, r.branch, p.Head, p.Labels); v.outcome != ghub.CheckPassed {
 		if v.outcome == ghub.CheckFailed {
 			return r.leave(p.Head, tip, v.reason)
 		}
@@ -809,7 +850,7 @@ func (r *round) finalCheck(head, tip string) (string, bool) {
 	if now != tip {
 		return fmt.Sprintf("target branch moved from %s to %s; the pull request is brought up to date again", short(tip), short(now)), false
 	}
-	if v := r.l.checks(r.ctx, r.repo, r.branch, head); v.outcome != ghub.CheckPassed {
+	if v := r.l.checks(r.ctx, r.repo, r.branch, head, q.Labels); v.outcome != ghub.CheckPassed {
 		return v.reason, v.outcome == ghub.CheckFailed
 	}
 	if reason, leave := mergeability(q); reason != "" {
