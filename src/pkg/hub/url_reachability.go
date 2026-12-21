@@ -9,26 +9,6 @@ import (
 	"time"
 )
 
-// URL reachability: the hub probes every spoke's dashboard URL over HTTPS
-// during the auth audit, and the spoke now reports its own self-probe verdict
-// over heartbeat. The two vantage points are intentionally distinct: a public
-// hub may not be allowed to resolve or route to a private-network hive, while
-// the hive's own cluster can still reach the dashboard URL its users need.
-//
-// This file records the reachability of the URL the hub LINKS USERS TO
-// (RegistryEntry.DashboardURL, which carries the vanity host once minted) and
-// turns a persistent failure into an alert.
-//
-// The rule is deliberately conservative in the same spirit as advisoryStale:
-// anything we are unsure about is NOT alarmed on. Specifically:
-//   - A brand-new hive is still converging (cert-manager issuing, ingress
-//     reloading), so it is exempt until urlUnreachableMinAge.
-//   - A single bad probe never alerts; it takes urlUnreachableMinFailures
-//     consecutive failures, so a rolling restart is invisible.
-//   - When an ENTIRE cluster fails at once that is an outage or a hub-side
-//     network partition, not N broken hives, so those are suppressed into one
-//     cluster-level condition rather than N alerts.
-
 const (
 	// urlUnreachableMinFailures is how many CONSECUTIVE failed probes a hive
 	// must accumulate before it is alerted on. The audit runs every
@@ -189,6 +169,24 @@ func (u *urlHealthState) criticalEvaluation(hiveID string, active bool) int {
 	}
 	u.criticalEvaluations[hiveID]++
 	return u.criticalEvaluations[hiveID]
+}
+
+// publicReachability returns, for every hive the hub has probed, whether its
+// public URL currently counts as reachable from the hub. A hive is unreachable
+// once it has failed urlUnreachableMinFailures consecutive probes, the same
+// threshold the unreachable alert uses, so a single blip never hides a hive.
+// Hives with no probe result are absent: unknown is never read as unreachable.
+// Nil-safe; takes only the leaf lock, so call it before acquiring s.mu.
+func (u *urlHealthState) publicReachability() map[string]bool {
+	if u == nil {
+		return nil
+	}
+	failures, statuses := u.snapshot()
+	out := make(map[string]bool, len(statuses))
+	for id := range statuses {
+		out[id] = failures[id] < urlUnreachableMinFailures
+	}
+	return out
 }
 
 // clusterOutage reports whether a cluster's failures should be rolled up into

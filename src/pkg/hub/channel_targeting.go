@@ -8,32 +8,9 @@ import (
 	"net/http"
 	"sync"
 	"time"
-)
 
-// Channel-aware upgrade targeting (#5994).
-//
-// A spoke's Deployment tracks ONE image tag, and that tag is the entire set of
-// builds the spoke can reach. Rolling the pod re-pulls the tag; nothing the hub
-// says can make a restart land on a digest the tag does not carry.
-//
-// Until the stable soak policy landed, "the newest merged SHA on the release
-// branch" and "the digest :stable carries" were the same image, so the hub's
-// habit of targeting branch HEAD happened to be reachable for every spoke. The
-// soak broke that identity on purpose: per-merge publishes now move :candidate
-// only, and :stable advances hourly, 24h behind. A hub that keeps targeting
-// branch HEAD is asking a :stable spoke to reach a digest its own tag is
-// deliberately withholding.
-//
-// Measured 2026-09-04: 41 spokes in UPGRADE FAILED, 90 of 97 tracking :stable.
-// The loop is exact — the hub instructs 526ef71, the spoke rolls, re-pulls
-// :stable (a different digest), reports the SHA it started on, and the hub
-// re-sends the identical instruction. The spoke's retry budget cannot rescue
-// it: a target the tag withholds is not a transient failure.
-//
-// So the target has to be resolved THROUGH the tag, not around it. For a
-// channel-tracking spoke the reachable target is whatever the channel tag
-// currently resolves to; for everything else it is the branch's image-verified
-// latest, exactly as before.
+	"github.com/hivecommons/hive/pkg/imageref"
+)
 
 // revisionLabel is the OCI label .github/workflows/docker.yml stamps onto every
 // published image with the git SHA it was built from. It is the only thing that
@@ -42,6 +19,7 @@ import (
 // while this label continues to name it exactly. src/scripts/promote-stable.sh
 // reads the same label for the same reason.
 const revisionLabel = "org.opencontainers.image.revision"
+const generationLabel = "io.kubestellar.hive.github-actions-run-number"
 
 // channelRevisionStaleGrace bounds how long a channel→SHA answer may be served
 // after a refresh has failed.
@@ -220,6 +198,86 @@ var ghcrTagRevision = func(repo, tag string, logger *slog.Logger) string {
 	return shortSHA(rev)
 }
 
+// ghcrTagGeneration returns the docker.yml run number stamped onto repo:tag, or
+// 0 when it cannot be determined, cached for channelDigestTTL. The
+// stable-promotion card uses this only as advisory display state; the workflow
+// re-checks the labels before moving tags.
+var ghcrTagGeneration = cachedGHCRTagGeneration
+
+// fetchGHCRTagGeneration is the uncached registry lookup behind
+// ghcrTagGeneration.
+var fetchGHCRTagGeneration = func(repo, tag string, logger *slog.Logger) int {
+	client := &http.Client{Timeout: channelResolveTimeout}
+	tokenResp, err := client.Get(ghcrBase + "/token?scope=repository:" + repo + ":pull")
+	if err != nil {
+		logger.Warn("channel generation: GHCR token request failed", "repo", repo, "error", err)
+		return 0
+	}
+	var tok struct {
+		Token string `json:"token"`
+	}
+	decodeErr := json.NewDecoder(io.LimitReader(tokenResp.Body, ghcrManifestMaxBytes)).Decode(&tok)
+	_ = tokenResp.Body.Close()
+	if decodeErr != nil {
+		logger.Warn("channel generation: GHCR token response was not decodable",
+			"repo", repo, "tag", tag, "status", tokenResp.StatusCode, "error", decodeErr)
+		return 0
+	}
+
+	m := ghcrManifestBody(client, tok.Token, repo, tag, logger)
+	if m == nil {
+		return 0
+	}
+	if len(m.Manifests) > 0 {
+		d := m.platformDigest()
+		if d == "" {
+			logger.Warn("channel generation: image index carries no linux/amd64 manifest",
+				"repo", repo, "tag", tag)
+			return 0
+		}
+		if m = ghcrManifestBody(client, tok.Token, repo, d, logger); m == nil {
+			return 0
+		}
+	}
+	if m.Config.Digest == "" {
+		logger.Warn("channel generation: manifest has no config descriptor", "repo", repo, "tag", tag)
+		return 0
+	}
+
+	blobURL := fmt.Sprintf("%s/v2/%s/blobs/%s", ghcrBase, repo, m.Config.Digest)
+	req, err := http.NewRequest("GET", blobURL, nil)
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("Authorization", "Bearer "+tok.Token)
+	resp, err := client.Do(req)
+	if err != nil {
+		logger.Warn("channel generation: GHCR config blob GET failed", "repo", repo, "tag", tag, "error", err)
+		return 0
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		logger.Warn("channel generation: GHCR config blob GET returned non-OK",
+			"repo", repo, "tag", tag, "status", resp.StatusCode)
+		return 0
+	}
+	var cfg struct {
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"config"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, ghcrConfigMaxBytes)).Decode(&cfg); err != nil {
+		logger.Warn("channel generation: GHCR config blob was not decodable",
+			"repo", repo, "tag", tag, "error", err)
+		return 0
+	}
+	var gen int
+	if _, err := fmt.Sscanf(cfg.Config.Labels[generationLabel], "%d", &gen); err != nil || gen < 0 {
+		return 0
+	}
+	return gen
+}
+
 // channelRevisionSHA returns the short SHA that release channel `channel`
 // currently resolves to, cached for channelDigestTTL.
 //
@@ -264,15 +322,36 @@ func channelRevisionSHA(channel string, logger *slog.Logger) string {
 // channel switch is still on the wire. Targeting on intent during that window
 // would aim at a channel the spoke is not on yet — the same unreachable-target
 // mistake, one step removed. tracked_channel remains the fallback for spokes
-// too old to report an image ref at all.
+// too old to report an image ref at all, plus channel followers temporarily
+// pinned to an immutable SHA image while the moving channel tag catches up.
 func spokeReleaseChannel(imageRef, trackedChannel string) string {
-	if tag := imageTagOf(sanitizeImageRef(imageRef)); isReleaseChannel(tag) {
-		return tag
-	}
-	if imageRef == "" && isReleaseChannel(trackedChannel) {
+	channel, _, tag := ResolveSpokeReleaseChannel(imageRef, trackedChannel)
+	if channel == "" && trackedChannel != "" && imageTagSHAPattern.MatchString(tag) && isReleaseChannel(trackedChannel) {
 		return trackedChannel
 	}
-	return ""
+	return channel
+}
+
+// ResolveSpokeReleaseChannel is the exported, read-only companion to
+// spokeReleaseChannel used by the spoke's own dashboard (#7092). It resolves the
+// release channel a spoke's Deployment actually follows AND reports HOW it
+// resolved, so the dashboard can be honest when it does not:
+//
+//   - channel  — the resolved release-channel name ("stable"/"candidate"/"edge"),
+//     "" when the spoke tracks a branch tag or a pin.
+//   - resolved — true only when channel names a real release channel. false is
+//     the signal the dashboard must render as "unknown / not a release channel"
+//     rather than inventing a default: an operator debugging a stuck upgrade
+//     needs the truth here more than a tidy value.
+//   - tag      — the image tag actually observed on the ref (before the channel
+//     test), so the dashboard can show "unknown (image tag: v4-ab12cd)" even
+//     when it is not a channel. "" when imageRef carries no tag at all.
+//
+// The resolution order matches spokeReleaseChannel exactly: the reported image
+// tag leads (it is what the kubelet pulls); trackedChannel is the fallback for
+// spokes too old to report an image ref.
+func ResolveSpokeReleaseChannel(imageRef, trackedChannel string) (channel string, resolved bool, tag string) {
+	return imageref.ResolveSpokeChannel(imageRef, trackedChannel)
 }
 
 // upgradeReachability answers "what is the newest build this spoke can actually
@@ -284,6 +363,11 @@ type upgradeReachability struct {
 	// or a pin. Carried for logging: "held because :stable has not moved" and
 	// "held because the branch has not moved" are different operator stories.
 	Channel string
+	// ChannelSHA is the commit the channel tag itself carries right now, ""
+	// for a branch tag or a pin. SHA may be newer (an edge build published
+	// before the tag moved); comparing the two tells whether the spoke can
+	// roll on its channel tag or must pin to SHA's tag (#17978).
+	ChannelSHA string
 	// Resolved is false ONLY when the spoke tracks a channel that would not
 	// resolve. The caller must instruct nothing in that case: it knows the
 	// spoke's reachable set is not what branch HEAD says, and does not know
@@ -303,5 +387,37 @@ func (s *HubServer) reachableUpgradeTarget(branch, imageRef, trackedChannel stri
 	if sha == "" {
 		return upgradeReachability{Channel: channel}
 	}
-	return upgradeReachability{SHA: sha, Channel: channel, Resolved: true}
+	target := channelPublishedImageTarget(branch, channel, sha, s.logger)
+	if target.VerificationUnavailable {
+		// Verification failed, but the RESOLVED target still stands: it is the
+		// monotonic floor, the newest build this channel has already resolved,
+		// which can be several commits AHEAD of the channel tag's current commit.
+		// Returning `sha` here threw that answer away and reintroduced exactly
+		// the drift this path is used for (6507313 -> 4cc2e77 on 2026-12-17), so
+		// only an empty target falls back to the channel's own commit.
+		reachSHA := target.SHA
+		if reachSHA == "" {
+			reachSHA = sha
+		}
+		return upgradeReachability{SHA: reachSHA, Channel: channel, ChannelSHA: sha, Resolved: true}
+	}
+	if target.SHA == "" {
+		return upgradeReachability{Channel: channel}
+	}
+	return upgradeReachability{SHA: target.SHA, Channel: channel, ChannelSHA: sha, Resolved: true}
+}
+
+// channelTagCarryingTarget returns the release channel to put in
+// HeartbeatResponse.UpgradeChannelTag when instructing target: the spoke's
+// channel when its tag already carries target or a newer build, "" when the
+// channel lags (or its order against target is not known yet), which keeps
+// the #10719 pin to the SHA tag (#17978).
+func channelTagCarryingTarget(reach upgradeReachability, target string, logger *slog.Logger) string {
+	if reach.Channel == "" || reach.ChannelSHA == "" || target == "" {
+		return ""
+	}
+	if !commitAtOrAheadOfTarget(reach.ChannelSHA, target, logger) {
+		return ""
+	}
+	return reach.Channel
 }

@@ -13,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/hivecommons/hive/internal/testutil"
 	"github.com/hivecommons/hive/pkg/tui/client"
 	"github.com/hivecommons/hive/pkg/tui/panes"
 )
@@ -35,6 +36,14 @@ const eventsFixture = `{"entries":[
 ]}`
 
 const emptyEventsFixture = `{"entries":[]}`
+
+// runsFixture is the /api/runs body served by poll tests. One human wait makes
+// the Runs pane visibly actionable while the second row proves ordinary active
+// runs are preserved too.
+const runsFixture = `[
+  {"key":"hivecommons/hive#8309","title":"[runs] TUI Runs pane","repo":"hivecommons/hive","stage":"plan_review","gen":4,"stage_started_at":"2026-09-22T18:30:00Z","waiting_on":"human","waiting_since":"2026-09-22T18:45:00Z","assignee":"planner","plan_epic_id":"epic-8309"},
+  {"key":"hivecommons/hive#8299","title":"[runs] projection API","repo":"hivecommons/hive","stage":"implement","gen":2,"stage_started_at":"2026-09-22T19:00:00Z","waiting_on":"agent","assignee":"builder"}
+]`
 
 // closedDashboard is an address nothing listens on, used by the tests that
 // must not reach a dashboard at all.
@@ -78,7 +87,10 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv(client.TtydCredentialEnv, ""); err != nil {
 		panic(err)
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	// Finish the agent-pane guard: probe the run and remove its private
+	// TMUX_TMPDIR (hivecommons/hive#24949).
+	os.Exit(testutil.FinishTmuxProbe(code))
 }
 
 // pinDashboard points the client at url for the duration of the test, and
@@ -542,12 +554,15 @@ type dashboardServer struct {
 	failHiveID          atomic.Bool
 	failTokens          atomic.Bool
 	failCost            atomic.Bool
+	failRuns            atomic.Bool
 	hiveID              atomic.Value // string body for /api/hive-id
 	tokens              atomic.Value // string body for /api/tokens
 	cost                atomic.Value // string body for /api/cost
 	audit               atomic.Value // string body for /api/audit
+	runs                atomic.Value // string body for /api/runs
 	auditStatus         atomic.Int64
 	auditRequests       atomic.Int64
+	runsRequests        atomic.Int64
 	eventStreamRequests atomic.Int64
 }
 
@@ -558,6 +573,7 @@ func newDashboardServer(t *testing.T) *dashboardServer {
 	s.tokens.Store(tokensFixture)
 	s.cost.Store(costFixture)
 	s.audit.Store(eventsFixture)
+	s.runs.Store(runsFixture)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fail := func() {
 			w.WriteHeader(http.StatusForbidden)
@@ -606,6 +622,14 @@ func newDashboardServer(t *testing.T) *dashboardServer {
 				w.WriteHeader(status)
 			}
 			body, _ := s.audit.Load().(string)
+			_, _ = w.Write([]byte(body))
+		case "/api/runs":
+			s.runsRequests.Add(1)
+			if s.failRuns.Load() {
+				fail()
+				return
+			}
+			body, _ := s.runs.Load().(string)
 			_, _ = w.Write([]byte(body))
 		case "/api/events":
 			s.eventStreamRequests.Add(1)
@@ -678,6 +702,40 @@ func TestPollPopulatesGovernorAndHeaderWithoutSSE(t *testing.T) {
 	want := fmt.Sprintf(headerFormat, "acme-prod", "SURGE", wsNotConnected)
 	if settled.headerText() != want {
 		t.Errorf("header = %q, want %q", settled.headerText(), want)
+	}
+}
+
+// TestActivityTickRedeliversTheGovernorFrame pins the countdown's clock. With a
+// healthy stream the governor is re-read only every sseReconcileInterval, so
+// the activity tick re-delivers the cached frame and the pane re-measures
+// `next eval` against the current time. Before the first status read there is
+// no frame, and the tick must not invent one.
+func TestActivityTickRedeliversTheGovernorFrame(t *testing.T) {
+	m := pollTestModel(t, closedDashboard)
+	governorView := func(m model) string { return m.panes[paneGovernorIndex].View(48, 12) }
+
+	before := governorView(m)
+	next, _ := m.Update(activityTickMsg{gen: m.activityGen})
+	if got := governorView(next.(model)); got != before {
+		t.Errorf("an activity tick before any status read changed the Governor pane:\n%s", got)
+	}
+
+	next, _ = m.Update(governorStatusMsg{status: client.GovernorStatus{GovernorState: client.GovernorState{
+		Active:     true,
+		Mode:       "busy",
+		NextKickAt: time.Now().Add(30 * time.Minute).UTC().Format(time.RFC3339),
+	}}})
+	m = next.(model)
+	if v := governorView(m); !strings.Contains(v, "next eval in 30m") {
+		t.Fatalf("the status read did not render the countdown:\n%s", v)
+	}
+
+	// Move the cached instant without delivering it, standing in for the wall
+	// clock passing it between reads: only a re-delivery can show the change.
+	m.governorStatus.NextKickAt = time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	next, _ = m.Update(activityTickMsg{gen: m.activityGen})
+	if v := governorView(next.(model)); !strings.Contains(v, "next eval delayed 10m") {
+		t.Errorf("the activity tick did not re-measure the countdown:\n%s", v)
 	}
 }
 
@@ -981,7 +1039,7 @@ func TestPollIssuesEveryRead(t *testing.T) {
 
 	msgs := drain(m.poll())
 
-	var agents, governor, interval, hiveID, tokens, cost, events bool
+	var agents, governor, interval, hiveID, tokens, cost, events, runs bool
 	for _, msg := range msgs {
 		switch msg.(type) {
 		case panes.AgentsMsg:
@@ -998,6 +1056,8 @@ func TestPollIssuesEveryRead(t *testing.T) {
 			cost = true
 		case panes.EventsMsg:
 			events = true
+		case panes.RunsMsg:
+			runs = true
 		}
 	}
 	if !agents {
@@ -1021,17 +1081,19 @@ func TestPollIssuesEveryRead(t *testing.T) {
 	if !events {
 		t.Error("poll did not fetch audit events; the Events pane would stay on its placeholder")
 	}
+	if !runs {
+		t.Error("poll did not fetch runs; the Runs pane would stay on its placeholder")
+	}
 	if got := server.auditRequests.Load(); got != 1 {
 		t.Errorf("poll made %d /api/audit requests, want exactly 1", got)
+	}
+	if got := server.runsRequests.Load(); got != 1 {
+		t.Errorf("poll made %d /api/runs requests, want exactly 1", got)
 	}
 	if got := server.eventStreamRequests.Load(); got != 0 {
 		t.Errorf("poll made %d /api/events requests for activity rows, want none", got)
 	}
 }
-
-// paneEventsIndex is the Events pane's slot in the model's pane array, fixed by
-// the frame layout in app.go.
-const paneEventsIndex = 3
 
 const eventsPlaceholder = "waiting for data"
 
@@ -1224,14 +1286,6 @@ func TestHeaderIsClippedNotWrappedAtTheMinimumWidth(t *testing.T) {
 }
 
 // --- T30: Tokens pane wiring (#5419) ---------------------------------------
-
-// paneTokensIndex is the Tokens pane's slot in the model's pane array, fixed by
-// newModel's construction order and by the design doc's §3 grid.
-//
-// It is a test-local constant rather than something the app exports: the app
-// broadcasts to every pane and never addresses one, so an index is a fact these
-// tests need and production code deliberately does not.
-const paneTokensIndex = 2
 
 // tokensPlaceholder is the pre-data text every pane shows (panes.placeholder,
 // which is unexported). Asserting on the literal is what makes "the pane is
@@ -1920,7 +1974,8 @@ func streamHealthyModel(t *testing.T, url string) model {
 func activityMsgCount(msgs []tea.Msg) int {
 	return countMsg[tokenUsageMsg](msgs) +
 		countMsg[costSummaryMsg](msgs) +
-		countMsg[panes.EventsMsg](msgs)
+		countMsg[panes.EventsMsg](msgs) +
+		countMsg[panes.RunsMsg](msgs)
 }
 
 // findEventsMsg returns the delivered audit snapshot, or nil if no EventsMsg
@@ -1980,8 +2035,8 @@ func TestEachTickFetchesOnlyItsOwnClass(t *testing.T) {
 
 		msgs := runActivityTick(m)
 
-		if got := activityMsgCount(msgs); got != 3 {
-			t.Errorf("an activity tick delivered %d of its 3 reads; a wired endpoint went missing", got)
+		if got := activityMsgCount(msgs); got != 4 {
+			t.Errorf("an activity tick delivered %d of its 4 reads; a wired endpoint went missing", got)
 		}
 		if got := reconcileMsgCount(msgs); got != 0 {
 			t.Errorf("an activity tick delivered %d reconciliation reads, want 0 — those belong to the stretching loop", got)
@@ -2015,8 +2070,8 @@ func TestPollStillIssuesBothClasses(t *testing.T) {
 	if got := reconcileMsgCount(msgs); got != 4 {
 		t.Errorf("poll() delivered %d reconciliation reads, want 4", got)
 	}
-	if got := activityMsgCount(msgs); got != 3 {
-		t.Errorf("poll() delivered %d activity reads, want 3", got)
+	if got := activityMsgCount(msgs); got != 4 {
+		t.Errorf("poll() delivered %d activity reads, want 4", got)
 	}
 	if hasTick(msgs) || hasActivityTick(msgs) {
 		t.Error("poll() armed a tick chain; it is the one-shot refresh, and arming from an action handler would fork a second loop per keypress")
@@ -2071,8 +2126,8 @@ func TestActivityLoopKeepsRefreshingWhileTheStreamIsHealthy(t *testing.T) {
 	m := streamHealthyModel(t, server.URL)
 
 	first := runActivityTick(m)
-	if activityMsgCount(first) != 3 {
-		t.Fatalf("the first activity tick under a healthy stream delivered %d of 3 reads", activityMsgCount(first))
+	if activityMsgCount(first) != 4 {
+		t.Fatalf("the first activity tick under a healthy stream delivered %d of 4 reads", activityMsgCount(first))
 	}
 
 	// The hive does something while the stream is up and says nothing about it.
@@ -2128,8 +2183,8 @@ func TestStreamDropDoesNotRetireTheActivityChain(t *testing.T) {
 		t.Fatal("the activity chain died with the stream; nothing would ever refresh Tokens or Events again")
 	}
 	msgs := drain(cmd)
-	if activityMsgCount(msgs) != 3 {
-		t.Errorf("the activity tick armed before the drop delivered %d of 3 reads afterwards", activityMsgCount(msgs))
+	if activityMsgCount(msgs) != 4 {
+		t.Errorf("the activity tick armed before the drop delivered %d of 4 reads afterwards", activityMsgCount(msgs))
 	}
 	if !hasActivityTick(msgs) {
 		t.Error("the surviving activity tick did not arm its successor")
@@ -2253,5 +2308,170 @@ func TestActivityTickRearmsWhenTheFetchFails(t *testing.T) {
 		}
 	case <-time.After(finalWait):
 		t.Fatal("an activity tick against an unreachable dashboard did not return")
+	}
+}
+
+// ── Header health: system alerts and version (hivecommons/hive#23381) ────────
+
+// healthDashboard serves /api/status and /api/version with switchable
+// failures, so one test can walk the header from a good read to an outage.
+type healthDashboard struct {
+	*httptest.Server
+	status      atomic.Value // string body for /api/status
+	version     atomic.Value // string body for /api/version
+	failStatus  atomic.Bool
+	failVersion atomic.Bool
+}
+
+func newHealthDashboard(t *testing.T) *healthDashboard {
+	t.Helper()
+	d := &healthDashboard{}
+	d.status.Store(`{"governor":{"active":true,"mode":"busy"}}`)
+	d.version.Store(`{"short":"abc1234","behind":false}`)
+	d.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/status":
+			if d.failStatus.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(d.status.Load().(string)))
+		case "/api/version":
+			if d.failVersion.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(d.version.Load().(string)))
+		case "/api/hive-id":
+			_, _ = w.Write([]byte(hiveIDFixture))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(d.Server.Close)
+	return d
+}
+
+// TestHeaderHealthIsUnknownBeforeAnyRead: a frame drawn before the first
+// poll must not claim there are no alerts.
+func TestHeaderHealthIsUnknownBeforeAnyRead(t *testing.T) {
+	pinDashboard(t, closedDashboard)
+	m := newModel()
+	line := m.headerLine(200)
+	for _, want := range []string{"alerts: unknown", "version: unknown"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("startup header %q does not contain %q", line, want)
+		}
+	}
+	if strings.Contains(line, "alerts: none") || strings.Contains(line, "upgrade") {
+		t.Errorf("startup header %q claims health it never read", line)
+	}
+}
+
+// TestHeaderUnavailableHealthIsNotAllClear walks the header through a good
+// read, then an outage of both health endpoints. The outage must turn both
+// fields back to unknown rather than leaving "none" on screen.
+func TestHeaderUnavailableHealthIsNotAllClear(t *testing.T) {
+	d := newHealthDashboard(t)
+	m := pollAndApply(t, pollTestModel(t, d.URL))
+
+	line := m.headerLine(200)
+	if !strings.Contains(line, "alerts: none") || !strings.Contains(line, "version: abc1234") {
+		t.Fatalf("healthy header = %q, want alerts: none and version: abc1234", line)
+	}
+	if !strings.HasPrefix(line, m.headerText()) {
+		t.Errorf("health fields displaced the core header: %q", line)
+	}
+
+	d.failStatus.Store(true)
+	d.failVersion.Store(true)
+	m = pollAndApply(t, m)
+
+	line = m.headerLine(200)
+	if strings.Contains(line, "alerts: none") {
+		t.Errorf("header %q still reports no alerts after /api/status became unavailable", line)
+	}
+	if !strings.Contains(line, "alerts: unknown") || !strings.Contains(line, "version: unknown") {
+		t.Errorf("header %q, want both health fields unknown during the outage", line)
+	}
+	// The governor mode keeps its last good value, as T29 specifies; only
+	// the health fields are invalidated.
+	if !strings.Contains(line, "governor: BUSY") {
+		t.Errorf("header %q lost the held governor mode", line)
+	}
+}
+
+func TestHeaderShowsCurrentSystemAlerts(t *testing.T) {
+	d := newHealthDashboard(t)
+	d.status.Store(`{"governor":{"active":true,"mode":"busy"},"systemAlerts":[
+	  {"id":"disk","severity":"warning","message":"disk 90% full"},
+	  {"id":"gh","severity":"error","message":"GitHub token expired"}]}`)
+	m := pollAndApply(t, pollTestModel(t, d.URL))
+
+	line := m.headerLine(200)
+	if !strings.Contains(line, "alerts: 2 (error)") {
+		t.Errorf("header %q, want the count and worst severity", line)
+	}
+	if !strings.Contains(line, "GitHub token expired") {
+		t.Errorf("header %q, want the most severe alert's message", line)
+	}
+
+	// Alerts clearing on the server clears them in the header.
+	d.status.Store(`{"governor":{"active":true,"mode":"busy"}}`)
+	m = pollAndApply(t, m)
+	if line := m.headerLine(200); !strings.Contains(line, "alerts: none") || strings.Contains(line, "GitHub") {
+		t.Errorf("header %q after alerts cleared", line)
+	}
+}
+
+// TestHeaderUpgradeShownOnlyWhenReported pins that "upgrade available" is the
+// server's verdict and never inferred.
+func TestHeaderUpgradeShownOnlyWhenReported(t *testing.T) {
+	d := newHealthDashboard(t)
+	d.version.Store(`{"release":"6.1.0","short":"abc1234","latestShort":"def5678"}`)
+	m := pollAndApply(t, pollTestModel(t, d.URL))
+	if line := m.headerLine(200); !strings.Contains(line, "version: v6.1.0") || strings.Contains(line, "upgrade") {
+		t.Errorf("header %q, want the running release and no upgrade claim", line)
+	}
+
+	d.version.Store(`{"release":"6.1.0","short":"abc1234","behind":true,"target":{"short":"def5678"}}`)
+	m = pollAndApply(t, m)
+	if line := m.headerLine(200); !strings.Contains(line, "version: v6.1.0 (upgrade available: def5678)") {
+		t.Errorf("header %q, want the reported upgrade", line)
+	}
+}
+
+// TestHeaderHealthFitsWithoutWrapping: at every supported width the header
+// is one line no wider than the terminal, and the core fields come first.
+func TestHeaderHealthFitsWithoutWrapping(t *testing.T) {
+	pinDashboard(t, closedDashboard)
+	m := newModel()
+	m.hiveID = "acme-prod"
+	m.governorStatus = client.GovernorStatus{GovernorState: client.GovernorState{Active: true, Mode: "surge"}}
+	m.alertsLoaded = true
+	m.systemAlerts = []client.SystemAlert{{ID: "x", Severity: "error", Message: strings.Repeat("very long alert message ", 10)}}
+	m.versionLoaded = true
+	m.version = client.VersionStatus{Running: "v6.1.0", UpgradeAvailable: true, UpgradeTarget: "def5678"}
+
+	for _, width := range []int{minWidth, 80, 100, comfortableWidth, 200} {
+		m.width, m.height = width, minHeight
+		line := m.headerLine(width)
+		if !strings.HasPrefix(line, m.headerText()) {
+			t.Errorf("width %d: header %q does not start with the core fields", width, line)
+		}
+		frame := m.View()
+		lines := strings.Split(frame, "\n")
+		if len(lines) != minHeight {
+			t.Errorf("width %d: frame is %d lines, want %d; the header wrapped", width, len(lines), minHeight)
+		}
+		if w := lipgloss.Width(lines[0]); w != width {
+			t.Errorf("width %d: header row is %d cells", width, w)
+		}
+		// At the 60-column minimum a routine hive id leaves no room for the
+		// alerts field; it is dropped whole rather than displacing `ws:`.
+		if width >= 80 && !strings.Contains(lines[0], "alerts: 1") {
+			t.Errorf("width %d: header row %q dropped the alert count", width, lines[0])
+		}
 	}
 }

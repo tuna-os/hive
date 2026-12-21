@@ -287,9 +287,9 @@ func TestGitHubConfig_AppInstallURL_BlankBaseGHEApi(t *testing.T) {
 	g := GitHubConfig{
 		APIURL:  "https://github.ibm.com/api/v3",
 		BaseURL: "",
-		AppSlug: "kubestellar-hive-ghe",
+		AppSlug: LegacyEnterpriseGitHubAppSlug,
 	}
-	want := "https://github.ibm.com/github-apps/kubestellar-hive-ghe/installations/new"
+	want := "https://github.ibm.com/github-apps/hivecommons-hive-ghe/installations/new"
 	if got := g.AppInstallURL(); got != want {
 		t.Errorf("AppInstallURL() = %q, want %q", got, want)
 	}
@@ -304,7 +304,7 @@ func TestGitHubConfig_AppInstallURL_BlankBaseGHEApi(t *testing.T) {
 // TestGitHubConfig_AppInstallURL_PostResetDerivesFromForge is the vllmd-13
 // shape after an operator "Reset Forge App": raw base_url AND app_slug both
 // blank, with only the GHE api_url naming the forge. The RESOLVED identity
-// (base https://github.ibm.com, slug kubestellar-hive-ghe — exactly what the
+// (base https://github.ibm.com, slug hivecommons-hive-ghe — exactly what the
 // Forge App tab displays) must still build the install link; returning ""
 // here is what suppressed the install banner while auth was not-installed.
 func TestGitHubConfig_AppInstallURL_PostResetDerivesFromForge(t *testing.T) {
@@ -324,6 +324,10 @@ func TestGitHubConfig_ResolvedAppSlug(t *testing.T) {
 	if got := g.ResolvedAppSlug(); got != "custom-slug" {
 		t.Errorf("got %q, want custom-slug", got)
 	}
+	g.AppSlug = LegacyGitHubAppSlug
+	if got := g.ResolvedAppSlug(); got != DefaultGitHubAppSlug {
+		t.Errorf("legacy public slug resolved as %q, want %q", got, DefaultGitHubAppSlug)
+	}
 }
 
 func TestGitHubConfig_AppInstallURL(t *testing.T) {
@@ -342,6 +346,34 @@ func TestGitHubConfig_AppInstallURL(t *testing.T) {
 			t.Errorf("got %q, want %q", got, want)
 		}
 	})
+}
+
+func TestGitHubLegacyPublicSlugAcceptedForKnownApp(t *testing.T) {
+	gh := GitHubConfig{AppID: PublicGitHubAppID, AppSlug: LegacyGitHubAppSlug}
+	if issues := IdentitySetIssues(gh); len(issues) != 0 {
+		t.Fatalf("IdentitySetIssues(%+v) = %v, want none", gh, issues)
+	}
+	if issues := gh.ForgeIdentityMismatches(); len(issues) != 0 {
+		t.Fatalf("ForgeIdentityMismatches(%+v) = %v, want none", gh, issues)
+	}
+}
+
+func TestGitHubLegacyEnterpriseSlugAcceptedForKnownApp(t *testing.T) {
+	gh := GitHubConfig{
+		AppID:   EnterpriseGitHubAppID,
+		AppSlug: LegacyEnterpriseGitHubAppSlug,
+		APIURL:  EnterpriseGitHubAPIURL,
+		BaseURL: EnterpriseGitHubBaseURL,
+	}
+	if got := gh.NormalizedAppSlug(); got != EnterpriseGitHubAppSlug {
+		t.Fatalf("NormalizedAppSlug() = %q, want %q", got, EnterpriseGitHubAppSlug)
+	}
+	if issues := IdentitySetIssues(gh); len(issues) != 0 {
+		t.Fatalf("IdentitySetIssues(%+v) = %v, want none", gh, issues)
+	}
+	if issues := gh.ForgeIdentityMismatches(); len(issues) != 0 {
+		t.Fatalf("ForgeIdentityMismatches(%+v) = %v, want none", gh, issues)
+	}
 }
 
 // TestGitHubConfig_AppInstallURL_Table locks the exact install URL for every
@@ -369,6 +401,11 @@ func TestGitHubConfig_AppInstallURL_Table(t *testing.T) {
 			name:    "public github.com with a custom slug",
 			appSlug: "acme-hive",
 			want:    "https://github.com/apps/acme-hive/installations/new",
+		},
+		{
+			name:    "public github.com legacy slug normalizes to renamed app",
+			appSlug: LegacyGitHubAppSlug,
+			want:    "https://github.com/apps/" + DefaultGitHubAppSlug + "/installations/new",
 		},
 		{
 			// A KNOWN forge derives its slug from the forge-identity table, so
@@ -405,6 +442,12 @@ func TestGitHubConfig_AppInstallURL_Table(t *testing.T) {
 			name:    "GHE slug that is only whitespace is treated as unset (falls back to the forge table)",
 			baseURL: "https://github.ibm.com",
 			appSlug: "   ",
+			want:    "https://github.ibm.com/github-apps/" + EnterpriseGitHubAppSlug + "/installations/new",
+		},
+		{
+			name:    "known GHE legacy slug normalizes to renamed app",
+			baseURL: "https://github.ibm.com",
+			appSlug: LegacyEnterpriseGitHubAppSlug,
 			want:    "https://github.ibm.com/github-apps/" + EnterpriseGitHubAppSlug + "/installations/new",
 		},
 		{
@@ -533,6 +576,8 @@ func TestValidateChannels(t *testing.T) {
 	}{
 		{"empty is valid", nil, false},
 		{"valid kick", []ChannelConfig{{Type: ChannelTypeKick}}, false},
+		{"valid mention with kick", []ChannelConfig{{Type: ChannelTypeKick}, {Type: ChannelTypeMention}}, false},
+		{"mention without kick fails", []ChannelConfig{{Type: ChannelTypeMention}}, true},
 		{"invalid type", []ChannelConfig{{Type: "carrier-pigeon"}}, true},
 		// The webhook/discord/schedule/bead trigger runtime (pkg/channels)
 		// was removed in #5591; declaring those types must fail fast instead
@@ -620,8 +665,10 @@ func TestValidate_ChannelsToolsConnectionsPropagate(t *testing.T) {
 		return &Config{
 			Project: ProjectConfig{Org: "acme"},
 			GitHub:  GitHubConfig{Token: "x"},
-			Agents: map[string]AgentConfig{
-				"scanner": {Backend: "claude"},
+			AgentRuntimeConfig: AgentRuntimeConfig{
+				Agents: map[string]AgentConfig{
+					"scanner": {Backend: "claude"},
+				},
 			},
 		}
 	}
@@ -650,6 +697,7 @@ func TestValidate_ChannelsToolsConnectionsPropagate(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestSaveLocked_CreateFallbackWhenOpenFails(t *testing.T) {
+	breakPVCLayers(t) // with working PVC layers Save() would return nil
 	dir := t.TempDir()
 	// SourcePath points at a path that is itself a directory, so
 	// os.OpenFile(O_WRONLY|O_TRUNC) fails and saveLocked falls back to
@@ -664,7 +712,9 @@ func TestSaveLocked_CreateFallbackWhenOpenFails(t *testing.T) {
 	cfg := &Config{
 		SourcePath: asDir,
 		Project:    ProjectConfig{Org: "acme"},
-		Agents:     map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		},
 	}
 	if err := cfg.Save(); err == nil {
 		t.Fatal("expected error writing config over a directory path")
@@ -674,6 +724,7 @@ func TestSaveLocked_CreateFallbackWhenOpenFails(t *testing.T) {
 // TestSaveLocked_FileDoesNotExistYet exercises the "file may not exist yet"
 // fallback-to-create branch on the happy path (no file present at all).
 func TestSaveLocked_FileDoesNotExistYet(t *testing.T) {
+	breakPVCLayers(t) // with working PVC layers Save() would return nil
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nested", "hive.yaml")
 	// Note: parent dir "nested" does not exist either, but os.WriteFile
@@ -684,7 +735,9 @@ func TestSaveLocked_FileDoesNotExistYet(t *testing.T) {
 	cfg := &Config{
 		SourcePath: path,
 		Project:    ProjectConfig{Org: "acme"},
-		Agents:     map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		},
 	}
 	if err := cfg.Save(); err == nil {
 		t.Fatal("expected error writing config to a path whose parent dir does not exist")
@@ -707,8 +760,10 @@ func TestDashboardOverlayBytes_ScrubsAuthToken(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv(tt.envVar, "super-secret-token")
 			c := &Config{
-				Project:   ProjectConfig{Org: "acme"},
-				Agents:    map[string]AgentConfig{"scanner": {Role: "scanner"}},
+				Project: ProjectConfig{Org: "acme"},
+				AgentRuntimeConfig: AgentRuntimeConfig{
+					Agents: map[string]AgentConfig{"scanner": {Role: "scanner"}},
+				},
 				Dashboard: DashboardConfig{AuthToken: "super-secret-token"},
 			}
 			data, err := c.dashboardOverlayBytes()
@@ -726,19 +781,26 @@ func TestDashboardOverlayBytes_ScrubsAuthToken(t *testing.T) {
 	}
 }
 
-func TestDashboardOverlayBytes_NoScrubWhenTokenDiffers(t *testing.T) {
+// When the deployment Secret supplies the token (DASHBOARD_AUTH_TOKEN or the
+// mounted token file) it is the single source of truth, so the overlay must
+// drop a token that DIFFERS from it too — keeping it would re-persist a stale
+// static value that load() ignores anyway, and invites the hub<->spoke proof
+// drift this contract exists to prevent.
+func TestDashboardOverlayBytes_DropsTokenThatDiffersFromSecret(t *testing.T) {
 	t.Setenv("DASHBOARD_AUTH_TOKEN", "env-token")
 	c := &Config{
-		Project:   ProjectConfig{Org: "acme"},
-		Agents:    map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		Project: ProjectConfig{Org: "acme"},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		},
 		Dashboard: DashboardConfig{AuthToken: "different-token-not-from-env"},
 	}
 	data, err := c.dashboardOverlayBytes()
 	if err != nil {
 		t.Fatalf("dashboardOverlayBytes: %v", err)
 	}
-	if !containsString(string(data), "different-token-not-from-env") {
-		t.Error("overlay should keep a token that does not match the env var value")
+	if containsString(string(data), "different-token-not-from-env") {
+		t.Error("overlay persisted a static token while the Secret is authoritative")
 	}
 }
 
@@ -947,33 +1009,31 @@ func TestWatcher_ScheduleReloadNoopAfterStopped(t *testing.T) {
 	}
 }
 
-// TestWatcher_ReloadSkipsWhenSkipNextSet verifies SkipNext causes exactly one
-// reload to be swallowed without invoking onChange.
-func TestWatcher_ReloadSkipsWhenSkipNextSet(t *testing.T) {
+// TestWatcher_ReloadSkipsOwnWrite verifies a reload is skipped when the file
+// holds exactly what this process last wrote, and runs otherwise, even right
+// after SkipNext (hivecommons/hive#19561).
+func TestWatcher_ReloadSkipsOwnWrite(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hive.yaml")
-	if err := os.WriteFile(path, []byte(minimalValidYAML("o", "ghp_tok")), 0o600); err != nil {
+	content := []byte(minimalValidYAML("o", "ghp_tok"))
+	if err := os.WriteFile(path, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	var called bool
+	var called int
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
-	w := NewWatcher(path, func(cfg *Config) { called = true }, logger)
+	w := NewWatcher(path, func(cfg *Config) { called++ }, logger)
 
 	w.SkipNext()
 	w.reload() // direct call, bypasses fsnotify plumbing entirely
-
-	if called {
-		t.Error("onChange should not be invoked when SkipNext was set")
+	if called != 1 {
+		t.Fatalf("onChange calls = %d, want 1: a file this process never wrote must reload", called)
 	}
 
-	// skipNext should now be cleared, so the fields are back to the initial
-	// zero-ish state ready for a real reload.
-	w.mu.Lock()
-	skip := w.skipNext
-	w.mu.Unlock()
-	if skip {
-		t.Error("expected skipNext to be cleared after one skipped reload")
+	recordProcessWrite(path, sumBytes(content))
+	w.reload()
+	if called != 1 {
+		t.Fatalf("onChange calls = %d, want 1: the process's own write must not reload", called)
 	}
 }
 
@@ -989,10 +1049,12 @@ func TestResolveReviewer_KeyFromTrajectoryFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := &GovernorConfig{
-		Trajectory: TrajectoryConfig{
-			Endpoint:   "https://reviewer.example.com",
-			Model:      "reviewer-model",
-			APIKeyFile: keyPath,
+		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
+			Trajectory: TrajectoryConfig{
+				Endpoint:   "https://reviewer.example.com",
+				Model:      "reviewer-model",
+				APIKeyFile: keyPath,
+			},
 		},
 	}
 	_, apiKey, _ := g.ResolveReviewer()
@@ -1009,11 +1071,13 @@ func TestResolveReviewer_KeyFromTrajectoryEnvWhenFileEmpty(t *testing.T) {
 	}
 	t.Setenv("REVIEWER_TEST_ENV_KEY", "reviewer-env-key")
 	g := &GovernorConfig{
-		Trajectory: TrajectoryConfig{
-			Endpoint:   "https://reviewer.example.com",
-			Model:      "reviewer-model",
-			APIKeyFile: keyPath,
-			APIKeyEnv:  "REVIEWER_TEST_ENV_KEY",
+		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
+			Trajectory: TrajectoryConfig{
+				Endpoint:   "https://reviewer.example.com",
+				Model:      "reviewer-model",
+				APIKeyFile: keyPath,
+				APIKeyEnv:  "REVIEWER_TEST_ENV_KEY",
+			},
 		},
 	}
 	_, apiKey, _ := g.ResolveReviewer()
@@ -1024,15 +1088,125 @@ func TestResolveReviewer_KeyFromTrajectoryEnvWhenFileEmpty(t *testing.T) {
 
 func TestResolveReviewer_KeyFallsBackToLiteLLMWhenTrajectoryUnset(t *testing.T) {
 	g := &GovernorConfig{
-		LiteLLM: LiteLLMConfig{
-			Endpoint:  "https://litellm.example.com",
-			APIKeyEnv: "LITELLM_FALLBACK_KEY_TEST",
+		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
+			LiteLLM: LiteLLMConfig{
+				Endpoint:  "https://litellm.example.com",
+				APIKeyEnv: "LITELLM_FALLBACK_KEY_TEST",
+			},
 		},
 	}
 	t.Setenv("LITELLM_FALLBACK_KEY_TEST", "litellm-fallback-key")
 	_, apiKey, _ := g.ResolveReviewer()
 	if apiKey != "litellm-fallback-key" {
 		t.Errorf("got %q, want litellm-fallback-key", apiKey)
+	}
+}
+
+// A model gateway that serves the resolved endpoint owns that endpoint's
+// credential (the Model Gateways tab rotates it), so its key is presented
+// even when the legacy LiteLLM block resolves a key of its own — that key
+// belongs to the legacy endpoint, which here is a different route
+// (hivecommons/hive#25071).
+func TestResolveReviewer_KeyFromGatewayServingEndpoint(t *testing.T) {
+	t.Setenv("REVIEWER_SERVING_GW_KEY", "serving-gateway-key")
+	t.Setenv("REVIEWER_LEGACY_KEY_TEST", "legacy-key")
+	g := &GovernorConfig{
+		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
+			Trajectory: TrajectoryConfig{
+				Endpoint: "https://reviewer.example.com",
+				Model:    "reviewer-model",
+			},
+			LiteLLM: LiteLLMConfig{
+				Endpoint:  "https://legacy.example.com",
+				APIKeyEnv: "REVIEWER_LEGACY_KEY_TEST",
+			},
+			Gateways: []GatewayConfig{{
+				Name: "corp", Kind: GatewayKindLiteLLM,
+				// Trailing slash and case must not defeat the endpoint match.
+				Endpoint:  "https://reviewer.example.com/",
+				APIKeyEnv: "REVIEWER_SERVING_GW_KEY",
+			}},
+		},
+	}
+	_, apiKey, _ := g.ResolveReviewer()
+	if apiKey != "serving-gateway-key" {
+		t.Errorf("got %q, want serving-gateway-key", apiKey)
+	}
+}
+
+// The gateway key fills the gap when nothing else resolves one, so an
+// operator who renews the endpoint's key in Settings → Model Gateways has a
+// remedy that actually reaches the reviewer and the ioscan classifier.
+func TestResolveReviewer_KeyFromGatewayWhenLegacyUnset(t *testing.T) {
+	t.Setenv("REVIEWER_GW_ONLY_KEY", "gateway-only-key")
+	g := &GovernorConfig{
+		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
+			Trajectory: TrajectoryConfig{
+				Endpoint: "https://reviewer.example.com",
+				Model:    "reviewer-model",
+			},
+			Gateways: []GatewayConfig{{
+				Name: "corp", Kind: GatewayKindLiteLLM, Endpoint: "https://reviewer.example.com",
+				APIKeyEnv: "REVIEWER_GW_ONLY_KEY",
+			}},
+		},
+	}
+	_, apiKey, _ := g.ResolveReviewer()
+	if apiKey != "gateway-only-key" {
+		t.Errorf("got %q, want gateway-only-key", apiKey)
+	}
+}
+
+// The trajectory block's own api_key_file/api_key_env stays the reviewer's
+// dedicated credential: a serving gateway does not override it.
+func TestResolveReviewer_TrajectoryKeyWinsOverServingGateway(t *testing.T) {
+	t.Setenv("REVIEWER_GW_LOSES_KEY", "gateway-key")
+	t.Setenv("REVIEWER_OWN_ENV_KEY", "trajectory-key")
+	g := &GovernorConfig{
+		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
+			Trajectory: TrajectoryConfig{
+				Endpoint:  "https://reviewer.example.com",
+				Model:     "reviewer-model",
+				APIKeyEnv: "REVIEWER_OWN_ENV_KEY",
+			},
+			Gateways: []GatewayConfig{{
+				Name: "corp", Kind: GatewayKindLiteLLM, Endpoint: "https://reviewer.example.com",
+				APIKeyEnv: "REVIEWER_GW_LOSES_KEY",
+			}},
+		},
+	}
+	_, apiKey, _ := g.ResolveReviewer()
+	if apiKey != "trajectory-key" {
+		t.Errorf("got %q, want trajectory-key", apiKey)
+	}
+}
+
+// A gateway that serves a different endpoint, or a watsonx gateway (whose
+// bearer is IAM-minted, not this raw key), lends no key: the legacy LiteLLM
+// fallback keeps deciding.
+func TestResolveReviewer_NonServingOrWatsonxGatewaySkipped(t *testing.T) {
+	t.Setenv("REVIEWER_OTHER_GW_KEY", "other-gateway-key")
+	t.Setenv("REVIEWER_WATSONX_GW_KEY", "watsonx-gateway-key")
+	t.Setenv("REVIEWER_LEGACY_KEY_TEST_2", "legacy-key-2")
+	g := &GovernorConfig{
+		AgentRuntimeGovernorConfig: AgentRuntimeGovernorConfig{
+			Trajectory: TrajectoryConfig{
+				Endpoint: "https://reviewer.example.com",
+				Model:    "reviewer-model",
+			},
+			LiteLLM: LiteLLMConfig{
+				Endpoint:  "https://legacy.example.com",
+				APIKeyEnv: "REVIEWER_LEGACY_KEY_TEST_2",
+			},
+			Gateways: []GatewayConfig{
+				{Name: "elsewhere", Kind: GatewayKindLiteLLM, Endpoint: "https://elsewhere.example.com", APIKeyEnv: "REVIEWER_OTHER_GW_KEY"},
+				{Name: "ibm", Kind: GatewayKindWatsonx, Endpoint: "https://reviewer.example.com", APIKeyEnv: "REVIEWER_WATSONX_GW_KEY"},
+			},
+		},
+	}
+	_, apiKey, _ := g.ResolveReviewer()
+	if apiKey != "legacy-key-2" {
+		t.Errorf("got %q, want legacy-key-2", apiKey)
 	}
 }
 
@@ -1053,7 +1227,9 @@ func TestSaveDashboardOverlay_OpenTempFileFails(t *testing.T) {
 	cfg := &Config{
 		SourcePath: filepath.Join(dir, "hive.yaml"),
 		Project:    ProjectConfig{Org: "acme"},
-		Agents:     map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{"scanner": {Role: "scanner"}},
+		},
 	}
 	if err := cfg.Save(); err != nil {
 		t.Fatalf("Save should succeed even when the dashboard overlay write fails: %v", err)

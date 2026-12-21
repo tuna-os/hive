@@ -5,6 +5,11 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
+import { installOutputLog } from './output_log.js';
+
+// Keep everything this proxy prints as the "proxy" log source (#11944); it
+// still goes to the container's stdout/stderr unchanged.
+installOutputLog();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -12,9 +17,41 @@ const PROXY_PORT = parseInt(process.env.HIVE_PROXY_PORT || '3001', 10);
 const GO_API_PORT = parseInt(process.env.HIVE_API_PORT || '3002', 10);
 const GO_API_URL = process.env.HIVE_API_URL || `http://127.0.0.1:${GO_API_PORT}`;
 const TTYD_PORT = parseInt(process.env.HIVE_TTYD_PORT || '7681', 10);
-const TTYD_URL = `http://127.0.0.1:${TTYD_PORT}`;
+// GHSA-4gvf-ww8h-xwq9: by default the entrypoint starts ttyd on a Unix socket
+// in a 0700 directory only this hive's own uid can traverse, with no
+// credential on its argv (the socket replaces both the loopback bind and the
+// -c basic-auth that used to carry the dashboard token world-readably in
+// /proc/<ttyd-pid>/cmdline). HIVE_TTYD_BIND forces the legacy TCP mode with
+// the credential below; HIVE_TTYD_TRANSPORT is the entrypoint's exported
+// decision so this proxy and the Go dashboard pick the same transport.
+const TTYD_SOCKET_MODE = !process.env.HIVE_TTYD_BIND && process.env.HIVE_TTYD_TRANSPORT === 'socket';
+const TTYD_SOCKET = process.env.HIVE_TTYD_SOCKET || '/var/run/hive/ttyd.sock';
+// In socket mode the target is an OBJECT carrying socketPath: a string target
+// is URL-parsed on its way to the proxy engine, which drops the socket path
+// and dials TCP instead. The object form reaches http.request's options
+// verbatim, for both requests and websocket upgrades.
+const TTYD_TARGET = TTYD_SOCKET_MODE
+  ? { socketPath: TTYD_SOCKET }
+  : `http://127.0.0.1:${TTYD_PORT}`;
 const DASHBOARD_TOKEN = process.env.HIVE_DASHBOARD_TOKEN || '';
+// The basic-auth credential ttyd itself was started with — the same precedence
+// as deploy/entrypoint.sh: explicit HIVE_TTYD_CREDENTIAL, else
+// hive:<HIVE_DASHBOARD_TOKEN>, else none. The /terminal route presents it to
+// ttyd on every forwarded request (see ttydProxy) so an already-authenticated
+// browser is never re-challenged with ttyd's own user/password dialog. Never
+// logged: the password half is the dashboard token on default TCP
+// deployments. Socket mode runs ttyd uncredentialed, so no credential is
+// derived or presented there.
+const TTYD_CREDENTIAL = TTYD_SOCKET_MODE
+  ? ''
+  : (process.env.HIVE_TTYD_CREDENTIAL
+    || (DASHBOARD_TOKEN ? `hive:${DASHBOARD_TOKEN}` : ''));
+const TTYD_AUTHORIZATION = TTYD_CREDENTIAL
+  ? 'Basic ' + Buffer.from(TTYD_CREDENTIAL).toString('base64')
+  : '';
 const STATIC_DIR = process.env.HIVE_STATIC_DIR || path.join(__dirname, 'public');
+const GO_PUBLIC_ASSET_PATHS = JSON.parse(fs.readFileSync(path.join(__dirname, 'dashboard_public_assets.json'), 'utf8'));
+const ASSET_PATH_RE = /\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|otf|eot|json|txt|xml|webmanifest)$/i;
 // SESSION_KEY was the symmetric key the `hive_hub_user` cookie used to be
 // verified with. AUDIT F23 DELETED THAT LANE — see verifyHubUserCookieEither.
 // The cookie is now verified ONLY against the Ed25519 SESSION_PUBLIC_KEY below,
@@ -173,14 +210,81 @@ const IS_HOSTED = SESSION_KEY !== '' || SESSION_PUBLIC_KEY !== '';
 // the explicit public /snapshot document may be framed by an allowlisted origin.
 const SNAPSHOT_FRAME_ANCESTORS_FALLBACK = parseSnapshotFrameAncestors(process.env.HIVE_SNAPSHOT_FRAME_ANCESTORS || '');
 
-// HIVE_ID is this spoke's own hive identity, injected by the hub at provision
-// time (mirrors the HIVE_ID env the Go dashboard reads). It is the anchor for
-// per-hive terminal authorization: a hub-user cookie is authenticated hub-wide
-// (the `hive_hub_user` cookie is scoped to .kubestellar.io — widened from
-// .hive.kubestellar.io for sibling-product SSO, hive#4171 — so ANY hive's
-// domain receives it), so the signature check alone proves only "some hub user",
-// never "a user allowed on THIS hive".
-const HIVE_ID = process.env.HIVE_ID || '';
+// HIVE_ID_FILE is where the Go binary PERSISTS the hive identity it actually
+// runs as (cmd/hive's hiveIDFilePath). Overridable for tests only.
+const HIVE_ID_FILE = process.env.HIVE_ID_FILE || '/data/hive-id';
+
+// hiveID() is this spoke's own hive identity — the anchor for per-hive terminal
+// authorization. A hub-user cookie is authenticated hub-wide (the
+// `hive_hub_user` cookie is scoped to .kubestellar.io — widened from
+// .hive.kubestellar.io for sibling-product SSO, hive#4171 — so ANY hive's domain
+// receives it), so the signature check alone proves only "some hub user", never
+// "a user allowed on THIS hive". The hive id is what supplies the missing half.
+//
+// It used to be `const HIVE_ID = process.env.HIVE_ID || ''`, read once at module
+// load. That is correct on a hub-provisioned spoke and wrong everywhere else.
+//
+// WHY THIS IS A FUNCTION NOW — the standalone-spoke half that #6489 left unfixed.
+//
+// A terminal assertion carries an `h` claim and the verifier rejects any
+// assertion whose `h` is not this hive (verifyTerminalAssertion: `!expectedHiveID`
+// fails closed BEFORE anything else). So the minter and the verifier must agree
+// on one string. They did not:
+//
+//   - The MINTER (Go dashboard, setTerminalAssertionCookie) mints with
+//     cfg.HiveID, which cmd/hive resolves via loadOrGenerateHiveID: the HIVE_ID
+//     env var if set, ELSE the id persisted at HIVE_ID_FILE, ELSE a freshly
+//     generated `hive-<name>` that it persists there.
+//   - The VERIFIER (this proxy) read ONLY process.env.HIVE_ID.
+//
+// On a hub-provisioned spoke those are the same value, because the hub injects
+// HIVE_ID into the container env and both processes read it. On a STANDALONE
+// spoke (bin/hive-podman-setup.sh writes HIVE_DASHBOARD_TOKEN and nothing else)
+// nobody injects it: the Go process generates the id at boot and publishes it to
+// its OWN environment with os.Setenv — which a sibling process started by the
+// same entrypoint never sees. This proxy was therefore left with
+// expectedHiveID === '', which rejects EVERY assertion the dashboard mints, for
+// the entire life of the hive.
+//
+// The symptom is the ttyd reconnect loop (#7043). The dashboard's single-use
+// handoff `?code=` authenticates exactly one request; ttyd's client then issues
+// two more, and only one of them carries the query string:
+//
+//   GET /terminal/?arg=…&code=X  -> has code  -> Go dashboard redeems it, 200,
+//                                   and sets hive_terminal_assertion
+//   GET /terminal/token          -> NO code   -> this gate -> 401
+//   GET /terminal/ws?arg=…&code=X-> has code  -> Go dashboard, which verifies the
+//                                   assertion against its OWN cfg.HiveID -> 101
+//
+// So the socket opens and ttyd immediately closes it (its client never got a
+// token), the client reconnects, and the page flashes "Reconnected" forever.
+//
+// Reading HIVE_ID_FILE closes the gap at the only point where it can be closed
+// without an ordering race. It is read LAZILY, not at module load: the Go binary
+// writes the file early in main(), but this proxy is started by the same
+// entrypoint and may well be up first — a module-load snapshot would cache ''
+// and pin the bug. It is cached once non-empty, so the steady state is one read.
+//
+// This cannot widen access. An env HIVE_ID still wins, so a hub-provisioned
+// spoke is byte-for-byte unchanged. The file is written by the hive's own Go
+// binary inside its private data directory, it only ever supplies the value an
+// assertion's `h` claim must MATCH, and a missing/unreadable file leaves the
+// resolver empty — i.e. exactly today's fail-closed behaviour.
+let hiveIDCache = '';
+function hiveID() {
+  if (hiveIDCache) return hiveIDCache;
+  const fromEnv = (process.env.HIVE_ID || '').trim();
+  if (fromEnv) {
+    hiveIDCache = fromEnv;
+    return hiveIDCache;
+  }
+  try {
+    hiveIDCache = fs.readFileSync(HIVE_ID_FILE, 'utf8').trim();
+  } catch {
+    hiveIDCache = '';
+  }
+  return hiveIDCache;
+}
 
 // TERMINAL_ROLES are the roles sufficient to open a shell: owner and read-write.
 // A `read`-only grant authenticates and authorizes the DASHBOARD but is NOT
@@ -452,7 +556,7 @@ function resolveTerminalIdentity(cookies) {
   if (hubUser) return hubUser;
 
   const claim = verifyTerminalAssertion(
-    TERMINAL_SIGNING_KEY, cookies[TERMINAL_ASSERTION_COOKIE], HIVE_ID,
+    TERMINAL_SIGNING_KEY, cookies[TERMINAL_ASSERTION_COOKIE], hiveID(),
     Math.floor(Date.now() / 1000));
   // Only the assertion's OWN username may stand in for the hub cookie. Returning
   // it here keeps authorizeTerminal's user-binding check meaningful rather than
@@ -464,7 +568,7 @@ function resolveTerminalIdentity(cookies) {
 
 function authorizeTerminal(cookieUser, assertionCookie) {
   const nowSec = Math.floor(Date.now() / 1000);
-  const claim = verifyTerminalAssertion(TERMINAL_SIGNING_KEY, assertionCookie, HIVE_ID, nowSec);
+  const claim = verifyTerminalAssertion(TERMINAL_SIGNING_KEY, assertionCookie, hiveID(), nowSec);
 
   if (claim) {
     // The assertion VERIFIED — a correctly signed, unexpired, this-hive grant.
@@ -499,7 +603,30 @@ function authorizeTerminal(cookieUser, assertionCookie) {
   return isAuthorizedForThisHive(cookieUser);
 }
 
-const HOSTED_SUFFIX = '.hive.kubestellar.io';
+// SECURITY (CWE-862 / CWE-306): the hosted fleet has already been served from
+// more than one apex (hive.kubestellar.io, then hive.hivecommons.dev), and a
+// spoke is additionally reachable at hub-assigned vanity hostnames. A SINGLE
+// hardcoded suffix therefore fails OPEN across a rebrand: isHostedHost()
+// returns false for every host it does not literally name, hosted spokes run
+// with HIVE_DASHBOARD_TOKEN deliberately unset (identity comes from the hub
+// cookie), so `isHosted || DASHBOARD_TOKEN` was false on BOTH halves and the
+// /terminal gate — HTTP handler AND WebSocket upgrade — was skipped entirely.
+// That proxied anonymous internet traffic straight to ttyd: an unauthenticated
+// interactive shell inside a pod holding the GitHub App private key, every
+// agent token and the hub secret.
+//
+// Keep every known hosted apex here, let an operator add more without a rebuild,
+// and — most importantly — treat IS_HOSTED as AUTHORITATIVE (below), so the
+// Host header can never be the thing that decides whether to authenticate.
+const DEFAULT_HOSTED_SUFFIXES = ['.hive.kubestellar.io', '.hive.hivecommons.dev'];
+const HOSTED_SUFFIXES = (() => {
+  const extra = (process.env.HIVE_HOSTED_HOST_SUFFIXES || '')
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean)
+    .map(s => (s.startsWith('.') ? s : `.${s}`));
+  return [...new Set([...DEFAULT_HOSTED_SUFFIXES, ...extra])];
+})();
 
 // isHostedHost decides whether the terminal auth gate applies to a request.
 //
@@ -510,11 +637,30 @@ const HOSTED_SUFFIX = '.hive.kubestellar.io';
 // to ttyd. Normalize first: lowercase, drop the port, strip a single trailing
 // dot, THEN suffix-match.
 function isHostedHost(rawHost) {
+  // A hub-provisioned spoke is hosted no matter which hostname it is reached
+  // at — vanity alias, canonical name, a future apex, the raw Service IP, or a
+  // forged/absent Host header. A resolved hub session key (IS_HOSTED) is
+  // something only a hub-provisioned spoke has, and it is not attacker
+  // controlled, so it decides FIRST and the Host header can only ADD hosts, not
+  // remove them. This is what makes an unrecognized host fail CLOSED.
+  if (IS_HOSTED) return true;
   let host = (rawHost || '').toLowerCase();
   const colon = host.indexOf(':');
   if (colon !== -1) host = host.slice(0, colon);
   if (host.endsWith('.')) host = host.slice(0, -1);
-  return host.endsWith(HOSTED_SUFFIX);
+  return HOSTED_SUFFIXES.some(suffix => host.endsWith(suffix));
+}
+
+// terminalGateApplies is the single decision point for "must this /terminal
+// request carry a verified identity?" — shared by the HTTP handler and the
+// WebSocket upgrade so the two can never drift apart again.
+//
+// SECURITY (fail closed): combined with the boot guard immediately below — which
+// refuses to start a proxy that is neither hosted nor token-protected — this is
+// true in EVERY production configuration. There is no host, recognized or not,
+// for which a shipped proxy skips terminal authentication.
+function terminalGateApplies(rawHost) {
+  return isHostedHost(rawHost) || DASHBOARD_TOKEN !== '';
 }
 
 // SECURITY (fail closed on empty dashboard token — CWE-306).
@@ -531,7 +677,7 @@ function isHostedHost(rawHost) {
 // self-hosted deploy with neither a token nor a session key is truly
 // unauthenticated, and that is what we refuse to start.
 if (!DASHBOARD_TOKEN && !IS_HOSTED && process.env.NODE_ENV !== 'test') {
-  console.error('[SECURITY] HIVE_DASHBOARD_TOKEN is not set and this hive is not hub-hosted (no HIVE_SESSION_KEY / HIVE_HUB_SECRET) — all mutation endpoints would be unauthenticated. Refusing to start. Set HIVE_DASHBOARD_TOKEN.');
+  console.error('[SECURITY] HIVE_DASHBOARD_TOKEN is not set and this hive is not hub-hosted (no HIVE_SESSION_PUBLIC_KEY / HIVE_SESSION_KEY / HIVE_HUB_SECRET) — all mutation endpoints would be unauthenticated. Refusing to start. Set HIVE_DASHBOARD_TOKEN.');
   process.exit(1);
 }
 
@@ -571,16 +717,21 @@ function parseSnapshotFrameAncestors(raw) {
   }).filter(Boolean);
 }
 
-function requireAuth(req, res, next) {
-  if (!DASHBOARD_TOKEN) return next();
-  const authHeader = req.headers.authorization || '';
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  if (!match) return res.status(401).json({ error: 'Unauthorized' });
+// bearerTokenMatches reports whether the request's Authorization header carries
+// the shared dashboard token, compared in constant time. This is the ONLY
+// predicate that may mark a request as gateway-authenticated.
+function bearerTokenMatches(authHeader) {
+  if (!DASHBOARD_TOKEN) return false;
+  const match = (authHeader || '').match(/^Bearer\s+(.+)$/i);
+  if (!match) return false;
   const supplied = Buffer.from(match[1]);
   const expected = Buffer.from(DASHBOARD_TOKEN);
-  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
+  return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+}
+
+function requireAuth(req, res, next) {
+  if (!DASHBOARD_TOKEN) return next();
+  if (!req.hiveTokenVerified) return res.status(401).json({ error: 'Unauthorized' });
   next();
 }
 
@@ -822,6 +973,17 @@ function spaScriptElemHashes() {
   return indexScriptHashes;
 }
 
+// GA4 for the NPS prompt (hivecommons/hive#9610): only while
+// HIVE_NPS_GA4_MEASUREMENT_ID holds a well-formed ID (the same pattern the Go
+// server applies in config.NPSGA4MeasurementID) may the SPA load gtag.js, so
+// only then do Google's tag hosts join script-src and script-src-elem.
+// connect-src and img-src already allow https: here. Unset, the policy is
+// unchanged.
+const NPS_GA4_ID_RE = /^G-[A-Z0-9]{4,20}$/;
+const NPS_GA4_SCRIPT_SOURCES = NPS_GA4_ID_RE.test((process.env.HIVE_NPS_GA4_MEASUREMENT_ID || '').trim())
+  ? ['https://*.googletagmanager.com']
+  : [];
+
 // Paths whose HTML this proxy does not render itself; they keep the blanket
 // CSP2 script-src (see the comment above).
 const UPSTREAM_DOC_PATHS = ['/contribute', '/leaderboard', '/snapshot', '/terminal'];
@@ -829,15 +991,30 @@ function isUpstreamDocPath(p) {
   return UPSTREAM_DOC_PATHS.some((base) => p === base || p.startsWith(`${base}/`));
 }
 
+// A user-session terminal (/terminal?arg=hive-sess-<id>) is the one document
+// the dashboard itself embeds: the Sessions section renders it in a same-origin
+// iframe. With frame-ancestors 'none' / X-Frame-Options DENY the browser fetches
+// ttyd's page and then refuses to display it, so the pane stays blank and the
+// terminal never opens its websocket. Framing is allowed for that document from
+// this origin only; agent terminals and everything else keep 'none'/DENY.
+// Authorisation is unchanged (the Go dashboard's session gate).
+const USER_SESSION_TERMINAL_PREFIX = 'hive-sess-';
+function isUserSessionTerminalRequest(req) {
+  if (!(req.path === '/terminal' || req.path.startsWith('/terminal/'))) return false;
+  const args = new URL(req.url, `http://${req.headers.host || 'hive.local'}`).searchParams.getAll('arg');
+  return args.some((a) => a.startsWith(USER_SESSION_TERMINAL_PREFIX));
+}
+
 app.use(async (req, res, next) => {
   const frameAllowlist = req.path === '/snapshot' ? await snapshotFrameAncestors() : [];
   const snapshotFramingAllowed = frameAllowlist.length > 0;
-  const frameAncestors = snapshotFramingAllowed ? frameAllowlist.join(' ') : "'none'";
+  const sessionTerminalFraming = isUserSessionTerminalRequest(req);
+  const frameAncestors = snapshotFramingAllowed ? frameAllowlist.join(' ') : (sessionTerminalFraming ? "'self'" : "'none'");
   const scriptDirectives = isUpstreamDocPath(req.path)
     ? ["script-src 'self' 'unsafe-inline' https://cdn.redoc.ly"]
     : [
-        "script-src 'self' https://cdn.redoc.ly",
-        `script-src-elem ${["'self'", 'https://cdn.redoc.ly', ...spaScriptElemHashes()].join(' ')}`,
+        ["script-src 'self' https://cdn.redoc.ly", ...NPS_GA4_SCRIPT_SOURCES].join(' '),
+        `script-src-elem ${["'self'", 'https://cdn.redoc.ly', ...NPS_GA4_SCRIPT_SOURCES, ...spaScriptElemHashes()].join(' ')}`,
         "script-src-attr 'none'",
       ];
   res.setHeader('Content-Security-Policy', [
@@ -855,18 +1032,60 @@ app.use(async (req, res, next) => {
   ].join('; '));
   res.setHeader('X-Content-Type-Options', 'nosniff');
   // X-Frame-Options has no allowlist form; rely on CSP frame-ancestors for the
-  // explicitly allowlisted public /snapshot document, keep DENY everywhere else.
-  if (!snapshotFramingAllowed) res.setHeader('X-Frame-Options', 'DENY');
+  // explicitly allowlisted public /snapshot document, SAMEORIGIN for the
+  // dashboard-embedded user-session terminal, DENY everywhere else.
+  if (sessionTerminalFraming) res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  else if (!snapshotFramingAllowed) res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
   next();
 });
 
-const PUBLIC_POST_PATHS = ['/api/contribute/register'];
+const PUBLIC_POST_PATHS = ['/api/contribute/register', '/api/contribute/reissue-token'];
+// Device-flow sign-in runs before the visitor holds any credential. Matched
+// EXACTLY (query string aside), never by prefix, so a sibling route is not
+// opened by accident. /poll only completes a flow for the holder of its flow_id.
+//
+// The hive's two MCP endpoints authenticate their callers in the Go API. Those
+// callers do not hold the dashboard token, so a 401 here would refuse everyone
+// the endpoints exist for:
+//   /api/contribute/mcp  task MCP. The Go handler takes a per-launch token
+//                        (?token=, hub-launched agents) or a lease bearer
+//                        (remote contributors) and refuses everything else.
+//   /mcp/knowledge       public knowledge MCP. Anonymous by design; the Go API
+//                        serves it only while the owner's switch is on.
+//   /api/webhook/github  GitHub webhook receiver. The Go handler verifies the
+//                        X-Hub-Signature-256 HMAC (or hub relay signature) over
+//                        the raw body and fails closed without a secret.
+//   /api/github/mentions/webhook  GitHub mention accelerator. pkg/mention
+//                        verifies X-Hub-Signature-256 over the raw body with
+//                        the mention secret and drops anything unsigned.
+// None of these credentials is the dashboard token and bearerTokenMatches never reads
+// the query string, so hiveTokenVerified stays false: no X-Hive-Internal.
+const PUBLIC_EXACT_POST_PATHS = [
+  '/api/gh-user-auth/start', '/api/gh-user-auth/poll',
+  '/api/contribute/mcp', '/mcp/knowledge', '/api/webhook/github',
+  '/api/github/mentions/webhook',
+];
 app.use((req, res, next) => {
+  // SECURITY (CWE-306): decide ONCE, for every method, whether this request
+  // actually presented the shared dashboard token. apiProxy injects the
+  // server-to-server X-Hive-Internal credential ONLY when this is true — the
+  // Go API grants that header verified-owner trust on the explicit assumption
+  // that "the local gateway authenticates the browser ... then injects
+  // X-Hive-Internal" (pkg/dashboard/server.go authenticate()). Injecting it on
+  // unauthenticated GETs, as this proxy used to, promoted every anonymous read
+  // to a verified owner — including GET /api/config/download, which returns
+  // the raw hive.yaml verbatim (issue #7695).
+  req.hiveTokenVerified = bearerTokenMatches(req.headers.authorization);
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
     if (PUBLIC_POST_PATHS.some(p => req.url.startsWith(p))) return next();
+    if (PUBLIC_EXACT_POST_PATHS.includes(req.url.split('?')[0])) return next();
+    // A hive_session request is authenticated by the Go API itself (it resolves
+    // the session and re-checks the role). It never gets X-Hive-Internal:
+    // hiveTokenVerified stays false. The cookie is SameSite=Lax.
+    if (parseCookies(req.headers.cookie)['hive_session']) return next();
     return requireAuth(req, res, next);
   }
   next();
@@ -881,7 +1100,15 @@ const apiProxy = createProxyMiddleware({
       if (req.headers.upgrade) return;
       proxyReq.removeHeader('X-Hive-User');
       proxyReq.removeHeader('X-Hive-Role');
-      if (DASHBOARD_TOKEN) {
+      // SECURITY (CWE-306, issue #7695): X-Hive-Internal is owner-equivalent on
+      // the Go side, so it is injected ONLY for requests that authenticated with
+      // the shared token (any method). An unauthenticated read is forwarded with
+      // NO trust material and fails closed at the Go API's authenticate()
+      // middleware; genuinely public endpoints (health, contribute, leaderboard,
+      // snapshot, auth/token) stay public via the Go isPublicPath allowlist.
+      // Requests that DID present the bearer token also keep their Authorization
+      // header, which the Go API accepts directly on non-direct-route spokes.
+      if (DASHBOARD_TOKEN && req.hiveTokenVerified) {
         proxyReq.setHeader('X-Hive-Internal', DASHBOARD_TOKEN);
       } else {
         proxyReq.removeHeader('X-Hive-Internal');
@@ -956,6 +1183,39 @@ app.use('/gh-setup', createProxyMiddleware({
   },
 }));
 
+// Public read-only knowledge MCP (src/docs/public-knowledge-mcp.md). The Go
+// API serves POST /mcp/knowledge to anyone while the owner's "Public read-only
+// MCP" switch is on and refuses it otherwise. This route was missing here: an
+// anonymous POST got the token gate's 401, a POST with the dashboard token a
+// 404, and a GET the dashboard page, so the endpoint never worked through the
+// gateway. The proxy vouches for nobody on this route: X-Hive-Internal is
+// never added, not even for a request that presented the dashboard token, and
+// client-supplied identity headers are dropped.
+const knowledgeMcpProxy = createProxyMiddleware({
+  target: GO_API_URL,
+  changeOrigin: true,
+  on: {
+    proxyReq(proxyReq) {
+      proxyReq.removeHeader('X-Hive-Internal');
+      proxyReq.removeHeader('X-Hive-User');
+      proxyReq.removeHeader('X-Hive-Role');
+    },
+    error(err, req, res) {
+      console.error(`[knowledge-mcp-proxy] ${req.method} ${redactURL(req.url)} → ${err.message}`);
+      if (res.writeHead) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Go API unavailable', detail: err.message }));
+      }
+    },
+  },
+});
+app.post('/mcp/knowledge', knowledgeMcpProxy);
+// POST only, like the Go route: there is no SSE stream to GET.
+app.all('/mcp/knowledge', (_req, res) => {
+  res.setHeader('Allow', 'POST');
+  res.status(405).type('text/plain').send('Method Not Allowed');
+});
+
 function stripSensitiveTerminalQuery(rawUrl) {
   try {
     const u = new URL(rawUrl, 'http://hive.local');
@@ -994,20 +1254,29 @@ const terminalGoProxy = createProxyMiddleware({
 });
 
 const ttydProxy = createProxyMiddleware({
-  target: TTYD_URL,
+  target: TTYD_TARGET,
   changeOrigin: true,
   // ttyd (libwebsockets) serves ONE request per TCP connection and hangs up
   // on any reuse. Without an explicit agent, httpxy (the proxy engine) pools
-  // upstream sockets in its own keepAlive:true default agents, so the
-  // browser's basic-auth flow — an unauthenticated request answered 401,
-  // then an authenticated retry — deterministically rode a dead pooled
-  // socket and surfaced as 502 "Terminal unavailable" with the CORRECT
-  // password. A non-pooling agent gives every request a fresh connection;
+  // upstream sockets in its own keepAlive:true default agents, so
+  // back-to-back requests (document, /token, websocket handshake)
+  // deterministically rode a dead pooled socket and surfaced as 502
+  // "Terminal unavailable" with the CORRECT password. A non-pooling agent gives every request a fresh connection;
   // pooling buys nothing here anyway, because the endpoint's real traffic
   // is a single long-lived websocket.
   agent: new httpBase.Agent({ keepAlive: false }),
   pathRewrite: (p) => stripSensitiveTerminalQuery(p.replace(/^\/terminal/, '') || '/'),
   on: {
+    // Whatever Authorization the browser sent authenticated it to the
+    // dashboard, not to ttyd; drop it and present ttyd's own credential.
+    proxyReq(proxyReq) {
+      proxyReq.removeHeader('authorization');
+      if (TTYD_AUTHORIZATION) proxyReq.setHeader('Authorization', TTYD_AUTHORIZATION);
+    },
+    proxyReqWs(proxyReq) {
+      proxyReq.removeHeader('authorization');
+      if (TTYD_AUTHORIZATION) proxyReq.setHeader('Authorization', TTYD_AUTHORIZATION);
+    },
     error(err, req, res) {
       console.error(`[ttyd-proxy] ${req.method} ${redactURL(req.url)} → ${err.message}`);
       if (res.writeHead) {
@@ -1017,15 +1286,21 @@ const ttydProxy = createProxyMiddleware({
     },
   },
 });
+// A user-session terminal (?arg=hive-sess-<id>) is never forwarded straight to
+// ttyd from here: the Go dashboard authorises it (creator, owner or shared
+// session) and appends the per-session attach token ttyd-tmux.sh requires, and
+// this proxy can do neither.
+const isUserSessionTerminal = (u) => u.searchParams.getAll('arg').some((a) => a.startsWith('hive-sess-'));
+
 app.use('/terminal', (req, res, next) => {
-  if (new URL(req.url, `http://${req.headers.host || 'hive.local'}`).searchParams.has('code')) {
+  const terminalURL = new URL(req.url, `http://${req.headers.host || 'hive.local'}`);
+  if (terminalURL.searchParams.has('code') || isUserSessionTerminal(terminalURL)) {
     req.url = '/terminal' + (req.url.startsWith('/') ? req.url : '/' + req.url);
     terminalGoProxy(req, res, next);
     return;
   }
   const host = req.headers.host || '';
-  const isHosted = isHostedHost(host);
-  if (isHosted || DASHBOARD_TOKEN) {
+  if (terminalGateApplies(host)) {
     const cookies = parseCookies(req.headers.cookie);
     // SECURITY (CWE-345): terminal access must come from a verified hub cookie
     // or a spoke-minted terminal assertion. The shared dashboard token is never
@@ -1046,7 +1321,7 @@ app.use('/terminal', (req, res, next) => {
     // prepared by /api/terminal/handoff, which mints the assertion cookie before
     // the browser navigates here.
     if (!authorizeTerminal(user, cookies[TERMINAL_ASSERTION_COOKIE])) {
-      console.warn(`[terminal] 403: user ${JSON.stringify(user)} not authorized for hive ${JSON.stringify(HIVE_ID)}`);
+      console.warn(`[terminal] 403: user ${JSON.stringify(user)} not authorized for hive ${JSON.stringify(hiveID())}`);
       if (req.headers.upgrade === 'websocket') {
         req.socket.destroy();
         return;
@@ -1058,6 +1333,31 @@ app.use('/terminal', (req, res, next) => {
   req.url = stripSensitiveTerminalQuery(req.url);
   next();
 }, ttydProxy);
+
+const publicAssetProxy = createProxyMiddleware({
+  target: GO_API_URL,
+  changeOrigin: true,
+  on: {
+    error(err, req, res) {
+      console.error(`[asset-proxy] ${req.method} ${redactURL(req.url)} → ${err.message}`);
+      if (res.writeHead) {
+        res.writeHead(502, { 'Content-Type': 'text/plain' });
+        res.end('Dashboard asset unavailable');
+      }
+    },
+  },
+});
+for (const assetPath of GO_PUBLIC_ASSET_PATHS) {
+  app.get(assetPath, publicAssetProxy);
+}
+// The operator branding stylesheet is served by the Go API from the data
+// volume, so it is not an embedded static asset and cannot live in
+// dashboard_public_assets.json (that list is pinned to embedded files). It
+// still must reach the Go API unauthenticated: the served index links it, and
+// a stylesheet cannot require a session. Without this route the gateway's
+// asset-like fallback answered it with a plain 404 and the browser refused
+// the text/plain body as CSS on every load.
+app.get('/branding/custom.css', publicAssetProxy);
 
 app.use(express.static(STATIC_DIR, { index: false }));
 
@@ -1077,6 +1377,14 @@ function serveIndex(_req, res) {
   res.sendFile(indexPath);
 }
 
+function serveAssetNotFound(_req, res) {
+  res.status(404).type('text/plain').send('Not found');
+}
+
+function isAssetLikePath(p) {
+  return ASSET_PATH_RE.test(p);
+}
+
 const contributeProxy = createProxyMiddleware({
   target: GO_API_URL,
   changeOrigin: true,
@@ -1093,6 +1401,7 @@ const contributeProxy = createProxyMiddleware({
 });
 app.get('/contribute', contributeProxy);
 app.get('/contribute/', contributeProxy);
+app.get('/contribute/{*splat}', contributeProxy);
 
 const leaderboardProxy = createProxyMiddleware({
   target: GO_API_URL,
@@ -1110,7 +1419,13 @@ const snapshotProxy = createProxyMiddleware({
 app.get('/snapshot', snapshotProxy);
 
 app.get('/', serveIndex);
-app.get('/{*splat}', serveIndex);
+app.get('/{*splat}', (req, res) => {
+  if (isAssetLikePath(req.path)) {
+    serveAssetNotFound(req, res);
+    return;
+  }
+  serveIndex(req, res);
+});
 
 const server = app.listen(PROXY_PORT, () => {
   console.log(`[hive-proxy] Dashboard proxy on :${PROXY_PORT} → Go API at ${GO_API_URL}`);
@@ -1128,29 +1443,25 @@ server.on('upgrade', (req, socket, head) => {
       return;
     }
     const host = req.headers.host || '';
-    const isHosted = isHostedHost(host);
-    if (isHosted) {
+    // SECURITY (CWE-862, finding C3 + follow-up): the upgrade path reaches the
+    // SAME ttyd as the HTTP path, so it must make the SAME decision. It used to
+    // branch `if (isHosted) ... else if (DASHBOARD_TOKEN) ...`, which left a
+    // third, silent case — neither recognized-hosted nor token-protected — that
+    // fell through to ttydProxy.upgrade() with no identity at all. One shared
+    // predicate now covers every configuration, and an unrecognized host lands
+    // in the gated branch rather than past it.
+    if (terminalGateApplies(host)) {
       const cookies = parseCookies(req.headers.cookie);
-      // SECURITY (CWE-345): verify the hub's HMAC signature, not mere existence.
+      // SECURITY (CWE-345): verify the hub's signature, not mere existence.
       const wsUser = resolveTerminalIdentity(cookies);
-      if (!wsUser) {
-        socket.destroy();
-        return;
-      }
-      // SECURITY (CWE-862, finding C3 + follow-up): per-hive authorization on the
-      // WS upgrade, mirroring the HTTP gate. PRIMARY: signed {user,hive,role,exp}
-      // assertion for THIS hive; FALLBACK: #2756 static allowlist + fail-closed.
-      // A hub-authenticated user without a usable grant for THIS hive gets the
-      // socket closed, not a shell.
-      if (!authorizeTerminal(wsUser, cookies[TERMINAL_ASSERTION_COOKIE])) {
-        console.warn(`[terminal-ws] 403: hub user ${JSON.stringify(wsUser)} not authorized for hive ${JSON.stringify(HIVE_ID)}`);
-        socket.destroy();
-        return;
-      }
-    } else if (DASHBOARD_TOKEN) {
-      const cookies = parseCookies(req.headers.cookie);
-      const user = resolveTerminalIdentity(cookies);
-      if (!user || !authorizeTerminal(user, cookies[TERMINAL_ASSERTION_COOKIE])) {
+      // PRIMARY: signed {user,hive,role,exp} assertion for THIS hive;
+      // FALLBACK: #2756 static allowlist + fail-closed. A hub-authenticated
+      // user without a usable grant for THIS hive gets the socket closed, not
+      // a shell.
+      if (!wsUser || !authorizeTerminal(wsUser, cookies[TERMINAL_ASSERTION_COOKIE])) {
+        if (wsUser) {
+          console.warn(`[terminal-ws] 403: hub user ${JSON.stringify(wsUser)} not authorized for hive ${JSON.stringify(hiveID())}`);
+        }
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
         return;
@@ -1158,5 +1469,15 @@ server.on('upgrade', (req, socket, head) => {
     }
     req.url = stripSensitiveTerminalQuery(req.url);
     ttydProxy.upgrade(req, socket, head);
+    return;
   }
+  // No websocket endpoint lives at any other path. Node removes its own
+  // 'error' listener from the socket before emitting 'upgrade', so a socket
+  // this handler never passed on has none: a client that resets it triggers
+  // an unhandled 'error' that exits the process, and without the reset the
+  // socket stays open indefinitely (one file descriptor per request). The
+  // entrypoint starts the proxy once with no restart loop, so destroy the
+  // socket: the connection closes and there is nothing left for a reset to
+  // hit.
+  socket.destroy();
 });

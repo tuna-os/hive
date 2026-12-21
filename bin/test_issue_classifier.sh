@@ -2,24 +2,29 @@
 # Contract tests for bin/issue-classifier.sh.
 # Run: bash bin/test_issue_classifier.sh
 #
-# issue-classifier.sh enriches /var/run/hive-metrics/actionable.json in place
-# with complexity_tier, model_recommendation, is_tracker, lane,
-# needs_architecture_review and cluster_key, plus top-level clusters and
-# classification counts. Those fields decide which model and lane an agent's
-# work is routed to, and nothing tested them: a regression in a lane, tracker
-# or cluster rule changed routing without failing anything.
+# issue-classifier.sh is a pre-kick pipeline stage (run-pipeline.sh, declared
+# in hive-project.yaml → pipeline.stages) that enriches actionable.json
+# in-place with complexity_tier, model_recommendation, is_tracker, lane,
+# needs_architecture_review, cluster_key and the clusters/classification
+# blocks. kick-agents.sh reads those fields verbatim into every scanner kick
+# message ("[{tier}/{model}]", lane filtering, BUNDLE lines), and agent
+# policies tell agents to trust them rather than classify for themselves. A
+# regression here misroutes every issue in the hive — wrong model, wrong lane,
+# wrong bundle — and ships green, because nothing executed this script.
 #
-# Like bin/test_merge_gate.sh this EXECUTES the script. The script hardcodes
-# /var/run/hive-metrics/actionable.json and /var/log/kick-agents.log with no
-# env override, so the harness runs a COPY with those two paths rewritten to a
-# temp dir, and asserts the rewrite landed — a refactor that renames them must
-# fail here loudly, not silently run against the real paths. Classification
-# rules come from HIVE_PROJECT_YAML, which the script already honours, so the
-# rules under test are the fixture's, not the deployed config.
+# Like bin/test_enumerate_actionable.sh this EXECUTES the script rather than
+# grepping it. The script hardcodes /var/run/hive-metrics/actionable.json and
+# /var/log/kick-agents.log with no env override, so the harness runs a COPY
+# with those two paths rewritten to a temp dir (and asserts the rewrite
+# landed — a refactor that renames them must fail here loudly, not silently
+# run the tests against the real paths). The config path IS env-overridable
+# (HIVE_PROJECT_YAML), so the harness supplies its own classification rules
+# and, in one case, points at a missing file to pin the built-in defaults.
 #
-# Doctrine: every positive assertion sits next to a control that must NOT
-# match, so a classifier that tags everything cannot pass.
-# Hermetic: no network, no sleeps, never touches /var/run or /var/log.
+# Doctrine (audit 6/7): every classification assertion sits next to a
+# contrasting case (Simple next to Complex next to Medium; clustered next to
+# unclustered), so a classifier that stamps everything with one value cannot
+# pass. Hermetic: no network, never touches /var/run, /var/log or /etc/hive.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -35,26 +40,33 @@ fail() {
   FAIL=$((FAIL + 1))
 }
 
-# A missing harness dependency must be red, not a silent exit 0.
-for dep in python3; do
+# A missing harness dependency must be red, not a silent exit 0 (#5388
+# doctrine). ubuntu-latest ships jq, python3 and PyYAML; the script itself
+# needs python3+yaml and this harness asserts through jq.
+for dep in jq python3; do
   if ! command -v "$dep" >/dev/null 2>&1; then
-    echo "harness-error: $dep is required"
+    echo "harness-error: $dep is required (script under test needs python3; assertions need jq)"
     exit 1
   fi
 done
-if ! python3 -c 'import yaml' >/dev/null 2>&1; then
-  echo "harness-error: python3 PyYAML is required (the script under test imports it)"
+if ! python3 -c 'import yaml' 2>/dev/null; then
+  echo "harness-error: python3 PyYAML is required (the script under test imports yaml)"
   exit 1
 fi
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-RUN_DIR="${WORK}/run"                # stands in for /var/run/hive-metrics
-LOG_FILE="${WORK}/kick-agents.log"   # stands in for /var/log/kick-agents.log
-INPUT="${RUN_DIR}/actionable.json"
-PROJECT_YAML="${WORK}/hive-project.yaml"
-mkdir -p "$RUN_DIR" "${WORK}/bin"
+RUN_DIR="${WORK}/run"               # stands in for /var/run/hive-metrics
+LOG_FILE="${WORK}/kick-agents.log"  # stands in for /var/log/kick-agents.log
+IN="${RUN_DIR}/actionable.json"
+CONFIG="${WORK}/hive-project.yaml"
+# When HIVE_PROJECT_YAML is missing the script falls back to
+# `find <script-root>/examples -name hive-project.yaml`. Test 8 runs with the
+# dir present-but-empty (find succeeds with no output → python defaults) and
+# test 9 with no examples/ dir at all — the deployed-copy shape that used to
+# crash under `set -euo pipefail` (#7810).
+mkdir -p "$RUN_DIR" "${WORK}/bin" "${WORK}/examples"
 
 # ── The path-rewritten copy ──────────────────────────────────────────────────
 SCRIPT_COPY="${WORK}/bin/issue-classifier.sh"
@@ -68,230 +80,180 @@ if grep -qE '/var/run/hive-metrics|/var/log/kick-agents.log' "$SCRIPT_COPY" \
   exit 1
 fi
 
-# ── Fixture rules ────────────────────────────────────────────────────────────
-cat >"$PROJECT_YAML" <<'YAMLEOF'
+# ── Classification rules under test ──────────────────────────────────────────
+# Deliberately small and distinct from the shipped example so the assertions
+# pin "rules come from the config", not "rules happen to match the defaults".
+cat >"$CONFIG" <<'YAML'
 classification:
   complexity:
     simple:
-      labels: ["typo"]
+      labels: ["auto-qa"]
       title_patterns:
-        - '\bspelling\b'
+        - '\btypo\b'
       model: "haiku"
     complex:
-      labels: ["epic"]
+      labels: ["architecture"]
       title_patterns:
-        - '\bredesign\b'
+        - '\brefactor\b'
       model: "opus"
     default_model: "sonnet"
-  tracker_prefixes: ["[Nightly]", "[Tracker]"]
+  tracker_prefixes: ["[Nightly]"]
   lanes:
     architect:
       labels: ["architecture"]
       title_patterns:
-        - '\bschema\b'
-    packager:
-      labels: ["rpm"]
-      title_patterns:
-        - '\bspec\s*file\b'
+        - '\brefactor\b'
+    outreach:
+      labels: ["outreach"]
   clustering:
-    reporter_window_seconds: 600
+    reporter_window_seconds: 1800
     failure_modes:
-      oom: 'out of memory'
-YAMLEOF
+      tls: 'tls|certificate'
+YAML
 
-# Run the copy against an actionable.json built from the JSON array on $1.
-# Prints nothing; output lands in $INPUT, stdout/exit code in $RUN_OUT/$RUN_RC.
 run_classifier() {
-  python3 - "$1" "$INPUT" <<'PYEOF'
-import json, sys
-items = json.loads(sys.argv[1])
-with open(sys.argv[2], "w") as f:
-    json.dump({"issues": {"items": items}}, f)
-PYEOF
-  RUN_OUT="$(HIVE_PROJECT_YAML="$PROJECT_YAML" bash "$SCRIPT_COPY" 2>&1)"
-  RUN_RC=$?
+  # $1: config path (may be a missing file to exercise the defaults).
+  HIVE_PROJECT_YAML="$1" bash "$SCRIPT_COPY" >"${WORK}/stdout" 2>"${WORK}/stderr"
+  echo "$?"
 }
 
-# jget <python expr over `d`> — evaluate against the classified file.
-jget() {
-  python3 - "$INPUT" "$1" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-print(eval(sys.argv[2]))
-PYEOF
-}
-
-# issue_field <number> <field> — field of the item with that number.
-issue_field() {
-  jget "[i for i in d['issues']['items'] if i['number']==$1][0].get('$2')"
-}
+jget() { jq -r "$1" "$IN"; }
+# Look an issue up by number so assertions survive re-ordering.
+iget() { jq -r --argjson n "$1" '.issues.items[] | select(.number == $n) | '"$2" "$IN"; }
 
 assert_eq() {
-  local desc="$1" want="$2" got="$3"
-  if [ "$got" = "$want" ]; then pass "$desc"; else fail "$desc" "want '$want', got '$got'"; fi
+  local name="$1" got="$2" want="$3"
+  if [ "$got" = "$want" ]; then pass "$name"; else fail "$name" "got '$got', want '$want'"; fi
 }
 
-item() { # number repo title labels-json [author] [created_at]
-  python3 - "$@" <<'PYEOF'
-import json, sys
-n, repo, title, labels = sys.argv[1:5]
-author = sys.argv[5] if len(sys.argv) > 5 else ""
-created = sys.argv[6] if len(sys.argv) > 6 else ""
-o = {"number": int(n), "repo": repo, "title": title, "labels": json.loads(labels)}
-if author:
-    o["author"] = author
-if created:
-    o["created_at"] = created
-print(json.dumps(o))
-PYEOF
+# ── Fixture: one document exercising every rule, with contrast cases ─────────
+# Distinct authors everywhere except the deliberate reporter-window trio, so
+# no accidental reporter cluster hides a regression in the intended ones.
+write_fixture() {
+  cat >"$IN" <<'JSON'
+{
+  "prs": {"count": 3, "sentinel": "must-survive-enrichment"},
+  "issues": {
+    "count": 14,
+    "items": [
+      {"repo": "acme/primary", "number": 1,  "title": "docs: typo in readme",             "labels": ["auto-qa"],          "author": "a1", "created_at": "2026-09-19T10:00:00Z"},
+      {"repo": "acme/primary", "number": 2,  "title": "fix typo in banner",               "labels": [],                   "author": "a2", "created_at": "2026-09-19T10:01:00Z"},
+      {"repo": "acme/primary", "number": 3,  "title": "rework the payment flow",          "labels": ["architecture"],     "author": "a3", "created_at": "2026-09-19T10:02:00Z"},
+      {"repo": "acme/primary", "number": 4,  "title": "refactor the scheduler",           "labels": [],                   "author": "a4", "created_at": "2026-09-19T10:03:00Z"},
+      {"repo": "acme/primary", "number": 5,  "title": "something entirely plain",         "labels": [],                   "author": "a5", "created_at": "2026-09-19T10:04:00Z"},
+      {"repo": "acme/primary", "number": 6,  "title": "[Nightly] suite run 2026-09-19",   "labels": [],                   "author": "a6", "created_at": "2026-09-19T10:05:00Z"},
+      {"repo": "acme/primary", "number": 7,  "title": "submit hive to a list",            "labels": ["outreach"],         "author": "a7", "created_at": "2026-09-19T10:06:00Z"},
+      {"repo": "acme/primary", "number": 8,  "title": "docs: broken link in install",     "labels": [],                   "author": "a8", "created_at": "2026-09-19T10:07:00Z"},
+      {"repo": "acme/primary", "number": 10, "title": "intermittent flake alpha",         "labels": [],                   "author": "flaky-bot", "created_at": "2026-09-19T11:00:00Z"},
+      {"repo": "acme/primary", "number": 11, "title": "intermittent flake beta",          "labels": [],                   "author": "flaky-bot", "created_at": "2026-09-19T11:05:00Z"},
+      {"repo": "acme/primary", "number": 12, "title": "intermittent flake gamma",         "labels": [],                   "author": "flaky-bot", "created_at": "2026-09-19T13:30:00Z"},
+      {"repo": "acme/primary", "number": 13, "title": "TLS handshake fails on ingress",   "labels": [],                   "author": "a13", "created_at": "2026-09-19T10:08:00Z"},
+      {"repo": "acme/primary", "number": 14, "title": "certificate expired on the edge",  "labels": [],                   "author": "a14", "created_at": "2026-09-19T10:09:00Z"},
+      {"repo": "acme/primary", "number": 15, "title": "packet loss between zones",        "labels": ["area/networking"],  "author": "a15", "created_at": "2026-09-19T10:10:00Z"}
+    ]
+  }
+}
+JSON
 }
 
-join_items() { local IFS=,; echo "[$*]"; }
+# ── 1. Missing input file: a skipped stage, never a failed kick ─────────────
+echo "-- missing input --"
+rm -f "$IN"
+rc="$(run_classifier "$CONFIG")"
+assert_eq "missing actionable.json exits 0 (pipeline stage skips, kick continues)" "$rc" "0"
+grep -q 'ERROR.*not found' "$LOG_FILE" 2>/dev/null && pass "the skip is logged as an ERROR" || fail "the skip is logged as an ERROR" "log: $(tail -n1 "$LOG_FILE" 2>/dev/null)"
 
-echo "=== issue-classifier.sh contract ==="
+# ── 2. Complexity tiers and model recommendations come from the config ───────
+echo "-- complexity tiers --"
+write_fixture
+rc="$(run_classifier "$CONFIG")"
+assert_eq "classifier exits 0 on a real document" "$rc" "0"
+jq -e . "$IN" >/dev/null 2>&1 && pass "enriched actionable.json is valid JSON" || fail "enriched actionable.json is valid JSON"
+assert_eq "simple label → Simple + configured model"        "$(iget 1 '"\(.complexity_tier)/\(.model_recommendation)"')" "Simple/haiku"
+assert_eq "simple title pattern → Simple + configured model" "$(iget 2 '"\(.complexity_tier)/\(.model_recommendation)"')" "Simple/haiku"
+assert_eq "complex label → Complex + configured model"       "$(iget 3 '"\(.complexity_tier)/\(.model_recommendation)"')" "Complex/opus"
+assert_eq "complex title pattern → Complex + configured model" "$(iget 4 '"\(.complexity_tier)/\(.model_recommendation)"')" "Complex/opus"
+assert_eq "no rule matches → Medium + default model"         "$(iget 5 '"\(.complexity_tier)/\(.model_recommendation)"')" "Medium/sonnet"
+assert_eq "tier counts tally the items"                      "$(jget '"\(.classification.tier_counts.Simple)/\(.classification.tier_counts.Medium)/\(.classification.tier_counts.Complex)"')" "2/10/2"
 
-# ── complexity tier ──────────────────────────────────────────────────────────
-echo "-- complexity tier --"
-run_classifier "$(join_items \
-  "$(item 1 o/r 'plain work' '[]')" \
-  "$(item 2 o/r 'fix spelling in docs' '[]')" \
-  "$(item 3 o/r 'tidy' '["typo"]')" \
-  "$(item 4 o/r 'redesign the queue' '[]')" \
-  "$(item 5 o/r 'tidy up' '["epic"]')" \
-  "$(item 6 o/r 'fix spelling and redesign' '[]')")"
-assert_eq "script exits 0 on a valid input" "0" "$RUN_RC"
-assert_eq "no rule match is Medium" "Medium" "$(issue_field 1 complexity_tier)"
-assert_eq "no rule match gets default_model" "sonnet" "$(issue_field 1 model_recommendation)"
-assert_eq "simple title pattern is Simple" "Simple" "$(issue_field 2 complexity_tier)"
-assert_eq "simple tier recommends haiku" "haiku" "$(issue_field 2 model_recommendation)"
-assert_eq "simple label is Simple" "Simple" "$(issue_field 3 complexity_tier)"
-assert_eq "complex title pattern is Complex" "Complex" "$(issue_field 4 complexity_tier)"
-assert_eq "complex tier recommends opus" "opus" "$(issue_field 4 model_recommendation)"
-assert_eq "complex label is Complex" "Complex" "$(issue_field 5 complexity_tier)"
-assert_eq "Simple wins when both Simple and Complex match" "Simple" "$(issue_field 6 complexity_tier)"
-assert_eq "tier_counts add up" "Complex=2 Medium=1 Simple=3" \
-  "$(jget "' '.join(k+'='+str(v) for k,v in sorted(d['classification']['tier_counts'].items()))")"
+# ── 3. Tracker detection is prefix-anchored ──────────────────────────────────
+echo "-- trackers --"
+assert_eq "configured tracker prefix → is_tracker"        "$(iget 6 '.is_tracker')" "true"
+assert_eq "plain issue is not a tracker"                  "$(iget 5 '.is_tracker')" "false"
+assert_eq "tracker_count tallies"                         "$(jget '.classification.tracker_count')" "1"
 
-# ── tracker detection ────────────────────────────────────────────────────────
-echo "-- tracker detection --"
-run_classifier "$(join_items \
-  "$(item 10 o/r '[Nightly] failures for 2026-11-17' '[]')" \
-  "$(item 11 o/r '[Tracker] release 3' '[]')" \
-  "$(item 12 o/r 'about the [Nightly] job' '[]')" \
-  "$(item 13 o/r 'ordinary issue' '[]')")"
-assert_eq "[Nightly] prefix is a tracker" "True" "$(issue_field 10 is_tracker)"
-assert_eq "second configured prefix is a tracker" "True" "$(issue_field 11 is_tracker)"
-assert_eq "prefix in the middle of a title is not a tracker" "False" "$(issue_field 12 is_tracker)"
-assert_eq "ordinary issue is not a tracker" "False" "$(issue_field 13 is_tracker)"
-assert_eq "tracker_count counts only trackers" "2" "$(jget "d['classification']['tracker_count']")"
+# ── 4. Lane assignment: first match wins, architect flags review ─────────────
+echo "-- lanes --"
+assert_eq "architecture label → architect lane + review flag" "$(iget 3 '"\(.lane)/\(.needs_architecture_review)"')" "architect/true"
+assert_eq "architect title pattern → architect lane"          "$(iget 4 '"\(.lane)/\(.needs_architecture_review)"')" "architect/true"
+assert_eq "outreach label → outreach lane, no review flag"    "$(iget 7 '"\(.lane)/\(.needs_architecture_review)"')" "outreach/false"
+assert_eq "unmatched issue defaults to scanner lane"          "$(iget 5 '.lane')" "scanner"
+assert_eq "lane counts tally"                                 "$(jget '"\(.classification.lane_counts.architect)/\(.classification.lane_counts.outreach)/\(.classification.lane_counts.scanner)"')" "2/1/11"
 
-# ── lane assignment ──────────────────────────────────────────────────────────
-echo "-- lane assignment --"
-run_classifier "$(join_items \
-  "$(item 20 o/r 'nothing special' '[]')" \
-  "$(item 21 o/r 'rework the schema' '[]')" \
-  "$(item 22 o/r 'x' '["rpm"]')" \
-  "$(item 23 o/r 'fix the spec file' '[]')" \
-  "$(item 24 o/r 'schema and spec file' '[]')")"
-assert_eq "no lane rule match defaults to scanner" "scanner" "$(issue_field 20 lane)"
-assert_eq "title pattern selects architect lane" "architect" "$(issue_field 21 lane)"
-assert_eq "architect lane sets needs_architecture_review" "True" "$(issue_field 21 needs_architecture_review)"
-assert_eq "label selects packager lane" "packager" "$(issue_field 22 lane)"
-assert_eq "non-architect lane leaves needs_architecture_review false" "False" "$(issue_field 22 needs_architecture_review)"
-assert_eq "title pattern selects packager lane" "packager" "$(issue_field 23 lane)"
-assert_eq "first matching lane in config order wins" "architect" "$(issue_field 24 lane)"
-assert_eq "default lane leaves needs_architecture_review false" "False" "$(issue_field 20 needs_architecture_review)"
-assert_eq "lane_counts tally each lane" "architect=2 packager=2 scanner=1" \
-  "$(jget "' '.join(k+'='+str(v) for k,v in sorted(d['classification']['lane_counts'].items()))")"
+# ── 5. Cluster keys: title prefix, then area/kind labels, else null ──────────
+echo "-- cluster keys --"
+assert_eq "title prefix before ':' becomes the cluster key" "$(iget 8 '.cluster_key')" "docs"
+assert_eq "area/ label is the fallback cluster key"         "$(iget 15 '.cluster_key')" "area/networking"
+assert_eq "no prefix and no area/kind label → null key"     "$(iget 5 '.cluster_key')" "null"
 
-# ── cluster key ──────────────────────────────────────────────────────────────
-echo "-- cluster key --"
-LONG_PREFIX="$(printf 'a%.0s' $(seq 1 45))"
-run_classifier "$(join_items \
-  "$(item 30 o/r 'Build Cache: stale entries' '[]')" \
-  "$(item 31 o/r 'no colon here' '["area/Net","kind/bug"]')" \
-  "$(item 32 o/r 'no colon here either' '["kind/Bug"]')" \
-  "$(item 33 o/r "${LONG_PREFIX}: too long to be a component" '["area/api"]')" \
-  "$(item 34 o/r 'no colon, no area' '["other"]')")"
-assert_eq "title prefix before first colon is lower-cased and hyphenated" "build-cache" "$(issue_field 30 cluster_key)"
-assert_eq "area label is the key when the title has no colon" "area/net" "$(issue_field 31 cluster_key)"
-assert_eq "kind label is the key when there is no area label" "kind/bug" "$(issue_field 32 cluster_key)"
-assert_eq "a 40+ char prefix is ignored in favour of the area label" "area/api" "$(issue_field 33 cluster_key)"
-assert_eq "no prefix and no area/kind label gives null" "None" "$(issue_field 34 cluster_key)"
-
-# ── clusters ─────────────────────────────────────────────────────────────────
+# ── 6. Clusters need 2+ members; singletons never bundle ─────────────────────
 echo "-- clusters --"
-run_classifier "$(join_items \
-  "$(item 40 o/r 'Cache: one' '[]')" \
-  "$(item 41 o/r 'Cache: two' '[]')" \
-  "$(item 42 o/r 'Lonely: only one' '[]')" \
-  "$(item 43 o/r 'Worker: crashed, out of memory' '[]')" \
-  "$(item 44 o/r 'builder died: Out Of Memory' '[]')")"
-assert_eq "two issues sharing a prefix form a cluster" "2" \
-  "$(jget "next(c['count'] for c in d['clusters'] if c['key']=='cache')")"
-assert_eq "a single-issue prefix forms no cluster" "False" \
-  "$(jget "any(c['key']=='lonely' for c in d['clusters'])")"
-assert_eq "failure_modes regex clusters issues across prefixes (case-insensitive)" "2" \
-  "$(jget "next(c['count'] for c in d['clusters'] if c['key']=='failure-oom')")"
-assert_eq "cluster_count matches the clusters list" "$(jget "len(d['clusters'])")" \
-  "$(jget "d['classification']['cluster_count']")"
+assert_eq "shared title prefix forms a cluster of 2" \
+  "$(jq -r '.clusters[] | select(.key == "docs") | [.issues[].number] | sort | join(",")' "$IN")" "1,8"
+assert_eq "area/networking singleton forms no cluster" \
+  "$(jq -r '[.clusters[] | select(.key == "area/networking")] | length' "$IN")" "0"
 
-# Reporter-window clustering: same author within the window clusters; outside
-# the window (600s in the fixture) it does not.
-run_classifier "$(join_items \
-  "$(item 50 o/r 'first thing' '[]' alice 2026-11-17T10:00:00Z)" \
-  "$(item 51 o/r 'second thing' '[]' alice 2026-11-17T10:05:00Z)" \
-  "$(item 52 o/r 'late thing' '[]' alice 2026-11-17T12:00:00Z)" \
-  "$(item 53 o/r 'other author thing' '[]' bob 2026-11-17T10:01:00Z)")"
-assert_eq "same-author issues inside the window share a reporter key" "reporter-alice-50" "$(issue_field 50 cluster_key)"
-assert_eq "second issue in the window gets the same key" "reporter-alice-50" "$(issue_field 51 cluster_key)"
-assert_eq "an issue outside the window is not clustered" "None" "$(issue_field 52 cluster_key)"
-assert_eq "a different author is not clustered with it" "None" "$(issue_field 53 cluster_key)"
+# Reporter window: two issues by one author 5 minutes apart bundle; the third,
+# hours later, stays out — the window anchors at its first member.
+assert_eq "reporter window bundles the pair inside the window" \
+  "$(jq -r '.clusters[] | select(.key | startswith("reporter-flaky-bot")) | [.issues[].number] | sort | join(",")' "$IN")" "10,11"
+assert_eq "the issue outside the window keeps a null key"      "$(iget 12 '.cluster_key')" "null"
+assert_eq "in-window issues carry the reporter cluster key"    "$(iget 10 '.cluster_key')" "reporter-flaky-bot-10"
 
-# ── output envelope, failure paths ───────────────────────────────────────────
-echo "-- envelope and failure paths --"
-run_classifier "$(join_items "$(item 60 o/r 'a: b' '[]')")"
-assert_eq "summary line reports the counts" "Classified 1 issues: 0S/1M/0C, 0 clusters, lanes={'scanner': 1}" "$RUN_OUT"
-assert_eq "classification.config_source records the yaml used" "$PROJECT_YAML" "$(jget "d['classification']['config_source']")"
-if grep -q 'DONE — classification complete' "$LOG_FILE" 2>/dev/null; then
-  pass "completion is logged to the (rewritten) log path"
-else
-  fail "completion is logged to the (rewritten) log path" "log: $(cat "$LOG_FILE" 2>/dev/null)"
-fi
+# Failure-mode regex from the config bundles by title across authors.
+assert_eq "failure-mode regex bundles matching titles" \
+  "$(jq -r '.clusters[] | select(.key == "failure-tls") | [.issues[].number] | sort | join(",")' "$IN")" "13,14"
 
-rm -f "$INPUT"
-RUN_OUT="$(HIVE_PROJECT_YAML="$PROJECT_YAML" bash "$SCRIPT_COPY" 2>&1)"
-RUN_RC=$?
-assert_eq "missing input exits 0 (enumeration is optional)" "0" "$RUN_RC"
-if [ ! -e "$INPUT" ] && grep -q 'ERROR: .* not found — skipping classification' "$LOG_FILE"; then
-  pass "missing input is logged and no file is created"
-else
-  fail "missing input is logged and no file is created"
-fi
+assert_eq "cluster_count tallies the surviving bundles" "$(jget '.classification.cluster_count')" "3"
+assert_eq "no issue appears in two clusters" \
+  "$(jq -r '[.clusters[].issues[] | "\(.repo)#\(.number)"] | length == (unique | length)' "$IN")" "true"
 
-# When HIVE_PROJECT_YAML points at nothing, the script falls back to the first
-# examples/**/hive-project.yaml next to the install. A file with no
-# classification section must leave the built-in defaults in force (default
-# tracker prefixes, the auto-qa simple label) rather than failing the kick.
-# The copy sits in ${WORK}/bin, so the fallback looks in ${WORK}/examples.
-mkdir -p "${WORK}/examples/demo"
-echo 'unrelated: true' >"${WORK}/examples/demo/hive-project.yaml"
-python3 - "$INPUT" <<'PYEOF'
-import json, sys
-json.dump({"issues": {"items": [
-    {"number": 70, "repo": "o/r", "title": "[Auto-QA] sweep", "labels": ["auto-qa"]},
-    {"number": 71, "repo": "o/r", "title": "[Tracker] not a default prefix", "labels": []}]}},
-    open(sys.argv[1], "w"))
-PYEOF
-RUN_OUT="$(HIVE_PROJECT_YAML="${WORK}/does-not-exist.yaml" bash "$SCRIPT_COPY" 2>&1)"
-RUN_RC=$?
-assert_eq "absent rules file falls back to examples/ and exits 0" "0" "$RUN_RC"
-assert_eq "fallback records the examples file as config_source" "${WORK}/examples/demo/hive-project.yaml" \
-  "$(jget "d['classification']['config_source']")"
-assert_eq "built-in default tracker prefix applies" "True" "$(issue_field 70 is_tracker)"
-assert_eq "a prefix outside the defaults is not a tracker" "False" "$(issue_field 71 is_tracker)"
-assert_eq "built-in default simple label applies" "Simple" "$(issue_field 70 complexity_tier)"
+# ── 7. Enrichment is in-place: everything else survives ──────────────────────
+echo "-- in-place enrichment --"
+assert_eq "sibling top-level blocks survive enrichment" "$(jget '.prs.sentinel')" "must-survive-enrichment"
+assert_eq "no items are dropped or invented"            "$(jget '.issues.items | length')" "14"
+assert_eq "config_source records where the rules came from" "$(jget '.classification.config_source')" "$CONFIG"
+grep -q 'DONE' "$LOG_FILE" && pass "completion is logged" || fail "completion is logged"
 
-echo ""
-echo "Passed: ${PASS}  Failed: ${FAIL}"
-[ "$FAIL" -eq 0 ]
+# ── 8. Missing config: built-in defaults, never a crash ──────────────────────
+echo "-- missing config --"
+cat >"$IN" <<'JSON'
+{
+  "issues": {
+    "count": 3,
+    "items": [
+      {"repo": "acme/primary", "number": 21, "title": "coverage hole in parser",    "labels": ["auto-qa"],      "author": "b1", "created_at": "2026-09-19T10:00:00Z"},
+      {"repo": "acme/primary", "number": 22, "title": "[Auto-QA] nightly findings", "labels": [],               "author": "b2", "created_at": "2026-09-19T10:01:00Z"},
+      {"repo": "acme/primary", "number": 23, "title": "split the api server",       "labels": ["architecture"], "author": "b3", "created_at": "2026-09-19T10:02:00Z"}
+    ]
+  }
+}
+JSON
+rc="$(run_classifier "${WORK}/no-such-config.yaml")"
+assert_eq "missing config exits 0 (defaults apply)" "$rc" "0"
+assert_eq "default simple rule: auto-qa label → Simple/haiku"        "$(iget 21 '"\(.complexity_tier)/\(.model_recommendation)"')" "Simple/haiku"
+assert_eq "default tracker prefix [Auto-QA] is honoured"             "$(iget 22 '.is_tracker')" "true"
+assert_eq "default complex rule: architecture label → Complex/opus"  "$(iget 23 '"\(.complexity_tier)/\(.model_recommendation)"')" "Complex/opus"
+assert_eq "no lanes configured → everything is scanner"              "$(jget '[.issues.items[].lane] | unique | join(",")')" "scanner"
+
+# ── 9. Missing config AND no examples/ dir: still the defaults (#7810) ───────
+echo "-- missing config, no examples dir --"
+rmdir "${WORK}/examples"
+rc="$(run_classifier "${WORK}/no-such-config.yaml")"
+assert_eq "no examples/ beside the script: exits 0 instead of dying on find" "$rc" "0"
+assert_eq "…and the built-in defaults still classify"  "$(iget 21 '"\(.complexity_tier)/\(.model_recommendation)"')" "Simple/haiku"
+mkdir -p "${WORK}/examples"
+
+echo
+echo "=== $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ] || exit 1

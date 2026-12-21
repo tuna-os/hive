@@ -269,7 +269,7 @@ func TestSend_SlackOnly_CorrectJSONPayload(t *testing.T) {
 		t.Errorf("method = %q; want POST", r.method)
 	}
 
-	var payload map[string]string
+	var payload map[string]any
 	if err := json.Unmarshal(r.body, &payload); err != nil {
 		t.Fatalf("failed to parse slack JSON: %v (body: %q)", err, string(r.body))
 	}
@@ -296,13 +296,13 @@ func TestSend_SlackBoldTitleFormat(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	var payload map[string]string
+	var payload map[string]any
 	if err := json.Unmarshal((*reqs)[0].body, &payload); err != nil {
 		t.Fatalf("parse error: %v", err)
 	}
 
 	// Title must be wrapped in *...*
-	if len(payload["text"]) < 2 || payload["text"][0] != '*' {
+	if text, _ := payload["text"].(string); len(text) < 2 || text[0] != '*' {
 		t.Errorf("slack text does not start with '*': %q", payload["text"])
 	}
 }
@@ -319,7 +319,7 @@ func TestSend_DiscordOnly_CorrectJSONPayload(t *testing.T) {
 		Discord: &config.DiscordConfig{Webhook: srv.URL + "/discord"},
 	}
 	n := New(cfg, silentLogger())
-	n.Send("Incident", "Cluster is down", PriorityHigh)
+	n.Send("@everyone", "Cluster is down <@&123>", PriorityHigh)
 
 	if !waitForN(1, reqs, mu, asyncWaitTimeout) {
 		t.Fatal("timed out waiting for discord request")
@@ -333,14 +333,24 @@ func TestSend_DiscordOnly_CorrectJSONPayload(t *testing.T) {
 		t.Errorf("method = %q; want POST", r.method)
 	}
 
-	var payload map[string]string
+	var payload map[string]any
 	if err := json.Unmarshal(r.body, &payload); err != nil {
 		t.Fatalf("failed to parse discord JSON: %v (body: %q)", err, string(r.body))
 	}
 
-	wantContent := "**Incident**\nCluster is down"
-	if got := payload["content"]; got != wantContent {
+	wantContent := "**@everyone**\nCluster is down <@&123>"
+	if got, _ := payload["content"].(string); got != wantContent {
 		t.Errorf("discord content = %q; want %q", got, wantContent)
+	}
+	mentions, ok := payload["allowed_mentions"].(map[string]any)
+	if !ok {
+		t.Fatalf("allowed_mentions = %#v, want object", payload["allowed_mentions"])
+	}
+	if parse, ok := mentions["parse"].([]any); !ok || len(parse) != 0 {
+		t.Errorf("allowed_mentions.parse = %#v, want empty array", mentions["parse"])
+	}
+	if flags, ok := payload["flags"].(float64); !ok || flags != DiscordSuppressEmbeds {
+		t.Errorf("flags = %#v, want %d", payload["flags"], DiscordSuppressEmbeds)
 	}
 }
 
@@ -360,13 +370,13 @@ func TestSend_DiscordBoldTitleFormat(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	var payload map[string]string
+	var payload map[string]any
 	if err := json.Unmarshal((*reqs)[0].body, &payload); err != nil {
 		t.Fatalf("parse error: %v", err)
 	}
 
 	// Title must be wrapped in **...**
-	if len(payload["content"]) < 4 || payload["content"][:2] != "**" {
+	if c, _ := payload["content"].(string); len(c) < 4 || c[:2] != "**" {
 		t.Errorf("discord content does not start with '**': %q", payload["content"])
 	}
 }
@@ -742,4 +752,3 @@ func TestSend_SlackOnly_NoNtfyNoDiscord(t *testing.T) {
 		t.Errorf("slack got %d requests; want 1", len(*slackReqs))
 	}
 }
-

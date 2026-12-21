@@ -17,6 +17,7 @@ func TestGovernorSecurityEndpointUpdatesOverlayFields(t *testing.T) {
 		"ioscanFailMode":           "closed",
 		"ioscanCanaries":           true,
 		"intentEnforce":            true,
+		"intentShadow":             true,
 		"intentAlignmentModel":     "gpt-4o",
 		"reviewRequireApproval":    true,
 		"reviewFanOut":             true,
@@ -31,10 +32,10 @@ func TestGovernorSecurityEndpointUpdatesOverlayFields(t *testing.T) {
 	if deps.Config.Ioscan.IsEnabled() {
 		t.Fatal("ioscan enabled was not persisted as explicit false")
 	}
-	if !deps.Config.Ioscan.FailClosed() || !deps.Config.Ioscan.Canaries {
+	if !deps.Config.Ioscan.FailClosed() || !deps.Config.Ioscan.CanariesEnabled() {
 		t.Fatalf("ioscan settings not updated: %+v", deps.Config.Ioscan)
 	}
-	if !deps.Config.Intent.Enforce || !deps.Config.Review.RequireApproval || !deps.Config.Review.FanOut || !deps.Config.AgentSandbox.Enabled {
+	if !deps.Config.Intent.Enforce || !deps.Config.Intent.Shadow || !deps.Config.Review.RequireApproval || !deps.Config.Review.FanOut || !deps.Config.AgentSandbox.Enabled {
 		t.Fatalf("security settings not updated: intent=%+v review=%+v sandbox=%+v",
 			deps.Config.Intent, deps.Config.Review, deps.Config.AgentSandbox)
 	}
@@ -50,8 +51,69 @@ func TestGovernorSecurityEndpointUpdatesOverlayFields(t *testing.T) {
 		t.Fatalf("security section missing: %#v", body["security"])
 	}
 	if sec["ioscanFailMode"] != "closed" || sec["reviewCapableAgents"].(float64) != 1 ||
-		sec["intentAlignmentModel"] != "gpt-4o" {
+		sec["intentAlignmentModel"] != "gpt-4o" || sec["intentShadow"] != true {
 		t.Fatalf("security section wrong: %#v", sec)
+	}
+}
+
+func TestGovernorSecurityIntentListsRoundTrip(t *testing.T) {
+	s, deps := apiServer(t)
+	deps.Config.Intent.DocsPathPatterns = []string{"docs/**"}
+
+	rec := doPut(s, "/api/config/governor/security", map[string]any{
+		"intentTestPathPatterns":      []string{" **/*_test.go ", "", "e2e/**"},
+		"intentGuardrailPathPatterns": []string{"policies/**"},
+		"intentFeatureSignals":        []string{"feat"},
+		"intentDocsPathPatterns":      []string{},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT security = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	in := deps.Config.Intent
+	if strings.Join(in.TestPathPatterns, ",") != "**/*_test.go,e2e/**" ||
+		strings.Join(in.GuardrailPathPatterns, ",") != "policies/**" ||
+		strings.Join(in.FeatureSignals, ",") != "feat" {
+		t.Fatalf("intent lists not saved: %+v", in)
+	}
+	if in.DocsPathPatterns != nil {
+		t.Fatalf("empty docs list must restore defaults (nil), got %#v", in.DocsPathPatterns)
+	}
+
+	body := decodeJSON(t, doGet(s, "/api/config/governor"))
+	sec := body["security"].(map[string]any)
+	if got := sec["intentTestPathPatterns"].([]any); len(got) != 2 {
+		t.Fatalf("intentTestPathPatterns = %#v", got)
+	}
+	if got := sec["intentDocsPathPatterns"].([]any); len(got) != 0 {
+		t.Fatalf("intentDocsPathPatterns = %#v, want []", got)
+	}
+	defaults := sec["intentDefaults"].(map[string]any)
+	if len(defaults["docsPathPatterns"].([]any)) == 0 || len(defaults["featureSignals"].([]any)) == 0 {
+		t.Fatalf("intentDefaults missing built-in patterns: %#v", defaults)
+	}
+}
+
+func TestSecuritySettingsRenderIntentAndSentinelLists(t *testing.T) {
+	body := extractJSFunction(t, indexHTML(t), "renderGovSecurity")
+	for _, yaml := range []string{
+		"intent.test_path_patterns[]",
+		"intent.docs_path_patterns[]",
+		"intent.guardrail_path_patterns[]",
+		"intent.feature_signals[]",
+	} {
+		if !strings.Contains(body, "intentListField(") || !strings.Contains(body, "'"+yaml+"'") {
+			t.Errorf("renderGovSecurity has no intent list control for %s", yaml)
+		}
+	}
+	for _, yaml := range []string{
+		"sentinel.sensitive_paths[]",
+		"sentinel.disabled_behaviors[]",
+		"sentinel.exempt_logins[]",
+		"sentinel.repos[]",
+	} {
+		if !strings.Contains(body, "yamlHint('"+yaml+"')") {
+			t.Errorf("renderGovSecurity has no YAML-key hint for %s", yaml)
+		}
 	}
 }
 
@@ -86,6 +148,8 @@ func TestGovernorSecurityRejectsInvalidAdvancedValues(t *testing.T) {
 
 func TestAgentConfigGeneralPersistsSandboxOptIn(t *testing.T) {
 	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
+	deps.Config.AgentSandbox.Image = "registry.example/sandbox:1"
 	rec := doPut(s, "/api/config/agent/scanner/general", map[string]any{"sandboxEnabled": true})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT agent general = %d, want 200: %s", rec.Code, rec.Body.String())
@@ -172,3 +236,47 @@ func TestSecuritySectionSandboxWarningsEmptyWhenFullyOptedIn(t *testing.T) {
 }
 
 func boolPtrGovSecurityTest(b bool) *bool { return &b }
+
+// TestSecuritySectionSurfacesUnrecognizedProxyInjectValue (#9586): an
+// unrecognized HIVE_PROXY_INJECT_GH_AUTH value does not stop the spoke (an
+// auto-deployed upgrade would crash-loop it), so the Security tab is where the
+// operator must learn that injection is OFF and agents hold real tokens.
+func TestSecuritySectionSurfacesUnrecognizedProxyInjectValue(t *testing.T) {
+	t.Setenv(config.ProxyInjectGHAuthEnv, "TRUE")
+	s, _ := apiServer(t)
+	body := decodeJSON(t, doGet(s, "/api/config/governor"))
+	sec, ok := body["security"].(map[string]any)
+	if !ok {
+		t.Fatalf("security section missing: %#v", body["security"])
+	}
+	warnings, ok := sec["credentialWarnings"].([]any)
+	if !ok || len(warnings) != 1 {
+		t.Fatalf("credentialWarnings = %#v, want exactly one warning", sec["credentialWarnings"])
+	}
+	msg, _ := warnings[0].(string)
+	for _, want := range []string{config.ProxyInjectGHAuthEnv, `"TRUE"`, "OFF"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("credentialWarnings[0] = %q, want it to contain %q", msg, want)
+		}
+	}
+}
+
+// Recognized values (and unset) must produce an empty array, never null and
+// never noise.
+func TestSecuritySectionCredentialWarningsEmptyForRecognizedValues(t *testing.T) {
+	for _, v := range []string{"", config.ProxyInjectGHAuthOnValue, config.ProxyInjectGHAuthOffValue} {
+		t.Run("value="+v, func(t *testing.T) {
+			t.Setenv(config.ProxyInjectGHAuthEnv, v)
+			s, _ := apiServer(t)
+			body := decodeJSON(t, doGet(s, "/api/config/governor"))
+			sec, _ := body["security"].(map[string]any)
+			warnings, ok := sec["credentialWarnings"].([]any)
+			if !ok {
+				t.Fatalf("credentialWarnings missing or not an array: %#v", sec["credentialWarnings"])
+			}
+			if len(warnings) != 0 {
+				t.Errorf("credentialWarnings = %#v, want none for %q", warnings, v)
+			}
+		})
+	}
+}

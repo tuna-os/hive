@@ -15,10 +15,15 @@ name: Podman Rootless Contract
 # asserted against .github/release-lines.yml by release-line-guard.yml (#4405),
 # so cutting the next release line fails CI until this block is updated too.
 on:
+  # v5 (kubestellar/hive#4000/#4001/#4002 implementation line) intentionally NOT
+  # added here: this contract has only ever run on v2, was never extended to v4
+  # when development moved there, and this task's scope is "mirror v4's CI onto
+  # v5" — there is no v4 behavior to mirror for this workflow.
   push:
     branches:
-      - v2
-      - v4
+      - v5
+      - v6
+      - v7
     paths:
       - 'Justfile'
       - 'src/scripts/check-podman-contract.sh'
@@ -26,8 +31,9 @@ on:
       - '.github/workflows/podman-contract.yml'
   pull_request:
     branches:
-      - v2
-      - v4
+      - v5
+      - v6
+      - v7
     paths:
       - 'Justfile'
       - 'src/scripts/check-podman-contract.sh'
@@ -35,17 +41,18 @@ on:
       - '.github/workflows/podman-contract.yml'
   workflow_dispatch:
 
-permissions:
-  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
   contract-check:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

@@ -9,18 +9,6 @@ import (
 	gh "github.com/google/go-github/v72/github"
 )
 
-// ============================================================================
-// PR facts for reach telemetry (#3994, phase 2b of #3973)
-// ============================================================================
-//
-// The /api/reach join needs three GitHub facts per PR: the merge commit SHA,
-// the merge time, and the changed-file list (input to the D3 PR→component
-// mapping). All three are IMMUTABLE once a PR is merged, so they are cached
-// permanently in bounded maps — the same drop-on-overflow discipline as
-// pkg/hub's commitOrderCache, and the mutex+map+cachedAt shape of
-// app_discovery.go. The recent-merged-PRs listing is the one answer that
-// changes over time, so it alone carries a TTL.
-
 // MergedPR is the merged-PR fact set the reach join consumes.
 type MergedPR struct {
 	Number         int
@@ -91,7 +79,7 @@ func (c *Client) MergedPR(ctx context.Context, owner, repo string, number int) (
 	}
 	prReachCacheMu.Unlock()
 
-	pr, _, err := c.client.PullRequests.Get(ctx, owner, repo, number)
+	pr, _, err := c.client.PullRequests.Get(WithRESTCaller(ctx, "hive:pr_reach"), owner, repo, number)
 	if err != nil {
 		return MergedPR{}, fmt.Errorf("fetching PR %s: %w", key, err)
 	}
@@ -132,7 +120,7 @@ func (c *Client) ListMergedPRFiles(ctx context.Context, owner, repo string, numb
 	}
 	prReachCacheMu.Unlock()
 
-	pr, _, err := c.client.PullRequests.Get(ctx, owner, repo, number)
+	pr, _, err := c.client.PullRequests.Get(WithRESTCaller(ctx, "hive:pr_reach"), owner, repo, number)
 	if err != nil {
 		return nil, fmt.Errorf("fetching PR %s: %w", key, err)
 	}

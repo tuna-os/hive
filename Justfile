@@ -1,4 +1,4 @@
-# Justfile — KubeStellar Hive contributor commands, for ClankeR (the contributor relay)
+# Justfile — Hive contributor commands, for ClankeR (the contributor relay)
 #
 # Install just: brew install just (macOS) or cargo install just
 # Usage: just contribute-check claude (optional, read-only preflight) && \
@@ -7,34 +7,114 @@
 # Ordering (#2543): contribute-setup runs the backend-CLI preflight FIRST —
 # before the GH token is written to disk and before hub registration — so a
 # machine that isn't ready fails before it costs a credential write or a
-# contributor slot. `just contribute-check <cli>` runs the same preflight
-# standalone, any time, with zero side effects.
+# contributor slot. After hub selection, setup also checks admission before
+# writing credentials. `just contribute-check <cli>` runs both checks read-only.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-hive_image := env("HIVE_CONTRIBUTOR_IMAGE", "ghcr.io/hivecommons/hive-contributor:latest")
-hive_hub := env("HIVE_HUB", "wss://hive.kubestellar.io/contribute")
-config_dir := env("HOME") + "/.config/hive"
+# :candidate is the channel this v6 branch publishes (.github/workflows/docker.yml,
+# "Channel ownership (#7721)"); v7 owns :edge, which lags v6 between syncs and
+# so misses v6 relay fixes (#23985). :latest is v5's channel and lacks v6
+# entrypoint features such as the krun VM console (#12278, #13248). Pin another
+# tag with HIVE_CONTRIBUTOR_IMAGE.
+hive_image := env("HIVE_CONTRIBUTOR_IMAGE", "ghcr.io/hivecommons/hive-contributor:candidate")
+# The hosted hub moved to hive.hivecommons.dev on 2026-09-04; the old
+# hive.kubestellar.io host answers every path with a 301 to the new one, which
+# a WebSocket handshake does not follow and `curl -sf` (no -L) reports as
+# unreachable (#7624). The legacy value is still recognised below as "not
+# set" so a stale export gets the hive lookup instead of a dead connection.
+hive_hub := env("HIVE_HUB", "wss://hive.hivecommons.dev/contribute")
+legacy_hive_hub := "wss://hive.kubestellar.io/contribute"
+config_dir := env("HIVE_CONTRIBUTOR_CONFIG_DIR", env("HOME") + "/.config/hive")
 # Container runtime for containerized mode. Empty = auto-detect (docker, then
 # podman — Docker wins on discovery order, not isolation posture; see the
 # posture note above the detect logic in contribute-hive, and #2535).
 # Set HIVE_CONTAINER_RUNTIME=podman to force rootless podman, or =docker.
 container_runtime := env("HIVE_CONTAINER_RUNTIME", "")
 
+# Shared contributor workload ceiling. The container runtime and Kubernetes
+# recipes render their native unit spelling from these values so the default
+# envelope cannot drift between the two deployment paths.
+contributor_memory_limit_gib := "4"
+contributor_cpu_limit := "2"
+
 # Show available commands
 default:
     @just --list
+
+# Explicitly verifies streaming tool calls against an already-running local
+# MLX-LM server, then persists only Pi's mlx provider. Never downloads weights.
+[positional-arguments]
+contribute-mlx-setup model verify:
+    node bin/mlx-backend.js configure "$1" "$2"
+
+# Starts only an explicitly chosen, already-downloaded model on Mac loopback.
+[positional-arguments]
+contribute-mlx-serve model:
+    node bin/mlx-backend.js serve "$1"
+
+# Apple MLX is an inference engine for Pi, not a separate coding CLI.
+[positional-arguments]
+contribute-mlx mode="docker":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    _MLX_REQUESTED_MODEL="${AGENT_MODEL:-}"
+    _MLX_REQUESTED_RUNTIME="${HIVE_CONTAINER_RUNTIME:-}"
+    if [[ -f "{{config_dir}}/contributor.env" ]]; then
+      source "{{config_dir}}/contributor.env"
+    fi
+    if [[ -n "$_MLX_REQUESTED_MODEL" ]]; then
+      AGENT_MODEL="$_MLX_REQUESTED_MODEL"
+    fi
+    if [[ -n "$_MLX_REQUESTED_RUNTIME" ]]; then
+      HIVE_CONTAINER_RUNTIME="$_MLX_REQUESTED_RUNTIME"
+    fi
+    if [[ "${AGENT_MODEL:-}" != mlx/* ]]; then
+      echo "ERROR: Select your verified MLX model first: export AGENT_MODEL=mlx/<model-id-or-absolute-path>"
+      echo "  Setup: just contribute-mlx-setup <model-id-or-absolute-path> --verify-tools"
+      exit 1
+    fi
+    case "$1" in
+      docker)
+        if [[ "${HIVE_CONTAINER_RUNTIME:-docker}" != "docker" ]]; then
+          echo "ERROR: Apple MLX requires Docker Desktop 4.34+ host networking, not Podman machine."
+          exit 1
+        fi
+        export HIVE_CONTAINER_RUNTIME=docker
+        ;;
+      local) ;;
+      *) echo "ERROR: MLX mode must be docker or local; Kubernetes cannot reach Mac loopback."; exit 1 ;;
+    esac
+    export AGENT_MODEL
+    export HIVE_MLX_LAUNCH_MODEL="$AGENT_MODEL"
+    just --justfile "{{justfile_directory()}}/Justfile" contribute-hive pi "$1"
+
+# Run the live run-level acceptance test (#8466 layer 2). Requires HIVE_URL and
+# HIVE_TOKEN like the rest of src/test, plus HIVE_RUNS_E2E_KEY or
+# HIVE_RUNS_E2E_REPO/HIVE_RUNS_E2E_ISSUE for the pinned run/spec issue.
+runs-e2e:
+    cd src && go test -tags integration ./test -run Runs
+
+# Run the v6 live run-surface acceptance test (#8466 layer 2 v6). Requires the
+# same HIVE_URL/HIVE_TOKEN and HIVE_RUNS_E2E_* target variables as runs-e2e.
+runs-e2e-v6:
+    cd src && go test -tags integration ./test -run RunsE2EV6
 
 [private]
 check-version skip="false":
     #!/usr/bin/env bash
     if [[ "{{skip}}" == "true" || "${HIVE_SKIP_VERSION_CHECK:-}" == "true" ]]; then exit 0; fi
     LOCAL=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-    git fetch origin v4 --quiet 2>/dev/null || true
-    REMOTE=$(git rev-parse --short origin/v4 2>/dev/null || echo "unknown")
+    # Compare against the checked-out line, not a hard-coded branch: a v5 or
+    # v6 checkout at its own tip must not be told to pull v4 (#8071). A
+    # detached HEAD has no line to compare against, so it is not checked.
+    BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "HEAD")
+    if [[ "$BRANCH" == "HEAD" ]]; then echo "✓ Detached HEAD (${LOCAL}); skipping branch freshness check"; exit 0; fi
+    git fetch origin "$BRANCH" --quiet 2>/dev/null || true
+    REMOTE=$(git rev-parse --short "origin/$BRANCH" 2>/dev/null || echo "unknown")
     if [[ "$LOCAL" != "$REMOTE" && "$REMOTE" != "unknown" ]]; then
-      echo "✗ Version check failed (local: ${LOCAL}, latest: ${REMOTE})"
-      echo "  Run: git pull origin v4"
+      echo "✗ Version check failed (local: ${LOCAL}, latest: ${REMOTE} on ${BRANCH})"
+      echo "  Run: git pull origin ${BRANCH}"
       echo "  Or skip: export HIVE_SKIP_VERSION_CHECK=true"
       exit 1
     fi
@@ -43,13 +123,31 @@ check-version skip="false":
 # Read-only preflight: is this machine ready to contribute? Checks the
 # agent backend CLI (the thing most likely to fail) BEFORE any credential is
 # written to disk or a contributor slot is registered with the hub. Safe to
-# run as many times as you like — it writes nothing.
+# run as many times as you like — it writes no credential; a pass records the
+# backend's name in checked-backends so the Hives overlay offers it for relays.
 # Usage: just contribute-check claude
 [private]
 contribute-check-backend backend="claude":
     #!/usr/bin/env bash
     set -euo pipefail
+    # config/backends.conf KNOWN_BACKENDS is the single source of truth for the
+    # supported set (#13262, #13263); the case below only adds per-CLI probes.
+    # shellcheck source=config/backends.conf disable=SC1091
+    source "{{justfile_directory()}}/config/backends.conf"
+    case " ${KNOWN_BACKENDS} " in
+      *" {{backend}} "*) ;;
+      *)
+        echo "ERROR: Unknown backend '{{backend}}'. Supported: ${KNOWN_BACKENDS// /, }"
+        exit 1
+        ;;
+    esac
     echo "── Preflight: {{backend}} CLI ──"
+    # Say which CLI this probes. It is the HOST's copy, which is what local
+    # mode runs and what container mode stages a sign-in from — but container
+    # mode (the default) executes the copy baked into the contributor image,
+    # so a passing host probe does not prove the image ships the CLI (#7661:
+    # setup said omp was ready, the container said `omp CLI not found`).
+    echo "(host CLI — used by 'just contribute-hive {{backend}} local'; container mode runs the copy inside the image)"
     case "{{backend}}" in
       claude)
         if ! command -v claude &>/dev/null; then
@@ -58,6 +156,7 @@ contribute-check-backend backend="claude":
         fi
         if claude -p "reply with OK" --max-turns 1 2>/dev/null | grep -qi "ok"; then
           echo "Claude Code authenticated and working."
+          echo "  Effort: export AGENT_REASONING_EFFORT=low|medium|high|xhigh|max (unset = Claude Code's default)"
         else
           echo ""
           echo "Claude Code needs authentication."
@@ -75,19 +174,19 @@ contribute-check-backend backend="claude":
           exit 1
         fi
         ;;
-      gemini)
-        if command -v gemini &>/dev/null; then
-          echo "Gemini CLI detected — run 'gemini auth login' if not already authenticated."
+      aider)
+        if command -v aider &>/dev/null; then
+          echo "aider detected — export the API key for your chosen provider for containerized runs."
         else
-          echo "ERROR: Gemini CLI not installed."
+          echo "ERROR: aider not found. Install: https://aider.chat/docs/install.html"
           exit 1
         fi
         ;;
       bob)
         if command -v bob &>/dev/null; then
           # Bob's browser SSO flow cannot complete in a container, so the
-          # containerized path needs BOBSHELL_API_KEY exported in your shell.
-          echo "Bob CLI detected — export BOBSHELL_API_KEY for containerized runs."
+          # containerized path needs BOB_API_KEY (or BOBSHELL_API_KEY) exported in your shell.
+          echo "Bob CLI detected — export BOB_API_KEY for containerized runs."
         else
           echo "ERROR: Bob CLI not found."
           exit 1
@@ -137,6 +236,9 @@ contribute-check-backend backend="claude":
             exit 1
           fi
           echo "HIVE_BACKEND_READINESS=${PI_READINESS}"
+          if [[ "${AGENT_MODEL}" == mlx/* ]]; then
+            node bin/mlx-backend.js check "${AGENT_MODEL}"
+          fi
           echo "  Credential presence is reported as configured_unverified, never as proof of authentication."
         else
           echo "ERROR: Pi CLI not found. Install: curl -fsSL https://pi.dev/install.sh | sh"
@@ -155,11 +257,11 @@ contribute-check-backend backend="claude":
         if [[ -z "${HIVE_LITELLM_ENDPOINT:-}" ]]; then
           echo "ERROR: HIVE_LITELLM_ENDPOINT not set."
           echo "  export HIVE_LITELLM_ENDPOINT=https://your-litellm-host:4000"
-          echo "  export HIVE_LITELLM_API_KEY=sk-...   # only if your proxy requires a key"
+          echo "  export ANTHROPIC_API_KEY=sk-...   # inference key, if required"
           exit 1
         fi
-        if [[ -z "${HIVE_LITELLM_API_KEY:-}" ]]; then
-          echo "NOTE: HIVE_LITELLM_API_KEY not set — assuming your proxy accepts unauthenticated requests."
+        if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
+          echo "NOTE: ANTHROPIC_API_KEY not set — assuming your proxy accepts unauthenticated inference."
         fi
         echo "LiteLLM endpoint: ${HIVE_LITELLM_ENDPOINT}"
         echo "  Claude Code will run with ANTHROPIC_BASE_URL=${HIVE_LITELLM_ENDPOINT}"
@@ -175,11 +277,22 @@ contribute-check-backend backend="claude":
           # confinement mechanism at all" list) — Container is the only mode
           # with any host boundary, and is now possible: src/Dockerfile.contributor
           # installs the agy binary (#5048; it did not before). agy signs in
-          # through an interactive Google OAuth flow with no API-key mode, so
-          # sign in once — either on the host first (this recipe stages a
-          # signed-in ~/.gemini into the container) or interactively inside the
-          # container itself.
-          echo "  Recommended: sign in once (run: agy), then run this backend CONTAINERIZED:"
+          # through an interactive Google OAuth flow with no API-key mode.
+          # A host sign-in transfers only when agy wrote a credential FILE
+          # under ~/.gemini, and this recipe no longer stages it: a
+          # keyring-backed host login (agy logs "authenticated via keyring", no
+          # oauth_creds.json / token file) has nothing to transfer, and the
+          # host keyring is never mounted (#23921). The supported container
+          # sign-in is the interactive one inside the container. The host's
+          # agy home is never read (#23818); with HIVE_AGY_PERSIST_AUTH=1 in
+          # contributor.env that in-container sign-in is saved under the hive
+          # data directory (not mounted into the container) and reused by
+          # later bounded runs.
+          echo "  Sign in:   inside the CONTAINER when the relay banner appears (attach to the pane)."
+          echo "             A host sign-in is never staged; a keyring-backed host login cannot transfer (#23921)."
+          echo "  Persist:   set HIVE_AGY_PERSIST_AUTH=1 to reuse that in-container sign-in across bounded runs;"
+          echo "             without it, a sign-in lives in the disposable staged home and you sign in again next run."
+          echo "  Recommended: run this backend CONTAINERIZED:"
           echo "    just contribute-hive agy"
           echo "  Local mode has no sandbox for agy and REFUSES to launch unless you set"
           echo "  HIVE_AGY_DANGEROUSLY_RUN_UNCONFINED=1, which runs agy directly against your"
@@ -195,10 +308,111 @@ contribute-check-backend backend="claude":
           echo "opencode CLI detected ($(opencode --version 2>&1 | head -1))"
           echo "  Provider-agnostic (75+ providers); set model: export AGENT_MODEL=provider/model"
           echo "  Auth: run 'opencode auth login' — credential stored at ~/.local/share/opencode/auth.json"
-          echo "  opencode only runs in headless mode (CONTRIBUTOR_MODE=headless): 'opencode run' is its"
-          echo "  one-shot entry point and there is no interactive-tmux wiring for it."
+          echo "  opencode only runs in headless mode: 'opencode run' is its one-shot entry point and"
+          echo "  there is no interactive-tmux wiring for it, so contribute-hive selects headless for it."
         else
           echo "ERROR: opencode CLI not found. Install: https://opencode.ai/docs/"
+          exit 1
+        fi
+        ;;
+      qwen)
+        if command -v qwen &>/dev/null; then
+          echo "Qwen Code CLI detected ($(qwen --version 2>&1 | head -1))"
+          echo "  Headless only: qwen --approval-mode yolo --model MODEL prompt (positional prompt is one-shot)."
+          echo "  Auth: set OPENAI_API_KEY, DASHSCOPE_API_KEY or QWEN_API_KEY, or configure ~/.qwen/settings.json;"
+          echo "  an OpenAI-compatible gateway works via --openai-base-url/--openai-api-key."
+          echo "  qwen has no sandbox hive can claim: an invalid --sandbox value still exits 0 in 0.30.0, so"
+          echo "  local mode refuses to launch without HIVE_QWEN_DANGEROUSLY_RUN_UNCONFINED=1."
+        else
+          echo "ERROR: qwen CLI not found. Install: npm install -g @qwen-code/qwen-code"
+          exit 1
+        fi
+        ;;
+      crush)
+        if command -v crush &>/dev/null; then
+          echo "Crush CLI detected ($(crush --version 2>&1 | head -1))"
+          echo "  Headless only: crush run -y --model provider/model prompt"
+          echo "  Auth: configure a provider once interactively (config at ~/.config/crush/crush.json,"
+          echo "  see 'crush dirs') or set a provider key such as ANTHROPIC_API_KEY or OPENAI_API_KEY."
+          echo "  crush -y blocks dangerous commands by vendor patterns hive cannot verify, so local"
+          echo "  mode refuses to launch without HIVE_CRUSH_DANGEROUSLY_RUN_UNCONFINED=1."
+        else
+          echo "ERROR: crush CLI not found. Install: https://github.com/charmbracelet/crush/releases"
+          exit 1
+        fi
+        ;;
+      droid)
+        if command -v droid &>/dev/null; then
+          echo "Factory Droid CLI detected ($(droid --version 2>&1 | head -1))"
+          echo "  Headless only: droid exec --auto high --model MODEL prompt (exec is its non-interactive mode)."
+          echo "  Auth: export FACTORY_API_KEY=... (a browser /login on the host is the other path)."
+          echo "  droid --auto is an autonomy level, not a sandbox, and --skip-permissions-unsafe is never wired;"
+          echo "  local mode refuses to launch without HIVE_DROID_DANGEROUSLY_RUN_UNCONFINED=1."
+        else
+          echo "ERROR: droid CLI not found. Install: npm install -g @factory/cli"
+          exit 1
+        fi
+        ;;
+      codewhale)
+        if command -v codewhale &>/dev/null; then
+          echo "CodeWhale CLI detected ($(codewhale --version 2>&1 | head -1))"
+          echo "  Headless only: codewhale exec --auto --model provider/model prompt"
+          echo "  Auth: set the provider key (default provider deepseek: DEEPSEEK_API_KEY) or run 'codewhale auth set'."
+          echo "  exec --auto grants Full Access with no shell sandbox, so local mode refuses without"
+          echo "  HIVE_CODEWHALE_DANGEROUSLY_RUN_UNCONFINED=1."
+        else
+          echo "ERROR: codewhale CLI not found. Install: npm install -g codewhale"
+          exit 1
+        fi
+        ;;
+      kiro)
+        if command -v kiro-cli &>/dev/null; then
+          echo "Kiro CLI detected ($(kiro-cli --version 2>&1 | head -1))"
+          echo "  Headless only: kiro-cli chat --no-interactive --agent-engine v3 --trust-all-tools --model MODEL prompt"
+          echo "  Auth: export KIRO_API_KEY=... or sign in with 'kiro-cli login' (browser OAuth or device flow)."
+          echo "  --trust-all-tools lets the model run any tool without confirmation and is not a boundary;"
+          echo "  local mode refuses to launch without HIVE_KIRO_DANGEROUSLY_RUN_UNCONFINED=1."
+        else
+          echo "ERROR: kiro-cli CLI not found. Install: https://kiro.dev/docs/cli/"
+          exit 1
+        fi
+        ;;
+      grok)
+        if command -v grok &>/dev/null; then
+          echo "Grok Build CLI detected ($(grok --version 2>&1 | head -1))"
+          echo "  Headless only: grok --permission-mode bypassPermissions --model MODEL -p prompt"
+          echo "  Auth: export XAI_API_KEY=... or run 'grok login' (device-code flow works headless)."
+          echo "  Note: an org policy can refuse headless or always-approve runs regardless of local flags."
+          echo "  Local mode refuses to launch without HIVE_GROK_DANGEROUSLY_RUN_UNCONFINED=1."
+        else
+          echo "ERROR: grok CLI not found. Install: https://x.ai/cli/install.sh"
+          exit 1
+        fi
+        ;;
+      hermes)
+        if command -v hermes &>/dev/null; then
+          echo "Hermes Agent CLI detected ($(hermes --version 2>&1 | head -1))"
+          echo "  Headless only: hermes --yolo --model MODEL -z prompt (one-shot mode; approvals auto-bypassed in -z)."
+          echo "  Auth: set a provider key (OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, ...) or configure ~/.hermes."
+          echo "  There is no confined one-shot posture to wire, so local mode refuses without"
+          echo "  HIVE_HERMES_DANGEROUSLY_RUN_UNCONFINED=1."
+        else
+          echo "ERROR: hermes CLI not found. Install: pip install hermes-agent"
+          exit 1
+        fi
+        ;;
+      openclaw)
+        if command -v openclaw &>/dev/null; then
+          echo "OpenClaw CLI detected ($(openclaw --version 2>&1 | head -1))"
+          echo "  Headless only: openclaw agent exec --config-override '{\"tools\":{\"exec\":{\"mode\":\"full\"}}}' --model MODEL prompt"
+          echo "  (isolated headless turn; the overlay sets the per-run exec posture and the CLI validates it)."
+          echo "  Auth: ambient stored credentials or a provider key in the environment (OPENAI_API_KEY, ANTHROPIC_API_KEY, ...);"
+          echo "  the overlay cannot be combined with --auth-env-only, so hive never pins credentials to the environment."
+          echo "  Host approvals in ~/.openclaw/state/openclaw.sqlite can narrow, never widen, the per-run posture."
+          echo "  The overlay is approval policy, not a sandbox: local mode refuses without"
+          echo "  HIVE_OPENCLAW_DANGEROUSLY_RUN_UNCONFINED=1."
+        else
+          echo "ERROR: openclaw CLI not found. Install: npm install -g openclaw"
           exit 1
         fi
         ;;
@@ -209,6 +423,24 @@ contribute-check-backend backend="claude":
           echo "  Set KILO_AUTH_CONTENT or KILO_API_KEY (optionally KILO_ORG_ID); do not mount Kilo config."
         else
           echo "ERROR: kilo CLI not found. Install @kilocode/cli: https://kilo.ai/docs/code-with-ai/platforms/cli"
+          exit 1
+        fi
+        ;;
+      openhands)
+        if command -v openhands &>/dev/null; then
+          echo "OpenHands CLI detected ($(openhands --version 2>&1 | head -1))"
+          echo "  Headless only: openhands --headless -t \"<prompt>\" --always-approve --override-with-envs"
+          echo "  Model:  export AGENT_MODEL=provider/model (any litellm model id; forwarded as LLM_MODEL)"
+          echo "  Auth:   export LLM_API_KEY=... (and LLM_BASE_URL for an OpenAI-compatible gateway),"
+          echo "          or run 'openhands' once interactively (credential stored at ~/.openhands/settings.json)"
+          echo "  openhands has NO sandbox on this path (its Docker sandbox exists only behind 'openhands serve');"
+          echo "  local mode refuses to launch without HIVE_OPENHANDS_DANGEROUSLY_RUN_UNCONFINED=1."
+          echo "  Note: the contributor image does not ship openhands (needs Python 3.12; the image is bookworm/3.11)."
+          if [[ -z "${LLM_API_KEY:-}" && ! -s "${OPENHANDS_PERSISTENCE_DIR:-$HOME/.openhands}/settings.json" ]]; then
+            echo "  WARNING: no LLM_API_KEY and no ~/.openhands/settings.json — openhands will fail at task time."
+          fi
+        else
+          echo "ERROR: openhands CLI not found. Install: uv tool install openhands --python 3.12 (https://docs.openhands.dev/openhands/usage/cli/installation)"
           exit 1
         fi
         ;;
@@ -231,20 +463,111 @@ contribute-check-backend backend="claude":
           exit 1
         fi
         ;;
+      cline)
+        echo "Cline requires cline@3.0.74 and a current crux exposing cline-turn."
+        echo "Run cline auth with a dedicated API-key provider, then export AGENT_MODEL=provider/model."
+        "${HIVE_CLINE_RUNNER:-crux}" cline-turn --model "${AGENT_MODEL:-}" --check
+        ;;
+      omp)
+        if command -v omp &>/dev/null; then
+          echo "OMP CLI detected ($(omp --version 2>&1 | head -1))"
+          echo "  Set model: export AGENT_MODEL=provider/model"
+          echo "  Sign in on this host (run: omp, complete its provider setup, quit) — container mode"
+          echo "  stages that sign-in from ~/.omp/agent (#7678); a provider API key in the environment"
+          echo "  (ANTHROPIC_API_KEY, OPENAI_API_KEY, …) is forwarded as well."
+          echo "  OMP is interactive-only; Hive does not claim a generic authentication probe or headless mode."
+          # Say what container mode will actually stage — which providers are
+          # signed in on this host and which of them the selection keeps — so
+          # a missing sign-in is caught here, not discovered as the setup
+          # wizard inside a container whose relay is waiting at it (#7678).
+          # Provider NAMES only; credential values are never read out.
+          node bin/omp-backend.js --describe "${HOME}/.omp" "${AGENT_MODEL:-}" | sed 's/^/  /'
+        else
+          echo "ERROR: OMP CLI not found. Install: https://github.com/can1357/oh-my-pi"
+          exit 1
+        fi
+        ;;
+      omnigent)
+        if command -v omnigent &>/dev/null; then
+          echo "Omnigent CLI detected ($(omnigent --version 2>&1 | head -1))"
+          echo "  Meta-harness for Claude Code, Codex, Cursor, Pi, and custom agents."
+          echo "  Auth: export ANTHROPIC_API_KEY=..., OPENAI_API_KEY=..., or GEMINI_API_KEY=..."
+          echo "        (persisted ~/.omnigent/auth_tokens.json / config.yaml credentials are staged too)"
+          echo "  Hive launches 'omnigent run --server local': a remote server default from"
+          echo "  'omnigent login <url>' is NOT honoured — remote-server mode is unsupported."
+          echo "  omnigent has NO OS sandbox on the local CLI path; local mode refuses to launch without"
+          echo "  HIVE_OMNIGENT_DANGEROUSLY_RUN_UNCONFINED=1."
+          if [[ -z "${ANTHROPIC_API_KEY:-}" && -z "${OPENAI_API_KEY:-}" && -z "${GEMINI_API_KEY:-}" && -z "${DATABRICKS_TOKEN:-}" && -z "${OMNIGENT_API_KEY:-}" && ! -s "$HOME/.omnigent/auth_tokens.json" && ! -s "$HOME/.omnigent/config.yaml" && ! -s "$HOME/.databrickscfg" ]]; then
+            echo "  WARNING: no provider API key and no ~/.omnigent credentials found — omnigent may fail at task time."
+          fi
+        else
+          echo "ERROR: omnigent CLI not found. Install: https://github.com/omnigent-ai/omnigent"
+          exit 1
+        fi
+        ;;
+      fakeclaude)
+        # The fake-hub fixture CLI (#24541): not a real vendor CLI and never
+        # installed system-wide. A checkout has it at bin/fakehub/fake-claude;
+        # the hive-fakehub image ships it at /usr/local/bin. The probe accepts
+        # either so `just contribute-check fakeclaude` works from both.
+        if command -v fake-claude &>/dev/null; then
+          echo "fake-claude fixture CLI detected ($(command -v fake-claude))."
+          echo "  No credential needed: it is the fake AI tool of the fake-hub fixture."
+          echo "  Point the relay at a fake hub (see src/docs/fakehub-fixture.md), never at a real hive."
+        elif [[ -x "{{justfile_directory()}}/bin/fakehub/fake-claude" ]]; then
+          echo "fake-claude fixture CLI found in this checkout (bin/fakehub/fake-claude)."
+          echo "  Put bin/fakehub on PATH to run the relay with AGENT_BACKEND=fakeclaude."
+          echo "  No credential needed: it is the fake AI tool of the fake-hub fixture."
+        else
+          echo "ERROR: fake-claude not found (expected bin/fakehub/fake-claude in a checkout, or /usr/local/bin/fake-claude in the hive-fakehub image)."
+          exit 1
+        fi
+        ;;
       *)
-        echo "ERROR: Unknown backend '{{backend}}'. Supported: claude, copilot, goose, codex, pi, bob, agy, litellm, opencode, kilo, muse"
+        echo "ERROR: Unknown backend '{{backend}}'. Supported: ${KNOWN_BACKENDS// /, }"
         exit 1
         ;;
     esac
     echo "✓ {{backend}} preflight passed."
+    # #24315: relays may only use a backend that passed here. A name only.
+    # Recording it is not part of the check: a failed write warns and the
+    # preflight still passes, but the failure is never silent.
+    _CHECKED="{{config_dir}}/checked-backends"
+    if ! grep -qxF "{{backend}}" "$_CHECKED" 2>/dev/null; then
+      if ! { mkdir -p -m 700 "{{config_dir}}" && printf '%s\n' "{{backend}}" >> "$_CHECKED"; } 2>/dev/null; then
+        echo "⚠ could not record {{backend}} in ${_CHECKED}; the Hives overlay will not offer it for relays." >&2
+      fi
+    fi
 
-# Read-only preflight you can run standalone, any time, before setup — checks
-# the agent backend CLI without writing a credential or registering with the
-# hub. Run this FIRST if you're not sure your machine is ready.
+# Read-only preflight: check the backend CLI and the selected hive's admission
+# policy without writing a credential or registering with the hub.
 # Usage: just contribute-check claude
 contribute-check backend="claude": (contribute-check-backend backend)
-    @echo ""
-    @echo "✓ Machine looks ready for 'just contribute-setup {{backend}}'."
+    #!/usr/bin/env bash
+    set -euo pipefail
+    _EXPLICIT_HUB="${HIVE_HUB:-}"
+    _REQUESTED_MODEL="${AGENT_MODEL:-}"
+    _REQUESTED_EFFORT="${AGENT_REASONING_EFFORT:-}"
+    if [[ -f "{{config_dir}}/contributor.env" ]]; then
+      set -a
+      source "{{config_dir}}/contributor.env"
+      set +a
+    fi
+    # The saved registration token belongs to the saved hive: never send it to
+    # a different one named with HIVE_HUB.
+    if [[ -n "$_EXPLICIT_HUB" && "$_EXPLICIT_HUB" != "${HIVE_HUB:-}" ]]; then
+      export HIVE_REGISTRATION_TOKEN=""
+    fi
+    if command -v node >/dev/null 2>&1; then
+      HIVE_HUB="${_EXPLICIT_HUB:-${HIVE_HUB:-{{hive_hub}}}}" AGENT_BACKEND="{{backend}}" \
+        AGENT_MODEL="${_REQUESTED_MODEL:-${AGENT_MODEL:-}}" \
+        AGENT_REASONING_EFFORT="${_REQUESTED_EFFORT:-${AGENT_REASONING_EFFORT:-}}" \
+        node "{{justfile_directory()}}/bin/contributor-relay.js" --check-admission
+    else
+      echo "NOTE: Node.js is not installed; hive admission will be checked inside the contributor container." >&2
+    fi
+    echo ""
+    echo "✓ Machine looks ready for 'just contribute-setup {{backend}}'."
 
 # End-to-end smoke of the contributor backend integration: the real relay
 # against a fake hub, and — where a CLI + credential exist locally — the real
@@ -256,29 +579,19 @@ contribute-check backend="claude": (contribute-check-backend backend)
 backend-smoke backends="claude codex":
     HIVE_SMOKE_BACKENDS="{{backends}}" bash bin/test_backend_smoke.sh
 
-# Contract tests for bin/issue-classifier.sh (tier, tracker, lane, cluster
-# rules that route actionable issues). Hermetic: no network, no /var writes.
-# Usage: just test-issue-classifier
+# Contract tests for the pre-kick issue classifier (bin/issue-classifier.sh):
+# tiers, model recommendations, trackers, lanes and clustering, run against a
+# path-rewritten copy in a temp dir — hermetic, no /var/run or /etc/hive.
+# Wire this into .github/workflows/v2-ci.yml next to test_enumerate_actionable.sh
+# so it runs in CI too (tracked in the issue that introduced the suite).
 test-issue-classifier:
     bash bin/test_issue_classifier.sh
 
-# Contract tests for bin/pr-cluster-detector.sh (label-combo and failure-mode
-# clusters, de-duplication across clusters). Hermetic: no network, no /var writes.
-# Usage: just test-pr-cluster-detector
-test-pr-cluster-detector:
-    bash bin/test_pr_cluster_detector.sh
-
-# Contract tests for bin/kick-outcome-tracker.sh (outcome seeds after a kicking
-# tick, resolution once the cooldown passes, effectiveness arithmetic).
-# Hermetic: every path is an env override into a temp dir, no network, no /var writes.
-# Usage: just test-kick-outcome-tracker
-test-kick-outcome-tracker:
-    bash bin/test_kick_outcome_tracker.sh
-
-# Contract tests for bin/hive-open-pr.sh (the agent PR-request chokepoint):
-# argument validation, empty base when omitted, JSON escaping, ignored gh flags.
-# Hermetic: request dir is a temp dir, no network, no /var writes.
-# Usage: just test-hive-open-pr
+# Contract tests for the agent PR-request wrapper (bin/hive-open-pr.sh):
+# flag parsing, empty-body refusal, body sourcing, --issues normalization,
+# request JSON structure and the python3-less fallback escaper — hermetic via
+# HIVE_OPEN_PR_REQ_DIR and a throwaway git repo.
+# Wired into .github/workflows/v2-ci.yml next to test_hive_open_issue.sh.
 test-hive-open-pr:
     bash bin/test_hive_open_pr.sh
 
@@ -290,13 +603,13 @@ test-hive-open-pr:
 contribute-setup backend="claude": check-version (contribute-check-backend backend)
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ "{{hive_hub}}" == "wss://hive.kubestellar.io/contribute" ]]; then
+    if [[ "{{hive_hub}}" == "wss://hive.hivecommons.dev/contribute" || "{{hive_hub}}" == "{{legacy_hive_hub}}" ]]; then
       echo "HIVE_HUB not set — looking up your hives..."
       echo ""
       _TOKEN=$(gh auth token 2>/dev/null || echo "")
       HIVE_LIST=""
       if [[ -n "$_TOKEN" ]]; then
-        MY_HIVES=$(curl -sf -H "Authorization: Bearer ${_TOKEN}" "https://hive.kubestellar.io/api/saas/my-hives" 2>/dev/null || echo "")
+        MY_HIVES=$(curl -sf -H "Authorization: Bearer ${_TOKEN}" "https://hive.hivecommons.dev/api/saas/my-hives" 2>/dev/null || echo "")
         if [[ -n "$MY_HIVES" ]]; then
           # /api/saas/my-hives answers with "hives": null for an account that
           # owns no SaaS-hosted hive — the normal case for a contributor who
@@ -313,11 +626,12 @@ contribute-setup backend="claude": check-version (contribute-check-backend backe
           # never let jq's exit status abort the lookup. An empty result here
           # is a valid answer that means "fall through to the registry".
           HIVE_LIST=$(echo "$MY_HIVES" | jq -r '(.hives // empty) | select(type == "array") | .[] | select(type == "object") | "\(.id)|\(.name // .project_name // .id)"' 2>/dev/null || true)
+          HIVES_JSON="$MY_HIVES"
         fi
       fi
       if [[ -z "$HIVE_LIST" ]]; then
-        HIVES_JSON=$(curl -sf "https://hive.kubestellar.io/api/registry" 2>/dev/null) || {
-          echo "ERROR: Could not reach hive.kubestellar.io"
+        HIVES_JSON=$(curl -sf "https://hive.hivecommons.dev/api/registry" 2>/dev/null) || {
+          echo "ERROR: Could not reach hive.hivecommons.dev"
           echo "Set HIVE_HUB manually: export HIVE_HUB=wss://<hive>/contribute"
           exit 1
         }
@@ -326,7 +640,7 @@ contribute-setup backend="claude": check-version (contribute-check-backend backe
         HIVE_LIST=$(echo "$HIVES_JSON" | jq -r '(.hives // empty) | select(type == "array") | .[] | select(type == "object" and .online == true) | "\(.id)|\(.name // .id)"' 2>/dev/null || true)
       fi
       if [[ -z "$HIVE_LIST" ]]; then
-        echo "No hives available. Check https://hive.kubestellar.io"
+        echo "No hives available. Check https://hive.hivecommons.dev"
         echo "Or set the hub directly: export HIVE_HUB=wss://<hive>/contribute"
         exit 1
       fi
@@ -346,21 +660,32 @@ contribute-setup backend="claude": check-version (contribute-check-backend backe
         exit 1
       fi
       SELECTED="${HIVE_IDS[$((CHOICE-1))]}"
-      if [[ "$SELECTED" == hosted-* ]]; then
-        export HIVE_HUB="wss://${SELECTED}.hive.kubestellar.io/contribute"
+      # Prefer the registry entry's dashboardUrl regardless of id shape: for
+      # hosted-* (e.g. LKE slot) hives, <id>.hive.hivecommons.dev serves an
+      # HTML error page on the contributor API/WS paths, while dashboardUrl
+      # serves them correctly. Fall back to the derived <id> host only when
+      # the registry has no dashboardUrl for this entry.
+      DASH_URL=$(echo "$HIVES_JSON" | jq -r --arg id "$SELECTED" '.hives[] | select(.id==$id) | .dashboardUrl' 2>/dev/null || echo "")
+      if [[ -n "$DASH_URL" && "$DASH_URL" != "null" ]]; then
+        DASH_URL=$(echo "$DASH_URL" | sed 's|^http://|ws://|;s|^https://|wss://|')
+        export HIVE_HUB="${DASH_URL}/contribute"
       else
-        DASH_URL=$(echo "$HIVES_JSON" | jq -r --arg id "$SELECTED" '.hives[] | select(.id==$id) | .dashboardUrl' 2>/dev/null || echo "")
-        if [[ -n "$DASH_URL" ]]; then
-          DASH_URL=$(echo "$DASH_URL" | sed 's|^http://|ws://|;s|^https://|wss://|')
-          export HIVE_HUB="${DASH_URL}/contribute"
-        else
-          export HIVE_HUB="wss://${SELECTED}.hive.kubestellar.io/contribute"
-        fi
+        export HIVE_HUB="wss://${SELECTED}.hive.hivecommons.dev/contribute"
       fi
       echo ""
       echo "Selected: ${HIVE_HUB}"
       echo "TIP: Next time, run: export HIVE_HUB=${HIVE_HUB}"
       echo ""
+    fi
+    _HUB="${HIVE_HUB:-{{hive_hub}}}"
+    if command -v node >/dev/null 2>&1; then
+      # Only a warning here: a model exception can be granted only to someone
+      # who has registered. Starting the contributor checks again and stops.
+      HIVE_HUB="$_HUB" HIVE_REGISTRATION_TOKEN="" AGENT_BACKEND="{{backend}}" \
+        node "{{justfile_directory()}}/bin/contributor-relay.js" --check-admission \
+        || echo "NOTE: Setup will continue, but change the model or effort, or ask a maintainer for an exception, before you start the contributor." >&2
+    else
+      echo "NOTE: Node.js is not installed; hive admission will be checked inside the contributor container." >&2
     fi
     mkdir -p "{{config_dir}}"
     echo "=== Hive Contributor Setup (ClankeR) ==="
@@ -376,12 +701,29 @@ contribute-setup backend="claude": check-version (contribute-check-backend backe
     if gh auth status &>/dev/null; then
       GH_USER=$(gh api user --jq '.login' 2>/dev/null || echo "")
       echo "Already authenticated as: ${GH_USER}"
+      # hivecommons/hive#23930: without the workflow scope GitHub refuses to
+      # push a branch, or sync a fork, that carries upstream workflow changes.
+      GH_SCOPES=$(gh api -i user 2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes: *//p')
+      if [[ -n "$GH_SCOPES" && ",${GH_SCOPES// /}," != *",workflow,"* ]]; then
+        echo "WARNING: your GitHub token has no 'workflow' scope. When upstream changes a"
+        echo "         file in .github/workflows/, GitHub refuses to sync your fork or push"
+        echo "         your branch, and those tasks fail. Add it with:"
+        echo "           gh auth refresh -h github.com -s workflow"
+      fi
     else
       echo "Logging into GitHub..."
-      gh auth login --web --scopes "repo,read:org"
+      gh auth login --web --scopes "repo,read:org,workflow"
       GH_USER=$(gh api user --jq '.login' 2>/dev/null || echo "")
       echo "Authenticated as: ${GH_USER}"
     fi
+    # hivecommons/hive#18238: the agent can read this token. A fine-grained
+    # token cannot open pull requests upstream, so it is not recommended
+    # (hivecommons/hive#19145).
+    echo "NOTE: the agent you run for the hive can read this GitHub token. A classic"
+    echo "      token with the 'repo' scope can push to EVERY repository you can write to."
+    echo "      Do not swap it for a fine-grained token: one cannot open pull requests on"
+    echo "      the upstream repositories, so every task would fail. Narrowing this token"
+    echo "      is tracked in hivecommons/hive#19145."
     GH_TOKEN=$(gh auth token 2>/dev/null || echo "")
     if [[ -n "$GH_TOKEN" ]]; then
       echo "GH_TOKEN=${GH_TOKEN}" > "{{config_dir}}/gh-auth.env"
@@ -391,7 +733,6 @@ contribute-setup backend="claude": check-version (contribute-check-backend backe
 
     # ── Step 2: Register with hive hub ──
     echo "── Step 2/2: Hive Registration ──"
-    _HUB="${HIVE_HUB:-{{hive_hub}}}"
     HUB_HTTP=$(echo "$_HUB" | sed 's|^wss://|https://|;s|^ws://|http://|;s|/contribute$||')
     # SECURITY (H7 / CWE-522): Do NOT forward the contributor's GitHub PAT
     # (gh auth token) to the hub. HUB_HTTP is derived from a registry entry's
@@ -400,7 +741,7 @@ contribute-setup backend="claude": check-version (contribute-check-backend backe
     # and ignores any Authorization header, so no bearer token is sent here.
     RESPONSE=$(curl -sf --max-time 15 -X POST "${HUB_HTTP}/api/contribute/register" \
       -H "Content-Type: application/json" \
-      -d "{\"github_username\": \"${GH_USER}\"}" 2>/dev/null) || {
+      -d "{\"github_username\": \"${GH_USER}\", \"client\": {\"name\": \"contribute-setup\"}}" 2>/dev/null) || {
         echo "ERROR: Registration failed. Is the hub running at ${HUB_HTTP}?"
         echo "  Check: curl -sf ${HUB_HTTP}/api/contribute/status"
         exit 1
@@ -457,7 +798,7 @@ contribute-setup backend="claude": check-version (contribute-check-backend backe
     else
       # MULTI-HUB PRESERVATION (#4408). contributor.env carries positional,
       # comma-separated HIVE_HUB / HIVE_REGISTRATION_TOKEN / CONTRIBUTOR_ID
-      # lists (bin/contributor-relay.sh pairs them by index). This block used to
+      # lists (bin/contributor-relay.js pairs them by index). This block used to
       # `cat >` a SINGLE-hub file unconditionally, so a two-hive contributor who
       # ran contribute-setup against a hive they had not registered with yet
       # silently lost the credential for the first one — a live token that the
@@ -559,7 +900,7 @@ contribute-setup backend="claude": check-version (contribute-check-backend backe
 # REISSUES, once per hub, proving identity with your GitHub token
 # (POST /api/contribute/reissue-token). It then writes contributor.env with the
 # positional HIVE_HUB / HIVE_REGISTRATION_TOKEN / CONTRIBUTOR_ID lists aligned
-# in the SAME ORDER, which is what bin/contributor-relay.sh pairs by index. A
+# in the SAME ORDER, which is what bin/contributor-relay.js pairs by index. A
 # multi-hive contributor doing this by hand had to rotate per hub and rebuild
 # those lists without transposing them; the relay refuses to start if the
 # lengths disagree and misbehaves silently if the order is wrong.
@@ -592,6 +933,14 @@ contribute-move backend="claude": check-version (contribute-check-backend backen
 
     CONF="{{config_dir}}/contributor.env"
     mkdir -p "{{config_dir}}"
+    if [ -f "{{config_dir}}/profiles.yml" ] && [ "${HIVE_FORCE_MOVE:-}" != "1" ]; then
+      echo "ERROR: {{config_dir}}/profiles.yml exists, so contributor.env is generated by hivectl profiles."
+      echo "       'just contribute-move' rewrites contributor.env behind profiles.yml and is unsafe here."
+      echo "       Use: hivectl hives reissue <name> --hub <wss://hive/contribute>"
+      echo "       Or move a credential with: hivectl hives export ...; hivectl hives import ..."
+      echo "       Set HIVE_FORCE_MOVE=1 only if you intentionally want the legacy contributor.env rewrite."
+      exit 1
+    fi
     echo "=== Move contributor identity to this machine (ClankeR) ==="
     echo "✓ Preflight passed — {{backend}} CLI is ready."
     echo ""
@@ -639,16 +988,33 @@ contribute-move backend="claude": check-version (contribute-check-backend backen
     if gh auth status &>/dev/null; then
       GH_USER=$(gh api user --jq '.login' 2>/dev/null || echo "")
       echo "Already authenticated as: ${GH_USER}"
+      # hivecommons/hive#23930: without the workflow scope GitHub refuses to
+      # push a branch, or sync a fork, that carries upstream workflow changes.
+      GH_SCOPES=$(gh api -i user 2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes: *//p')
+      if [[ -n "$GH_SCOPES" && ",${GH_SCOPES// /}," != *",workflow,"* ]]; then
+        echo "WARNING: your GitHub token has no 'workflow' scope. When upstream changes a"
+        echo "         file in .github/workflows/, GitHub refuses to sync your fork or push"
+        echo "         your branch, and those tasks fail. Add it with:"
+        echo "           gh auth refresh -h github.com -s workflow"
+      fi
     else
       echo "Logging into GitHub..."
-      gh auth login --web --scopes "repo,read:org"
+      gh auth login --web --scopes "repo,read:org,workflow"
       GH_USER=$(gh api user --jq '.login' 2>/dev/null || echo "")
       echo "Authenticated as: ${GH_USER}"
     fi
+    # hivecommons/hive#18238: the agent can read this token. A fine-grained
+    # token cannot open pull requests upstream, so it is not recommended
+    # (hivecommons/hive#19145).
+    echo "NOTE: the agent you run for the hive can read this GitHub token. A classic"
+    echo "      token with the 'repo' scope can push to EVERY repository you can write to."
+    echo "      Do not swap it for a fine-grained token: one cannot open pull requests on"
+    echo "      the upstream repositories, so every task would fail. Narrowing this token"
+    echo "      is tracked in hivecommons/hive#19145."
     GH_TOKEN=$(gh auth token 2>/dev/null || echo "")
     if [[ -z "$GH_USER" || -z "$GH_TOKEN" ]]; then
       echo "ERROR: could not read your GitHub identity or token from gh."
-      echo "  Try: gh auth login --web --scopes 'repo,read:org'"
+      echo "  Try: gh auth login --web --scopes 'repo,read:org,workflow'"
       exit 1
     fi
     # gh-auth.env is the second file contribute-hive hard-requires, and nothing
@@ -813,31 +1179,96 @@ contribute-move backend="claude": check-version (contribute-check-backend backen
 # Usage: just contribute-hive              (container, default CLI from setup)
 #        just contribute-hive copilot      (container, copilot backend)
 #        just contribute-hive claude local  (UNCONFINED, on your host — see #4918)
+#        just contribute-hive omp krun     (container in a krun microVM — #12199)
+#        just contribute-hive-instance acme (isolated relay for profile acme)
+#
+# Accepted modes: docker (the default container mode), local, krun. `krun` is
+# the same as HIVE_CONTAINER_OCI_RUNTIME=krun and goes through the same
+# preflight. An unknown backend or mode is refused before anything is pulled
+# or started (#13249).
 #
 # Container mode is the default and is the confined one. Local mode runs the
 # backend CLI as your own user on your own machine with permission gating
 # bypassed and no workspace confinement; the recipe warns about that at launch.
 # Runtime: auto-detects docker then podman (discovery order, not posture —
 # see src/docs/podman-rootless-ci.md); force with HIVE_CONTAINER_RUNTIME=podman
+# Hardened mode (opt-in): HIVE_CONTAINER_OCI_RUNTIME=krun runs the container in a
+# krun microVM under rootless podman, failing closed (#12199); interactive
+# sessions are reached through the VM console with podman attach (#12202).
 contribute-hive backend="" mode="docker": check-version
     #!/usr/bin/env bash
     set -euo pipefail
+    if [[ -n "${HIVE_CONTRIBUTOR_INSTANCE:-}" ]]; then
+      export HIVE_CONTRIBUTOR_CONFIG_DIR="{{config_dir}}"
+      export HIVE_CONTRIBUTOR_ENV="{{config_dir}}/contributor.env"
+      # The pid record is per INSTANCE (contributor-relay.<instance>.pid),
+      # resolved by bin/contributor-local-relay.sh in the local branch and by
+      # the relay itself; pinning one filename here would make every instance
+      # share (and overwrite) one record.
+      export HIVE_HUBS_SEEN_FILE="{{config_dir}}/hubs-seen.json"
+      export HIVE_RELAY_STATUS_FILE="{{config_dir}}/relay-status.json"
+      export HIVE_RELAY_ACTIVITY_FILE="{{config_dir}}/relay-activity.jsonl"
+      export HIVE_RELAY_AUDIT_DIR="{{config_dir}}/relay-audit"
+      export HIVE_MCP_CONFIG_FILE="{{config_dir}}/mcp.json"
+      export HIVE_TASK_FILE="{{config_dir}}/contributor-task.json"
+      export HIVE_GH_TOKEN_CACHE="{{config_dir}}/contributor-gh-token.cache"
+    fi
     if [[ ! -f "{{config_dir}}/contributor.env" ]]; then
       echo "Not set up yet. Run: just contribute-setup <cli>"
       exit 1
     fi
+
     if [[ ! -f "{{config_dir}}/gh-auth.env" ]]; then
       echo "Not set up yet. Run: just contribute-setup <cli>"
       exit 1
     fi
+    _MLX_LAUNCH_MODEL="${HIVE_MLX_LAUNCH_MODEL:-}"
+    _REQUESTED_MODEL="${AGENT_MODEL:-}"
+    _REQUESTED_EFFORT="${AGENT_REASONING_EFFORT:-}"
     set -a
     source "{{config_dir}}/gh-auth.env"
     source "{{config_dir}}/contributor.env"
     set +a
+    export AGENT_MODEL="${_REQUESTED_MODEL:-${AGENT_MODEL:-}}"
+    export AGENT_REASONING_EFFORT="${_REQUESTED_EFFORT:-${AGENT_REASONING_EFFORT:-}}"
+    unset _REQUESTED_MODEL _REQUESTED_EFFORT
+    # Launcher diagnostics (#22606): with HIVE_CONSOLE_DIAGNOSTICS opting a hive
+    # in, the launch summary also goes, sanitized, to a contributor-private
+    # spool. The terminal text is unchanged; without the opt-in (or without
+    # node on the host) this is a plain pass-through.
+    _console_launcher() {
+      if [[ -n "${HIVE_CONSOLE_DIAGNOSTICS:-}" ]] && command -v node >/dev/null 2>&1; then
+        node "{{justfile_directory()}}/bin/lib/contributor-console.js" launcher "{{config_dir}}/contributor-console-launcher.jsonl" || true
+      else
+        cat
+      fi
+    }
+    # Retired hosted-hive apex: a contributor.env written before the
+    # *.hive.kubestellar.io -> *.hive.hivecommons.dev move names a host the
+    # certificate no longer covers. Relocate in-memory (label intact) so the
+    # Hub: line below and a local-mode relay name the live host; the container
+    # path does the same inside bin/contributor-agent.sh.
+    _RETIRED_HUB_HOST="{{legacy_hive_hub}}"; _RETIRED_HUB_HOST="${_RETIRED_HUB_HOST#wss://}"; _RETIRED_HUB_HOST="${_RETIRED_HUB_HOST%%/*}"
+    if [[ "${HIVE_HUB:-}" == *"${_RETIRED_HUB_HOST}"* ]]; then
+      _MOVED_HUB="${HIVE_HUB//.${_RETIRED_HUB_HOST}/.hive.hivecommons.dev}"
+      _MOVED_HUB="${_MOVED_HUB//\/\/${_RETIRED_HUB_HOST}\//\/\/hive.hivecommons.dev\/}"
+      echo "WARNING: HIVE_HUB=${HIVE_HUB} uses the retired ${_RETIRED_HUB_HOST} domain; using ${_MOVED_HUB} instead."
+      echo "         Update the HIVE_HUB line in {{config_dir}}/contributor.env (or re-run 'just contribute-setup') to silence this."
+      export HIVE_HUB="$_MOVED_HUB"
+      unset _MOVED_HUB
+    fi
+    unset _RETIRED_HUB_HOST
     # Handle "just contribute-hive local" (backward compat)
     _BACKEND="{{backend}}"
     _MODE="{{mode}}"
-    if [[ "$_BACKEND" == "local" || "$_BACKEND" == "docker" ]]; then
+    if [[ "$_BACKEND" == "local" || "$_BACKEND" == "docker" || "$_BACKEND" == "krun" ]]; then
+      # The shortcut only stands in for an omitted backend; a second word is
+      # then a second mode (`krun local`, #13249), not something to discard.
+      if [[ "$_MODE" != "docker" ]]; then
+        echo "ERROR: '${_BACKEND}' and '${_MODE}' are both modes; give at most one."
+        echo "  Usage: just contribute-hive [backend] [docker|local|krun]"
+        exit 1
+      fi
       _MODE="$_BACKEND"
       _BACKEND=""
     fi
@@ -846,12 +1277,153 @@ contribute-hive backend="" mode="docker": check-version
     else
       BACKEND="${AGENT_BACKEND:-claude}"
     fi
+    # qwen and crush are host-installed headless-only backends: the
+    # contributor image does not install them, so a container launch would
+    # only fail later with "CLI not found". Say so now.
+    if [[ "$BACKEND" == "qwen" || "$BACKEND" == "crush" || "$BACKEND" == "droid" || "$BACKEND" == "codewhale" || "$BACKEND" == "kiro" || "$BACKEND" == "grok" || "$BACKEND" == "hermes" || "$BACKEND" == "openclaw" ]]; then
+      if [[ "$_MODE" != "local" ]]; then
+        echo "ERROR: ${BACKEND} runs only in local mode (it is not in the contributor image)."
+        echo "  just contribute-hive ${BACKEND} local"
+        exit 1
+      fi
+    fi
+    # Refuse an unknown backend before the image pull (#13249): the container
+    # would otherwise start and only then report "<backend> CLI not found".
+    # Same list contribute-check-backend accepts.
+    case "$BACKEND" in
+      claude|copilot|gemini|bob|goose|codex|pi|litellm|agy|opencode|kilo|openhands|muse|omp|qwen|crush|droid|codewhale|kiro|grok|hermes|openclaw) ;;
+      *)
+        echo "ERROR: Unknown backend '${BACKEND}'. Supported: claude, copilot, goose, codex, pi, bob, agy, litellm, opencode, kilo, muse, omp, openhands, qwen, crush, droid, codewhale, kiro, grok, hermes, openclaw"
+        echo "  Usage: just contribute-hive [backend] [docker|local|krun]"
+        exit 1
+        ;;
+    esac
+    # Refuse an unknown mode too (#13249): anything but `local` used to fall
+    # through to a plain container, so `claude krun` silently ran without krun.
+    # `krun` as a mode is HIVE_CONTAINER_OCI_RUNTIME=krun (container mode in a
+    # microVM) and goes through the krun preflight below.
+    case "$_MODE" in
+      docker|local) ;;
+      krun)
+        if [[ -n "${HIVE_CONTAINER_OCI_RUNTIME:-}" && "${HIVE_CONTAINER_OCI_RUNTIME}" != "krun" ]]; then
+          echo "ERROR: mode 'krun' conflicts with HIVE_CONTAINER_OCI_RUNTIME=${HIVE_CONTAINER_OCI_RUNTIME}."
+          echo "  Unset HIVE_CONTAINER_OCI_RUNTIME (environment and contributor.env), or drop 'krun'."
+          exit 1
+        fi
+        HIVE_CONTAINER_OCI_RUNTIME=krun
+        _MODE=docker
+        ;;
+      *)
+        echo "ERROR: Unknown mode '${_MODE}'. Accepted: docker (default), local, krun"
+        echo "  Usage: just contribute-hive [backend] [docker|local|krun]"
+        exit 1
+        ;;
+    esac
     export AGENT_BACKEND="$BACKEND"
+    # krun mode (#12199): HIVE_CONTAINER_OCI_RUNTIME=krun runs the contributor
+    # container inside a libkrun microVM. Opt-in only; unset or empty leaves
+    # this launch exactly as it was. Read as a shell variable (not a just
+    # env() call) so a value set only in contributor.env, sourced above,
+    # counts too. Once asked for, krun is never silently dropped: every
+    # unsupported combination is refused here, before anything starts.
+    KRUN_MODE=false
+    if [[ -n "${HIVE_CONTAINER_OCI_RUNTIME:-}" ]]; then
+      if [[ "${HIVE_CONTAINER_OCI_RUNTIME}" != "krun" ]]; then
+        echo "ERROR: HIVE_CONTAINER_OCI_RUNTIME=${HIVE_CONTAINER_OCI_RUNTIME} is not supported."
+        echo "  The only accepted value is 'krun' (a libkrun microVM under rootless podman)."
+        echo "  Kata Containers is not supported here: it does not run under podman."
+        echo "  Unset HIVE_CONTAINER_OCI_RUNTIME (environment and contributor.env) for a plain container."
+        exit 1
+      fi
+      KRUN_MODE=true
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        echo "ERROR: krun mode (HIVE_CONTAINER_OCI_RUNTIME=krun) is not supported on macOS."
+        echo "  On macOS, podman's containers already run inside a Linux VM (podman machine);"
+        echo "  krun mode needs a Linux host with /dev/kvm."
+        exit 1
+      fi
+      if [[ "$_MODE" == "local" ]]; then
+        echo "ERROR: krun mode (HIVE_CONTAINER_OCI_RUNTIME=krun) cannot be combined with local mode."
+        echo "  Local mode runs the backend on this host; krun mode is container mode in a microVM."
+        echo "  Drop 'local', or unset HIVE_CONTAINER_OCI_RUNTIME to run on the host."
+        exit 1
+      fi
+      if [[ "$BACKEND" == "pi" ]]; then
+        echo "ERROR: krun mode (HIVE_CONTAINER_OCI_RUNTIME=krun) does not support backend 'pi'."
+        echo "  pi needs host networking to find a local model server, which a microVM cannot share."
+        exit 1
+      fi
+      # omp gets pi's host-networking exception only when the operator opted
+      # in (HIVE_OMP_HOST_NETWORK=1) AND a model that does its work (the
+      # primary, with prewalk on the prewalk target, or a model named in
+      # task.agentModelOverrides) is served on this
+      # host (see the omp case of the CLI staging below), so only that omp is
+      # refused here. Without the opt-in, or on hosted models, omp runs in
+      # krun on its own network as every other backend does.
+      if [[ "$BACKEND" == "omp" && "${HIVE_OMP_HOST_NETWORK:-}" == "1" ]] \
+        && KRUN_OMP_LOCAL="$(node bin/omp-backend.js --needs-host-network "${HOME}/.omp" "${AGENT_MODEL:-}" 2>/dev/null)"; then
+        echo "ERROR: krun mode (HIVE_CONTAINER_OCI_RUNTIME=krun) does not support backend 'omp' with HIVE_OMP_HOST_NETWORK=1 and a model served on this host."
+        echo "  ${KRUN_OMP_LOCAL}; omp needs host networking to reach it, which a microVM cannot share."
+        echo "  Pick hosted models (AGENT_MODEL=provider/model, or modelRoles.default in ~/.omp/agent/config.yml, a hosted prewalk.into or prewalk off, and no local task.agentModelOverrides), unset HIVE_OMP_HOST_NETWORK, or drop krun mode."
+        exit 1
+      fi
+      # Interactive krun mode (#12202) needs no headless entry: the session
+      # is reached through the VM console (podman attach), never exec.
+      if [[ "${CONTRIBUTOR_MODE:-}" == "headless" ]]; then
+        # The relay's own HEADLESS_BACKENDS table is the source of truth (same
+        # extraction bin/test_backend_smoke.sh uses). Empty means the table could
+        # not be read, which refuses rather than guesses.
+        KRUN_HEADLESS_BACKENDS="$(sed -n '/^const HEADLESS_BACKENDS = {$/,/^};$/p' bin/contributor-relay.js 2>/dev/null \
+          | grep -E '^  [a-z]+: \{' | sed -E 's/^  ([a-z]+):.*/\1/' | tr '\n' ' ' || true)"
+        if [[ " ${KRUN_HEADLESS_BACKENDS} " != *" ${BACKEND} "* ]]; then
+          echo "ERROR: krun mode (HIVE_CONTAINER_OCI_RUNTIME=krun) does not support backend '${BACKEND}' headless."
+          echo "  CONTRIBUTOR_MODE=headless and the relay has no headless entry for '${BACKEND}'."
+          echo "  Headless backends: ${KRUN_HEADLESS_BACKENDS:-(could not read bin/contributor-relay.js)}"
+          echo "  Unset CONTRIBUTOR_MODE to run '${BACKEND}' interactively through the VM console."
+          exit 1
+        fi
+      fi
+    fi
+    # opencode runs headless only (HEADLESS_ONLY_BACKENDS in
+    # bin/contributor-relay.js, the container entrypoint): the host side must
+    # agree, in container mode too, or it offers a `tmux attach` to a container
+    # with no session and takes the interactive krun branch.
+    if [[ "$BACKEND" == "opencode" ]]; then
+      export CONTRIBUTOR_MODE=headless
+    fi
+    # MLX-only launch override: preserve an explicit selection over saved profiles.
+    if [[ -n "${_MLX_LAUNCH_MODEL:-}" ]]; then
+      if [[ "$BACKEND" != "pi" || "$_MLX_LAUNCH_MODEL" != mlx/* ]]; then
+        echo "ERROR: MLX launcher requires the Pi backend and an mlx/<model> selection."
+        exit 1
+      fi
+      export AGENT_MODEL="$_MLX_LAUNCH_MODEL"
+    fi
+    unset HIVE_MLX_LAUNCH_MODEL _MLX_LAUNCH_MODEL
+    # End MLX-only launch override.
+    # Gate every launch path here, including the krun smoke container below.
+    if command -v node >/dev/null 2>&1; then
+      HIVE_HUB="${HIVE_HUB:-{{hive_hub}}}" \
+        node "{{justfile_directory()}}/bin/contributor-relay.js" --check-admission
+    elif [[ "$_MODE" == "local" ]]; then
+      echo "ERROR: Node.js is required for the local contributor relay. Install Node.js or use container mode." >&2
+      exit 1
+    else
+      echo "NOTE: Node.js is not installed; hive admission will be checked inside the contributor container." >&2
+    fi
+    if [[ "$BACKEND" == "cline" ]]; then
+      export CONTRIBUTOR_MODE=headless
+      if ! command -v "${HIVE_CLINE_RUNNER:-crux}" >/dev/null 2>&1; then
+        echo "ERROR: Cline requires a current crux (or HIVE_CLINE_RUNNER=hive) with cline-turn support."
+        exit 1
+      fi
+      "${HIVE_CLINE_RUNNER:-crux}" cline-turn --model "${AGENT_MODEL:-}" --check
+    fi
     # Bob has no headless credential other than its API key — without it the
     # agent would launch and sit at Bob's key prompt forever. Fail fast.
-    if [[ "$BACKEND" == "bob" && -z "${BOBSHELL_API_KEY:-}" ]]; then
-      echo "ERROR: BOBSHELL_API_KEY not set — Bob cannot authenticate."
-      echo "  export BOBSHELL_API_KEY=your-bob-api-key"
+    if [[ "$BACKEND" == "bob" && -z "${BOB_API_KEY:-}" && -z "${BOBSHELL_API_KEY:-}" ]]; then
+      echo "ERROR: BOB_API_KEY (or legacy BOBSHELL_API_KEY) not set — Bob cannot authenticate."
+      echo "  export BOB_API_KEY=your-bob-api-key"
       echo "  then re-run: just contribute-hive bob"
       exit 1
     fi
@@ -862,6 +1434,9 @@ contribute-hive backend="" mode="docker": check-version
         exit 1
       fi
       echo "HIVE_BACKEND_READINESS=${PI_READINESS}"
+      if [[ "${AGENT_MODEL}" == mlx/* ]]; then
+        node bin/mlx-backend.js check "${AGENT_MODEL}"
+      fi
       # This recipe runs in its own shell, so narrowing the environment does not
       # alter the contributor's login shell. It does ensure both local relay/CLI
       # launches and the container path can see only the selected provider's
@@ -887,6 +1462,22 @@ contribute-hive backend="" mode="docker": check-version
     if [[ "$_MODE" == "local" ]]; then
       # ── Local mode: tmux session + relay (same as container, but on host) ──
       #
+      # One local relay per INSTANCE RECORD (#14833, concurrent isolated
+      # relays #24315): the default instance owns contributor-relay.pid and a
+      # named instance (HIVE_CONTRIBUTOR_INSTANCE, as the named-instance
+      # recipes set) owns contributor-relay.<instance>.pid, which is the only
+      # evidence that relay exists. Distinct instances run side by side; two
+      # processes that would share one record are refused here (and again
+      # atomically by the relay itself), so the second can never overwrite the
+      # only record of the first.
+      source "{{justfile_directory()}}/bin/contributor-local-relay.sh"
+      if ! hive_refuse_if_local_relay_running; then
+        exit 1
+      fi
+      # Hand the relay the exact record this guard just checked, so both halves
+      # agree on the path even if the key derivation ever changes.
+      export HIVE_RELAY_PID_FILE="$(hive_relay_pid_file)"
+
       # SAY WHAT THIS MODE COSTS (#4918). The backend CLI runs as THIS user on
       # THIS machine. Claude-family agents now get Claude Code's native OS
       # sandbox on this path, and Codex keeps its workspace-write sandbox.
@@ -944,6 +1535,11 @@ contribute-hive backend="" mode="docker": check-version
             _LOCAL_POSTURE="denylisted"
           fi
           ;;
+        bob)
+          if ! _local_truthy "${HIVE_BOB_DANGEROUSLY_ALLOW_HOST_STATE:-}"; then
+            _LOCAL_POSTURE="denylisted"
+          fi
+          ;;
       esac
       case "$_LOCAL_POSTURE" in
         sandboxed)
@@ -968,11 +1564,20 @@ contribute-hive backend="" mode="docker": check-version
           echo "🟡 LOCAL MODE — ${BACKEND} is NOT filesystem-confined, but named"
           echo "    host-state commands are denied."
           echo ""
-          echo "    opencode has no OS sandbox and no filesystem write-allowlist. The"
-          echo "    same command family the claude deny-list covers (sudo, pkexec,"
-          echo "    rpm-ostree, bootc, ...) is denied via opencode's own permission"
-          echo "    config, but this is a command-name floor, not a boundary: anything"
-          echo "    not on that list, and anything reached another way, is unconstrained."
+          if [[ "$BACKEND" == "bob" ]]; then
+            echo "    Bob has no OS sandbox and no filesystem write-allowlist. The same"
+            echo "    command family the claude deny-list covers (sudo, pkexec, ...) is"
+            echo "    denied via a Bob approval setting plus a PreToolUse hook, but this is"
+            echo "    a command-name floor, not a boundary, and it has NOT been verified"
+            echo "    against a live Bob yet (see src/docs/bob-guard-validation.md)."
+            echo "    Anything not on that list is unconstrained."
+          else
+            echo "    opencode has no OS sandbox and no filesystem write-allowlist. The"
+            echo "    same command family the claude deny-list covers (sudo, pkexec,"
+            echo "    rpm-ostree, bootc, ...) is denied via opencode's own permission"
+            echo "    config, but this is a command-name floor, not a boundary: anything"
+            echo "    not on that list, and anything reached another way, is unconstrained."
+          fi
           echo ""
           echo "    Container mode remains the stronger backend-independent boundary:"
           echo "      just contribute-hive ${BACKEND}"
@@ -1002,13 +1607,32 @@ contribute-hive backend="" mode="docker": check-version
           echo ""
           ;;
       esac
-      TMUX_SESSION="hive-${BACKEND}-$(head -c 2 /dev/urandom | od -An -tx1 | tr -d ' ')"
+      if [[ -n "${HIVE_CONTRIBUTOR_INSTANCE:-}" ]]; then
+        TMUX_SESSION="$(hive_instance_tmux_session "$HIVE_CONTRIBUTOR_INSTANCE")"
+      else
+        TMUX_SESSION="hive-${BACKEND}-$(head -c 2 /dev/urandom | od -An -tx1 | tr -d ' ')"
+      fi
       SCRIPT_DIR="$(pwd)/bin"
-      RELAY="${SCRIPT_DIR}/contributor-relay.sh"
+      RELAY="${SCRIPT_DIR}/contributor-relay.js"
 
       if [[ ! -f "$RELAY" ]]; then
-        echo "ERROR: Run from the hive repo root (need bin/contributor-relay.sh)"
+        echo "ERROR: Run from the hive repo root (need bin/contributor-relay.js)"
         exit 1
+      fi
+      source "${SCRIPT_DIR}/lib/contributor-agent-env.sh"
+
+      # Install the doctor filing helper for native relays before launching the
+      # agent so both interactive and headless agents inherit its PATH.
+      if ! command -v hive-doctor-file >/dev/null 2>&1; then
+        DOCTOR_BIN_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/hive/bin"
+        if command -v go >/dev/null 2>&1 && mkdir -p "$DOCTOR_BIN_DIR" && \
+            (cd "$(dirname "$SCRIPT_DIR")/src" && go build -o "$DOCTOR_BIN_DIR/hive-doctor-file" ./cmd/hive-doctor-file); then
+          export PATH="$DOCTOR_BIN_DIR:$PATH"
+        elif [[ -x "$DOCTOR_BIN_DIR/hive-doctor-file" ]]; then
+          export PATH="$DOCTOR_BIN_DIR:$PATH"
+        else
+          echo "NOTE: hive-doctor-file is unavailable; doctor reports must stay in run output. Install it with Go or use the contributor image." >&2
+        fi
       fi
 
       # The hub's assignment prompt tells the agent to clone into
@@ -1053,6 +1677,19 @@ contribute-hive backend="" mode="docker": check-version
       fi
 
       # Get CLI binary and permission flags from backends.conf
+      #
+      # HIVE_AGENT_CWD is exported BEFORE the permission flags are resolved:
+      # claude_family_local_perm_flag_shell grants it as a writable root
+      # (#6082), so it must exist in the environment when that function runs.
+      # The directory's rationale is with the cd below, where it is used.
+      export HIVE_AGENT_CWD="${XDG_STATE_HOME:-${HOME}/.local/state}/hive/agent-cwd"
+      mkdir -p "$HIVE_AGENT_CWD"
+      # HIVE_AGENT_CACHE_DIR is exported BEFORE the permission flags resolve:
+      # claude_family_local_perm_flag_shell grants it as a sandbox write root
+      # (#6100), so it has to be in the environment when that function runs.
+      # What it is for is with the toolchain exports below.
+      export HIVE_AGENT_CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/hive/agent-build"
+      mkdir -p "$HIVE_AGENT_CACHE_DIR"
       source "${SCRIPT_DIR}/../config/backends.conf" 2>/dev/null || true
       CMD=$(backend_binary "$BACKEND" 2>/dev/null || echo "$BACKEND")
       # _shell variant: this flag string is pasted into a tmux send-keys shell
@@ -1060,6 +1697,9 @@ contribute-hive backend="" mode="docker": check-version
       # are shell syntax and the pane dies with `syntax error near token '('`
       # before the CLI ever starts. backend_perm_flag stays raw for argv
       # consumers (agent-launch.sh); see backends.conf.
+      # PERM_ENV: VAR=value assignments the backend's posture needs; the
+      # launch line puts them before the binary (opencode's deny-list).
+      PERM_ENV=""
       case "$BACKEND" in
         claude|litellm)
           PERM_FLAG=$(claude_family_local_perm_flag_shell)
@@ -1068,7 +1708,20 @@ contribute-hive backend="" mode="docker": check-version
           PERM_FLAG=$(copilot_local_perm_flag_shell)
           ;;
         opencode)
+          # The deny-list is an environment assignment; it goes on the
+          # launch line before the binary (PERM_ENV below), never after it.
+          PERM_ENV=$(opencode_local_perm_env_shell)
           PERM_FLAG=$(opencode_local_perm_flag_shell)
+          # opencode runs headless only: the relay has no pane classifier for
+          # it, so an interactive tmux launch never reads as ready and no task
+          # is ever sent. Headless, the relay starts `opencode run --auto` per
+          # task with its own environment, so the deny-list is exported into
+          # that environment (PERM_ENV is shell-quoted by
+          # opencode_local_perm_env_shell, so eval restores the raw JSON).
+          export CONTRIBUTOR_MODE=headless
+          if [[ -n "$PERM_ENV" ]]; then
+            eval "export $PERM_ENV"
+          fi
           ;;
         muse)
           # muse has a real OS sandbox of its own (bubblewrap/seccomp on
@@ -1082,9 +1735,25 @@ contribute-hive backend="" mode="docker": check-version
         codex)
           PERM_FLAG=$(backend_perm_flag_shell "$BACKEND" 2>/dev/null || echo "")
           ;;
-        goose|agy|bob|pi|aider|kilo)
+        qwen|crush|droid|codewhale|kiro|grok|hermes|openclaw)
+          # Headless-only and unconfined (see the unconfined block in
+          # config/backends.conf): refuse local launch without the
+          # per-backend opt-in, then run headless on the host binary.
+          if ! PERM_FLAG=$(unconfined_local_perm_flag_shell "$BACKEND"); then
+            exit 1
+          fi
+          export CONTRIBUTOR_MODE=headless
+          ;;
+        bob)
+          # Deny-listed, not sandboxed (#24445): the host-state denials go into
+          # the workspace .bob/settings.json plus a PreToolUse guard hook. The
+          # install fails closed, so a launch without them is refused.
+          bob_local_guard_install "$HIVE_AGENT_CWD" "$HIVE_WORKSPACE_DIR" || exit 1
+          PERM_FLAG=$(backend_perm_flag_shell "$BACKEND" 2>/dev/null || echo "")
+          ;;
+        goose|agy|pi|aider|kilo|omp|openhands|omnigent|cline)
           # No sandbox, filesystem allowlist, or command deny-list exists for
-          # any of these six (see the "no confinement mechanism at all"
+          # any of these (see the "no confinement mechanism at all"
           # block in backends.conf) — refuse to launch unconfined by
           # default rather than silently grant full host access (#4918).
           if ! PERM_FLAG=$(unconfined_local_perm_flag_shell "$BACKEND"); then
@@ -1116,19 +1785,28 @@ contribute-hive backend="" mode="docker": check-version
             exit 1
           fi
         done
+        # Installed is not the same as usable (#14832). On Ubuntu the AppArmor
+        # user-namespace restriction lets the sandbox start and then fails
+        # every command it runs, so run one sandboxed no-op now, before the
+        # relay connects and advertises readiness.
+        if ! contributor_agent_exec hive_local_sandbox_preflight "$BACKEND"; then
+          exit 1
+        fi
       fi
 
       # LiteLLM: point Claude Code at the contributor's own proxy.
-      # Endpoint comes from contributor.env; the key stays env-only.
+      # Claude consumes the inference key, never the relay's model-info key.
       LITELLM_ENV=""
       if [[ "$BACKEND" == "litellm" ]]; then
         if [[ -z "${HIVE_LITELLM_ENDPOINT:-}" ]]; then
           echo "ERROR: HIVE_LITELLM_ENDPOINT not set. Run: just contribute-setup litellm"
           exit 1
         fi
-        LITELLM_ENV="ANTHROPIC_BASE_URL=${HIVE_LITELLM_ENDPOINT}"
-        if [[ -n "${HIVE_LITELLM_API_KEY:-}" ]]; then
-          LITELLM_ENV="${LITELLM_ENV} ANTHROPIC_API_KEY=${HIVE_LITELLM_API_KEY}"
+        export ANTHROPIC_BASE_URL="$HIVE_LITELLM_ENDPOINT"
+        contributor_agent_warn_litellm_key
+        LITELLM_ENV="ANTHROPIC_BASE_URL=$(printf %q "$ANTHROPIC_BASE_URL")"
+        if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
+          LITELLM_ENV="${LITELLM_ENV} ANTHROPIC_API_KEY=$(printf %q "$ANTHROPIC_API_KEY")"
         fi
         if [[ -n "${AGENT_MODEL:-}" ]]; then
           PERM_FLAG="${PERM_FLAG} --model ${AGENT_MODEL}"
@@ -1137,7 +1815,17 @@ contribute-hive backend="" mode="docker": check-version
         # Same canonical selection used by the container entrypoint and every
         # relay restart. %q keeps model IDs with shell metacharacters one argv.
         PERM_FLAG="${PERM_FLAG:+${PERM_FLAG} }--model $(printf %q "$AGENT_MODEL")"
+        if [[ "$AGENT_MODEL" == mlx/* ]]; then
+          PERM_FLAG+=" --extension $(printf %q "{{justfile_directory()}}/bin/mlx-pi-extension.js")"
+        fi
       fi
+
+      # Model and effort, exactly as the relay's own launch builder would add
+      # them (#16222). The relay reuses AGENT_LAUNCH_CMD verbatim on every
+      # relaunch, so a flag missing here is missing for the whole session, and
+      # the relay reports a model or effort to the hub only when this line
+      # carries its flag. %q keeps model IDs with shell metacharacters one argv.
+      SELECTION_FLAGS=$(backend_selection_flags_shell "$BACKEND" "${AGENT_MODEL:-}" "${AGENT_REASONING_EFFORT:-}")
 
       # Create tmux session with the CLI.
       #
@@ -1183,16 +1871,121 @@ contribute-hive backend="" mode="docker": check-version
       # `ls`, `grep -r` and relative write lands. cwd is not a boundary — the
       # process runs as the user regardless — but an empty dedicated directory
       # costs nothing and keeps the default blast radius off the user's home.
-      export HIVE_AGENT_CWD="${XDG_STATE_HOME:-${HOME}/.local/state}/hive/agent-cwd"
-      mkdir -p "$HIVE_AGENT_CWD"
-      export AGENT_LAUNCH_CMD="${LITELLM_ENV:+$LITELLM_ENV }$CMD${PERM_FLAG:+ $PERM_FLAG}"
-      tmux kill-session -t "$TMUX_SESSION" 2>/dev/null || true
-      tmux new-session -d -s "$TMUX_SESSION" -x 200 -y 50 -c "$HIVE_WORKSPACE_DIR"
-      tmux send-keys -t "$TMUX_SESSION" "cd $(printf %q "$HIVE_AGENT_CWD") && $AGENT_LAUNCH_CMD" Enter
+      # (HIVE_AGENT_CWD itself is exported above, before the permission flags
+      # resolve, because the Claude local sandbox grants it as a write root.)
+      # Point every compiled toolchain at the granted cache root (#6100), so a
+      # sandboxed agent never reaches a default under $HOME. Prefixed onto the
+      # launch line as VAR=value assignments, the same shape LITELLM_ENV
+      # already uses -- rather than relying on `export` reaching the pane,
+      # because the agent is started through `tmux send-keys` and a tmux server
+      # that is already running does not necessarily carry this shell's
+      # environment into a new session.
+      #
+      # TMPDIR and GOTMPDIR are here for the same reason as the caches: on an
+      # image-based host /tmp is a small tmpfs and /var/tmp is read-only to the
+      # sandbox, so a build's scratch data has nowhere else to go.
+      mkdir -p "$HIVE_AGENT_CACHE_DIR"/{go-build,go-mod,ccache,tmp}
+      # HIVE_WORKSPACE_DIR travels on the launch line for EXACTLY the reason the
+      # paragraph above gives, and it is the variable that reason was written
+      # about (#6707). It is exported near the top of this recipe, and that
+      # export reaches the pane only when `tmux new-session` has to START a
+      # server. Run the recipe from inside tmux -- a normal way to run a
+      # long-lived contributor -- and new-session JOINS the running server
+      # instead, so the pane inherits that server's environment, which predates
+      # the export. `-c "$HIVE_WORKSPACE_DIR"` below sets the pane's working
+      # DIRECTORY, not its environment, so it does not cover this.
+      #
+      # What that cost: the hub's task prompt tells the agent to clone into
+      # `$HIVE_WORKSPACE_DIR/<owner>/<repo>`. Unset, that expands to
+      # `/<owner>/<repo>` -- filesystem root -- and `gh repo fork --clone` dies
+      # with "could not create leading directories ... Read-only file system",
+      # after the fork has already been created. Observed on a local-mode codex
+      # contributor; container mode is unaffected because contributor-agent.sh
+      # exports it and starts that container's own tmux server in the same
+      # process.
+      BUILD_CACHE_ENV="HIVE_WORKSPACE_DIR=$(printf %q "$HIVE_WORKSPACE_DIR")"
+      # PATH travels on the launch line for the same reason, so the agent finds
+      # hive-doctor-file when the recipe put its cache dir on PATH above. Not
+      # `tmux new-session -e`: that needs tmux 3.2, and under `set -e` an older
+      # tmux (Debian 11, RHEL 8) would abort every native launch.
+      BUILD_CACHE_ENV="$BUILD_CACHE_ENV PATH=$(printf %q "$PATH")"
+      BUILD_CACHE_ENV="$BUILD_CACHE_ENV GOCACHE=$(printf %q "$HIVE_AGENT_CACHE_DIR/go-build")"
+      BUILD_CACHE_ENV="$BUILD_CACHE_ENV GOMODCACHE=$(printf %q "$HIVE_AGENT_CACHE_DIR/go-mod")"
+      BUILD_CACHE_ENV="$BUILD_CACHE_ENV GOTMPDIR=$(printf %q "$HIVE_AGENT_CACHE_DIR/tmp")"
+      BUILD_CACHE_ENV="$BUILD_CACHE_ENV TMPDIR=$(printf %q "$HIVE_AGENT_CACHE_DIR/tmp")"
+      BUILD_CACHE_ENV="$BUILD_CACHE_ENV CCACHE_DIR=$(printf %q "$HIVE_AGENT_CACHE_DIR/ccache")"
+      # Commit identity (hivecommons/hive#22728). Container mode sets one in the
+      # container's own global git config; local mode must not touch the host's,
+      # and used to set none, so on a host without user.name/user.email every
+      # task's first commit failed and the agent improvised an author and DCO
+      # sign-off. Give it the authenticated account's GitHub noreply identity
+      # through GIT_AUTHOR_*/GIT_COMMITTER_*, on the launch line for the pane
+      # (same reason as above) and exported for the relay's headless children.
+      # Fields the host already configures are left alone.
+      source "${SCRIPT_DIR}/lib/git-identity.sh"
+      read -r _GH_ID _GH_LOGIN < <(gh api user --jq '"\(.id) \(.login)"' 2>/dev/null || true) || true
+      GIT_IDENTITY_SET=""
+      while IFS= read -r _kv; do
+        [[ -n "$_kv" ]] || continue
+        export "$_kv"
+        BUILD_CACHE_ENV="$BUILD_CACHE_ENV ${_kv%%=*}=$(printf %q "${_kv#*=}")"
+        GIT_IDENTITY_SET=1
+      done < <(local_git_identity_vars "$HIVE_WORKSPACE_DIR" "${_GH_ID:-}" "${_GH_LOGIN:-}")
+      if [[ -n "$GIT_IDENTITY_SET" ]]; then
+        echo "Git identity: ${GIT_AUTHOR_NAME:-$(git -C "$HIVE_WORKSPACE_DIR" config --get user.name 2>/dev/null)} <${GIT_AUTHOR_EMAIL:-$(git -C "$HIVE_WORKSPACE_DIR" config --get user.email 2>/dev/null)}>"
+      elif [[ -z "$(git -C "$HIVE_WORKSPACE_DIR" config --get user.email 2>/dev/null)" && -z "${GIT_AUTHOR_EMAIL:-}" ]]; then
+        echo "WARNING: no git identity configured and the GitHub account could not be read (gh api user); the agent's commits will fail until user.name/user.email are set." >&2
+      fi
+      export AGENT_LAUNCH_CMD="${LITELLM_ENV:+$LITELLM_ENV }${BUILD_CACHE_ENV}${PERM_ENV:+ $PERM_ENV} $CMD${PERM_FLAG:+ $PERM_FLAG}${SELECTION_FLAGS:+ $SELECTION_FLAGS}"
+
+      if [[ "$BACKEND" != "cline" && "${CONTRIBUTOR_MODE:-}" != "headless" ]] && ! contributor_agent_require_tmux; then
+        exit 1
+      fi
+
+      # Registered before anything long-lived is forked below (knowledge
+      # refresh, tmux session, quota publisher, relay); the PID variables it
+      # reads are filled in as each one starts.
+      cleanup() {
+        echo "Shutting down..."
+        [[ -n "${RELAY_PID:-}" ]] && kill "$RELAY_PID" 2>/dev/null || true
+        # Starts and stops with the contributor (#10299): a surviving publisher
+        # keeps refreshing this pool's presence marker and tells the next relay
+        # a reading is coming that nothing will write.
+        [[ -n "${QUOTA_PUBLISHER_PID:-}" ]] && kill "$QUOTA_PUBLISHER_PID" 2>/dev/null || true
+        [[ -n "${KNOWLEDGE_REFRESH_PID:-}" ]] && kill "$KNOWLEDGE_REFRESH_PID" 2>/dev/null || true
+        tmux kill-session -t "=$TMUX_SESSION" 2>/dev/null || true
+        exit 0
+      }
+      trap cleanup SIGTERM SIGINT EXIT
+
+      # The relay reads ${HIVE_AGENT_MD:-$HOME/agent.md} and reports a
+      # knowledge error when it is missing (#14521). Only the container
+      # entrypoint used to fetch the export, so local mode never wrote it. Use
+      # the same fetch + 10-minute refresh as bin/contributor-agent.sh; if the
+      # hub cannot serve it the file stays absent and the relay says so.
+      #
+      # This runs BEFORE the CLI is started in tmux, and the export is linked
+      # under the backend's context filenames (CLAUDE.md, AGENTS.md, ...) in
+      # HIVE_AGENT_CWD -- the directory the CLI is launched from -- so the
+      # knowledge is actually read at startup. The container links into $HOME;
+      # here $HOME is the user's real home, which these links must not touch.
+      export HIVE_AGENT_MD="${HIVE_AGENT_MD:-${HOME}/agent.md}"
+      source "${SCRIPT_DIR}/lib/knowledge-export.sh"
+      knowledge_export_sync_start "$HIVE_AGENT_MD"
+      link_backend_knowledge "$BACKEND" "$HIVE_AGENT_MD" "$HIVE_AGENT_CWD"
+
+      # Headless backends (cline, opencode, or CONTRIBUTOR_MODE=headless) get no
+      # pane: the relay runs one CLI process per task and never reads tmux.
+      if [[ "$BACKEND" != "cline" && "${CONTRIBUTOR_MODE:-}" != "headless" ]]; then
+      # "=name" targets match exactly ("=name:" for pane commands). A bare name
+      # falls back to a prefix match, so hive-acme could hit hive-acme-2.
+      tmux kill-session -t "=$TMUX_SESSION" 2>/dev/null || true
+      contributor_agent_tmux_new_session -d -s "$TMUX_SESSION" -x 200 -y 50 -c "$HIVE_WORKSPACE_DIR"
+      tmux send-keys -t "=${TMUX_SESSION}:" "$(contributor_agent_pane_command "$HIVE_AGENT_CWD" "$AGENT_LAUNCH_CMD")" Enter
 
       # Surface a poisoned tmux server rather than letting the backend die a
       # silent, unexplained death 30 seconds into its first task.
-      PANE_PATH="$(tmux display-message -p -t "$TMUX_SESSION" '#{pane_current_path}' 2>/dev/null || echo '')"
+      PANE_PATH="$(tmux display-message -p -t "=${TMUX_SESSION}:" '#{pane_current_path}' 2>/dev/null || echo '')"
       case "$PANE_PATH" in
         *"(deleted)"|"")
           echo "WARNING: this tmux server's working directory no longer exists (pane reports: ${PANE_PATH:-unknown})." >&2
@@ -1200,6 +1993,7 @@ contribute-hive backend="" mode="docker": check-version
           echo "         Fix it for good with: tmux kill-server   (ends all tmux sessions, then rerun this recipe)" >&2
           ;;
       esac
+      fi
 
       # Start the relay
       export HIVE_AGENT_SESSION="$TMUX_SESSION"
@@ -1208,23 +2002,64 @@ contribute-hive backend="" mode="docker": check-version
       export NODE_PATH="${NODE_PATH:-$(pwd)/node_modules}"
       echo "Starting relay + ${BACKEND} in tmux session '${TMUX_SESSION}'..."
 
-      cleanup() {
-        echo "Shutting down..."
-        kill "$RELAY_PID" 2>/dev/null || true
-        tmux kill-session -t "$TMUX_SESSION" 2>/dev/null || true
-        exit 0
-      }
-      trap cleanup SIGTERM SIGINT EXIT
+      # Publish this contributor's quota readings (hivecommons/hive#10299).
+      # Local mode runs no `hive` process either, so without this the relay's
+      # quota guard has no reading source and admits work blind. The binary
+      # decides for itself whether to publish (opt-out, guard off, configured
+      # external reading source, unsupported backend) and explains itself when
+      # it does not. Opt out with HIVE_CONTRIBUTOR_QUOTA_PUBLISH=0.
+      #
+      # Prefer an installed binary; otherwise build it from this checkout when a
+      # Go toolchain is available. A host with neither keeps the previous
+      # no-publisher behaviour, with a note saying so — local mode must never
+      # fail to launch over quota publishing.
+      QUOTA_PUBLISHER_PID=""
+      QUOTA_PUBLISHER_BIN="$(command -v hive-quota-publisher 2>/dev/null || true)"
+      if [[ -z "$QUOTA_PUBLISHER_BIN" ]] && command -v go >/dev/null 2>&1; then
+        QUOTA_PUBLISHER_BIN="${XDG_CACHE_HOME:-${HOME}/.cache}/hive/hive-quota-publisher"
+        mkdir -p "$(dirname "$QUOTA_PUBLISHER_BIN")"
+        if ! (cd "$(dirname "$SCRIPT_DIR")/src" && go build -o "$QUOTA_PUBLISHER_BIN" ./cmd/hive-quota-publisher) 2>/dev/null; then
+          QUOTA_PUBLISHER_BIN=""
+        fi
+      fi
+      if [[ -n "$QUOTA_PUBLISHER_BIN" ]]; then
+        "$QUOTA_PUBLISHER_BIN" &
+        QUOTA_PUBLISHER_PID=$!
+      else
+        echo "NOTE: no hive-quota-publisher binary and no Go toolchain — the quota guard has no reading source."
+        echo "      See src/docs/contributor-relay.md → 'How the reading reaches the guard'."
+      fi
 
+      # Per-instance relay watch log: the relay mirrors its output to
+      # HIVE_RELAY_LOG_FILE, and the mirror TRUNCATES the file on open, so two
+      # instances sharing one path would interleave into one file and each
+      # restart would wipe it. A value already in the environment wins (a
+      # launcher running several relays exports one path per instance); the
+      # default is the per-instance name that pairs with the pid record handed
+      # to the relay above: contributor-relay.log for the default instance,
+      # contributor-relay.<instance>.log for a named one.
+      export HIVE_RELAY_LOG_FILE="$(hive_relay_log_file)"
       node "$RELAY" &
       RELAY_PID=$!
+      {
       echo ""
       echo "✓ Contributor running in local mode."
-      echo "  CLI:    $CMD (tmux session: $TMUX_SESSION)"
+      if [[ "${CONTRIBUTOR_MODE:-}" == "headless" ]]; then
+        echo "  CLI:    $CMD (headless: no tmux session)"
+      else
+        echo "  CLI:    $CMD (tmux session: $TMUX_SESSION)"
+      fi
       echo "  Relay:  PID $RELAY_PID"
-      echo "  Attach: tmux attach -t $TMUX_SESSION"
+      echo "  Watch it: just contribute-watch"
+      if [[ -n "$QUOTA_PUBLISHER_PID" ]]; then
+        echo "  Quota:  publisher PID $QUOTA_PUBLISHER_PID (HIVE_CONTRIBUTOR_QUOTA_PUBLISH=0 to opt out)"
+      fi
+      if [[ "${CONTRIBUTOR_MODE:-}" != "headless" ]]; then
+        echo "  Attach: tmux attach -t $TMUX_SESSION"
+      fi
       echo ""
       echo "Relay logs:"
+      } | _console_launcher
       wait "$RELAY_PID"
     else
       # ── Container mode: stop existing, start fresh ──
@@ -1245,6 +2080,29 @@ contribute-hive backend="" mode="docker": check-version
       # test-intent seam. We are deliberately NOT re-ordering this detect
       # to prefer Podman (that's Option A) until that CI coverage exists.
       RUNTIME="{{container_runtime}}"
+      if [[ "$KRUN_MODE" == "true" ]]; then
+        # krun runs only under rootless podman. This branch picks podman
+        # before the docker-first detection below, which stays unchanged for
+        # everyone who did not ask for krun.
+        KRUN_REQUESTED_RUNTIME="${RUNTIME:-${HIVE_CONTAINER_RUNTIME:-}}"
+        if [[ -n "$KRUN_REQUESTED_RUNTIME" && "$KRUN_REQUESTED_RUNTIME" != "podman" ]]; then
+          echo "ERROR: krun mode (HIVE_CONTAINER_OCI_RUNTIME=krun) runs only under rootless podman,"
+          echo "  but HIVE_CONTAINER_RUNTIME=${KRUN_REQUESTED_RUNTIME}. Unset it or set it to podman."
+          exit 1
+        fi
+        if ! command -v podman >/dev/null 2>&1; then
+          echo "ERROR: krun mode (HIVE_CONTAINER_OCI_RUNTIME=krun) needs rootless podman, and podman is not installed."
+          exit 1
+        fi
+        RUNTIME=podman
+        KRUN_ROOTLESS="$(podman info --format '{{ "{{" }}.Host.Security.Rootless{{ "}}" }}' 2>/dev/null || true)"
+        if [[ "$KRUN_ROOTLESS" != "true" ]]; then
+          echo "ERROR: krun mode (HIVE_CONTAINER_OCI_RUNTIME=krun) runs only under rootless podman,"
+          echo "  but podman reports Rootless=${KRUN_ROOTLESS:-unknown} (rootful podman, or podman info failed)."
+          echo "  Run as an unprivileged user without sudo."
+          exit 1
+        fi
+      fi
       if [[ -z "$RUNTIME" ]]; then
         if command -v docker >/dev/null 2>&1; then RUNTIME=docker
         elif command -v podman >/dev/null 2>&1; then RUNTIME=podman
@@ -1255,6 +2113,23 @@ contribute-hive backend="" mode="docker": check-version
         fi
       fi
       RUNTIME_FLAGS=""
+      # Keep the default local-container envelope aligned with contribute-k8s.
+      # --memory-swap is the combined RAM+swap ceiling in Docker and Podman;
+      # setting it equal to --memory prevents a contributor from spilling an
+      # additional limit's worth into host swap (especially harmful with zram).
+      # Arrays preserve an operator-supplied value as one runtime argument.
+      CONTAINER_MEMORY="${HIVE_CONTAINER_MEMORY:-{{contributor_memory_limit_gib}}g}"
+      CONTAINER_CPUS="${HIVE_CONTAINER_CPUS:-{{contributor_cpu_limit}}}"
+      RESOURCE_FLAGS=()
+      if [[ "$CONTAINER_MEMORY" != "none" && "$CONTAINER_MEMORY" != "0" ]]; then
+        RESOURCE_FLAGS+=(
+          --memory "${CONTAINER_MEMORY}"
+          --memory-swap "${CONTAINER_MEMORY}"
+        )
+      fi
+      if [[ "$CONTAINER_CPUS" != "none" && "$CONTAINER_CPUS" != "0" ]]; then
+        RESOURCE_FLAGS+=(--cpus "${CONTAINER_CPUS}")
+      fi
       VOLSUF=""      # volume-option suffix for read-write mounts
       ROSUF=":ro"    # volume-option suffix for read-only mounts
       # SECURITY (H6 / CWE-668): the contributor container runs a hub-driven,
@@ -1267,20 +2142,175 @@ contribute-hive backend="" mode="docker": check-version
       # Networking: the relay only dials OUT (hub + GitHub + optional LiteLLM),
       # so the default bridge network is sufficient. No host networking —
       # with one narrow exception for the pi backend (see the pi) case below),
-      # which needs host networking to discover the host-local LLM server.
+      # which needs host networking to discover the host-local LLM server,
+      # and the same exception for omp only when its primary model is served
+      # on this host (see the omp) case below).
       NET_FLAGS=""
       if [[ "$RUNTIME" == "podman" ]]; then
-        RUNTIME_FLAGS="--userns=keep-id"
+        # keep-id must be pinned to the image's dev user (UID/GID 1000):
+        # bare keep-id maps the host UID straight through, so any host UID
+        # other than 1000 (e.g. Fedora CoreOS first users are 1001) leaves
+        # the 0600 bind-mounted contributor.env unreadable inside (#6771).
+        RUNTIME_FLAGS="--userns=keep-id:uid=1000,gid=1000"
         VOLSUF=":Z"
         ROSUF=":ro,Z"
         # podman machine on macOS has no host networking (host = the VM,
         # not the Mac). The relay only dials out, so the default network
         # works; reach a localhost LiteLLM proxy via host.containers.internal.
       fi
+      KRUN_GUEST_KERNEL=""
+      KRUN_RAM_MIB=""
+      KRUN_CPUS=""
+      KRUN_NESTED=""
+      # Only krun mode fills this (#12200); a plain launch passes nothing new.
+      KRUN_ENV_ARGS=()
+      if [[ "$KRUN_MODE" == "true" ]]; then
+        # VM sizing. crun's krun handler takes guest RAM from krun.ram_mib,
+        # else the whole OCI memory limit; a guest given the whole limit was
+        # OOM-killed by the host once its page cache filled (#12198 spike),
+        # so the guest gets 75% and the rest is VMM headroom. vCPUs come from
+        # krun.cpus, else every host CPU (capped at 16); --cpus alone is only
+        # a cgroup quota on the VMM.
+        if [[ "$CONTAINER_MEMORY" != "none" && "$CONTAINER_MEMORY" != "0" ]]; then
+          KRUN_RAM_MIB="$(awk -v v="$CONTAINER_MEMORY" 'BEGIN {
+            if (!match(v, /^[0-9]+(\.[0-9]+)?/)) exit 1
+            n = substr(v, 1, RLENGTH) + 0; u = tolower(substr(v, RLENGTH + 1))
+            if (u == "" || u == "b") m = 1 / 1048576
+            else if (u == "k" || u == "kb" || u == "kib") m = 1 / 1024
+            else if (u == "m" || u == "mb" || u == "mib") m = 1
+            else if (u == "g" || u == "gb" || u == "gib") m = 1024
+            else if (u == "t" || u == "tb" || u == "tib") m = 1048576
+            else exit 1
+            r = int(n * m * 3 / 4)
+            if (r < 1) exit 1
+            print r
+          }')" || {
+            echo "ERROR: krun mode cannot size the microVM from HIVE_CONTAINER_MEMORY=${CONTAINER_MEMORY}."
+            echo "  Use a size such as 4g or 4096m, or none/0 for krun's 1 GiB default."
+            exit 1
+          }
+          RUNTIME_FLAGS+=" --annotation krun.ram_mib=${KRUN_RAM_MIB}"
+        fi
+        if [[ "$CONTAINER_CPUS" != "none" && "$CONTAINER_CPUS" != "0" ]]; then
+          if [[ ! "$CONTAINER_CPUS" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] \
+            || ! KRUN_CPUS="$(awk -v v="$CONTAINER_CPUS" 'BEGIN {
+              n = v + 0; if (n <= 0) exit 1
+              c = int(n); if (c < n) c++
+              if (c < 1) c = 1; if (c > 16) c = 16
+              print c
+            }')"; then
+            echo "ERROR: krun mode needs HIVE_CONTAINER_CPUS to be none, 0 or a positive number;"
+            echo "  got '${CONTAINER_CPUS}'."
+            exit 1
+          fi
+          RUNTIME_FLAGS+=" --annotation krun.cpus=${KRUN_CPUS}"
+        fi
+        # --runtime krun (not the run.oci.handler annotation) is what makes
+        # podman apply the container_kvm_t SELinux label.
+        RUNTIME_FLAGS+=" --runtime krun"
+        # Interactive krun mode (#12202): the krun handler refuses exec, so the
+        # session is reached through the VM console. Keep stdin open and give
+        # the container a TTY so `podman attach` reaches it.
+        if [[ "${CONTRIBUTOR_MODE:-}" != "headless" ]]; then
+          RUNTIME_FLAGS+=" --interactive --tty"
+        fi
+        if ! podman --runtime=krun info >/dev/null 2>&1; then
+          echo "ERROR: krun preflight failed: podman cannot resolve the 'krun' OCI runtime."
+          echo "  'podman --runtime=krun info' failed. Install crun with krun support (Fedora: dnf install crun-krun)"
+          echo "  and make sure 'krun' is registered in containers.conf. No container was started."
+          exit 1
+        fi
+        # Open the device read-write as this user: group membership alone is
+        # not enough when an ACL or SELinux denies the open (crun#1894).
+        KRUN_KVM_DEVICE="${HIVE_KRUN_KVM_DEVICE:-/dev/kvm}"
+        if [[ ! -e "$KRUN_KVM_DEVICE" ]] || ! ( exec 3<>"$KRUN_KVM_DEVICE" ) 2>/dev/null; then
+          echo "ERROR: krun preflight failed: cannot open ${KRUN_KVM_DEVICE} for reading and writing as $(id -un 2>/dev/null || echo 'this user')."
+          echo "  krun needs hardware virtualisation. Check that KVM is enabled and that this user may"
+          echo "  open ${KRUN_KVM_DEVICE} (usually the 'kvm' group; log in again after joining it)."
+          echo "  No container was started."
+          exit 1
+        fi
+        if command -v systemd-detect-virt >/dev/null 2>&1; then
+          KRUN_NESTED="$(systemd-detect-virt --vm 2>/dev/null || true)"
+          if [[ "$KRUN_NESTED" == "none" ]]; then KRUN_NESTED=""; fi
+        fi
+      fi
+      # Rootless Docker (#19076): the daemon runs in a user namespace where the
+      # host user is container root and the image's `dev` user (uid 1000) is an
+      # unmapped sub-uid, so the host-owned 0600 contributor.env (and the config
+      # dir) are unreadable/unwritable inside. Docker has no keep-id, so the
+      # bind sources are staged and chowned to uid 1000 through the userns
+      # (see rootless_stage_owner below) instead of widening any file mode.
+      DOCKER_ROOTLESS=""
+      CONFIG_MOUNT_SRC="{{config_dir}}"
+      GH_MOUNT_SRC="${HOME}/.config/gh"
+      GH_STAGE=""
+      GH_SIGNIN_MOUNT_ARGS=()
+      ROOTLESS_STAGES=()
+      if [[ "$RUNTIME" == "docker" ]] \
+         && "$RUNTIME" info --format '{{ "{{" }}.SecurityOptions{{ "}}" }}' 2>/dev/null | grep -q 'name=rootless'; then
+        DOCKER_ROOTLESS=1
+      fi
+      # Contributor image bookkeeping (#21924). The pull replaces the tag, so
+      # the image it pointed at is left untagged in the store on every launch.
+      # Record that ID first, then after a successful pull have the helper
+      # remove the superseded image and sweep only the Hive-owned IDs it
+      # recorded earlier. The removal never forces: an image used by any
+      # container (this agent or another) or referenced by another tag is kept.
+      # Sourcing and bookkeeping failures are ignored — cleanup must never
+      # block or fail a launch.
+      CONTRIBUTOR_IMAGE_OLD_ID=""
+      if source "{{justfile_directory()}}/bin/hive-contributor-image.sh" 2>/dev/null; then
+        CONTRIBUTOR_IMAGE_OLD_ID="$(hive_contributor_image_id "$RUNTIME" "{{hive_image}}")"
+      fi
       if [[ "${HIVE_SKIP_PULL:-}" != "true" ]]; then
         echo "Pulling {{hive_image}} (${RUNTIME})..."
-        "$RUNTIME" pull {{hive_image}} 2>/dev/null || echo "Pull failed — using local image"
+        if "$RUNTIME" pull "{{hive_image}}" 2>/dev/null; then
+          if declare -F hive_contributor_image_maintain >/dev/null 2>&1; then
+            hive_contributor_image_maintain "$RUNTIME" "{{hive_image}}" "$CONTRIBUTOR_IMAGE_OLD_ID" || true
+          fi
+        else
+          echo "Pull failed — using local image"
+        fi
         echo ""
+      elif declare -F hive_contributor_image_maintain >/dev/null 2>&1; then
+        # No pull: still register the image in use and sweep stale Hive-owned
+        # entries from earlier launches.
+        hive_contributor_image_maintain "$RUNTIME" "{{hive_image}}" "" || true
+      fi
+      if [[ "$KRUN_MODE" == "true" ]]; then
+        # Guest check in a FRESH throwaway krun container — never via exec
+        # into an existing one, because exec runs outside the VM. The
+        # entrypoint is overridden (it needs a registration token) and the
+        # limits are the small fixed ones the #12198 spike ran.
+        KRUN_HOST_KERNEL="$(uname -r)"
+        if ! KRUN_SMOKE_OUT="$(podman run --rm --runtime krun \
+            --memory 1g --memory-swap 1g --cpus 1 \
+            --annotation krun.cpus=1 --annotation krun.ram_mib=768 \
+            --entrypoint sh {{hive_image}} \
+            -c 'uname -r; if test -e /.krun_config.json; then echo krun-marker-present; else echo krun-marker-absent; fi' 2>&1)"; then
+          echo "ERROR: krun preflight failed: the smoke run of {{hive_image}} under krun failed."
+          echo "${KRUN_SMOKE_OUT}" | sed 's/^/  /'
+          echo "  The contributor was not started."
+          exit 1
+        fi
+        KRUN_GUEST_KERNEL="$(printf '%s\n' "$KRUN_SMOKE_OUT" | head -n 1)"
+        if [[ -z "$KRUN_GUEST_KERNEL" || "$KRUN_GUEST_KERNEL" == "$KRUN_HOST_KERNEL" ]]; then
+          echo "ERROR: krun preflight failed: the smoke run reported kernel '${KRUN_GUEST_KERNEL}',"
+          echo "  the same as the host's ('${KRUN_HOST_KERNEL}'), so it did not run in a microVM."
+          echo "  The contributor was not started."
+          exit 1
+        fi
+        if ! grep -qx 'krun-marker-present' <<<"$KRUN_SMOKE_OUT"; then
+          echo "ERROR: krun preflight failed: the krun marker /.krun_config.json is absent in the"
+          echo "  smoke run, so it did not run under krun. The contributor was not started."
+          exit 1
+        fi
+        # #12200: the launcher, not the relay, names the isolation class; the
+        # relay declares it to the hub as the display-only capability
+        # isolation_class. The host's kernel release goes in too, so team
+        # metadata keeps reporting the host's kernel rather than the guest's.
+        KRUN_ENV_ARGS=(-e HIVE_ISOLATION_CLASS=microvm-krun -e "HIVE_TEAM_KERNEL_RELEASE=${KRUN_HOST_KERNEL}")
       fi
       # Mount CLI-specific config directories.
       #
@@ -1293,12 +2323,30 @@ contribute-hive backend="" mode="docker": check-version
       # malicious MCP/hook/settings injection by the bypass-permissions agent —
       # lands in the throwaway staging dir and is deleted on exit. The
       # contributor's real ~/.claude / ~/.copilot / ~/.config/goose / ~/.codex
-      # / ~/.pi on the host are never modified.
+      # / ~/.pi / ~/.omp on the host are never modified.
       #
       # The staging dir is created with 0700 perms and removed by the cleanup
       # trap alongside the container.
       CLI_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/hive-cli-stage.XXXXXX")"
       chmod 700 "${CLI_STAGE}"
+      # SECURITY: contributor.env and gh-auth.env are the two config files
+      # this launcher later runs `source` on, on the HOST, at every launch —
+      # so they are the two files a container must never be able to write.
+      # The config dir mount below stays read-write on purpose (the relay's
+      # state files — relay-status.json, the PID record, relay-activity.jsonl,
+      # hubs-seen.json, relay-audit/ — are host-read data and must keep
+      # flowing), but the env files are replaced, inside the container, with
+      # staged copies: the real files then have no path and no inode in the
+      # container, and a write to the mounted paths (including one made
+      # through a hardlink, which a read-only bind mount would NOT stop) lands
+      # in this throwaway directory and dies with the cleanup trap. The next
+      # launch's `source` can therefore only ever run the bytes the
+      # contributor or contribute-setup wrote.
+      ENV_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/hive-env-stage.XXXXXX")"
+      chmod 700 "${ENV_STAGE}"
+      cp -p "{{config_dir}}/contributor.env" "${ENV_STAGE}/contributor.env" 2>/dev/null || true
+      cp -p "{{config_dir}}/gh-auth.env" "${ENV_STAGE}/gh-auth.env" 2>/dev/null || true
+      chmod 600 "${ENV_STAGE}/contributor.env" "${ENV_STAGE}/gh-auth.env" 2>/dev/null || true
       # stage_copy <host-src> <stage-subpath> : copy host config into staging
       # if it exists. Uses -a to preserve perms; failures are non-fatal so a
       # missing/unreadable source just yields an empty (fresh) config.
@@ -1309,38 +2357,136 @@ contribute-hive backend="" mode="docker": check-version
           cp -a "$src" "$dst" 2>/dev/null || true
         fi
       }
+      # stage_claude_home <host-~/.claude> <stage-dir> : stage ONLY the files
+      # Claude Code needs to authenticate and run inside the container (#7836).
+      #
+      # ~/.claude is not just credentials. It holds every Claude Code transcript
+      # the contributor has ever had on this machine (projects/*/*.jsonl), the
+      # full prompt history (history.jsonl), the paste cache, file history,
+      # plans, per-project memory and the contributor's private CLAUDE.md —
+      # 137 MB on the reporting host, for a need of about 1 KB. Staging the
+      # directory with stage_copy handed all of it to an agent whose job is to
+      # run third-party repositories' test suites for real (#4918): any test
+      # fixture could `cat ~/.claude/history.jsonl`. So this copies an
+      # allowlist, file by file, and never a tree:
+      #   .credentials.json — the OAuth token; the one file the container must
+      #                       have, and exactly what the K8s path materializes
+      #                       for itself (contributor-agent.sh, #5103). It is
+      #                       staged WITHOUT its refresh token: see
+      #                       claude_refreshless_login below (#22403)
+      #   settings.json     — the contributor's own Claude Code configuration
+      #                       (proxy env, model, permissions); no history in it
+      # Claude Code recreates projects/, history.jsonl and the rest on first
+      # run. A missing source or file is fine: the container starts from an
+      # empty, writable ~/.claude and the #5088 credential gate says so. The
+      # staged list is printed so the exposure is visible rather than silent.
+      CLAUDE_STAGE_ALLOWLIST=".credentials.json settings.json"
+      # claude_refreshless_login <host-credentials> <staged-credentials> writes
+      # the container's copy of the Claude login: the claudeAiOauth block with
+      # the access token, WITHOUT refreshToken and refreshTokenExpiresAt, and
+      # nothing else from the file (#22403). It lives in
+      # bin/claude-login-restage.sh, beside the watcher that re-stages a newer
+      # host access token into the running container (#22412), so the launch
+      # and every re-stage write the same refresh-less form.
+      #
+      # Claude's OAuth refresh token rotates: each refresh spends it and mints a
+      # new one. A full copy made the host and the container two holders of one
+      # single-use credential, so whichever side refreshed first silently
+      # logged the other out: the host refreshed and 14 seconds later the
+      # container's Claude Code failed its own refresh, emptied its credential
+      # file and stopped mid-task at "Login expired". The host owns the login
+      # and is its only refresh holder; the container only borrows the current
+      # access token, so it has nothing to rotate and can never invalidate the
+      # host's login (or another container's). This is the same rule hive-server
+      # user sessions follow (sessionClaudeLogin, #18728).
+      #
+      # Fails closed: without jq, without the helper, or for a file that is not
+      # a login with an access token, nothing is staged (and the #5088 gate
+      # says so) rather than a copy that still carries the refresh token. jq's
+      # output and errors never reach the terminal, so no token material is
+      # printed.
+      if ! source "{{justfile_directory()}}/bin/claude-login-restage.sh" 2>/dev/null; then
+        claude_refreshless_login() { return 1; }
+        claude_host_login_refreshable() { return 1; }
+        claude_restage_watch() { return 0; }
+      fi
+      stage_claude_home() {
+        local src="$1" dst="$2" f staged="" note=""
+        mkdir -p "$dst"
+        for f in ${CLAUDE_STAGE_ALLOWLIST}; do
+          # -f, not -e: a directory named like an allowed file is not the file.
+          [ -f "${src}/${f}" ] || continue
+          if [ "$f" = ".credentials.json" ]; then
+            if claude_refreshless_login "${src}/${f}" "${dst}/${f}"; then
+              staged="${staged:+${staged} }${f}"
+              note=" (access token only: the refresh token stays with the host login, #22403)"
+            elif ! command -v jq >/dev/null 2>&1; then
+              note=" (.credentials.json NOT staged: jq is needed to stage the login without its refresh token, #22403)"
+            else
+              note=" (.credentials.json NOT staged: it holds no Claude access token)"
+            fi
+          # cp -p keeps the file's mode.
+          elif cp -p "${src}/${f}" "${dst}/${f}" 2>/dev/null; then
+            staged="${staged:+${staged} }${f}"
+          fi
+        done
+        echo "Staged:    ${staged:-nothing} from ${src}${note} (allowlist: ${CLAUDE_STAGE_ALLOWLIST}; transcripts, history and memory stay on the host)"
+      }
       # claude_staged_credential_usable <path> : can the container authenticate
       # with the credential we just staged, without a human completing a login?
       #
-      # Mirrors pkg/claude's ReadAccessToken rule — a claudeAiOauth block with a
-      # non-empty accessToken, not past its expiresAt — with ONE deliberate
-      # addition: an expired access token that still carries a refreshToken is
-      # treated as usable, because Claude Code refreshes it silently and no
-      # login prompt appears. Warning there would be crying wolf, and the
-      # refreshed token being discarded with the staging dir costs nothing,
-      # since the host's refreshToken still works on the next run.
+      # Mirrors pkg/claude's ReadAccessToken rule: a claudeAiOauth block with a
+      # non-empty accessToken, not past its expiresAt. An expired access token
+      # is NOT usable here even when the host's file carries a refresh token:
+      # the staged copy has no refresh token (claude_refreshless_login, #22403),
+      # so the container cannot refresh it and would stop at "Login expired".
+      # Running claude on the host refreshes the host's login; the next launch
+      # stages the new access token.
       #
-      # Without jq the check cannot run; stay silent rather than guess. Expiry is
-      # compared in milliseconds (what Claude Code writes) built from `date +%s`
-      # rather than %3N, which BSD/macOS date does not support.
+      # Without jq the check cannot run; stay silent rather than guess (without
+      # jq nothing was staged, so the missing file already fails the check).
+      # Expiry is compared in milliseconds (what Claude Code writes) built from
+      # `date +%s` rather than %3N, which BSD/macOS date does not support.
       claude_staged_credential_usable() {
         local path="$1"
         [ -f "$path" ] || return 1
         command -v jq >/dev/null 2>&1 || return 0
-        jq -e --argjson now "$(( $(date +%s) * 1000 ))" '.claudeAiOauth as $o | (($o.accessToken // "") != "") and ((($o.expiresAt // 0) == 0) or (($o.expiresAt // 0) >= $now) or (($o.refreshToken // "") != ""))' "$path" >/dev/null 2>&1
+        jq -e --argjson now "$(( $(date +%s) * 1000 ))" '.claudeAiOauth as $o | (($o.accessToken // "") != "") and ((($o.expiresAt // 0) == 0) or (($o.expiresAt // 0) >= $now))' "$path" >/dev/null 2>&1
       }
+      # claude_host_login_refreshable <host-credentials> (in
+      # bin/claude-login-restage.sh): the host holds a login whose access token
+      # Claude Code on the host can refresh by itself (it carries a refresh
+      # token). Only decides which remedy the #5088 gate names.
       CLI_MOUNTS=""
+      CLI_ENV_ARGS=()
       case "${BACKEND}" in
+        cline)
+          if ! "${HIVE_CLINE_RUNNER:-crux}" cline-turn --model "${AGENT_MODEL:-}" --stage-config "${CLI_STAGE}/.cline"; then
+            rm -rf "${CLI_STAGE}"
+            exit 1
+          fi
+          CLINE_VOLUMESUF=":ro"
+          if [[ -n "$VOLSUF" ]]; then CLINE_VOLUMESUF="${VOLSUF},ro"; fi
+          CLI_MOUNTS="-v ${CLI_STAGE}/.cline:/home/dev/.cline${CLINE_VOLUMESUF}"
+          ;;
         claude)
-          stage_copy "${HOME}/.claude" ".claude"
+          # #7836: an allowlist of ~/.claude, never the directory — see
+          # stage_claude_home above for what the directory would have carried.
+          stage_claude_home "${HOME}/.claude" "${CLI_STAGE}/.claude"
           stage_copy "${HOME}/.config/claude-code" "claude-code"
-          mkdir -p "${CLI_STAGE}/.claude" "${CLI_STAGE}/claude-code"
+          mkdir -p "${CLI_STAGE}/claude-code"
           CLI_MOUNTS="-v ${CLI_STAGE}/.claude:/home/dev/.claude${VOLSUF} -v ${CLI_STAGE}/claude-code:/home/dev/.config/claude-code${VOLSUF}"
+          # #22403: tells the relay its Claude login is a borrowed access token
+          # with no refresh token, so a login wall mid-task is reported as the
+          # staged token expiring (remedy: re-run this launch, which re-stages
+          # the host's current login) rather than as a generic expired login.
+          CLI_ENV_ARGS=(-e HIVE_CLAUDE_LOGIN_STAGING=access-only)
           # #5088: say so when the staged credential cannot authenticate.
           #
-          # The container gets a COPY of ~/.claude in an ephemeral staging dir
-          # that the cleanup trap deletes on exit (see the H6/CWE-668 note
-          # above). That containment is deliberate and stays. What it also does,
+          # The container gets a COPY of the credential (the allowlisted part
+          # of ~/.claude, #7836) in an ephemeral staging dir that the cleanup
+          # trap deletes on exit (see the H6/CWE-668 note above). That
+          # containment is deliberate and stays. What it also does,
           # silently, is throw away a login performed INSIDE the container — so
           # a contributor whose host credential has expired reaches the CLI's
           # login menu, completes the whole browser flow, works for a session,
@@ -1359,15 +2505,27 @@ contribute-hive backend="" mode="docker": check-version
           # rather than at the forwarding site because the headless refusal exits
           # long before that code is reached.
           if [[ -z "${ANTHROPIC_API_KEY:-}" ]] && ! claude_staged_credential_usable "${CLI_STAGE}/.claude/.credentials.json"; then
+            # #22403: the container never gets the refresh token, so an expired
+            # host access token is not usable in it even though Claude Code on
+            # the host would refresh it silently. Name that cheaper remedy.
+            CLAUDE_HOST_REFRESHABLE=false
+            if claude_host_login_refreshable "${HOME}/.claude/.credentials.json"; then CLAUDE_HOST_REFRESHABLE=true; fi
             if [[ "${CONTRIBUTOR_MODE:-}" == "headless" ]]; then
               echo "ERROR: no usable Claude credential to stage into the container." >&2
+              if [[ "$CLAUDE_HOST_REFRESHABLE" == "true" ]]; then
+                echo "  The host's Claude access token has expired. The container is given" >&2
+                echo "  the access token only, never the refresh token (#22403), so it cannot" >&2
+                echo "  refresh it. Start claude on this host once (it refreshes the login" >&2
+                echo "  by itself, no /login needed), quit it, then re-run this command." >&2
+                echo "" >&2
+              fi
               echo "  A headless run has no way to complete a login prompt, so it would" >&2
               echo "  sit at one indefinitely. Authenticate on this host first:" >&2
               echo "" >&2
               echo "      claude   # then /login, and quit once it reports you signed in" >&2
               echo "" >&2
               echo "  Then re-run this command." >&2
-              # The staging dir already holds a copy of ~/.claude, and the
+              # The staging dir already holds a copy of the credential, and the
               # cleanup trap that would remove it is not registered until just
               # before the container starts — exiting here without this rm would
               # leave that credential copy sitting in /tmp indefinitely.
@@ -1376,9 +2534,16 @@ contribute-hive backend="" mode="docker": check-version
             fi
             echo "⚠  No usable Claude credential was staged into the container."
             echo ""
+            if [[ "$CLAUDE_HOST_REFRESHABLE" == "true" ]]; then
+              echo "    The host's Claude access token has expired. The container is given"
+              echo "    the access token only, never the refresh token (#22403), so it cannot"
+              echo "    refresh it. Quit this, start claude on the host once (it refreshes"
+              echo "    the login by itself, no /login needed), then re-run this command."
+              echo ""
+            fi
             echo "    The CLI will come up at its login menu. You CAN log in there and it"
             echo "    will work — but only for this run: the container writes to a throwaway"
-            echo "    copy of ~/.claude that is deleted when this command exits (#5088), so"
+            echo "    ~/.claude that is deleted when this command exits (#5088), so"
             echo "    the next run starts from the login menu again."
             echo ""
             echo "    To log in once and keep it, quit this and run claude on the host:"
@@ -1392,6 +2557,11 @@ contribute-hive backend="" mode="docker": check-version
         copilot)
           if [ -d "${HOME}/.copilot" ]; then
             stage_copy "${HOME}/.copilot" ".copilot"
+            # The MCP writer lock and its binding name the HOST directory and
+            # lock inodes. Copied into the container they never match, so Copilot
+            # rejects the lock and MCP never starts (#21895). Copilot recreates
+            # both on launch.
+            rm -f "${CLI_STAGE}/.copilot/.mcp-writer.binding" "${CLI_STAGE}/.copilot/.mcp-writer.lock"
             CLI_MOUNTS="-v ${CLI_STAGE}/.copilot:/home/dev/.copilot${VOLSUF}"
           fi
           ;;
@@ -1403,12 +2573,17 @@ contribute-hive backend="" mode="docker": check-version
           CLI_MOUNTS="-v ${CLI_STAGE}/goose:/home/dev/.config/goose${VOLSUF}"
           ;;
         codex)
-          if [ -d "${HOME}/.codex" ]; then
-            stage_copy "${HOME}/.codex" ".codex"
+          if [ -d "${CODEX_HOME:-${HOME}/.codex}" ]; then
+            stage_copy "${CODEX_HOME:-${HOME}/.codex}" ".codex"
             CLI_MOUNTS="-v ${CLI_STAGE}/.codex:/home/dev/.codex${VOLSUF}"
           fi
           ;;
         pi)
+          if [[ "${AGENT_MODEL:-}" == mlx/* && "$(uname -s)" == "Darwin" && "$RUNTIME" != "docker" ]]; then
+            echo "ERROR: MLX container mode on macOS requires Docker Desktop 4.34+ with host networking enabled."
+            echo "  Podman machine host networking reaches its Linux VM, not the Mac's loopback MLX server."
+            exit 1
+          fi
           if [ -d "${HOME}/.pi" ]; then
             stage_copy "${HOME}/.pi" ".pi"
             # Keep only the selected provider's official auth/custom-provider
@@ -1417,7 +2592,8 @@ contribute-hive backend="" mode="docker": check-version
             node bin/pi-backend.js --stage "${AGENT_MODEL}" "${CLI_STAGE}/.pi"
             CLI_MOUNTS="-v ${CLI_STAGE}/.pi:/home/dev/.pi${VOLSUF}"
           fi
-          # SECURITY (H6 / CWE-668) EXCEPTION: pi alone gets host networking.
+          # SECURITY (H6 / CWE-668) EXCEPTION: pi gets host networking (omp
+          # gets it too, but only for a model served on this host; see omp).
           # The lemonade-pi-plugin discovers host-local LLM models via a UDP
           # beacon on port 13305 and HTTP fallbacks on localhost:8000/1234/
           # 9000/8080. Under bridge networking, "localhost" inside the
@@ -1431,48 +2607,185 @@ contribute-hive backend="" mode="docker": check-version
           # plant config on the host.
           NET_FLAGS="--network host"
           ;;
-        agy)
-          # agy 1.1.x keeps its state under ${HOME}/.gemini/antigravity-cli,
-          # NOT the ${HOME}/.antigravitycli this recipe staged before — on a
-          # 1.1.13 install that legacy path does not exist at all, so the mount
-          # was a silent no-op. Stage whichever is present (legacy first-run
-          # installs may still use the old path) so neither layout is dropped.
-          #
-          # CORRECTION (#5048): an earlier version of this comment claimed agy
-          # "keeps no credential file under HOME that a container can inherit."
-          # That was wrong. agy DOES persist OAuth state under ${HOME}/.gemini —
-          # ${HOME}/.gemini/oauth_creds.json (with a refresh_token, not just a
-          # short-lived access_token) and ${HOME}/.gemini/google_accounts.json —
-          # but as SIBLINGS of antigravity-cli/, one level up from what this
-          # recipe staged. Staging only antigravity-cli/ mounted agy's state
-          # directory (conversations, cache, settings) while silently omitting
-          # both credential files, so a "clean container asks for a browser
-          # login regardless of what is mounted" was actually observing an
-          # incomplete mount, not an absence of inheritable credentials. Stage
-          # the whole ${HOME}/.gemini directory so the credential files travel
-          # alongside the state dir.
-          #
-          # This still does NOT make agy's headless/unattended container
-          # authentication a verified path: whether a mounted refresh_token
-          # actually re-authenticates a headless agy (vs. agy consulting an OS
-          # keyring/Secret Service in some auth modes — the binary links
-          # go-keyring) has not been confirmed end-to-end. Treat a mounted
-          # ${HOME}/.gemini as "gives agy in the container the best chance of
-          # inheriting a signed-in session," not as a guarantee. If the mount
-          # is insufficient, sign in interactively inside the container once
-          # (same `agy` interactive OAuth flow as on a host).
-          #
-          # H6 (CWE-668) is unaffected: this stages into the same ephemeral,
-          # 0700, cleanup_container-destroyed staging dir as every other
-          # backend below, not the host's real ${HOME}/.gemini. A poisoned
-          # agent still cannot write back to the host's real credentials.
-          if [ -d "${HOME}/.gemini" ]; then
-            stage_copy "${HOME}/.gemini" ".gemini"
-            CLI_MOUNTS="-v ${CLI_STAGE}/.gemini:/home/dev/.gemini${VOLSUF}"
-          elif [ -d "${HOME}/.antigravitycli" ]; then
-            stage_copy "${HOME}/.antigravitycli" ".antigravitycli"
-            CLI_MOUNTS="-v ${CLI_STAGE}/.antigravitycli:/home/dev/.antigravitycli${VOLSUF}"
+        omp)
+          # #7678: before this case existed nothing reached /home/dev/.omp, so
+          # the container's omp started as a fresh install — its first-run
+          # setup wizard, no provider signed in — while local mode, running
+          # the host's omp against the real ${HOME}, picked up the sign-in
+          # with no extra steps. omp keeps its state under ${HOME}/.omp/agent:
+          # config.yml (settings, default model) and agent.db, the SQLite
+          # store whose auth_credentials table holds every provider's OAuth
+          # record or API key — there is no auth.json to stage as pi has.
+          # bin/omp-backend.js copies an allowlist of that directory (never
+          # the host's transcripts, ~360 MB of extracted natives, daemon
+          # sockets or logs) into the staging dir and, like pi-backend.js
+          # --stage, keeps only the selected provider's credential rows:
+          # AGENT_MODEL=provider/model names it, otherwise config.yml's
+          # modelRoles do. Same H6 boundary as every other backend: the
+          # container writes to the throwaway copy, never to ${HOME}/.omp —
+          # with ONE narrow, host-driven exception (#7922): an OAuth
+          # credential is a single-use refresh token, so when omp in the
+          # container refreshes it, the host's copy is revoked. The host
+          # writes the refreshed row back into ${HOME}/.omp/agent/agent.db
+          # (bin/omp-backend.js --sync-back: only the selected provider's
+          # existing row, only its credential columns, only when strictly
+          # newer) on a timer below and once more in cleanup_container.
+          # Nothing else the container writes to the staged copy ever
+          # reaches the host. --stage also refuses to start when the
+          # selected provider's stored credential is already disabled,
+          # naming omp's recorded cause and the fix (/login on the host),
+          # instead of starting a container whose omp would silently fall
+          # back to some other provider's model.
+          if [ -d "${HOME}/.omp/agent" ]; then
+            if ! node bin/omp-backend.js --stage "${HOME}/.omp" "${CLI_STAGE}/.omp" "${AGENT_MODEL:-}"; then
+              echo "ERROR: could not stage ${HOME}/.omp for the container (see above)." >&2
+              # The cleanup trap is not registered yet; do not leave a copy of
+              # the credential store behind.
+              rm -rf "${CLI_STAGE}"
+              exit 1
+            fi
+            CLI_MOUNTS="-v ${CLI_STAGE}/.omp:/home/dev/.omp${VOLSUF}"
+          else
+            echo "⚠  ${HOME}/.omp/agent does not exist, so no omp sign-in can be staged into the container."
+            echo ""
+            echo "    omp will open its first-run setup wizard, and the relay will wait at it"
+            echo "    until someone completes the provider sign-in in the container's pane —"
+            echo "    and that sign-in is discarded with the container. To sign in once and"
+            echo "    keep it, quit this, run omp on the host and complete its setup, then"
+            echo "    re-run: just contribute-hive ${BACKEND}"
+            echo ""
           fi
+          # SECURITY (H6 / CWE-668) EXCEPTION, the same one pi has above, but
+          # OPT-IN and ONLY when both hold: the operator set
+          # HIVE_OMP_HOST_NETWORK=1 (environment or contributor.env), and a
+          # model that does omp's work is served on this host: the primary
+          # (AGENT_MODEL as provider/model, else config.yml's
+          # modelRoles.default) or, when config.yml turns prewalk on, the
+          # prewalk target omp hands the edits to (prewalk.into, default the
+          # smol role) or a model a subagent runs on (task.agentModelOverrides). It is served on this host when it names a
+          # local model provider (ollama, llama.cpp, lm-studio, vllm, ...) or
+          # a models.yml provider whose baseUrl is loopback. A local model
+          # without the opt-in stays on bridge networking and the launch says
+          # how to opt in; hosted models ignore the flag, and the launch says
+          # which model decided. Under bridge
+          # networking "localhost" inside the container is the container
+          # itself, so omp could not reach that server, printed "Default
+          # model <x> not found. Using <y>" and worked the task on a hosted
+          # model instead. What host networking exposes: the container shares
+          # the host's network namespace, so every service on the host's
+          # loopback is reachable (the model server's own unauthenticated API
+          # included), as are host abstract UNIX sockets (X11, ICE); it can
+          # bind and listen on every host interface, LAN-facing ones too, and
+          # squat loopback ports; and its traffic leaves from the host's own
+          # address, past bridge-level firewall rules. What stays protected:
+          # ~/.omp is still the throwaway staged copy above (the container
+          # never writes the host's real config), the staged credential
+          # store and models.yml are still narrowed to the selected
+          # providers, and the only thing that travels back is the #7922
+          # sync-back of the selected provider's refreshed row. Hosted
+          # working models keep bridge networking even with a local advisor,
+          # and any failure of the query below also keeps bridge networking
+          # (bin/omp-backend.js ompHostNetworkDecision has the rules). On
+          # macOS, podman machine's host network is its Linux VM, not this
+          # Mac, so it could not reach the server anyway: bridge networking
+          # stays, as pi's MLX route refuses podman machine above.
+          if OMP_LOCAL_MODEL="$(node bin/omp-backend.js --needs-host-network "${HOME}/.omp" "${AGENT_MODEL:-}" 2>/dev/null)"; then
+            if [[ "$(uname -s)" == "Darwin" && "$RUNTIME" == "podman" ]]; then
+              echo "omp: selected model ${OMP_LOCAL_MODEL}, but podman machine's host network is its Linux VM, not this Mac, so the container keeps bridge networking and omp will fall back to another model (Docker Desktop 4.34+ with host networking enabled can reach it)."
+            elif [[ "${HIVE_OMP_HOST_NETWORK:-}" == "1" ]]; then
+              NET_FLAGS="--network host"
+              echo "omp: selected model ${OMP_LOCAL_MODEL}; HIVE_OMP_HOST_NETWORK=1, so the container uses host networking (as pi does) so it can reach it."
+            else
+              echo "omp: selected model ${OMP_LOCAL_MODEL}, but the container stays on bridge networking, so omp cannot reach it and will fall back to another model."
+              echo "  To opt in, set HIVE_OMP_HOST_NETWORK=1 in contributor.env; what host networking exposes is listed in docs/backend-setup.md (the omp row)."
+            fi
+          elif [[ -n "${OMP_LOCAL_MODEL}" ]]; then
+            echo "omp: ${OMP_LOCAL_MODEL}, so host networking was not granted and the container keeps bridge networking."
+          fi
+          ;;
+        agy)
+          # agy keeps its state under the host's agy home (the .gemini
+          # directory). The contributor's real one is NEVER read or written by
+          # this recipe (#23818): it belongs to the host's own Google sign-in
+          # and OS keyring, and a container must not inherit or disturb either.
+          #
+          # Instead the container gets a fresh, ephemeral agy home, and an
+          # opted-in, container-only credential store carries a sign-in minted
+          # INSIDE a container across bounded runs (HIVE_AGY_PERSIST_AUTH=1).
+          # The store is deliberately NOT under {{config_dir}}: that directory
+          # is mounted read-write into the container at /home/dev/.config/hive,
+          # which would make the store container-writable and defeat the
+          # allowlisted sync-back. It lives in the XDG data directory instead
+          # (not mounted), separated per named contributor instance.
+          # The store is never seeded from the host: agy's OAuth refresh token
+          # is single-use, so the host and a container copying the same token
+          # would silently log each other out after the first refresh, the
+          # failure #7922 and #22403 closed for omp and claude. Only the
+          # credential agy wrote in a container, a separate grant, ever reaches
+          # the store.
+          #
+          # Verified on #23818 in a container with no desktop keyring: an
+          # interactive agy 1.5.x login writes
+          # .gemini/antigravity-cli/antigravity-oauth-token (0600, about 584
+          # bytes), and staging only that file into a clean home skips the
+          # Google login and lets `agy models` and `agy -p` run unattended.
+          # oauth_creds.json and google_accounts.json, named in the original
+          # request, were not written by agy 1.5.x and are not staged.
+          #
+          # #23921: the host agy home is never read or staged here. A host
+          # sign-in that lives in the OS keyring (agy logs "authenticated via
+          # keyring", no credential file under ~/.gemini) could not transfer
+          # anyway, and the host keyring is deliberately never mounted. The
+          # supported container sign-in is the interactive one inside the
+          # container; HIVE_AGY_PERSIST_AUTH=1 keeps it across bounded runs
+          # through the container-only store below (#23818).
+          # H6 (CWE-668) is intact: the container writes only the ephemeral,
+          # cleanup_container-destroyed staging copy, and bin/agy-backend.js
+          # syncs back exactly one allowlisted regular file, atomically at
+          # 0600, into the host-owned store. The sync never follows a symlink,
+          # is size-bounded, and only replaces a credential the store did not
+          # install at least as recently (a host-recorded install time gates
+          # it). It runs once, at exit, not on a timer while the container is
+          # live.
+          mkdir -p "${CLI_STAGE}/.gemini"
+          chmod 700 "${CLI_STAGE}/.gemini"
+          AGY_AUTH_STORE="${XDG_DATA_HOME:-${HOME}/.local/share}/hive"
+          # AGY_PERSIST is the validated decision that both this staging and
+          # cleanup_container read. The flag accepts the same spellings as the
+          # other hive on/off switches (1|true|yes|on), not only the literal 1.
+          # Validating the instance name here means an invalid value disables
+          # persistence for the whole run instead of staging from one store and
+          # saving to another.
+          AGY_PERSIST=""
+          case "$(printf '%s' "${HIVE_AGY_PERSIST_AUTH:-}" | LC_ALL=C tr 'A-Z' 'a-z')" in
+            1|true|yes|on) AGY_PERSIST=1 ;;
+          esac
+          if [[ -n "${HIVE_CONTRIBUTOR_INSTANCE:-}" && "${AGY_PERSIST}" == "1" ]]; then
+            # The instance name becomes a path component. Match
+            # hive_instance_name (bin/contributor-local-relay.sh): at most 64
+            # characters, and "." and ".." refused, since a ".." would put the
+            # store back at the shared default and two containers would race
+            # one single-use refresh token.
+            if [[ "${HIVE_CONTRIBUTOR_INSTANCE}" =~ ^[A-Za-z0-9._-]{1,64}$ \
+                  && "${HIVE_CONTRIBUTOR_INSTANCE}" != "." \
+                  && "${HIVE_CONTRIBUTOR_INSTANCE}" != ".." ]]; then
+              AGY_AUTH_STORE="${AGY_AUTH_STORE}/instances/${HIVE_CONTRIBUTOR_INSTANCE}"
+            else
+              echo "⚠  HIVE_CONTRIBUTOR_INSTANCE must be 1-64 characters of letters, digits, '.', '_' or '-', and not '.' or '..'; not persisting the agy sign-in this run (#23818)." >&2
+              AGY_PERSIST=""
+            fi
+          fi
+          AGY_AUTH_STORE="${AGY_AUTH_STORE}/agy-auth"
+          if [[ "${AGY_PERSIST}" == "1" ]]; then
+            if command -v node >/dev/null 2>&1; then
+              node bin/agy-backend.js --stage "${AGY_AUTH_STORE}" "${CLI_STAGE}/.gemini" \
+                || echo "⚠  could not stage the container-only agy credential store; agy starts signed out this run (#23818)." >&2
+            else
+              echo "⚠  HIVE_AGY_PERSIST_AUTH=1 needs node on the host to stage the container-only agy credential; agy starts signed out this run. Install node or unset HIVE_AGY_PERSIST_AUTH (#23818)." >&2
+              AGY_PERSIST=""
+            fi
+          fi
+          CLI_MOUNTS="-v ${CLI_STAGE}/.gemini:/home/dev/.gemini${VOLSUF}"
           ;;
         opencode)
           # opencode auth login writes a credential file (not an interactive
@@ -1483,8 +2796,52 @@ contribute-hive backend="" mode="docker": check-version
             CLI_MOUNTS="-v ${CLI_STAGE}/opencode:/home/dev/.local/share/opencode${VOLSUF}"
           fi
           ;;
+        openhands)
+          # OpenHands keeps provider credentials in settings.json under
+          # OPENHANDS_PERSISTENCE_DIR (default ~/.openhands). Stage it when
+          # present; LLM_* env vars are forwarded separately below.
+          OPENHANDS_DIR="${OPENHANDS_PERSISTENCE_DIR:-${HOME}/.openhands}"
+          if [ -f "${OPENHANDS_DIR}/settings.json" ]; then
+            stage_copy "${OPENHANDS_DIR}" ".openhands"
+            CLI_MOUNTS="-v ${CLI_STAGE}/.openhands:/home/dev/.openhands${VOLSUF}"
+          fi
+          ;;
+        omnigent)
+          # Stage ONLY Omnigent's credential files, never the directory.
+          # ~/.omnigent also holds omnigent.db (every prior session and turn),
+          # logs/ (full JSON conversation dumps) and debug/ (SSE event tapes)
+          # — the same transcript-exposure problem #7836 closed for ~/.claude.
+          #   auth_tokens.json — persisted server session tokens
+          #   config.yaml      — provider/LLM configuration. Its `server:`
+          #                      default is NOT honoured: the launch line pins
+          #                      `--server local` (backends.conf) so a remote
+          #                      server from `omnigent login <url>` can never
+          #                      take the session out of this container.
+          mkdir -p "${CLI_STAGE}/.omnigent"
+          if [ -d "${HOME}/.omnigent" ]; then
+            staged=""
+            for f in auth_tokens.json config.yaml; do
+              if [ -f "${HOME}/.omnigent/${f}" ] && cp -p "${HOME}/.omnigent/${f}" "${CLI_STAGE}/.omnigent/${f}" 2>/dev/null; then
+                staged="${staged:+${staged} }${f}"
+              fi
+            done
+            echo "Staged:    ${staged:-nothing} from ${HOME}/.omnigent (allowlist: auth_tokens.json config.yaml; omnigent.db, logs/ and debug/ stay on the host)"
+          fi
+          CLI_MOUNTS="-v ${CLI_STAGE}/.omnigent:/home/dev/.omnigent${VOLSUF}"
+          # ~/.databrickscfg is the one credential file outside ~/.omnigent that
+          # detect_cli (bin/contributor-agent.sh) accepts; stage that single
+          # file so the container's verdict matches the host preflight.
+          if [ -s "${HOME}/.databrickscfg" ] && cp -p "${HOME}/.databrickscfg" "${CLI_STAGE}/.databrickscfg" 2>/dev/null; then
+            echo "Staged:    .databrickscfg from ${HOME}"
+            CLI_MOUNTS="${CLI_MOUNTS} -v ${CLI_STAGE}/.databrickscfg:/home/dev/.databrickscfg${VOLSUF}"
+          fi
+          ;;
       esac
-      CONTAINER_NAME="hive-contributor-${BACKEND}-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' ')"
+      if [[ -n "${HIVE_CONTRIBUTOR_INSTANCE:-}" ]]; then
+        CONTAINER_NAME="hive-contributor-${HIVE_CONTRIBUTOR_INSTANCE}"
+      else
+        CONTAINER_NAME="hive-contributor-${BACKEND}-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' ')"
+      fi
       # Pi receives ONLY the selected provider's official credential variables.
       # A contributor may have keys for several providers in their shell; handing
       # all of them to an unconfined agent would violate least privilege and make
@@ -1500,50 +2857,335 @@ contribute-hive backend="" mode="docker": check-version
         while IFS= read -r name; do
           if [[ -n "$name" ]]; then add_provider_env "$name"; fi
         done < <(node bin/pi-backend.js --env-names "${AGENT_MODEL}")
+      elif [[ "$BACKEND" == "cline" ]]; then
+        # Authentication comes only from the narrowed provider file.
+        :
       else
-        for name in ANTHROPIC_API_KEY OPENAI_API_KEY GOOGLE_API_KEY GOOSE_API_KEY GOOSE_PROVIDER GOOSE_MODEL BOBSHELL_API_KEY HIVE_LITELLM_ENDPOINT HIVE_LITELLM_API_KEY KILO_AUTH_CONTENT KILO_CONFIG_CONTENT KILO_API_KEY KILO_ORG_ID META_API_KEY; do
+        for name in ANTHROPIC_API_KEY OPENROUTER_API_KEY OPENAI_API_KEY OPENAI_HOST OPENAI_BASE_PATH GOOGLE_API_KEY GEMINI_API_KEY OLLAMA_API_KEY DATABRICKS_TOKEN OMNIGENT_API_KEY GOOSE_API_KEY GOOSE_PROVIDER GOOSE_MODEL KIRO_API_KEY BOB_API_KEY BOBSHELL_API_KEY HIVE_LITELLM_ENDPOINT HIVE_LITELLM_API_KEY KILO_AUTH_CONTENT KILO_CONFIG_CONTENT KILO_API_KEY KILO_ORG_ID META_API_KEY LLM_API_KEY LLM_BASE_URL LLM_MODEL; do
           add_provider_env "$name"
         done
+      fi
+      # contributor.env has already been sourced with export enabled, so
+      # projected reserves take precedence and absent keys keep shell values.
+      # Local model server (#25051 H19): reach a model server on this machine
+      # through the runtime's host alias, never host networking. The launcher
+      # re-checks the saved URL (a public host is refused) and rewrites a
+      # loopback host to the alias; the key travels by name so its value stays
+      # out of the runtime argv.
+      MODEL_SERVER_ARGS=()
+      if [[ -n "${HIVE_LOCAL_MODEL_URL:-}" ]]; then
+        case "$BACKEND" in
+          claude|codex|opencode) ;;
+          *) echo "ERROR: ${BACKEND} has no base-URL route for a local model server; use claude, codex or opencode, or remove it with: hivectl hives relay edit <name> --model-server \"\"" >&2; exit 1 ;;
+        esac
+        MODEL_SERVER_ALIAS="host.docker.internal"
+        [[ "$RUNTIME" == "podman" ]] && MODEL_SERVER_ALIAS="host.containers.internal"
+        if ! MODEL_SERVER_ENDPOINT="$(node "{{justfile_directory()}}/bin/lib/local-model-endpoint.js" "${HIVE_LOCAL_MODEL_URL}" "${MODEL_SERVER_ALIAS}")"; then
+          exit 1
+        fi
+        MODEL_SERVER_ARGS+=(-e "HIVE_LOCAL_MODEL_ENDPOINT=${MODEL_SERVER_ENDPOINT}")
+        if [[ "$RUNTIME" != "podman" ]]; then
+          # Podman defines host.containers.internal itself; Docker on Linux needs the mapping.
+          MODEL_SERVER_ARGS+=(--add-host "${MODEL_SERVER_ALIAS}:host-gateway")
+        fi
+        if [[ -n "${HIVE_LOCAL_MODEL_KEY_ENV:-}" && -n "${!HIVE_LOCAL_MODEL_KEY_ENV:-}" ]]; then
+          export HIVE_LOCAL_MODEL_KEY="${!HIVE_LOCAL_MODEL_KEY_ENV}"
+          MODEL_SERVER_ARGS+=(-e HIVE_LOCAL_MODEL_KEY)
+        fi
+        echo "Local model server: ${MODEL_SERVER_ENDPOINT} (from the container)"
+      fi
+      QUOTA_RESERVE_ARGS=()
+      for quota_var in HIVE_CONTRIBUTOR_QUOTA_MIN_REMAINING_PCT \
+        HIVE_CONTRIBUTOR_QUOTA_{SHORT,WEEKLY,SIMPLE,MEDIUM,COMPLEX,UNKNOWN}_MIN_REMAINING_PCT; do
+        if [[ -n "${!quota_var:-}" ]]; then
+          QUOTA_RESERVE_ARGS+=(-e "$quota_var=${!quota_var}")
+        fi
+      done
+      # Quota-guard command path (#6953). `just contribute-quota …` on the host
+      # writes overrides into HIVE_CONTRIBUTOR_QUOTA_POOL_DIR and the relay reads
+      # them there, so the container needs the host directory itself, not just
+      # its name: mount it and point the relay (and the in-container quota
+      # publisher) at the mount. Podman gets the shared `z` label, not the
+      # private `Z` of the other mounts, because the pool is meant to be shared
+      # by every relay on the account and a second container's `Z` relabel would
+      # lock the first one out. krun goes through podman, so it gets the same
+      # mount. The account is part of the pool key, so it travels too, by name
+      # only so the value stays out of the runtime argv.
+      QUOTA_POOL_ARGS=()
+      INSTANCE_STATE_ARGS=()
+      if [[ -n "${HIVE_CONTRIBUTOR_INSTANCE:-}" ]]; then
+        INSTANCE_STATE_ARGS+=(
+          -e HIVE_CONTRIBUTOR_CONFIG_DIR=/home/dev/.config/hive
+          -e HIVE_RELAY_PID_FILE=/home/dev/.config/hive/contributor-relay.pid
+          -e HIVE_HUBS_SEEN_FILE=/home/dev/.config/hive/hubs-seen.json
+          -e HIVE_RELAY_STATUS_FILE=/home/dev/.config/hive/relay-status.json
+          -e HIVE_RELAY_ACTIVITY_FILE=/home/dev/.config/hive/relay-activity.jsonl
+          -e HIVE_RELAY_AUDIT_DIR=/home/dev/.config/hive/relay-audit
+          -e HIVE_MCP_CONFIG_FILE=/home/dev/.config/hive/mcp.json
+          -e HIVE_TASK_FILE=/home/dev/.config/hive/contributor-task.json
+          -e HIVE_GH_TOKEN_CACHE=/home/dev/.config/hive/contributor-gh-token.cache
+        )
+      fi
+      if [[ -n "${HIVE_CONTRIBUTOR_QUOTA_POOL_DIR:-}" ]]; then
+        QUOTA_POOL_CTR_DIR="/home/dev/.hive-quota-pool"
+        mkdir -p -- "${HIVE_CONTRIBUTOR_QUOTA_POOL_DIR}"
+        # Absolute, or docker would take it for a named volume.
+        QUOTA_POOL_HOST_DIR="$(cd -- "${HIVE_CONTRIBUTOR_QUOTA_POOL_DIR}" && pwd -P)"
+        QUOTA_POOL_SUF=""
+        if [[ "$RUNTIME" == "podman" ]]; then QUOTA_POOL_SUF=":z"; fi
+        QUOTA_POOL_ARGS+=(
+          -v "${QUOTA_POOL_HOST_DIR}:${QUOTA_POOL_CTR_DIR}${QUOTA_POOL_SUF}"
+          -e "HIVE_CONTRIBUTOR_QUOTA_POOL_DIR=${QUOTA_POOL_CTR_DIR}"
+        )
+        if [[ -n "${HIVE_CONTRIBUTOR_QUOTA_POOL_ACCOUNT:-}" ]]; then
+          export HIVE_CONTRIBUTOR_QUOTA_POOL_ACCOUNT
+          QUOTA_POOL_ARGS+=(-e HIVE_CONTRIBUTOR_QUOTA_POOL_ACCOUNT)
+        fi
       fi
       # NOTE: deliberately NOT --rm. With --rm the runtime deletes the
       # container the instant it exits, taking its logs with it — so a
       # container that dies during startup leaves nothing to diagnose
       # (the user just sees "no such container"). We remove it ourselves
       # in the cleanup trap below, after the logs have been read.
+      OMP_SYNC_PID=""
+      CLAUDE_RESTAGE_PID=""
       cleanup_container() {
         "$RUNTIME" rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+        # #22412: stop re-staging the Claude login before the staging dir goes.
+        if [ -n "${CLAUDE_RESTAGE_PID}" ]; then
+          kill "${CLAUDE_RESTAGE_PID}" 2>/dev/null || true
+          wait "${CLAUDE_RESTAGE_PID}" 2>/dev/null || true
+        fi
+        # #7922: omp's OAuth refresh tokens are single-use. When the container
+        # refreshed the staged copy, the host's row became a revoked token and
+        # the host's own omp (and every later launch, which stages that dead
+        # row) broke. Write the container's newer credential row back before
+        # the copy is destroyed. Narrow by construction: only the selected
+        # provider's existing row, only its credential columns, only when
+        # strictly newer — never config.yml or anything else the container
+        # wrote (see syncBackOmp in bin/omp-backend.js). Stop the timer-driven
+        # pass (started below) first, so the two never run over the same row
+        # at once; a pass already mid-write is harmless — the UPDATE is
+        # guarded on updated_at, so the second writer finds nothing to do.
+        if [ -n "${OMP_SYNC_PID}" ]; then
+          kill "${OMP_SYNC_PID}" 2>/dev/null || true
+          wait "${OMP_SYNC_PID}" 2>/dev/null || true
+        fi
+        if [ "${BACKEND}" = "omp" ] && [ -n "${CLI_STAGE:-}" ] && [ -f "${CLI_STAGE}/.omp/agent/agent.db" ]; then
+          node bin/omp-backend.js --sync-back "${HOME}/.omp" "${CLI_STAGE}/.omp" "${AGENT_MODEL:-}" \
+            || echo "⚠  could not write the container's refreshed omp sign-in back to ${HOME}/.omp; if omp on the host now fails to refresh, run omp and /login again (#7922)." >&2
+        fi
+        # A Ctrl-C in the launcher interrupts `logs -f`/`wait` before the
+        # recipe sets FINAL_EXIT, so the EXIT trap would otherwise find it
+        # unset and skip the agy save below. The INT/TERM handler stops the
+        # container first; read the container's own exit code here so a clean
+        # stop (entrypoint cleanup exits 0) still counts as a clean exit.
+        if [ -z "${FINAL_EXIT:-}" ] && [ -n "${CONTAINER_NAME:-}" ]; then
+          FINAL_EXIT=$("$RUNTIME" inspect -f '{{ "{{" }}.State.ExitCode{{ "}}" }}' "${CONTAINER_NAME}" 2>/dev/null || echo "unknown")
+        fi
+        # #23818: agy's OAuth refresh token is single-use too. Save the
+        # credential an interactive login minted in the container before the
+        # throwaway copy is destroyed, so the next bounded run starts signed
+        # in. This is the only sync-back: it runs here, after the container has
+        # exited cleanly (exit code 0), never on a timer while the container is
+        # live and never from a failed run. Narrow by construction: one
+        # allowlisted regular file, atomic 0600 install, no symlink following,
+        # and a host-recorded install time gates rollback (see
+        # syncBackAgyAuth in bin/agy-backend.js).
+        if [ "${BACKEND}" = "agy" ] && [ "${AGY_PERSIST:-}" = "1" ] \
+           && [ "${FINAL_EXIT:-}" = "0" ] \
+           && [ -n "${AGY_AUTH_STORE:-}" ] && [ -d "${CLI_STAGE:-}/.gemini" ]; then
+          # Rootless Docker (below) leaves the container-written file owned by
+          # an unmapped sub-uid, which the host user cannot read. Hand the
+          # staged tree back to the host user before reading it; the later
+          # chown-back is then a no-op. Podman uses keep-id, so it is Docker
+          # only.
+          if [ -n "${DOCKER_ROOTLESS}" ]; then
+            rootless_stage_owner 0:0 "${CLI_STAGE}/.gemini" >/dev/null 2>&1 || true
+          fi
+          if command -v node >/dev/null 2>&1; then
+            node bin/agy-backend.js --sync-back "${AGY_AUTH_STORE}" "${CLI_STAGE}/.gemini" \
+              || echo "⚠  could not save the container's agy sign-in to ${AGY_AUTH_STORE}; a later bounded run may need a new Google sign-in (#23818)." >&2
+          fi
+        fi
         # Remove the ephemeral CLI config staging dir (H6). Any config the
         # container wrote — including a malicious injection — dies with it and
         # never touches the contributor's real host config.
+        # Rootless Docker: hand the staged trees back to the host user first,
+        # otherwise the sub-uid-owned files cannot be removed from the host.
+        if [ -n "${DOCKER_ROOTLESS}" ] && [ "${#ROOTLESS_STAGES[@]}" -gt 0 ]; then
+          rootless_stage_owner 0:0 "${ROOTLESS_STAGES[@]}" >/dev/null 2>&1 || true
+        fi
         [ -n "${CLI_STAGE:-}" ] && rm -rf "${CLI_STAGE}" 2>/dev/null || true
+        [ -n "${ENV_STAGE:-}" ] && rm -rf "${ENV_STAGE}" 2>/dev/null || true
+        [ -n "${CONFIG_STAGE:-}" ] && rm -rf "${CONFIG_STAGE}" 2>/dev/null || true
+        [ -n "${GH_STAGE:-}" ] && rm -rf "${GH_STAGE}" 2>/dev/null || true
       }
+      # rootless_stage_owner <uid:gid> <dir>...: chown bind-mount sources from
+      # inside the daemon's user namespace (container root == host user), so
+      # uid 1000 in the container owns them while modes stay exactly as copied
+      # (0600 stays 0600). 0:0 maps ownership back to the host user.
+      rootless_stage_owner() {
+        local owner="$1" d i=0 vols=() paths=()
+        shift
+        for d in "$@"; do
+          vols+=(-v "${d}:/stage/${i}")
+          paths+=("/stage/${i}")
+          i=$((i + 1))
+        done
+        "$RUNTIME" run --rm --user 0:0 --entrypoint chown "${vols[@]}" {{hive_image}} -R "$owner" "${paths[@]}"
+      }
+      # Ctrl-C in the launcher (or on the krun "Ctrl-C here stops" prompt)
+      # normally interrupts `logs -f`/`wait` before FINAL_EXIT is set, and the
+      # EXIT trap then sees an unset value and skips the agy save. Stop the
+      # container cleanly instead (its entrypoint cleanup exits 0); the EXIT
+      # trap's inspect then reads that 0 and the sign-in is still saved.
+      stop_container_on_signal() {
+        if [ -n "${CONTAINER_NAME:-}" ]; then
+          "$RUNTIME" stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+        fi
+        exit 130
+      }
+      trap stop_container_on_signal INT TERM
       trap cleanup_container EXIT
+      report_container_termination() {
+        local exit_code="$1" oom_killed
+        oom_killed=$("$RUNTIME" inspect -f '{{ "{{" }}.State.OOMKilled{{ "}}" }}' "${CONTAINER_NAME}" 2>/dev/null || echo "unknown")
+        if [[ "$oom_killed" == "true" ]]; then
+          echo "  Cause:     the container was OOM-killed after exceeding available memory."
+          if [[ "$KRUN_MODE" == "true" ]]; then
+            echo "             Under krun this is the microVM's VM memory: the guest (${KRUN_RAM_MIB:-krun default 1024} MiB)"
+            echo "             plus the VMM outgrew the container limit."
+          fi
+          if [[ "$CONTAINER_MEMORY" == "none" || "$CONTAINER_MEMORY" == "0" ]]; then
+            echo "  Memory:    unlimited by Hive (set HIVE_CONTAINER_MEMORY, for example 4g)"
+          else
+            echo "  Memory:    ${CONTAINER_MEMORY} (raise with HIVE_CONTAINER_MEMORY, for example 6g)"
+          fi
+        elif [[ "$exit_code" == "137" && "$KRUN_MODE" == "true" ]]; then
+          # Stop signals do not reach a krun guest (crun#2158), so every stop
+          # ends in SIGKILL: report it as a stop, not as memory pressure.
+          echo "  Cause:     stopped (exit 137). Under krun a stop ends in SIGKILL because the stop"
+          echo "             signal does not reach the guest; podman did not report an out-of-memory kill."
+        elif [[ "$exit_code" == "137" ]]; then
+          echo "  Cause:     SIGKILL (exit 137); the runtime did not mark an in-container OOM."
+          echo "             Check the host's OOM logs for system-wide memory pressure."
+        fi
+      }
+      # #24539: a GitHub sign-in stored by `hivectl contribute github-sign-in`
+      # replaces the host's ~/.config/gh as the container's gh config, so a
+      # machine without gh can run a relay. Like the env files, it is staged:
+      # the copy is mounted read-only as ~/.config/gh AND over the original's
+      # path inside the read-write config mount, so the container can never
+      # rewrite the credential hivectl reads on the host. The cleanup trap
+      # removes GH_STAGE.
+      if [[ -f "{{config_dir}}/gh/hosts.yml" ]]; then
+        GH_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/hive-gh-stage.XXXXXX")"
+        chmod 700 "${GH_STAGE}"
+        cp -p "{{config_dir}}/gh/hosts.yml" "${GH_STAGE}/hosts.yml"
+        chmod 600 "${GH_STAGE}/hosts.yml"
+        GH_MOUNT_SRC="${GH_STAGE}"
+        GH_SIGNIN_MOUNT_ARGS=(-v "${GH_STAGE}:/home/dev/.config/hive/gh${ROSUF}")
+      fi
+      if [[ -n "$DOCKER_ROOTLESS" ]]; then
+        CONFIG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/hive-config-stage.XXXXXX")"
+        chmod 700 "${CONFIG_STAGE}"
+        cp -a "{{config_dir}}/." "${CONFIG_STAGE}/"
+        CONFIG_MOUNT_SRC="${CONFIG_STAGE}"
+        ROOTLESS_STAGES+=("${CONFIG_STAGE}")
+        if [[ -n "${GH_STAGE}" ]]; then
+          ROOTLESS_STAGES+=("${GH_STAGE}")
+        elif [[ -d "${HOME}/.config/gh" ]]; then
+          GH_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/hive-gh-stage.XXXXXX")"
+          chmod 700 "${GH_STAGE}"
+          cp -a "${HOME}/.config/gh/." "${GH_STAGE}/"
+          GH_MOUNT_SRC="${GH_STAGE}"
+          ROOTLESS_STAGES+=("${GH_STAGE}")
+        fi
+        ROOTLESS_STAGES+=("${CLI_STAGE}")
+        ROOTLESS_STAGES+=("${ENV_STAGE}")
+        echo "Rootless Docker detected: staging config for the container user (modes unchanged)."
+        if ! rootless_stage_owner 1000:1000 "${ROOTLESS_STAGES[@]}"; then
+          echo "ERROR: could not prepare config for rootless Docker; use HIVE_CONTAINER_RUNTIME=podman." >&2
+          exit 1
+        fi
+      fi
       "$RUNTIME" run -d \
         --name "${CONTAINER_NAME}" \
         ${RUNTIME_FLAGS} \
+        "${RESOURCE_FLAGS[@]}" \
         ${NET_FLAGS} \
-        -v "{{config_dir}}:/home/dev/.config/hive${ROSUF}" \
+        -v "${CONFIG_MOUNT_SRC}:/home/dev/.config/hive${VOLSUF}" \
+        -v "${ENV_STAGE}/contributor.env:/home/dev/.config/hive/contributor.env${VOLSUF}" \
+        -v "${ENV_STAGE}/gh-auth.env:/home/dev/.config/hive/gh-auth.env${VOLSUF}" \
         ${CLI_MOUNTS} \
-        -v "${HOME}/.config/gh:/home/dev/.config/gh${ROSUF}" \
-        -e HIVE_HUB="{{hive_hub}}" \
+        "${CLI_ENV_ARGS[@]}" \
+        -v "${GH_MOUNT_SRC}:/home/dev/.config/gh${ROSUF}" \
+        "${GH_SIGNIN_MOUNT_ARGS[@]}" \
+        -e HIVE_HUB="${HIVE_HUB:-{{hive_hub}}}" \
         -e AGENT_BACKEND="${BACKEND}" \
         -e GH_TOKEN="${GH_TOKEN:-}" \
         -e HIVE_USE_CONTRIBUTOR_GH=true \
         -e HIVE_CONTAINER_NAME="${CONTAINER_NAME}" \
         -e HIVE_CONTAINER_RUNTIME="${RUNTIME}" \
+        "${KRUN_ENV_ARGS[@]}" \
+        -e HIVE_CONTRIBUTOR_ENV="/home/dev/.config/hive/contributor.env" \
+        "${INSTANCE_STATE_ARGS[@]}" \
         "${PROVIDER_ENV_ARGS[@]}" \
         ${AGENT_MODEL:+-e AGENT_MODEL="${AGENT_MODEL}"} \
         ${AGENT_REASONING_EFFORT:+-e AGENT_REASONING_EFFORT="${AGENT_REASONING_EFFORT}"} \
+        ${HIVE_AGENT_ROLE:+-e HIVE_AGENT_ROLE="${HIVE_AGENT_ROLE}"} \
+        ${HIVE_CONTRIBUTOR_QUOTA_GUARD:+-e HIVE_CONTRIBUTOR_QUOTA_GUARD="${HIVE_CONTRIBUTOR_QUOTA_GUARD}"} \
+        ${HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED:+-e HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED="${HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED}"} \
+        ${HIVE_CONTRIBUTOR_BUDGET_KIND:+-e HIVE_CONTRIBUTOR_BUDGET_KIND="${HIVE_CONTRIBUTOR_BUDGET_KIND}"} \
+        ${HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD:+-e HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD="${HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD}"} \
+        "${QUOTA_RESERVE_ARGS[@]}" \
+        "${MODEL_SERVER_ARGS[@]}" \
+        "${QUOTA_POOL_ARGS[@]}" \
         ${CONTRIBUTOR_MODE:+-e CONTRIBUTOR_MODE="${CONTRIBUTOR_MODE}"} \
+        ${HIVE_CODEX_AUTO_USE_BANKED_RESET:+-e HIVE_CODEX_AUTO_USE_BANKED_RESET="${HIVE_CODEX_AUTO_USE_BANKED_RESET}"} \
         ${HIVE_SESSION+-e HIVE_SESSION="${HIVE_SESSION}"} \
+        ${HIVE_MAX_NEW_TASKS:+-e HIVE_MAX_NEW_TASKS="${HIVE_MAX_NEW_TASKS}"} \
+        ${HIVE_FIX_ONLY:+-e HIVE_FIX_ONLY="${HIVE_FIX_ONLY}"} \
+        ${HIVE_BATCH_IDLE_TIMEOUT:+-e HIVE_BATCH_IDLE_TIMEOUT="${HIVE_BATCH_IDLE_TIMEOUT}"} \
+        ${HIVE_BATCH_POLL_INTERVAL:+-e HIVE_BATCH_POLL_INTERVAL="${HIVE_BATCH_POLL_INTERVAL}"} \
         {{hive_image}} > /dev/null
       # ^ HIVE_SESSION uses ${VAR+...} (no colon) on purpose: an explicit
       #   empty string is the relay's opt-out of session labeling and must be
       #   forwarded, while an unset variable must stay unset so the relay
       #   defaults the session to the backend name (kubestellar/hive#5605).
+      # ^ HIVE_AGENT_ROLE (the spoke-agent lane the relay asks for) must be
+      #   forwarded here: contributor-agent.sh sources contributor.env without
+      #   exporting it, so neither a shell export nor a contributor.env line
+      #   would otherwise reach the relay. The hub still checks the role.
+      # ^ HIVE_CONTRIBUTOR_QUOTA_GUARD, HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED and
+      #   HIVE_CONTRIBUTOR_BUDGET_{KIND,MONTHLY_CAP_USD} are forwarded for the
+      #   same reason: the guard banner tells the operator to set them at launch.
+      # ^ HIVE_MAX_NEW_TASKS / HIVE_FIX_ONLY / HIVE_BATCH_* bound one run to a
+      #   batch of new tasks plus their fix-pr rework (hivecommons/hive#22785);
+      #   they are launch-time options, forwarded for the same reason.
 
+      {
       echo "Container: ${CONTAINER_NAME}"
+      echo "Limits:    ${CONTAINER_MEMORY} memory, ${CONTAINER_CPUS} CPUs"
+      if [[ "$KRUN_MODE" == "true" ]]; then
+        if [[ -n "$KRUN_RAM_MIB" ]]; then
+          KRUN_MEM_DESC="${KRUN_RAM_MIB} MiB guest of a ${CONTAINER_MEMORY} container limit"
+        else
+          KRUN_MEM_DESC="krun's 1 GiB default (no container memory limit)"
+        fi
+        if [[ -n "$KRUN_CPUS" ]]; then
+          KRUN_CPU_DESC="${KRUN_CPUS} vCPUs"
+        else
+          KRUN_CPU_DESC="vCPUs follow the host's CPU count (at most 16)"
+        fi
+        echo "Isolation: microVM (krun), guest kernel ${KRUN_GUEST_KERNEL}, ${KRUN_MEM_DESC}, ${KRUN_CPU_DESC}"
+        if [[ -n "$KRUN_NESTED" ]]; then
+          echo "WARNING:   this host is itself a virtual machine (${KRUN_NESTED}); nested krun is untested and may be unstable."
+        fi
+      fi
       echo "Waiting for CLI session to start..."
+      } | _console_launcher
       # Grace period for the container entrypoint to bring up the tmux
       # session before we try to attach to it.
       readonly STARTUP_GRACE_SECONDS=3
@@ -1555,98 +3197,311 @@ contribute-hive backend="" mode="docker": check-version
       # the user only sees an opaque runtime error.
       CONTAINER_STATE=$("$RUNTIME" inspect -f '{{ "{{" }}.State.Running{{ "}}" }}' "${CONTAINER_NAME}" 2>/dev/null || echo "missing")
       if [[ "$CONTAINER_STATE" != "true" ]]; then
+        # Auto-detected docker failed on a permission error (UID mapping): fall
+        # back to podman once, with a one-line reason. Never overrides an
+        # explicit HIVE_CONTAINER_RUNTIME, and cannot loop.
+        if [[ "$RUNTIME" == "docker" && -z "{{container_runtime}}" && -z "${HIVE_RUNTIME_FALLBACK:-}" ]] \
+           && command -v podman >/dev/null 2>&1 \
+           && "$RUNTIME" logs "${CONTAINER_NAME}" 2>&1 | grep -q 'Permission denied'; then
+          echo "docker failed with 'Permission denied' on the mounted config (UID mapping); retrying with podman."
+          cleanup_container
+          trap - EXIT
+          trap - INT TERM
+          HIVE_CONTAINER_RUNTIME=podman HIVE_RUNTIME_FALLBACK=1 \
+            exec "{{just_executable()}}" --justfile "{{justfile()}}" contribute-hive "{{backend}}" "{{mode}}"
+        fi
         CONTAINER_EXIT=$("$RUNTIME" inspect -f '{{ "{{" }}.State.ExitCode{{ "}}" }}' "${CONTAINER_NAME}" 2>/dev/null || echo "unknown")
+        CONTAINER_LOGS="$("$RUNTIME" logs "${CONTAINER_NAME}" 2>&1 || echo "(no logs captured)")"
+        # #22606: this is the launcher's own failure output for a startup that
+        # never reached the relay (the "CLI not found" case below included), so
+        # it goes through _console_launcher too — otherwise an opted-in hive's
+        # spool is silent on exactly the runs most worth diagnosing.
+        {
         echo ""
         echo "ERROR: the contributor container exited during startup."
         echo "  Container: ${CONTAINER_NAME}"
         echo "  Runtime:   ${RUNTIME}"
         echo "  Exit code: ${CONTAINER_EXIT}"
+        report_container_termination "$CONTAINER_EXIT"
         echo ""
         echo "── Container logs ──"
-        "$RUNTIME" logs "${CONTAINER_NAME}" 2>&1 || echo "(no logs captured)"
+        echo "${CONTAINER_LOGS}"
         echo "────────────────────"
         echo ""
-        echo "Common causes:"
-        echo "  * GH_TOKEN empty/expired  — re-run: just contribute-setup {{backend}}"
-        echo "  * config mounts unreadable (rootless podman UID mapping)"
-        echo "  * missing HIVE_REGISTRATION_TOKEN"
+        # Name the cause the logs already prove rather than guessing at auth.
+        # The entrypoint's `<backend> CLI not found.` means the IMAGE does not
+        # ship that CLI (#7661: omp, before src/Dockerfile.contributor carried
+        # it). The host copy that `just contribute-setup <backend>` probed is
+        # not mounted into the container, so "re-run contribute-setup" is the
+        # wrong advice — it passes again and changes nothing. The remedy is a
+        # newer image, or local mode, which is what does use the host CLI.
+        # Matched on the shared "CLI not found." line so an OLDER image whose
+        # entrypoint predates the fuller message still gets the right cause.
+        if [[ "${CONTAINER_LOGS}" == *"ERROR: ${BACKEND} CLI not found."* ]]; then
+          echo "Cause: the image ({{hive_image}}) does not ship the ${BACKEND} CLI, so"
+          echo "  container mode cannot run it. The ${BACKEND} on this host — the one"
+          echo "  'just contribute-setup ${BACKEND}' checked — is not visible inside the container."
+          echo "  * use an image that ships it: each run pulls {{hive_image}} unless HIVE_SKIP_PULL=true,"
+          echo "    so re-run once a build carrying ${BACKEND} has been published"
+          # shellcheck source=config/backends.conf disable=SC1091
+          source "$(pwd)/config/backends.conf" 2>/dev/null || true
+          _UNCONFINED_VAR=""
+          if declare -F unconfined_local_backend_env_var >/dev/null 2>&1; then
+            _UNCONFINED_VAR="$(unconfined_local_backend_env_var "${BACKEND}")"
+          fi
+          if [[ -n "${_UNCONFINED_VAR}" ]]; then
+            echo "  * or use the host CLI, with no sandbox (see docs/backend-setup.md):"
+            echo "      ${_UNCONFINED_VAR}=1 just contribute-hive ${BACKEND} local"
+          else
+            echo "  * or use the host CLI: just contribute-hive ${BACKEND} local"
+          fi
+        else
+          echo "Common causes:"
+          echo "  * GH_TOKEN empty/expired  — re-run: just contribute-setup {{backend}}"
+          echo "  * config mounts unreadable (rootless docker/podman UID mapping)"
+          echo "  * missing HIVE_REGISTRATION_TOKEN"
+        fi
         echo ""
         echo "Re-run with HIVE_KEEP_CONTAINER=true to keep the container for inspection."
+        } | _console_launcher
         if [[ "${HIVE_KEEP_CONTAINER:-}" == "true" ]]; then
           trap - EXIT
-          echo "Container kept: ${RUNTIME} logs ${CONTAINER_NAME}"
+          trap - INT TERM
+          echo "Container kept: ${RUNTIME} logs ${CONTAINER_NAME}" | _console_launcher
         fi
         exit 1
       fi
 
-      # Open the CLI session in a new terminal window
-      ATTACH_CMD="${RUNTIME} exec -it ${CONTAINER_NAME} tmux attach -t contributor"
-      if [[ "$OSTYPE" == "darwin"* ]]; then
-        # Detect iTerm via System Events rather than pgrep. On macOS the
-        # iTerm process's comm is the full bundle path
-        # (/Applications/iTerm.app/Contents/MacOS/iTerm2), so `pgrep -x iTerm2`
-        # anchors against that path and NEVER matches — every iTerm user
-        # silently fell through to Terminal.app. System Events reports the
-        # application name ("iTerm2"), which is what we actually want.
-        TAB_OPENED=true
-        RUNNING_APPS=$(osascript -e 'tell application "System Events" to get name of every application process whose background only is false' 2>/dev/null || echo "")
-        if [[ "$RUNNING_APPS" == *"iTerm"* ]]; then
-          # iTerm may be running with no open window, in which case
-          # `tell current window` errors — fall back to creating a window.
-          osascript -e "tell application \"iTerm2\"
-            if (count of windows) = 0 then
-              create window with default profile command \"${ATTACH_CMD}\"
-            else
-              tell current window to create tab with default profile command \"${ATTACH_CMD}\"
-            end if
-          end tell" >/dev/null 2>&1 || {
-            TAB_OPENED=false
-            echo "WARNING: could not open an iTerm tab; attach manually with:"
-            echo "  ${ATTACH_CMD}"
-          }
+      # #7922: while the container runs, copy back an OAuth credential its omp
+      # refreshed, so the window in which the host holds a revoked refresh
+      # token is minutes rather than the whole run — a second container
+      # launched from this host meanwhile, or the host's own omp, would
+      # otherwise stage/refresh the dead token. The staged store is a bind
+      # mount, so the host reads it in place. This is the same --sync-back
+      # cleanup_container runs at exit, with the same narrowing (only the
+      # selected provider's existing row, only when strictly newer); its
+      # per-pass status line is dropped here so it does not interleave with
+      # the relay logs below, and only a failure is reported. Set
+      # HIVE_OMP_CREDENTIAL_SYNC_SECONDS to change the cadence, or to 0 to
+      # sync only at exit (cleanup_container).
+      if [[ "${BACKEND}" == "omp" && -f "${CLI_STAGE}/.omp/agent/agent.db" ]]; then
+        OMP_SYNC_SECONDS="${HIVE_OMP_CREDENTIAL_SYNC_SECONDS:-300}"
+        if [[ "${OMP_SYNC_SECONDS}" =~ ^[0-9]+$ && "${OMP_SYNC_SECONDS}" -gt 0 ]]; then
+          (
+            while sleep "${OMP_SYNC_SECONDS}"; do
+              node bin/omp-backend.js --sync-back "${HOME}/.omp" "${CLI_STAGE}/.omp" "${AGENT_MODEL:-}" >/dev/null \
+                || echo "⚠  could not write the container's refreshed omp sign-in back to ${HOME}/.omp; if omp on the host now fails to refresh, run omp and /login again (#7922)." >&2
+            done
+          ) &
+          OMP_SYNC_PID=$!
+        fi
+      fi
+
+      # #22412: the container holds the host's Claude access token only, never
+      # its refresh token (#22403), so a task that outlives that token would
+      # stop at "Login expired". While the container runs, poll the host's
+      # ~/.claude/.credentials.json and, when it holds a newer access token
+      # (the host's Claude Code refreshed it), rewrite the staged copy in the
+      # same refresh-less form, atomically and 0600. The staged ~/.claude is a
+      # directory bind mount, so the rename is visible in the container, and
+      # Claude Code there rereads .credentials.json when its mtime changes.
+      # Each re-stage prints one audit line with the new expiry and no token.
+      # The launcher never refreshes the host's login itself: when the staged
+      # token nears expiry and the host has nothing newer, it says so ahead of
+      # time and names the fix. HIVE_CLAUDE_RESTAGE_SECONDS sets the cadence
+      # (default 60; 0 turns re-staging off), HIVE_CLAUDE_RESTAGE_WARN_SECONDS
+      # how early to warn (default 600).
+      if [[ "${BACKEND}" == "claude" && -f "${CLI_STAGE}/.claude/.credentials.json" ]]; then
+        CLAUDE_RESTAGE_SECONDS="${HIVE_CLAUDE_RESTAGE_SECONDS:-60}"
+        CLAUDE_RESTAGE_WARN_SECONDS="${HIVE_CLAUDE_RESTAGE_WARN_SECONDS:-600}"
+        [[ "${CLAUDE_RESTAGE_WARN_SECONDS}" =~ ^[0-9]+$ ]] || CLAUDE_RESTAGE_WARN_SECONDS=600
+        if [[ -n "${DOCKER_ROOTLESS}" ]]; then
+          # The staged tree is owned by the daemon's user namespace here, so
+          # the host user cannot write into it.
+          echo "Re-stage: off under rootless Docker; restart the instance to re-stage the host's Claude login (#22412)"
+        elif [[ "${CLAUDE_RESTAGE_SECONDS}" =~ ^[0-9]+$ && "${CLAUDE_RESTAGE_SECONDS}" -gt 0 ]]; then
+          claude_restage_watch "${HOME}/.claude/.credentials.json" "${CLI_STAGE}/.claude/.credentials.json" \
+            "${CLAUDE_RESTAGE_SECONDS}" "${CLAUDE_RESTAGE_WARN_SECONDS}" &
+          CLAUDE_RESTAGE_PID=$!
+          echo "Re-stage: the host's Claude login is checked every ${CLAUDE_RESTAGE_SECONDS}s and a newer access token is re-staged into the container (#22412)"
         else
-          osascript -e "tell application \"Terminal\" to do script \"${ATTACH_CMD}\"" >/dev/null 2>&1 || {
-            TAB_OPENED=false
-            echo "WARNING: could not open a Terminal window; attach manually with:"
-            echo "  ${ATTACH_CMD}"
-          }
+          echo "Re-stage: off (HIVE_CLAUDE_RESTAGE_SECONDS=${CLAUDE_RESTAGE_SECONDS}); restart the instance to re-stage the host's Claude login"
         fi
-        if [[ "$TAB_OPENED" == "true" ]]; then
-          echo ""
-          echo "✓ CLI session opened in a new terminal tab."
-        fi
-      else
+      fi
+
+      echo "Watch it: just contribute-watch"
+      # Open the CLI session in a new terminal window
+      if [[ "$KRUN_MODE" == "true" && "${CONTRIBUTOR_MODE:-}" == "headless" ]]; then
+        # The krun handler refuses `podman exec`, so there is nothing to
+        # attach to; headless status arrives in the relay logs below.
         echo ""
-        echo "Attach to the CLI session with:"
-        echo "  ${ATTACH_CMD}"
+        echo "Attach:    none in krun mode (headless; the krun handler refuses exec). Interactive krun mode: #12202."
+      elif [[ "$KRUN_MODE" == "true" ]]; then
+        # Interactive krun mode (#12202): the entrypoint puts the tmux session
+        # on the VM console, so attach to the container itself. No exec route
+        # and no tmux hint: the krun handler refuses exec.
+        echo ""
+        echo "Attach to the CLI session through the microVM console with:"
+        echo "  ${RUNTIME} attach ${CONTAINER_NAME}"
+        echo "Detach:    Ctrl-P Ctrl-Q (the contributor keeps running; attach again to return)."
+        echo "           Do not leave with Ctrl-C or Ctrl-D: those keys go to the session."
+      elif [[ "${CONTRIBUTOR_MODE:-}" == "headless" ]]; then
+        # Headless has no tmux session to attach to; the relay logs below are the view.
+        echo ""
+        echo "Headless mode: no tmux session to attach to."
+      else
+        ATTACH_CMD="${RUNTIME} exec -it ${CONTAINER_NAME} tmux attach -t contributor"
+        if [[ "$OSTYPE" == "darwin"* ]]; then
+          # Detect iTerm via System Events rather than pgrep. On macOS the
+          # iTerm process's comm is the full bundle path
+          # (/Applications/iTerm.app/Contents/MacOS/iTerm2), so `pgrep -x iTerm2`
+          # anchors against that path and NEVER matches — every iTerm user
+          # silently fell through to Terminal.app. System Events reports the
+          # application name ("iTerm2"), which is what we actually want.
+          TAB_OPENED=true
+          RUNNING_APPS=$(osascript -e 'tell application "System Events" to get name of every application process whose background only is false' 2>/dev/null || echo "")
+          if [[ "$RUNNING_APPS" == *"iTerm"* ]]; then
+            # iTerm may be running with no open window, in which case
+            # `tell current window` errors — fall back to creating a window.
+            osascript -e "tell application \"iTerm2\"
+              if (count of windows) = 0 then
+                create window with default profile command \"${ATTACH_CMD}\"
+              else
+                tell current window to create tab with default profile command \"${ATTACH_CMD}\"
+              end if
+            end tell" >/dev/null 2>&1 || {
+              TAB_OPENED=false
+              echo "WARNING: could not open an iTerm tab; attach manually with:"
+              echo "  ${ATTACH_CMD}"
+            }
+          else
+            osascript -e "tell application \"Terminal\" to do script \"${ATTACH_CMD}\"" >/dev/null 2>&1 || {
+              TAB_OPENED=false
+              echo "WARNING: could not open a Terminal window; attach manually with:"
+              echo "  ${ATTACH_CMD}"
+            }
+          fi
+          if [[ "$TAB_OPENED" == "true" ]]; then
+            echo ""
+            echo "✓ CLI session opened in a new terminal tab."
+          fi
+        else
+          echo ""
+          echo "Attach to the CLI session with:"
+          echo "  ${ATTACH_CMD}"
+        fi
       fi
 
       echo ""
-      echo "Relay logs:"
-      # `logs -f` returns when the container stops. Don't let a non-zero
-      # status from it kill the recipe under `set -e` — we want to report the
-      # container's own exit code, which is the useful signal.
-      "$RUNTIME" logs -f "${CONTAINER_NAME}" 2>&1 || true
+      if [[ "$KRUN_MODE" == "true" && "${CONTRIBUTOR_MODE:-}" != "headless" ]]; then
+        # The console is a TTY drawn by tmux, so `logs -f` would replay the
+        # session's screen here; wait for the container instead.
+        echo "Waiting for the contributor to stop (Ctrl-C here stops and removes it)..."
+        "$RUNTIME" wait "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+      else
+        echo "Relay logs:"
+        # `logs -f` returns when the container stops. Don't let a non-zero
+        # status from it kill the recipe under `set -e` — we want to report the
+        # container's own exit code, which is the useful signal.
+        "$RUNTIME" logs -f "${CONTAINER_NAME}" 2>&1 || true
+      fi
       FINAL_EXIT=$("$RUNTIME" inspect -f '{{ "{{" }}.State.ExitCode{{ "}}" }}' "${CONTAINER_NAME}" 2>/dev/null || echo "unknown")
       if [[ "$FINAL_EXIT" != "0" && "$FINAL_EXIT" != "unknown" ]]; then
+        # #22606: launcher failure output, piped through _console_launcher like
+        # the startup-failure report above.
+        {
         echo ""
         echo "Container ${CONTAINER_NAME} exited with code ${FINAL_EXIT}."
+        report_container_termination "$FINAL_EXIT"
+        } | _console_launcher
       fi
     fi
 
-# Check hub status and your contributor profile
-contribute-status:
+# Start an isolated relay for one named hive profile or relay (#24315). Its
+# backend, model and effort are projected into a private config directory and
+# win over AGENT_MODEL / AGENT_REASONING_EFFORT exported in this shell; the
+# optional arguments select a backend override and execution mode, not a model.
+contribute-hive-instance profile backend="" mode="docker":
     #!/usr/bin/env bash
     set -euo pipefail
+    source "{{justfile_directory()}}/bin/contributor-local-relay.sh"
+    PROFILE="$(hive_instance_name "{{profile}}")"
+    BASE_CONFIG_DIR="{{config_dir}}"
+    if [[ ! -f "${BASE_CONFIG_DIR}/gh-auth.env" ]]; then
+      echo "Not set up yet. Run: just contribute-setup <cli>"
+      exit 1
+    fi
+    INSTANCE_DIR="$(./bin/hivectl-bootstrap.sh hives instance "$PROFILE")"
+    if [[ "$(basename -- "$INSTANCE_DIR")" != "$PROFILE" ]]; then
+      echo "ERROR: hivectl projected ${INSTANCE_DIR}, not instances/${PROFILE}; update hivectl." >&2
+      exit 1
+    fi
+    cp -- "${BASE_CONFIG_DIR}/gh-auth.env" "${INSTANCE_DIR}/gh-auth.env"
+    chmod 600 "${INSTANCE_DIR}/gh-auth.env"
+    # #24539: a sign-in stored by `hivectl contribute github-sign-in` follows
+    # gh-auth.env into the instance, so contribute-hive mounts it for the
+    # container's gh; after a sign-out the instance copy goes too.
+    if [[ -f "${BASE_CONFIG_DIR}/gh/hosts.yml" ]]; then
+      mkdir -p -- "${INSTANCE_DIR}/gh"
+      chmod 700 "${INSTANCE_DIR}/gh"
+      cp -- "${BASE_CONFIG_DIR}/gh/hosts.yml" "${INSTANCE_DIR}/gh/hosts.yml"
+      chmod 600 "${INSTANCE_DIR}/gh/hosts.yml"
+    else
+      rm -f -- "${INSTANCE_DIR}/gh/hosts.yml"
+    fi
+    # #24866: `hivectl relay start --quota-reserve N` sets this run's reserve.
+    # The projection above is rewritten on every launch, so the override lasts
+    # for this run only and the relay's saved reserve is left as it is.
+    if [[ -n "${HIVE_RELAY_QUOTA_RESERVE_PCT:-}" ]]; then
+      _reserve="${HIVE_RELAY_QUOTA_RESERVE_PCT}"
+      if [[ ! "$_reserve" =~ ^[0-9]+$ ]] || (( 10#$_reserve > 100 )); then
+        echo "ERROR: HIVE_RELAY_QUOTA_RESERVE_PCT must be a whole percentage from 0 to 100, got '${_reserve}'." >&2
+        exit 1
+      fi
+      _env_tmp="$(mktemp "${INSTANCE_DIR}/contributor.env.XXXXXX")"
+      chmod 600 "$_env_tmp"
+      # grep exits 1 when no line is left (nothing to keep); 2 is a read error,
+      # which must not install a contributor.env holding only the reserve.
+      _grep_rc=0
+      grep -v '^HIVE_CONTRIBUTOR_QUOTA_MIN_REMAINING_PCT=' "${INSTANCE_DIR}/contributor.env" > "$_env_tmp" || _grep_rc=$?
+      if (( _grep_rc > 1 )); then
+        rm -f -- "$_env_tmp"
+        echo "ERROR: could not read ${INSTANCE_DIR}/contributor.env to apply HIVE_RELAY_QUOTA_RESERVE_PCT." >&2
+        exit 1
+      fi
+      printf 'HIVE_CONTRIBUTOR_QUOTA_MIN_REMAINING_PCT=%s\n' "$((10#$_reserve))" >> "$_env_tmp"
+      mv -- "$_env_tmp" "${INSTANCE_DIR}/contributor.env"
+    fi
+    # contribute-hive lets the environment override contributor.env; a relay's
+    # own model and effort must not be replaced by whatever this shell exports.
+    while IFS='=' read -r _key _value; do
+      case "$_key" in
+        AGENT_MODEL|AGENT_REASONING_EFFORT) export "${_key}=${_value}" ;;
+      esac
+    done < "${INSTANCE_DIR}/contributor.env"
+    HIVE_CONTRIBUTOR_CONFIG_DIR="${INSTANCE_DIR}" \
+      HIVE_CONTRIBUTOR_INSTANCE="${PROFILE}" \
+      just contribute-hive "{{backend}}" "{{mode}}"
+
+# Check hub status and your contributor profile
+contribute-status instance="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    CONFIG_DIR="{{config_dir}}"
+    if [[ -n "{{instance}}" ]]; then
+      source "{{justfile_directory()}}/bin/contributor-local-relay.sh"
+      INSTANCE="$(hive_instance_name "{{instance}}")"
+      CONFIG_DIR="${CONFIG_DIR}/instances/${INSTANCE}"
+    fi
     # Resolve the hub from contributor.env BEFORE deriving any URL from it.
     # {{hive_hub}} is just's PARSE-time value and cannot see the config file this
     # recipe sources, so every query below used to go to the built-in default hub
     # while reporting a CONTRIBUTOR_ID that only exists on the configured one —
     # a guaranteed 404 ("Could not fetch profile") for anyone on a hosted spoke.
     CONTRIBUTOR_ID=""
-    if [[ -f "{{config_dir}}/contributor.env" ]]; then
+    if [[ -f "${CONFIG_DIR}/contributor.env" ]]; then
       # shellcheck source=/dev/null
-      source "{{config_dir}}/contributor.env"
+      source "${CONFIG_DIR}/contributor.env"
     fi
     HIVE_HUB="${HIVE_HUB:-{{hive_hub}}}"
     # HIVE_HUB and CONTRIBUTOR_ID are comma-separated and POSITION-ALIGNED
@@ -1662,10 +3517,72 @@ contribute-status:
       if [[ -n "${_IDS[$i]:-}" ]]; then
         echo ""
         echo "=== Your Profile (${_IDS[$i]}) ==="
-        curl -sf "${HUB_HTTP}/api/contributors/${_IDS[$i]}" 2>/dev/null | jq . || echo "Could not fetch profile"
+        # /api/contributors/{id} is auth-gated and answers an unauthenticated
+        # request with a 302 to the login page. `curl -f` only fails on >=400,
+        # so a redirect used to pass the guard, feed nginx's HTML to jq, leak
+        # jq's parse error to the terminal, and blame the fetch ("Could not
+        # fetch profile") for what is really a missing login (#6542). Read the
+        # status code explicitly and name each failure for what it is; jq only
+        # ever sees a 200 body.
+        PROFILE_RESP=$(curl -s -w '\n%{http_code}' "${HUB_HTTP}/api/contributors/${_IDS[$i]}" 2>/dev/null) || PROFILE_RESP=""
+        PROFILE_CODE="${PROFILE_RESP##*$'\n'}"
+        PROFILE_BODY="${PROFILE_RESP%$'\n'*}"
+        if [[ "$PROFILE_CODE" == "200" ]]; then
+          jq . <<< "$PROFILE_BODY" 2>/dev/null || echo "Could not parse profile response"
+        elif [[ "$PROFILE_CODE" == 3?? || "$PROFILE_CODE" == "401" || "$PROFILE_CODE" == "403" ]]; then
+          echo "Not logged in — sign in at ${HUB_HTTP}/sso to see your profile"
+        else
+          echo "Could not fetch profile (HTTP ${PROFILE_CODE:-no response})"
+        fi
       fi
       echo ""
     done
+
+# Watch and steer your running contributor (session, relay log, attach).
+contribute-watch instance="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -n "{{instance}}" ]]; then
+      source "{{justfile_directory()}}/bin/contributor-local-relay.sh"
+      INSTANCE="$(hive_instance_name "{{instance}}")"
+      export HIVE_CONTRIBUTOR_CONFIG_DIR="{{config_dir}}/instances/${INSTANCE}"
+    fi
+    exec ./bin/hivectl-bootstrap.sh tui --watch
+
+# Read instance-scoped profile activity, audit, or other hives commands.
+contribute-hive-instance-command instance *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{justfile_directory()}}/bin/contributor-local-relay.sh"
+    INSTANCE="$(hive_instance_name "{{instance}}")"
+    export HIVE_CONTRIBUTOR_CONFIG_DIR="{{config_dir}}/instances/${INSTANCE}"
+    exec ./bin/hivectl-bootstrap.sh hives {{ARGS}}
+
+# Configure where your contributor works (Hives overlay).
+contribute-tui:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # The overlay starts and stops relays through this Justfile (#24315).
+    export HIVE_JUSTFILE="{{justfile()}}"
+    exec ./bin/hivectl-bootstrap.sh tui --hives
+
+# Manage your named hive profiles: list (default), add, use, rename, remove
+contribute-hives *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Usage: just contribute-hives                      # same as: hivectl hives list
+    #        just contribute-hives use acme
+    #        just contribute-hives add acme --hub wss://acme.example/contribute
+    #
+    # An alias, not a reimplementation (#8097). The profiles live in
+    # {{config_dir}}/profiles.yml and contributor.env is generated from them;
+    # `hivectl hives` owns that logic. The shared bootstrap script preserves the
+    # existing HIVECTL -> ./bin -> user/system/PATH resolution order and stages a
+    # matching checkout-local binary from the Hive image when needed.
+    if [[ -z "{{ARGS}}" ]]; then
+      exec ./bin/hivectl-bootstrap.sh hives list
+    fi
+    exec ./bin/hivectl-bootstrap.sh hives {{ARGS}}
 
 # Browse available Hive projects to contribute to
 contribute-browse:
@@ -1704,8 +3621,34 @@ hive-api-docs:
     open "${HUB_HTTP}/api/docs" 2>/dev/null || echo "Visit: ${HUB_HTTP}/api/docs"
 
 # Stop contributing (if running in background)
-contribute-stop:
+contribute-stop instance="":
     #!/usr/bin/env bash
+    if [[ -n "{{instance}}" ]]; then
+      set -euo pipefail
+      source "{{justfile_directory()}}/bin/contributor-local-relay.sh"
+      INSTANCE="$(hive_instance_name "{{instance}}")"
+      INSTANCE_CONTAINER="hive-contributor-${INSTANCE}"
+      INSTANCE_CONFIG_DIR="{{config_dir}}/instances/${INSTANCE}"
+      STOPPED=false
+      for RT in docker podman; do
+        command -v "$RT" >/dev/null 2>&1 || continue
+        if "$RT" inspect "$INSTANCE_CONTAINER" >/dev/null 2>&1; then
+          if [[ "$RT" == "podman" ]] \
+            && [[ "$("$RT" inspect --format '{{ "{{" }}.OCIRuntime{{ "}}" }}' "$INSTANCE_CONTAINER" 2>/dev/null || true)" == "krun" ]]; then
+            if "$RT" rm -f "$INSTANCE_CONTAINER" >/dev/null 2>&1; then
+              rm -f "${INSTANCE_CONFIG_DIR}"/contributor-relay*.pid "${INSTANCE_CONFIG_DIR}/contributor-gh-token.cache"
+              STOPPED=true
+            fi
+          else
+            "$RT" stop "$INSTANCE_CONTAINER" >/dev/null 2>&1 && STOPPED=true
+          fi
+        fi
+      done
+      # Every recorded instance has its own record; stop them all.
+      if hive_stop_local_relays "$INSTANCE_CONFIG_DIR"; then STOPPED=true; fi
+      $STOPPED && echo "Stopped instance {{instance}}." || echo "Instance {{instance}} is not running."
+      exit 0
+    fi
     # Stop contributor containers under whichever runtimes are installed.
     STOPPED=false
     for RT in docker podman; do
@@ -1715,7 +3658,71 @@ contribute-stop:
         echo "$NAMES" | xargs -r "$RT" stop 2>/dev/null && STOPPED=true
       fi
     done
+    # And local-mode relays (#14833): they run no container, and each instance's
+    # contributor-relay.<instance>.pid is the only record that it exists.
+    source "{{justfile_directory()}}/bin/contributor-local-relay.sh"
+    if hive_stop_local_relays; then
+      STOPPED=true
+    fi
     $STOPPED && echo "Stopped." || echo "Not running."
+    # krun contributors (#12199): the stop signal never reaches the guest, so
+    # the relay's SIGTERM cleanup (token cache, PID record) does not run.
+    # Remove every contributor container podman reports ran under krun —
+    # running or stopped — which also ends its VMM and deletes the token
+    # cache with the container, then drop the stale relay PID record.
+    if command -v podman >/dev/null 2>&1; then
+      KRUN_REMOVED=false
+      ALL_NAMES=$(podman ps -a --filter "name=hive-contributor-" --format '{{ "{{" }}.Names{{ "}}" }}' 2>/dev/null || true)
+      for NAME in $ALL_NAMES; do
+        OCI_RT=$(podman inspect --format '{{ "{{" }}.OCIRuntime{{ "}}" }}' "$NAME" 2>/dev/null || true)
+        if [[ "$OCI_RT" == "krun" ]]; then
+          podman rm -f "$NAME" >/dev/null 2>&1 && KRUN_REMOVED=true
+        fi
+      done
+      if $KRUN_REMOVED; then
+        rm -f "{{config_dir}}"/contributor-relay*.pid
+        echo "Removed krun contributor containers and the relay PID records."
+      fi
+    fi
+
+# Scoped contributor quota-guard controls (hivecommons/hive#6953).
+#
+# When the quota guard holds new work, these reach the RUNNING relay even when it
+# is detached (a container, a K8s pod, a background process) by dropping a scoped
+# override into the shared pool directory the relay reads on every guard check.
+# The relay must be launched with HIVE_CONTRIBUTOR_QUOTA_POOL_DIR set for the
+# command path to reach it; this recipe honours the same variable.
+#
+# Usage: just contribute-quota continue-once
+#        just contribute-quota continue-until-reset
+#        just contribute-quota disable-session
+#        just contribute-quota pause-until-reset
+#        just contribute-quota resume
+#        just contribute-quota status
+contribute-quota action="status":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Inherit the relay's own pool/account/backend config from contributor.env so
+    # the derived pool key matches the running relay, not a parse-time default.
+    # set -a exports it to the node process below: contributor.env has no
+    # `export` lines, so a plain source left the pool dir, account and backend
+    # behind in this shell and the control wrote under the wrong pool key.
+    if [[ -f "{{config_dir}}/contributor.env" ]]; then
+      set -a
+      # shellcheck source=/dev/null
+      source "{{config_dir}}/contributor.env"
+      set +a
+    fi
+    SCRIPT_DIR="{{justfile_directory()}}"
+    node "${SCRIPT_DIR}/bin/contributor-quota-control.js" "{{action}}"
+
+# Start the contributor relay in standby mode. It authenticates, declares
+# standby_v1, and stays connected without requesting ordinary work.
+contribute-standby backend="" mode="docker":
+    #!/usr/bin/env bash
+    export HIVE_STANDBY=1
+    just contribute-hive "{{backend}}" "{{mode}}"
+
 
 # Generate a runnable K8s contributor workload (Namespace + ConfigMap + Secret + Deployment)
 # Usage: just contribute-k8s                          (default namespace: hive-contributor)
@@ -1742,11 +3749,11 @@ contribute-k8s namespace="hive-contributor" outfile="" image_tag="v4":
     readonly GH_AUTH_FILE="{{config_dir}}/gh-auth.env"
     # Published multi-arch image (.github/workflows/docker.yml build-contributor).
     readonly IMAGE_REPO="ghcr.io/hivecommons/hive-contributor"
-    # CONTRIBUTOR_MODE selector values — must match bin/contributor-relay.sh.
+    # CONTRIBUTOR_MODE selector values — must match bin/contributor-relay.js.
     readonly MODE_HEADLESS="headless"
     # Where the headless relay writes its coarse lifecycle state as JSON
     # (waiting/working/done/failed). Kept in step with HEADLESS_STATUS_FILE's
-    # default in bin/contributor-relay.sh; the probe below reads this exact path.
+    # default in bin/contributor-relay.js; the probe below reads this exact path.
     readonly HEADLESS_STATUS_FILE="/tmp/contributor-headless-status.json"
     # Backends a CLUSTER can run headless. A headless pod on any OTHER backend
     # (bob/pi) refuses work LOUDLY at startup, so we warn here rather than emit
@@ -1754,19 +3761,19 @@ contribute-k8s namespace="hive-contributor" outfile="" image_tag="v4":
     # in #2828 via its `goose run` one-shot sub-command.
     #
     # This is deliberately a SUBSET of HEADLESS_BACKENDS in
-    # bin/contributor-relay.sh, which lists CLI capability only: agy has a
+    # bin/contributor-relay.js, which lists CLI capability only: agy has a
     # verified print mode (`agy -p`) and runs headless on a HOST, but it
     # authenticates through an interactive Google OAuth flow with no API-key
     # mode, so a pod has no way to sign in. Do NOT add agy here to "resync" the
     # two lists — a pod would start, fail auth, and crash-loop.
-    readonly HEADLESS_BACKENDS="claude litellm copilot codex goose"
+    readonly HEADLESS_BACKENDS="claude litellm copilot codex goose cline"
     # Memory sizing: the contributor image is ~2.7GiB unpacked and each task
     # spawns a real coding-CLI + a repo build/test, so requests are deliberately
     # generous. Named here so an operator can see and tune them, not magic YAML.
     readonly MEM_REQUEST="1Gi"
-    readonly MEM_LIMIT="4Gi"
+    readonly MEM_LIMIT="{{contributor_memory_limit_gib}}Gi"
     readonly CPU_REQUEST="500m"
-    readonly CPU_LIMIT="2"
+    readonly CPU_LIMIT="{{contributor_cpu_limit}}"
 
     # ── Validate setup exists ──
     if [[ ! -f "$ENV_FILE" ]]; then
@@ -1774,8 +3781,12 @@ contribute-k8s namespace="hive-contributor" outfile="" image_tag="v4":
       exit 1
     fi
 
+    _REQUESTED_MODEL="${AGENT_MODEL:-}"
+    _REQUESTED_EFFORT="${AGENT_REASONING_EFFORT:-}"
     # shellcheck disable=SC1090
     source "$ENV_FILE"
+    AGENT_MODEL="${_REQUESTED_MODEL:-${AGENT_MODEL:-}}"
+    AGENT_REASONING_EFFORT="${_REQUESTED_EFFORT:-${AGENT_REASONING_EFFORT:-}}"
 
     # Load GH_TOKEN if available
     GH_TOKEN=""
@@ -1788,6 +3799,20 @@ contribute-k8s namespace="hive-contributor" outfile="" image_tag="v4":
     IMAGE_TAG="{{image_tag}}"
     IMAGE="${IMAGE_REPO}:${IMAGE_TAG}"
     BACKEND="${AGENT_BACKEND:-claude}"
+
+    # ── RuntimeClass name check (#12227) ──
+    # runtimeClassName must be a DNS-1123 subdomain: lowercase alphanumerics, '-'
+    # and '.', starting and ending alphanumeric, at most 253 characters. Refuse
+    # before any YAML is built so stdout stays empty on a bad value.
+    if [[ -n "${HIVE_K8S_RUNTIME_CLASS:-}" ]]; then
+      if (( ${#HIVE_K8S_RUNTIME_CLASS} > 253 )) \
+        || [[ ! "$HIVE_K8S_RUNTIME_CLASS" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$ ]]; then
+        echo "ERROR: HIVE_K8S_RUNTIME_CLASS='${HIVE_K8S_RUNTIME_CLASS}' is not a valid RuntimeClass name." >&2
+        echo "  Use a DNS-1123 subdomain: lowercase letters, digits, '-' and '.', starting and" >&2
+        echo "  ending with a letter or digit, at most 253 characters (e.g. kata-qemu, gvisor)." >&2
+        exit 1
+      fi
+    fi
 
     # ── Headless-backend preflight (#2549 / #2660) ──
     # The workload runs headless. Only the backends in HEADLESS_BACKENDS have a
@@ -1837,6 +3862,14 @@ contribute-k8s namespace="hive-contributor" outfile="" image_tag="v4":
     CRED_MISSING=""
     if [[ "$BACKEND_HEADLESS_OK" == true ]]; then
       case "$BACKEND" in
+        cline)
+          if CLINE_CONFIG_JSON=$("${HIVE_CLINE_RUNNER:-crux}" cline-turn --model "${AGENT_MODEL:-}" --export-provider-config); then
+            add_cred "HIVE_CLINE_PROVIDERS_B64" "$(b64 "$(b64 "$CLINE_CONFIG_JSON")")"
+            unset CLINE_CONFIG_JSON
+          else
+            CRED_MISSING="cline requires a current crux with cline-turn and a configured dedicated API-key provider; run cline auth and set AGENT_MODEL=provider/model."
+          fi
+          ;;
         claude)
           # Two routes, explicit key first (operator intent beats a file that
           # happens to exist): ANTHROPIC_API_KEY travels as itself and the CLI
@@ -1854,15 +3887,14 @@ contribute-k8s namespace="hive-contributor" outfile="" image_tag="v4":
           fi
           ;;
         litellm)
-          # The entrypoint maps these to ANTHROPIC_BASE_URL/ANTHROPIC_API_KEY
-          # for the claude CLI (bin/contributor-agent.sh) — same wiring the
-          # laptop container path uses. The endpoint is persisted by setup; the
-          # key is env-only by design and must be present when generating.
-          if [[ -n "${HIVE_LITELLM_ENDPOINT:-}" && -n "${HIVE_LITELLM_API_KEY:-}" ]]; then
+          if [[ -n "${HIVE_LITELLM_ENDPOINT:-}" && -n "${ANTHROPIC_API_KEY:-}" ]]; then
             add_cred "HIVE_LITELLM_ENDPOINT" "$(b64 "${HIVE_LITELLM_ENDPOINT}")"
-            add_cred "HIVE_LITELLM_API_KEY" "$(b64 "${HIVE_LITELLM_API_KEY}")"
+            add_cred "ANTHROPIC_API_KEY" "$(b64 "${ANTHROPIC_API_KEY}")"
+            if [[ -n "${HIVE_LITELLM_API_KEY:-}" ]]; then
+              add_cred "HIVE_LITELLM_API_KEY" "$(b64 "${HIVE_LITELLM_API_KEY}")"
+            fi
           else
-            CRED_MISSING="litellm needs HIVE_LITELLM_ENDPOINT and HIVE_LITELLM_API_KEY set in this shell when generating."
+            CRED_MISSING="litellm needs HIVE_LITELLM_ENDPOINT and an ANTHROPIC_API_KEY for inference set in this shell when generating."
           fi
           ;;
         goose)
@@ -1930,6 +3962,13 @@ contribute-k8s namespace="hive-contributor" outfile="" image_tag="v4":
     YAML+="  CONTRIBUTOR_ID: \"${CONTRIBUTOR_ID:-}\""$'\n'
     YAML+="  CONTRIBUTOR_USERNAME: \"${CONTRIBUTOR_USERNAME:-}\""$'\n'
     YAML+="  AGENT_BACKEND: \"${BACKEND}\""$'\n'
+    # JSON-quoted strings keep model names and effort values from altering YAML.
+    if [[ -n "$AGENT_MODEL" ]]; then
+      YAML+="  AGENT_MODEL: $(jq -n --arg value "$AGENT_MODEL" '$value')"$'\n'
+    fi
+    if [[ -n "$AGENT_REASONING_EFFORT" ]]; then
+      YAML+="  AGENT_REASONING_EFFORT: $(jq -n --arg value "$AGENT_REASONING_EFFORT" '$value')"$'\n'
+    fi
     # A pod has no TTY, so the relay MUST run headless (#2660/#2549); the
     # interactive tmux path would stall forever. Carried in the ConfigMap so the
     # Deployment picks it up via envFrom with everything else.
@@ -2022,6 +4061,11 @@ contribute-k8s namespace="hive-contributor" outfile="" image_tag="v4":
     # else) — the relay is meant to run forever and reconnect, so this is the
     # right shape. Stated for the reader; not settable here.
     YAML+="      restartPolicy: Always"$'\n'
+    # Optional sandbox runtime (e.g. gvisor, kata-qemu); omitted entirely when unset
+    # so the default manifest is unchanged. The RuntimeClass must already exist.
+    if [[ -n "${HIVE_K8S_RUNTIME_CLASS:-}" ]]; then
+      YAML+="      runtimeClassName: ${HIVE_K8S_RUNTIME_CLASS}"$'\n'
+    fi
     YAML+="      containers:"$'\n'
     YAML+="        - name: contributor"$'\n'
     YAML+="          image: ${IMAGE}"$'\n'

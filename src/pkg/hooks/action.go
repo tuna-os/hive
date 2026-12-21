@@ -4,7 +4,11 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/hivecommons/hive/pkg/prnotice"
 )
 
 // Action names the vetted operation a hook performs. The set is CLOSED and
@@ -36,6 +40,11 @@ const (
 	// tool-approval queue. It CONSUMES that queue's API (see ApprovalQueue);
 	// this package does not implement an approvals store of its own.
 	ActionEnqueueApproval Action = "enqueue-approval"
+
+	// ActionKick wakes an existing configured agent through the same kick API
+	// used by the dashboard and governor. It does not grant authority; the
+	// agent's mode ladder and proxy gates still decide what writes are allowed.
+	ActionKick Action = "kick"
 )
 
 // vettedActions is the closed action set, used for validation and error text.
@@ -44,6 +53,7 @@ var vettedActions = map[Action]string{
 	ActionPause:           "Pause an agent through the audited pause API.",
 	ActionAnnotate:        "Record an entry on the lifecycle timeline.",
 	ActionEnqueueApproval: "Enqueue an approval request into the tool-approval queue.",
+	ActionKick:            "Kick an existing configured agent through the audited agent manager.",
 }
 
 // KnownActions returns the vetted action names in sorted order.
@@ -129,6 +139,38 @@ type ApprovalQueue interface {
 	EnqueueApproval(ctx context.Context, req ApprovalRequest) error
 }
 
+// Kicker is the existing agent wake-up path. Implementations should route to
+// the same manager method used by dashboard/governor kicks; this interface only
+// narrows the surface exposed to hooks.
+type Kicker interface {
+	Kick(agent, reason string) error
+}
+
+// NotifyRouteOperators is the notify action's params.route value that hands a
+// PR transition to the operator-notice engine (hivecommons/hive#25215)
+// instead of the fan-out notifier. Without the parameter the notify action
+// keeps its original behaviour exactly.
+const NotifyRouteOperators = "operators"
+
+// Notify param keys for the operator route.
+const (
+	NotifyParamRoute    = "route"
+	NotifyParamChannels = "channels"
+)
+
+// PRNotifier is the operator-notice route a `route: operators` notify hook
+// hands its transition to. *prnotice.Engine satisfies it. The interface is
+// kept here rather than importing the engine's concrete type into the
+// dispatcher's sink list, matching the other action sinks.
+type PRNotifier interface {
+	// Handle parks or delivers one observed PR transition.
+	Handle(transition prnotice.Transition, attrs prnotice.Attrs) (int, error)
+	// AuditRateLimited records that the hook layer's own rate limit held the
+	// transition back, so the notice audit explains a missing notice as well
+	// as the hook_rate_limited row does.
+	AuditRateLimited(transition prnotice.Transition, attrs prnotice.Attrs, detail string)
+}
+
 // ApprovalRequest is what an enqueue-approval hook places on the queue. Fields
 // are the intersection of what a hook can know from a transition payload and
 // what an approval decision needs; #4000's queue is free to carry more.
@@ -176,6 +218,22 @@ func notifyPriority(p string) string {
 func (d *Dispatcher) execute(ctx context.Context, h Hook, p Payload) error {
 	switch h.Action {
 	case ActionNotify:
+		// route: operators diverts a PR transition to the operator-notice
+		// engine (#25215), which applies the settle window, per-operator
+		// audience, dedupe and coalescing. Every other notify hook keeps the
+		// fan-out path below untouched.
+		if notifyRoute(h) == NotifyRouteOperators {
+			engine := d.prNotifierSink()
+			if engine == nil {
+				return fmt.Errorf("notify: no operator notice engine wired")
+			}
+			attrs := prNoticeAttrs(p)
+			// params.channels scopes delivery: the engine suppresses, and
+			// audits, every operator channel outside the list.
+			attrs.Channels = notifyChannelList(h)
+			_, err := engine.Handle(prnotice.Transition(p.Transition), attrs)
+			return err
+		}
 		if d.notifier == nil {
 			return fmt.Errorf("notify: no notifier wired")
 		}
@@ -228,6 +286,18 @@ func (d *Dispatcher) execute(ctx context.Context, h Hook, p Payload) error {
 			HookName:   h.Name,
 			Cause:      p.Causation.Child(h.Name, p.Transition),
 		})
+
+	case ActionKick:
+		if d.kicker == nil {
+			return fmt.Errorf("kick: no kicker wired")
+		}
+		agent := strings.TrimSpace(h.Params["agent"])
+		if agent == "" {
+			return fmt.Errorf("kick: params.agent is required")
+		}
+		reason := firstNonEmpty(h.Params["reason"],
+			fmt.Sprintf("hook %q on %s", h.Name, p.Transition))
+		return d.kicker.Kick(agent, reason)
 	}
 
 	// Unreachable for a registry-validated hook: an unknown action is rejected
@@ -289,6 +359,89 @@ func runBounded(ctx context.Context, action string, call func()) error {
 	case <-ctx.Done():
 		return fmt.Errorf("%s: timed out after %s", action, hookActionTimeout)
 	}
+}
+
+// notifyRoute returns the hook's trimmed params.route, "" when unset.
+func notifyRoute(h Hook) string {
+	return strings.ToLower(strings.TrimSpace(h.Params[NotifyParamRoute]))
+}
+
+// notifyChannelList parses the notify hook's params.channels into channel
+// names. The config format is a comma-separated string ("ntfy,slack").
+// HookRule.Params is map[string]string, so a YAML sequence under params
+// does not load; the docs show the string form only.
+func notifyChannelList(h Hook) []string {
+	raw := h.Params[NotifyParamChannels]
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n'
+	})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// knownNotifyChannels lists the delivery channels a route: operators hook may
+// name, in the engine's vocabulary. It is a function so validation error text
+// and the check cannot drift.
+func knownNotifyChannels() []string {
+	return []string{
+		prnotice.ChannelNtfy,
+		prnotice.ChannelSlack,
+		prnotice.ChannelDiscord,
+		prnotice.ChannelPush,
+		prnotice.ChannelEmailDigest,
+	}
+}
+
+// isNotifyChannel reports whether ch is a known delivery channel.
+func isNotifyChannel(ch string) bool {
+	for _, known := range knownNotifyChannels() {
+		if strings.EqualFold(ch, known) {
+			return true
+		}
+	}
+	return false
+}
+
+// prNoticeAttrs maps a hook Payload onto the notice engine's Attrs. The keys
+// are the ones the PR transition emitters populate (#25210); a missing or
+// malformed value is left zero rather than failing the firing, because the
+// engine treats an unparseable identity as "no notice" and the hook audit
+// still records the firing.
+func prNoticeAttrs(p Payload) prnotice.Attrs {
+	a := prnotice.Attrs{
+		Repo:       p.Repo,
+		Title:      p.attr("title"),
+		URL:        p.attr("url"),
+		Author:     p.attr("author"),
+		AuthorKind: p.attr("author_kind"),
+		FromStage:  p.attr("from_stage"),
+		ToStage:    p.attr("to_stage"),
+		MergedBy:   p.attr("merged_by"),
+		MergePath:  p.attr("merge_path"),
+		ClosedBy:   p.attr("closed_by"),
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(p.attr("number"))); err == nil && n > 0 {
+		a.Number = n
+	}
+	if t, err := time.Parse(time.RFC3339, strings.TrimSpace(p.attr("entered_at"))); err == nil {
+		a.EnteredAt = t
+	}
+	if t, err := time.Parse(time.RFC3339, strings.TrimSpace(p.attr("observed_at"))); err == nil {
+		a.ObservedAt = t
+	}
+	if a.ObservedAt.IsZero() && p.At != 0 {
+		a.ObservedAt = time.UnixMilli(p.At)
+	}
+	a.Stalled = strings.EqualFold(strings.TrimSpace(a.ToStage), prnotice.StalledStage)
+	return a
 }
 
 // firstNonEmpty returns the first argument that is not empty after trimming.

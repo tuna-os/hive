@@ -535,7 +535,7 @@ func TestPrimer_ExpandWithGraph(t *testing.T) {
 	p.SetGraphStore(gs)
 
 	facts := []Fact{{Slug: "seed", Title: "Seed Fact", Confidence: 0.9, Layer: LayerProject}}
-	expanded := p.expandWithGraph(facts)
+	expanded := p.expandWithGraph(facts, nil, KickContext{}, p.newAgingGate(time.Now()))
 	if len(expanded) < 2 {
 		t.Fatalf("expected graph expansion to add related fact, got %d facts", len(expanded))
 	}
@@ -553,7 +553,7 @@ func TestPrimer_ExpandWithGraph(t *testing.T) {
 func TestPrimer_ExpandWithGraph_NoGraph(t *testing.T) {
 	p := NewPrimer(nil, PrimerConfig{MaxFacts: 25}, covLogger())
 	facts := []Fact{{Slug: "a"}}
-	if got := p.expandWithGraph(facts); len(got) != 1 {
+	if got := p.expandWithGraph(facts, nil, KickContext{}, p.newAgingGate(time.Now())); len(got) != 1 {
 		t.Errorf("expected passthrough without graph, got %d", len(got))
 	}
 }
@@ -918,6 +918,38 @@ func TestGitSource_InitSyncFullClone(t *testing.T) {
 	// Sync pulls latest and reindexes.
 	if err := gs.Sync(ctx); err != nil {
 		t.Fatalf("Sync: %v", err)
+	}
+}
+
+func TestKnowledgeAPI_ConnectGitSource_UsesKnowledgeBaseDirSeam(t *testing.T) {
+	t.Setenv("HIVE_ALLOW_PRIVATE_GIT_SOURCE", "true")
+	src := makeHTTPSourceRepo(t)
+	base := t.TempDir()
+	oldBase := knowledgeBaseDir
+	knowledgeBaseDir = base
+	t.Cleanup(func() { knowledgeBaseDir = oldBase })
+
+	api := &KnowledgeAPI{logger: covLogger()}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	if err := api.ConnectGitSource(ctx, GitSourceConfig{
+		Name:  "docs-src",
+		URL:   src,
+		Layer: LayerProject,
+	}); err != nil {
+		t.Fatalf("ConnectGitSource: %v", err)
+	}
+	if len(api.gitSources) != 1 {
+		t.Fatalf("gitSources = %d, want 1", len(api.gitSources))
+	}
+	cloneDir := api.gitSources[0].CloneDir()
+	wantPrefix := filepath.Join(base, "git-sources") + string(filepath.Separator)
+	if !strings.HasPrefix(cloneDir, wantPrefix) {
+		t.Fatalf("clone dir = %q, want under %q", cloneDir, wantPrefix)
+	}
+	if !api.gitSources[0].Ready() {
+		t.Fatal("expected git source ready after successful connect")
 	}
 }
 

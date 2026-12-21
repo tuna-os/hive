@@ -5,40 +5,30 @@
   <meta charset="UTF-8">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🍯</text></svg>">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta property="og:title" content="Reading List — KubeStellar on Medium">
-  <meta property="og:description" content="A dynamic reading list of KubeStellar Medium articles from April 2026 onward.">
+  <meta property="og:title" content="Reading List — Hive Commons on Substack">
+  <meta property="og:description" content="A dynamic reading list of Hive Commons articles on Substack.">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://hive.kubestellar.io/reading">
-  <meta name="description" content="A dynamic reading list of KubeStellar Medium articles from April 2026 onward.">
-  <title>Reading List — KubeStellar on Medium</title>
+  <meta property="og:url" content="https://hive.hivecommons.dev/reading">
+  <link rel="canonical" href="https://hive.hivecommons.dev/reading">
+  <meta name="description" content="A dynamic reading list of Hive Commons articles on Substack.">
+  <title>Reading List — Hive Commons on Substack</title>
+  <link rel="stylesheet" href="/tokens.css">
+  <link rel="stylesheet" href="/components.css">
   <style>
     :root {
-      color-scheme: dark;
-      --bg: #080b0f;
-      --bg-soft: #0d1218;
-      --panel: #121922;
-      --panel-strong: #17212d;
-      --text: #f6f8fb;
-      --muted: #a8b3c2;
-      --line: #263545;
-      --amber: #f4c75f;
-      --green: #74df9a;
-      --blue: #80bfff;
-      --red: #ff7e7e;
-      --purple: #b482ff;
-      --shadow: 0 24px 80px #0006;
-      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      --hub-marketing-shadow: 0 24px 80px #0006;
+      font-family: var(--font-ui);
     }
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
-    body {
+    body { font-family: var(--font-ui);
       background:
         radial-gradient(circle at 18% 8%, #80bfff2e, transparent 24rem),
         radial-gradient(circle at 86% 4%, #f4c75f29, transparent 20rem),
         linear-gradient(180deg, #090d12 0%, var(--bg) 48%, #0a0e13 100%);
       min-width: 320px;
       color: var(--text);
-      margin: 0;
+      margin: var(--sp-0);
     }
     a { color: inherit; text-decoration: none; }
 
@@ -52,30 +42,30 @@
       display: grid;
       grid-template-columns: 1fr auto 1fr;
       align-items: center;
-      gap: 1.5rem;
-      padding: 1rem clamp(1rem, 4vw, 4.5rem);
+      gap: var(--sp-8);
+      padding: var(--sp-6) clamp(1rem, 4vw, 4.5rem);
       position: sticky;
       top: 0;
     }
     .brand, .header-link, nav { align-items: center; display: flex; }
-    .brand { letter-spacing: 0; gap: .75rem; font-weight: 800; }
+    .brand { letter-spacing: 0; gap: var(--sp-5); font-weight: 800; }
     .brand-mark {
       width: 2.5rem; height: 2.5rem;
       color: var(--amber);
       background: linear-gradient(145deg, #f4c75f2e, #80bfff1a);
       border: 1px solid #f4c75f6b;
-      border-radius: .65rem;
+      border-radius: var(--r-lg);
       place-items: center;
       font-size: 1.2rem;
       display: grid;
     }
-    nav { color: var(--muted); gap: 1.35rem; font-size: .94rem; }
+    nav { color: var(--muted); gap: 1.35rem; font-size: var(--fs-md); }
     nav a:hover, .header-link:hover { color: var(--text); }
     .header-link {
       border: 1px solid var(--line);
       width: fit-content;
       color: var(--text);
-      border-radius: .55rem;
+      border-radius: var(--r);
       justify-self: end;
       padding: .72rem 1rem;
       font-weight: 700;
@@ -87,11 +77,11 @@
       color: var(--amber);
       letter-spacing: .12em;
       text-transform: uppercase;
-      margin: 0 0 1rem;
-      font-size: .82rem;
+      margin: var(--sp-0) var(--sp-0) var(--sp-6);
+      font-size: var(--fs-base);
       font-weight: 900;
     }
-    h1, h2, p { margin-top: 0; }
+    h1, h2, p { margin-top: var(--sp-0); }
     h1 {
       letter-spacing: 0;
       max-width: 20ch;
@@ -105,21 +95,21 @@
     /* ── Reading list ── */
     .reading-list { padding: 1.5rem clamp(1rem, 4vw, 4.5rem) 4rem; max-width: 1200px; margin: 0 auto; }
     .reading-list .rl-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .6rem; margin-bottom: 1.6rem; }
-    .reading-list h2 { font-size: clamp(1.4rem, 2.5vw, 1.9rem); margin: 0; }
+    .reading-list h2 { font-size: clamp(1.4rem, 2.5vw, 1.9rem); margin: var(--sp-0); }
     .reading-list .rl-sub { color: var(--muted); font-size: .96rem; margin: .35rem 0 0; }
-    .reading-list .rl-meta { color: var(--muted); font-size: .82rem; }
+    .reading-list .rl-meta { color: var(--muted); font-size: var(--fs-base); }
     .reading-list .rl-meta a { color: var(--blue); }
-    .reading-list .rl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 1rem; }
-    .reading-list .rl-card { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 12px; padding: 1.15rem 1.25rem; display: flex; flex-direction: column; gap: .5rem; transition: border-color .15s ease; overflow: hidden; }
+    .reading-list .rl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--sp-6); }
+    .reading-list .rl-card { background: var(--bg-soft); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 1.15rem 1.25rem; display: flex; flex-direction: column; gap: var(--sp-4); transition: border-color .15s ease; overflow: hidden; }
     .reading-list .rl-card:hover { border-color: #80bfff4d; }
     .reading-list .rl-card a.rl-title { color: var(--blue); font-weight: 600; font-size: 1.02rem; line-height: 1.4; text-decoration: none; }
     .reading-list .rl-card a.rl-title:hover { text-decoration: underline; }
-    .reading-list .rl-card .rl-by { color: var(--muted); font-size: .85rem; margin-top: auto; }
-    .reading-list .rl-card .rl-date { color: #6b7688; font-size: .8rem; }
+    .reading-list .rl-card .rl-by { color: var(--muted); font-size: var(--fs-base); margin-top: auto; }
+    .reading-list .rl-card .rl-date { color: #6b7688; font-size: var(--fs-sm); }
 
     /* ── Footer ── */
-    .footer { border-top: 1px solid var(--line); padding: 2rem clamp(1rem, 4vw, 4.5rem); text-align: center; font-size: .82rem; color: var(--muted); }
-    .footer-links { display: flex; justify-content: center; gap: 1.5rem; margin-bottom: .8rem; }
+    .footer { border-top: 1px solid var(--line); padding: 2rem clamp(1rem, 4vw, 4.5rem); text-align: center; font-size: var(--fs-base); color: var(--muted); }
+    .footer-links { display: flex; justify-content: center; gap: var(--sp-8); margin-bottom: .8rem; }
     .footer-links a { color: var(--muted); }
     .footer-links a:hover { color: var(--text); }
 
@@ -143,6 +133,7 @@
       <a href="/learn">Learn</a>
       <a href="/reading">Reading</a>
       <a href="/get-started">Get Started</a>
+      <a href="https://hivecommons.dev/discord" target="_blank" rel="noopener">Join our Discord</a>
       <a href="/dashboard" id="nav-dashboard" style="display:none">My Hives</a>
       <span id="nav-user" style="display:none"></span>
     </nav>
@@ -156,19 +147,19 @@
     <section class="section-pad">
       <p class="section-label">Reading</p>
       <h1>Reading List</h1>
-      <p class="lede">Field notes on autonomous software maintenance from the KubeStellar team &mdash; the ideas, experiments, and hard-won lessons behind Hive. This list updates automatically as new articles are published.</p>
+      <p class="lede">Field notes on autonomous software maintenance from the Hive Commons team &mdash; the ideas, experiments, and hard-won lessons behind Hive. This list updates automatically as new articles are published.</p>
     </section>
 
-    <!-- ── Reading List (dynamic: KubeStellar Medium, Apr 2026 onward) ── -->
+    <!-- ── Reading List (dynamic: Hive Commons Substack) ── -->
     <section class="reading-list" id="reading-list">
       <div class="rl-head">
         <div>
-          <h2>From the KubeStellar Medium</h2>
-          <p class="rl-sub">April 2026 onward.</p>
+          <h2>From the Hive Commons Substack</h2>
+          <p class="rl-sub">Updated automatically as new articles are published.</p>
         </div>
         <div class="rl-meta">
           <span id="rl-updated"></span>
-          <a href="https://kubestellar.medium.com/list/reading-list" target="_blank" rel="noopener">View full list on Medium &rarr;</a>
+          <a href="https://substack.com/@hivecommons" target="_blank" rel="noopener">View all on Substack &rarr;</a>
         </div>
       </div>
       <div class="rl-grid" id="rl-grid"></div>
@@ -178,11 +169,15 @@
 
   <footer class="footer">
     <div class="footer-links">
+      <a href="https://hivecommons.dev/discord" target="_blank" rel="noopener">Join our Discord</a>
+      <a href="https://www.twitch.tv/hivecommons" target="_blank" rel="noopener">Live stream (Twitch)</a>
       <a href="https://github.com/hivecommons/hive">Source Code</a>
       <a href="https://arxiv.org/abs/2604.09388">ACMM Paper</a>
-      <a href="https://kubestellar.io">KubeStellar</a>
+      <a href="https://hivecommons.dev">Hive Commons</a>
     </div>
-    <p style="color:#3a4555">Hive is an open source project by KubeStellar</p>
+    <p style="color:#3a4555">Hive is an open source project by Hive Commons</p>
+    <p class="lf-legal">&copy; Copyright Hive Commons Series of LF Projects, LLC<br>
+    For website terms of use, trademark policy and other project policies please see <a href="https://lfprojects.org/policies/">lfprojects.org/policies/</a>.</p>
   </footer>
 
   <script>
@@ -201,16 +196,9 @@
     // inline seed copy so the section is never empty on fetch failure. ──
     (function () {
       var RL_SEED = [
-        { title: "We're All Wasting Our Time", author: "KubeStellar", url: "https://kubestellar.medium.com/were-all-wasting-our-time-4d2e8507cd79", dateLabel: "Jul 1, 2026" },
-        { title: "When each step is fine but the destination isn't", author: "KubeStellar", url: "https://kubestellar.medium.com/when-each-step-is-fine-but-the-destination-isnt-fb466b557d8d", dateLabel: "Jun 29, 2026" },
-        { title: "Terminal as Interface: Structured Event Streaming for Reliable AI Agent Orchestration", author: "KubeStellar", url: "https://kubestellar.medium.com/terminal-as-interface-structured-event-streaming-for-reliable-ai-agent-orchestration-692a996a74af", dateLabel: "Jun 9, 2026" },
-        { title: "Hive Hub and Spoke: A Swarm Intelligence Platform for Open Source", author: "KubeStellar", url: "https://kubestellar.medium.com/hive-hub-and-spoke-a-swarm-intelligence-platform-for-open-source-7efa1465e2bf", dateLabel: "Jun 8, 2026" },
-        { title: "When the Feedback Loops Started Closing Themselves", author: "KubeStellar", url: "https://kubestellar.medium.com/when-the-feedback-loops-started-closing-themselves-b9381a7e9773", dateLabel: "May 13, 2026" },
-        { title: "Plaque: The Silent Killer of AI Agent Reliability", author: "KubeStellar", url: "https://kubestellar.medium.com/plaque-the-silent-killer-of-ai-agent-reliability-f5c5318c4e9c", dateLabel: "May 11, 2026" },
-        { title: "Intentional Amnesia: Why I Wipe My AI Agents' Memories Every 15 Minutes", author: "KubeStellar", url: "https://kubestellar.medium.com/intentional-amnesia-why-i-wipe-my-ai-agents-memories-every-15-minutes-1c27e9dcbf0a", dateLabel: "May 4, 2026" },
-        { title: "The Test Suite That Made Autonomy Possible", author: "KubeStellar", url: "https://kubestellar.medium.com/the-test-suite-that-made-autonomy-possible-127d2fcc0b66", dateLabel: "Apr 30, 2026" },
-        { title: "The JSON File That Decides What My AI Gets to Work On", author: "Andy Anderson", url: "https://kubestellar.medium.com/the-json-file-that-decides-what-my-ai-gets-to-work-on-c50da6c18c14", dateLabel: "Apr 16, 2026" },
-        { title: "I Purposely Built a Codebase That Teaches Itself", author: "Andy Anderson", url: "https://kubestellar.medium.com/i-purposely-built-a-codebase-that-teaches-itself-dbf34915b148", dateLabel: "Apr 7, 2026" }
+        { title: "Hive at v5: The Swarm Grew Up, and It Is Learning to Leave the Dashboard", author: "Hive Commons", url: "https://hivecommons.substack.com/p/hive-at-v5-the-swarm-grew-up-and", dateLabel: "Sep 22, 2026" },
+        { title: "Sage Collar: The Idea Economy Needs a Name for the People Building It", author: "Hive Commons", url: "https://hivecommons.substack.com/p/sage-collar-the-idea-economy-needs", dateLabel: "Sep 22, 2026" },
+        { title: "Hive Hub and Spoke: A Swarm Intelligence Platform for Open Source", author: "Hive Commons", url: "https://hivecommons.substack.com/p/hive-hub-and-spoke-a-swarm-intelligence", dateLabel: "Sep 22, 2026" }
       ];
       var RL_MS_PER_MIN = 60000, RL_MS_PER_HOUR = 3600000, RL_MS_PER_DAY = 86400000;
       function rlRelative(iso) {
@@ -229,7 +217,7 @@
           return '<div class="rl-card">' +
             '<a class="rl-title" href="' + esc(a.url) + '" target="_blank" rel="noopener">' + esc(a.title) + '</a>' +
             '<span class="rl-date">' + esc(a.dateLabel || '') + '</span>' +
-            '<span class="rl-by">' + esc(a.author || '') + '</span>' +
+            '<span class="rl-by">\ud83d\udc1d ' + esc(a.author || '') + '</span>' +
             '</div>';
         }).join('');
         var upd = document.getElementById('rl-updated');

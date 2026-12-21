@@ -15,8 +15,8 @@ import (
 // testGHEAppID / testGitHubComAppID are defined in both_app_keys_test.go.
 const (
 	testPublicAppID = testGitHubComAppID
-	identPublicSlug = "kubestellar-hive"
-	identGHESlug    = "kubestellar-hive-ghe"
+	identPublicSlug = "hivecommons-hive"
+	identGHESlug    = "hivecommons-hive-ghe"
 	identGHEHost    = "github.ibm.com"
 	identGHEBaseURL = "https://github.ibm.com"
 	identGHEAPIURL  = "https://github.ibm.com/api/v3"
@@ -26,6 +26,13 @@ const (
 // implicit-empty shape ~41 of 50 spokes run on).
 func hiveOKECluster() *ClusterConfig {
 	return &ClusterConfig{ID: "hive-oke", GitHubAppID: testPublicAppID, GitHubAppSlug: identPublicSlug}
+}
+
+func TestResolveHiveIdentityNormalizesLegacyPublicSlug(t *testing.T) {
+	got := ResolveHiveIdentity(nil, hiveOKECluster())
+	if got.AppSlug != config.DefaultGitHubAppSlug {
+		t.Fatalf("AppSlug = %q, want renamed public slug %q", got.AppSlug, config.DefaultGitHubAppSlug)
+	}
 }
 
 // vllmDCluster is the live vllm-d entry: GHE default, one identity slot.
@@ -240,11 +247,12 @@ func TestMixedForgeClusterResolvesBothWays(t *testing.T) {
 func TestNoCallSiteResolvesIdentityIndependently(t *testing.T) {
 	// Files allowed to read cluster.GitHubAppID directly, with the reason.
 	allowed := map[string]string{
-		"hive_identity.go":   "the resolver itself",
-		"cluster_app_key.go": "the key store: indexes keys BY app_id and compares against the resolved one",
-		"saas_provision.go":  "guards the no-App-configured case before delegating to the resolver",
-		"saas.go":            "renders cluster config for the admin UI; not a hive identity decision",
-		"drift.go":           "compares a spoke's reported app_id against the cluster's for display",
+		"hive_identity.go":         "the resolver itself",
+		"cluster_app_key.go":       "the key store: indexes keys BY app_id and compares against the resolved one",
+		"saas_provision.go":        "guards the no-App-configured case before delegating to the resolver",
+		"saas.go":                  "renders cluster config for the admin UI; not a hive identity decision",
+		"drift.go":                 "compares a spoke's reported app_id against the cluster's for display",
+		"selfservice_app_proof.go": "enumerates public cluster App keys for repository ownership proof, not a hive identity decision",
 	}
 	entries, err := os.ReadDir("./")
 	if err != nil {

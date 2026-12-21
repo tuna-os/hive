@@ -1,0 +1,1 @@
+- `hive-open-pr` now refuses a closing keyword (`Fixes`/`Closes`/`Resolves #N`) on a `needs-human` line, or for a `hive/workflows-lane` issue when the PR changes no `.github/workflows/` file; write `Part of #N` or `Refs #N` instead (tuna-os/hive#393).

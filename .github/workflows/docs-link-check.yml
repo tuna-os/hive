@@ -36,37 +36,68 @@ name: Docs Link Check
 on:
   push:
     branches:
-      - v4
+      - v5
+      - v6
+      - v7
     paths:
+      - '*.md'
       - 'src/docs/**'
+      - 'src/**'
       - 'src/deploy/data/wiki/**'
       - 'docs/**'
       - 'src/scripts/check-docs-links.py'
       - 'src/scripts/test-check-docs-links.sh'
+      - 'src/scripts/check-docs-citations.py'
+      - 'src/scripts/test-check-docs-citations.sh'
+      - 'src/scripts/check-security-docs-readability.sh'
+      - 'src/scripts/test-check-security-docs-readability.sh'
+      - 'src/scripts/check-security-docs-rot.sh'
+      - 'src/scripts/check-api-reference-citations.sh'
+      - 'src/scripts/test-check-api-reference-citations.sh'
+      - 'src/pkg/dashboard/**'
+      - 'src/pkg/hub/**'
+      - '.github/workflows/**'
+      - 'bin/**'
       - '.github/workflows/docs-link-check.yml'
   pull_request:
     branches:
-      - v4
+      - v5
+      - v6
+      - v7
     paths:
+      - '*.md'
       - 'src/docs/**'
+      - 'src/**'
       - 'src/deploy/data/wiki/**'
       - 'docs/**'
       - 'src/scripts/check-docs-links.py'
       - 'src/scripts/test-check-docs-links.sh'
+      - 'src/scripts/check-docs-citations.py'
+      - 'src/scripts/test-check-docs-citations.sh'
+      - 'src/scripts/check-security-docs-readability.sh'
+      - 'src/scripts/test-check-security-docs-readability.sh'
+      - 'src/scripts/check-security-docs-rot.sh'
+      - 'src/scripts/check-api-reference-citations.sh'
+      - 'src/scripts/test-check-api-reference-citations.sh'
+      - 'src/pkg/dashboard/**'
+      - 'src/pkg/hub/**'
+      - '.github/workflows/**'
+      - 'bin/**'
       - '.github/workflows/docs-link-check.yml'
 
-permissions:
-  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
   link-check:
     name: relative links and anchors resolve
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -75,6 +106,67 @@ jobs:
 
       - name: Check src/docs/ relative links and anchors
         run: python3 src/scripts/check-docs-links.py src/docs
+
+      # Verifies every `pkg/<file>:<line>` citation in api-reference.md and
+      # api-reference/*.md still
+      # points at the route registration it names (hivecommons/hive#6628).
+      - name: Self-test the api-reference citation checker
+        run: bash src/scripts/test-check-api-reference-citations.sh
+
+      - name: Check api-reference source citations
+        run: bash src/scripts/check-api-reference-citations.sh
+
+      # Verifies repo-local file:line citations across every src/docs/*.md file
+      # still point at existing files and in-range lines (hivecommons/hive#7691).
+      - name: Self-test the docs citation checker
+        run: bash src/scripts/test-check-docs-citations.sh
+
+      # Citations point into the Crux module, which this line consumes as the
+      # external github.com/hivecommons/crux. Check out the commit src/go.mod
+      # pins so the checker can verify them without a Go toolchain or a warm
+      # module cache on this hosted runner.
+      - name: Fetch the pinned Crux source for citation checks
+        run: |
+          set -euo pipefail
+          # The pseudo-version suffix is the commit the module pins.
+          ref="$(awk '$1 == "github.com/hivecommons/crux" {print $2; exit}' src/go.mod)"
+          if [ -z "$ref" ]; then
+            echo "::error::src/go.mod does not require github.com/hivecommons/crux"
+            exit 1
+          fi
+          sha="${ref##*-}"
+          mkdir -p .crux-src
+          # codeload resolves a short commit SHA; plain git fetch does not.
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+            "https://codeload.github.com/hivecommons/crux/tar.gz/${sha}" -o /tmp/crux.tar.gz
+          tar -xzf /tmp/crux.tar.gz --strip-components=1 -C .crux-src
+          test -f .crux-src/agent/manager.go
+
+      - name: Check src/docs file:line citations
+        env:
+          CRUX_SRC_DIR: ${{ github.workspace }}/.crux-src
+        run: python3 src/scripts/check-docs-citations.py src/docs
+
+      # The sidebar and Settings tables in the dashboard UI map are generated
+      # from the dashboard source so their labels match the screen (#19182).
+      - name: Check the dashboard UI map is current
+        run: python3 src/pkg/dashboard/uimap/render-dashboard-ui-map.py --check
+
+      # Security docs must stay readable by a non-expert: Flesch-Kincaid grade
+      # 11 or lower for SECURITY.md and the src/docs/security*/ioscan* set.
+      - name: Self-test the security docs readability checker
+        run: bash src/scripts/test-check-security-docs-readability.sh
+
+      - name: Check security docs readability
+        run: bash src/scripts/check-security-docs-readability.sh --verbose
+
+      # Security docs must also stay current: a `Last reviewed:` date no
+      # older than 120 days, and no "tracked in #N" sentence whose issue has
+      # since closed. GITHUB_TOKEN lets the script ask GitHub for issue state.
+      - name: Check security docs rot
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash src/scripts/check-security-docs-rot.sh
 
       # Repo-root docs/ was covered by nothing until #5491: it was absent from
       # both paths: filters and had no step, so a PR breaking a relative link
@@ -89,6 +181,14 @@ jobs:
       # containment rule would reject exactly the links that are correct here.
       - name: Check repo-root docs/ relative links and anchors
         run: python3 src/scripts/check-docs-links.py docs
+
+      # Repo-root markdown (CONTRIBUTING.md, README.md, ROADMAP.md, UPGRADE.md,
+      # ...) was on no step until #7829: CONTRIBUTING.md shipped a link to a
+      # docs/ path that never existed and nothing went red. --no-recurse keeps
+      # this to the root's own files; every subtree that matters has its own
+      # step above, and recursing from "." would also walk vendor/node_modules.
+      - name: Check repo-root *.md relative links and anchors
+        run: python3 src/scripts/check-docs-links.py . --no-recurse
 
       # The wiki vault is checked in --vault-root mode, which models the
       # DEPLOYED layout rather than this checkout. See the header comment and

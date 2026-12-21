@@ -376,9 +376,9 @@ func TestEmptyTargetClearsPendingState(t *testing.T) {
 // AutoUpgrade gate would silently start delaying operator-driven upgrades while
 // every behavioural test above still passed.
 func TestManualAndPinnedUpgradesBypassDebounce(t *testing.T) {
-	src, err := os.ReadFile("saas.go")
+	src, err := os.ReadFile("saas_upgrade.go")
 	if err != nil {
-		t.Fatalf("reading saas.go: %v", err)
+		t.Fatalf("reading saas_upgrade.go: %v", err)
 	}
 	body := string(src)
 
@@ -420,7 +420,7 @@ func TestTriggerAutoUpgradesHoldsThenRollsOnce(t *testing.T) {
 	setLatestSHAForBranchForTest(t, "v4", "merge111")
 
 	const id = "debounce-e2e"
-	saveSaaSHive(&SaaSHive{ID: id, Owner: "alice", AutoUpgrade: true, Status: "running", ClusterID: "dc1"})
+	saveSaaSHive(&SaaSHive{ID: id, Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant, Status: "running", ClusterID: "dc1"})
 	s := &HubServer{
 		logger:           slog.Default(),
 		hubSecret:        testHubSecret,
@@ -504,5 +504,82 @@ func TestDebounceIntervalIsConfigurable(t *testing.T) {
 	t.Setenv("HIVE_UPGRADE_DEBOUNCE_SECONDS", "-1")
 	if got := autoUpgradeDebounceInterval(); got != 0 {
 		t.Errorf("negative override must disable debounce (0), got %v", got)
+	}
+}
+
+// A floating-tag spoke restarted by hand can run a commit NEWER than the hub's
+// verified latest (2026-09-25: CNCF Prow at 7dafd22 while latest was 6d2195d).
+// The sweep must not arm that older "latest" — it would sit in "Upgrading",
+// debounce, then roll the pod for nothing.
+func TestTriggerAutoUpgradesSkipsSpokeAheadOfLatest(t *testing.T) {
+	cleanup := helperSetupTempDirs(t)
+	defer cleanup()
+	resetCommitOrderState(t)
+	seedCommitOrder("7dafd22", "6d2195d", true)
+	t.Setenv("HIVE_UPGRADE_DEBOUNCE_SECONDS", "300")
+	resetScaleSettingsForTest()
+	setLatestSHAForBranchForTest(t, "v5", "6d2195d")
+
+	const id = "ahead-of-latest"
+	saveSaaSHive(&SaaSHive{ID: id, Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant, Status: "running", ClusterID: "dc1"})
+	s := &HubServer{
+		logger:           slog.Default(),
+		hubSecret:        testHubSecret,
+		heartbeatUpgrade: make(map[string]string),
+		clusters:         map[string]ClusterConfig{"dc1": {ID: "dc1", InCluster: true}},
+	}
+	beat := time.Now().UTC().Format(time.RFC3339)
+	s.registry.Hives = []RegistryEntry{{ID: id, GitBranch: "v5", GitHash: "7dafd22", LastHeartbeat: beat}}
+
+	s.triggerAutoUpgrades()
+
+	if stored := loadSaaSHive(id); stored == nil || stored.AutoUpgradePendingTarget != "" {
+		t.Fatalf("armed a debounce toward an OLDER commit for a spoke already ahead: %+v", stored)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.heartbeatUpgrade) != 0 {
+		t.Errorf("heartbeat upgrade armed for a spoke ahead of latest: %v", s.heartbeatUpgrade)
+	}
+}
+
+// A :stable spoke already on its channel commit must not be chased toward the
+// v5 tip. It would re-pull :stable, land on the same commit, be drained by the
+// heartbeat, and be re-armed next sweep — rolling every ~8 minutes while
+// latched "Upgrading" on the SHA it already runs (2026-09-25, 17 spokes).
+func TestTriggerAutoUpgradesChasesChannelCommitNotBranchTip(t *testing.T) {
+	cleanup := helperSetupTempDirs(t)
+	defer cleanup()
+	resetCommitOrderState(t)
+	disableUpgradeDebounceForTest(t)
+	setLatestSHAForBranchForTest(t, "v5", "21f3400")
+	stubChannelRevisions(t, map[string]string{ReleaseChannelStable: "d5a638e"})
+
+	const atChannel, behindChannel = "stable-at-channel", "stable-behind-channel"
+	for _, id := range []string{atChannel, behindChannel} {
+		saveSaaSHive(&SaaSHive{ID: id, Owner: "alice", AutoUpgrade: true, AutoUpgradeMode: AutoUpgradeModeInstant, Status: "running", ClusterID: "dc1"})
+	}
+	s := &HubServer{
+		logger:           slog.Default(),
+		hubSecret:        testHubSecret,
+		heartbeatUpgrade: make(map[string]string),
+		clusters:         map[string]ClusterConfig{"dc1": {ID: "dc1", InCluster: true}},
+	}
+	beat := time.Now().UTC().Format(time.RFC3339)
+	img := "ghcr.io/hivecommons/hive:stable"
+	s.registry.Hives = []RegistryEntry{
+		{ID: atChannel, GitBranch: "v5", GitHash: "d5a638e", ImageRef: img, LastHeartbeat: beat},
+		{ID: behindChannel, GitBranch: "v5", GitHash: "5c4d4cd", ImageRef: img, LastHeartbeat: beat},
+	}
+
+	s.triggerAutoUpgrades()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if target, ok := s.heartbeatUpgrade[atChannel]; ok {
+		t.Errorf("stable spoke at its channel commit was armed toward %q", target)
+	}
+	if got := s.heartbeatUpgrade[behindChannel]; got != "d5a638e" {
+		t.Errorf("stable spoke behind its channel armed toward %q, want the channel commit d5a638e", got)
 	}
 }

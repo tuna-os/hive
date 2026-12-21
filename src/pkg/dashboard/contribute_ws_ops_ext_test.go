@@ -55,9 +55,9 @@ func TestNoWork_HubNotReady(t *testing.T) {
 	}
 }
 
-// TestNoWork_NoMatchingWork (#2546): with a status snapshot but an empty candidate
-// set (no actionable issues), selectTask returns an explicit no_matching_work
-// negative-ack rather than a silent nil.
+// TestNoWork_NoMatchingWork (#2546, #19052): with a status snapshot but no
+// actionable issues at all, selectTask returns an explicit queue_empty
+// negative-ack (no filtered detail) rather than a silent nil.
 func TestNoWork_NoMatchingWork(t *testing.T) {
 	hub, s := covK2Hub(t)
 	// A status snapshot with a repo but NO actionable issues → empty candidate set.
@@ -75,9 +75,12 @@ func TestNoWork_NoMatchingWork(t *testing.T) {
 	if msg == nil {
 		t.Fatalf("empty candidate set must send an explicit negative-ack, got nil (silent)")
 	}
-	if msg.Type != "task_unavailable" || msg.Reason != taskUnavailableNoMatchingWork {
+	if msg.Type != "task_unavailable" || msg.Reason != taskUnavailableQueueEmpty {
 		t.Fatalf("expected task_unavailable/%s, got type=%q reason=%q",
-			taskUnavailableNoMatchingWork, msg.Type, msg.Reason)
+			taskUnavailableQueueEmpty, msg.Type, msg.Reason)
+	}
+	if msg.Filtered != nil {
+		t.Fatalf("queue_empty must not carry filtered detail, got %v", msg.Filtered)
 	}
 }
 
@@ -295,5 +298,87 @@ func TestBuildTaskPrompt_ForbidsDraftPR(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "--draft") {
 		t.Errorf("prompt must name the --draft flag it is forbidding; got: %q", prompt)
+	}
+}
+
+// TestBuildTaskPrompt_RequiresPlainTextVerdicts keeps presentation markup out
+// of the machine-readable completion contract. The relay is deliberately
+// tolerant of common Markdown emphasis, but the prompt should still ask every
+// backend to emit the canonical form.
+func TestBuildTaskPrompt_RequiresPlainTextVerdicts(t *testing.T) {
+	prompt := buildTaskPrompt("myorg/repo1", 101, "Actionable issue")
+
+	if got := strings.Count(prompt, "plain text, no Markdown formatting"); got != 2 {
+		t.Errorf("prompt must require plain text for both verdict instructions; got %d occurrences in: %q", got, prompt)
+	}
+}
+
+// TestBuildTaskPrompt_SanctionsOneReviewFollowUp pins the exception to
+// "print it exactly once" (hivecommons/hive#7759). A CLI that runs a passive
+// reviewer posts its notes on the agent's final turn UNDER the sentinel, so the
+// relay asks the agent once to address them and re-print the verdict. The
+// prompt has to say so, or that request contradicts the instruction above it
+// and a careful agent refuses it — and it has to say the second line is final,
+// so the agent does not wait for a third.
+// TestBuildTaskPrompt_ForbidsLiveBackgroundShellsAtVerdict pins the #7841
+// clause: a background shell left running at the sentinel re-wakes the agent
+// when it exits, so the prompt must require everything the agent launched to
+// be stopped or finished before the verdict line — and say so between the
+// exactly-once rule and the review-follow-up exception.
+func TestBuildTaskPrompt_ForbidsLiveBackgroundShellsAtVerdict(t *testing.T) {
+	prompt := buildTaskPrompt("myorg/repo1", 101, "Actionable issue")
+
+	for _, want := range []string{
+		"stop or wait for every background shell",
+		"nothing you launched may still be running when the verdict line appears",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt must carry %q; got: %q", want, prompt)
+		}
+	}
+	at := strings.Index(prompt, "stop or wait for every background shell")
+	if at < strings.Index(prompt, "Print it exactly once") || at > strings.Index(prompt, "One exception") {
+		t.Errorf("the background-shell rule must sit between the exactly-once rule and the review exception; got: %q", prompt)
+	}
+}
+
+// #7858: the prompt must tell the agent that opening the PR is finishing — no
+// waiting on CI or review bots — and say so before the review exception, so the
+// "you may be asked once" sentence is not read as licence to wait for it.
+func TestBuildTaskPrompt_ForbidsWaitingOnCIOrReviewBots(t *testing.T) {
+	prompt := buildTaskPrompt("myorg/repo1", 101, "Actionable issue")
+
+	for _, want := range []string{
+		"Opening the PR IS finishing",
+		"do not wait for CI, checks, or review bots",
+		"follows up on open PRs separately",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt must carry %q; got: %q", want, prompt)
+		}
+	}
+	at := strings.Index(prompt, "do not wait for CI, checks, or review bots")
+	if at < strings.Index(prompt, "Print it exactly once") || at > strings.Index(prompt, "One exception") {
+		t.Errorf("the no-waiting rule must sit between the exactly-once rule and the review exception; got: %q", prompt)
+	}
+}
+
+func TestBuildTaskPrompt_SanctionsOneReviewFollowUp(t *testing.T) {
+	prompt := buildTaskPrompt("myorg/repo1", 101, "Actionable issue")
+
+	for _, want := range []string{
+		"Print it exactly once",
+		"reviewer or advisor",
+		"print the HIVE_VERDICT line again",
+		"second line is expected, and it is final",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt must carry %q; got: %q", want, prompt)
+		}
+	}
+	// The exception is stated AFTER the rule it excepts, so a reader meets the
+	// rule first and the exception reads as the narrowing it is.
+	if strings.Index(prompt, "One exception") < strings.Index(prompt, "Print it exactly once") {
+		t.Errorf("the review follow-up exception must follow the exactly-once rule; got: %q", prompt)
 	}
 }

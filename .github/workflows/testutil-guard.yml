@@ -35,7 +35,7 @@ name: testutil-guard
 
 on:
   pull_request:
-    branches: [v2, v4]
+    branches: [v5, v6, v7]
     paths:
       # Whole subtree, not *.go: a change to testdata or embedded fixtures can
       # move coverage too, and layer 2 should re-score on any of it. Layer 1
@@ -52,11 +52,19 @@ concurrency:
   group: testutil-guard-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+# Build-cache isolation for the self-hosted pool (see
+# .github/scripts/go-cache-guard.sh). `job` gives each job its own GOCACHE
+# under RUNNER_TEMP instead of the cephfs volume every runner pod shares;
+# GOMODCACHE stays shared. Set the repo variable HIVE_GO_BUILD_CACHE=shared
+# to go back to the shared build cache without a code change.
+env:
+  GO_CACHE_GUARD_BUILD_CACHE: ${{ vars.HIVE_GO_BUILD_CACHE || 'job' }}
+
 jobs:
   testutil-guard:
     name: testutil-guard
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -119,10 +127,23 @@ jobs:
           EOF
           exit 1
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      # Populate the shared node-local Go tool cache under the runner pods'
+      # node-wide lock before setup-go, so parallel jobs on a cold cache (a
+      # src/go.mod bump) stop clobbering each other's rm -rf + copy (#11175,
+      # #10234). Never fails the job.
+      - name: Warm shared Go tool cache (serialize the cold-cache population)
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/go-toolcache-guard.sh"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.12'
-          cache-dependency-path: src/go.sum
+          cache: false
+          go-version-file: src/go.mod
+      - name: Guard shared Go cache (fall back when the runner volume is full)
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/go-cache-guard.sh"
+      # Fill GOMODCACHE up front with bounded retries so a transient
+      # proxy.golang.org stream reset (INTERNAL_ERROR, #14976) cannot fail the
+      # job's first module-fetching step; see .github/actions/go-mod-download-retry.
+      - name: Download Go modules (retry transient proxy resets)
+        uses: ./.github/actions/go-mod-download-retry
 
       - name: internal/testutil coverage floor
         working-directory: src

@@ -39,16 +39,56 @@ func TestWorkSourceConfig_YAMLRoundTrip(t *testing.T) {
 		{"jira", WorkSourceConfig{
 			Type: "jira",
 			Jira: JiraSourceConfig{
-				BaseURL:     "https://myorg.atlassian.net",
-				Email:       "ops@example.com",
-				APIToken:    "tok",
-				ProjectKeys: []string{"ENG", "OPS"},
-				JQL:         "project = ENG",
-				Repo:        "my-org/my-repo",
-				HoldLabels:  []string{"hold"},
+				Deployment:         "datacenter",
+				BaseURL:            "https://myorg.atlassian.net",
+				Email:              "ops@example.com",
+				Username:           "ops",
+				APIToken:           "tok",
+				Password:           "pw",
+				CABundle:           "${JIRA_CA_BUNDLE}",
+				InsecureSkipVerify: true,
+				ClientCert:         "${JIRA_CLIENT_CERT}",
+				ClientKey:          "${JIRA_CLIENT_KEY}",
+				ProjectKeys:        []string{"ENG", "OPS"},
+				JQL:                "project = ENG",
+				Repo:               "my-org/my-repo",
+				HoldLabels:         []string{"hold"},
 			},
 		}},
+		{"gitea", WorkSourceConfig{
+			Type: "gitea",
+			Gitea: GiteaSourceConfig{
+				BaseURL:    "https://code.example",
+				Token:      "${GITEA_TOKEN}",
+				TokenEnv:   "GITEA_PAT",
+				Org:        "acme",
+				Repos:      []ForgeWorkRepoSourceConfig{{Repo: "acme/repo", WorkRepo: "github/acme-repo"}},
+				States:     []string{"open"},
+				Labels:     []string{"ready"},
+				Assignee:   "hive",
+				HoldLabels: []string{"hold"},
+			},
+		}},
+		{"gitlab", WorkSourceConfig{
+			Type: "gitlab",
+			GitLab: GitLabSourceConfig{
+				BaseURL:    "https://gitlab.example",
+				Token:      "${GITLAB_TOKEN}",
+				TokenEnv:   "GITLAB_PAT",
+				Org:        "acme",
+				Repos:      []ForgeWorkRepoSourceConfig{{Repo: "acme/sub/repo"}},
+				States:     []string{"opened"},
+				Labels:     []string{"ready"},
+				Assignee:   "hive",
+				HoldLabels: []string{"blocked"},
+			},
+		}},
+		{"github with run stages", WorkSourceConfig{
+			Type:      "github",
+			RunStages: true,
+		}},
 	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			data, err := yaml.Marshal(tc.cfg)
@@ -78,6 +118,27 @@ func TestWorkSourceConfig_YAMLRoundTrip(t *testing.T) {
 	}
 }
 
+func TestWorkSourceConfigValidateForgeSources(t *testing.T) {
+	if err := (WorkSourceConfig{Type: "gitea", Gitea: GiteaSourceConfig{Repos: []ForgeWorkRepoSourceConfig{{Repo: "acme/repo"}}}}).Validate(); err == nil {
+		t.Fatal("gitea without base_url should fail")
+	}
+	if err := (WorkSourceConfig{Type: "gitlab"}).Validate(); err == nil {
+		t.Fatal("gitlab without repos should fail")
+	}
+	if err := (WorkSourceConfig{Type: "gitlab", GitLab: GitLabSourceConfig{Repos: []ForgeWorkRepoSourceConfig{{}}}}).Validate(); err == nil {
+		t.Fatal("gitlab repo entry without repo should fail")
+	}
+	if err := (WorkSourceConfig{Type: "gitea", Gitea: GiteaSourceConfig{BaseURL: "https://gitea.example", Repos: []ForgeWorkRepoSourceConfig{{Repo: "acme/repo"}}}}).Validate(); err != nil {
+		t.Fatalf("valid gitea config failed: %v", err)
+	}
+	if err := (WorkSourceConfig{Type: "gitlab", GitLab: GitLabSourceConfig{Repos: []ForgeWorkRepoSourceConfig{{Repo: "acme/repo"}}}}).Validate(); err != nil {
+		t.Fatalf("valid gitlab config failed: %v", err)
+	}
+	if err := (WorkSourceConfig{Type: "unknown"}).Validate(); err == nil {
+		t.Fatal("unknown work_source type should fail")
+	}
+}
+
 // TestGovernorConfig_WorkSourceAbsent pins backward compatibility: a governor
 // block with no work_source key yields the zero WorkSourceConfig (Type ""),
 // which the factory maps to the default GitHub Issues source.
@@ -97,6 +158,7 @@ func TestGovernorConfig_WorkSourceParsed(t *testing.T) {
 	src := `
 work_source:
   type: linear
+  run_stages: true
   linear:
     api_key: lin_key
     teams:
@@ -115,6 +177,9 @@ work_source:
 	}
 	if g.WorkSource.Type != "linear" {
 		t.Fatalf("Type = %q, want linear", g.WorkSource.Type)
+	}
+	if !g.WorkSource.RunStages {
+		t.Fatalf("RunStages = false, want true")
 	}
 	if g.WorkSource.Linear.APIKey != "lin_key" {
 		t.Errorf("APIKey = %q", g.WorkSource.Linear.APIKey)

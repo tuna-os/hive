@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 
 	gh "github.com/google/go-github/v72/github"
@@ -301,6 +300,20 @@ type AppAuthDiagnosis struct {
 	Account string
 	// ExpectedAccount is the org/user this hive targets.
 	ExpectedAccount string
+	// AccountType is "User" or "Organization" for the installation account;
+	// it picks the personal or organization settings URL form. Empty keeps
+	// the organization form.
+	AccountType string
+	// AppSlug names the App for its Permissions & events page link.
+	AppSlug string
+	// AppOwner is the login that OWNS the App (GET /app .owner.login), and
+	// AppOwnerType is "User" or "Organization" for it. These are NOT the
+	// installation account: an App owned by one org can be installed on
+	// another, and building the permissions link from the installation account
+	// 404s in that case. Empty means "owner unknown" and AppPermissionsURL
+	// returns no link rather than guessing one.
+	AppOwner     string
+	AppOwnerType string
 	// InstallationID is the installation this hive is configured to use.
 	InstallationID int64
 	// IssuesPerm is the granted issues permission, when the installation
@@ -471,32 +484,16 @@ func (d AppAuthDiagnosis) PushFlowGrants() string {
 		grant(d.ContentsPerm), grant(d.PullRequestsPerm), grant(d.WorkflowsPerm))
 }
 
-// keyFileReadable reports whether path exists and holds non-empty content.
-// This is the cheap, pre-flight detection of AppStateKeyMissing: it needs no
-// API round-trip and is the clearest possible signal that the operator's key
-// push has not landed.
-func keyFileReadable(path string) bool {
-	if strings.TrimSpace(path) == "" {
-		return false
-	}
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return false
-	}
-	return info.Size() > 0
-}
-
 // DiagnoseAppAuth classifies this hive's GitHub App credential state against
 // expectedOwner (the org/user the hive targets).
 //
-// keyPaths are candidate private-key locations, checked in order. When NONE of
-// them holds content, the result is AppStateKeyMissing WITHOUT making any API
-// call — a missing key cannot possibly authenticate, and a failed round-trip
-// would only produce a less specific answer. Pass no paths to skip the
-// pre-flight and rely on the API classification alone.
+// keyPaths are retained for caller compatibility and diagnosis context. A
+// loaded AppAuth is the authority that a key exists, because it already parsed
+// one successfully; a nil receiver, or one with no loaded key, is
+// AppStateKeyMissing before any API call.
 //
-// A nil receiver, or one with no loaded key, is AppStateKeyMissing: a hive
-// that cannot sign a JWT has no credentials, which is an operator problem.
+// A hive that cannot sign a JWT has no credentials, which is an operator
+// problem.
 func (a *AppAuth) DiagnoseAppAuth(ctx context.Context, expectedOwner string, keyPaths ...string) AppAuthDiagnosis {
 	d := AppAuthDiagnosis{ExpectedAccount: expectedOwner}
 
@@ -507,21 +504,10 @@ func (a *AppAuth) DiagnoseAppAuth(ctx context.Context, expectedOwner string, key
 	d.InstallationID = a.InstallationID()
 	d.APIURL = a.APIURL()
 
-	// Cheap pre-flight: if we were given key locations and none of them holds
-	// content, the key is missing. No API call needed.
-	if len(keyPaths) > 0 {
-		anyReadable := false
-		for _, p := range keyPaths {
-			if keyFileReadable(p) {
-				anyReadable = true
-				break
-			}
-		}
-		if !anyReadable {
-			d.State = AppStateKeyMissing
-			return d
-		}
-	}
+	// Cheap pre-flight used to report key-missing when none of the configured
+	// paths held content. A loaded AppAuth is stronger evidence: it already read
+	// and parsed a key, possibly from a per-App-ID path older callers did not
+	// pass. Continue to the API classification instead of overriding it.
 
 	jwtToken, err := a.generateJWT()
 	if err != nil {
@@ -532,7 +518,7 @@ func (a *AppAuth) DiagnoseAppAuth(ctx context.Context, expectedOwner string, key
 	}
 
 	jwtClient := newJWTClient(jwtToken, a.apiURL)
-	inst, resp, err := jwtClient.Apps.GetInstallation(ctx, a.installationID)
+	inst, resp, err := jwtClient.Apps.GetInstallation(ctx, d.InstallationID)
 	if err != nil {
 		d.State = classifyAPIError(err, resp)
 		d.Err = err
@@ -606,7 +592,7 @@ func (d AppAuthDiagnosis) Message() string {
 			"Please contact your hub administrator."
 
 	case AppStateNotInstalled:
-		return fmt.Sprintf("The KubeStellar Hive GitHub App is not installed on %s. "+
+		return fmt.Sprintf("The Hive GitHub App is not installed on %s. "+
 			"Until it is, agents cannot read issues or open pull requests. Install it from the link on this banner.", owner)
 
 	case AppStateWrongInstallation:

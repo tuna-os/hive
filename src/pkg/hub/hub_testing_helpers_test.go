@@ -83,6 +83,8 @@ var hubTestPathVars = []hubTestPathVar{
 	{ptr: &registryPath, prod: registryPath, rel: "hub-registry.json", always: true},
 	{ptr: &hubSecretPath, prod: hubSecretPath, rel: filepath.Join("saas", "hub-secret.key"), always: true},
 	{ptr: &hubBannersPath, prod: hubBannersPath, rel: filepath.Join("saas", "hub-banners.json")},
+	{ptr: &sharedAgentPoolPath, prod: sharedAgentPoolPath, rel: filepath.Join("saas", "shared-agent-pool.json")},
+	{ptr: &stablePromotionPath, prod: stablePromotionPath, rel: filepath.Join("saas", "stable-promotion.json")},
 	{ptr: &hubGenerationsPath, prod: hubGenerationsPath, rel: filepath.Join("saas", "hub-generations.json")},
 	{ptr: &clustersConfigPath, prod: clustersConfigPath, rel: filepath.Join("saas", "clusters.json")},
 	{ptr: &reachHistoryPath, prod: reachHistoryPath, rel: "reach-history.json"},
@@ -90,6 +92,8 @@ var hubTestPathVars = []hubTestPathVar{
 	{ptr: &journeyStatePath, prod: journeyStatePath, rel: filepath.Join("saas", "journey-state.json")},
 	{ptr: &alertAcksPath, prod: alertAcksPath, rel: filepath.Join("saas", "hub-alert-acks.json")},
 	{ptr: &revokedSessionsPath, prod: revokedSessionsPath, rel: filepath.Join("saas", "hub-revoked-sessions.json")},
+	{ptr: &hubMarketplaceDir, prod: hubMarketplaceDir, rel: "marketplace"},
+	{ptr: &permissionsManifestPath, prod: permissionsManifestPath, rel: filepath.Join("saas", "app-permissions-manifest.json")},
 }
 
 // hubTestConfig is the resolved set of NewHubServer arguments plus the one
@@ -194,5 +198,6 @@ func newHubServerForTest(t *testing.T, opts ...hubTestOption) *HubServer {
 
 	s := NewHubServer(cfg.port, cfg.logger, cfg.gitHash, cfg.gitBranch)
 	t.Cleanup(s.StopSaveLoop)
+	t.Cleanup(func() { waitChannelTargetRefreshes(t) })
 	return s
 }

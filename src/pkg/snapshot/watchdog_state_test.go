@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/pkg/watchdog"
+	"github.com/hivecommons/crux/watchdog"
 )
 
 func TestWatchdogStateRoundtrip(t *testing.T) {

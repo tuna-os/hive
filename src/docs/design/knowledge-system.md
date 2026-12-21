@@ -2,7 +2,7 @@
 
 ## Context
 
-Hive today targets teams at ACMM Level 3-4 — repos with CI, agents running 24/7. The goal is to make Hive useful starting from Level 1 (someone with an idea and no code), guiding them through the full developer journey to full automation. Along the way, a layered knowledge base (powered by llm-wiki) accumulates learnings, test patterns, and project-specific facts that compound over time — making agents smarter and automation safer at every level.
+Hive today targets teams at ACMM Level 3-4 — repos with CI, agents running 24/7. The goal is to make Hive useful starting from Level 1 (someone with an idea and no code), guiding them through the full developer journey to autonomous operation. Along the way, a layered knowledge base (powered by llm-wiki) accumulates learnings, test patterns, and project-specific facts that compound over time — making agents smarter and automation safer at every level.
 
 This design is informed by contrasting MetaSwarm (dsifry/metaswarm) with Hive. MetaSwarm's best idea — a self-improving knowledge base with automated extraction and selective priming — is adopted here. Its weakest idea — using more LLMs to verify LLM output — is replaced by Hive's existing deterministic pipeline approach, with **testing** as the primary trust mechanism instead of adversarial LLM review.
 
@@ -273,12 +273,12 @@ Hive is a Go binary with structured packages under `src/pkg/`. The knowledge sys
 src/pkg/knowledge/
   client.go          — llm-wiki MCP HTTP client (query, search, ingest, lint, spaces)
   primer.go          — Selective fact retrieval by file paths, keywords, work type
-  curator.go         — Extract facts from merged PRs, ingest into wiki
+  bead_synthesizer.go — Synthesize facts from beads (replaced curator.go's merged-PR mining, #5786)
   promote.go         — Promote facts between layers (project→org, etc.)
   types.go           — Fact, Layer, WikiConfig, ConfidenceScore, Precedence types
   client_test.go
   primer_test.go
-  curator_test.go
+  bead_synthesizer_test.go
   promote_test.go
 ```
 
@@ -292,7 +292,7 @@ src/pkg/knowledge/
 | `pkg/governor/` | Add test maturity level to governor decisions; adapt agent directives by ACMM level |
 | `pkg/scheduler/` | Add curator schedule (daily or on-merge trigger) |
 | `pkg/dashboard/` | Add `/api/knowledge/*` endpoints proxying to llm-wiki MCP; Knowledge tab in frontend |
-| `pkg/agent/` | Include primed facts in agent work orders |
+| `crux/agent/` | Include primed facts in agent work orders |
 
 ### Pipeline flow
 
@@ -342,11 +342,10 @@ knowledge:
       shared: true
       precedence: 4          # lowest — overridden by all others
   curator:
-    schedule: "daily"
-    extract_from: ["pr_comments", "ci_failures", "review_comments"]
     auto_promote_threshold: 0.9  # confidence to auto-promote project→org
   primer:
     max_facts: 25
+    max_bytes: 4096        # rendered primer cap per kick; facts dropped whole, marker rendered
     priority: ["regression", "gotcha", "test_scaffold", "pattern", "decision"]
     merge_strategy: "precedence"  # personal > project > org > community
 ```
@@ -375,11 +374,10 @@ knowledge:
    - Merges results with precedence (personal > project > org > community)
    - Filters to top N facts by priority order
 
-4. **`src/pkg/knowledge/curator.go`** — Knowledge extraction
-   - `Extract(prs []PullRequest) []Fact`
-   - `Ingest(facts []Fact, targetLayer Layer)`
-   - Parses PR diffs, review comments, CI failures
-   - Calls llm-wiki `wiki_ingest` to add facts
+4. **`src/pkg/knowledge/bead_synthesizer.go`** — Knowledge extraction
+   - Synthesizes facts from beads and ingests them via llm-wiki `wiki_ingest`
+   - The original `curator.go` merged-PR comment-mining pipeline was never
+     wired to a production caller and was removed in #5786
 
 5. **`src/pkg/config/`** — Add `Knowledge` field to config struct, parse from `hive.yaml`
 
@@ -566,3 +564,4 @@ All endpoints proxy to llm-wiki MCP tools. Dashboard auth (bearer token) applies
 3. **Knowledge curation approval** — Auto-extracted facts go to project wiki at confidence < 0.9. Auto-promote to org wiki at confidence >= 0.9. Human approval for community wiki (PR-based).
 4. **Cross-project fact promotion** — Automatic when seen in 3+ repos AND confidence > 0.9. Otherwise manual.
 5. **Personal wiki bootstrapping** — Should `hive init` create a personal wiki from Claude Code's existing memory files? (e.g., migrate `~/.claude/projects/*/memory/` → `~/.hive/wiki/`)
+   - **Answered (#17033):** yes, but as `draft` knowledge facts rather than a personal wiki. A drain moves each CLI's memory store (Claude Code `~/.claude/projects/*/memory/`, Codex `$CODEX_HOME/memories`, Gemini's `GEMINI.md` memories section) into draft facts tagged `auto-memory` and `agent:<name>` in the project layer, then empties the store. Nothing reaches a kick until it is approved. See [Draining CLI auto-memory into draft knowledge](cli-memory-drain.md).

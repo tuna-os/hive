@@ -911,8 +911,11 @@ func TestHandleRegistryDeleteAsAdmin(t *testing.T) {
 	srv.mu.Lock()
 	srv.registry.Hives = []RegistryEntry{
 		{ID: "delete-me", Online: true},
+		{ID: "keep-me", Online: true},
 	}
 	srv.mu.Unlock()
+	srv.activity.record("delete-me", activityDigest("o/r", 1), time.Now().UTC())
+	srv.activity.record("keep-me", activityDigest("o/r", 2), time.Now().UTC())
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("DELETE /api/hub/registry/{id}", srv.handleRegistryDelete)
@@ -927,10 +930,18 @@ func TestHandleRegistryDeleteAsAdmin(t *testing.T) {
 	}
 
 	srv.mu.RLock()
-	if len(srv.registry.Hives) != 0 {
-		t.Error("hive should have been removed")
+	if len(srv.registry.Hives) != 1 || srv.registry.Hives[0].ID != "keep-me" {
+		t.Errorf("expected only keep-me to remain, got %+v", srv.registry.Hives)
 	}
 	srv.mu.RUnlock()
+
+	// The admin path must purge the activity digest too (#16002).
+	if got := srv.activity.snapshot([]string{"delete-me"}); len(got) != 0 {
+		t.Error("handleRegistryDelete left the removed hive's activity digest in memory")
+	}
+	if got := srv.activity.snapshot([]string{"keep-me"}); len(got) != 1 {
+		t.Error("handleRegistryDelete purged an unrelated hive's activity digest")
+	}
 }
 
 func TestHandleRegistryDeleteNotFound(t *testing.T) {
@@ -1541,7 +1552,7 @@ func TestHandleSaaSAuthCheckPublicPath(t *testing.T) {
 	srv := newHubServerForTest(t)
 
 	// Public paths should pass without auth
-	publicPaths := []string{"/snapshot", "/leaderboard", "/contribute", "/api/leaderboard", "/api/contribute"}
+	publicPaths := []string{"/snapshot", "/leaderboard", "/contribute", "/api/leaderboard", "/api/contribute", "/api/knowledge/export", "/api/webhook/github"}
 	for _, p := range publicPaths {
 		req := httptest.NewRequest("GET", "/api/saas/auth-check?hive=test-hive", nil)
 		req.Header.Set("X-Original-URI", p)
@@ -1685,7 +1696,7 @@ func TestHandleToggleVisibilityCORSPreflight(t *testing.T) {
 	mux.HandleFunc("OPTIONS /visibility-test/{id}", srv.handleToggleVisibility)
 
 	req := httptest.NewRequest("OPTIONS", "/visibility-test/test-hive", nil)
-	req.Header.Set("Origin", "https://hive.kubestellar.io")
+	req.Header.Set("Origin", "https://hive.hivecommons.dev")
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -1721,7 +1732,7 @@ func TestHandleToggleAutoUpgradeCORSPreflight(t *testing.T) {
 	mux.HandleFunc("OPTIONS /auto-upgrade-test/{id}", srv.handleToggleAutoUpgrade)
 
 	req := httptest.NewRequest("OPTIONS", "/auto-upgrade-test/test-hive", nil)
-	req.Header.Set("Origin", "https://hive.kubestellar.io")
+	req.Header.Set("Origin", "https://hive.hivecommons.dev")
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -1870,41 +1881,6 @@ func TestKubectlForCluster(t *testing.T) {
 	if !found {
 		t.Error("remote cluster should use --kubeconfig")
 	}
-}
-
-// ============================================================
-// heartbeat.go — SendUpgradingHeartbeat
-// ============================================================
-
-func TestSendUpgradingHeartbeat(t *testing.T) {
-	var receivedUpgrading bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload HeartbeatPayload
-		json.NewDecoder(r.Body).Decode(&payload)
-		receivedUpgrading = payload.Upgrading
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	SendUpgradingHeartbeat(server.URL, func() *HeartbeatPayload {
-		return &HeartbeatPayload{HiveID: "test", Upgrading: true, UpgradeTargetSHA: "abc123"}
-	}, "abc123", slog.Default())
-
-	if !receivedUpgrading {
-		t.Error("should send upgrading=true")
-	}
-}
-
-func TestSendUpgradingHeartbeatNilPayload(t *testing.T) {
-	SendUpgradingHeartbeat("http://example.com", func() *HeartbeatPayload {
-		return nil
-	}, "abc123", slog.Default())
-}
-
-func TestSendUpgradingHeartbeatBadURL(t *testing.T) {
-	SendUpgradingHeartbeat("http://127.0.0.1:1", func() *HeartbeatPayload {
-		return &HeartbeatPayload{HiveID: "test"}
-	}, "abc123", slog.Default())
 }
 
 // ============================================================

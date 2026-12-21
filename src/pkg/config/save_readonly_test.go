@@ -63,8 +63,10 @@ func TestSave_ReadOnlySourcePersistsRuntimeConfig(t *testing.T) {
 	cfg := &Config{
 		SourcePath: src,
 		Project:    ProjectConfig{Org: "testorg", Repos: []string{"repo1"}},
-		Agents: map[string]AgentConfig{
-			"scanner": {Backend: "claude", Enabled: true},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{
+				"scanner": {Backend: "claude", Enabled: true},
+			},
 		},
 	}
 
@@ -113,8 +115,10 @@ func TestSave_ReadOnlySourceKubernetesWritesOverlay(t *testing.T) {
 	cfg := &Config{
 		SourcePath: src,
 		Project:    ProjectConfig{Org: "testorg", Repos: []string{"repo1"}},
-		Agents: map[string]AgentConfig{
-			"scanner": {Backend: "claude", Model: "sonnet", Enabled: true},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{
+				"scanner": {Backend: "claude", Model: "sonnet", Enabled: true},
+			},
 		},
 	}
 	cfg.Agents["scanner"] = AgentConfig{Backend: "copilot", Model: "gpt-5", Enabled: true}
@@ -137,6 +141,37 @@ func TestSave_ReadOnlySourceKubernetesWritesOverlay(t *testing.T) {
 	}
 	if overlay.Agents["scanner"].Backend != "copilot" {
 		t.Errorf("overlay scanner backend = %q, want copilot", overlay.Agents["scanner"].Backend)
+	}
+}
+
+func TestRepoPauseSurvivesReloadFromReadOnlySeed(t *testing.T) {
+	f := setupOverlayCarry(t, overlayCarrySeed, overlayCarrySeed, true)
+	dir := filepath.Dir(f.seed)
+	// The seed must be read-only without making the durable layers read-only.
+	pointDurableLayersAtTemp(t)
+	if err := os.Chmod(f.seed, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	cfg, err := LoadWithDashboardOverlay(f.seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []bool{true, false} {
+		if changed, err := cfg.SetRepoPausedAndSave("repo1", want, "operator", "release freeze"); err != nil || !changed {
+			t.Fatalf("setting paused=%v: changed=%v, err=%v", want, changed, err)
+		}
+		cfg, err = LoadWithDashboardOverlay(f.seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.IsRepoPaused("repo1") != want {
+			t.Fatalf("reload did not retain paused=%v", want)
+		}
 	}
 }
 
@@ -163,8 +198,10 @@ func TestSave_AllLayersUnwritableStillFails(t *testing.T) {
 	cfg := &Config{
 		SourcePath: src,
 		Project:    ProjectConfig{Org: "testorg", Repos: []string{"repo1"}},
-		Agents: map[string]AgentConfig{
-			"scanner": {Backend: "claude", Enabled: true},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{
+				"scanner": {Backend: "claude", Enabled: true},
+			},
 		},
 	}
 	if err := cfg.Save(); err == nil {
@@ -181,8 +218,10 @@ func TestSave_WritableSourceUnaffected(t *testing.T) {
 	cfg := &Config{
 		SourcePath: src,
 		Project:    ProjectConfig{Org: "testorg", Repos: []string{"repo1"}},
-		Agents: map[string]AgentConfig{
-			"scanner": {Backend: "claude", Enabled: true},
+		AgentRuntimeConfig: AgentRuntimeConfig{
+			Agents: map[string]AgentConfig{
+				"scanner": {Backend: "claude", Enabled: true},
+			},
 		},
 	}
 	if err := cfg.Save(); err != nil {

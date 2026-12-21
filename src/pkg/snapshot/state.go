@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"time"
 
+	"github.com/hivecommons/crux/watchdog"
 	"github.com/hivecommons/hive/pkg/config"
-	"github.com/hivecommons/hive/pkg/watchdog"
+	"github.com/hivecommons/hive/pkg/governor"
 )
 
 const maxStateAge = 7 * 24 * time.Hour
@@ -17,6 +19,7 @@ type PersistedState struct {
 	SavedAt          time.Time                            `json:"saved_at"`
 	Agents           map[string]AgentState                `json:"agents"`
 	GovernorMode     string                               `json:"governor_mode"`
+	Boost            *governor.BoostState                 `json:"boost,omitempty"`
 	BudgetLimit      int64                                `json:"budget_limit"`
 	BudgetIgnored    []string                             `json:"budget_ignored"`
 	BudgetIgnoreAll  bool                                 `json:"budget_ignore_all,omitempty"`
@@ -26,9 +29,16 @@ type PersistedState struct {
 	BudgetResetAt    time.Time                            `json:"budget_reset_at,omitempty"`
 	BudgetByAgent    map[string]int64                     `json:"budget_by_agent,omitempty"`
 	BudgetByModel    map[string]int64                     `json:"budget_by_model,omitempty"`
+	CoinBudgetLimit  float64                              `json:"coin_budget_limit,omitempty"`
+	CoinBudgetSpend  float64                              `json:"coin_budget_spend,omitempty"`
+	CoinBudgetLabel  string                               `json:"coin_budget_label,omitempty"`
+	USDBudgetLimit   float64                              `json:"usd_budget_limit,omitempty"`
+	USDBudgetSpend   float64                              `json:"usd_budget_spend,omitempty"`
 	// BudgetWindowBaseline is the lifetime token total at the start of the
 	// current budget window (see governor.BudgetInfo.WindowBaseline).
 	BudgetWindowBaseline int64            `json:"budget_window_baseline,omitempty"`
+	CoinWindowBaseline   float64          `json:"coin_window_baseline,omitempty"`
+	USDWindowBaseline    float64          `json:"usd_window_baseline,omitempty"`
 	KickHistory          []GovKickEntry   `json:"kick_history,omitempty"`
 	LastEval             time.Time        `json:"last_eval,omitempty"`
 	ACMMLevel            *int             `json:"acmm_level,omitempty"`
@@ -52,26 +62,24 @@ type BreakerState struct {
 }
 
 type ConfigOverrides struct {
-	ProjectRepos        []string       `json:"project_repos,omitempty"`
-	EvalIntervalS       *int           `json:"eval_interval_s,omitempty"`
-	Thresholds          map[string]int `json:"thresholds,omitempty"`
-	SensingGHRate       []string       `json:"sensing_gh_rate,omitempty"`
-	SensingCLIExclude   []string       `json:"sensing_cli_exclude,omitempty"`
-	SensingLogin        []string       `json:"sensing_login,omitempty"`
-	SensingTTL          *int           `json:"sensing_ttl,omitempty"`
-	SensingPullback     *int           `json:"sensing_pullback,omitempty"`
-	ExemptLabels        []string       `json:"exempt_labels,omitempty"`
-	NtfyServer          string         `json:"ntfy_server,omitempty"`
-	NtfyTopic           string         `json:"ntfy_topic,omitempty"`
-	DiscordWebhook      string         `json:"discord_webhook,omitempty"`
-	HealthcheckInterval *int           `json:"healthcheck_interval,omitempty"`
-	RestartCooldown     *int           `json:"restart_cooldown,omitempty"`
-	ModelLock           *bool          `json:"model_lock,omitempty"`
-	LogMaxSizeMB        *int           `json:"log_max_size_mb,omitempty"`
-	LogMaxAgeDays       *int           `json:"log_max_age_days,omitempty"`
-	LogMaxBackups       *int           `json:"log_max_backups,omitempty"`
-	LogCompress         *bool          `json:"log_compress,omitempty"`
-	LogLevel            string         `json:"log_level,omitempty"`
+	ProjectRepos      []string       `json:"project_repos,omitempty"`
+	EvalIntervalS     *int           `json:"eval_interval_s,omitempty"`
+	Thresholds        map[string]int `json:"thresholds,omitempty"`
+	SensingGHRate     []string       `json:"sensing_gh_rate,omitempty"`
+	SensingCLIExclude []string       `json:"sensing_cli_exclude,omitempty"`
+	SensingLogin      []string       `json:"sensing_login,omitempty"`
+	SensingTTL        *int           `json:"sensing_ttl,omitempty"`
+	SensingPullback   *int           `json:"sensing_pullback,omitempty"`
+	ExemptLabels      []string       `json:"exempt_labels,omitempty"`
+	NtfyServer        string         `json:"ntfy_server,omitempty"`
+	NtfyTopic         string         `json:"ntfy_topic,omitempty"`
+	DiscordWebhook    string         `json:"discord_webhook,omitempty"`
+	ModelLock         *bool          `json:"model_lock,omitempty"`
+	LogMaxSizeMB      *int           `json:"log_max_size_mb,omitempty"`
+	LogMaxAgeDays     *int           `json:"log_max_age_days,omitempty"`
+	LogMaxBackups     *int           `json:"log_max_backups,omitempty"`
+	LogCompress       *bool          `json:"log_compress,omitempty"`
+	LogLevel          string         `json:"log_level,omitempty"`
 }
 
 type AgentState struct {
@@ -159,6 +167,12 @@ type AgentTurnInterruption struct {
 type GovKickEntry struct {
 	Timestamp time.Time `json:"timestamp"`
 	Agent     string    `json:"agent"`
+	// Outcome / OutcomeReason: how the kicked turn ended (#7421) — "question",
+	// "stand-down", "no-op", "ended" — or empty when never classified.
+	Outcome       string `json:"outcome,omitempty"`
+	OutcomeReason string `json:"outcome_reason,omitempty"`
+	// Reason is why an event-driven kick went out (governor.KickRecord.Reason).
+	Reason string `json:"reason,omitempty"`
 }
 
 type AgentKickEntry struct {
@@ -174,11 +188,26 @@ func SaveState(path string, state *PersistedState, logger *slog.Logger) error {
 		return fmt.Errorf("marshaling state: %w", err)
 	}
 
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	// A unique temp name per call: concurrent savers sharing path+".tmp"
+	// would rename each other's file away and fail with ENOENT (#17726).
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return fmt.Errorf("writing temp state file: %w", err)
 	}
+	tmp := f.Name()
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(tmp, 0o644)
+	}
+	if werr != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("writing temp state file: %w", werr)
+	}
 	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("renaming state file: %w", err)
 	}
 

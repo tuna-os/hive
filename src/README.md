@@ -1,6 +1,6 @@
 # Hive
 
-AI agent orchestrator for GitHub repositories. A single Go binary that enumerates issues and PRs, classifies them by complexity, and dispatches work to AI agents (Claude, Copilot, Gemini, Goose) on adaptive cadences.
+AI agent orchestrator for connected work sources and source repositories. A single Go binary that enumerates issues and pull/merge requests, classifies them by complexity, and dispatches work to AI agents (Claude, Copilot, Codex, Antigravity, Goose) on adaptive cadences.
 
 ## Quick Start (Docker)
 
@@ -10,17 +10,22 @@ AI agent orchestrator for GitHub repositories. A single Go binary that enumerate
 git clone https://github.com/hivecommons/hive.git
 cd hive
 
-cp src/hive.yaml.example src/hive.yaml
-# Edit src/hive.yaml — set your org, repos, and agent config
+# Compose requires the Go API on 3002; generate this config before editing it.
+sed 's/^  port: 3001$/  port: 3002/' src/hive.yaml.example > src/hive.yaml
+# REQUIRED: set project.org and project.repos in src/hive.yaml.
+# Set project.primary_repo to one of those repos or remove the field.
+# You can also set project.ai_author. See
+# src/docs/operator-reference/README.md#minimum-required-configuration
 
 # src/.env, NOT ./.env — `-f src/docker-compose.yaml` makes `src/` the project
 # directory, so that is where Compose reads `.env`. A root `.env` is ignored
 # silently, and both paths are gitignored, so nothing warns you.
-echo "HIVE_GITHUB_TOKEN=ghp_..." > src/.env
+install -m 600 /dev/null src/.env   # holds live tokens — create it 0600, never world-readable
+echo "HIVE_GITHUB_TOKEN=ghp_..." >> src/.env
 # REQUIRED: the dashboard's auth proxy refuses to start without it.
 printf 'HIVE_DASHBOARD_TOKEN=%s\n' "$(openssl rand -hex 32)" >> src/.env
 
-docker compose -f src/docker-compose.yaml up -d
+docker compose -f src/docker-compose.yaml up -d --wait
 
 # Dashboard at http://localhost:3001
 curl -sf http://127.0.0.1:3001/api/health     # -> {"status":"ok"}
@@ -32,23 +37,26 @@ curl -sf http://127.0.0.1:3001/api/health     # -> {"status":"ok"}
 git clone https://github.com/hivecommons/hive.git
 cd hive
 
-cp src/hive.yaml.example src/hive.yaml
-# Edit src/hive.yaml — set your org, repos, and agent config
+# Compose requires the Go API on 3002; generate this config before editing it.
+sed 's/^  port: 3001$/  port: 3002/' src/hive.yaml.example > src/hive.yaml
+# Edit src/hive.yaml to set project.org, project.repos, and your agent config.
+# Set project.primary_repo to one of those repos or remove the field.
 
 # src/.env, NOT ./.env — `-f src/docker-compose.yaml` makes `src/` the project
 # directory, so that is where Compose reads `.env`. A root `.env` is ignored
 # silently, and both paths are gitignored, so nothing warns you.
-echo "HIVE_GITHUB_TOKEN=ghp_..." > src/.env
+install -m 600 /dev/null src/.env   # holds live tokens — create it 0600, never world-readable
+echo "HIVE_GITHUB_TOKEN=ghp_..." >> src/.env
 # REQUIRED: the dashboard's auth proxy refuses to start without it.
 printf 'HIVE_DASHBOARD_TOKEN=%s\n' "$(openssl rand -hex 32)" >> src/.env
 
 docker compose -f src/docker-compose.yaml build
-docker compose -f src/docker-compose.yaml up -d
+docker compose -f src/docker-compose.yaml up -d --wait
 ```
 
 ### Pre-built image
 
-The default `src/docker-compose.yaml` uses the pre-built image `ghcr.io/hivecommons/hive:stable`, the operator-blessed release channel. To build from source instead, run `docker compose -f src/docker-compose.yaml build` before `docker compose -f src/docker-compose.yaml up -d`.
+The default `src/docker-compose.yaml` uses the pre-built image `ghcr.io/hivecommons/hive:stable`, the operator-blessed release channel. To build from source, see [Option B](#option-b-build-from-source).
 
 Every standalone image reference comes from one source of truth, [`deploy/standalone-images.sh`](deploy/standalone-images.sh), so the Docker assets and the Podman assets cannot drift apart. Change a reference there, not in an individual asset.
 
@@ -87,18 +95,22 @@ See [docs/README.md](docs/README.md) for the full v2 documentation index, includ
 ## Kubernetes
 
 ```bash
+# Run from the repository root.
 # Create the namespace, config, secret, and storage
-kubectl apply -f deploy/k8s/namespace.yaml
+kubectl apply -f src/deploy/k8s/namespace.yaml
 kubectl -n hive create secret generic hive-secrets \
   --from-literal=HIVE_GITHUB_TOKEN=ghp_...
-kubectl create configmap hive-config -n hive --from-file=hive.yaml=src/hive.yaml
-kubectl apply -f deploy/k8s/pvc.yaml
-kubectl apply -f deploy/k8s/deployment.yaml
-kubectl apply -f deploy/k8s/service.yaml
-kubectl apply -f deploy/k8s/dashboard-route-rbac.yaml
+cp src/hive.yaml.example hive.yaml   # then edit org, repos, agents
+kubectl create configmap hive-config -n hive --from-file=hive.yaml=hive.yaml
+kubectl apply -f src/deploy/k8s/pvc.yaml
+kubectl apply -f src/deploy/k8s/dashboard-route-rbac.yaml
+kubectl apply -f src/deploy/k8s/sandbox-job-rbac.yaml
+kubectl apply -f src/deploy/k8s/deployment.yaml
+kubectl apply -f src/deploy/k8s/service.yaml
 ```
 
-`dashboard-route-rbac.yaml` lets the spoke report `route_exists` in heartbeats.
+`dashboard-route-rbac.yaml` creates the `hive` ServiceAccount the Deployment runs as and lets
+the spoke report `route_exists` in heartbeats, so apply it before the Deployment.
 See [docs/health-checks.md](docs/health-checks.md) for listener probes,
 hub-fronted URL probing, and alert hysteresis.
 
@@ -120,6 +132,12 @@ ioscan:
   fail_mode: open      # open (default) redacts; closed blocks Critical injection kicks
   canaries: false      # default: false; plant per-kick canaries and audit/block leaks
 ```
+
+Set `project.plain_text_agent_footer: true` to omit emoji from attribution
+footers added by the agent GitHub wrapper. The default is `false`; attribution
+text remains present. Changes apply when an agent is next launched. Owners
+can also turn it on under Settings > General (Plain-text agent footer), which
+is how a hub-hosted hive sets it.
 
 ### Custom stylesheets
 
@@ -147,7 +165,7 @@ agents:
     enabled: true
     backend: claude        # claude | copilot | gemini | goose | vllm | llm-d | litellm
     model: claude-sonnet-4-6
-    caveman_mode: full     # lite | full | ultra | wenyan — compresses output ~65%
+    # caveman_mode: lite   # optional, experimental: lite | full | ultra | wenyan; omit to disable
     beads_dir: /data/beads/scanner
     clear_on_kick: true
 ```
@@ -193,17 +211,24 @@ For portable agent overlays and dashboard imports/exports, see [AGENT-DEFINITION
 
 ClankeR lets contributors lend their own AI CLI subscription to a hive through
 `/contribute`. Contributors start as `newcomer`, auto-promote to `contributor`
-after 5 PR-backed completions and `trusted` after 20, and may receive
-maintainer-granted tiers such as `merger`. The merger tier can queue **other
+after 5 PR-backed completions, and may receive maintainer-granted tiers such as
+`trusted` once they reach about 20 PR tasks. Trusted is never automatic:
+operators grant it with the tier dropdown on the contributor card under
+**Operations → Connected clankers**, which calls
+`PUT /api/contributors/{id}/trust`. The merger tier can queue **other
 people's** PRs for Hive's auto-merge-on-green sweep, never its own.
 
 Relays can subscribe to multiple hubs by setting comma-separated `HIVE_HUB` and
-matching `HIVE_REGISTRATION_TOKEN` lists. Operators can also allow contributors
-to act as selected spoke roles with `HIVE_AGENT_ROLE` / **Acting as**,
-profile-level grant chips, and `hub.contribute_delegatable_roles`.
+matching `HIVE_REGISTRATION_TOKEN` lists. `hivectl hives` / the TUI Hives
+overlay write those lists as **The Commons**, with a rank order and `ranked`,
+`spread` or `neediest` routing between tasks. Operators can also allow
+contributors to act as selected spoke roles with `HIVE_AGENT_ROLE` /
+**Acting as**, profile-level grant chips, and `hub.contribute_delegatable_roles`.
 
-See [docs/contributor-relay.md](docs/contributor-relay.md) and
-[docs/contributor-trust-and-roles.md](docs/contributor-trust-and-roles.md).
+See [docs/contributor-relay.md](docs/contributor-relay.md),
+[docs/contributor-trust-and-roles.md](docs/contributor-trust-and-roles.md), and
+[Join our Discord](https://hivecommons.dev/discord) for newcomer questions, or
+[watch the hive live on Twitch](https://www.twitch.tv/hivecommons).
 
 ## Governor
 
@@ -280,11 +305,11 @@ knowledge:
     merge_strategy: precedence
 ```
 
-## Strategy Lab (Nous)
+## Experiment Lab (Nous)
 
-An experiment framework that lets you test configuration changes (models, cadences, thresholds) against live data before committing them. Experiments run in a sandbox with rollback on failure.
+A repo-only experiment framework that lets Hive propose and measure changes to your repositories' code (tests, CI config, automation scripts) against live data before they land. Every experiment is a pull request that needs your approval; failed experiments are withdrawn.
 
-Configure via the dashboard (Strategy Lab panel, ACMM level 4+) or the `/api/nous/*` endpoints directly — there is no `nous:` block in `hive.yaml.example`; Nous has no YAML config surface. See [docs/strategy-lab.md](docs/strategy-lab.md) for the experiment lifecycle, configuration options, and gate-decision flow. The dashboard REST API is described by [../dashboard/openapi.json](../dashboard/openapi.json).
+Formerly called the Strategy Lab. Configure via the dashboard (Experiment Lab panel, ACMM level 4+, enabled with `dashboard.experiment_lab: true`) or the `/api/nous/*` endpoints directly — there is no `nous:` block in `hive.yaml.example`; Nous has no YAML config surface. See [docs/experiment-lab.md](docs/experiment-lab.md) for the experiment lifecycle, configuration options, and gate-decision flow. The dashboard REST API is described by [../dashboard/openapi.json](../dashboard/openapi.json).
 
 ## Further reading
 
@@ -349,8 +374,9 @@ The `deploy/` directory contains pre-built configurations for common deployment 
 - [Operator reference](docs/operator-reference.md) — config blocks, server flags/env, GitHub token scopes.
 - [Troubleshooting](docs/troubleshooting.md) — container logs, config validation, agent sessions, dashboard auth, and GitHub credential checks.
 - [Config layering](docs/config-layering.md) — effective config provenance and precedence.
-- [Dashboard API reference](docs/api-reference.md) — generated route index.
+- [Dashboard API reference](docs/api-reference.md) — route index, one page per area under `docs/api-reference/`.
 - [apiproxy](docs/apiproxy.md) — model API proxy purpose and deployment notes.
+- [CNCF Code of Conduct](../CODE_OF_CONDUCT.md) — Hive adopts the [CNCF Code of Conduct](https://github.com/cncf/foundation/blob/main/code-of-conduct.md) for project participation.
 
 ## Build from Source
 

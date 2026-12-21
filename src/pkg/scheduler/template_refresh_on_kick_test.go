@@ -16,9 +16,7 @@ import (
 // editor (handleAgentPromptSave) writes to.
 func withUserSavedPolicyDir(t *testing.T, dir string) {
 	t.Helper()
-	prev := userSavedPolicyDir
-	userSavedPolicyDir = dir
-	t.Cleanup(func() { userSavedPolicyDir = prev })
+	t.Cleanup(setPolicyDirsForTest("", dir, ""))
 }
 
 // TestKickUsesLatestSavedTemplate is the regression test for issue #3239: after
@@ -33,8 +31,8 @@ func withUserSavedPolicyDir(t *testing.T, dir string) {
 //
 // The kick must reflect the NEW copy.
 func TestKickUsesLatestSavedTemplate(t *testing.T) {
-	localDir := t.TempDir()   // stands in for the git-cloned /data/policies repo
-	savedDir := t.TempDir()   // stands in for /data/policies (user-saved overrides)
+	localDir := t.TempDir() // stands in for the git-cloned /data/policies repo
+	savedDir := t.TempDir() // stands in for /data/policies (user-saved overrides)
 	withUserSavedPolicyDir(t, savedDir)
 
 	// Old, git-cloned copy that used to win.
@@ -52,8 +50,10 @@ func TestKickUsesLatestSavedTemplate(t *testing.T) {
 			Org: "testorg", Name: "test", PrimaryRepo: "testrepo",
 			Repos: []string{"testrepo"},
 		},
-		Agents: map[string]config.AgentConfig{
-			"quality": {Role: "quality", KickTemplate: "quality-advisory.md"},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{
+				"quality": {Role: "quality", KickTemplate: "quality-advisory.md"},
+			},
 		},
 		Policies: config.PoliciesConfig{LocalDir: localDir},
 	}
@@ -101,8 +101,10 @@ func TestLoadNamedTemplatePrefersUserSavedOverride(t *testing.T) {
 	}
 
 	cfg := &config.Config{
-		Project:  config.ProjectConfig{Org: "testorg", Name: "test"},
-		Agents:   map[string]config.AgentConfig{},
+		Project: config.ProjectConfig{Org: "testorg", Name: "test"},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{},
+		},
 		Policies: config.PoliciesConfig{LocalDir: localDir},
 	}
 	s := New(cfg, slog.Default())
@@ -131,8 +133,10 @@ func TestLoadPromptTemplatePrefersUserSavedOverride(t *testing.T) {
 	}
 
 	cfg := &config.Config{
-		Project:  config.ProjectConfig{Org: "testorg", Name: "test"},
-		Agents:   map[string]config.AgentConfig{},
+		Project: config.ProjectConfig{Org: "testorg", Name: "test"},
+		AgentRuntimeConfig: config.AgentRuntimeConfig{
+			Agents: map[string]config.AgentConfig{},
+		},
 		Policies: config.PoliciesConfig{LocalDir: localDir},
 	}
 	s := New(cfg, slog.Default())

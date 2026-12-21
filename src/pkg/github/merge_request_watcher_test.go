@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -127,6 +128,64 @@ func TestMergeRequestWatcher_MergesAndConsumes(t *testing.T) {
 	resp := readMergeResult(t, reqPath)
 	if !resp.OK || resp.SHA != "deadbeef" {
 		t.Errorf("expected ok result with merge sha, got %+v", resp)
+	}
+}
+
+// hive-merge --update-branch never merges the base into a dependency bot's
+// branch (projectbluefin/utah#1097: Renovate stops rebasing a branch once
+// the hive committed to it); the merge attempt still runs. An ordinary
+// branch is still updated first.
+func TestMergeRequestWatcher_UpdateBranchSkipsDependencyBotBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		headRef     string
+		author      string
+		wantUpdates int32
+	}{
+		{name: "renovate head ref", headRef: "renovate/go-deps"},
+		{name: "dependency bot author", headRef: "deps/bump", author: "dependabot[bot]"},
+		{name: "ordinary branch", headRef: "feature", wantUpdates: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var updates, merges atomic.Int32
+			green := greenFixture()
+			green.headRef, green.author = tc.headRef, tc.author
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if green.serveCI(w, r) {
+					return
+				}
+				switch {
+				case r.Method == "PUT" && strings.HasSuffix(r.URL.Path, "/update-branch"):
+					updates.Add(1)
+					w.WriteHeader(http.StatusAccepted)
+					_, _ = io.WriteString(w, `{"message":"Updating pull request branch."}`)
+				case r.Method == "PUT" && strings.HasSuffix(r.URL.Path, "/merge"):
+					merges.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"sha":"deadbeef","merged":true,"message":"Pull Request successfully merged"}`)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+			c := testMergeClient(t, srv.URL)
+
+			dir := t.TempDir()
+			mergeRequestDirForTest = dir
+			defer func() { mergeRequestDirForTest = "" }()
+
+			if _, err := WriteMergeRequest(dir, MergeRequest{Repo: "o/r", Number: 42, Method: "squash", Agent: "scanner", UpdateBranch: true}); err != nil {
+				t.Fatal(err)
+			}
+			c.ProcessMergeRequestsOnce(context.Background())
+
+			if got := updates.Load(); got != tc.wantUpdates {
+				t.Fatalf("update-branch calls = %d, want %d", got, tc.wantUpdates)
+			}
+			if got := merges.Load(); got != 1 {
+				t.Fatalf("merges = %d, want 1", got)
+			}
+		})
 	}
 }
 
@@ -274,6 +333,7 @@ func TestMergeRequestWatcher_BadJSONQuarantined(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("{not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	ageForQuarantine(t, bad)
 	c.ProcessMergeRequestsOnce(context.Background())
 
 	if merges != 0 {
@@ -383,9 +443,9 @@ func TestMergeWatcher_ReEngagesOnRequiredCheckFailure(t *testing.T) {
 	}
 }
 
-func TestMergeWatcher_UnfixableBlockerStillQuarantinesNoReEngage(t *testing.T) {
+func TestMergeWatcher_ConflictBlockerReEngagesAndQuarantines(t *testing.T) {
 	// 405 "not mergeable" is the conflict-family message the base mock returns —
-	// it must NOT trigger re-engagement.
+	// it should re-engage the fix loop, not raise an operator alert.
 	srv := newMergeMockServer(t, http.StatusMethodNotAllowed, nil)
 	defer srv.Close()
 	c := testMergeClient(t, srv.URL)
@@ -400,10 +460,325 @@ func TestMergeWatcher_UnfixableBlockerStillQuarantinesNoReEngage(t *testing.T) {
 	for i := 0; i < mergeRequestMaxAttempts; i++ {
 		c.ProcessMergeRequestsOnce(context.Background())
 	}
-	if calls != 0 {
-		t.Fatalf("unfixable blocker must not re-engage the fix loop, got %d calls", calls)
+	if calls != 1 {
+		t.Fatalf("conflict blocker should re-engage the fix loop once, got %d calls", calls)
 	}
 	if _, err := os.Stat(reqPath + ".exhausted"); err != nil {
-		t.Fatalf("unfixable terminal failure should still quarantine: %v", err)
+		t.Fatalf("conflict terminal failure should still quarantine: %v", err)
+	}
+}
+
+// A repo the forge selector claims (GitLab/Gitea) merges through the selected
+// forge merger at the pinned head and never touches the GitHub API; a repo it
+// does not claim keeps the GitHub path.
+func TestMergeRequestWatcher_RoutesNonGitHubRepoToForge(t *testing.T) {
+	var ghCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ghCalls.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	c := testMergeClient(t, srv.URL)
+
+	type call struct {
+		repo, method, sha string
+		number            int
+	}
+	var calls []call
+	var mergeErr error
+	c.SetForgeMergeSelector(func(repo string) ForgeMergeFunc {
+		if repo != "o/tea" {
+			return nil
+		}
+		return func(_ context.Context, repo string, number int, method, expectSHA string) error {
+			calls = append(calls, call{repo: repo, method: method, sha: expectSHA, number: number})
+			return mergeErr
+		}
+	})
+
+	dir := t.TempDir()
+	mergeRequestDirForTest = dir
+	t.Cleanup(func() { mergeRequestDirForTest = "" })
+
+	reqPath, err := WriteMergeRequest(dir, MergeRequest{Repo: "o/tea", Number: 5, Agent: "scanner", ExpectSHA: "abc123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ProcessMergeRequestsOnce(context.Background())
+
+	if len(calls) != 1 || calls[0] != (call{repo: "o/tea", method: "squash", sha: "abc123", number: 5}) {
+		t.Fatalf("forge merge calls = %+v, want one squash of o/tea#5 at abc123", calls)
+	}
+	if n := ghCalls.Load(); n != 0 {
+		t.Fatalf("GitHub API called %d times for a non-GitHub repo", n)
+	}
+	if _, err := os.Stat(reqPath); !os.IsNotExist(err) {
+		t.Error("request file should be consumed after a successful forge merge")
+	}
+	if resp := readMergeResult(t, reqPath); !resp.OK || resp.SHA != "abc123" {
+		t.Errorf("result = %+v, want ok at the pinned head", resp)
+	}
+
+	// A forge refusal goes through the normal retry path.
+	mergeErr = errors.New("forge: change request is not mergeable")
+	reqPath, _ = WriteMergeRequest(dir, MergeRequest{Repo: "o/tea", Number: 6, Agent: "scanner", ExpectSHA: "def456"})
+	c.ProcessMergeRequestsOnce(context.Background())
+	if resp := readMergeResult(t, reqPath); resp.OK || resp.Attempts != 1 {
+		t.Errorf("result = %+v, want a failed first attempt", resp)
+	}
+
+	// A repo with human_merge_paths cannot have its files checked off GitHub:
+	// refused, never merged.
+	mergeErr = nil
+	calls = nil
+	c.SetHumanMergePaths(map[string][]string{"o/tea": {"docs/**"}})
+	reqPath, _ = WriteMergeRequest(dir, MergeRequest{Repo: "o/tea", Number: 9, Agent: "scanner", ExpectSHA: "fed789"})
+	c.ProcessMergeRequestsOnce(context.Background())
+	if len(calls) != 0 {
+		t.Fatalf("human_merge_paths repo merged on forge: %+v", calls)
+	}
+	if _, err := os.Stat(reqPath + ".denied"); err != nil {
+		t.Errorf("human_merge_paths repo should be denied: %v", err)
+	}
+}
+
+// A 405 "Changes must be made through the merge queue" can never be cleared by
+// retrying PUT /merge (hivecommons/hive#16229): the request is set aside on the
+// first refusal with the classified reason, a re-request for the same head is
+// refused without another PUT, and nothing is logged at WARN.
+func TestMergeRequestWatcher_MergeQueueRequiredIsTerminal(t *testing.T) {
+	var puts atomic.Int32
+	green := greenFixture()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if green.serveCI(w, r) {
+			return
+		}
+		if r.Method == "PUT" && strings.HasSuffix(r.URL.Path, "/merge") {
+			puts.Add(1)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_, _ = io.WriteString(w, `{"message":"Repository rule violations found\n\nChanges must be made through the merge queue\n\n"}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	c := testMergeClient(t, srv.URL)
+	var logs strings.Builder
+	c.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	var reEngaged int
+	c.SetMergeReEngageHook(func(string, int) bool { reEngaged++; return true })
+	sink := &recordingMergeAlertSink{}
+	c.SetMergeFailureAlertSink(sink)
+
+	dir := t.TempDir()
+	mergeRequestDirForTest = dir
+	defer func() { mergeRequestDirForTest = "" }()
+
+	reqPath, _ := WriteMergeRequest(dir, MergeRequest{Repo: "o/r", Number: 74, ExpectSHA: "abc", Agent: "scanner"})
+	c.ProcessMergeRequestsOnce(context.Background())
+
+	if got := puts.Load(); got != 1 {
+		t.Fatalf("PUT /merge calls = %d, want 1", got)
+	}
+	if _, err := os.Stat(reqPath + ".exhausted"); err != nil {
+		t.Fatalf("merge-queue-required refusal should quarantine on the first attempt: %v", err)
+	}
+	resp := readMergeResult(t, reqPath)
+	if resp.OK || resp.Attempts != 1 || !strings.Contains(resp.Error, mergeQueueRequiredReason) {
+		t.Fatalf("result = %+v, want a failed attempt 1 carrying %q", resp, mergeQueueRequiredReason)
+	}
+
+	if len(sink.adds) != 1 || !strings.Contains(sink.adds[0].message, "merge queue") {
+		t.Fatalf("merge-queue-required quarantine must raise one operator alert, got %+v", sink.adds)
+	}
+
+	again, _ := WriteMergeRequest(dir, MergeRequest{Repo: "o/r", Number: 74, ExpectSHA: "abc", Agent: "scanner"})
+	c.ProcessMergeRequestsOnce(context.Background())
+	if got := puts.Load(); got != 1 {
+		t.Fatalf("re-request for the same head must not PUT again, got %d calls", got)
+	}
+	if _, err := os.Stat(again + ".exhausted"); err != nil {
+		t.Fatalf("re-request for the same head should be refused: %v", err)
+	}
+
+	out := logs.String()
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "level=WARN") && (strings.Contains(line, "merge queue") || strings.Contains(line, "giving up")) {
+			t.Fatalf("merge-queue-required refusal must not log at WARN:\n%s", out)
+		}
+	}
+	if n := strings.Count(out, mergeQueueRequiredReason+"\""); n != 1 {
+		t.Fatalf("classified message logged %d times, want once:\n%s", n, out)
+	}
+	if reEngaged != 0 {
+		t.Fatalf("merge-queue-required is not fixable by code; re-engage hook called %d times", reEngaged)
+	}
+}
+
+func TestIsMergeQueueRequiredMergeBlocker(t *testing.T) {
+	if !isMergeQueueRequiredMergeBlocker("merging PR o/r#74 (squash): PUT https://api.github.com/repos/o/r/pulls/74/merge: 405 Repository rule violations found\n\nChanges must be made through the merge queue") {
+		t.Error("merge-queue-required 405 not recognised")
+	}
+	for _, msg := range []string{"Changes must be made through a pull request", "405 Pull Request is not mergeable"} {
+		if isMergeQueueRequiredMergeBlocker(msg) {
+			t.Errorf("%q misclassified as merge-queue-required", msg)
+		}
+	}
+}
+
+// alreadyQueuedMergeServer fails PUT /merge with the 405 message *msg holds
+// (GitHub's "Pull Request is in the merge queue." by default) and merges
+// once *msg is empty.
+func alreadyQueuedMergeServer(t *testing.T, msg *atomic.Value, puts *atomic.Int32) *httptest.Server {
+	t.Helper()
+	green := greenFixture()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if green.serveCI(w, r) {
+			return
+		}
+		if r.Method == "PUT" && strings.HasSuffix(r.URL.Path, "/merge") {
+			puts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if m, _ := msg.Load().(string); m != "" {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				b, _ := json.Marshal(map[string]string{"message": m})
+				_, _ = w.Write(b)
+				return
+			}
+			_, _ = io.WriteString(w, `{"sha":"deadbeef","merged":true,"message":"Pull Request successfully merged"}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+}
+
+// A 405 "Pull Request is in the merge queue." means GitHub's merge queue
+// already holds the PR and will merge it: the request is satisfied on the
+// first refusal. No attempt is counted, nothing is set aside as .exhausted,
+// no operator alert or fix-loop re-engagement fires, nothing is logged at
+// WARN, and a later request for the same PR is processed normally.
+func TestMergeRequestWatcher_AlreadyInMergeQueueIsSatisfied(t *testing.T) {
+	var msg atomic.Value
+	msg.Store("Pull Request is in the merge queue.")
+	var puts atomic.Int32
+	srv := alreadyQueuedMergeServer(t, &msg, &puts)
+	defer srv.Close()
+	c := testMergeClient(t, srv.URL)
+	var logs strings.Builder
+	c.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	var reEngaged int
+	c.SetMergeReEngageHook(func(string, int) bool { reEngaged++; return true })
+	sink := &recordingMergeAlertSink{}
+	c.SetMergeFailureAlertSink(sink)
+
+	dir := t.TempDir()
+	mergeRequestDirForTest = dir
+	defer func() { mergeRequestDirForTest = "" }()
+
+	reqPath, _ := WriteMergeRequest(dir, MergeRequest{Repo: "o/r", Number: 1585, ExpectSHA: "abc", Agent: "scanner"})
+	c.ProcessMergeRequestsOnce(context.Background())
+	c.ProcessMergeRequestsOnce(context.Background())
+
+	if got := puts.Load(); got != 1 {
+		t.Fatalf("PUT /merge calls = %d, want 1 (no retry of a queued PR)", got)
+	}
+	if _, err := os.Stat(reqPath); !os.IsNotExist(err) {
+		t.Fatalf("request file should be consumed once the PR is known to be queued: %v", err)
+	}
+	if _, err := os.Stat(reqPath + ".exhausted"); !os.IsNotExist(err) {
+		t.Fatalf("a queued PR must not be set aside as .exhausted: %v", err)
+	}
+	resp := readMergeResult(t, reqPath)
+	if !resp.OK || !resp.Queued || resp.Attempts != 0 || resp.SHA != "" || resp.Error != "" || resp.Note != mergeRequestAlreadyQueuedNote {
+		t.Fatalf("result = %+v, want ok queued with no attempt, no sha and the queued note", resp)
+	}
+	if _, tracked := c.mergeRequestState("o/r", 1585, "abc"); tracked {
+		t.Fatal("a queued PR must leave no per-PR state that could block a later request")
+	}
+	if len(sink.adds) != 0 {
+		t.Fatalf("a queued PR must raise no operator alert, got %+v", sink.adds)
+	}
+	if reEngaged != 0 {
+		t.Fatalf("a queued PR needs no fix; re-engage hook called %d times", reEngaged)
+	}
+	out := logs.String()
+	if strings.Contains(out, "giving up") || strings.Contains(out, "will retry") {
+		t.Fatalf("a queued PR must not log a failed merge:\n%s", out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "level=WARN") && (strings.Contains(line, "merge queue") || strings.Contains(line, "merge failed")) {
+			t.Fatalf("a queued PR must not log at WARN:\n%s", out)
+		}
+	}
+	if n := strings.Count(out, "already in the merge queue"); n != 1 {
+		t.Fatalf("queued outcome logged %d times, want once:\n%s", n, out)
+	}
+
+	// The PR left the queue unmerged; a new request for the same head merges
+	// as usual.
+	msg.Store("")
+	again, _ := WriteMergeRequest(dir, MergeRequest{Repo: "o/r", Number: 1585, ExpectSHA: "abc", Agent: "scanner"})
+	c.ProcessMergeRequestsOnce(context.Background())
+	if got := puts.Load(); got != 2 {
+		t.Fatalf("later request should PUT /merge once more, got %d calls in all", got)
+	}
+	if resp := readMergeResult(t, again); !resp.OK || resp.Queued || resp.SHA != "deadbeef" || resp.Attempts != 1 {
+		t.Fatalf("later request result = %+v, want an ordinary merge on attempt 1", resp)
+	}
+}
+
+// A request that already failed once and then finds the PR queued keeps its
+// earlier attempt in the record but spends none on the queued refusal, and
+// is not set aside.
+func TestMergeRequestWatcher_AlreadyInMergeQueueAfterFailureCountsNoAttempt(t *testing.T) {
+	var msg atomic.Value
+	msg.Store("Pull Request is not mergeable")
+	var puts atomic.Int32
+	srv := alreadyQueuedMergeServer(t, &msg, &puts)
+	defer srv.Close()
+	c := testMergeClient(t, srv.URL)
+
+	dir := t.TempDir()
+	mergeRequestDirForTest = dir
+	defer func() { mergeRequestDirForTest = "" }()
+
+	reqPath, _ := WriteMergeRequest(dir, MergeRequest{Repo: "o/r", Number: 1581, ExpectSHA: "abc", Agent: "scanner"})
+	c.ProcessMergeRequestsOnce(context.Background())
+	if resp := readMergeResult(t, reqPath); resp.OK || resp.Attempts != 1 {
+		t.Fatalf("first result = %+v, want a failed attempt 1", resp)
+	}
+
+	msg.Store("Pull Request is in the merge queue.")
+	for i := 0; i < mergeRequestMaxAttempts; i++ {
+		c.ProcessMergeRequestsOnce(context.Background())
+	}
+	if got := puts.Load(); got != 2 {
+		t.Fatalf("PUT /merge calls = %d, want 2", got)
+	}
+	if _, err := os.Stat(reqPath + ".exhausted"); !os.IsNotExist(err) {
+		t.Fatalf("a queued PR must not be set aside as .exhausted: %v", err)
+	}
+	if resp := readMergeResult(t, reqPath); !resp.OK || !resp.Queued || resp.Attempts != 1 {
+		t.Fatalf("result = %+v, want ok queued keeping the one earlier attempt", resp)
+	}
+}
+
+func TestIsAlreadyInMergeQueue(t *testing.T) {
+	queued := "merging PR o/utah#1585 (squash): PUT https://api.github.com/repos/o/utah/pulls/1585/merge: 405 Pull Request is in the merge queue. []"
+	if !isAlreadyInMergeQueue(queued) {
+		t.Errorf("already-queued 405 not recognised: %q", queued)
+	}
+	if isMergeQueueRequiredMergeBlocker(queued) || isConflictMergeBlocker(queued) || isRequiredCheckMergeBlocker(queued) {
+		t.Errorf("already-queued 405 must not match another merge blocker: %q", queued)
+	}
+	for _, msg := range []string{
+		"405 Repository rule violations found\n\nChanges must be made through the merge queue",
+		"405 Pull Request is not mergeable",
+		`405 Required status check "build" is expected.`,
+		"merge conflict between base and head",
+	} {
+		if isAlreadyInMergeQueue(msg) {
+			t.Errorf("%q misclassified as already in the merge queue", msg)
+		}
 	}
 }

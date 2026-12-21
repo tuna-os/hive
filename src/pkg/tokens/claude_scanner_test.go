@@ -220,6 +220,44 @@ func TestScanClaudeSessions_ProjectDirStructure(t *testing.T) {
 	}
 }
 
+// TestScanClaudeSessions_CwdOverridesMismatchedDirName is the regression test
+// for hivecommons/hive#10142: a live hive's ~/.claude/projects directory
+// names didn't match the "-data-agents-<name>" pattern AgentFromTmuxEnv
+// assumes (Claude's own project-dir encoding is not something hive controls),
+// so every session fell back to "unknown" even though the session content
+// itself (the "cwd" field every native entry carries) pointed at a real
+// agent work dir. Attribution must prefer that embedded cwd over the
+// directory-name guess.
+func TestScanClaudeSessions_CwdOverridesMismatchedDirName(t *testing.T) {
+	projectsDir := t.TempDir()
+	// A hash-like directory name that does NOT follow the
+	// "-data-agents-<name>" convention, so AgentFromTmuxEnv returns "".
+	projectHash := filepath.Join(projectsDir, "a1b2c3d4e5f6")
+	os.MkdirAll(projectHash, 0o755)
+
+	content := strings.Join([]string{
+		`{"type":"human","timestamp":"2025-01-01T00:00:00Z","cwd":"/data/agents/scanner","message":{"text":"triage all open bugs"}}`,
+		`{"type":"assistant","timestamp":"2025-01-01T00:01:00Z","cwd":"/data/agents/scanner","message":{"model":"sonnet","usage":{"input_tokens":200,"output_tokens":100}}}`,
+	}, "\n") + "\n"
+
+	os.WriteFile(filepath.Join(projectHash, "session1.jsonl"), []byte(content), 0o600)
+
+	agg, err := ScanClaudeSessionsWithPathDetection(projectsDir)
+	if err != nil {
+		t.Fatalf("ScanClaudeSessionsWithPathDetection error: %v", err)
+	}
+
+	if agg.SessionCount != 1 {
+		t.Fatalf("SessionCount = %d, want 1", agg.SessionCount)
+	}
+	if agg.Sessions[0].Agent != "scanner" {
+		t.Errorf("Agent = %q, want 'scanner' (from the entry's cwd field)", agg.Sessions[0].Agent)
+	}
+	if _, ok := agg.ByAgent["unknown"]; ok {
+		t.Errorf("ByAgent unexpectedly has an 'unknown' bucket: %+v", agg.ByAgent)
+	}
+}
+
 func TestScanClaudeSessions_SubagentFiles(t *testing.T) {
 	projectsDir := t.TempDir()
 	projectHash := filepath.Join(projectsDir, "some-project-hash")
@@ -229,7 +267,7 @@ func TestScanClaudeSessions_SubagentFiles(t *testing.T) {
 	content := `{"type":"assistant","timestamp":"2025-01-01T00:00:00Z","message":{"model":"haiku","usage":{"input_tokens":50,"output_tokens":20}}}` + "\n"
 	os.WriteFile(filepath.Join(subagentDir, "sub1.jsonl"), []byte(content), 0o600)
 
-	agg, err := ScanClaudeSessions(projectsDir, DefaultAgentDetector)
+	agg, err := ScanClaudeSessionsWithPathDetection(projectsDir)
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -244,7 +282,7 @@ func TestScanClaudeSessions_SubagentFiles(t *testing.T) {
 
 func TestScanClaudeSessions_EmptyDir(t *testing.T) {
 	dir := t.TempDir()
-	agg, err := ScanClaudeSessions(dir, DefaultAgentDetector)
+	agg, err := ScanClaudeSessionsWithPathDetection(dir)
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -254,7 +292,7 @@ func TestScanClaudeSessions_EmptyDir(t *testing.T) {
 }
 
 func TestScanClaudeSessions_EmptyPath(t *testing.T) {
-	agg, err := ScanClaudeSessions("", DefaultAgentDetector)
+	agg, err := ScanClaudeSessionsWithPathDetection("")
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -424,7 +462,7 @@ func TestCollectorCopilotLiveCapture(t *testing.T) {
 
 	// A live copilot usage record from the proxy sink (per-response).
 	sink := NewInferenceSink(metricsDir, testLogger())
-	sink.Record("scanner", "gpt-5", 300, 100)
+	sink.RecordCopilot("scanner", "gpt-5", 300, 100)
 
 	// A copilot session file whose shutdown metrics would double-count if the
 	// scanner accrued them.

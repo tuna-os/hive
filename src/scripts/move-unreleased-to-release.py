@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import pathlib
 import re
-from pathlib import Path
+import subprocess
 
 
 RELEASE_MARKER_RE = re.compile(
@@ -13,45 +14,29 @@ RELEASE_MARKER_RE = re.compile(
 )
 
 
-def is_fence(line: str) -> bool:
-    stripped = line.lstrip()
-    return stripped.startswith("```") or stripped.startswith("~~~")
+def move_unreleased(path: pathlib.Path, today: str, version: str) -> None:
+    script_dir = pathlib.Path(__file__).resolve().parent
+    scanner = script_dir / "lib" / "changelog-unreleased.awk"
 
-
-def find_unreleased_heading(lines: list[str], path: Path) -> int:
-    in_fence = False
-    for index, line in enumerate(lines):
-        if is_fence(line):
-            in_fence = not in_fence
-        if not in_fence and re.fullmatch(r"## Unreleased[ \t]*(?:\n)?", line):
-            return index
-    raise SystemExit(
-        f"::error::{path} has no '## Unreleased' heading — refusing to move a release section."
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    proc = subprocess.run(
+        ["awk", "-v", "mode=range", "-f", str(scanner), str(path)],
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE,
     )
+    body_start_line, body_end_line = (int(part) for part in proc.stdout.split())
 
-
-def find_next_h2(lines: list[str], start: int) -> int:
-    in_fence = False
-    for index in range(start, len(lines)):
-        line = lines[index]
-        if is_fence(line):
-            in_fence = not in_fence
-        if not in_fence and line.startswith("## "):
-            return index
-    return len(lines)
-
-
-def move_unreleased(path: Path, today: str, version: str) -> None:
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    start = find_unreleased_heading(lines, path)
-    body_start = start + 1
-    body_end = find_next_h2(lines, body_start)
-    body = "".join(lines[body_start:body_end])
+    marker_line = body_start_line - 1
+    start = sum(len(line) for line in lines[: marker_line - 1])
+    body_start = sum(len(line) for line in lines[: body_start_line - 1])
+    body_end = sum(len(line) for line in lines[:body_end_line])
+    body = text[body_start:body_end]
     body = RELEASE_MARKER_RE.sub("", body)
 
     replacement = f"## Unreleased\n\n## {today} (v{version})\n{body}"
-    text = "".join(lines[:start]) + replacement + "".join(lines[body_end:])
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text[:start] + replacement + text[body_end:], encoding="utf-8")
 
 
 def main() -> None:
@@ -63,8 +48,8 @@ def main() -> None:
     parser.add_argument(
         "changelog",
         nargs="?",
-        default="CHANGELOG.md",
-        type=Path,
+        default=pathlib.Path("CHANGELOG.md"),
+        type=pathlib.Path,
         help="changelog path (default: CHANGELOG.md)",
     )
     args = parser.parse_args()

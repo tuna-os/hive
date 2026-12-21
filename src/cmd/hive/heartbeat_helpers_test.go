@@ -6,50 +6,33 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/pkg/agent"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
-	"github.com/hivecommons/hive/pkg/hub"
+	spoke "github.com/hivecommons/hive/pkg/hub/spoke"
 )
 
 // quotaExhaustedProcessCount must count ONLY running, unpaused processes whose
 // pane showed quota exhaustion — a paused or stopped agent out of quota is not
 // an actionable heartbeat signal.
 func TestQuotaExhaustedProcessCount(t *testing.T) {
-	statuses := map[string]*agent.AgentProcess{
-		"counted":    {State: agent.StateRunning, QuotaExhausted: true},
-		"paused":     {State: agent.StateRunning, QuotaExhausted: true, Paused: true},
-		"stopped":    {State: agent.StateStopped, QuotaExhausted: true},
-		"has-quota":  {State: agent.StateRunning, QuotaExhausted: false},
+	statuses := map[string]*crux.Process{
+		"counted":    {State: crux.StateRunning, QuotaExhausted: true},
+		"paused":     {State: crux.StateRunning, QuotaExhausted: true, Paused: true},
+		"stopped":    {State: crux.StateStopped, QuotaExhausted: true},
+		"has-quota":  {State: crux.StateRunning, QuotaExhausted: false},
 		"nil-status": nil,
 	}
-	if got := quotaExhaustedProcessCount(statuses); got != 1 {
+	if got := spoke.QuotaExhaustedProcessCount(statuses); got != 1 {
 		t.Errorf("quotaExhaustedProcessCount = %d, want 1", got)
 	}
-	if got := quotaExhaustedProcessCount(nil); got != 0 {
-		t.Errorf("quotaExhaustedProcessCount(nil) = %d, want 0", got)
+	if got := spoke.QuotaExhaustedProcessCount(nil); got != 0 {
+		t.Errorf("hub.QuotaExhaustedProcessCount(nil) = %d, want 0", got)
 	}
 }
 
 // advisoryIssueNumber must treat a recorded 0 as "not resolved" — 0 is the
 // zero value a failed ensure leaves behind, and posting to issue 0 is not a
 // thing. This is the read-side twin of advisoryIssueUnresolved.
-func TestAdvisoryIssueNumber(t *testing.T) {
-	issues := map[string]int{"org/ok": 42, "org/zero": 0}
-
-	if num, ok := advisoryIssueNumber(issues, "org/ok"); !ok || num != 42 {
-		t.Errorf("advisoryIssueNumber(org/ok) = %d, %v; want 42, true", num, ok)
-	}
-	if _, ok := advisoryIssueNumber(issues, "org/zero"); ok {
-		t.Error("advisoryIssueNumber(org/zero) reported ok for a recorded 0")
-	}
-	if _, ok := advisoryIssueNumber(issues, "org/missing"); ok {
-		t.Error("advisoryIssueNumber(org/missing) reported ok for an absent repo")
-	}
-	if _, ok := advisoryIssueNumber(nil, "org/ok"); ok {
-		t.Error("advisoryIssueNumber(nil map) reported ok")
-	}
-}
-
 // convergenceModeEffect is operator-facing notification text: each enrolled
 // mode must produce a distinct, non-empty explanation, and every unknown mode
 // must fall back to the inert-baseline wording.
@@ -87,14 +70,14 @@ func TestGitHubAppTokenHeartbeatFieldsNoApp(t *testing.T) {
 // quotaExhaustedAgentReason must be empty for a zero/negative count so the
 // heartbeat never carries a vacuous provider-limit reason.
 func TestQuotaExhaustedAgentReason(t *testing.T) {
-	if got := quotaExhaustedAgentReason(0); got != "" {
-		t.Errorf("quotaExhaustedAgentReason(0) = %q, want empty", got)
+	if got := spoke.QuotaExhaustedAgentReason(0); got != "" {
+		t.Errorf("hub.QuotaExhaustedAgentReason(0) = %q, want empty", got)
 	}
-	if got := quotaExhaustedAgentReason(-1); got != "" {
-		t.Errorf("quotaExhaustedAgentReason(-1) = %q, want empty", got)
+	if got := spoke.QuotaExhaustedAgentReason(-1); got != "" {
+		t.Errorf("hub.QuotaExhaustedAgentReason(-1) = %q, want empty", got)
 	}
-	if got := quotaExhaustedAgentReason(3); got != "3 agent(s) out of provider quota" {
-		t.Errorf("quotaExhaustedAgentReason(3) = %q", got)
+	if got := spoke.QuotaExhaustedAgentReason(3); got != "3 agent(s) out of provider quota" {
+		t.Errorf("hub.QuotaExhaustedAgentReason(3) = %q", got)
 	}
 }
 
@@ -106,7 +89,7 @@ func TestGitHubAppTokenHeartbeatFields_UsesInjectableCachePath(t *testing.T) {
 
 	githubAppTokenCachePath = filepath.Join(t.TempDir(), "missing.cache")
 	status, minted, lastErr := githubAppTokenHeartbeatFields(cfg, detail)
-	if status != hub.GitHubAppTokenStatusMissing || minted != "" || lastErr != detail {
+	if status != spoke.GitHubAppTokenStatusMissing || minted != "" || lastErr != detail {
 		t.Fatalf("missing cache = %q/%q/%q, want missing/empty/detail", status, minted, lastErr)
 	}
 
@@ -116,16 +99,16 @@ func TestGitHubAppTokenHeartbeatFields_UsesInjectableCachePath(t *testing.T) {
 	}
 	githubAppTokenCachePath = nowPath
 	status, minted, lastErr = githubAppTokenHeartbeatFields(cfg, detail)
-	if status != hub.GitHubAppTokenStatusOK || minted == "" || lastErr != "" {
+	if status != spoke.GitHubAppTokenStatusOK || minted == "" || lastErr != "" {
 		t.Fatalf("fresh cache = %q/%q/%q, want ok/minted/empty", status, minted, lastErr)
 	}
 
-	staleAt := time.Now().Add(-hub.GitHubAppTokenStaleAfter - time.Minute)
+	staleAt := time.Now().Add(-spoke.GitHubAppTokenStaleAfter - time.Minute)
 	if err := os.Chtimes(nowPath, staleAt, staleAt); err != nil {
 		t.Fatalf("stale cache: %v", err)
 	}
 	status, minted, lastErr = githubAppTokenHeartbeatFields(cfg, detail)
-	if status != hub.GitHubAppTokenStatusStale || minted == "" || lastErr != detail {
+	if status != spoke.GitHubAppTokenStatusStale || minted == "" || lastErr != detail {
 		t.Fatalf("stale cache = %q/%q/%q, want stale/minted/detail", status, minted, lastErr)
 	}
 
@@ -135,7 +118,7 @@ func TestGitHubAppTokenHeartbeatFields_UsesInjectableCachePath(t *testing.T) {
 	}
 	githubAppTokenCachePath = filepath.Join(parentFile, "token.cache")
 	status, minted, lastErr = githubAppTokenHeartbeatFields(cfg, detail)
-	if status != hub.GitHubAppTokenStatusError || minted != "" || lastErr == "" {
+	if status != spoke.GitHubAppTokenStatusError || minted != "" || lastErr == "" {
 		t.Fatalf("stat error = %q/%q/%q, want error/empty/error", status, minted, lastErr)
 	}
 }

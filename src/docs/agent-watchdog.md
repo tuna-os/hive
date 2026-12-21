@@ -28,9 +28,16 @@ launched, running, unpaused agent:
    restarts until a human (or the resume API) intervenes. A continuous-ready
    window of `healthy_reset` (default 30m) clears the failure counter.
 4. **Auth probing** — a pane sitting at a login screen sets
-   `Authenticated=False` and raises an alert but deliberately does **not**
-   restart: restarting into a dead credential is the 1042-restart loop the
-   RFC documents. Provider-level credential probes reuse the rotation
+   `Authenticated=False` (reason `PaneShowsLogin`) and raises an alert but
+   deliberately does **not** restart: restarting into a dead credential is
+   the 1042-restart loop the RFC documents. Two guards keep a CLI's own
+   startup handshake from paging anyone: login chrome is ignored inside the
+   boot grace of the agent's most recent CLI (re)launch — a kick restart or
+   memory-drain recycle hours into an agent's life boots exactly like a fresh
+   start — and it must persist for `liveness.login_streak` consecutive polls
+   (default 3; one sighting reports `Ready=Unknown` with reason
+   `login chrome seen 1/3 polls`) before it counts, mirroring the pane
+   poller's own `loginStreak` guard. Provider-level credential probes reuse the rotation
    package's probers (Claude OAuth usage, Codex app-server handshake, Agy
    headless usage, DeepSeek balance) and the owner-aware per-agent credential
    check (per-agent `$HOME` layouts, 0600 session files).
@@ -111,6 +118,19 @@ recovery=chmod g+r /data/home/.claude/.credentials.json
 that is this condition, stated plainly. A report of `login expired (no usable
 refresh grant)` is the other condition and does need an operator login.
 
+### Some Claude agents stay on "Login expired" after a sign-in
+
+If a dashboard sign-in brings most of the fleet back but a few agents keep answering with `Login expired · Please run /login` or `OAuth token revoked`, look at their credential link:
+
+```console
+$ podman exec hive ls -l /data/home/agents/<name>/.claude/.credentials.json
+-rw-------. 1 hive-<name> node 471 Nov  7 06:51 /data/home/agents/<name>/.claude/.credentials.json
+```
+
+A regular file here, instead of a symlink to `/data/home/.claude/.credentials.json`, is the cause. A Claude Code token refresh replaced the link with a private copy, so no sign-in can reach that agent. The agent card says **credential bridge broken (private stale file)**.
+
+Hive repairs this on its own: at the agent's next launch, on the next credential-watchdog tick, and right after the next dashboard sign-in. It moves the private file aside as `.credentials.json.stale-<UTC time>`, keeps whichever token is newer and usable in the shared file, restores the symlink, and writes a `claude_credential_rebridged` Audit Log entry. See [When a Claude token refresh breaks the credential link](agent-configuration.md#when-a-claude-token-refresh-breaks-the-credential-link) for the rule. You do not need to move files by hand. If the card still shows the broken bridge after a watchdog cycle, the hive log has a `claude credential bridge: repair failed` warning that names the file and the error.
+
 ## Configuration
 
 Everything lives under `governor.watchdog` and is optional; an absent block
@@ -125,6 +145,7 @@ governor:
     liveness:
       stuck_overlay_after: 10m
       shell_prompt_after: 5m
+      login_streak: 3        # consecutive polls of login chrome before auth-required
     restart:
       backoff: [1m, 2m, 4m, 8m, 16m]
       crash_loop_after: 5
@@ -157,6 +178,39 @@ beside the escalation breaker, so nobody has to hand-edit `hive.yaml`. The
 backoff ladder is shown there read-only: it is a derived progression, and an
 arbitrary ladder invites a one-second cap.
 
+### Watchdog activity strip
+
+"Read the Audit Log, then switch" is only a data-driven decision if the data is
+on the page, so the Health tab shows a **Watchdog activity** strip directly
+under the mode banner ([#7254](https://github.com/hivecommons/hive/issues/7254)):
+
+- **The number** — every `watchdog-*` audit action in the trailing 30 days,
+  broken down by action. In `observe` the headline reads "N actions the
+  watchdog WOULD have taken in 30 d"; in `heal`, "N actions taken". A hive
+  that has sat in `observe` with nothing to act on shows **0**, which is an
+  answer rather than an absence.
+- **The sparkline** — a per-day histogram of those actions with real axes,
+  coloured by the worst thing in the window: observed-only is muted, a taken
+  restart is amber, a crash-loop pause or give-up (taken *or* observed) is red.
+- **Per-agent liveness** — the reconciler's current verdict for every agent it
+  has probed (`ready`, `stuck-overlay`, `shell-prompt`, `no-output`,
+  `no-session`, `auth-required`, or `crash-loop` once the watchdog has paused
+  it), how long the agent has been in that state, and the `Authenticated` /
+  `Producing` axes. Agents the watchdog has never swept are omitted rather than
+  listed as healthy.
+- **The promotion hint**, beside the mode select. In `observe`: **Safe to
+  promote to Heal** when the window holds no crash-loop pause or give-up
+  verdict, with the number of would-be restarts the verdict rests on; otherwise
+  the count of severe verdicts to investigate first. In `heal`: when the
+  watchdog last acted, so a healing hive that has been quiet for weeks is
+  visibly quiet rather than silently trusted.
+
+The strip is served by `GET /api/watchdog/activity?days=30` (read-write role,
+the same tier as the Audit Log it is derived from). The endpoint reads the
+on-disk audit log — current file plus rotated backups, so the window survives
+pod restarts and the 500-entry in-memory ring — and buckets by UTC calendar
+day. `days` is clamped to the log's 90-day retention.
+
 ### Fleet-wide kill switch
 
 Set `HIVE_WATCHDOG_PAUSE=true` on the deployment to downgrade every hive that
@@ -188,6 +242,12 @@ In `observe` mode the same decisions are recorded with an `-observed` suffix
 paused" for "paused". Sweeps and probes write nothing — only actions and
 transitions — because the in-memory ring is small and per-sweep noise would
 evict the entries that matter. Entries carry the reasoning, never pane content.
+An agent that stays dead in `observe` reaches the same verdict on every sweep,
+so an unchanged would-restart or would-pause verdict is logged and audited at
+most once per hour per (action, class), even when the agent flips between
+dead classes. It is reported again straight away after the agent is ready
+again and then dies. The Watchdog activity counts therefore
+measure reported verdicts, not sweeps.
 
 The `watchdog` user is deliberately not one of the audit log's pseudo-users:
 its actions must be auditable, but they must not count as *human* engagement in
@@ -212,7 +272,20 @@ the activity signal the hub reports.
   queue producing nothing is behaving correctly, and reporting it would light
   the condition on every healthy quiet hive — the same rule the hub applies to
   agent inactivity. Advisory-tier agents, which cannot drain a queue by design,
-  are never marked down for a backlog they may not touch.
+  are never marked down for a backlog they may not touch. Nor are agents the
+  governor is deliberately not kicking — cadence paused in the current mode
+  (the same predicate as the dashboard card's "off by cadence"), or a reviewer
+  lane with nothing to adjudicate: they are reported
+  `Producing=True / IdleNotScheduled` with the reason, and a not-producing
+  alert raised before the suppression began is cleared on the next reconcile.
+- The window is never shorter than the agent's own cadence (#13817). A lane
+  the governor kicks once a day cannot be expected to show evidence every 6h;
+  for an agent with a periodic cadence the threshold is
+  `max(no_production_for, period + period/4)` — 30h for a daily lane — and the
+  condition reports `Producing=True / WithinCadence` with the cadence named
+  once the configured window has passed. Silence past the widened threshold
+  with queued work still degrades to `Producing=False`. Continuous, paused and
+  on-demand cadences have no period and keep the configured window.
 - The shared-`$HOME` 0600 permission clobber (RFC failure mode 3) was fixed
   at the source by the `umask 007` launch change (#4668) and is not
   re-implemented here.
