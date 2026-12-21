@@ -446,11 +446,11 @@ func TestLeadWithDecisionQuestion(t *testing.T) {
 func TestAppendConfidenceLine_RedundantReplacesScore(t *testing.T) {
 	report := validVerdictJSON(t, "o/r", 5, "correctness", "reject")
 	set := review.PerspectiveSet{}
-	plain := appendConfidenceLine("body", report, set)
+	plain := appendConfidenceLine("body", report, set, "")
 	if !strings.Contains(plain, "Confidence: 0/5") {
 		t.Fatalf("baseline should keep the score: %q", plain)
 	}
-	got := appendConfidenceLine("body\n<!-- hive-redundant-of: #334 -->", report, set)
+	got := appendConfidenceLine("body\n<!-- hive-redundant-of: #334 -->", report, set, "")
 	if !strings.Contains(got, "no-op merge: duplicate of #334") || strings.Contains(got, "Confidence:") {
 		t.Fatalf("redundant headline = %q", got)
 	}
@@ -637,6 +637,19 @@ func TestReviewRequestWatcher_MalformedVerdictRefusesWholeRequest(t *testing.T) 
 	c.ProcessReviewRequestsOnce(context.Background())
 	if posts != 1 {
 		t.Fatalf("valid verdict must post exactly once, posted %d", posts)
+	}
+}
+
+// A verdict rejected for a malformed beads_filed element must be told the
+// element shape, not only that the array exists: the example's empty array left
+// the reviewer guessing and it resubmitted the same bad bead six times
+// (hivecommons/hive#20823).
+func TestMalformedVerdictRefusalShowsListItemShapes(t *testing.T) {
+	got := malformedVerdictRefusal(fmt.Errorf("beads_filed[0].type: is required; beads_filed[0].title: is required"))
+	for _, want := range []string{review.VerdictSchemaExample, review.VerdictBeadFiledItemExample, review.VerdictPROpenedItemExample, "task, bug, advisory, feature"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("refusal %q must contain %q", got, want)
+		}
 	}
 }
 

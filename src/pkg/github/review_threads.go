@@ -3,7 +3,9 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -97,16 +99,36 @@ type rawReviewThread struct {
 	Path       string `json:"path"`
 	Line       *int   `json:"line"`
 	Comments   struct {
-		Nodes []rawReviewComment `json:"nodes"`
+		// TotalCount is how many comments the thread holds; more than
+		// len(Nodes) means the query's first page did not read them all.
+		// Zero when a query did not ask for it.
+		TotalCount int                `json:"totalCount"`
+		Nodes      []rawReviewComment `json:"nodes"`
 	} `json:"comments"`
 }
 
 type rawReviewComment struct {
 	Author struct {
 		Login string `json:"login"`
+		// Typename is the GraphQL actor type (Bot, User, …): GraphQL names
+		// an App's bot without the REST "[bot]" suffix, so the hive's own
+		// threads are recognised by type plus login (isOwnThreadAuthor).
+		Typename string `json:"__typename"`
 	} `json:"author"`
 	Body       string `json:"body"`
 	DatabaseID int64  `json:"databaseId"`
+	// CreatedAt is when the comment was written; zero when a query did not
+	// ask for it.
+	CreatedAt time.Time `json:"createdAt"`
+	// PublishedAt is when the comment became visible. A reply drafted
+	// inside a pending review is created before it is published. Zero when
+	// a query did not ask for it or GitHub reports none.
+	PublishedAt time.Time `json:"publishedAt"`
+	// OriginalCommit is the commit the comment was made on. Its OID is
+	// empty when a query did not ask for it or GitHub no longer names it.
+	OriginalCommit struct {
+		OID string `json:"oid"`
+	} `json:"originalCommit"`
 }
 
 // SetReviewBots installs classification.review_bots. Nil-receiver safe and
@@ -150,7 +172,8 @@ func (c *Client) getFixHumanPRs() bool {
 
 // isHiveLogin reports whether login is one of this hive's own accounts: the
 // App bot, or project.ai_author when configured. It is the "hive-authored"
-// test for PRs and the "our reply" test for the per-thread attempt counter.
+// test for PRs; the per-thread attempt counter uses isHiveReviewLogin, which
+// also counts the reviewer App's replies.
 func (c *Client) isHiveLogin(login string) bool {
 	login = strings.TrimSpace(login)
 	if login == "" {
@@ -248,25 +271,71 @@ func hasBotThread(threads []rawReviewThread, bots config.ReviewBotsConfig) bool 
 
 // reviewThreadsQuery is the per-PR GraphQL query. comments(first: 50) — not
 // the sketch's 10 — so a thread the hive has already replied in a few times
-// still shows every hive reply to the attempt counter.
+// still shows every hive reply to the attempt counter. The PR's author and
+// head commit, each comment's times and commit and the thread's comment
+// count are for the hive's own threads (review_own_threads.go): whose reply
+// a reply is, whether the hive approved a later head after it, and whether
+// every reply was read.
 const reviewThreadsQuery = `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      headRefName
+      headRefName headRefOid
+      author { __typename login }
       reviewThreads(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
           id isResolved isOutdated path line
-          comments(first: 50) { nodes { author { login } body databaseId } }
+          comments(first: 50) { totalCount nodes { author { __typename login } body databaseId createdAt publishedAt originalCommit { oid } } }
         }
       }
     }
   }
 }`
 
+// reviewThreadsRead is one read of a PR's review threads with the PR facts
+// the same query returns.
+type reviewThreadsRead struct {
+	HeadRef string
+	// HeadSHA is the PR's head commit when the threads were read.
+	HeadSHA string
+	// AuthorLogin and AuthorType are the PR author's login and GraphQL actor
+	// type (User, Bot, …), spelled the way a thread comment's author is.
+	AuthorLogin string
+	AuthorType  string
+	Threads     []rawReviewThread
+}
+
+// errReviewThreadsPRGone marks a PR the thread query can no longer see: it was
+// closed, merged and deleted, or its repository dropped out of what the
+// installation can read, between the enumeration that produced the actionable
+// list and this pass. Nothing is left to reconcile, so this is an expected
+// condition, not a fetch failure (hivecommons/hive#21087).
+var errReviewThreadsPRGone = errors.New("pull request no longer visible")
+
+// reviewThreadsPRGone reports whether err says the PR itself is gone rather
+// than the fetch failing. GraphQL answers a PR it cannot resolve with a
+// NOT_FOUND error (or a null pullRequest, which fetchReviewThreads wraps in
+// errReviewThreadsPRGone). A stale enumeration is the common cause; logging it
+// at WARN once per PR per pass made a single closed PR (or a repository the
+// installation lost) file as a repeated unclassified error.
+func reviewThreadsPRGone(err error) bool {
+	return errors.Is(err, errReviewThreadsPRGone) || isGraphQLNotFound(err)
+}
+
 // fetchReviewThreads returns every review thread on owner/repo#number plus
 // the PR's head ref, following reviewThreads pagination.
 func (c *Client) fetchReviewThreads(ctx context.Context, owner, repo string, number int) (headRef string, threads []rawReviewThread, err error) {
+	read, err := c.readReviewThreads(ctx, owner, repo, number)
+	if err != nil {
+		return "", nil, err
+	}
+	return read.HeadRef, read.Threads, nil
+}
+
+// readReviewThreads is fetchReviewThreads with the PR's author and head
+// commit.
+func (c *Client) readReviewThreads(ctx context.Context, owner, repo string, number int) (reviewThreadsRead, error) {
+	var read reviewThreadsRead
 	var after *string
 	for {
 		vars := map[string]any{"owner": owner, "repo": repo, "number": number}
@@ -276,7 +345,12 @@ func (c *Client) fetchReviewThreads(ctx context.Context, owner, repo string, num
 		var data struct {
 			Repository struct {
 				PullRequest *struct {
-					HeadRefName   string `json:"headRefName"`
+					HeadRefName string `json:"headRefName"`
+					HeadRefOid  string `json:"headRefOid"`
+					Author      struct {
+						Login    string `json:"login"`
+						Typename string `json:"__typename"`
+					} `json:"author"`
 					ReviewThreads struct {
 						PageInfo struct {
 							HasNextPage bool   `json:"hasNextPage"`
@@ -288,16 +362,17 @@ func (c *Client) fetchReviewThreads(ctx context.Context, owner, repo string, num
 			} `json:"repository"`
 		}
 		if err := c.graphQL(ctx, reviewThreadsQuery, vars, &data); err != nil {
-			return "", nil, err
+			return reviewThreadsRead{}, err
 		}
 		pr := data.Repository.PullRequest
 		if pr == nil {
-			return "", nil, fmt.Errorf("%s/%s#%d: pull request not found", owner, repo, number)
+			return reviewThreadsRead{}, fmt.Errorf("%s/%s#%d: %w", owner, repo, number, errReviewThreadsPRGone)
 		}
-		headRef = pr.HeadRefName
-		threads = append(threads, pr.ReviewThreads.Nodes...)
+		read.HeadRef, read.HeadSHA = pr.HeadRefName, pr.HeadRefOid
+		read.AuthorLogin, read.AuthorType = pr.Author.Login, pr.Author.Typename
+		read.Threads = append(read.Threads, pr.ReviewThreads.Nodes...)
 		if !pr.ReviewThreads.PageInfo.HasNextPage || pr.ReviewThreads.PageInfo.EndCursor == "" {
-			return headRef, threads, nil
+			return read, nil
 		}
 		cursor := pr.ReviewThreads.PageInfo.EndCursor
 		after = &cursor
@@ -359,7 +434,10 @@ func adoptedByHiveLabel(labels []string) bool {
 // this skips the GraphQL round trip entirely when review_bots is off. A PR
 // whose thread fetch fails is logged and omitted (omission means "no attempt
 // this pass", the safe direction); it is not an error for the report as a
-// whole.
+// whole. A PR that is simply gone (closed/deleted since enumeration, or its
+// repo no longer visible) is skipped without a WARN, and a 401 stops the pass
+// after the first WARN because every later PR would fail identically
+// (hivecommons/hive#21087).
 func (c *Client) CollectReviewThreads(ctx context.Context, prs []PullRequest, now time.Time) ReviewThreadsReport {
 	report := ReviewThreadsReport{GeneratedAt: now.UTC().Format(time.RFC3339), PRs: []ReviewThreadPR{}}
 	if c == nil {
@@ -376,6 +454,11 @@ func (c *Client) CollectReviewThreads(ctx context.Context, prs []PullRequest, no
 		if pr.Draft || (!mediated && !fixHumanPRs) {
 			continue
 		}
+		if _, carried := c.CarriedIn(pr.Repo, pr.Number, pr.HeadSHA); carried {
+			// Carried by an open stack PR (hivecommons/hive#22615): fixes
+			// land on the stack, so the constituent's threads wait for it.
+			continue
+		}
 		if isHeld(pr.Labels) || c.isExempt(pr.Labels) || hasBlockedLabel(pr.Labels) {
 			// hold / do-not-merge / exempt: defense in depth, fetchPRs already
 			// dropped these. "blocked" is enumerate-actionable.sh's extra PR
@@ -386,18 +469,37 @@ func (c *Client) CollectReviewThreads(ctx context.Context, prs []PullRequest, no
 		owner, repoName := c.splitRepo(pr.Repo)
 		headRef, raw, err := c.fetchReviewThreads(ctx, owner, repoName, pr.Number)
 		if err != nil {
+			if reviewThreadsPRGone(err) {
+				// A PR that left the open list between enumeration and this
+				// pass (closed/deleted, or its repo no longer visible to the
+				// installation) has nothing to reconcile. Keep it out of the
+				// fleet feed instead of filing a closed PR as a defect.
+				if c.logger != nil {
+					c.logger.Debug("review-thread monitor: PR no longer visible, skipped",
+						"repo", pr.Repo, "number", pr.Number, "error", err)
+				}
+				continue
+			}
 			c.warn("review-thread monitor: thread fetch failed, PR skipped this pass",
 				"repo", pr.Repo, "number", pr.Number, "error", err)
 			if isRateLimitErr(err) {
 				c.refreshRateLimitCache(ctx)
 				break // the rest of the pass would only burn budget
 			}
+			if githubStatusError(err, http.StatusUnauthorized) {
+				// GitHub rejected the credential, so every remaining PR would
+				// get the same 401 and log the same WARN. One pass over a
+				// revoked token used to stamp one observation per open PR
+				// (hivecommons/hive#21087); the single WARN above still lands
+				// under github_credentials_rejected.
+				break
+			}
 			continue
 		}
 		if !hasBotThread(raw, bots) {
 			continue
 		}
-		threads, excluded := filterReviewThreadsWithPriorityCount(raw, bots, c.isHiveLogin)
+		threads, excluded := filterReviewThreadsWithPriorityCount(raw, bots, c.isHiveReviewLogin)
 		if threads == nil {
 			threads = []ReviewThread{}
 		}
@@ -513,7 +615,7 @@ func (c *Client) fetchReviewThreadNode(ctx context.Context, threadID string) (*r
 	if len(n.Comments.Nodes) > 0 {
 		out.FirstAuthor = n.Comments.Nodes[0].Author.Login
 		for _, cmt := range n.Comments.Nodes[1:] {
-			if c.isHiveLogin(cmt.Author.Login) {
+			if c.isHiveReviewLogin(cmt.Author.Login) {
 				out.HiveReplies++
 			}
 		}
@@ -547,9 +649,16 @@ func (c *Client) resolveReviewThread(ctx context.Context, threadID string) error
 }
 
 // replyToReviewThread runs the addPullRequestReviewThreadReply mutation.
-func (c *Client) replyToReviewThread(ctx context.Context, threadID, body string) error {
+// asReviewer posts it as the reviewer App when one is usable (#20562): only
+// the review relay's thread replies ask for that. Without a reviewer identity,
+// and for every other caller, the author App posts as before.
+func (c *Client) replyToReviewThread(ctx context.Context, threadID, body string, asReviewer bool) error {
 	const q = `mutation($id: ID!, $body: String!) {
   addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) { comment { id } }
 }`
-	return c.graphQL(ctx, q, map[string]any{"id": threadID, "body": body}, nil)
+	vars := map[string]any{"id": threadID, "body": body}
+	if cl, _, ok := c.postingReviewer(); ok && asReviewer {
+		return graphQLWith(ctx, cl, q, vars, nil)
+	}
+	return c.graphQL(ctx, q, vars, nil)
 }

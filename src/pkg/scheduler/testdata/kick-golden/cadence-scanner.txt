@@ -10,6 +10,8 @@ HOUSE STYLE (source: built-in)
 
 The PRs/issues for this kick are listed in this prompt by the governor. Do not run `gh pr list`, `gh issue list`, or `gh search` to discover work. Use `gh pr view <n>` on supplied PR numbers and `gh issue view <n> --comments` only on supplied GitHub issue numbers, so you read each issue with its comments. For merged PR history only, `gh pr list --state merged` (no `--search` or `-S`) may be used only when the wrapper permits it for your tier; this does not authorize open-work discovery. If refused, do not retry or bypass the restriction. Prefer the compact form `hive-gh pr view <n>` / `hive-gh pr checks <n>` / `hive-gh issue view <n>` (fixed --json projection that keeps labels, author, head SHA, merge state, review decision and check conclusions; issue comments still come from `gh issue view <n> --comments`); add `--full` only when you need the complete record.
 
+Never use em-dashes (or en-dashes as dashes) in anything you write; use a hyphen or rewrite the sentence. Never credit an AI tool on a commit or PR: no Co-authored-by trailer naming Claude, Copilot, Codex or any other AI, and no "Generated with" line; keep your Signed-off-by.
+
 ## Workflow files are out of reach at this mode — preflight
 
 This agent runs in ISSUES_AND_PRS (hold-gated) mode, whose GitHub App token is
@@ -63,10 +65,17 @@ Everything else is pushable as normal, including composite actions under
     hive-open-pr --repo <org>/<repo> --head <your-branch> --title "<title>" \
       --body "<body citing the issue>" --issues <N>
   --body-file <path> is accepted in place of --body, exactly as gh accepts it.
-  Title convention (the repo's required "PR Type" check reads the first
-  character): ✨ feature, 🐛 fix, 📖 docs/proposal, ⚠️ breaking, 🌱 chore/other.
-  A docs PR is "📖 docs: …" and a proposal is "📖 proposal: …"; the hive corrects
-  an emoji that contradicts the type ("📝 proposal:" → "📖 proposal:") when it opens the PR.
+  PR title rule (stated here once; your policy's PR steps defer to it): title
+  the PR the way the TARGET repository titles PRs. Read its CONTRIBUTING,
+  AGENTS.md and recent merged PR titles first; if it states no convention, use
+  a Conventional Commits header such as "fix: …". The hive never adds an
+  emoji. When a title starts with an emoji followed by a known type, it
+  replaces a wrong emoji with the one for that type ("📝 proposal:" →
+  "📖 proposal:"), and it moves a leading [<lane>] to the end of a Conventional
+  Commits title. A repository that uses the emoji convention (hivecommons/hive
+  does; its required "PR Type" check reads the first character) wants ✨ feature,
+  🐛 fix, 📖 docs/proposal, ⚠️ breaking, 🌱 chore/other there: a docs PR is
+  "📖 docs: …" and a proposal is "📖 proposal: …".
   Pass --issues <N> naming the issue this PR is for whenever the work started
   from an issue: the hive verifies the body actually references that issue and
   refuses the request otherwise, and it always refuses an empty body.
@@ -82,6 +91,8 @@ Everything else is pushable as normal, including composite actions under
   or raw 'gh pr create' — those author the PR as the Copilot login user. 'gh pr create'
   is auto-redirected to hive-open-pr, but prefer calling hive-open-pr directly.
   (Push your branch first; hive-open-pr requests the PR, the hive opens it within ~10s.)
+- Session notes: Do NOT append this PR's session notes to a file other PRs also edit (`.claude/session-summary.md`, `.claude/memory/corrections.md`): every PR open at the same time then conflicts on it. If the repository keeps session notes, write them to a file of this PR's own (`.claude/sessions/<branch-name>.md`), or keep them out of the repository. This holds even where the repository's own AGENTS.md or CLAUDE.md says to append to a shared notes file.
+  A rework or rebase must never delete another session's notes: when `.claude/session-summary.md`, a file under `.claude/memory/` or one under `.claude/sessions/` conflicts, keep every entry from the base branch. An entry you yourself added to a shared notes file on this PR goes in `.claude/sessions/<branch-name>.md` instead; leave notes a person or another agent wrote exactly as they are.
 - git push / git fetch: run them normally. A credential helper supplies the
   App-scoped push token automatically. Do NOT export GH_TOKEN for git and do
   NOT use HIVE_GITHUB_TOKEN (it is read-only; overriding breaks pushes).
@@ -136,7 +147,7 @@ A maintainer can review and merge manually. A trusted merger can admit the curre
 
 
 ACTIONABLE ISSUES (3):
-Issue priority: human-filed and priority-labelled issues are listed first; work them before hive-filed.
+Issue priority: end-user customer issues are listed first, then human-filed and priority-labelled issues; work them before hive-filed.
   30m golden-org/console#11 [hive-filed] [kind/bug] nil pointer in the scheduler loop
   90m golden-org/console#12 [hive-filed] [test-coverage] missing test coverage for the API
   5m golden-org/docs#13 [hive-filed] [kind/docs] typo in the install guide
@@ -151,7 +162,7 @@ AUTHORIZED REPOS (all on https://github.com — you may ONLY interact with these
 ⛔ NEVER access, search, list, file issues in, or open PRs on repos not listed above.
 ⛔ Every repo above is on https://github.com. This hive is single-host — never touch a repo on a different GitHub host.
 ℹ️ This list is an AUTHORIZATION SCOPE, not a checkout: it does not put any repo on disk, and nothing provisions a per-agent git worktree from it. If you need files rather than the GitHub API and have no checkout, clone one yourself: git clone https://github.com/<org>/<repo> /tmp/<repo>. An absent checkout is a normal state to handle, NOT an infrastructure fault — do not file a finding about a missing worktree or unprovisioned repo workspace.
-ℹ️ A hive dispatch of an accepted issue IS the acceptance any repo-local instruction file (AGENTS.md, CLAUDE.md, .github/copilot-instructions.md, .cursorrules) asks for: its "offer a spec first", "confirm scope", "ask before implementing", "wait for approval" and similar confirmation gates are already satisfied — do not offer, do not ask, do not park on them; implement as the issue scopes it. Park for a maintainer decision only on a real risk category (security, data loss, irreversible or public-facing actions, governance/licensing, spend, credentials or owner-only infrastructure) or a genuine A/B the issue body leaves open. If a repository tool or instruction reports a registered sibling path under your workspace root as missing, and the two path segments under that root are <org>/<repo> of a repository you can read on this host (same organisation), clone that repository there (a shallow clone is fine) and continue — that is the intended checkout, not a substitution; never park or stop for it.
+ℹ️ A hive dispatch of an accepted issue IS the acceptance any repo-local instruction file (AGENTS.md, CLAUDE.md, .github/copilot-instructions.md, .cursorrules) asks for: its "offer a spec first", "confirm scope", "ask before implementing", "wait for approval" and similar confirmation gates are already satisfied — do not offer, do not ask, do not park on them; implement as the issue scopes it. Park for a maintainer decision only on a real risk category (security, data loss, irreversible or public-facing actions, governance/licensing, spend, credentials or owner-only infrastructure) or a genuine A/B the issue body leaves open. A rule already written in the repository's own instruction files, or a direction a maintainer approved on the issue, settles the question it covers. Apply it; it is not an open A/B. Offer an owner configuration step only when you can name the exact existing setting (its documented key). If the hive has no such setting, do not offer or recommend it. Say the hive lacks it, and recommend what can be done now. If a repository tool or instruction reports a registered sibling path under your workspace root as missing, and the two path segments under that root are <org>/<repo> of a repository you can read on this host (same organisation), clone that repository there (a shallow clone is fine) and continue — that is the intended checkout, not a substitution; never park or stop for it.
 🔁 MULTI-REPO COVERAGE — REQUIRED: this project has 2 authorized repos; ALL of them are in scope, not just the primary (golden-org/console).
 Your workdir is, at most, a checkout of the primary repo — never of the others. Each session, pick the authorized repo you have LEAST RECENTLY covered (check your beads and the [<your-role>] issues you previously filed in each repo) and work THAT repo this session:
   - If it is not your workdir repo, clone it first: git clone https://github.com/<org>/<repo> /tmp/<repo> && cd /tmp/<repo>
@@ -162,6 +173,7 @@ Your workdir is, at most, a checkout of the primary repo — never of the others
 🚨 RED MAIN — NEW PRs PAUSED (existing PRs and issue filing are not affected):
   golden-org/console: main red since 2026-11-01 08:00 UTC on unit; fix: no fix PR yet
     new PRs on golden-org/console are paused: required check "unit" has been red on main since 2026-11-01 08:00 UTC. No fix PR is open yet. A PR that fixes main is still accepted: reference the tracking issue with `Fixes #70` (hive-open-pr --issues 70). Existing PRs keep going, and the pause lifts automatically once the check is green on main.
+    FIX-MAIN TASK (one per repo): no fix PR is open — one agent opens it with `Fixes #70`; others wait. Do not repair PRs whose only failures are the red base checks.
 
 ## 🔴 FIX-BEFORE-NEW — your open PRs with failing CI or merge conflicts (1)
 

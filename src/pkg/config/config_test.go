@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,50 @@ func writeTempConfig(t *testing.T, content string) string {
 		t.Fatalf("writing temp config: %v", err)
 	}
 	return path
+}
+
+func TestLoadAutoCompactWindowTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		value     int
+		wantError bool
+	}{
+		{"unset", 0, false},
+		{"negative", -1, true},
+		{"below minimum", 99999, true},
+		{"minimum", 100000, false},
+		{"above minimum", 200000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := minimalValidYAML("my-org", "ghp_tok") + fmt.Sprintf("    auto_compact_window_tokens: %d\n", tc.value)
+			cfg, err := Load(writeTempConfig(t, content))
+			if tc.wantError {
+				if err == nil || !strings.Contains(err.Error(), "auto_compact_window_tokens") {
+					t.Fatalf("Load() error = %v, want auto_compact_window_tokens validation error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if got := cfg.Agents["worker"].AutoCompactWindowTokens; got != tc.value {
+				t.Errorf("auto_compact_window_tokens = %d, want %d", got, tc.value)
+			}
+		})
+	}
+}
+
+func TestValidateAgentOverlayAutoCompactWindowTokens(t *testing.T) {
+	cfg := validatableConfig(nil)
+	for _, tc := range []struct {
+		value     int
+		wantError bool
+	}{{0, false}, {-1, true}, {99999, true}, {100000, false}} {
+		err := cfg.validateAgentOverlay("worker", AgentConfig{Backend: "claude", AutoCompactWindowTokens: tc.value})
+		if (err != nil) != tc.wantError {
+			t.Errorf("auto_compact_window_tokens %d: error = %v, want error %v", tc.value, err, tc.wantError)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -875,6 +920,7 @@ func TestApplyConfigEnv_AllFields(t *testing.T) {
 	envDir := t.TempDir()
 	envPath := filepath.Join(envDir, "config.env")
 	envContent := `PROJECT_ORG=overridden-org
+PROJECT_NAME=Overridden Project
 PROJECT_REPOS=repo-x repo-y
 PROJECT_AI_AUTHOR=custom-bot
 PROJECT_PRIMARY_REPO=overridden-org/repo-x
@@ -890,6 +936,9 @@ AGENTS_ENABLED=worker
 	}
 	if cfg.Project.Org != "overridden-org" {
 		t.Errorf("org = %q", cfg.Project.Org)
+	}
+	if cfg.Project.Name != "Overridden Project" {
+		t.Errorf("name = %q", cfg.Project.Name)
 	}
 	if len(cfg.Project.Repos) != 2 {
 		t.Errorf("repos = %v", cfg.Project.Repos)
@@ -1379,6 +1428,45 @@ auto_merge:
 	assertRequiredCheckSet(t, func() (map[string]bool, bool) {
 		return cfg.AutoMerge.RequiredCheckSetForRepo("kubestellar/homebrew-tap")
 	}, map[string]bool{"brew-ci gate": true, "unit tests + drift check": true}, true)
+}
+
+func TestAutoMergeConfigRequiredChecksOverrideFor(t *testing.T) {
+	cfg := AutoMergeConfig{
+		RequiredChecks: []string{"global-gate"},
+		Repos: map[string]AutoMergeRepoConfig{
+			"console":            {RequiredChecks: []string{"build-gate"}},
+			"kubestellar/docs":   {RequiredChecks: []string{}},
+			"fallback-to-global": {},
+		},
+	}
+	cases := []struct {
+		name   string
+		repo   string
+		want   []string
+		wantOK bool
+	}{
+		{"override by bare key", "kubestellar/console", []string{"build-gate"}, true},
+		{"explicit empty override", "kubestellar/docs", []string{}, true},
+		{"entry without required_checks", "fallback-to-global", nil, false},
+		{"unlisted repo", "kubestellar/homebrew-tap", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := cfg.RequiredChecksOverrideFor(tc.repo)
+			if ok != tc.wantOK {
+				t.Fatalf("RequiredChecksOverrideFor(%q) ok = %v, want %v", tc.repo, ok, tc.wantOK)
+			}
+			if (got == nil) != (tc.want == nil) || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("RequiredChecksOverrideFor(%q) = %#v, want %#v", tc.repo, got, tc.want)
+			}
+		})
+	}
+
+	got, _ := cfg.RequiredChecksOverrideFor("console")
+	got[0] = "mutated"
+	if cfg.Repos["console"].RequiredChecks[0] != "build-gate" {
+		t.Fatalf("RequiredChecksOverrideFor returned the config's own slice; mutating it changed the config")
+	}
 }
 
 func assertRequiredCheckSet(t *testing.T, fn func() (map[string]bool, bool), wantSet map[string]bool, wantKnow bool) {

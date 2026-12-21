@@ -31,6 +31,15 @@ type TimedSayer interface {
 	SayTimed(ctx context.Context, nativeID, text string) (SayResult, error)
 }
 
+// QueuedSayer is a Quorum whose say can return at the line's first audio
+// instead of waiting for it to be spoken (say with confirm:false, quorum
+// 0.6.0+), so a caller streaming a reply sentence by sentence is never held
+// by the speech it already queued. The real Client implements it; a Quorum
+// without it falls back to the spoken-to-the-end Say.
+type QueuedSayer interface {
+	SayQueued(ctx context.Context, nativeID, text string) (SayResult, error)
+}
+
 // Prewarmer is a Quorum that can get fixed lines ready to be spoken at once
 // (say.prewarm, quorum 0.5.0+). The real Client implements it.
 type Prewarmer interface {
@@ -61,6 +70,42 @@ func (m *Manager) say(ctx context.Context, nativeID, text string) (SayResult, er
 	return SayResult{}, m.opts.Quorum.Say(ctx, nativeID, SpeechText(text))
 }
 
+// sayQueued speaks one sentence of a streaming reply: it returns at the
+// line's first audio so the caller can go on generating the next sentence,
+// and falls back to the spoken-to-the-end say on a Quorum without the
+// queued call.
+func (m *Manager) sayQueued(ctx context.Context, nativeID, text string) (SayResult, error) {
+	if qs, ok := m.opts.Quorum.(QueuedSayer); ok {
+		return qs.SayQueued(ctx, nativeID, text)
+	}
+	return m.say(ctx, nativeID, text)
+}
+
+// SayQueued speaks one line of a streaming reply in a live meeting and
+// returns at its first audio: the same gates as Say (live meeting, consent
+// posted, companion speech rules and the AI disclosure), with the wait for
+// the line to be spoken lifted. Quorum keeps lines in order and drains
+// them on leave; only the answer to this call comes early.
+func (m *Manager) SayQueued(ctx context.Context, id, text string) (SayResult, error) {
+	mt, err := m.opts.Store.Get(id)
+	if err != nil {
+		return SayResult{}, err
+	}
+	if mt.State != StateLive {
+		return SayResult{}, ErrNotLive
+	}
+	if mt.ConsentPostedAt == nil {
+		return SayResult{}, ErrConsentPending
+	}
+	if !companionSpeech(mt) {
+		return SayResult{}, errCompanionTextOnly
+	}
+	if err := m.discloseSpeech(ctx, mt); err != nil {
+		return SayResult{}, err
+	}
+	return m.sayQueued(ctx, mt.NativeID, text)
+}
+
 // Say speaks text in a live meeting and returns how it went out. The caller
 // applies the voice policy.
 func (m *Manager) Say(ctx context.Context, id, text string) (SayResult, error) {
@@ -73,6 +118,18 @@ func (m *Manager) Say(ctx context.Context, id, text string) (SayResult, error) {
 	}
 	if mt.ConsentPostedAt == nil {
 		return SayResult{}, ErrConsentPending
+	}
+	return m.speak(ctx, mt, text)
+}
+
+// speak says a reply in mt: a companion meeting without the speech opt-in
+// never reaches Quorum's say, and one with it says the AI disclosure first.
+func (m *Manager) speak(ctx context.Context, mt Meeting, text string) (SayResult, error) {
+	if !companionSpeech(mt) {
+		return SayResult{}, errCompanionTextOnly
+	}
+	if err := m.discloseSpeech(ctx, mt); err != nil {
+		return SayResult{}, err
 	}
 	return m.say(ctx, mt.NativeID, text)
 }
@@ -114,7 +171,7 @@ func (m *Manager) goodbye(ctx context.Context, mt Meeting, ev Event, heardAt tim
 	spoken := ev.Type == EventSegment && mt.VoiceEnabled
 	if spoken {
 		start := time.Now()
-		_, err := m.say(cctx, mt.NativeID, LeavingText)
+		_, err := m.speak(cctx, mt, LeavingText)
 		if err == nil {
 			m.RecordReply(mt.ID, LeavingText, ReplyKindVoice, ReplyTriggerLeave, heardAt, time.Since(start), nil)
 			return
@@ -126,7 +183,7 @@ func (m *Manager) goodbye(ctx context.Context, mt Meeting, ev Event, heardAt tim
 	if err != nil && !spoken && mt.VoiceEnabled {
 		m.log.Info("[meetings] leaving confirmation not posted; speaking it", "meeting", mt.ID, "error", err)
 		start = time.Now()
-		if _, sayErr := m.say(cctx, mt.NativeID, LeavingText); sayErr == nil {
+		if _, sayErr := m.speak(cctx, mt, LeavingText); sayErr == nil {
 			m.RecordReply(mt.ID, LeavingText, ReplyKindVoice, ReplyTriggerLeave, heardAt, time.Since(start), nil)
 			return
 		}
@@ -167,7 +224,14 @@ func (m *Manager) prewarmSpeech(mt Meeting) {
 	if len(lines) == 0 {
 		return
 	}
-	spoken := make([]string, 0, len(lines))
+	// The consent notice goes first: it is the first thing said in a
+	// meeting and, when chat cannot carry it, nothing else is said until
+	// it is out (live Teams test: 10.7 s of synthesis, uncached, on top of
+	// the chat wait).
+	spoken := make([]string, 0, len(lines)+1)
+	if t := SpeechText(m.opts.ConsentText); t != "" {
+		spoken = append(spoken, t)
+	}
 	for _, l := range lines {
 		if t := SpeechText(l); t != "" {
 			spoken = append(spoken, t)

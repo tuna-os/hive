@@ -14,7 +14,7 @@ import (
 )
 
 // "Rebase, then merge as maintainer" (hivecommons/hive: #14822 sat 14h at
-// 085 behind v5 and "Merge now as maintainer" on it would have been a
+// 085 behind v5 and "Merge PR…" on it would have been a
 // GitHub 405). When the operator's merge-now lands on a PR GitHub reports
 // behind or dirty, the dashboard records the approval, arms a follow-through
 // in pkg/rebasemerge and answers 202 rebase-queued. The hive's merge-
@@ -46,7 +46,7 @@ var rebaseAttemptsStore = func() *rebasemerge.Attempts { return rebasemerge.Shar
 var rebaseMergeNow = time.Now
 
 // rebaseMergeFollowThroughLabel / Consequence are the option text the
-// decision menu shows instead of "Merge now as maintainer" when the
+// decision menu shows instead of "Merge PR…" when the
 // PR needs a rebase first.
 const rebaseMergeFollowThroughLabel = "Rebase, then merge as maintainer"
 
@@ -81,10 +81,13 @@ func (s *Server) armRebaseThenMerge(ctx context.Context, w http.ResponseWriter, 
 			Result: rebaseMergeFailedResult(f)})
 		return
 	}
+	// No SentinelLabel: merge-now is not the sentinel confirmation, so its
+	// approval never takes the alert off (handlePullRequestMergeDecision
+	// already refused a PR wearing it; a person's Confirm safe or Approve
+	// clears it).
 	event, err := gh.RecordOperatorPullRequestApprovalWith(ctx, repoFull, number, user, ghpkg.PullRequestApprovalOptions{
 		HumanChangeRequests: repoItemDecisionChangeRequests(),
 		LiftNeedsHuman:      true,
-		SentinelLabel:       s.sentinelLabel(),
 	})
 	if err != nil {
 		jsonError(w, "recording your approval: "+err.Error(), http.StatusBadGateway)
@@ -281,6 +284,19 @@ func (s *Server) driveRebaseMerge(ctx context.Context, store *rebasemerge.Store,
 	switch action {
 	case rebasemerge.ActionMerge:
 		head := nonEmptyString(f.RebasedHead, f.ApprovedHead)
+		// The sentinel may flag the rebased head after the operator armed
+		// the merge: a label on the PR now stops it, as it stops merge-now.
+		on, err := s.pullRequestSentinelLabels(ctx, f.Repo, f.Number)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("rebase-then-merge: cannot read the sentinel label; waiting", "repo", f.Repo, "number", f.Number, "error", err)
+			}
+			return
+		}
+		if len(on) > 0 {
+			f.FailNow(now, "merge-refused: "+sentinelMergeRefusal(f.Number, on[0]), nil)
+			break
+		}
 		res, err := gh.MergePRVia(ctx, f.Repo, f.Number, "", head, ghpkg.PRAuditPathDashboard)
 		switch {
 		case err != nil:

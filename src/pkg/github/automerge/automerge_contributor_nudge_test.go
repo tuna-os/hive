@@ -2,6 +2,7 @@ package automerge
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -21,10 +22,27 @@ type fakeNudgeSink struct {
 	// mirrors outcome.Online) returned by Presence.
 	presence *ContributorPresence
 	abandons []ContributorAbandon
+	revoked  []ContributorAbandon
+	// heads / branchUpdates record the ContributorHeadSink calls
+	// (hivecommons/hive#20604).
+	heads         []ContributorHead
+	branchUpdates []string
+}
+
+func (f *fakeNudgeSink) ContributorHead(_ context.Context, h ContributorHead) {
+	f.heads = append(f.heads, h)
+}
+
+func (f *fakeNudgeSink) HiveBranchUpdated(_ context.Context, repo string, number int, fromHead string, _ time.Time) {
+	f.branchUpdates = append(f.branchUpdates, fmt.Sprintf("%s#%d@%s", repo, number, fromHead))
 }
 
 func (f *fakeNudgeSink) Abandoned(_ context.Context, a ContributorAbandon) {
 	f.abandons = append(f.abandons, a)
+}
+
+func (f *fakeNudgeSink) AbandonRevoked(_ context.Context, a ContributorAbandon) {
+	f.revoked = append(f.revoked, a)
 }
 
 func (f *fakeNudgeSink) Presence(_ context.Context, _ string) ContributorPresence {
@@ -61,18 +79,22 @@ func nudgePR(number int, head string, labels ...string) *gh.PullRequest {
 	pr.User = &gh.User{Login: gh.Ptr("mallory")}
 	// mallory's PR was opened by her own hive: the relay trailer makes it
 	// author/clanker, the only kind the nudge and adoption apply to.
-	pr.Body = gh.Ptr("Fixes the widget.\n\n— hive: backend=pi model=gpt-6\n")
+	pr.Body = gh.Ptr("Fixes the widget.\n\n-- hive: backend=pi model=gpt-6\n")
 	pr.Title = gh.Ptr("fix: widget")
 	pr.HTMLURL = gh.Ptr("https://github.com/acme/widget/pull/7")
 	pr.CreatedAt = &gh.Timestamp{Time: time.Date(2026, 10, 15, 9, 0, 0, 0, time.UTC)}
 	// A contributor's hive posted it (author/clanker): the 072 interrupt
 	// machinery applies even when the sink has no presence to consult.
-	pr.Body = gh.Ptr("Fixes the widget.\n\n— hive: mallory-hive\n")
+	pr.Body = gh.Ptr("Fixes the widget.\n\n-- hive: mallory-hive\n")
 	return pr
 }
 
 func newNudgeEngine(t *testing.T, apiURL string, clock *contributorLaneClock, sink ContributorNudgeSink, policy StageLabelPolicy) *Engine {
 	t.Helper()
+	// Same 404-cache reset as NewClientForTest: the shared "token" and a
+	// recycled test-server port would otherwise let an earlier test's 404
+	// mask this server (hivecommons/hive#23712).
+	hgithub.ResetREST404NegativeCacheForTest()
 	client := hgithub.NewClient("token", "acme", []string{"widget"}, nil, apiURL)
 	client.SetAppBotLogin(testHiveAppBotLogin)
 	store := stagelabels.NewStore(filepath.Join(t.TempDir(), "stage.json"), clock.now)
@@ -296,7 +318,7 @@ func TestContributorNudgeTerminalDisabledAndNilSink(t *testing.T) {
 	if _, err := e.ApplyStageLabels(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(nudgeComments(api)) != 0 || len(api.commentEdits) != 1 || !strings.Contains(api.commentEdits[0], "reason=status-failure head=aaa n=2") {
+	if len(nudgeComments(api)) != 0 || len(api.commentEdits) != 1 || !strings.Contains(api.commentEdits[0], "reason=check-failing head=aaa n=2") {
 		t.Fatalf("renudge interval: comments=%v edits=%v", api.comments, api.commentEdits)
 	}
 	// A hive-authored PR (self lane → 070-fixing) is never nudged.
@@ -500,6 +522,19 @@ func TestContributorNudgeCommentRelayFailed(t *testing.T) {
 	}
 }
 
+// hivecommons/hive#24966: a PR the author's relay is push-held from is queued
+// for other relays, so the comment must not promise the author's queue.
+func TestContributorNudgeCommentPRPushHeld(t *testing.T) {
+	n := ContributorNudge{Author: "alice", HeadSHA: "abc", Nudge: 1}
+	body := ContributorNudgeComment(n, ContributorNudgeOutcome{Mode: "queued", Online: true, QueueDepth: 1, PRPushHeld: true})
+	if !strings.Contains(body, "offered to other contributors' relays") {
+		t.Fatalf("PR-held comment = %q", body)
+	}
+	if strings.Contains(body, "Queued in your relay fix queue") {
+		t.Fatalf("PR-held comment must not promise the author's queue: %q", body)
+	}
+}
+
 // The closing-link reasons (hivecommons/hive#15025) name the number and the
 // fix, and only the contradiction — a body-only problem — says a body edit
 // releases the PR.
@@ -553,5 +588,28 @@ func TestTrustedHuman071NoteNeutralisesCopiedMentions(t *testing.T) {
 	}
 	if !strings.Contains(got, "`carol`") || !strings.Contains(got, "lint bob") {
 		t.Fatalf("copied logins not kept readably: %s", got)
+	}
+}
+
+// TestNudgeDiagnosisHumanAsksTellContributorToPush pins
+// hivecommons/hive#23069: the contributor nudge goes only to contributor PRs,
+// which the hive never pushes to, so a maintainer's changes request or
+// decision answer must tell the author to push, never that the hive will.
+func TestNudgeDiagnosisHumanAsksTellContributorToPush(t *testing.T) {
+	for _, reason := range []string{autoMergeReasonHumanChangesRequested, stageReasonDecisionAnswered} {
+		t.Run(reason, func(t *testing.T) {
+			checks, asks, human := nudgeDiagnosis(reason, stageDetail{})
+			if len(checks) != 0 || !human || len(asks) != 1 {
+				t.Fatalf("nudgeDiagnosis(%q) = checks %v asks %v human %v, want one human ask", reason, checks, asks, human)
+			}
+			if strings.Contains(asks[0], "the hive is pushing") || !strings.Contains(asks[0], "push") {
+				t.Fatalf("ask %q must tell the contributor to push, not promise a hive push", asks[0])
+			}
+			n := ContributorNudge{Author: "alice", HeadSHA: "abc1234", Nudge: 1, Reason: reason, ReviewAsks: asks}
+			body := ContributorNudgeComment(n, ContributorNudgeOutcome{})
+			if !strings.Contains(body, asks[0]) || strings.Contains(body, "the hive is pushing") {
+				t.Fatalf("nudge comment = %q, want the ask and no hive-push promise", body)
+			}
+		})
 	}
 }

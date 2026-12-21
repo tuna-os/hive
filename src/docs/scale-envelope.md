@@ -33,8 +33,9 @@ ones to:
    reads to the agent as "this is the complete list".
 2. **Truncation must preserve the prioritization signal, not cut an arbitrary slice.**
    This holds today and is easy to assume backwards:
-   - Issues are sorted by actionable rank tier, then **oldest first** within each tier before any cap is applied
-     (`RankActionableIssues`, `src/pkg/github/client.go:5630-5640`, descending `AgeMinutes` within each tier).
+   - Issues are sorted by actionable rank tier, then (inside tier 0) by `governor.labels.priority_order`, then
+     **oldest first**, before any cap is applied
+     (`RankActionableIssues`, `src/pkg/github/client.go:6865-6886`, descending `AgeMinutes` as the final key).
    - PRs are sorted by **review class then oldest-first within class**
      (`SortPullRequestsForReview`, `src/pkg/github/review_priority.go:334`;
      fixes → refactors/docs → tests).
@@ -103,7 +104,7 @@ in `src/pkg/scheduler/kick_layout.go` and asserted by
 | 9 | `REPO-SCOPED CADENCE TARGET` | per cadence target |
 | 10 | `AUTHORIZED REPOS` | when repos are paused/scoped |
 | 11–14 | hold-gated PR coordination, red-PR and review-thread fix-before-new, PR follow-up handoff | every kick (data-bearing) |
-| 15–17 | guide flow line, in-flight note, question answer contract | every kick |
+| 15–17 | guide flow line, in-flight note, maintainer notes, customer context, `MERGE POLICY` (the kick's repos' effective `auto_merge` policy and who last changed it), question answer contract | every kick (notes, customer context and `MERGE POLICY` only when they have data; `MERGE POLICY` only while the dashboard installs its history lookup) |
 | 18 | in-progress claim rule | whenever the kick lists issues |
 | 19 | closing instruction (`Begin now:`) | never; always last |
 

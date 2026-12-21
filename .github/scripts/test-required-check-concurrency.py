@@ -245,7 +245,7 @@ def evaluate(template, ctx):
 # --- workflow inspection -----------------------------------------------------
 
 def load(path):
-    data = yaml.safe_load(path.read_text())
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
     # PyYAML's YAML 1.1 loader reads the key `on` as True.
     events = data.get("on", data.get(True)) or {}
     if isinstance(events, str):
@@ -350,6 +350,47 @@ def audit(path):
     return [n for n, _ in jobs], problems
 
 
+# GitHub blocks `pull_request_target` workflows by default on public
+# repositories from 2026-12-02: a run of one is never created, so a required
+# context it provides would stay "expected" for ever. The hive posts `verify
+# PR contents` as a commit status since #19040 retired pr-verifier.yml, so no
+# workflow may provide a required context from that event.
+
+
+def pull_request_target_providers(data, events):
+    """Required contexts a workflow provides while triggered by pull_request_target."""
+    if "pull_request_target" not in events:
+        return []
+    return [name for name, _ in required_jobs(data)]
+
+
+class PullRequestTargetMigration(unittest.TestCase):
+    def test_detector_flags_a_required_context_on_pull_request_target(self):
+        data = {"jobs": {"verify": {"name": "verify PR contents"}, "other": {"name": "lint-x"}}}
+        self.assertEqual(
+            pull_request_target_providers(data, {"pull_request_target": None}),
+            ["verify PR contents"])
+        self.assertEqual(pull_request_target_providers(data, {"pull_request": None}), [])
+        self.assertEqual(
+            pull_request_target_providers({"jobs": {"o": {"name": "lint-x"}}},
+                                          {"pull_request_target": None}), [])
+
+    def test_no_required_context_comes_from_pull_request_target(self):
+        offenders, scanned = {}, 0
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            data, events = load(path)
+            scanned += 1
+            found = pull_request_target_providers(data, events)
+            if found:
+                offenders[path.name] = found
+        # Positive control: the scan really walked the workflow tree (the
+        # detector itself is pinned by the test above), so an empty result is
+        # not a vacuous pass.
+        self.assertGreater(scanned, 50)
+        self.assertFalse((WORKFLOWS / "pr-verifier.yml").exists())
+        self.assertEqual(offenders, {})
+
+
 class RequiredCheckConcurrency(unittest.TestCase):
     def test_same_head_rechecks_never_share_a_group(self):
         audited = {}
@@ -362,7 +403,6 @@ class RequiredCheckConcurrency(unittest.TestCase):
         # Positive control: the label-triggered required checks this guard
         # exists for must actually have been found and evaluated.
         for file, context in (
-            ("pr-verifier.yml", "verify PR contents"),
             ("dco-squash-attribution.yml", "Sign-off survives the squash"),
             ("changelog-fragment-guard.yml", "changelog-fragment-guard"),
         ):
@@ -399,13 +439,14 @@ class RequiredCheckConcurrency(unittest.TestCase):
     def test_head_moving_events_still_share_the_per_sha_group(self):
         # The run_id suffix is for re-checks only: the push-triggered run keeps
         # the plain per-PR, per-SHA group.
-        data, _ = load(WORKFLOWS / "pr-verifier.yml")
-        ctx = context_for("PR Verifier", "pull_request_target", "synchronize", 1)
+        data, _ = load(WORKFLOWS / "dco-squash-attribution.yml")
+        name = data["name"]
+        ctx = context_for(name, "pull_request", "synchronize", 1)
         self.assertEqual(evaluate(data["concurrency"]["group"], ctx),
-                         f"PR Verifier-{PR_NUMBER}-{HEAD_SHA}")
-        ctx = context_for("PR Verifier", "pull_request_target", "labeled", 7)
+                         f"{name}-{PR_NUMBER}-{HEAD_SHA}")
+        ctx = context_for(name, "pull_request", "labeled", 7)
         self.assertEqual(evaluate(data["concurrency"]["group"], ctx),
-                         f"PR Verifier-{PR_NUMBER}-{HEAD_SHA}-labeled-7")
+                         f"{name}-{PR_NUMBER}-{HEAD_SHA}-labeled-7")
         self.assertIs(data["concurrency"]["cancel-in-progress"], False)
 
     def test_evaluator_rejects_what_it_cannot_model(self):

@@ -36,18 +36,15 @@
       const opts = [''].concat(REPO_WRITEBACK_MODES).map(m => `<option value="${esc(m)}" ${m === mode ? 'selected' : ''}>${esc(m || 'default')}</option>`).join('');
       return chip + `<select class="repo-writeback-select" data-change-action="setRepoWritebackMode" data-arg0="${esc(repo)}" data-arg-types="s,v,t" data-stop="1" aria-label="${esc('Write-back mode for ' + repo)}" title="${esc(tip)}">${opts}</select>`;
     }
+    (window._hiveRoleListeners = window._hiveRoleListeners || []).push(() => {
+      if (window._lastStatus) renderRepos(window._lastStatus.repos || []);
+    });
     async function setRepoWritebackMode(repo, mode, sel) {
       if (sel && sel.dataset.busy === '1') return;
       const st = repoWritebackState(repo, window._lastStatus || {});
-      const perRepo = {};
-      if (st && st.status && st.status.repos) {
-        for (const k of Object.keys(st.status.repos)) { const m = st.status.repos[k] && st.status.repos[k].mode; if (m) perRepo[k] = m; }
-      }
-      for (const k of Object.keys(perRepo)) { if (k.toLowerCase() === String(repo).toLowerCase()) delete perRepo[k]; }
-      if (mode) perRepo[repo] = mode;
       if (sel) sel.dataset.busy = '1';
       try {
-        const resp = await fetch('/api/config/governor/features', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ writebackPerRepo: perRepo }) });
+        const resp = await fetch('/api/config/governor/features', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ writebackRepo: { repo, mode } }) });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
         showToast('Write-back for ' + repo + ': ' + (mode || 'default'), 'success');
@@ -212,6 +209,64 @@
       } catch (e) {
         showToast('Merge strategy change failed: ' + (e && e.message ? e.message : 'network error'), 'error');
         if (btn) { btn.dataset.busy = ''; btn.textContent = label; }
+      }
+    }
+
+    // Per-repo open-PRs mode (repo_policies[].open_prs): the sibling of the
+    // auto-merge switch, at every level. Shared by the repo card and the
+    // Settings → Repos row.
+    const REPO_OPEN_PRS_MODES = [
+      { value: 'on', label: 'On', tip: 'Agents may open pull requests in this repo' },
+      { value: 'workflow_only', label: 'Workflow only', tip: 'Only workflow hand-off pull requests; cadence work (coverage, test hardening) files issues instead' },
+      { value: 'off', label: 'Off', tip: 'Agents open no pull requests here; they analyse, comment and file issues' },
+    ];
+    const REPO_OPEN_PRS_RANK = { off: 0, workflow_only: 1, on: 2 };
+
+    // repoOpenPRsSelectHtml renders the select. Narrowing needs the repo
+    // pause tier (canNarrow); widening needs the owner role, mirroring the
+    // server's asymmetric gate. hiveOff says project.open_prs is false, so
+    // every repo is off whatever its own mode.
+    function repoOpenPRsSelectHtml(repo, setting, hiveOff, canNarrow, extraClass) {
+      const current = REPO_OPEN_PRS_RANK[setting] !== undefined ? setting : 'on';
+      const isOwner = dashboardRoleAtLeast(window._hiveRole || 'read', 'owner');
+      const editable = canNarrow || isOwner;
+      const tip = hiveOff
+        ? 'project.open_prs is false: agents open no pull requests in any repo, whatever this repo\'s own mode'
+        : (editable ? 'Open PRs: whether agents may open pull requests in this repo' : 'Requires repo write or owner role to change');
+      const opts = REPO_OPEN_PRS_MODES.map(m => {
+        const widens = REPO_OPEN_PRS_RANK[m.value] > REPO_OPEN_PRS_RANK[current];
+        const disabled = widens ? !isOwner : !canNarrow && m.value !== current && !isOwner;
+        return `<option value="${m.value}" title="${esc(m.tip)}" ${m.value === current ? 'selected' : ''} ${disabled ? 'disabled' : ''}>${esc(m.label)}</option>`;
+      }).join('');
+      return `<label class="repo-open-prs ${extraClass || ''}" title="${esc(tip)}"><span class="config-toggle-label">open PRs${hiveOff ? ' (hive off)' : ''}</span><select class="repo-open-prs-select" aria-label="${esc('open PRs for ' + repo)}" data-prev="${esc(current)}" ${editable ? '' : 'disabled'} data-change-action="setRepoOpenPRs" data-arg0="${esc(repo)}" data-arg-types="s,v,t">${opts}</select></label>`;
+    }
+
+    async function setRepoOpenPRs(repo, mode, el) {
+      const prev = (el && el.dataset.prev) || 'on';
+      if (!mode || mode === prev) return;
+      if (el) el.disabled = true;
+      try {
+        const resp = await fetch('/api/repos/open-prs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repo: repo, mode: mode })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+        if (el) { el.dataset.prev = data.mode || mode; el.disabled = false; }
+        if (typeof _configState !== 'undefined' && _configState && _configState.data) {
+          if (!_configState.data.repoOpenPRs) _configState.data.repoOpenPRs = {};
+          _configState.data.repoOpenPRs[data.repo || repo] = { value: data.mode || mode, effective: data.effective || mode };
+        }
+        const label = (REPO_OPEN_PRS_MODES.find(m => m.value === (data.mode || mode)) || {}).label || mode;
+        showToast('Open PRs for ' + repo + ': ' + label + (data.persisted === false ? ' (not saved to disk)' : ''), data.persisted === false ? 'warning' : 'success');
+        // Same #11020 floor as the auto-merge switch, so the refetch cannot
+        // repaint the old mode.
+        noteStatusMutation(data.minStatusSeq);
+        fetch('/api/status').then(r => r.json()).then(render).catch(() => {});
+      } catch (e) {
+        showToast('Open PRs change failed: ' + (e && e.message ? e.message : 'network error'), 'error');
+        if (el) { el.value = prev; el.disabled = false; }
       }
     }
 
@@ -616,7 +671,8 @@
           hold: 'Open PRs carrying a hold label; agents will not act until the hold is removed',
           draft: 'Draft PRs; visible but outside the automated merge lane',
           filtered: 'Open PRs skipped by repository or governor policy',
-          other: 'Open PRs that did not land in an actionable, held, draft or filtered bucket'
+          carried: 'Open PRs carried by an open stack PR, or native-stack layers waiting on a lower red layer; the stack PR takes their fixes and merge',
+          other: 'Open PRs that did not land in an actionable, held, draft, filtered or carried bucket'
         }
       };
       return ((tips[kind] || {})[key]) || '';
@@ -641,6 +697,7 @@
             ['hold', 'hold'],
             ['draft', 'draft'],
             ['filtered', 'filtered'],
+            ['carried', 'carried'],
             ['other', 'other']
           ];
       const parts = categories
@@ -698,7 +755,7 @@
       const parts = [];
       // Same wording as the Go heldReason (bands.go): a hold label is named
       // only when the item wears one, and the ACMM sentence only for a
-      // generic hold whose sources are unknown or name the level gate.
+      // generic hold whose sources name the level gate.
       parts.push(held.length
         ? 'On hold — label ' + held.map(l => '`' + l + '`').join(', ') + ': agents will not act on this until the hold label is removed'
         : 'On hold: agents will not act on this until what holds it is cleared');
@@ -707,7 +764,7 @@
         return parts.join('; ');
       }
       const sources = (item && Array.isArray(item.hold_sources)) ? item.hold_sources : [];
-      if (item && item.hive_attributed && held.length && (!sources.length || sources.includes('level_gate'))) parts.push('opened by a hive agent — a generic `hold` here is usually the ACMM level gate; the dashboard hive-pause hold is only removed by an operator');
+      if (item && item.hive_attributed && held.length && sources.includes('level_gate')) parts.push('opened by a hive agent — a generic `hold` here is usually the ACMM level gate; the dashboard hive-pause hold is only removed by an operator');
       if (needsHuman) parts.push('labelled needs-human: automated fix attempts exhausted');
       return parts.join('; ');
     }
@@ -828,7 +885,7 @@
         const resp = await fetch('/api/repos/' + encodeURIComponent(p.owner) + '/' + encodeURIComponent(p.repo) + '/items/' + number + '/hold', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ held: wantHeld, type: type })
+          body: JSON.stringify({ held: wantHeld, type: type, head: moved && moved.item && moved.item.head_sha || '' })
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
@@ -1152,6 +1209,41 @@
       if (!covering) return '';
       const count = covering.count > 1 ? '×' + covering.count : '';
       return `<a class="repo-issue-plan pill-icon" href="${esc(covering.pr.url || '')}" target="_blank" rel="noopener" data-stop="1" title="${esc(covering.tip)}" aria-label="${esc(covering.tip)}">🔗${count}</a>`;
+    }
+
+    // An issue the contributor queue withholds because several PRs have not
+    // settled it (the Overview card's issue churn row, Check if finished)
+    // carries card_churn_prs: those PRs, merged first, then closed unmerged,
+    // by repo, number and state only. They fold under the pill as links, so
+    // the maintainer checking whether it is finished does not have to hunt
+    // for them.
+    // The title, link and merge time are on the export and MCP rows.
+    // repoFull is the card's repository; forge its web paths; hiddenClass
+    // the pill row's filter class, so the fold hides with its row.
+    function issueChurnPRsHTML(issue, repoFull, forge, hiddenClass) {
+      const prs = Array.isArray(issue && issue.card_churn_prs) ? issue.card_churn_prs.filter(pr => pr && pr.number) : [];
+      if (!prs.length) return '';
+      const f = forge || {};
+      const base = String(f.base || window._githubBaseUrl || 'https://github.com').replace(/\/$/, '');
+      const changePath = f.changePath || '/pull';
+      const home = String(repoFull || '').toLowerCase();
+      const merged = prs.filter(pr => pr.state === 'merged').length;
+      const parts = [];
+      if (merged) parts.push(merged + ' merged');
+      if (prs.length > merged) parts.push((prs.length - merged) + ' closed unmerged');
+      const links = prs.map(pr => {
+        const repo = String(pr.repo || repoFull || '');
+        const ref = (repo && repo.toLowerCase() !== home ? repo : '') + '#' + pr.number;
+        const isMerged = pr.state === 'merged';
+        // A server link is used only when it is an http(s) URL.
+        const url = (pr.url && /^https?:\/\//i.test(String(pr.url))) ? String(pr.url) : (repo ? base + '/' + repo + changePath + '/' + pr.number : '');
+        const tip = ref + (isMerged ? ' merged' : ' closed unmerged');
+        const cls = isMerged ? 'cp-chip' : 'cp-chip soft';
+        return url
+          ? `<a class="${cls}" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(tip)}">${esc(ref)}</a>`
+          : `<span class="${cls}" title="${esc(tip)}">${esc(ref)}</span>`;
+      }).join('');
+      return `<details class="cp-dependents${hiddenClass || ''}"><summary>${esc('PRs on this issue: ' + parts.join(', '))}</summary>${links}</details>`;
     }
 
     // Issues GitHub reports the PR will close (closingIssuesReferences), as

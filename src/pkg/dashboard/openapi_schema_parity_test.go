@@ -64,6 +64,11 @@ func TestOpenAPISchemaFieldsExistOnGoTypes(t *testing.T) {
 			},
 		},
 		{
+			name:   "GET /api/ask/status",
+			path:   "/api/ask/status",
+			goType: reflect.TypeOf(hiveAskStatus{}),
+		},
+		{
 			name:   "GET /api/tokens",
 			path:   "/api/tokens",
 			goType: reflect.TypeOf(tokens.AggregateSummary{}),
@@ -95,6 +100,11 @@ func TestOpenAPISchemaFieldsExistOnGoTypes(t *testing.T) {
 			name:   "GET /api/watchdog/activity",
 			path:   "/api/watchdog/activity",
 			goType: reflect.TypeOf(WatchdogActivity{}),
+		},
+		{
+			name:   "GET /api/governor/budget-pace",
+			path:   "/api/governor/budget-pace",
+			goType: reflect.TypeOf(governor.PaceOffloadStatus{}),
 		},
 		{
 			name:   "GET /api/meetings/persona",

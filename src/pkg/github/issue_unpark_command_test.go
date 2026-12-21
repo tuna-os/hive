@@ -30,6 +30,15 @@ type unparkWireIssue struct {
 	PullRequest *unparkWirePRLink `json:"pull_request,omitempty"`
 	HeadSHA     string            `json:"-"`
 	State       string            `json:"state,omitempty"`
+	// HeadRepo and MaintainerCanModify, when HeadRepo is set, feed the
+	// pulls/{n} head repo and "allow edits by maintainers" (an adopted
+	// fork's pushability).
+	HeadRepo            string `json:"-"`
+	MaintainerCanModify bool   `json:"-"`
+	// Files feeds pulls/{n}/files (an adopted fork's workflow-path check).
+	Files []string `json:"-"`
+	// MergeableState, when set, feeds the pulls/{n} mergeable_state.
+	MergeableState string `json:"-"`
 	// UpdatedAt is the item's updated_at in the list; empty omits it, which
 	// keeps the sweep's per-item read cache out of the test.
 	UpdatedAt string `json:"updated_at,omitempty"`
@@ -68,6 +77,10 @@ type unparkServer struct {
 	// replyAfterPost maps issue number to comments that appear in its
 	// listing once a comment is POSTed on it (e.g. Prow's reply).
 	replyAfterPost map[int][]unparkWireComment
+	// postAuthor, when set, is the account GitHub reports as the author of
+	// every comment POSTed to the server: the response names it, and the
+	// comment shows up in later listings under it, as on GitHub.
+	postAuthor string
 	// permissions maps login to the permission level the API reports.
 	permissions map[string]string
 	// roles maps login to the role_name the permission endpoint reports
@@ -82,6 +95,9 @@ type unparkServer struct {
 	timelineStatus int
 	// removeStatus, when non-zero, fails every label DELETE with that status.
 	removeStatus int
+	// removeFailures fails the next N label DELETEs with a 500 and lets the
+	// rest through, so a retry after one transient failure can be tested.
+	removeFailures int
 	// closedIssues is what GET /issues?state=closed answers; the plain
 	// listing answers the open issues the server was built with.
 	closedIssues []unparkWireIssue
@@ -104,6 +120,8 @@ type unparkWireTimelineEvent struct {
 	Actor     wireUser  `json:"actor"`
 	Label     wireLabel `json:"label"`
 	CreatedAt string    `json:"created_at"`
+	// CommitID is the commit a head_ref_force_pushed event produced.
+	CommitID string `json:"commit_id,omitempty"`
 }
 
 func labeledAt(id int64, actor, label string, at time.Time) unparkWireTimelineEvent {
@@ -192,6 +210,15 @@ func newUnparkServer(t *testing.T, owner, repo string, issues []unparkWireIssue,
 			}
 			_ = json.NewEncoder(w).Encode(issue)
 
+		case strings.HasPrefix(path, "pulls/") && strings.HasSuffix(path, "/files") && r.Method == http.MethodGet:
+			var n int
+			fmt.Sscanf(path, "pulls/%d/files", &n)
+			files := []map[string]any{}
+			for _, f := range byNum[n].Files {
+				files = append(files, map[string]any{"filename": f})
+			}
+			_ = json.NewEncoder(w).Encode(files)
+
 		case strings.HasPrefix(path, "pulls/") && r.Method == http.MethodGet:
 			var n int
 			fmt.Sscanf(path, "pulls/%d", &n)
@@ -204,11 +231,19 @@ func newUnparkServer(t *testing.T, owner, repo string, issues []unparkWireIssue,
 			if state == "" {
 				state = "open"
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			pull := map[string]any{
 				"number": n, "state": state, "title": issue.Title, "body": issue.Body,
 				"user": issue.User, "labels": issue.Labels,
 				"head": map[string]any{"sha": issue.HeadSHA},
-			})
+			}
+			if issue.HeadRepo != "" {
+				pull["head"] = map[string]any{"sha": issue.HeadSHA, "repo": map[string]any{"full_name": issue.HeadRepo}}
+				pull["maintainer_can_modify"] = issue.MaintainerCanModify
+			}
+			if issue.MergeableState != "" {
+				pull["mergeable_state"] = issue.MergeableState
+			}
+			_ = json.NewEncoder(w).Encode(pull)
 
 		case strings.HasSuffix(path, "/comments") && r.Method == http.MethodGet:
 			var n int
@@ -229,7 +264,20 @@ func newUnparkServer(t *testing.T, owner, repo string, issues []unparkWireIssue,
 				iss.Comments = append(append([]unparkWireComment(nil), iss.Comments...), extra...)
 				byNum[n] = iss
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": 9000 + len(rec.posted[n])})
+			resp := map[string]any{"id": 9000 + len(rec.posted[n])}
+			if rec.postAuthor != "" {
+				resp["user"] = wireUser{Login: rec.postAuthor}
+				iss := byNum[n]
+				iss.Comments = append(append([]unparkWireComment(nil), iss.Comments...), unparkWireComment{
+					ID:        int64(9000 + len(rec.posted[n])),
+					Body:      body.Body,
+					User:      wireUser{Login: rec.postAuthor},
+					CreatedAt: unparkNow(),
+					UpdatedAt: unparkNow(),
+				})
+				byNum[n] = iss
+			}
+			_ = json.NewEncoder(w).Encode(resp)
 
 		case strings.HasPrefix(path, "issues/comments/") && r.Method == http.MethodPatch:
 			var id int64
@@ -265,6 +313,11 @@ func newUnparkServer(t *testing.T, owner, repo string, issues []unparkWireIssue,
 			_ = json.NewEncoder(w).Encode([]wireLabel{})
 
 		case strings.Contains(path, "/labels/") && r.Method == http.MethodDelete:
+			if rec.removeFailures > 0 {
+				rec.removeFailures--
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			if rec.removeStatus != 0 {
 				w.WriteHeader(rec.removeStatus)
 				return
@@ -526,6 +579,100 @@ func TestSweepIssueUnparkCommandsDecisionRecordsText(t *testing.T) {
 	}
 }
 
+func TestSweepIssueUnparkCommandsProseDecisionUnparks(t *testing.T) {
+	for _, body := range []string{
+		"Decision: option 1. Ship the small fix.",
+		"Decision (owner): option 1. Ship the small fix.",
+	} {
+		issues := []unparkWireIssue{parkedIssue(8, humanComment(21, "maintainer", body))}
+		server, rec := newUnparkServer(t, "org", "repo", issues, map[string]string{"maintainer": "maintain"})
+		c := newTestClient(t, server, "org", []string{"repo"})
+
+		result, err := c.SweepIssueUnparkCommands(context.Background(), IssueUnparkSweepOptions{})
+		if err != nil {
+			t.Fatalf("sweep %q: %v", body, err)
+		}
+		if len(result.Unparked) != 1 || result.Unparked[0].Decision != "option 1. Ship the small fix." {
+			t.Fatalf("%q: decision not recorded: %+v", body, result.Unparked)
+		}
+		if !strings.Contains(strings.Join(rec.posted[8], "\n"), "Decision: option 1. Ship the small fix.") {
+			t.Fatalf("%q: expected the decision in the reply, got %v", body, rec.posted[8])
+		}
+	}
+}
+
+func TestSweepIssueUnparkCommandsProseDecisionKeepsGates(t *testing.T) {
+	cases := []struct {
+		name    string
+		comment unparkWireComment
+		perms   map[string]string
+	}{
+		{"read only", humanComment(31, "drive-by", "Decision: option 1"), map[string]string{"drive-by": "read"}},
+		{"bot account", humanComment(32, "other[bot]", "Decision: option 1"), map[string]string{"other[bot]": "admin"}},
+		{"quoted", humanComment(33, "maintainer", "> Decision: option 1\n\nnot mine"), map[string]string{"maintainer": "admin"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			issues := []unparkWireIssue{parkedIssue(9, tc.comment)}
+			server, rec := newUnparkServer(t, "org", "repo", issues, tc.perms)
+			c := newTestClient(t, server, "org", []string{"repo"})
+			result, err := c.SweepIssueUnparkCommands(context.Background(), IssueUnparkSweepOptions{})
+			if err != nil {
+				t.Fatalf("sweep: %v", err)
+			}
+			if len(result.Unparked) != 0 || len(rec.removed[9]) != 0 {
+				t.Fatalf("must not un-park: %+v removed=%v", result.Unparked, rec.removed[9])
+			}
+		})
+	}
+}
+
+func TestSweepIssueUnparkCommandsDecisionHintReplies(t *testing.T) {
+	for _, body := range []string{"Decision:", "option 1", "Option B", "B", "Decide: later"} {
+		issues := []unparkWireIssue{parkedIssue(12, humanComment(62, "maintainer", body))}
+		server, rec := newUnparkServer(t, "org", "repo", issues, map[string]string{"maintainer": "admin"})
+		c := newTestClient(t, server, "org", []string{"repo"})
+
+		result, err := c.SweepIssueUnparkCommands(context.Background(), IssueUnparkSweepOptions{})
+		if err != nil {
+			t.Fatalf("sweep %q: %v", body, err)
+		}
+		if len(result.Unparked) != 0 || result.Replies != 1 {
+			t.Fatalf("%q: want one hint and no un-park, got %+v replies=%d", body, result.Unparked, result.Replies)
+		}
+		if !strings.Contains(strings.Join(rec.posted[12], "\n"), "/hive decision") {
+			t.Fatalf("%q: hint must name /hive decision, got %v", body, rec.posted[12])
+		}
+	}
+}
+
+func TestParseUnparkProseDecision(t *testing.T) {
+	cases := []struct {
+		body string
+		want string
+		ok   bool
+	}{
+		{"Decision: option 1", "option 1", true},
+		{"decision (owner): B\n\nfollow-up detail", "B", true},
+		{"DECISION:go with A", "go with A", true},
+		{"Decision:", "", false},
+		{"Decision (owner):   ", "", false},
+		{"Decision taken by hive: A", "", false},
+		{"> Decision: A", "", false},
+		{"thanks\nDecision: A", "", false},
+		{"/hive decision A", "", false},
+	}
+	for _, tc := range cases {
+		cmd, ok := parseUnparkProseDecision(tc.body)
+		if ok != tc.ok || cmd.Decision != tc.want || (ok && cmd.Kind != unparkCommandDecision) {
+			t.Errorf("parseUnparkProseDecision(%q) = %+v, %v; want %q/%v", tc.body, cmd, ok, tc.want, tc.ok)
+		}
+	}
+	if cmd, _ := parseUnparkProseDecision("Decision: A\n\nmore"); cmd.Text != "A\n\nmore" {
+		t.Errorf("Text = %q, want the trailing lines kept", cmd.Text)
+	}
+}
+
 func TestSweepIssueUnparkCommandsIgnoresIneligibleCommenters(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -766,6 +913,35 @@ func TestSweepIssueUnparkCommandsHelpAndProseDoNotUnpark(t *testing.T) {
 	}
 }
 
+// TestSweepIssueUnparkCommandsAnswersOnceWhenPostingAsUnconfiguredLogin covers
+// a reply flood seen on a live hive: the configured identity named one App
+// bot login while the hive actually posted as another (an App installed under
+// its own slug with no github.app_slug set falls back to the public default
+// slug). Its unpark-reply marker then never counted as its own, so every
+// sweep answered the same command again — 40-58 identical replies a day.
+func TestSweepIssueUnparkCommandsAnswersOnceWhenPostingAsUnconfiguredLogin(t *testing.T) {
+	issues := []unparkWireIssue{parkedIssue(7, humanComment(11, "maintainer", "/hive help"))}
+	server, rec := newUnparkServer(t, "org", "repo", issues, map[string]string{"maintainer": "admin"})
+	rec.postAuthor = "acme-hive[bot]"
+	c := newTestClient(t, server, "org", []string{"repo"})
+	c.SetHiveIdentity(HiveIdentity{AppLogin: "hivecommons-hive[bot]"})
+
+	for sweep := 1; sweep <= 3; sweep++ {
+		if _, err := c.SweepIssueUnparkCommands(context.Background(), IssueUnparkSweepOptions{}); err != nil {
+			t.Fatalf("sweep %d: %v", sweep, err)
+		}
+	}
+	var replies int
+	for _, body := range rec.posted[7] {
+		if strings.Contains(body, unparkReplyMarkerPrefix+"11 -->") {
+			replies++
+		}
+	}
+	if replies != 1 {
+		t.Fatalf("command 11 answered %d times over 3 sweeps, want once; posted=%v", replies, rec.posted[7])
+	}
+}
+
 func TestSweepIssueUnparkCommandsSkipsUnparkedIssues(t *testing.T) {
 	open := unparkWireIssue{
 		Number:   13,
@@ -821,6 +997,7 @@ func TestParseUnparkCommand(t *testing.T) {
 	}{
 		{"/hive approve", unparkCommandApprove, "", true},
 		{"/HIVE Approve\nthanks", unparkCommandApprove, "", true},
+		{"/hive approve use the Koji fallback", unparkCommandApprove, "use the Koji fallback", true},
 		{"/hive decision B", unparkCommandDecision, "B", true},
 		{"/hive decision keep 10 stable tags", unparkCommandDecision, "keep 10 stable tags", true},
 		{"/hive help", unparkCommandHelp, "", true},
@@ -860,9 +1037,24 @@ func TestIsUnparkProseAssent(t *testing.T) {
 			t.Errorf("isUnparkProseAssent(%q) = false, want true", body)
 		}
 	}
-	for _, body := range []string{"/hive approve", "/fixed approved", "> approved", "what do you think?", ""} {
+	// The decision forms are the issue sweep's hint (isUnparkProseDecisionHint),
+	// not assent: the PR sweep must not treat a bare `B` as a candidate.
+	for _, body := range []string{"/hive approve", "/fixed approved", "> approved", "what do you think?", "", "Bravo team", "optional", "Decision:", "option 1", "B"} {
 		if isUnparkProseAssent(body) {
 			t.Errorf("isUnparkProseAssent(%q) = true, want false", body)
+		}
+	}
+}
+
+func TestIsUnparkProseDecisionHint(t *testing.T) {
+	for _, body := range []string{"Decision:", "decide later", "option 1", "Option B", "B"} {
+		if !isUnparkProseDecisionHint(body) {
+			t.Errorf("isUnparkProseDecisionHint(%q) = false, want true", body)
+		}
+	}
+	for _, body := range []string{"/hive decision B", "> option 1", "", "Bravo team", "optional", "approved"} {
+		if isUnparkProseDecisionHint(body) {
+			t.Errorf("isUnparkProseDecisionHint(%q) = true, want false", body)
 		}
 	}
 }
@@ -1435,6 +1627,10 @@ func TestParseUnparkCommandKeepsDecisionTextAfterFirstLine(t *testing.T) {
 	single, _ := parseUnparkCommand("/hive decision keep 10 stable tags")
 	if single.DecisionText() != "keep 10 stable tags" || single.Approval() {
 		t.Fatalf("single-line decision = %+v", single)
+	}
+	approveWithBody, ok := parseUnparkCommand("/hive approve use Koji fallback\n\nKeep the GPG check.")
+	if !ok || approveWithBody.Kind != unparkCommandApprove || approveWithBody.Decision != "use Koji fallback" || approveWithBody.Text != "use Koji fallback\n\nKeep the GPG check." {
+		t.Fatalf("approve with body = %+v, %v", approveWithBody, ok)
 	}
 }
 

@@ -43,6 +43,10 @@
         try {
           const data = JSON.parse(e.data);
           render(data);
+          // TV ticker (js/tv-ticker.js, RFC #22969 S-21): the same frame feeds
+          // the bottom strip on the tv form factor; every other form factor's
+          // hook drops it.
+          if (typeof window.hiveTVTickerFrame === 'function') window.hiveTVTickerFrame(data);
           if (conn) {
             conn.className = 'connection live';
             conn.innerHTML = '<span class="dot-live">●</span> live';
@@ -95,6 +99,13 @@
         noteSSEFrame();
         if (_stageTrackerSig || _stageTrackerEtag) stageTrackerNudge();
       });
+      // This viewer's PR watches are per operator and never ride the shared
+      // tracker body, so a newly published seq refetches them (#25219). A
+      // second listener keeps the nudge handler above untouched; the seq it
+      // reads means the same publish is a no-op.
+      source.addEventListener('stage-tracker', (e) => {
+        if (typeof stageTrackerRefreshWatches === 'function') stageTrackerRefreshWatches(e);
+      });
       // Another maintainer added or deleted a note on an item: refetch
       // that item's notes so the row's badge and open expander follow.
       source.addEventListener('maintainer-notes', (e) => {
@@ -122,6 +133,8 @@
           const payload = JSON.parse(e.data);
           noteAgentNowUpdate(payload.timestamp);
           window._lastAgents = payload.agents || [];
+          window._lastDoctors = payload.doctors || [];
+          window._lastClankerAgents = payload.clankerAgents || [];
           window._configuredAgents = payload.configuredAgents || window._configuredAgents || [];
           if (window._lastStatus) {
             window._lastStatus.agents = payload.agents || [];
@@ -204,9 +217,13 @@
       window._aiAuthor = cfg.ai_author_effective || '';
       renderPRAuthorInMenu();
       // Hub My Hives page for the user-menu shortcut (#9696). Empty on a
-      // standalone hive, which keeps the entry hidden.
+      // standalone hive, which keeps the entry hidden. The paused breaker
+      // chip links there too (#19778), so repaint it now the URL is known.
       window._myHivesURL = cfg.my_hives_url || '';
       renderMyHivesMenuItem();
+      if (typeof refreshFleetBreakerState === 'function') refreshFleetBreakerState();
+      // Ask AI help (#19184): load the panel only when this hive has it on.
+      if (typeof loadAskPanel === 'function') loadAskPanel(cfg);
       const repoDisplay = cfg.org && cfg.primaryRepo && !cfg.primaryRepo.includes('/')
         ? cfg.org + '/' + cfg.primaryRepo
         : (cfg.primaryRepo || '');

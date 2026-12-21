@@ -153,14 +153,9 @@ name: Tagged Release
 # On a healthy repo the backstop is a no-op (Unreleased is empty =>
 # release=false).
 #
-# DUAL-PUBLISH (kubestellar -> hivecommons org transfer): during the transfer
-# window every publish targets BOTH ghcr.io/kubestellar and
-# ghcr.io/hivecommons. docker.yml's gate job carries the full
-# direction-agnostic story (native org = github.repository_owner, cross org +
-# PAT secret derived from it). In THIS workflow the native-org registry
-# references are owner-derived, and the immutable v<VERSION> tags are
-# additionally mirrored into the cross org by digest — see the cross-org
-# mirror steps in the release job below.
+# Images are published only to the owning org's registry (native org =
+# github.repository_owner, i.e. ghcr.io/hivecommons). The old cross-org
+# mirror into the pre-transfer org registry was removed (#20944).
 on:
   workflow_run:
     workflows: ["Build and Push Docker Image"]
@@ -191,35 +186,25 @@ concurrency:
 env:
   RELEASE_LINE: ${{ github.ref_name }}
 
+# Read-only by default; every job below declares the scopes it needs, so no
+# job inherits write access it does not use (zizmor excessive-permissions).
 permissions:
-  contents: write
-  packages: write
-  # `actions: write` is required for the `release` job's `gh workflow run
-  # docker.yml` call (#5072) — dispatching a workflow via the API needs this
-  # scope on top of `contents: write`/`packages: write`, which only cover the
-  # git push and image-tag operations this workflow already did.
-  actions: write
-  # `pull-requests: write` is required for the `release` job's PR-merge path
-  # to v5 (#5222, 4th GH006 recurrence): a direct `git push` to v5 is
-  # evaluated against required status checks by the push event, and never
-  # sees the `gate` check-run earned on the scratch branch even though it is
-  # on the identical SHA. The release therefore enters through a protected PR
-  # merge, using the mirrored status described immediately below.
-  pull-requests: write
-  statuses: write
-  issues: write
+  contents: read
 
 jobs:
   # Relay a non-default release line's completed build to that line's own copy
   # of this workflow (see NON-DEFAULT RELEASE LINES in the header). Same
   # event/conclusion filter as `decide`, with the branch test inverted; the
   # release-line test itself needs the manifest, so it happens in the step.
+  # Owner test: on a fork, relay would otherwise dispatch Tagged Release onto
+  # other release lines, so it is skipped together with `decide`.
   relay:
     if: >-
+      (github.repository_owner == 'kubestellar' || github.repository_owner == 'hivecommons') && (
       github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
       ( github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch' ) &&
-      github.event.workflow_run.head_branch != github.ref_name
+      github.event.workflow_run.head_branch != github.ref_name )
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -266,13 +251,22 @@ jobs:
     # published images.
     # schedule/workflow_dispatch: the #5318 backstop, which has no triggering
     # run to qualify and instead resolves v5's current tip below.
+    # Owner test: only the two upstream organisations cut releases. A fork
+    # inherits this file with its schedule and its own Unreleased section, and
+    # would otherwise move version image tags in its own registry on every run.
+    # precheck and release need this job, so they are skipped with it.
     if: >-
+      (github.repository_owner == 'kubestellar' || github.repository_owner == 'hivecommons') && (
       github.event_name != 'workflow_run' || (
       github.event.workflow_run.conclusion == 'success' &&
       ( github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch' ) &&
-      github.event.workflow_run.head_branch == github.ref_name )
+      github.event.workflow_run.head_branch == github.ref_name ))
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      # `gh workflow run docker.yml` primes the build for the #5318 backstop.
+      actions: write
     outputs:
       release: ${{ steps.derive.outputs.release }}
       version: ${{ steps.derive.outputs.version }}
@@ -296,10 +290,11 @@ jobs:
           # 100 commits is several hours of the busiest merge rate seen so
           # far; a built commit older than that has had many hourly ticks.
           BACKSTOP_WINDOW: ${{ vars.RELEASE_BACKSTOP_WINDOW || '100' }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_run" ]; then
-            sha="${{ github.event.workflow_run.head_sha }}"
+            sha="$RUN_HEAD_SHA"
             echo "Triggered by docker.yml on ${sha}."
           else
             tip="$(gh api "repos/${{ github.repository }}/branches/${RELEASE_LINE}" --jq .commit.sha)"
@@ -440,6 +435,11 @@ jobs:
     if: needs.decide.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      statuses: write
+      issues: write
+      pull-requests: write
     outputs:
       proceed: ${{ steps.tip.outputs.proceed }}
       hold_sha: ${{ steps.tip.outputs.hold_sha }}
@@ -531,18 +531,16 @@ jobs:
       pull-requests: write
       statuses: write
       issues: write
+      id-token: write # keyless cosign signing
     env:
       VERSION: ${{ needs.decide.outputs.version }}
       SHA: ${{ needs.decide.outputs.sha }}
       RELEASE_MERGE_WAIT_SECONDS: ${{ vars.RELEASE_MERGE_WAIT_SECONDS || '300' }}
       RELEASE_MERGE_POLL_SECONDS: ${{ vars.RELEASE_MERGE_POLL_SECONDS || '30' }}
       RELEASE_MERGE_HOLD_SECONDS: ${{ vars.RELEASE_MERGE_HOLD_SECONDS || '300' }}
-      # Dual-publish (see the DUAL-PUBLISH note in this file's header): the
-      # NATIVE org is wherever this repo lives — the only org GITHUB_TOKEN
-      # can write packages to — and the CROSS org is the other side of the
-      # kubestellar <-> hivecommons transfer, written to with a classic PAT.
+      # The NATIVE org is wherever this repo lives, the only org
+      # GITHUB_TOKEN can write packages to.
       NATIVE_ORG: ${{ github.repository_owner }}
-      CROSS_ORG: ${{ github.repository_owner == 'kubestellar' && 'hivecommons' || 'kubestellar' }}
     steps:
       - name: Checkout the commit docker.yml just built
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -597,15 +595,54 @@ jobs:
       # SHA; rebuilding here would only reintroduce the risk that guard
       # exists to eliminate.
       - name: Tag immutable version images
+        id: retag
         run: |
           set -euo pipefail
           short="${SHA:0:7}"
-          for image in hive hive-contributor hive-hub; do
+          # hive-fakehub rides the same retag (#24541): a client pins the
+          # fixture tag matching the hive release it tests against.
+          tagged=""
+          for image in hive hive-contributor hive-hub hive-fakehub; do
             src="ghcr.io/${NATIVE_ORG}/${image}:${short}"
             dst="ghcr.io/${NATIVE_ORG}/${image}:v${VERSION}"
+            if ! docker buildx imagetools inspect "$src" >/dev/null 2>&1; then
+              # The fixture image is younger than the core images, and a
+              # release may legitimately name a commit older than it: this
+              # workflow's copy is read from the branch tip while the
+              # released SHA is docker.yml's newest BUILT ancestor, so a
+              # release whose built commit predates #24541 has no
+              # hive-fakehub:<short> to retag (the build_fakehub=false
+              # gates in docker.yml are pull_request-event-only and never
+              # reach a publishing run). But "inspect failed" alone proves
+              # nothing — a GHCR hiccup or a skipped build fails it just the
+              # same — so the pre-fixture case is PROVEN from the tree of
+              # the released SHA itself (checked out above, full history):
+              # a commit whose tree lacks src/Dockerfile.fakehub predates
+              # #24541 and has no fixture image by definition, while every
+              # publishing docker.yml run at or after it builds the fixture
+              # unconditionally. Only that proven-absent case is skipped;
+              # any other missing source tag fails loudly below.
+              if [ "$image" = "hive-fakehub" ] &&
+                 ! git cat-file -e "${SHA}:src/Dockerfile.fakehub" 2>/dev/null; then
+                echo "::warning::${src} was never published (the released commit predates the fakehub fixture, #24541); skipping its v${VERSION} tag."
+                continue
+              fi
+              # Core images are built by every publishing docker.yml run
+              # regardless of diff content, and hive-fakehub likewise
+              # whenever the released SHA carries the fixture, so a missing
+              # source tag here is a real anomaly (or a transient registry
+              # error worth a re-run), not a version-skew window — fail
+              # loudly with the cause instead of letting imagetools create
+              # surface it, and never silently drop a v${VERSION} tag that
+              # clients pin against.
+              echo "::error::${src} missing; docker.yml did not publish ${image} for this commit" >&2
+              exit 1
+            fi
             echo "Tagging ${dst} from ${src}"
             docker buildx imagetools create -t "$dst" "$src"
+            tagged="${tagged:+$tagged }$image"
           done
+          echo "tagged=${tagged}" >> "$GITHUB_OUTPUT"
 
       # "A release labelled differently from what it reports is worse than no
       # release" (the operator's framing). Because this workflow retags rather
@@ -634,70 +671,18 @@ jobs:
             echo "::warning::v${VERSION} is tagged but the image's --version output does not embed that string (reports: ${reported}). This is the known gap in src/docs/releases.md — the image was built by an ordinary docker.yml run with no VERSION build-arg. The GHCR TAG is still correct and immutable; only the binary's self-report is stale."
           fi
 
-      # ---- Cross-org mirror of the immutable version tags (kubestellar <->
-      # hivecommons dual-publish; docker.yml's gate job has the full
-      # direction-agnostic story). The v${VERSION} tag just created above is
-      # copied into the other org's registry BY DIGEST, so both registries'
-      # version tags are digest-identical — REUSE, NOT REBUILD, one level
-      # further out.
-      #
-      # Missing-secret asymmetry, same as docker.yml's merge jobs and on
-      # purpose: post-transfer (owner=hivecommons) a missing PAT is a hard
-      # ::error failure — a release tagged in only one registry is the
-      # dangerous one-sided publish; pre-transfer (owner=kubestellar) the PAT
-      # may simply not exist yet, the mirror is purely additive, so it is
-      # only a ::warning and the release proceeds.
-      #
-      # ORDERING: ghcr.io is ONE registry host and docker keeps one
-      # credential per host, so the cross login below REPLACES the
-      # GITHUB_TOKEN login above. Every native-registry WRITE is already done
-      # at this point; the later steps (verify pull happened above, SBOMs
-      # below) only READ the native image, which remains possible because
-      # these packages are public.
-      - name: Check cross-registry credential
-        id: crosspat
-        env:
-          # Env indirection: `if:` cannot read the secrets context. The
-          # secret NAME follows the direction of the transfer:
-          #   owner=kubestellar -> GHCR_HIVECOMMONS_PAT (writes hivecommons)
-          #   owner=hivecommons -> GHCR_KUBESTELLAR_PAT (writes kubestellar)
-          CROSS_PAT: ${{ secrets[github.repository_owner == 'kubestellar' && 'GHCR_HIVECOMMONS_PAT' || 'GHCR_KUBESTELLAR_PAT'] }}
-          CROSS_SECRET_NAME: ${{ github.repository_owner == 'kubestellar' && 'GHCR_HIVECOMMONS_PAT' || 'GHCR_KUBESTELLAR_PAT' }}
-          OWNER: ${{ github.repository_owner }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign release images with cosign
         run: |
           set -euo pipefail
-          if [ -n "$CROSS_PAT" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "available=false" >> "$GITHUB_OUTPUT"
-          if [ "$OWNER" = "hivecommons" ]; then
-            echo "::error::secret ${CROSS_SECRET_NAME} is not set, so this release cannot mirror v${VERSION} to ghcr.io/${CROSS_ORG}. Post-transfer that is a silent one-sided publish, so this fails hard (the release is retried by the hourly backstop once the secret exists). Create a classic PAT with write:packages from a ${CROSS_ORG} member and store it as ${CROSS_SECRET_NAME}."
-            exit 1
-          fi
-          echo "::warning::secret ${CROSS_SECRET_NAME} is not set — v${VERSION} will exist only in ghcr.io/${NATIVE_ORG}. Pre-transfer this is expected until that PAT is created."
-
-      - name: Log in to GHCR as the cross-org publisher
-        if: steps.crosspat.outputs.available == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets[github.repository_owner == 'kubestellar' && 'GHCR_HIVECOMMONS_PAT' || 'GHCR_KUBESTELLAR_PAT'] }}
-
-      - name: Mirror immutable version tags into the cross-org registry (by digest)
-        if: steps.crosspat.outputs.available == 'true'
-        run: |
-          set -euo pipefail
-          for image in hive hive-contributor hive-hub; do
+          # Only what the retag step actually tagged: a hive-fakehub skipped
+          # for a pre-fixture commit has no v${VERSION} tag to sign either.
+          for image in ${{ steps.retag.outputs.tagged }}; do
             native="ghcr.io/${NATIVE_ORG}/${image}"
-            # The native v tag was created a few steps up in this same job,
-            # so ANY inspect failure here (including manifest unknown) is a
-            # hard error, not a skippable absence.
             digest="$(docker buildx imagetools inspect "${native}:v${VERSION}" --format '{{.Manifest.Digest}}')"
-            dst="ghcr.io/${CROSS_ORG}/${image}:v${VERSION}"
-            echo "Mirroring ${dst} <- ${native}@${digest}"
-            docker buildx imagetools create -t "$dst" "${native}@${digest}"
+            cosign sign --yes "${native}@${digest}"
           done
 
       # NOT stable/candidate/edge. Channel promotion is deliberate, separate
@@ -744,13 +729,9 @@ jobs:
       # AND in the generated release notes rather than silently shipping one
       # file and implying full multi-arch coverage.
       #
-      # REGISTRIES: the scans below reference the NATIVE org's v tag. That
-      # one SBOM per image covers BOTH registries: the cross-org v tag
-      # mirrored above is a by-digest copy of the very same manifest, so the
-      # two references resolve to byte-identical content and a second scan
-      # could only ever produce the same document twice.
+      # REGISTRIES: the scans below reference the NATIVE org's v tag.
       - name: Generate per-image SBOMs (SPDX JSON, Syft, linux/amd64)
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ghcr.io/${{ github.repository_owner }}/hive:v${{ env.VERSION }}
           output-file: hive-v${{ env.VERSION }}-sbom.spdx.json
@@ -758,7 +739,7 @@ jobs:
           artifact-name: "" # do not also attach to a GH Actions run artifact; the release upload below is the distribution point
 
       - name: Generate contributor image SBOM
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ghcr.io/${{ github.repository_owner }}/hive-contributor:v${{ env.VERSION }}
           output-file: hive-contributor-v${{ env.VERSION }}-sbom.spdx.json
@@ -766,7 +747,7 @@ jobs:
           artifact-name: ""
 
       - name: Generate hub image SBOM
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ghcr.io/${{ github.repository_owner }}/hive-hub:v${{ env.VERSION }}
           output-file: hive-hub-v${{ env.VERSION }}-sbom.spdx.json
@@ -1297,11 +1278,34 @@ jobs:
             # silently fell back to being named by its path, its `on:` block
             # was never read, and the workflow_run trigger stopped firing for
             # four days while every run looked merely "failed".
+            # merge_method=merge without commit_message makes GitHub synthesize
+            # a merge commit with no body/trailer, which fails the DCO check on
+            # the v6->v7 forward-merge (#24045). Pass a commit_message with a
+            # Signed-off-by trailer so the merge commit is properly signed.
+            #
+            # The message is assembled in two parts on purpose: an ANSI-C quoted
+            # string ($'...') does NOT expand ${VERSION}, so writing the version
+            # inside it would land the literal text "v${VERSION}" in the release
+            # commit. Double-quoted prefix expands, the $'...' part only supplies
+            # the newlines and trailer.
+            RELEASE_SIGNOFF="${RELEASE_SIGNOFF:-Andy Anderson <andy@clubanderson.com>}"
+            merge_message="release: v${VERSION}"$'\n\n'"Signed-off-by: ${RELEASE_SIGNOFF}"
             if out="$(gh api -X PUT "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}/merge" \
-                        -f merge_method=merge -f sha="${commit_sha}" 2>&1)"; then
+                        -f merge_method=merge -f sha="${commit_sha}" \
+                        -f commit_message="${merge_message}" 2>&1)"; then
               echo "$out"
               if ! release_sha="$(jq -er '.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' <<<"$out")"; then
                 echo "::error::merge succeeded but its API response did not contain the exact 40-character release SHA; refusing to tag or dispatch an ambiguous commit." >&2
+                exit 1
+              fi
+              # Read the merge commit back and prove it carries a sign-off. The
+              # commit that lands here is the one every later forward-merge
+              # syncs, and an unsigned one blocks DCO there with no way to fix
+              # it on protected history (#24045). Failing the release now is the
+              # only moment this can be caught cheaply.
+              merge_body="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${release_sha}" --jq '.commit.message' 2>/dev/null || true)"
+              if ! grep -qE '^Signed-off-by: .+ <[^>]+@[^>]+>$' <<<"${merge_body}"; then
+                echo "::error::release merge commit ${release_sha} has no Signed-off-by trailer; it would block the next v6->v7 forward-merge on DCO. Refusing to tag." >&2
                 exit 1
               fi
               merged=true

@@ -2,7 +2,10 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -10,6 +13,7 @@ import (
 
 	gh "github.com/google/go-github/v72/github"
 
+	"github.com/hivecommons/hive/pkg/review"
 	"github.com/hivecommons/hive/pkg/writeback"
 )
 
@@ -44,6 +48,11 @@ const (
 	SupersessionOutcomeExtraFiles = "extra-files"
 )
 
+// errSupersessionClaimGone marks a claimed issue GitHub answers 404 or 410
+// for: the claim names an issue that does not exist or was deleted. The sweep
+// skips that PR and carries on with the rest.
+var errSupersessionClaimGone = errors.New("claimed issue not found")
+
 type SupersessionSweepOptions struct {
 	MaxActions       int
 	ACMMLevelForRepo func(repo string) int
@@ -62,6 +71,13 @@ type SupersessionSweepOptions struct {
 	// closed as superseded instead of waiting on the fix lane for a rebase
 	// that no longer serves anything (hivecommons/hive#14965). nil means on.
 	AutoCloseSuperseded func() bool
+	// HumanChangeRequests, when set, lets a trusted merger's recorded
+	// `/hive decision approve` for a contributor PR's current head count as
+	// SupersessionKeepOpenLabel would: the park clears and the sweep will
+	// not re-escalate or auto-close it. Without this the approval reply
+	// promises the merge path but the supersession park never lifts
+	// (hivecommons/hive#22165). nil disables the check.
+	HumanChangeRequests review.HumanChangeRequestStore
 }
 
 // autoCloseSupersededOn resolves AutoCloseSuperseded (nil → on).
@@ -144,6 +160,34 @@ func (c *Client) SweepSupersededOpenPRs(ctx context.Context, opts SupersessionSw
 			}
 			result.Seen++
 			event, action, err := c.trySweepSupersededPR(ctx, repo, owner, repoName, pr, identity, now, opts)
+			if errors.Is(err, errSupersessionClaimGone) {
+				// One PR naming an issue that does not exist (or was
+				// deleted) says nothing about the rest of the pass. Before
+				// this, the 404 ended the sweep for every later PR and repo
+				// (projectbluefin/testsuite#1262). Other errors still end
+				// it: a rate limit or outage would fail every later call
+				// too, and the next pass retries.
+				result.Skipped++
+				if c.logger != nil {
+					c.logger.Warn("supersession sweep: skipped PR whose claimed issue does not exist",
+						slog.String("repo", repo), slog.Int("pr", pr.GetNumber()), slog.String("error", err.Error()))
+				}
+				continue
+			}
+			if IsBaseRefreshAwaitingAdmission(err) {
+				// The base refresh is owned by the automerge preparation
+				// front (or the PR is a native-stack layer): a deliberate
+				// deferral that recurs every pass by design, not a failure.
+				// Ending the pass here stopped every later PR and repo from
+				// being swept (hivecommons/hive#24640). The PR is looked at
+				// again once its head moves or its base catches up.
+				result.Skipped++
+				if c.logger != nil {
+					c.logger.Debug("supersession sweep: skipped PR whose base refresh is deferred",
+						slog.String("repo", repo), slog.Int("pr", pr.GetNumber()), slog.String("reason", err.Error()))
+				}
+				continue
+			}
 			if err != nil {
 				return result, err
 			}
@@ -216,8 +260,29 @@ func (c *Client) trySweepSupersededPR(ctx context.Context, prRepo, prOwner, prRe
 		CloserPR:  closer.Number,
 	}
 
+	ownPR := identity.Matches(event.Author)
+	var openFiles map[string]bool
+	if !ownPR {
+		// A contributor PR that changes no files overlaps nothing the
+		// closer merged, so it does not duplicate it (hivecommons/hive#21211):
+		// an empty consumer-validation PR was told its "implementation files
+		// overlap the merged PR" and listed under "Yours to close". Read
+		// before the held and write-back audits so the dashboard does not
+		// list it as superseded either.
+		openFiles, err = c.prFileSet(ctx, prOwner, prRepoName, pr.GetNumber())
+		if err != nil {
+			return SupersessionSweepEvent{}, "", err
+		}
+		if len(openFiles) == 0 {
+			if held {
+				return SupersessionSweepEvent{}, "", nil
+			}
+			return c.releaseStaleSupersessionPark(ctx, prRepo, prOwner, prRepoName, pr)
+		}
+	}
+
 	if held {
-		if opts.Audit != nil && !identity.Matches(event.Author) {
+		if opts.Audit != nil && !ownPR {
 			event.Action = SupersessionActionDetectedContributor
 			event.Reason = "held; awaiting an operator decision"
 			opts.Audit(event)
@@ -225,7 +290,6 @@ func (c *Client) trySweepSupersededPR(ctx context.Context, prRepo, prOwner, prRe
 		return event, "", nil
 	}
 	reason := ""
-	ownPR := identity.Matches(event.Author)
 	if !ownPR {
 		// Write-back gate: every contributor path below (notice, park,
 		// auto-close, park release) writes on a PR the hive did not open.
@@ -243,7 +307,13 @@ func (c *Client) trySweepSupersededPR(ctx context.Context, prRepo, prOwner, prRe
 			return event, "", nil
 		}
 	}
-	openFiles, closerFiles, err := c.prFileSets(ctx, prOwner, prRepoName, pr.GetNumber(), closer)
+	if openFiles == nil {
+		openFiles, err = c.prFileSet(ctx, prOwner, prRepoName, pr.GetNumber())
+		if err != nil {
+			return SupersessionSweepEvent{}, "", err
+		}
+	}
+	closerFiles, err := c.closerFileSet(ctx, closer)
 	if err != nil {
 		return SupersessionSweepEvent{}, "", err
 	}
@@ -278,7 +348,7 @@ func (c *Client) trySweepSupersededPR(ctx context.Context, prRepo, prOwner, prRe
 		detected.Action = SupersessionActionDetectedContributor
 		opts.Audit(detected)
 	}
-	if supersessionHasLabel(pr, SupersessionKeepOpenLabel) {
+	if supersessionHasLabel(pr, SupersessionKeepOpenLabel) || supersessionApprovedForHead(opts.HumanChangeRequests, prOwner, prRepoName, pr) {
 		if opts.Audit != nil {
 			event.Action = SupersessionActionKeptOpen
 			opts.Audit(event)
@@ -369,12 +439,27 @@ func (c *Client) detectSupersessionDetail(ctx context.Context, prRepo string, pr
 		return det, nil
 	}
 	det.allNotPlanned = true
+	checked := 0
 	for _, claim := range claims {
 		issueOwner, issueRepoName := c.splitRepo(claim.Repo)
 		issue, _, err := c.client.Issues.Get(ctx, issueOwner, issueRepoName, claim.Issue)
+		if closeOnMergeIssueNotFound(err) {
+			// A claim naming an issue that does not exist (a typo or a
+			// cross-repo reference) is a normal skip, not a sweep failure:
+			// it is permanent, so it must not abort the sweep or warn on
+			// every tick (hivecommons/hive#19808).
+			if c.logger != nil {
+				c.logger.Debug("supersession sweep: skipped claim on an issue that does not exist", "repo", prRepo, "pr", pr.GetNumber(), "issue", claim.Repo+"#"+strconv.Itoa(claim.Issue))
+			}
+			continue
+		}
 		if err != nil {
+			if githubStatusError(err, http.StatusNotFound) || githubStatusError(err, http.StatusGone) {
+				err = fmt.Errorf("%w: %w", errSupersessionClaimGone, err)
+			}
 			return supersessionDetail{}, fmt.Errorf("checking claimed issue %s#%d for PR %s#%d: %w", claim.Repo, claim.Issue, prRepo, pr.GetNumber(), err)
 		}
+		checked++
 		if !strings.EqualFold(issue.GetState(), "closed") {
 			// An issue this PR claims to close is still open, so the PR is
 			// still live work whatever happened to its other claims. Before
@@ -393,6 +478,13 @@ func (c *Client) detectSupersessionDetail(ctx context.Context, prRepo string, pr
 		if err != nil {
 			return supersessionDetail{}, err
 		}
+		if ok && c.issueReopenedSince(ctx, claim.Repo, claim.Issue, resolved.MergedAt) {
+			// The issue was reopened after this closer merged (a CI-alert
+			// workflow reusing one issue, hivecommons/hive#23267), so the
+			// close that stands now is not this closer's: whoever closed it
+			// again did, and the old merge did not supersede this PR.
+			ok = false
+		}
 		if ok && c.supersessionFollowsCloser(prRepo, pr, resolved) {
 			// Opened after this closer merged and naming it: the PR builds
 			// on the merged change, so that closer did not supersede it.
@@ -402,6 +494,10 @@ func (c *Client) detectSupersessionDetail(ctx context.Context, prRepo string, pr
 			det.candidate = claim
 			det.closer = resolved
 		}
+	}
+	if checked == 0 {
+		// Every claim named a missing issue: nothing to judge.
+		return supersessionDetail{}, nil
 	}
 	det.allClosingClosed = true
 	det.closingClaims = claims[0].Closing
@@ -545,6 +641,28 @@ func sameRepoPullURL(rawURL, owner, repo string, number int) bool {
 	return strings.EqualFold(strings.TrimSuffix(u.Path, "/"), want)
 }
 
+// issueReopenedSince reports whether the issue's timeline holds a reopened
+// event after since (a closer's merge time). A zero since or a timeline read
+// failure answers false, which keeps the closer as before this check.
+func (c *Client) issueReopenedSince(ctx context.Context, repo string, issue int, since time.Time) bool {
+	if since.IsZero() {
+		return false
+	}
+	events, err := c.IssueTimelineSince(ctx, repo, issue, since)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Debug("supersession sweep: reading issue timeline for reopens failed", "issue", repo+"#"+strconv.Itoa(issue), "error", err)
+		}
+		return false
+	}
+	for _, ev := range events {
+		if ev.Event == "reopened" {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) issueClosingCommit(ctx context.Context, owner, repo string, issue int) (string, error) {
 	opts := &gh.ListOptions{PerPage: 100}
 	latest := ""
@@ -573,12 +691,17 @@ func (c *Client) prFileSets(ctx context.Context, owner, repo string, openPR int,
 	if err != nil {
 		return nil, nil, err
 	}
-	closerOwner, closerRepoName := c.splitRepo(closer.Repo)
-	closerFiles, err = c.prFileSet(ctx, closerOwner, closerRepoName, closer.Number)
+	closerFiles, err = c.closerFileSet(ctx, closer)
 	if err != nil {
 		return nil, nil, err
 	}
 	return openFiles, closerFiles, nil
+}
+
+// closerFileSet reads the merged closer's files from its own repository.
+func (c *Client) closerFileSet(ctx context.Context, closer supersessionCloser) (map[string]bool, error) {
+	closerOwner, closerRepoName := c.splitRepo(closer.Repo)
+	return c.prFileSet(ctx, closerOwner, closerRepoName, closer.Number)
 }
 
 func (c *Client) prFileSet(ctx context.Context, owner, repo string, number int) (map[string]bool, error) {
@@ -603,6 +726,30 @@ func (c *Client) prFileSet(ctx context.Context, owner, repo string, number int) 
 	return out, nil
 }
 
+// supersessionApprovedForHead reports whether store carries a recorded
+// `/hive decision approve` for pr's current head: the maintainer's answer to
+// "is this still wanted" (hivecommons/hive#22165). A stale approval recorded
+// against an earlier head does not count — the sweep must re-ask once the
+// head moves. A nil store (not wired, or no approval on file) is "no".
+//
+// owner and repoName are passed separately rather than as the sweep's own
+// prRepo, which is the bare name from project.repos (ProjectConfig.Repos
+// holds each repo without its org). Every writer of this store
+// (tryUnparkPullRequest, the automerge engine) keys its record as
+// owner+"/"+repoName, so looking it up by the bare name alone never matches
+// and the recorded approval never lifts the park (hivecommons/hive#22986).
+func supersessionApprovedForHead(store review.HumanChangeRequestStore, owner, repoName string, pr *gh.PullRequest) bool {
+	if store == nil || pr == nil || pr.GetHead() == nil {
+		return false
+	}
+	head := strings.TrimSpace(pr.GetHead().GetSHA())
+	if head == "" {
+		return false
+	}
+	req, ok := store.For(owner+"/"+repoName, pr.GetNumber(), head)
+	return ok && req.IsApproval()
+}
+
 // supersessionDecisionNotice leads a contributor PR's notice with the one call
 // the repo operator has to make, not a request for code review
 // (hivecommons/hive#13116). operator is the repository owner, who can merge or
@@ -616,7 +763,7 @@ func supersessionDecisionNotice(operator string, closer supersessionCloser, note
 	switch note {
 	case supersessionReasonKeptOpen:
 		// The decision is already recorded on the PR; do not reopen it.
-		return fmt.Sprintf("An operator chose to keep this PR open (label `%s`), so the sweep will not close it even though #%d already merged and closed the claimed issue. Remove the label to let the sweep decide again.", SupersessionKeepOpenLabel, closer.Number)
+		return fmt.Sprintf("An operator chose to keep this PR open (label `%s`, or `/hive decision approve`), so the sweep will not close it even though #%d already merged and closed the claimed issue. Remove the label, or reply `/hive decision close superseded by #%d`, to let the sweep decide again.", SupersessionKeepOpenLabel, closer.Number, closer.Number)
 	case supersessionReasonExtraFiles:
 		return fmt.Sprintf("**Decision needed (%s):** #%d already merged and closed the claimed issue, but %s. Recommended: **keep open** until the extra changes are reviewed, or close as superseded if they are not wanted. Another option: merge anyway.", addressee, closer.Number, note)
 	}

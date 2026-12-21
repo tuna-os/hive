@@ -17,6 +17,12 @@ import (
 // is advice, and `reviewEventToAPI` accepted all three verbs on any PR whoever
 // wrote it. With review.all_authors on, one badly-worded kick was enough to put
 // an approving review on an outside contributor's PR.
+//
+// One exception, opt-in per repo: review_event: request_changes
+// (hivecommons/hive#20137) lets the relay itself choose REQUEST_CHANGES for a
+// blocking verdict on the current head, and that review skips this guard
+// (review_request_changes.go). An agent's own approve or request_changes is
+// still guarded on every repo.
 
 // contributorCommentOnlyFallbackBody is the review body used when an APPROVE
 // on a contributor PR is downgraded and the request carried no body of its own.
@@ -118,4 +124,11 @@ func (c *Client) sentinelReviewBlockReason(ctx context.Context, repo string, num
 		return blocked, nil
 	}
 	return "", nil
+}
+
+// ContributorCommentBody is contributorCommentBody for the relays outside
+// this package (the forge request relay, hivecommons/hive#22074): a verdict
+// downgraded to a comment still needs a body, and the fallback names why.
+func ContributorCommentBody(body string) string {
+	return contributorCommentBody(body)
 }

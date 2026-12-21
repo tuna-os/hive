@@ -66,18 +66,30 @@ const (
 	// WebhookReasonNoDeliveries: the secret is set but no verified delivery
 	// is inside the health window (none ever, or none while GitHub was busy).
 	WebhookReasonNoDeliveries = "no_deliveries"
+	// WebhookReasonOwnerChosePolling: the owner declared this hive
+	// polling-only (github.webhooks.polling_only, #23188) because it cannot
+	// receive webhooks at all. It is never recorded by the tracker; the
+	// dashboard stamps it onto the snapshot at serve time so polling reads
+	// as a deliberate, visible choice rather than a silent fallback.
+	WebhookReasonOwnerChosePolling = "owner_chose_polling"
+	// WebhookReasonNotReachable: this hive has never accepted a delivery and
+	// its payload URL names a host GitHub cannot reach (a private, loopback,
+	// link-local or CGNAT address, or a tailnet, mDNS, private-network or
+	// single-label name; #23269). Like owner_chose_polling it is stamped by the dashboard at
+	// serve time, never recorded by the tracker.
+	WebhookReasonNotReachable = "not_reachable"
 )
 
 // webhookReasonNoSecret*Text are the plain-words mode_reason for
 // WebhookReasonNoSecret: with deliveries arriving, and with none yet.
 const (
-	webhookReasonNoSecretRejectedText = "no GITHUB_WEBHOOK_SECRET on this spoke; relayed deliveries are rejected with 503"
-	webhookReasonNoSecretIdleText     = "no GITHUB_WEBHOOK_SECRET on this spoke; webhooks are off"
+	webhookReasonNoSecretRejectedText = "no GITHUB_WEBHOOK_SECRET on this spoke; relayed deliveries are rejected with 503" // #nosec G101 -- status message naming the env var; no secret value
+	webhookReasonNoSecretIdleText     = "no GITHUB_WEBHOOK_SECRET on this spoke; webhooks are off"                         // #nosec G101 -- status message naming the env var; no secret value
 )
 
 // WebhookSecretEnvVar names the GitHub App webhook HMAC secret a spoke
 // verifies /api/webhook/github deliveries with.
-const WebhookSecretEnvVar = "GITHUB_WEBHOOK_SECRET"
+const WebhookSecretEnvVar = "GITHUB_WEBHOOK_SECRET" // #nosec G101 -- env var name, not a secret value
 
 // WebhookSecretConfigured reports whether GITHUB_WEBHOOK_SECRET is set (non-blank)
 // in this process. Only the yes/no ever leaves this function: the value, its

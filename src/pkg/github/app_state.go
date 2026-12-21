@@ -300,6 +300,20 @@ type AppAuthDiagnosis struct {
 	Account string
 	// ExpectedAccount is the org/user this hive targets.
 	ExpectedAccount string
+	// AccountType is "User" or "Organization" for the installation account;
+	// it picks the personal or organization settings URL form. Empty keeps
+	// the organization form.
+	AccountType string
+	// AppSlug names the App for its Permissions & events page link.
+	AppSlug string
+	// AppOwner is the login that OWNS the App (GET /app .owner.login), and
+	// AppOwnerType is "User" or "Organization" for it. These are NOT the
+	// installation account: an App owned by one org can be installed on
+	// another, and building the permissions link from the installation account
+	// 404s in that case. Empty means "owner unknown" and AppPermissionsURL
+	// returns no link rather than guessing one.
+	AppOwner     string
+	AppOwnerType string
 	// InstallationID is the installation this hive is configured to use.
 	InstallationID int64
 	// IssuesPerm is the granted issues permission, when the installation
@@ -578,7 +592,7 @@ func (d AppAuthDiagnosis) Message() string {
 			"Please contact your hub administrator."
 
 	case AppStateNotInstalled:
-		return fmt.Sprintf("The KubeStellar Hive GitHub App is not installed on %s. "+
+		return fmt.Sprintf("The Hive GitHub App is not installed on %s. "+
 			"Until it is, agents cannot read issues or open pull requests. Install it from the link on this banner.", owner)
 
 	case AppStateWrongInstallation:

@@ -92,6 +92,8 @@ func (c *customersDashboard) searchOnAccept(person string, ident customers.Ident
 	run := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), customersMentionTimeout)
 		defer cancel()
+		// The profile fields are filled by the profile fill
+		// (customers.profile_fill, #19302), not by this search.
 		res := c.mentions.Run(ctx, person, ident)
 		if c.logger == nil || res.Skipped == customers.SkipDisabled {
 			return
@@ -108,8 +110,8 @@ func (c *customersDashboard) searchOnAccept(person string, ident customers.Ident
 }
 
 // customersMentionConfig is the config the accept-time search reads on every
-// call: the immutable snapshot the governor publishes after each reload,
-// falling back to the boot config before the first one.
+// call: the immutable snapshot published after each reload and each config
+// save, falling back to the boot config before the first one.
 func (b *boot) customersMentionConfig() *config.Config {
 	if cfg := b.sweepConfig.Load(); cfg != nil {
 		return cfg

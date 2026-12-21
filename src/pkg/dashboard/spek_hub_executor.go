@@ -21,8 +21,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/hivecommons/hive/crux/agent"
-	"github.com/hivecommons/hive/crux/logscrub"
+	"github.com/hivecommons/crux/agent"
+	"github.com/hivecommons/crux/logscrub"
 	"github.com/hivecommons/hive/pkg/agentaudit"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/timeline"
@@ -45,7 +45,7 @@ const (
 	spekHubLeaseRenewInterval = 5 * time.Minute
 	// SpekHubCloneCredentialFilePrefix names the per-clone git credential
 	// store files written beside the shared clones.
-	SpekHubCloneCredentialFilePrefix = ".hive-git-credentials-"
+	SpekHubCloneCredentialFilePrefix = ".hive-git-credentials-" // #nosec G101 -- temp file name prefix, not a credential
 	// spekHubCloneCredentialMaxAge matches the lifetime of the installation
 	// token a credential file holds; an older file is never in use.
 	spekHubCloneCredentialMaxAge = time.Hour
@@ -72,16 +72,24 @@ type StageExecutionTracker interface {
 }
 
 type SpekHubExecutor struct {
-	Server    *Server
-	Config    config.RunsConfig
-	Backend   string
-	Model     string
-	Identity  string
-	CloneAuth SpekHubCloneAuth
-	Logger    *slog.Logger
-	Exec      func(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error)
-	CloneURL  func(repo string) string
-	Artifact  func(runKey string) string
+	Server  *Server
+	Config  config.RunsConfig
+	Backend string
+	Model   string
+	// ReasoningEffort is the configured hub-executor reasoning effort
+	// (runs.spektacular.hub_executor.reasoning_effort), passed to the
+	// stage CLI the same way agent sessions pass theirs.
+	ReasoningEffort string
+	Identity        string
+	CloneAuth       SpekHubCloneAuth
+	Logger          *slog.Logger
+	Exec            func(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error)
+	// LookPath resolves the spektacular binary before a stage launches. Nil
+	// means exec.LookPath when Exec is nil (real processes) and no check
+	// when Exec is an injected double.
+	LookPath func(file string) (string, error)
+	CloneURL func(repo string) string
+	Artifact func(runKey string) string
 
 	tickMu   sync.Mutex
 	mu       sync.Mutex
@@ -166,13 +174,14 @@ type FrontendSpektacularHubExecutor struct {
 
 func NewSpekHubExecutor(s *Server, runs config.RunsConfig, backend, model string, cloneAuth SpekHubCloneAuth, logger *slog.Logger) *SpekHubExecutor {
 	return &SpekHubExecutor{
-		Server:    s,
-		Config:    runs,
-		Backend:   runs.Spektacular.HubExecutor.BackendOrDefault(backend),
-		Model:     firstSpekNonEmpty(strings.TrimSpace(runs.Spektacular.HubExecutor.Model), strings.TrimSpace(model)),
-		Identity:  runs.Spektacular.HubExecutor.IdentityOrDefault(),
-		CloneAuth: cloneAuth,
-		Logger:    logger,
+		Server:          s,
+		Config:          runs,
+		Backend:         runs.Spektacular.HubExecutor.BackendOrDefault(backend),
+		Model:           firstSpekNonEmpty(strings.TrimSpace(runs.Spektacular.HubExecutor.Model), strings.TrimSpace(model)),
+		ReasoningEffort: runs.Spektacular.HubExecutor.NormalizedReasoningEffort(),
+		Identity:        runs.Spektacular.HubExecutor.IdentityOrDefault(),
+		CloneAuth:       cloneAuth,
+		Logger:          logger,
 	}
 }
 
@@ -619,6 +628,14 @@ func (e *SpekHubExecutor) executeStage(parent context.Context, st spekHubStage) 
 		// the generation instead of treating it like retryable infrastructure.
 		return err
 	}
+	if err := e.checkBinary(); err != nil {
+		// An image whose spektacular download was skipped (the layer only
+		// warns) would otherwise back off on `spektacular init` as a
+		// workspace failure indefinitely, or run an agent that cannot drive
+		// the stage and fail later on an opaque exec error. Fail the
+		// generation here, with the reason on the run (hivecommons/hive#20858).
+		return err
+	}
 	if err := e.prepareWorkspace(ctx, st); err != nil {
 		return &spekHubInfraError{err: err}
 	}
@@ -665,7 +682,7 @@ func (e *SpekHubExecutor) executeStage(parent context.Context, st spekHubStage) 
 	if err := writeSpekHubPrompt(worktree, prompt); err != nil {
 		return err
 	}
-	cmd, err := agent.HeadlessPromptCommand(e.backend(), e.Model, spekHubPromptRelPath)
+	cmd, err := agent.HeadlessPromptCommandWithEffort(e.backend(), e.Model, e.ReasoningEffort, spekHubPromptRelPath)
 	if err != nil {
 		return err
 	}
@@ -1382,17 +1399,91 @@ func (s spekHubArtifactStatus) JoinKey() string {
 	return strings.TrimSpace(s.Name)
 }
 
+// spekStatusReport is the subset of `spektacular status <name> --format
+// json` (spektacular internal/status.Report) the hub executor reads: the
+// specs listed for the name, each with its plan, and the workflow in
+// progress. The per-kind `spec status` / `plan status` verbs were removed
+// upstream in 0.25.0 (hivecommons/hive#20838).
+type spekStatusReport struct {
+	Workflow *struct {
+		Kind           string   `json:"kind"`
+		Name           string   `json:"name"`
+		CompletedSteps []string `json:"completed_steps"`
+	} `json:"workflow"`
+	Specs []json.RawMessage `json:"specs"`
+}
+
+// spekStatusEntry is one spec, or its plan, in the status report.
+type spekStatusEntry struct {
+	Name           string          `json:"name"`
+	DocumentStatus string          `json:"document_status"`
+	CurrentStep    string          `json:"current_step"`
+	Plan           json.RawMessage `json:"plan"`
+}
+
 func (e *SpekHubExecutor) spekStatus(ctx context.Context, worktree string, env []string, kind, artifact string) (spekHubArtifactStatus, error) {
-	out, err := e.runner()(ctx, worktree, env, e.binary(), kind, "status", artifact)
+	out, err := e.runner()(ctx, worktree, env, e.binary(), "status", artifact, "--format", "json")
 	if err != nil {
-		return spekHubArtifactStatus{}, fmt.Errorf("spektacular %s status %s: %w: %s", kind, artifact, err, tailString(scrubSpekHubOutput(string(out)), spekHubOutputTailBytes))
+		return spekHubArtifactStatus{}, fmt.Errorf("spektacular status %s: %w: %s", artifact, err, tailString(scrubSpekHubOutput(string(out)), spekHubOutputTailBytes))
 	}
-	var st spekHubArtifactStatus
-	if err := json.Unmarshal(bytes.TrimSpace(out), &st); err != nil {
+	var report spekStatusReport
+	if err := json.Unmarshal(bytes.TrimSpace(out), &report); err != nil {
 		return spekHubArtifactStatus{}, err
 	}
-	_ = json.Unmarshal(bytes.TrimSpace(out), &st.Raw)
+	raw, entry, found, err := spekReportEntry(report.Specs, artifact)
+	if err != nil {
+		return spekHubArtifactStatus{}, fmt.Errorf("spektacular status %s: %w", artifact, err)
+	}
+	if !found {
+		return spekHubArtifactStatus{}, fmt.Errorf("spektacular status %s: artifact_not_found: the report lists no spec named %q", artifact, artifact)
+	}
+	if kind == StagePlan {
+		plan := bytes.TrimSpace(entry.Plan)
+		if len(plan) == 0 || bytes.Equal(plan, []byte("null")) {
+			return spekHubArtifactStatus{}, fmt.Errorf("spektacular status %s: artifact_not_found: spec %q has no plan yet", artifact, entry.Name)
+		}
+		raw = plan
+		entry = spekStatusEntry{}
+		if err := json.Unmarshal(plan, &entry); err != nil {
+			return spekHubArtifactStatus{}, err
+		}
+		// The plan must be the requested artifact's own, as the runner's
+		// statusReport.plan requires; never another document's status.
+		if bareArtifactName(entry.Name) != bareArtifactName(artifact) {
+			return spekHubArtifactStatus{}, fmt.Errorf("spektacular status %s: plan %q does not match requested %q", artifact, entry.Name, artifact)
+		}
+	}
+	st := spekHubArtifactStatus{Name: entry.Name, DocumentStatus: entry.DocumentStatus, CurrentStep: entry.CurrentStep}
+	if w := report.Workflow; w != nil && w.Kind == kind && w.Name == entry.Name {
+		st.CompletedSteps = append([]string(nil), w.CompletedSteps...)
+	}
+	_ = json.Unmarshal(raw, &st.Raw)
 	return st, nil
+}
+
+// spekReportEntry picks the spec named artifact from the report's specs,
+// matching on bareArtifactName (pkg/spektacular ArtifactKey's twin) as the
+// runner's statusReport.spec does.
+// There is deliberately no single-entry fallback: upstream resolves a plan
+// name through its `spec:` frontmatter and an epic name to its members, so a
+// report for X can list one spec S != X, and taking it would report S's status
+// as X's (#8227 no-rebind, hivecommons/hive#20858). found is false when no
+// listed spec has the name; err is set only for a malformed entry.
+func spekReportEntry(specs []json.RawMessage, artifact string) (raw json.RawMessage, entry spekStatusEntry, found bool, err error) {
+	want := bareArtifactName(artifact)
+	if want == "" {
+		return nil, spekStatusEntry{}, false, nil
+	}
+	for _, r := range specs {
+		var e spekStatusEntry
+		if err := json.Unmarshal(r, &e); err != nil {
+			return nil, spekStatusEntry{}, false, fmt.Errorf("decoding status report spec: %w", err)
+		}
+		if bareArtifactName(e.Name) == want {
+			return r, e, true, nil
+		}
+	}
+	return nil, spekStatusEntry{}, false, nil
 }
 
 // finalArtifact reports whether the stage's artifact already exists in the
@@ -2072,6 +2163,23 @@ func (e *SpekHubExecutor) binary() string {
 	return e.Config.Spektacular.BinaryOrDefault()
 }
 
+// checkBinary reports an error when the spektacular binary the stage drives
+// does not resolve. See LookPath for when the check runs.
+func (e *SpekHubExecutor) checkBinary() error {
+	look := e.LookPath
+	if look == nil {
+		if e.Exec != nil {
+			return nil
+		}
+		look = exec.LookPath
+	}
+	binary := e.binary()
+	if _, err := look(binary); err != nil {
+		return fmt.Errorf("spektacular binary %q is not installed, so the stage was not launched (the image's spektacular download may have been skipped, or runs.spektacular.binary is wrong): %w", binary, err)
+	}
+	return nil
+}
+
 func (e *SpekHubExecutor) stagePrompt(st spekHubStage, worktree, artifact string) string {
 	if st.stage == StagePlan {
 		// Spektacular resolves a plan's spec by the plan name, so the plan
@@ -2205,9 +2313,9 @@ func spekHubStagePromptWithBinary(stage, repo string, number int, runKey, title,
 	// Spektacular stores documents under an ID-prefixed name (`<id>-<slug>`
 	// or `000001_<slug>`) and only resolves that full name, so the prompt
 	// must steer every status/file command (and the plan name) to it.
-	stageNoun, cliSteps := "spec", fmt.Sprintf("Use the `%[1]s` CLI configured for this run: run `%[1]s spec new --data '{\"name\":\"%[2]s\"}'` (if `.spektacular/specs/` already holds a spec named `<id>-%[2]s` or `<id>_%[2]s`, continue that spec instead of creating another). Spektacular stores the spec under that ID-prefixed name — the spec file name under `.spektacular/specs/` without `.md` (e.g. `20260102150405-%[2]s`), referred to below as `<spec-id>`; every other spec command needs `<spec-id>`, not `%[2]s`. Follow each step it returns (`%[1]s spec status <spec-id>` shows the current step and its instruction; `%[1]s spec file ...` reads/writes the spec document) until the spec's `document_status` is `final`. Do not implement code, do not commit, do not push, do not open PRs. Stop when `%[1]s spec status <spec-id>` reports `document_status: final`.", cli, artifact)
+	stageNoun, cliSteps := "spec", fmt.Sprintf("Use the `%[1]s` CLI configured for this run: run `%[1]s spec new --data '{\"name\":\"%[2]s\"}'` (if `.spektacular/specs/` already holds a spec named `<id>-%[2]s` or `<id>_%[2]s`, continue that spec instead of creating another). Spektacular stores the spec under that ID-prefixed name — the spec file name under `.spektacular/specs/` without `.md` (e.g. `20260102150405-%[2]s`), referred to below as `<spec-id>`; every other spec command needs `<spec-id>`, not `%[2]s`. Follow each step it returns (`%[1]s status <spec-id> --format json` reports the spec's `document_status` and `current_step`; `%[1]s spec goto --data '{\"step\":\"<step>\"}'` returns a step's instruction again; `%[1]s spec file ...` reads/writes the spec document, addressed as `<spec-id>`) until the spec's `document_status` is `final`. Do not implement code, do not commit, do not push, do not open PRs. Stop when `%[1]s status <spec-id> --format json` reports the spec's `document_status` as `final`.", cli, artifact)
 	if stage == StagePlan {
-		stageNoun, cliSteps = "plan", fmt.Sprintf("Use the `%[1]s` CLI configured for this run: run `%[1]s plan new --data '{\"name\":\"%[2]s\"}'`, then follow each step it returns (`%[1]s plan status %[2]s` shows the current step and its instruction; `%[1]s plan file ...` reads/writes the plan document under `%[2]s/`) until the plan's `document_status` is `final`. The plan name must be the spec's full ID-prefixed name (the spec file name under `.spektacular/specs/` without `.md`); if `%[2]s` is not, use that full spec name in every plan command instead, otherwise the plan cannot find its spec and `plan file write` is rejected. Do not implement code, do not commit, do not push, do not open PRs. Stop when `%[1]s plan status %[2]s` reports `document_status: final`.", cli, artifact)
+		stageNoun, cliSteps = "plan", fmt.Sprintf("Use the `%[1]s` CLI configured for this run: run `%[1]s plan new --data '{\"name\":\"%[2]s\"}'`, then follow each step it returns (`%[1]s status %[2]s --format json` reports the plan's `document_status` and `current_step` under `specs[].plan`; `%[1]s plan file ...` reads/writes the plan documents, addressed as `%[2]s <document>`, e.g. `%[1]s plan file read %[2]s plan`) until the plan's `document_status` is `final`. The plan name must be the spec's full ID-prefixed name (the spec file name under `.spektacular/specs/` without `.md`); if `%[2]s` is not, use that full spec name in every plan command instead, otherwise the plan cannot find its spec and `plan file write` is rejected. Do not implement code, do not commit, do not push, do not open PRs. Stop when `%[1]s status %[2]s --format json` reports the plan's `document_status` as `final`.", cli, artifact)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Hive-Run: %s\n\n", runKey)

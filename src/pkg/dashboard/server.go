@@ -21,9 +21,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/agentsmd"
-	"github.com/hivecommons/hive/crux/watchdog"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/agentsmd"
+	"github.com/hivecommons/crux/watchdog"
 	"github.com/hivecommons/hive/pkg/acmmadvisor"
 	"github.com/hivecommons/hive/pkg/advisor"
 	"github.com/hivecommons/hive/pkg/compliance"
@@ -110,17 +110,77 @@ var proxyProofRequired = true
 // starve consumers. The counter resets on every publish.
 const staleDropStarvationThreshold = 5
 
+// etagEvictionWindow keeps eviction baselines at least etagEvictionWindowSpan
+// apart. The warning compares against the older baseline, so every probe in a
+// window sees the same verdict regardless of how many pollers read it.
+type etagEvictionWindow struct {
+	mu         sync.Mutex
+	cur, older int64
+	curAt      time.Time
+	hasOlder   bool
+}
+
+const etagEvictionWindowSpan = 5 * time.Minute
+
+func (w *etagEvictionWindow) baseline(evictions int64, now time.Time) int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.curAt.IsZero() {
+		w.cur, w.curAt = evictions, now
+		return evictions
+	}
+	if now.Sub(w.curAt) >= etagEvictionWindowSpan {
+		w.older, w.hasOlder = w.cur, true
+		w.cur, w.curAt = evictions, now
+	}
+	if w.hasOlder {
+		return w.older
+	}
+	return w.cur
+}
+
 type Server struct {
+	// etagEvictions tracks cache evictions across deep-health probes so the
+	// check can tell a cache that keeps evicting from one that merely filled
+	// once, without one probe hiding the signal from the next.
+	etagEvictions etagEvictionWindow
+
 	nativeQueueTracker  nativeQueueTrackerRuntime
+	ask                 askRuntime         // Ask AI help asker, built on first use (#19183)
+	buzzsaw             buzzsawRuntime     // Buzzsaw CI panel cache (#24523)
+	consoleDiag         consoleDiagRuntime // contributor console diagnostics store, opened on first use (#22612)
 	integration         integrationRuntime
-	webhookNoSecretOnce sync.Once               // warn once per process about a missing webhook secret (#13666)
+	webhookSigWarnMu    sync.Mutex     // guards webhookSigWarnAt
+	webhookSigWarnAt    time.Time      // last WARN for a bad webhook signature (#22759)
+	webhookNoSecretOnce sync.Once      // warn once per process about a missing webhook secret (#13666)
+	prGateOnce          sync.Once      // builds the PR gate on first use (#19038)
+	prGate              *github.PRGate // nil until built, and when no GitHub client is configured
+	githubReach         atomic.Pointer[github.ReachabilityTracker]
 	webhookRelaySeen    webhookRelayReplayCache // hub-relayed delivery IDs already accepted (#17911)
 
+	// filedForHelpReleases maps owner/repo#N (lower case) to when a
+	// maintainer released that issue to its filer from the dashboard
+	// (api_repo_item_release_filed_for_help.go, hivecommons/hive#24141).
+	filedForHelpReleases sync.Map
+
 	feedbackRefreshBackoff feedbackBackoff
+
+	// agentRoutes is the effective backend and model of each enabled agent,
+	// read once per request for gateway pricing (#20934).
+	agentRoutes atomic.Pointer[agentRoutesSnapshot]
+
+	// taskWF is the task workflow runner, tokens and hook rate limiter
+	// (api_task_workflows.go, hivecommons/hive#20642). Empty while
+	// workflow.tasks.enabled is off, and every task workflow route 404s.
+	taskWF taskWorkflowsState
 
 	// forgeProbe caches the github_auth token probe so a dead forge host
 	// cannot hold HealthSummary past forgeProbeBudget (health_forge_probe.go).
 	forgeProbe forgeProbeState
+
+	// forgejoKeys holds the served forgejo.integration key list and its rate
+	// limiter (forgejo_key_list.go, #19996).
+	forgejoKeys forgejoKeyListState
 
 	// mergeTrains remembers the trains between tracker builds: the hourly
 	// "merge train stalled" activity-log line per train and each member's
@@ -131,6 +191,9 @@ type Server struct {
 	// (api_chat_grounded.go); created lazily by chatGroundedSlots.
 	chatGroundedOnce     sync.Once
 	chatGroundedInflight chan struct{}
+	// chatConfigProposals holds pending chat config proposals (#19978).
+	// In memory only: a restart drops them.
+	chatConfigProposals chatConfigProposalStore
 
 	// matrix is the dashboard.matrix line source (matrix_source.go); nil
 	// until MatrixObserver is called with an active config.
@@ -148,13 +211,19 @@ type Server struct {
 	sweepCadence map[string]sweepCadence
 	statusMu     sync.RWMutex
 	status       *StatusPayload
-	sseClients   map[chan []byte]struct{}
-	sseMu        sync.Mutex
-	sseDropped   int       // events dropped since the last summary warning; guarded by sseMu
-	sseDropWarn  time.Time // last summary warning; guarded by sseMu
-	logger       *slog.Logger
-	mux          *http.ServeMux
-	deps         *Dependencies
+	// flowBalance is the auto-balancer's in-memory last-suggestion state
+	// (flow_balance.go, hivecommons/hive#22459). Deliberately not persisted.
+	flowBalance flowBalanceState
+	sseClients  map[chan []byte]struct{}
+	sseMu       sync.Mutex
+	sseDropped  int       // events dropped since the last summary warning; guarded by sseMu
+	sseDropWarn time.Time // last summary warning; guarded by sseMu
+	// agentActivityDebounce guards the sub-second debounce for activity-driven
+	// agent-status broadcasts (hivecommons/hive#22386).
+	agentActivityDebounce *time.Timer
+	logger                *slog.Logger
+	mux                   *http.ServeMux
+	deps                  *Dependencies
 
 	// benchmarksPub is the hourly hivecommons/benchmarks publisher state
 	// (api_benchmarks.go), built lazily by benchmarks().
@@ -178,6 +247,10 @@ type Server struct {
 	// (api_repo_item_decision_reroute.go); zero/nil use the real clock.
 	adoptNowWait     time.Duration
 	rerouteAfterFunc func(time.Duration, func())
+	// adoptWorkflowFence remembers the PR heads whose files the decision
+	// endpoint found to edit workflow or action files, so the row stops
+	// offering Adopt now there (adopt_workflow_fence.go).
+	adoptWorkflowFence adoptWorkflowFenceCache
 	// rerouteCandidates overrides the contribute hub as the tracker's
 	// online-clanker source for the Reroute submenu; tests only.
 	rerouteCandidates func(author string) []RerouteCandidate
@@ -188,6 +261,12 @@ type Server struct {
 	// the status snapshot, served until its TTL lapses (stage_tracker_build.go).
 	stageTrackerCache   stageTrackerCache
 	stageTrackerCacheMu sync.Mutex
+	// prMergeOperators remembers who asked for a direct dashboard merge
+	// between the click and the pr_merged audit line (pr_transition_hook.go):
+	// the merge's own audit entry is written by the merge call, before the
+	// repo_item_decision_merge row that names the operator.
+	prMergeOperatorMu sync.Mutex
+	prMergeOperators  map[string]prMergeOperatorNote
 	// stageTrackerBuild is the one rebuild in flight, nil when none; it is
 	// guarded by stageTrackerCacheMu, which is never held across the build.
 	stageTrackerBuild *stageTrackerBuild
@@ -233,6 +312,20 @@ type Server struct {
 	// "Merged" chip (merged_ledger.go); built lazily by mergedLedger.
 	merged     *MergedLedger
 	mergedOnce sync.Once
+	// clanker is the clanker MTTR / rework ledger (clanker_resolution.go,
+	// hivecommons/hive#20604); built lazily by clankerLedger.
+	clanker     *clankerLedger
+	clankerOnce sync.Once
+	// clankerModeState is the clanker-requested policy's mode-entry state
+	// (clanker_mode_entries.go, hivecommons/hive#23935); built lazily by
+	// ClankerModeEntries.
+	clankerModeState *clankerModeEntries
+	clankerModeOnce  sync.Once
+	// clankerLaneStore is the in-memory claim registry behind the generic
+	// role-work surface (api_clanker_role_work.go, hivecommons/hive#25060);
+	// built lazily by clankerLaneClaims.
+	clankerLaneStore *clankerLaneClaimStore
+	clankerLaneOnce  sync.Once
 	// recentlyClosed is the in-memory list behind
 	// StageTrackerResponse.RecentlyClosed (stage_tracker_recently_closed.go).
 	recentlyClosedMu sync.Mutex
@@ -253,7 +346,14 @@ type Server struct {
 	gatewayHealthOnce sync.Once
 	gatewayHealth     *serverGatewayHealthStore
 
+	// agentConfigMu serialises the agent config section writers. Each holds it
+	// from its first read of the current values through mutation and save,
+	// so two writes cannot interleave. Lock order: agentConfigMu, then the
+	// config's saveMu (#19788).
+	agentConfigMu sync.Mutex
+
 	acmmEvalMu       sync.RWMutex
+	acmmIssueMu      sync.Mutex
 	acmmEvalCache    *ACMMEvaluation
 	acmmEvalCachedAt time.Time
 
@@ -422,12 +522,32 @@ type Server struct {
 	// any anonymous poller could race the operator and steal the session).
 	deviceFlowID string
 
+	// forgeOAuthFlows holds the pending GitLab/Gitea sign-in states
+	// (api_forge_oauth.go, hivecommons/hive#22087), the authorization-code
+	// analogue of the device flow above: the start route mints a single-use
+	// state, the public callback must present it, and each entry expires on
+	// its own so an abandoned browser cannot grow the map.
+	forgeOAuthMu    sync.Mutex
+	forgeOAuthFlows map[string]forgeOAuthFlow
+
 	// ownerIdentityFlow is the in-progress consent for the hive owner's
 	// GitHub identity (hivecommons/hive#18197, api_github_owner_identity.go);
 	// separate from the login device flow above because it asks for a scope
 	// and persists a token, which login never does.
 	ownerIdentityFlowMu sync.Mutex
 	ownerIdentityFlow   *ownerIdentityFlow
+
+	// PAT rotation (hivecommons/hive#19633, api_github_token.go) runs under
+	// githubConfigMu, the same lock PUT /api/config/github and installation
+	// discovery take, so it cannot interleave with an App setup. These two
+	// fields are guarded by it: githubTokenVerified is the last token this
+	// process verified (fingerprint, login, when; never the token) and
+	// githubTokenRejectedAt is when a candidate token last failed
+	// verification, which starts the cooldown on further attempts.
+	// githubTokenNow is a test clock; nil means time.Now.
+	githubTokenVerified   *githubTokenVerification
+	githubTokenRejectedAt time.Time
+	githubTokenNow        func() time.Time
 
 	// userSessions maps a random opaque session id (stored in the client's
 	// hive_session cookie on direct-route spokes) to the authenticated user.
@@ -438,6 +558,9 @@ type Server struct {
 	// sessionStorePath, when non-empty, persists userSessions across restarts
 	// (see EnableSessionPersistence). Guarded by sessionMu.
 	sessionStorePath string
+	// githubLinkRevokes is the owner's GitHub login link revocation list
+	// (github_link.go, #19992).
+	githubLinkRevokes githubLinkRevocations
 
 	// Sessions (api_sessions.go): lazily opened metadata store and the mutex
 	// serialising create/resume so the per-spoke and per-user caps hold.
@@ -448,10 +571,26 @@ type Server struct {
 	// THIS process; a `preparing` record without one is left over from a
 	// restart and is marked failed on the next reconcile. Guarded by sessionsMu.
 	sessionsPreparing map[string]bool
+	// sessionUnknownSince holds when each running session's probe started
+	// failing as unknown; past sessionUnknownGrace it counts as gone
+	// (api_sessions.go). Guarded by sessionsMu.
+	sessionUnknownSince map[string]time.Time
 	// sessionSeeds holds Inbox seeds parked for sessions being created; the
 	// background start delivers each once its session is running
 	// (api_sessions_seed.go). Guarded by sessionsMu.
 	sessionSeeds map[string]*sessionSeed
+	// sessionPublishing holds the ids with a publish in flight
+	// (api_sessions_publish.go), so a double click cannot file twice.
+	// Guarded by sessionsMu.
+	sessionPublishing map[string]bool
+	// sessionPublishAttempts holds the outcome of each publish-request
+	// attempt by "<session id>/<attempt id>", so a dashboard whose response
+	// was lost can read what that attempt did without publishing again
+	// (api_sessions_publish_attempt.go, #23691). Guarded by sessionsMu.
+	sessionPublishAttempts map[string]*sessionPublishAttempt
+	// sessionPublishGH overrides the GitHub writer of the publish action
+	// (tests); nil means deps.GHClient.
+	sessionPublishGH sessionPublishClient
 	// sessionAttaches are the live terminal websockets of user sessions
 	// (presence and the keyboard lease, api_sessions_keyboard.go); keyed by
 	// attach id, guarded by sessionAttachMu.
@@ -462,6 +601,11 @@ type Server struct {
 	// (api_sessions_queue.go); guarded by sessionQueuesMu.
 	sessionQueuesMu sync.Mutex
 	sessionQueues   map[string]*sessionQueue
+	// sessionTurns tracks which sessions were last seen mid-turn and since
+	// when, for the self-upgrade drain (api_sessions_midturn.go, #24513);
+	// guarded by sessionTurnsMu.
+	sessionTurnsMu sync.Mutex
+	sessionTurns   map[string]sessionTurn
 	// sessionQueueTiming overrides the workers' pacing (tests); zero = defaults.
 	sessionQueueTiming sessionQueuePacing
 	// sessionStartups holds the startup auto-answer state of running sessions
@@ -492,6 +636,9 @@ type Server struct {
 	// meetingsActions is the queue of drafts people asked the meeting
 	// persona for (hivecommons/hive#18406); nil while meetings are off.
 	meetingsActions atomic.Pointer[meetingsActionsHolder]
+	// meetingsGaps is the persona's unanswered-question store behind the
+	// Meetings panel (meetings.persona.gaps); nil while it is off.
+	meetingsGaps atomic.Pointer[meetingsGapsHolder]
 	// meetings is the meetings feature (hivecommons/hive#18292); nil
 	// holder or service while meetings are off.
 	meetings atomic.Pointer[meetingsHolder]
@@ -509,6 +656,9 @@ type Server struct {
 	mailAllow atomic.Pointer[mailallow.Store]
 
 	audit *AuditLog
+	// mergePolicyHistory caches the config_auto_merge change history the
+	// scheduler's merge-policy kick seam reads (merge_policy_history.go).
+	mergePolicyHistory mergePolicyHistoryCache
 
 	// advisorRecords holds the advisor lane's review records (#9722); nil
 	// until the composition root wires a store. advisorStatus reports whether
@@ -563,6 +713,10 @@ type Server struct {
 	hubPushedDashboardURL string
 
 	contributeHub *ContributeWSHub
+	// contributorWaitsStore is the contributor waiting list (#25003), created
+	// on first use by contributorWaits.
+	contributorWaitsMu    sync.Mutex
+	contributorWaitsStore *contributorWaitStore
 	// stageRunner is the Spektacular stage runner (hivecommons/hive#8303),
 	// installed at boot and rewired on config change (#9172); nil when
 	// runs.spektacular.enabled is off.
@@ -613,6 +767,9 @@ type Server struct {
 	// resolves to, so a rejected probe can name it without a /user round trip
 	// per 30 s re-probe. Zero value ready. See copilotTokenLogin.
 	copilotLogin copilotLoginCache
+	// accountIDs caches the signed-in account identities (#20897) shown to
+	// write-access viewers. Zero value ready. See account_identity.go.
+	accountIDs accountIdentityCache
 	// copilotSeat remembers the most recent seat-verification verdict for the
 	// current Copilot credential, so the polled auth-status endpoint can report
 	// it without a network call per poll. Zero value ready. See
@@ -621,6 +778,20 @@ type Server struct {
 
 	ready   bool
 	readyAt time.Time
+	// serving / listenerBound back /api/readyz, the readiness probe (see
+	// readiness.go). ready means "the dashboard's own wiring is up"; serving
+	// means "the hive finished booting and can answer real requests". Keeping
+	// them separate is what stops a rolling update from retiring the old pod
+	// while the new one is still booting. Guarded by servingMu.
+	servingMu      sync.RWMutex
+	serving        bool
+	servingReason  string
+	servingAt      time.Time
+	listenerBound  bool
+	listenerReason string
+	// shuttingDown is set once by MarkShuttingDown and never cleared: the
+	// process is exiting, so readiness stays closed whatever else reopens.
+	shuttingDown bool
 
 	githubAppMu         sync.RWMutex
 	githubConfigMu      sync.Mutex
@@ -639,10 +810,15 @@ type Server struct {
 	pendingGitHubAppInstallAt time.Time
 
 	systemAlertsMu sync.RWMutex
+	dataJanitor    atomic.Pointer[dataJanitorHolder] // see data_janitor.go
 	systemAlerts   []SystemAlert
 
 	hubBannerMu sync.RWMutex
 	hubBanner   *HubBannerState
+
+	// appPermHub is the hub permissions manifest state of the App permission
+	// preflight (app_permission_alert.go, #22484).
+	appPermHub appPermissionHubState
 
 	// workSourceExternalStatsMu guards the last eval cycle's reading of the
 	// configured work_source.external adapter's worksource.DisplaySource
@@ -672,6 +848,9 @@ type Server struct {
 	writebackMu      sync.RWMutex
 	writebackGate    *writeback.Gate
 	sentinelFindings sentinelFindings
+
+	overviewCardCaches // the Overview card's leaf-locked caches (overview_card_stash.go)
+
 	// hotspotSource is the merge-hotspot advisor's store (api_hotspots.go).
 	hotspotMu     sync.RWMutex
 	hotspotSource HotspotSource
@@ -681,9 +860,13 @@ type Server struct {
 	// only). Set once at startup via SetForgeAppInventoryFn; nil in tests and
 	// early boot, which the handler tolerates.
 	forgeAppInventoryFn func() ForgeAppInventory
-	swarmMu             sync.Mutex
-	swarm               *swarmStore
-	swarmAnnouncer      SwarmAnnouncer
+	// sessionTaintViewFn supplies the read-only session taint view
+	// (api_session_taint.go). Set once at startup via SetSessionTaintView;
+	// nil in tests and early boot, which the handler reports as disabled.
+	sessionTaintViewFn func() SessionTaintView
+	swarmMu            sync.Mutex
+	swarm              *swarmStore
+	swarmAnnouncer     SwarmAnnouncer
 
 	// nps rate-limits NPS feedback submissions (#9610). Zero value is ready.
 	nps npsRateLimiter
@@ -707,6 +890,7 @@ type StatusPayload struct {
 	// OverviewSlices is the Overview charts' slice taxonomy; each issue and
 	// PR row carries its slice as chart_slice (hivecommons/hive#11507).
 	OverviewSlices *OverviewSlices        `json:"overview_slices,omitempty"`
+	OverviewCard   *OverviewCard          `json:"overview_card,omitempty"` // served copy only (overview_card.go)
 	OverviewTotals FrontendOverviewTotals `json:"overviewTotals"`
 	ActionableNow  FrontendActionableNow  `json:"actionableNow"`
 	// OpenItems is the canonical open-items set the Overview tile, its
@@ -725,6 +909,9 @@ type StatusPayload struct {
 	// ReviewerAutoscale is the reviewer-lane autoscaler's snapshot
 	// (hivecommons/hive#14685); absent when autoscale is off.
 	ReviewerAutoscale *autoscale.Status `json:"reviewerAutoscale,omitempty"`
+	// ScannerAutoscale is the scanner-lane autoscaler's snapshot
+	// (hivecommons/hive#21236); absent when autoscale is off.
+	ScannerAutoscale *autoscale.Status `json:"scannerAutoscale,omitempty"`
 	// SLA is the fleet-wide Delivery SLA roll-up (spans, 30-day history,
 	// stale in-progress issues, targets); per-repo blocks sit on each repo.
 	SLA *FrontendSLA `json:"sla,omitempty"`
@@ -851,6 +1038,16 @@ type StatusPayload struct {
 	Capabilities       *FrontendCapabilities `json:"capabilities,omitempty"`
 	GitHubAppPermIssue string                `json:"githubAppPermIssue,omitempty"`
 	GitHubAppState     string                `json:"githubAppState,omitempty"`
+	// PRGate is the PR-contents gate's state while auto_merge.pr_gate is
+	// configured for any repository (hivecommons/hive#19038); absent otherwise.
+	PRGate *github.PRGateHealth `json:"prGate,omitempty"`
+	// ClankerRequested is the clanker-requested policy's per-repository
+	// activity counts and cannot-act warnings (hivecommons/hive#23935);
+	// absent while the policy is off everywhere.
+	ClankerRequested *ClankerRequestedStatus `json:"clankerRequested,omitempty"`
+	// GitHubReachability is set only while GitHub cannot be reached for N
+	// consecutive governor ticks (egress blocked, token mint failing).
+	GitHubReachability *github.ReachabilityStatus `json:"githubReachability,omitempty"`
 	// GitHubAppInstallMissing is CONFIG TRUTH, independent of any auth probe
 	// or classification: a real App is named (app_id set, not the placeholder)
 	// but installation_id is 0. That state alone means every token is a
@@ -870,10 +1067,27 @@ type StatusPayload struct {
 	// permissions / credentials, repo target, no projects, no agents). The
 	// SPA appends an "open the 🧭 Guide → step …" tip wherever these are
 	// rendered and keeps the Guide chip visible while any is active.
-	OnboardingIssues  []OnboardingIssue  `json:"onboardingIssues,omitempty"`
-	InferenceBackends []InferenceBackend `json:"inferenceBackends,omitempty"`
-	SystemAlerts      []SystemAlert      `json:"systemAlerts,omitempty"`
-	HubBanner         *HubBannerState    `json:"hubBanner,omitempty"`
+	OnboardingIssues []OnboardingIssue `json:"onboardingIssues,omitempty"`
+	// Onboarding is the getting-started gate state (#22979): the required
+	// setup steps (github-app, logins) with done and a one-line reason, the
+	// same body GET /api/onboarding/status serves, so a client sees a step
+	// finish on the status stream without polling.
+	Onboarding *OnboardingStatus `json:"onboarding,omitempty"`
+	// ReclaimDeadline is the provisioner's RFC3339 first-run deadline, when a
+	// hub (or a heartbeat push) supplies one. The onboarding status resolver
+	// reads it as its last fallback; empty means no reclaim clock.
+	ReclaimDeadline string `json:"reclaim_deadline,omitempty"`
+	// OwnerProviderLogins names the AI providers whose credential the owner
+	// established by their own action — a dashboard sign-in or an in-agent
+	// /login — rather than a credential provisioning staged (an env token the
+	// pack injected). The getting-started gate's logins step reads it so a
+	// staged credential on a fresh placeholder never satisfies "sign in to a
+	// model provider". Populated at status build from the agent manager's
+	// credential provenance; absent means "none or not yet known".
+	OwnerProviderLogins []string           `json:"ownerProviderLogins,omitempty"`
+	InferenceBackends   []InferenceBackend `json:"inferenceBackends,omitempty"`
+	SystemAlerts        []SystemAlert      `json:"systemAlerts,omitempty"`
+	HubBanner           *HubBannerState    `json:"hubBanner,omitempty"`
 	// Platform surfaces the v4 spoke capabilities — the configured forge, the
 	// mint token service state, and the skills registry. It is additive and
 	// nil-safe: a github-only, mint-off hive with no skills dir still gets a
@@ -885,6 +1099,9 @@ type StatusPayload struct {
 	// (#6960). Always present: an unknown lag renders as "unknown", never a
 	// healthy zero.
 	ReleaseLineLag *FrontendReleaseLineLag `json:"releaseLineLag,omitempty"`
+	// RequestWatcher is the issue-request watcher's activity since process
+	// start (hivecommons/hive#24287); nil without a GitHub client.
+	RequestWatcher *FrontendRequestWatcher `json:"requestWatcher,omitempty"`
 	Inception      *FrontendInception      `json:"inception,omitempty"`
 	Spektacular    *FrontendSpektacular    `json:"spektacular,omitempty"`
 }
@@ -969,7 +1186,7 @@ type FrontendPlatform struct {
 }
 
 // FrontendForge describes the configured source forge. Kind is one of
-// "github" | "gitlab" | "gitea". InstanceURL is set only for a non-default
+// "github" | "gitlab" | "gitea" | "forgejo". InstanceURL is set only for a non-default
 // self-managed instance (empty for github.com / gitlab.com defaults).
 type FrontendForge struct {
 	Kind        string   `json:"kind"`
@@ -992,9 +1209,12 @@ type FrontendMint struct {
 // when no skills directory is configured/derivable, so the UI can honestly show
 // "not configured" rather than a fabricated count.
 type FrontendSkills struct {
-	Available bool   `json:"available"`
-	Loaded    int    `json:"loaded"`
-	Dir       string `json:"dir,omitempty"`
+	Available bool `json:"available"`
+	Loaded    int  `json:"loaded"`
+	// Skipped is how many files in the directory the loader will not load.
+	// The dashboard renders a warning count on the Settings control from it.
+	Skipped int    `json:"skipped"`
+	Dir     string `json:"dir,omitempty"`
 }
 
 // HubBannerState is a banner message from the hub admin displayed on spoke dashboards.
@@ -1014,6 +1234,9 @@ type SystemAlert struct {
 	// so the alert row can offer "open the 🧭 Guide → step …".
 	Onboarding bool   `json:"onboarding,omitempty"`
 	GuideStep  string `json:"guideStep,omitempty"`
+	// FlowBalanceID is the auto-balancer suggestion id this alert shows, so
+	// Apply can post the id the operator actually saw.
+	FlowBalanceID string `json:"flow_balance_id,omitempty"`
 }
 
 // InferenceBackend describes a live inference endpoint and its available models.
@@ -1036,16 +1259,49 @@ type InferenceBackend struct {
 	ModelsFallback bool `json:"models_fallback,omitempty"`
 }
 
+// FrontendDoctor is one connected hive doctor: a person running a Clanker as
+// the hive-doctor role. Login is the authenticated contributor's GitHub
+// login, never a client-supplied display name, so the row reads as the person
+// and not as a synthetic agent.
+type FrontendDoctor struct {
+	Login string `json:"login"`
+	Role  string `json:"role"`
+	Since string `json:"since,omitempty"`
+}
+
+// FrontendClankerAgent is one live hive agent a contributor is running in a
+// ClankeR. It is keyed by CONNECTION, so it never merges with or relabels the
+// hive's own in-process agent of the same role. Login is the authenticated
+// contributor; Role is the hive agent role the connection was admitted for.
+type FrontendClankerAgent struct {
+	Login string `json:"login"`
+	Role  string `json:"role"`
+	Since string `json:"since,omitempty"`
+	// ContributorID is the relay identity (c-<hex>) behind the row, so the
+	// left menu can name the person it belongs to on hover without a second
+	// lookup. Empty when the profile carries no id.
+	ContributorID string `json:"contributorId,omitempty"`
+	// Admitted reports whether the connection cleared the Clanker admission
+	// gate (a grant for this role). A contributor relay holding a role
+	// through the ordinary delegatable-role path is still a runner on
+	// someone's laptop, so it is listed too, with Admitted false.
+	Admitted bool `json:"admitted"`
+}
+
 type FrontendAgent struct {
-	Name         string `json:"name"`
-	ID           string `json:"id"`
-	DisplayName  string `json:"displayName,omitempty"`
-	Description  string `json:"description,omitempty"`
-	Role         string `json:"role,omitempty"`
-	SortOrder    int    `json:"sortOrder"`
-	Emoji        string `json:"emoji,omitempty"`
-	Color        string `json:"color,omitempty"`
-	BeadRole     string `json:"beadRole,omitempty"`
+	Name        string `json:"name"`
+	ID          string `json:"id"`
+	DisplayName string `json:"displayName,omitempty"`
+	Description string `json:"description,omitempty"`
+	Role        string `json:"role,omitempty"`
+	SortOrder   int    `json:"sortOrder"`
+	Emoji       string `json:"emoji,omitempty"`
+	Color       string `json:"color,omitempty"`
+	BeadRole    string `json:"beadRole,omitempty"`
+	// Effect is the agent's queue effect (produces/resolves/gates), the class
+	// the auto-balancer and Drain mode act on (hivecommons/hive#22459). It
+	// honours a configured queue_effect (hivecommons/hive#22460).
+	Effect       string `json:"effect,omitempty"`
 	Managed      bool   `json:"managed,omitempty"`
 	ReplicaBase  string `json:"replicaBase,omitempty"`
 	ReplicaIndex int    `json:"replicaIndex,omitempty"`
@@ -1083,10 +1339,17 @@ type FrontendAgent struct {
 	// names it instead of a generic needs-login.
 	CredentialBridgeBroken bool `json:"credentialBridgeBroken,omitempty"`
 
-	AuthAvailable   bool   `json:"authAvailable"`
-	AuthKnown       bool   `json:"authKnown"`
-	CLI             string `json:"cli"`
-	Model           string `json:"model"`
+	AuthAvailable bool   `json:"authAvailable"`
+	AuthKnown     bool   `json:"authKnown"`
+	CLI           string `json:"cli"`
+	Model         string `json:"model"`
+	// ModelOwner / BackendOwner record WHO last set Model / Backend (pack,
+	// operator, spec). The getting-started gate reads them to tell a method or
+	// model the owner picked from one the provisioning pack supplied: a
+	// pack-owned pair is a provisioning default, not an owner choice
+	// (#22979 follow-up).
+	ModelOwner      string `json:"modelOwner,omitempty"`
+	BackendOwner    string `json:"backendOwner,omitempty"`
 	ReasoningEffort string `json:"reasoningEffort,omitempty"`
 	Cadence         string `json:"cadence"`
 	Doing           string `json:"doing"`
@@ -1477,7 +1740,10 @@ type FrontendRepo struct {
 	// issues while its issue side is stale or unlisted: the issue list has
 	// not come back for real yet, so the printed 0 is a pending fetch, not
 	// an empty backlog (hosted hive, 2026-10-22). Set by markIssuesSyncing.
-	IssuesSyncing bool                      `json:"issuesSyncing,omitempty"`
+	IssuesSyncing bool `json:"issuesSyncing,omitempty"`
+	// CIPressure is the repo's CI queue level (normal|busy|saturated), queued
+	// count and oldest queued age (hivecommons/hive#22649); observe only.
+	CIPressure    *github.CIPressureStatus  `json:"ciPressure,omitempty"`
 	WorkBreakdown *github.RepoWorkBreakdown `json:"workBreakdown,omitempty"`
 	SLA           *timeline.SLARepoReport   `json:"sla,omitempty"`
 	// ActionableIssues and OpenPrs are the items the agents may act on: the
@@ -1532,7 +1798,9 @@ type FrontendRepo struct {
 	// from one nobody has gotten to. By/At/Reason answer the question an
 	// unexplained pause always raises a week later (#4041/#4042): who did this,
 	// when, and why.
-	Paused      bool   `json:"paused,omitempty"`
+	Paused bool `json:"paused,omitempty"`
+	// Inactive marks a repo the reconciler stopped polling (archived).
+	Inactive    bool   `json:"inactive,omitempty"`
 	PausedBy    string `json:"pausedBy,omitempty"`
 	PausedAt    string `json:"pausedAt,omitempty"`
 	PauseReason string `json:"pauseReason,omitempty"`
@@ -1552,6 +1820,13 @@ type FrontendRepo struct {
 	AutoMerge    bool                    `json:"autoMerge"`
 	// MergeStrategy is the repo's merge_strategy (direct or hive-serialized).
 	MergeStrategy string `json:"mergeStrategy"`
+	// OpenPRsMode is the repo's own open-PRs mode (on, off, workflow_only;
+	// repo_policies[].open_prs) and OpenPRsModeEffective the mode in force after
+	// the hive-wide project.open_prs switch. The repo card's select shows
+	// the first and says so when the second differs.
+	// (OpenPrs above is the list of open PRs; these are not.)
+	OpenPRsMode          string `json:"openPrsMode,omitempty"`
+	OpenPRsModeEffective string `json:"openPrsModeEffective,omitempty"`
 	// RequireCurrentBase is the effective current-base gate for this repo
 	// (auto_merge.require_current_base / skip_current_base over the hive-wide
 	// default, hivecommons/hive#15335); the repo card shows a "current-base"
@@ -1807,6 +2082,9 @@ type TrendHistoryEntry struct {
 	OverviewOutside    int  `json:"overviewOutside,omitempty"`
 	OverviewCoverageOK bool `json:"overviewCoverageOK,omitempty"`
 	OverviewCoverage   int  `json:"overviewCoverage,omitempty"`
+
+	OverviewCardSamples // the Overview card's six tiles (overview_card.go)
+
 	// Beads worker/supervisor counts.
 	BeadsWorkers    int `json:"beadsWorkers"`
 	BeadsSupervisor int `json:"beadsSupervisor"`
@@ -1965,6 +2243,14 @@ func (s *Server) registerCoreRoutes() {
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/health/deep", s.handleHealthDeep)
 	s.mux.HandleFunc("GET /api/livez", s.handleLivez)
+	// Readiness probe target (readiness.go): 200 only once the hive finished
+	// booting and the listener is accepting, so a rolling update never retires
+	// the old pod for a new one that is still starting up.
+	s.mux.HandleFunc("GET "+ReadinessPath, s.handleReadyz)
+	// The forgejo.integration key list, anonymous and opt-in
+	// (forgejo.integration.serve_key_list); 404 while off (#19996).
+	s.mux.HandleFunc("GET /.well-known/openid-configuration", s.handleForgejoKeyList) // forgejoDiscoveryRoute
+	s.mux.HandleFunc("GET /jwks.json", s.handleForgejoKeyList)                        // forgejoKeyListRoute
 	// Prometheus scrape endpoint for estimated LLM cost — opt-in via
 	// HIVE_METRICS_ENABLED, and the handler additionally requires the
 	// HIVE_METRICS_TOKEN bearer token (fails closed with 403 when the token is
@@ -1977,6 +2263,8 @@ func (s *Server) registerCoreRoutes() {
 	}
 	s.mux.HandleFunc("GET /api/status", s.handleStatus)
 	s.mux.HandleFunc("GET /api/status/summary", s.handleStatusSummary)
+	s.mux.HandleFunc("GET /api/onboarding/status", s.handleOnboardingStatus)
+	s.mux.HandleFunc("GET /api/experience/layers", s.handleExperienceLayers)
 	s.mux.HandleFunc("GET /api/classifier/stats", s.handleClassifierStats)
 	s.mux.HandleFunc("POST "+adminMCPEndpointPath, s.handleAdminMCP)
 	s.mux.HandleFunc("GET /api/overview/issues.csv", s.handleOverviewIssuesCSV)
@@ -2025,7 +2313,15 @@ func (s *Server) Start() error {
 		// body, so its content cannot vary per request without discarding both.
 		// Editing branding.json therefore needs a restart; editing the
 		// stylesheet does not. That asymmetry is documented in branding.md.
-		branded := webstatic.InjectBranding(applyBranding(rawIndex, s.loadBranding()))
+		branded := applyBranding(rawIndex, s.loadBranding())
+		// Link the override stylesheet only when there is one to serve
+		// (brandingCSSLinkable): an unconditional link made every un-branded
+		// hive fetch /branding/custom.css and 404 it in the console on each
+		// load. Like branding.json, creating or deleting the file now needs a
+		// restart; editing an existing override still takes effect on reload.
+		if s.brandingCSSLinkable() {
+			branded = webstatic.InjectBranding(branded)
+		}
 		// The kiosk call-to-action badge (#16236) is baked in the same way:
 		// its QR code and copy are static per process.
 		branded = kioskcta.Inject(branded, s.kioskCTAOptions())
@@ -2057,7 +2353,17 @@ func (s *Server) Start() error {
 	// Read per request (not cached at startup) so dropping a file in takes
 	// effect on reload. It is a single small stylesheet on local disk; the
 	// index document itself remains immutable and one-time precompressed.
+	// The route is PUBLIC (isPublicPath): a stylesheet must be loadable
+	// pre-authentication — behind the gate it is answered by the sign-in page
+	// or, on a hosted spoke, by the Ingress's 302 to the hub login, neither of
+	// which a browser will apply as CSS.
 	s.mux.HandleFunc("GET /branding/custom.css", s.handleBrandingCSS)
+
+	// Hive Doctors detail (hivecommons/hive#24939): the same self-report
+	// identity rows the hive files, fetched lazily when a doctor row is
+	// opened so the agent-status payload stays small. Authenticated like
+	// every other dashboard read.
+	s.mux.HandleFunc("GET /api/doctors/identity", s.handleDoctorIdentity)
 
 	s.mux.Handle("GET /", webstatic.FileServer(staticContent))
 
@@ -2080,6 +2386,11 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
+	// The readiness gate is already open on "boot complete" by now (the boot
+	// phases run before Start in the composition root), but /api/readyz also
+	// requires a bound listener so a failed or not-yet-run bind never reads as
+	// Ready.
+	s.MarkListenerBound()
 	if idx != nil {
 		// Bind before BestCompression work so readiness/liveness probes can
 		// answer even when a saturated node is slow to build the static cache.
@@ -2102,7 +2413,27 @@ func (s *Server) Start() error {
 	s.StartBenchmarksPublisher(followCtx)
 	// Sessions: reconcile after a restart, then close idle sessions.
 	s.StartSessionSweeper(followCtx)
-	return srv.Serve(ln)
+	// PR-contents gate backstop (#19285): re-post the gate on open PR heads
+	// the webhook path missed. A no-op while auto_merge.pr_gate is off.
+	s.StartPRGateBackstop(followCtx)
+	// GitHub App permission preflight (#22441): compare the installation's
+	// granted permissions with the set the enabled features need and raise the
+	// per-permission banners.
+	s.StartAppPermissionPreflight(followCtx)
+	err = srv.Serve(ln)
+	// Serve returning means the listener is gone (or refused to serve). A pod
+	// whose HTTP server died must not keep advertising readiness.
+	s.MarkListenerStopped("http listener stopped: " + serveStopReason(err))
+	return err
+}
+
+// serveStopReason renders a Serve return value for the readiness reason. A
+// clean close is still a stopped listener.
+func serveStopReason(err error) string {
+	if err == nil {
+		return "server closed"
+	}
+	return err.Error()
 }
 
 type serverTimingResponseWriter struct {
@@ -2413,21 +2744,45 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			}
 		}
 
-		if s.isPublicPath(r.URL.Path) {
+		// A hook path is public only as written: an escaped form (%2F) is
+		// decoded here but routed by the mux to some other handler.
+		escapedHook := r.URL.RawPath != "" && isTaskWorkflowHookPath(r.URL.Path)
+		if s.isPublicRequest(r) && !escapedHook {
 			// Public endpoints remain reachable anonymously, but identity headers are
 			// visible to handlers only when backed by the hub's proxy proof.
 			// With no proxy proof (self-hosted hive, no hub in front), resolve the
 			// session cookie so in-handler gates such as requireContributorWrite see
-			// the caller's role. Anonymous requests are never rejected here.
-			if ok, _ := trustProxyIdentity(true); !ok {
+			// the caller's role. A request carrying NO inbound identity is never
+			// rejected here. One carrying identity headers whose proof does not
+			// verify is a hub<->spoke token mismatch: the identity is stripped
+			// and the request continues anonymously (logging the cause), EXCEPT
+			// on /auth/return, whose whole job is to bounce the visitor to the
+			// hub login when no identity is visible — answering there with the
+			// named 403 page (as the gated paths do) is what stops the
+			// hub<->spoke redirect loop instead of recreating it (#9785 class).
+			proofReason := ""
+			sessionRestored := false
+			if ok, reason := trustProxyIdentity(true); !ok {
+				proofReason = reason
 				if sess := s.sessionFromRequest(r); sess != nil {
 					if role, ok := s.liveSessionRole(sess); ok {
 						r.Header.Set("X-Hive-User", sess.Username)
 						r.Header.Set("X-Hive-Role", role)
+						sessionRestored = true
 						if isOwnerRole(role) {
 							r.Header.Set(ownerRoleVerifiedHeader, "true")
 						}
 					}
+				}
+			}
+			if proofReason != "" && !sessionRestored {
+				if r.URL.Path == "/auth/return" {
+					writeProxyProofRejected(w, r, proofReason)
+					return
+				}
+				if n, logged := proxyProofWarnGate.allow(proofReason+"|"+r.URL.Path, time.Now()); logged {
+					slog.Warn("dashboard: public request arrived with unverified hub proxy proof; identity stripped, request continues anonymously",
+						"reason", proofReason, "path", r.URL.Path, "user", inboundUser, "suppressed", n)
 				}
 			}
 			next.ServeHTTP(w, r)
@@ -2655,6 +3010,11 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			trusted = true
 			widgetTokenIdentity(r)
 		}
+		// Linux widget keys (#23679): the same read-only gate, checked against
+		// their own store, so they never disturb the token above.
+		if !trusted && linuxWidgetKeyAuthenticates(r) {
+			trusted = true
+		}
 
 		// Desktop companion token (#18596): admits ONLY the companion meeting
 		// routes, as the minting user at their live role (read-write or
@@ -2689,13 +3049,24 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 				writeProxyProofRejected(w, r, proxyProofRejectReason)
 				return
 			}
-			if strings.HasPrefix(r.URL.Path, "/api/") {
+			// A top-level browser navigation (the address bar, or a link posted
+			// in an advisory digest) cannot read a JSON error body, so it gets
+			// the sign-in page instead of a dead end — carrying the requested
+			// path so the device flow returns the person to the export rather
+			// than dropping them on the dashboard root (#21120). Programmatic
+			// clients (fetch, curl, SSE) keep the JSON 401 they can parse.
+			browserNavigation := (r.Method == http.MethodGet || r.Method == http.MethodHead) && wantsHTMLDocument(r)
+			if strings.HasPrefix(r.URL.Path, "/api/") && !browserNavigation {
 				w.Header().Set("Content-Type", "application/json")
 				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			} else {
+				next := ""
+				if browserNavigation {
+					next = r.URL.RequestURI()
+				}
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte(loginPage))
+				_, _ = w.Write([]byte(s.signInPageFor(next)))
 			}
 			return
 		}
@@ -2744,6 +3115,29 @@ func (s *Server) configuredOwnerUser() string {
 		}
 	}
 	return ""
+}
+
+// isOwnerLogin reports whether login holds the dashboard owner role. It is
+// the hive's explicit owner check: the configured owner identities in
+// dashboard.authorized_users (the first entry without an explicit role, plus
+// every ":owner" entry), normalised the way the ownership and fleet-report
+// surfaces normalise them and compared case-insensitively. It deliberately
+// does not consult a contributor trust tier or merge rights, so a merger who
+// is not an owner is not treated as one.
+func (s *Server) isOwnerLogin(login string) bool {
+	if s == nil || s.deps == nil || s.deps.Config == nil {
+		return false
+	}
+	want := fleetreport.NormalizeLogin(login)
+	if want == "" {
+		return false
+	}
+	for _, owner := range fleetreport.NormalizeLogins(s.deps.Config.Dashboard.OwnerLogins()) {
+		if owner == want {
+			return true
+		}
+	}
+	return false
 }
 
 // AuthorizedUserEntry splits a dashboard.authorized_users entry
@@ -2800,12 +3194,35 @@ func (s *Server) hubProxied() bool {
 	return s.deps != nil && s.deps.Config != nil && s.deps.Config.Dashboard.HubProxied
 }
 
+// isPublicRequest is isPublicPath with the method in hand. The /api/skins
+// subtree is public for READS (catalogue, manifests, compiled CSS) but its
+// library mutations — POST /api/skins/import and
+// DELETE /api/skins/{owner}/{slug}/{version} — share the prefix and must
+// stay behind full authentication: the public branch resolves only proxy
+// and session identities, so routing the shared-token operator
+// (X-Hive-Internal) through it would lock the owner out of their own
+// library (#4134 class). Everything else is method-blind as before.
+func (s *Server) isPublicRequest(r *http.Request) bool {
+	if !s.isPublicPath(r.URL.Path) {
+		return false
+	}
+	if r.Method != http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/skins/") {
+		return false
+	}
+	return true
+}
+
 // isPublicPath returns true for paths that should be accessible without
 // authentication even when DASHBOARD_AUTH_TOKEN is set. This covers health
 // checks, the snapshot preview, the contribute flow, and auth negotiation.
 func (s *Server) isPublicPath(path string) bool {
 	switch {
 	case strings.HasPrefix(path, "/api/health"):
+		return true
+	case path == "/api/readyz":
+		// The kubelet readiness probe hits this UNAUTHENTICATED. Public like
+		// /api/health and /api/livez, or every probe 401s and the pod never
+		// becomes Ready.
 		return true
 	case path == "/api/livez":
 		// The kubelet liveness probe hits this UNAUTHENTICATED — it must be
@@ -2815,7 +3232,20 @@ func (s *Server) isPublicPath(path string) bool {
 		return true
 	case path == "/api/auth/token":
 		return true
+	case isForgejoKeyListPath(path) && s.forgejoServedIntegration() != nil:
+		// The forgejo.integration discovery document and key list (#19996).
+		// Public only while forgejo.integration.serve_key_list is on; they
+		// hold public keys only, and Forgejo fetches them with no credential
+		// and follows no redirect, so a login gate would break every token.
+		// handleForgejoKeyList re-checks the setting, serves GET only and
+		// rate limits per client address.
+		return true
 	case path == "/auth/return":
+		return true
+	case isTaskWorkflowHookPath(path) && s.taskWorkflowHooksOn():
+		// Task workflow run-trigger hooks (#20642). Public only while task
+		// workflows and run-trigger tokens are on; the handler does the real
+		// authentication (a scoped, revocable token) and audits every use.
 		return true
 	case path == publicKnowledgeMCPPath && s.publicKnowledgeEnabled():
 		// Owner-switched, read-only MCP knowledge endpoint (#10615). Public only
@@ -2837,15 +3267,53 @@ func (s *Server) isPublicPath(path string) bool {
 	case path == "/api/style":
 		// Sanitized, same-origin CSS for public snapshot/read-only preview links.
 		return true
+	case path == "/api/experience/layers":
+		// Experience layer catalog (RFC #22969). Static presentation metadata:
+		// sections, defaults and control gates, with no identity, config or
+		// secret in the payload. The browser needs it before the first status
+		// render, and the gate itself still comes from the signed-in
+		// /api/onboarding/status.
+		return true
 	case path == "/api/themes" || path == "/api/theme.css":
 		// Shared dashboard/contributor theme catalog and stylesheet. /contribute is
 		// public, so its same-origin theme CSS and contributor-scoped picker data
 		// must be public too. The owner-only config API remains private.
 		return true
+	case path == "/api/skins" || path == "/api/skin.css" || path == "/api/skin/layout":
+		// Built-in skin catalogue and compiled skin CSS and layout (ADR-0102).
+		// Public for the same reason as /api/themes and /api/theme.css, which
+		// they wrap: they carry only presentation, never data or permissions.
+		return true
+	case strings.HasPrefix(path, "/api/skins/"):
+		// Skin manifests (GET /api/skins/{owner}/{slug}/{version}, ADR-0102):
+		// metadata of a library skin, presentation only, so public like the
+		// catalogue. READS ONLY — the library mutations under the same prefix
+		// (POST /api/skins/import, DELETE /api/skins/{owner}/{slug}/{version})
+		// are pulled back behind full authentication, method-aware, in
+		// isPublicRequest so the shared-token operator path keeps working.
+		return true
 	case path == "/tokens.css":
 		// Shared ADR-0018 design-token sheet. /contribute is public when a
 		// spoke uses dashboard auth, so its same-origin stylesheet must be public
 		// too; the sheet contains only static custom properties and aliases.
+		return true
+	case path == "/branding/custom.css":
+		// Operator branding stylesheet (#5854 guards). It is linked from the
+		// served index and must be loadable WITHOUT a session: behind the auth
+		// gate an unauthenticated fetch is answered by the sign-in page (or,
+		// on a hosted spoke, by the Ingress's 302 to the hub login), which the
+		// browser refuses to apply as CSS — a stylesheet cannot require auth.
+		// Public like the other presentation-only sheets: the handler reads a
+		// guarded operator file and serves only text/css.
+		return true
+	case path == "/manifest.webmanifest":
+		// PWA manifest (RFC #22969 S-19): public metadata only — name, icons,
+		// theme colour, display. The browser fetches it as a subresource, and
+		// behind the auth gate that fetch is answered by the sign-in page or,
+		// on a hosted spoke, redirected to the hub login — a cross-origin URL
+		// the dashboard CSP (default-src 'self', no manifest-src) blocks, so
+		// the manifest silently never loaded. Public like the static file this
+		// handler replaced; the display member leaks no secret.
 		return true
 	case path == "/components.css":
 		// Shared ADR-0018 component recipes. /contribute is public when a spoke
@@ -2902,6 +3370,22 @@ func (s *Server) isPublicPath(path string) bool {
 		// without this hive's relay key and verifies the hub's relay
 		// signature (X-Hive-Relay-Delivery, skew and replay checks) over the
 		// raw body before reading it.
+		return true
+	case path == gitlabWebhookPath || path == giteaWebhookPath:
+		// GitLab and Gitea webhooks (hivecommons/hive#22087): the forge's
+		// servers cannot hold a dashboard session. NOT actually open: the
+		// handlers fail closed without gitlab.webhook_secret_env /
+		// gitea.webhook_secret_env and verify GitLab's X-Gitlab-Token
+		// (constant-time) or Gitea's HMAC X-Gitea-Signature over the raw
+		// body before reading it.
+		return true
+	case path == gitlabAuthStartPath || path == gitlabAuthCallbackPath ||
+		path == giteaAuthStartPath || path == giteaAuthCallbackPath:
+		// GitLab/Gitea sign-in (hivecommons/hive#22087): the start and
+		// callback legs run before any session exists. NOT actually open:
+		// the callback must present the single-use state the start route
+		// minted, and the session is issued only after the allowlist
+		// authorizes the resolved identity.
 		return true
 	case path == githubWebhookPath:
 		// GitHub App webhooks (direct or relayed by the hub): GitHub cannot
@@ -3047,13 +3531,16 @@ async function startFlow(){
 }
 async function poll(interval,flowId){
   var ms=interval*1000;
+  // Return path attached by the server when a signed-out browser opened a
+  // deep link (e.g. an advisory digest's CSV export). Empty on the plain page.
+  var next=document.body.getAttribute('data-next')||'';
   async function check(){
     try{
       // flow_id proves this poll belongs to the flow WE started — the server
       // refuses to mint the session for any poll that cannot present it.
       var r=await fetch('/api/gh-user-auth/poll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({flow_id:flowId})});
       var d=await r.json();
-      if(d.status==='complete'){showStep('step-done');setTimeout(function(){location.href='/api/gh-user-auth/session'},1000);return}
+      if(d.status==='complete'){showStep('step-done');setTimeout(function(){location.href='/api/gh-user-auth/session'+(next?'?next='+encodeURIComponent(next):'')},1000);return}
       if(d.status==='error'){showError(d.error||'Authorization failed');return}
       if(d.status==='slow_down'){ms=Math.min(ms+5000,30000);setTimeout(check,ms);return}
       if(d.status==='pending'){setTimeout(check,ms);return}
@@ -3066,6 +3553,114 @@ async function poll(interval,flowId){
   setTimeout(check,ms);
 }
 </script></body></html>`
+
+// signInPage returns the page served to an unauthenticated browser: the
+// forge's own OAuth page when this hive's project.forge is GitLab or Gitea
+// with a configured OAuth client (hivecommons/hive#22087), else the GitHub
+// device-flow loginPage, else hubSignInPage when the operator turned GitHub
+// sign-in off with dashboard.github_sign_in: false (#19618).
+func (s *Server) signInPage() string {
+	if kind := s.forgeSignInProvider(); kind != "" {
+		return forgeSignInPageFor(kind, "")
+	}
+	if s.githubSignInEnabled() {
+		return loginPage
+	}
+	return hubSignInPage(s.deps.Config.HubSignInLink())
+}
+
+// signInPageFor is signInPage with a post-login return path. next must be a
+// same-origin path (see isSafeLocalNext); anything else, and the dashboard
+// root itself, serves the unchanged page. The device-flow page carries the
+// return path in its body tag and the forge pages in the start link; the hub
+// sign-in page hands the browser to the hub's /open route, which currently
+// always lands on the dashboard root.
+func (s *Server) signInPageFor(next string) string {
+	if kind := s.forgeSignInProvider(); kind != "" {
+		return forgeSignInPageFor(kind, next)
+	}
+	if !s.githubSignInEnabled() || !isSafeLocalNext(next) {
+		return s.signInPage()
+	}
+	return strings.Replace(loginPage, loginPageBodyTag,
+		`<body data-next="`+html.EscapeString(next)+`">`, 1)
+}
+
+// loginPageBodyTag is the exact <body> open tag in loginPage; signInPageFor
+// replaces it to attach the return path.
+const loginPageBodyTag = "<body>"
+
+// wantsHTMLDocument reports whether an unauthenticated request is a top-level
+// browser navigation. Sec-Fetch-Dest is authoritative when the browser sends
+// it (fetch/XHR use "empty", EventSource "empty", images "image"); without it,
+// fall back to the Accept header's text/html preference.
+func wantsHTMLDocument(r *http.Request) bool {
+	if dest := strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")); dest != "" {
+		return strings.EqualFold(dest, "document")
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+}
+
+// isSafeLocalNext accepts only a same-origin absolute path, so a post-login
+// return can never become an open redirect. "//host" and "/\host" are
+// protocol-relative in browsers, and control characters are always refused.
+func isSafeLocalNext(next string) bool {
+	if next == "" || next == "/" || next[0] != '/' {
+		return false
+	}
+	if strings.HasPrefix(next, "//") || strings.HasPrefix(next, "/\\") {
+		return false
+	}
+	return !strings.ContainsAny(next, "\r\n\t")
+}
+
+// githubSignInEnabled reports whether the GitHub device flow is offered.
+// Without a config it stays on, as it always has.
+func (s *Server) githubSignInEnabled() bool {
+	if s.deps == nil || s.deps.Config == nil {
+		return true
+	}
+	return s.deps.Config.Dashboard.GitHubSignInEnabled()
+}
+
+// hubSignInPage is the login page of a hive whose GitHub sign-in is off. It
+// has no script: the only way in is a plain link to the hub's /open route,
+// which signs the person in at the hub and hands them back through /sso. An
+// empty link means the hive cannot build one (no hub URL or hive ID), and the
+// page says so instead of showing a dead link.
+func hubSignInPage(link string) string {
+	action := `<p class="error">Sign-in through the hub is not configured on this hive. ` +
+		`Ask the hive operator to set hub.url (or dashboard.hub_sign_in_url) and hive_id.</p>`
+	if link != "" {
+		action = `<a class="btn" href="` + html.EscapeString(link) + `">Sign in through the hub</a>`
+	}
+	return `<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+` + dashboardRobotsMetaTag + `
+<title>Hive Sign In</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+  background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh}
+.card{background:#1e293b;border-radius:12px;padding:40px;max-width:420px;width:90%;text-align:center;
+  box-shadow:0 4px 24px rgba(0,0,0,.4)}
+h1{font-size:1.5rem;margin-bottom:8px;color:#f8fafc}
+.subtitle{color:#94a3b8;margin-bottom:28px;font-size:.9rem}
+.logo{font-size:2.5rem;margin-bottom:16px}
+.btn{display:block;background:#238636;color:#fff;padding:12px 24px;border-radius:8px;font-size:1rem;
+  font-weight:600;text-decoration:none}
+.btn:hover{background:#2ea043}
+.error{color:#f87171;font-size:.9rem;line-height:1.6}
+</style></head><body>
+<div class="card">
+  <div class="logo">🐝</div>
+  <h1>Hive</h1>
+  <p class="subtitle">Sign in through your hub to access this dashboard</p>
+  ` + action + `
+</div>
+</body></html>`
+}
 
 func (s *Server) Handler() http.Handler {
 	return s.withRequestLog(s.withHostedGatewayPassthrough(s.noIndex(withDashboardRESTCaller(s.authenticatedMux()))))
@@ -3097,7 +3692,7 @@ func (s *Server) roleEnforcement(next http.Handler) http.Handler {
 			// "/api/contributors/...", letting a "read" viewer promote/revoke/delete
 			// contributors past this gate.
 			isContributeFlow := r.URL.Path == "/api/contribute" || strings.HasPrefix(r.URL.Path, "/api/contribute/")
-			if !isContributeFlow && r.URL.Path != "/api/gh-user-auth/status" && !readOnlySelfService(r) {
+			if !isContributeFlow && r.URL.Path != "/api/gh-user-auth/status" {
 				http.Error(w, `{"error":"your permissions on this hive are read-only, so changes are not allowed. Contact the owner of this hive to ask for write permissions."}`, http.StatusForbidden)
 				return
 			}
@@ -3156,13 +3751,33 @@ func (s *Server) UpdateStatusIfFresh(status *StatusPayload, buildEpoch uint64) b
 			status.RepoTargetIssue = ""
 		}
 	}
+	// The Overview card's stash for this snapshot (overview_card_stash.go),
+	// built here, before the status lock, and stored with the snapshot only
+	// if it is published.
+	cardNext := s.buildCardStash(status)
 	attachSuppressedStages(status.Repos, s.stageStoreOrShared())
+	cardNext.addStages(status, s.stageStoreOrShared())
 	status.ContributorPool = s.BuildContributorPoolStatus()
 	status.Inception = s.buildFrontendInception()
 	if s.contributeHub != nil {
 		// Use the admission queue that standby dispatch reads, so qualification
 		// counts cannot include work assigned to another lane or held from dispatch.
-		queue := s.contributeHub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldNone).queue
+		// withheldAll keeps the pass's refusals for the Overview card; the
+		// queue is built by the same ladder in the same order either way.
+		s.statusMu.RLock()
+		var admissionSeq int64
+		if s.status != nil {
+			admissionSeq = int64(s.status.StatusSeq)
+		}
+		s.statusMu.RUnlock()
+		snap := s.contributeHub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldAll)
+		cardNext.addAdmission(snap, admissionSeq, time.Now())
+		// Issue churn rows name their merged PRs from the merged ledger;
+		// the Entry lookups run only for the merged PRs of such rows.
+		cardNext.addChurnMerged(func(repo string, number int) (MergedLedgerEntry, bool) {
+			return s.mergedLedger().Entry(repo, number)
+		})
+		queue := snap.queue
 		status.Governor.QualifiedStandbys = s.contributeHub.QualifiedStandbyCounts(
 			status.Governor.SuppressedLanes,
 			standbyLaneItems(status.Governor.SuppressedLanes, queue))
@@ -3178,6 +3793,9 @@ func (s *Server) UpdateStatusIfFresh(status *StatusPayload, buildEpoch uint64) b
 	status.GitHubAppPermIssue = s.githubAppPermIssue
 	status.GitHubAppState = s.githubAppState
 	s.githubAppMu.RUnlock()
+	status.PRGate = s.PRGateHealth()
+	status.ClankerRequested = s.ClankerRequestedStatus(time.Now())
+	status.GitHubReachability = s.githubReachabilityStatus()
 
 	// CONFIG-TRUTH OVERRIDE, applied last so no probe-derived field can veto
 	// it: a real App with installation_id 0 must light the install banner the
@@ -3209,6 +3827,10 @@ func (s *Server) UpdateStatusIfFresh(status *StatusPayload, buildEpoch uint64) b
 		onboardingCfg = s.deps.Config
 	}
 	status.OnboardingIssues = onboardingIssuesFor(status, onboardingCfg)
+	// Credential provenance for the gate: which providers the owner actually
+	// signed in to, as opposed to ones provisioning staged a token for.
+	status.OwnerProviderLogins = s.ownerProviderLogins()
+	status.Onboarding = onboardingStatusFor(status, onboardingCfg)
 
 	status.InferenceBackends = s.buildInferenceBackends()
 	status.Spektacular = s.SpektacularStatus()
@@ -3230,6 +3852,14 @@ func (s *Server) UpdateStatusIfFresh(status *StatusPayload, buildEpoch uint64) b
 	s.statusMu.RUnlock()
 	status.DeepHealth = s.healthSummaryFor(status, readyForDeep)
 
+	s.reconcileKnowledgeGitSyncAlerts()
+	s.reconcileDataJanitorAlert()
+	s.reconcileWebhookAlerts()
+	// Drain mode (producer hold) and the deterministic auto-balancer
+	// (hivecommons/hive#22459): both are alerted from the same assembled
+	// snapshot, and both only reassert/clear their alert on a steady state.
+	s.reconcileProducerHold()
+	s.reconcileFlowBalance(status)
 	s.systemAlertsMu.RLock()
 	if len(s.systemAlerts) > 0 {
 		status.SystemAlerts = make([]SystemAlert, len(s.systemAlerts))
@@ -3297,6 +3927,7 @@ func (s *Server) UpdateStatusIfFresh(status *StatusPayload, buildEpoch uint64) b
 		status.TimeZone = dashboardTimeZoneName()
 	}
 	s.status = status
+	s.storeCardStash(cardNext)
 	s.lastFullBroadcast = time.Now()
 	s.statusMu.Unlock()
 
@@ -3321,9 +3952,11 @@ func (s *Server) UpdateStatusIfFresh(status *StatusPayload, buildEpoch uint64) b
 	s.ObserveBudgetWindow(status)
 
 	// Hold statusMu through the snapshot: hold moves mutate the published
-	// status under the write lock.
+	// status under the write lock. The Overview card's dispatch cache may
+	// read a file, so it is refreshed first, outside the lock.
+	s.cardFixDispatch(time.Now().UTC())
 	s.statusMu.RLock()
-	data, err := json.Marshal(s.statusWithOverviewBands(status, time.Now().UTC()))
+	data, err := json.Marshal(s.statusForDashboard(status, time.Now().UTC()))
 	s.statusMu.RUnlock()
 	if err != nil {
 		s.logger.Warn("failed to marshal status for SSE", "error", err)
@@ -3352,6 +3985,18 @@ func (s *Server) AddSystemAlert(id, severity, message string) {
 		}
 	}
 	s.systemAlerts = append(s.systemAlerts, SystemAlert{ID: id, Severity: severity, Message: message, Onboarding: onboarding, GuideStep: guideStep})
+}
+
+// SetSystemAlertFlowBalanceID records the suggestion id on an existing alert.
+func (s *Server) SetSystemAlertFlowBalanceID(id, flowBalanceID string) {
+	s.systemAlertsMu.Lock()
+	defer s.systemAlertsMu.Unlock()
+	for i, a := range s.systemAlerts {
+		if a.ID == id {
+			s.systemAlerts[i].FlowBalanceID = flowBalanceID
+			return
+		}
+	}
 }
 
 // ClearSystemAlert removes an alert by ID.
@@ -3502,10 +4147,19 @@ func (s *Server) handleBannerDismissed(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, map[string]bool{"ok": true})
 }
 
+// systemAlertDismissible reports whether an owner may acknowledge the alert:
+// plan-stall banners, and the model-id rewrite notice, which reports a fix the
+// hive has already applied and so has nothing left for the operator to do
+// (#19747).
+func systemAlertDismissible(id string) bool {
+	return strings.HasPrefix(id, planning.ReplanAlertPrefix) || strings.HasPrefix(id, modelIDNormalizedAlertPrefix)
+}
+
 // handleSystemAlertDismiss lets an owner acknowledge a plan-stall/needs-human
-// banner after they have reviewed it. The replan lane remains level-triggered:
-// if the plan is still truly stalled on a later reconciliation pass, it can
-// reassert the alert; if the source issue disappeared, the pass clears it.
+// or model-id rewrite banner after they have reviewed it. The replan lane
+// remains level-triggered: if the plan is still truly stalled on a later
+// reconciliation pass, it can reassert the alert; if the source issue
+// disappeared, the pass clears it.
 func (s *Server) handleSystemAlertDismiss(w http.ResponseWriter, r *http.Request) {
 	if !requireOwnerRole(w, r) {
 		return
@@ -3517,8 +4171,8 @@ func (s *Server) handleSystemAlertDismiss(w http.ResponseWriter, r *http.Request
 		jsonError(w, "missing alert id", http.StatusBadRequest)
 		return
 	}
-	if !strings.HasPrefix(body.ID, planning.ReplanAlertPrefix) {
-		jsonError(w, "only plan-stall alerts are dismissible", http.StatusBadRequest)
+	if !systemAlertDismissible(body.ID) {
+		jsonError(w, "only plan-stall and model-id rewrite alerts are dismissible", http.StatusBadRequest)
 		return
 	}
 	s.ClearSystemAlert(body.ID)
@@ -3539,6 +4193,18 @@ const githubAppStateNotInstalledToken = "not-installed"
 // riding a cached token that cannot be renewed. Waiting for the first failed
 // mint kept the banner down and the hub green for up to an hour after an
 // installation was cleared — exactly when the operator needed the opposite.
+// githubAuthNotApplicableDetail is the github_auth detail for a hive whose
+// every repository is on another forge (Forgejo, GitLab, Gitea).
+const githubAuthNotApplicableDetail = "not applicable: no repository uses GitHub"
+
+// allReposOffGitHub reports whether no repository of this hive is on GitHub,
+// using the same predicate the boot path uses to skip GitHub credentials
+// (config.AllReposOffGitHub). Such a hive has no GitHub auth on purpose, so a
+// missing App or token must not fail github_auth and turn its hub row red.
+func (s *Server) allReposOffGitHub() bool {
+	return s != nil && s.deps != nil && s.deps.Config.AllReposOffGitHub()
+}
+
 func (s *Server) githubAppNotInstalled() bool {
 	s.githubAppMu.RLock()
 	defer s.githubAppMu.RUnlock()
@@ -3780,6 +4446,15 @@ func (s *Server) buildFrontendInception() *FrontendInception {
 // cadence. Skipped if a full status was broadcast within the last 5 seconds
 // to avoid redundant renders on the frontend.
 func (s *Server) BroadcastAgentStatus(payload *AgentStatusPayload) {
+	// The fast agent-only payload is built without the hub, so stamp the
+	// server's runner record here before it is cached or sent: an agent a
+	// live admitted Clanker is running reads as clanker, everything else as
+	// in-hive (see ClankerAgentRoles).
+	if payload != nil {
+		now := time.Now()
+		payload.ClankerAgents = s.contributeHub.ClankerAgents(now)
+		payload.Doctors = s.contributeHub.ClankerDoctors(now)
+	}
 	// Refresh the cached snapshot FIRST, ahead of the skip below: even when the
 	// SSE frame is redundant, /api/status and the SSE replay frame must not be
 	// left serving eval-cycle-old liveness (#7526).
@@ -3799,6 +4474,39 @@ func (s *Server) BroadcastAgentStatus(payload *AgentStatusPayload) {
 	}
 
 	s.broadcastFrame(fmt.Sprintf("event: agent-status\ndata: %s\n\n", data))
+}
+
+// BroadcastAgentStatusNow sends an activity-driven agent-status SSE event
+// immediately, bypassing the 5-second full-broadcast skip but debouncing
+// sub-second bursts to avoid flicker (hivecommons/hive#22386).
+func (s *Server) BroadcastAgentStatusNow(payload *AgentStatusPayload) {
+	if payload == nil {
+		return
+	}
+	// Same server-derived Clanker runs and doctor list as BroadcastAgentStatus.
+	now := time.Now()
+	payload.ClankerAgents = s.contributeHub.ClankerAgents(now)
+	payload.Doctors = s.contributeHub.ClankerDoctors(now)
+	// Refresh the cached snapshot immediately so /api/status stays fresh.
+	s.RefreshAgentSnapshot(payload)
+
+	// Debounce: if a timer is already pending, reset it to fire 200ms from now.
+	// This coalesces rapid activity (e.g., a burst of comments/labels) into one
+	// broadcast, preventing the sidebar from flickering.
+	const debounceMs = 200
+	s.statusMu.Lock()
+	if s.agentActivityDebounce != nil {
+		s.agentActivityDebounce.Stop()
+	}
+	s.agentActivityDebounce = time.AfterFunc(debounceMs*time.Millisecond, func() {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			s.logger.Warn("failed to marshal agent status for SSE", "error", err)
+			return
+		}
+		s.broadcastFrame(fmt.Sprintf("event: agent-status\ndata: %s\n\n", data))
+	})
+	s.statusMu.Unlock()
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -3978,10 +4686,17 @@ func (s *Server) handleHealthDeep(w http.ResponseWriter, r *http.Request) {
 			detail = "token-based — " + s.deps.GHTokenScopes.Detail
 		}
 		checks["github_auth"] = map[string]any{"status": "pass", "detail": detail}
+	} else if s.allReposOffGitHub() {
+		checks["github_auth"] = map[string]any{"status": "pass", "detail": githubAuthNotApplicableDetail}
 	} else {
 		checks["github_auth"] = map[string]any{"status": "fail", "detail": "no GitHub auth configured"}
 		overall = "degraded"
 		failCount++
+	}
+
+	etagInfo := github.ETagCacheInfoSnapshot()
+	if w := github.ETagCacheCapWarning(etagInfo, s.etagEvictions.baseline(etagInfo.Evictions, time.Now())); w != "" {
+		checks["etag_cache"] = map[string]any{"status": "warn", "detail": w}
 	}
 
 	// 3. Agents
@@ -4219,6 +4934,14 @@ func (s *Server) handleHealthDeep(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Reviewer App identity fell back to the author App (#20153). Warn only.
+	if st, detail, ok := reviewerIdentityCheck(); ok {
+		checks[healthCheckReviewerIdentity] = map[string]any{"status": st, "detail": detail}
+		if overall == "ok" {
+			overall = "degraded"
+		}
+	}
+
 	// Slot-placeholder project.org with a bare repo (#11846).
 	if st, detail, ok := s.projectOrgCheck(); ok {
 		checks[healthCheckProjectOrg] = map[string]any{"status": st, "detail": detail}
@@ -4232,7 +4955,7 @@ func (s *Server) handleHealthDeep(w http.ResponseWriter, r *http.Request) {
 	// failing, none arriving). A warning never changes the overall verdict:
 	// the hive still works on the polling cadence.
 	{
-		st, detail, snap := webhookHealthCheck()
+		st, detail, snap := s.webhookHealthCheck()
 		wh := map[string]any{"status": st, "detail": detail, "mode": string(snap.Mode), "rejected_1h": snap.Rejected1h, "verification": snap.Verification}
 		if snap.ReasonCode != "" {
 			wh["mode_reason_code"] = snap.ReasonCode
@@ -4310,6 +5033,9 @@ func (s *Server) inHealthGrace() (bool, time.Duration) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.RecordStdioFromRequest(r)
+	// The Overview card's dispatch cache may read a file: refresh it before
+	// the lock.
+	s.cardFixDispatch(time.Now().UTC())
 	// Build the snapshot under statusMu: hold moves mutate the published
 	// status (including repo.Ownership) under the write lock.
 	s.statusMu.RLock()
@@ -4320,18 +5046,30 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	status := s.status
-	snapshot := s.statusWithOverviewBands(status, now)
+	snapshot := s.statusForDashboard(status, now)
 	s.statusMu.RUnlock()
-	payload := statusWithWebhooks{StatusPayload: snapshot, Webhooks: github.WebhookHealthSnapshot(), CIFailureSignals: github.CIFailureSignals().Snapshot(), MatrixEnabled: s.currentMatrixConfig().Active(), ReviewQuestionsAutodecided1h: s.reviewQuestionsAutodecided1h(now)}
+	payload := statusWithWebhooks{
+		statusWithWriteback:          snapshot,
+		Governor:                     frontendGovernorWithHold{FrontendGovernor: snapshot.Governor, ProducerHold: s.liveProducerHoldState()},
+		Webhooks:                     s.webhookHealthSnapshot(),
+		CIFailureSignals:             github.CIFailureSignals().Snapshot(),
+		MatrixEnabled:                s.currentMatrixConfig().Active(),
+		ReviewQuestionsAutodecided1h: s.reviewQuestionsAutodecided1h(now),
+	}
 	if s.deps != nil && s.deps.EvalLoop != nil {
 		loop := s.deps.EvalLoop()
 		payload.EvalLoopStatus = &loop
 	}
 	payload.UpgradeProgress = s.upgradeProgress(status, now)
-	payload.Writeback = s.WritebackStatus()
 	payload.Hotspots = s.HotspotStatusBlock()
+	// The architect writes child beads straight to its store (bd decompose),
+	// which does not rebuild this snapshot. /api/plan/{id} reads the store
+	// live, so serving the snapshot's planning block made the two surfaces
+	// disagree until the next eval tick (#24293). Recompute from the stores.
+	payload.Planning = s.livePlanning(payload.Planning)
 	payload.Benchmarks = s.BenchmarksStatusBlock()
 	payload.Config = s.configHealthStatus()
+	payload.DataJanitor = s.dataJanitorStatus()
 	if s.deps != nil {
 		payload.WorkflowApprovals = s.deps.GHClient.WorkflowApprovalsStatus()
 		if cs := s.deps.GHClient.CodeScanningStatus(); cs.Enabled || len(cs.Repos) > 0 {
@@ -4359,54 +5097,23 @@ func (s *Server) configHealthStatus() *ConfigHealthStatus {
 	return out
 }
 
-// statusWithWebhooks adds the live webhook health block (#11177) and the
-// governor loop's pacing (evalMode, lastWakeReason) to the cached status
-// payload at serve time, so neither is a whole eval cycle stale.
-type statusWithWebhooks struct {
-	*StatusPayload
-	Webhooks github.WebhookHealth `json:"webhooks"`
-	// CIFailureSignals is the webhook CI-failure signal store: retained
-	// signals, the last one, webhook-triggered kicks and unmatched heads.
-	CIFailureSignals github.CIFailureSignalsStatus `json:"ci_failure_signals"`
-	// WorkflowApprovals counts the hive's approvals of GitHub-gated
-	// workflow runs (hivecommons/hive#16603).
-	WorkflowApprovals github.WorkflowApprovalsStatus `json:"workflow_approvals"`
-	// CodeScanning is the code scanning sweep's per-repo picture: open
-	// alerts by severity, how many hive issues track, the Security-tab
-	// link, and a notice for a repo whose alerts the App cannot read.
-	// Absent while the sweep is off everywhere.
-	CodeScanning *github.CodeScanningStatusBlock `json:"code_scanning,omitempty"`
-	// Benchmarks is this hive's leaderboard hash and last publish to
-	// hivecommons/benchmarks (hivecommons/hive#17694).
-	Benchmarks *BenchmarksStatus `json:"benchmarks,omitempty"`
-	*EvalLoopStatus
-	// MatrixEnabled reports whether the Matrix block is active (enabled with
-	// at least one repo, see config.DashboardMatrixConfig.Active) so the header shows
-	// the Code activity entry only where /api/matrix/lines will serve it.
-	MatrixEnabled bool `json:"matrixEnabled"`
-	// UpgradeProgress is the spoke's view of the scheduled-upgrade state
-	// machine (scheduled / draining / pulling / … / missed) with the drain
-	// countdown, derived at serve time (#14856). Absent on a hive the hub
-	// does not manage and that has no upgrade in flight.
-	UpgradeProgress *spoke.UpgradeProgress `json:"upgradeProgress,omitempty"`
-	// Writeback is the unsolicited write-back gate's live state: suppressed
-	// writes in the last 24h, per-repo first_seen / writable / mode, and the
-	// banners for repos the hive can now write to but left untouched.
-	Writeback *writeback.Status `json:"writeback,omitempty"`
-	// Hotspots is the merge-hotspot advisor's one-line summary: files hit by
-	// concurrent PRs in the window, how many warrant a split, how many have
-	// a modularize issue filed. Absent when the advisor is not wired.
-	Hotspots *HotspotStatus `json:"hotspots,omitempty"`
-	// Config reports boot-time findings about the loaded config itself:
-	// config.gate_regressions is the safety gates a previous runtime
-	// overlay carried that this boot dropped (#16438).
-	Config *ConfigHealthStatus `json:"config,omitempty"`
-	// ReviewQuestionsAutodecided1h counts the reviewer questions the hive
-	// decided itself in the last hour instead of parking the PR at 085
-	// (review_question_autodecide.go, governor.review.auto_decide_questions).
-	ReviewQuestionsAutodecided1h int `json:"review_questions_autodecided_1h"`
+// livePlanning rebuilds the planning block from the live bead stores so a
+// plan the architect decomposed since the last snapshot does not keep reading
+// as pending (hivecommons/hive#24293). /api/plan/{epicID} already reads the
+// store live; the two surfaces must agree. Falls back to the snapshot's block
+// when the stores are not wired (hub viewer, tests).
+func (s *Server) livePlanning(snapshot FrontendPlanning) FrontendPlanning {
+	if s == nil || s.deps == nil || s.deps.Config == nil || len(s.deps.BeadStores) == 0 {
+		return snapshot
+	}
+	var statuses map[string]*crux.Process
+	if s.deps.AgentMgr != nil {
+		statuses = s.deps.AgentMgr.AllStatuses()
+	}
+	return BuildPlanning(s.deps.BeadStores, architectPausedFromStatuses(statuses), detectACMMLevel(s.deps.Config))
 }
 
+// handleStatusSummary serves the compact status the sidebar polls.
 func (s *Server) handleStatusSummary(w http.ResponseWriter, r *http.Request) {
 	s.RecordStdioFromRequest(r)
 	s.statusMu.RLock()
@@ -4417,7 +5124,16 @@ func (s *Server) handleStatusSummary(w http.ResponseWriter, r *http.Request) {
 		statusJSONResponse(w, r, map[string]string{"status": "initializing"})
 		return
 	}
-	statusJSONResponse(w, r, buildStatusSummary(status))
+	summary := buildStatusSummary(status)
+	if s.deps != nil && s.deps.Governor != nil {
+		if boost := governorBoostPayloadFrom(s.deps.Governor.GetState()); boost.Active {
+			summary.Governor.Boost = &boost
+		}
+	}
+	if hold := s.liveProducerHoldState(); hold != nil {
+		summary.Governor.ProducerHold = hold
+	}
+	statusJSONResponse(w, r, summary)
 }
 
 func statusJSONResponse(w http.ResponseWriter, r *http.Request, data any) {
@@ -4428,7 +5144,7 @@ func statusJSONResponse(w http.ResponseWriter, r *http.Request, data any) {
 	}
 	if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 		if _, err := w.Write(body); err != nil {
-			slog.Warn("status json write failed", "error", err)
+			logEncodeFailure("status json write failed", err)
 		}
 		return
 	}
@@ -4436,11 +5152,11 @@ func statusJSONResponse(w http.ResponseWriter, r *http.Request, data any) {
 	gz := gzip.NewWriter(w)
 	defer func() {
 		if err := gz.Close(); err != nil {
-			slog.Warn("status gzip close failed", "error", err)
+			logEncodeFailure("status gzip close failed", err)
 		}
 	}()
 	if _, err := gz.Write(body); err != nil {
-		slog.Warn("status json gzip write failed", "error", err)
+		logEncodeFailure("status json gzip write failed", err)
 	}
 }
 
@@ -4506,6 +5222,12 @@ type StatusSummaryAgent struct {
 
 type StatusSummaryGovernor struct {
 	Mode string `json:"mode,omitempty"`
+	// Boost is the timed governor boost, when one is running (#21677). It is
+	// read live from the governor so hive_status never reports a stale state.
+	Boost *governorBoostPayload `json:"boost,omitempty"`
+	// ProducerHold is the reduced Drain mode summary (#23234), when engaged,
+	// read live from config so hive_status never reports a stale state.
+	ProducerHold *producerHoldStatus `json:"producer_hold,omitempty"`
 }
 
 func buildStatusSummary(status *StatusPayload) StatusSummaryPayload {
@@ -4569,9 +5291,10 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
+	s.cardFixDispatch(time.Now().UTC())
 	s.statusMu.RLock()
 	if s.status != nil {
-		data, _ := json.Marshal(s.statusWithOverviewBands(s.status, time.Now().UTC()))
+		data, _ := json.Marshal(s.statusForDashboard(s.status, time.Now().UTC()))
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
 			s.statusMu.RUnlock()
 			return
@@ -4900,7 +5623,7 @@ func overviewKPISnapshotComplete(status *StatusPayload) bool {
 	return true
 }
 
-func (s *Server) attachOverviewKPI(e *TrendHistoryEntry, status *StatusPayload, _ time.Time) {
+func (s *Server) attachOverviewKPI(e *TrendHistoryEntry, status *StatusPayload, now time.Time) {
 	if e == nil || status == nil {
 		return
 	}
@@ -4918,6 +5641,7 @@ func (s *Server) attachOverviewKPI(e *TrendHistoryEntry, status *StatusPayload, 
 	e.OverviewHeld = part.issues.held + part.prs.held
 	e.OverviewBlocked = part.prs.blocked
 	e.OverviewOutside = max(0, e.OverviewOpenIssues+e.OverviewOpenPRs-e.OverviewActionable-e.OverviewYourTurn-e.OverviewWaiting-e.OverviewHeld-e.OverviewBlocked)
+	e.OverviewCardSamples = s.overviewCardSamples(status, now)
 	if status.OverviewCoverage != nil {
 		e.OverviewCoverageOK = true
 		e.OverviewCoverage = status.OverviewCoverage.Coverage
@@ -4947,6 +5671,8 @@ type OverviewKPIHistoryEntry struct {
 	OverviewBlocked    *int  `json:"overviewBlocked,omitempty"`
 	OverviewOutside    *int  `json:"overviewOutside,omitempty"`
 	OverviewCoverage   *int  `json:"overviewCoverage,omitempty"`
+
+	OverviewCardSamples // the Overview card's tiles; absent before the card
 }
 
 // OverviewKPIHistory returns the recent overview KPI samples downsampled to a
@@ -4972,6 +5698,7 @@ func overviewKPIHistoryPayload(entries []TrendHistoryEntry) []OverviewKPIHistory
 		if e.OverviewCoverageOK {
 			row.OverviewCoverage = intPtr(e.OverviewCoverage)
 		}
+		row.OverviewCardSamples = e.OverviewCardSamples
 		out = append(out, row)
 	}
 	return out
@@ -5238,6 +5965,8 @@ func (s *Server) zeroTokenHealth(ts *tokens.AggregateSummary) (status, detail st
 		return "warn", "zero consumed — Copilot token parser error: " + diag.LastCopilotScanError
 	} else if diag.LastBobScanError != "" {
 		return "warn", "zero consumed — Bob token parser error: " + diag.LastBobScanError
+	} else if diag.LastGeminiScanError != "" {
+		return "warn", "zero consumed - Gemini token parser error: " + diag.LastGeminiScanError
 	} else if diag.LiveCaptureEnabled && ts != nil && ts.SessionCount > 0 {
 		return "warn", "zero consumed — sessions still open or live-capture has not accounted usage yet"
 	}
@@ -5396,6 +6125,8 @@ func (s *Server) healthSummaryFor(status *StatusPayload, ready bool) map[string]
 			detail = "token — " + s.deps.GHTokenScopes.Detail
 		}
 		checks = append(checks, check{Name: "github_auth", Status: "pass", Detail: detail})
+	} else if s.allReposOffGitHub() {
+		checks = append(checks, check{Name: "github_auth", Status: "pass", Detail: githubAuthNotApplicableDetail})
 	} else {
 		checks = append(checks, check{Name: "github_auth", Status: "fail", Detail: "no auth"})
 		fails++
@@ -5636,6 +6367,12 @@ func (s *Server) healthSummaryFor(status *StatusPayload, ready bool) map[string]
 		}
 	}
 
+	// Reviewer App identity fell back to the author App (#20153). Warn only.
+	if st, detail, ok := reviewerIdentityCheck(); ok {
+		checks = append(checks, check{Name: healthCheckReviewerIdentity, Status: st, Detail: detail})
+		warns++
+	}
+
 	// Slot-placeholder project.org with a bare repo (#11846).
 	if st, detail, ok := s.projectOrgCheck(); ok {
 		checks = append(checks, check{Name: healthCheckProjectOrg, Status: st, Detail: detail})
@@ -5645,7 +6382,7 @@ func (s *Server) healthSummaryFor(status *StatusPayload, ready bool) map[string]
 	// Webhook receiver cause (see health_webhooks.go): listed, but it does not
 	// count toward warns, so it never changes the summary verdict that drives
 	// the header pill and DeepHealth — the hive works on polling.
-	if st, detail, _ := webhookHealthCheck(); st != "" {
+	if st, detail, _ := s.webhookHealthCheck(); st != "" {
 		checks = append(checks, check{Name: healthCheckWebhooks, Status: st, Detail: detail})
 	}
 
@@ -5696,6 +6433,14 @@ type FrontendReleaseLineLag struct {
 	Known        bool   `json:"known"`
 	Threshold    int    `json:"threshold"`
 	Exceeded     bool   `json:"exceeded"`
+}
+
+// FrontendRequestWatcher reports issue-request watcher activity since process
+// start (hivecommons/hive#24287).
+type FrontendRequestWatcher struct {
+	// Consolidated counts agent findings folded into an open twin instead of
+	// filed; each one is also an agent_issue_folded row in /api/audit.
+	Consolidated int64 `json:"consolidated"`
 }
 
 // RecordStdioBuild records the last-seen stdio client build and the time it was seen (#12318).

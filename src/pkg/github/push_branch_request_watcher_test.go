@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/hivecommons/hive/pkg/fleetreport"
 )
 
 // pushExecCall records one git invocation the watcher made through the
@@ -22,23 +25,39 @@ type pushExecCall struct {
 
 // withPushExec installs a stub git runner for the test and returns the calls
 // it receives. sha is what `rev-parse` reports; pushErr, when non-nil, fails
-// the `push` invocation with output pushOut.
+// the `push` invocation with output pushOut. Every other command (the sign-off
+// log, the config listing) succeeds with no output.
 func withPushExec(t *testing.T, sha string, pushErr error, pushOut string) *[]pushExecCall {
 	t.Helper()
 	var calls []pushExecCall
 	old := pushBranchExec
+	commonDir := fakeCommonGitDir(t)
 	pushBranchExec = func(_ context.Context, dir string, env []string, name string, args ...string) (string, error) {
 		calls = append(calls, pushExecCall{dir: dir, env: env, args: append([]string{name}, args...)})
 		if len(args) > 0 && args[0] == "rev-parse" {
+			if strings.Contains(strings.Join(args, " "), "--git-common-dir") {
+				return commonDir + "\nsha1\n", nil
+			}
 			return sha + "\n", nil
 		}
-		if pushErr != nil {
+		if pushErr != nil && len(args) > 0 && args[0] == "push" {
 			return pushOut, pushErr
 		}
 		return "", nil
 	}
 	t.Cleanup(func() { pushBranchExec = old })
 	return &calls
+}
+
+// fakeCommonGitDir is a directory shaped like a checkout's common git dir
+// (it has an objects store), for the stub rev-parse to report.
+func fakeCommonGitDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(dir+"/objects", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // withPushDir points the watcher at a temp request dir for the test.
@@ -99,13 +118,15 @@ func TestPushBranchRequestWatcher_PushesAndConsumes(t *testing.T) {
 	if !resp.OK || resp.Branch != "scanner/fix-1" || resp.SHA != "cafe1234" {
 		t.Errorf("result = %+v, want ok with branch and sha", resp)
 	}
-	if len(*calls) != 3 {
-		t.Fatalf("git calls = %d, want rev-parse + sign-off log + push", len(*calls))
+	if len(*calls) != 5 {
+		t.Fatalf("git calls = %d, want rev-parse + sign-off log + config listing + git dir + push", len(*calls))
 	}
-	push := (*calls)[2]
+	push := (*calls)[4]
 	joined := strings.Join(push.args, " ")
-	if push.dir != checkout ||
-		!strings.Contains(joined, "https://github.com/o/r.git") ||
+	if push.dir == checkout || !strings.Contains(strings.Join(push.env, "\n"), "GIT_DIR="+push.dir) {
+		t.Errorf("push ran in %q with env %v, want a hive-owned GIT_DIR, never the agent's checkout", push.dir, push.env)
+	}
+	if !strings.Contains(joined, "https://github.com/o/r.git") ||
 		!strings.Contains(joined, "refs/heads/scanner/fix-1:refs/heads/scanner/fix-1") {
 		t.Errorf("push call = %+v, want the validated repo's URL and a full refspec", push)
 	}
@@ -136,10 +157,10 @@ func TestPushBranchRequestWatcher_ForceWithLease(t *testing.T) {
 	}
 	c.ProcessPushBranchRequestsOnce(context.Background())
 
-	if len(*calls) != 3 {
-		t.Fatalf("git calls = %d, want 3", len(*calls))
+	if len(*calls) != 5 {
+		t.Fatalf("git calls = %d, want 5", len(*calls))
 	}
-	if joined := strings.Join((*calls)[2].args, " "); !strings.Contains(joined, "--force-with-lease") || strings.Contains(joined, " --force ") {
+	if joined := strings.Join((*calls)[4].args, " "); !strings.Contains(joined, "--force-with-lease") || strings.Contains(joined, " --force ") {
 		t.Errorf("push args = %q, want --force-with-lease and never a plain --force", joined)
 	}
 }
@@ -289,6 +310,233 @@ func TestPushBranchRequestWatcher_RetriesThenExhausts(t *testing.T) {
 	}
 }
 
+// leaseTestClient is pushTestClient with a captured log buffer, so a test can
+// assert that a recovered lease stays at INFO and a refusal is classified.
+func leaseTestClient(t *testing.T, buf *bytes.Buffer) *Client {
+	t.Helper()
+	c := NewClientForTest("http://127.0.0.1:1", "o", []string{"r"}, slog.New(slog.NewTextHandler(buf, nil)))
+	c.pushBranchAuthz = func(agent string, uid int) error { return nil }
+	c.storeDefaultBranch("o/r", "main")
+	return c
+}
+
+// leaseExecStub scripts the push relay's git calls for a stale-lease test:
+// the first push is refused with the stale info output, fetch succeeds, the
+// fetched remote head is remoteSHA, and the remote-only commits are remoteLog.
+type leaseExecStub struct {
+	commonDir      string
+	localSHA       string
+	remoteSHA      string
+	remoteLog      string
+	remoteAncestor bool
+	fetchErr       error
+	retryErr       error
+	retryOut       string
+	pushCalls      int
+	calls          []pushExecCall
+}
+
+func (s *leaseExecStub) exec(_ context.Context, dir string, env []string, name string, args ...string) (string, error) {
+	s.calls = append(s.calls, pushExecCall{dir: dir, env: env, args: append([]string{name}, args...)})
+	if len(args) == 0 {
+		return "", nil
+	}
+	switch args[0] {
+	case "rev-parse":
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "--git-common-dir"):
+			return s.commonDir + "\nsha1\n", nil
+		case strings.Contains(joined, "refs/hive-push-lease/"):
+			return s.remoteSHA + "\n", nil
+		}
+		return s.localSHA + "\n", nil
+	case "push":
+		s.pushCalls++
+		// A bare lease is the request's first attempt and is always refused
+		// stale here; the explicit lease is the refreshed retry.
+		for _, a := range args {
+			if a == "--force-with-lease" {
+				return "! [rejected] scanner/fix-1 -> scanner/fix-1 (stale info)\nerror: failed to push some refs", errors.New("exit status 1")
+			}
+		}
+		return s.retryOut, s.retryErr
+	case "fetch":
+		return "", s.fetchErr
+	case "merge-base":
+		if s.remoteAncestor {
+			return "", nil
+		}
+		return "", errors.New("exit status 1")
+	case "log":
+		return s.remoteLog, nil
+	}
+	return "", nil
+}
+
+// A stale --force-with-lease whose remote moved to the lane's own commit is
+// recoverable: the relay fetches, verifies the remote-only commits are the
+// lane's, and retries with a lease naming the fetched head. No fleet report.
+func TestPushBranchRequestWatcher_LeaseStaleRefreshesAndRetries(t *testing.T) {
+	var logs bytes.Buffer
+	c := leaseTestClient(t, &logs)
+	recs := captureAudit(c)
+	dir := withPushDir(t)
+	applied := &leaseExecStub{
+		commonDir: fakeCommonGitDir(t),
+		localSHA:  "cafe1234",
+		remoteSHA: "beef5678",
+		remoteLog: "beef5678\x1fscanner\x1fscanner@users.noreply.github.com\x1e",
+	}
+	old := pushBranchExec
+	pushBranchExec = applied.exec
+	t.Cleanup(func() { pushBranchExec = old })
+
+	reqPath, err := WritePushBranchRequest(dir, PushBranchRequest{Repo: "o/r", Branch: "scanner/fix-1", Dir: t.TempDir(), Agent: "scanner", ForceWithLease: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ProcessPushBranchRequestsOnce(context.Background())
+
+	if _, err := os.Stat(reqPath); !os.IsNotExist(err) {
+		t.Fatalf("request not consumed after a recovered push")
+	}
+	if resp := readPushBranchResult(t, reqPath); !resp.OK || resp.SHA != "cafe1234" {
+		t.Errorf("result = %+v, want ok after the refreshed lease", resp)
+	}
+	if applied.pushCalls != 2 {
+		t.Fatalf("push calls = %d, want the stale attempt plus one refreshed retry", applied.pushCalls)
+	}
+	retry := applied.calls[len(applied.calls)-1]
+	joined := strings.Join(retry.args, " ")
+	wantLease := "--force-with-lease=refs/heads/scanner/fix-1:beef5678"
+	if !strings.Contains(joined, wantLease) {
+		t.Errorf("retry args = %q, want the refreshed lease %q", joined, wantLease)
+	}
+	if strings.Contains(joined, " --force ") || strings.HasSuffix(joined, " --force") {
+		t.Errorf("retry args = %q, want no plain force push", joined)
+	}
+	if strings.Contains(logs.String(), "level=WARN") || strings.Contains(logs.String(), "lease rejected") {
+		t.Errorf("a recovered lease logged a reportable WARN:\n%s", logs.String())
+	}
+	if _, ok := findAudit(*recs, AuditActionAgentBranchPushed); !ok {
+		t.Errorf("recovered push not audited: %+v", *recs)
+	}
+}
+
+// A stale lease whose remote moved to a FOREIGN commit is a real conflict: the
+// relay refuses with a named error, parks the request, and never retries.
+func TestPushBranchRequestWatcher_LeaseStaleForeignCommitRefused(t *testing.T) {
+	var logs bytes.Buffer
+	c := leaseTestClient(t, &logs)
+	dir := withPushDir(t)
+	applied := &leaseExecStub{
+		commonDir: fakeCommonGitDir(t),
+		localSHA:  "cafe1234",
+		remoteSHA: "beef5678",
+		remoteLog: "beef5678\x1fMallory\x1fmallory@example.com\x1e",
+	}
+	old := pushBranchExec
+	pushBranchExec = applied.exec
+	t.Cleanup(func() { pushBranchExec = old })
+
+	reqPath, err := WritePushBranchRequest(dir, PushBranchRequest{Repo: "o/r", Branch: "scanner/fix-1", Dir: t.TempDir(), Agent: "scanner", ForceWithLease: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ProcessPushBranchRequestsOnce(context.Background())
+
+	if applied.pushCalls != 1 {
+		t.Fatalf("push calls = %d, want no retry after a foreign commit", applied.pushCalls)
+	}
+	if _, err := os.Stat(reqPath + ".denied"); err != nil {
+		t.Errorf("refused lease push not parked: %v", err)
+	}
+	if _, err := os.Stat(reqPath + ".exhausted"); !os.IsNotExist(err) {
+		t.Errorf("refused lease push was retried to exhaustion")
+	}
+	resp := readPushBranchResult(t, reqPath)
+	for _, want := range []string{"lease rejected", "beef5678", "Mallory", "fetch and rebase"} {
+		if !strings.Contains(resp.Error, want) {
+			t.Errorf("result error = %q, want %q", resp.Error, want)
+		}
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "lease rejected") {
+		t.Errorf("refusal not logged as a classified WARN:\n%s", logs.String())
+	}
+}
+
+// When the refresh itself keeps failing, the request exhausts normally, but
+// the final WARN is the lease_rejected class rather than unclassified.
+func TestPushBranchRequestWatcher_LeaseRefreshExhaustedIsClassified(t *testing.T) {
+	var logs bytes.Buffer
+	c := leaseTestClient(t, &logs)
+	dir := withPushDir(t)
+	applied := &leaseExecStub{
+		commonDir: fakeCommonGitDir(t),
+		localSHA:  "cafe1234",
+		remoteSHA: "beef5678",
+		fetchErr:  errors.New("exit status 128"),
+	}
+	old := pushBranchExec
+	pushBranchExec = applied.exec
+	t.Cleanup(func() { pushBranchExec = old })
+
+	reqPath, err := WritePushBranchRequest(dir, PushBranchRequest{Repo: "o/r", Branch: "scanner/fix-1", Dir: t.TempDir(), Agent: "scanner", ForceWithLease: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < pushBranchMaxAttempts; i++ {
+		c.ProcessPushBranchRequestsOnce(context.Background())
+	}
+	if _, err := os.Stat(reqPath + ".exhausted"); err != nil {
+		t.Fatalf("request not quarantined after max attempts: %v", err)
+	}
+	final := "push-branch-request watcher: lease rejected: push failed, giving up after max attempts"
+	if !strings.Contains(logs.String(), final) {
+		t.Fatalf("final WARN missing:\n%s", logs.String())
+	}
+	if got := fleetreport.LogFedClass(final); got != fleetreport.ClassPushBranchLeaseRejected {
+		t.Errorf("LogFedClass(%q) = %q, want %q", final, got, fleetreport.ClassPushBranchLeaseRejected)
+	}
+	if resp := readPushBranchResult(t, reqPath); !strings.HasPrefix(resp.Error, "lease rejected: ") || !strings.Contains(resp.Error, "could not refresh") {
+		t.Errorf("final result error = %q, want the named lease rejection", resp.Error)
+	}
+}
+
+// Only a lease-shaped refusal is recovered: a non-fast-forward without a
+// lease stays on the ordinary bounded-retry path and runs no fetch.
+func TestPushBranchRequestWatcher_NonLeaseRejectionIsNotRecovered(t *testing.T) {
+	c := pushTestClient(t, "http://127.0.0.1:1")
+	var pushed, fetched int
+	old := pushBranchExec
+	pushBranchExec = func(_ context.Context, _ string, _ []string, name string, args ...string) (string, error) {
+		switch args[0] {
+		case "rev-parse":
+			if strings.Contains(strings.Join(args, " "), "--git-common-dir") {
+				return fakeCommonGitDir(t) + "\nsha1\n", nil
+			}
+			return "cafe1234\n", nil
+		case "push":
+			pushed++
+			return "! [rejected] scanner/fix-1 -> scanner/fix-1 (non-fast-forward)", errors.New("exit status 1")
+		case "fetch":
+			fetched++
+			return "", nil
+		}
+		return "", nil
+	}
+	t.Cleanup(func() { pushBranchExec = old })
+	dir := withPushDir(t)
+	if _, err := WritePushBranchRequest(dir, PushBranchRequest{Repo: "o/r", Branch: "scanner/fix-1", Dir: t.TempDir(), Agent: "scanner", ForceWithLease: true}); err != nil {
+		t.Fatal(err)
+	}
+	c.ProcessPushBranchRequestsOnce(context.Background())
+	if pushed != 1 || fetched != 0 {
+		t.Errorf("pushed=%d fetched=%d, want one push and no lease fetch", pushed, fetched)
+	}
+}
+
 func TestValidPushBranchName(t *testing.T) {
 	for name, want := range map[string]bool{
 		"scanner/fix-9771": true,
@@ -364,6 +612,29 @@ func TestPushBranchGitEnv_NeutralizesRepoLocalExecution(t *testing.T) {
 		"core.fsmonitor":    "false",
 		"credential.helper": "",
 		"http." + strings.TrimRight(remote, "/") + ".extraHeader": "AUTHORIZATION: basic abc",
+		// hivecommons/hive#19959: where the credentialed request goes.
+		"core.askPass":           "",
+		"http.sslVerify":         "true",
+		"http.followRedirects":   "initial",
+		"push.recurseSubmodules": "no",
+		"push.gpgSign":           "false",
+		"log.showSignature":      "false",
+	}
+	for k, v := range map[string]string{
+		"GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_CONFIG_SYSTEM":   os.DevNull,
+		"GIT_CONFIG_GLOBAL":   os.DevNull,
+		"GIT_ASKPASS":         "",
+		"SSH_ASKPASS":         "",
+		"GIT_ALLOW_PROTOCOL":  "https",
+		"GIT_NO_LAZY_FETCH":   "1",
+	} {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	if _, ok := got["GIT_ASKPASS"]; !ok {
+		t.Error("GIT_ASKPASS is not overridden, so an inherited askpass program would run")
 	}
 	n, err := strconv.Atoi(got["GIT_CONFIG_COUNT"])
 	if err != nil || n != len(want) {
@@ -441,11 +712,58 @@ func TestUnsignedHiveCommits(t *testing.T) {
 		"a2\x1fscanner\x1f280983584+hivecommons-hive[bot]@users.noreply.github.com\x1fsubject\n\x1e" +
 		"a3\x1fhivecommons-hive[bot]\x1fhivecommons-hive@hive.kubestellar.io\x1fsubject\n\nSigned-off-by: hivecommons-hive[bot] <hivecommons-hive@hive.kubestellar.io>\n\x1e" +
 		"a4\x1fMallory\x1fmallory@example.com\x1fsubject\n\x1e"
-	got := unsignedHiveCommits(log, logins)
+	got := unsignedHiveCommits(log, HiveCommitIdentities{Logins: logins})
 	if len(got) != 2 || got[0].SHA != "a1" || got[0].Author != "thatguywob" || got[1].SHA != "a2" || got[1].Author != "hivecommons-hive[bot]" {
 		t.Errorf("unsignedHiveCommits = %+v, want a1 (ai_author) and a2 (App by noreply address) only", got)
 	}
-	if got := unsignedHiveCommits("", logins); len(got) != 0 {
+	if got := unsignedHiveCommits("", HiveCommitIdentities{Logins: logins}); len(got) != 0 {
 		t.Errorf("empty log flagged %+v", got)
+	}
+}
+
+// The forge push relay reuses the sign-off check with its own identities
+// (hivecommons/hive#19960): a lane's commit address at the bot email domain is
+// a hive identity, whatever the author name; anyone else is not checked.
+func TestHiveCommitSignoffRefusalEmailDomains(t *testing.T) {
+	ids := HiveCommitIdentities{Logins: []string{"hive-bot"}, EmailDomains: []string{" Bots.Example "}}
+	unsigned := "b1\x1fsomeone\x1fworker@bots.example\x1fsubject\n\x1e"
+	got := HiveCommitSignoffRefusal(unsigned, ids)
+	want := `commit b1 is authored by hive identity "worker@bots.example" without a Signed-off-by trailer; hive-authored commits must be signed off at creation (git commit -s)`
+	if got != want {
+		t.Errorf("refusal = %q, want %q", got, want)
+	}
+	for name, log := range map[string]string{
+		"signed":       "b2\x1fworker\x1fworker@bots.example\x1fsubject\n\nSigned-off-by: worker <worker@bots.example>\n\x1e",
+		"other domain": "b3\x1fworker\x1fworker@bots.example.org\x1fsubject\n\x1e",
+		"no address":   "b4\x1fworker\x1fworker\x1fsubject\n\x1e",
+		"empty":        "",
+	} {
+		if got := HiveCommitSignoffRefusal(log, ids); got != "" {
+			t.Errorf("%s: refusal = %q, want none", name, got)
+		}
+	}
+	if got := HiveCommitSignoffRefusal(unsigned, HiveCommitIdentities{EmailDomains: []string{""}}); got != "" {
+		t.Errorf("an empty domain matched: %q", got)
+	}
+}
+
+func TestUnsignedHiveCommitLogArgs(t *testing.T) {
+	got := strings.Join(UnsignedHiveCommitLogArgs("abc123"), " ")
+	want := "log --no-merges --format=" + unsignedHiveCommitFormat + " abc123 --not --remotes"
+	if got != want {
+		t.Errorf("args = %q, want %q", got, want)
+	}
+}
+
+// The agent_branch_pushed entry both push relays record (#19960).
+func TestAgentBranchPushedAuditRecord(t *testing.T) {
+	rec := AgentBranchPushedAuditRecord("worker", "acme/widgets", "fix-1", "abc123", true)
+	if rec.Action != AuditActionAgentBranchPushed || rec.Agent != "worker" || rec.Repo != "acme/widgets" || rec.Target != 0 {
+		t.Errorf("record = %+v", rec)
+	}
+	for _, part := range []string{"repo=acme/widgets", "branch=fix-1", "sha=abc123", "force_with_lease=true"} {
+		if !strings.Contains(rec.Detail, part) {
+			t.Errorf("detail %q missing %q", rec.Detail, part)
+		}
 	}
 }

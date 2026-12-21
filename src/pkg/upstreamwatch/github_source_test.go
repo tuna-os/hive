@@ -212,6 +212,8 @@ type pullStub struct {
 	UpdatedAt string           `json:"updated_at"`
 	MergedAt  *string          `json:"merged_at,omitempty"`
 	Labels    []map[string]any `json:"labels,omitempty"`
+	MergeSHA  string           `json:"merge_commit_sha,omitempty"`
+	Head      map[string]any   `json:"head,omitempty"`
 }
 
 type releaseStub struct {
@@ -242,6 +244,7 @@ func TestList_HappyPath(t *testing.T) {
 		UpdatedAt: "2026-02-02T00:00:00Z",
 		MergedAt:  pStr("2026-02-01T12:00:00Z"),
 		Labels:    []map[string]any{{"name": "bug"}, {"name": "security"}},
+		MergeSHA:  "m42",
 	}
 	oldMerged := "2025-12-31T00:00:00Z"
 	old := pullStub{Number: 10, Title: "old", UpdatedAt: "2025-12-31T00:00:00Z", MergedAt: &oldMerged}
@@ -295,7 +298,7 @@ func TestList_HappyPath(t *testing.T) {
 	}
 	// Oldest first: the merged PR (2026-02-01) before the release (2026-03-01).
 	if items[0].Kind != KindPR || items[0].Ref != "upstream#42" || items[0].Title != "fix: null panic" ||
-		items[0].HTMLURL != "https://x/pr/42" || items[0].Body != "body" {
+		items[0].HTMLURL != "https://x/pr/42" || items[0].Body != "body" || items[0].MergeCommitSHA != "m42" {
 		t.Fatalf("pr item = %+v", items[0])
 	}
 	if !items[0].Timestamp.Equal(mustTime(t, "2026-02-01T12:00:00Z")) {
@@ -355,6 +358,34 @@ func TestList_PRLabelFilter(t *testing.T) {
 	}
 	if len(items) != 1 || items[0].Ref != "upstream#2" {
 		t.Fatalf("items = %+v, want only PR #2 (bug label)", items)
+	}
+}
+
+func TestList_SkipsPRsFromWatchingFork(t *testing.T) {
+	since := mustTime(t, "2026-01-01T00:00:00Z")
+	mergedAt := "2026-02-01T00:00:00Z"
+	head := func(full string) map[string]any { return map[string]any{"repo": map[string]any{"full_name": full}} }
+	prs := []pullStub{
+		{Number: 1, UpdatedAt: "2026-02-02T00:00:00Z", MergedAt: &mergedAt, Head: head("Fork-Org/Fork-Repo")},
+		{Number: 2, UpdatedAt: "2026-02-02T00:00:00Z", MergedAt: &mergedAt, Head: head("someone/fork-repo")},
+		{Number: 3, UpdatedAt: "2026-02-02T00:00:00Z", MergedAt: &mergedAt, Head: map[string]any{"repo": nil}},
+	}
+	body, _ := json.Marshal(prs)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/upstream/widgets/pulls", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, string(body)) })
+	mux.HandleFunc("/repos/upstream/widgets/pulls/2/files", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, `[]`) })
+	mux.HandleFunc("/repos/upstream/widgets/pulls/3/files", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, `[]`) })
+
+	s := NewGitHubSource(newTestClient(t, mux), "fork-org", "fork-repo", config.UpstreamWatchRepo{
+		Upstream: "upstream/widgets",
+		Sources:  []string{config.UpstreamSourcePRs},
+	})
+	items, err := s.List(context.Background(), since)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(items) != 2 || items[0].Ref != "upstream#2" || items[1].Ref != "upstream#3" {
+		t.Fatalf("items = %+v, want PRs #2 and #3 only (#1 originates from the fork)", items)
 	}
 }
 

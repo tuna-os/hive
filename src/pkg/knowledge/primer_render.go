@@ -37,10 +37,28 @@ type PrimerOmitted struct {
 	Facts int
 	Hints int
 	Bytes int
+	// Collapsed counts near-duplicate facts the primer folded into a
+	// higher-ranked representative before the render (#22340).
+	Collapsed int
+	// Stale counts facts the aging gate marked older than the threshold
+	// (#23961). They are carried, marked with their provenance date and
+	// ranked last, so the marker names them separately from real omissions.
+	Stale int
+	// Retired counts facts a registry page withheld from the kick (#23961).
+	// They are not carried at all; like a size-cap drop, the marker says so.
+	Retired int
 }
 
-// Any reports whether anything was dropped.
+// Any reports whether the size cap dropped anything. A collapsed count alone
+// is not a drop — it is reported in the same marker but does not mean bytes
+// were lost.
 func (o PrimerOmitted) Any() bool { return o.Facts > 0 || o.Hints > 0 }
+
+// markerWorthy reports whether the render should emit the omission marker:
+// a drop, a collapse, or both.
+func (o PrimerOmitted) markerWorthy() bool {
+	return o.Any() || o.Collapsed > 0 || o.Stale > 0 || o.Retired > 0
+}
 
 func primerTruncLine(o PrimerOmitted) string {
 	var what []string
@@ -50,7 +68,25 @@ func primerTruncLine(o PrimerOmitted) string {
 	if o.Hints > 0 {
 		what = append(what, fmt.Sprintf("%d hints", o.Hints))
 	}
-	return fmt.Sprintf("\n_%s %s / %d bytes omitted (size cap)._\n", PrimerTruncatedMarker, strings.Join(what, ", "), o.Bytes)
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n_%s %s", PrimerTruncatedMarker, strings.Join(what, ", "))
+	if len(what) > 0 {
+		fmt.Fprintf(&b, " / %d bytes omitted (size cap)", o.Bytes)
+		if o.Collapsed > 0 {
+			b.WriteString("; ")
+		}
+	}
+	if o.Collapsed > 0 {
+		fmt.Fprintf(&b, "%d near-duplicates collapsed", o.Collapsed)
+	}
+	if o.Stale > 0 {
+		fmt.Fprintf(&b, "; %d stale entries ranked last and marked with their date", o.Stale)
+	}
+	if o.Retired > 0 {
+		fmt.Fprintf(&b, "; %d retired entries withheld", o.Retired)
+	}
+	b.WriteString("._\n")
+	return b.String()
 }
 
 func primerMaxBytes(n int) int {
@@ -72,7 +108,7 @@ func primerMaxBytes(n int) int {
 // dropped the output ends with a one-line marker naming the counts, so a
 // reader of the kick knows the primer was bounded rather than exhaustive.
 func (pk *PrimedKnowledge) Render() (string, PrimerOmitted) {
-	var omitted PrimerOmitted
+	omitted := PrimerOmitted{Collapsed: pk.Collapsed, Stale: pk.Stale, Retired: pk.Retired}
 	pk.rendered = nil
 	if len(pk.Facts) == 0 {
 		return "", omitted
@@ -141,20 +177,24 @@ func (pk *PrimedKnowledge) Render() (string, PrimerOmitted) {
 		}
 	}
 
-	if omitted.Any() {
+	if omitted.markerWorthy() {
 		b.WriteString(primerTruncLine(omitted))
 	}
 	return b.String(), omitted
 }
 
 // renderPrimerFact renders one fact as a list entry: title, a "(draft)"
-// marker for uncurated facts (#17076), optional confidence and source, then
-// the body indented beneath it.
+// marker for uncurated facts (#17076), a "(stale ...)" marker for entries the
+// aging gate flagged (#23961), optional confidence and source, then the body
+// indented beneath it.
 func renderPrimerFact(f Fact) string {
 	var b strings.Builder
 	b.WriteString("- **" + f.Title + "**")
 	if f.EffectiveState() == StateDraft {
 		b.WriteString(" (draft)")
+	}
+	if f.Stale {
+		b.WriteString(" (stale, last verified " + primerStaleDate(f) + "; re-verify before relying on it)")
 	}
 	if f.ConfidenceScored && f.Confidence < 1.0 {
 		b.WriteString(" (confidence: " + formatConfidence(f.Confidence) + ")")
@@ -164,4 +204,14 @@ func renderPrimerFact(f Fact) string {
 	}
 	b.WriteString("\n  " + f.Body + "\n\n")
 	return b.String()
+}
+
+// primerStaleDate is the provenance date a stale entry is marked with: the
+// entry's freshness time, rendered as a plain date so a kick reader can see
+// how old the claim is without parsing a timestamp.
+func primerStaleDate(f Fact) string {
+	if when := f.FreshnessTime(); !when.IsZero() {
+		return when.UTC().Format("2006-01-02")
+	}
+	return "unknown"
 }

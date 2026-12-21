@@ -199,6 +199,150 @@ function parseQuotaResetMs(line) {
   return total > 0 ? total : null;
 }
 
+// Claude Code's limit line states a CALENDAR reset, not a countdown. Observed
+// verbatim as the last output line of a headless `claude -p` run that exited 1
+// within two seconds (a contributor on a production hive, out of their weekly
+// allowance; the separator is U+00B7):
+//
+//   You've hit your weekly limit · resets Dec 1, 3pm (UTC)
+//
+// The shapes below are the ones the CLI's own message builder prints, not
+// guesses from that one line:
+//
+//   resets 3pm (UTC)               the reset is at most 24 hours away,
+//                                  INCLUDING one that has just passed
+//   resets 3:30pm (UTC)            any of the forms, with minutes
+//   resets Dec 1, 3pm (UTC)        further off, same year
+//   resets Jan 2, 2027, 3pm (UTC)  the year appears when it is not this year
+//
+// Always a 12-hour clock with am/pm, and always the zone in parentheses
+// straight after it. THE ZONE IS THE CLI PROCESS'S OWN: `UTC` in a container,
+// an IANA name such as `America/New_York` on a workstation. Whatever it is,
+// Intl resolves it here, so the answer does not depend on the relay sharing
+// the CLI's zone. A line with no zone, or one Intl does not know, returns
+// null: a deadline is never built on a guessed zone.
+//
+// BOUNDED. A wait past eight days returns null rather than a deadline. That
+// also catches a date with no year that has already passed: it rolls to next
+// year and fails here.
+const CLAUDE_LIMIT_RESET_MAX_MS = 8 * 24 * 60 * 60 * 1000;
+const CLAUDE_LIMIT_RESET_RE =
+  /\bresets\s+(?:([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(?:(\d{4}),?\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([^()]*)\)/i;
+// What an IANA zone name can look like (America/Argentina/Buenos_Aires,
+// Etc/GMT+2, UTC). Anything else never reaches Intl.
+const CLAUDE_LIMIT_ZONE_NAME_RE = /^[A-Za-z][A-Za-z0-9_+\-/]{0,63}$/;
+const CLAUDE_LIMIT_MONTHS = [
+  'january', 'february', 'march', 'april', 'may', 'june',
+  'july', 'august', 'september', 'october', 'november', 'december',
+];
+// The CLI prints the time-only form for a reset that has JUST PASSED as well
+// as for one still ahead. A relay whose task was refused at 14:59:59 for a
+// 15:00 reset reads the line at 15:00:01; taking "the next 3pm" there would
+// park it for a day over a limit that lifted a second ago. Inside this window
+// a time-only reset behind the clock is not a deadline at all.
+const CLAUDE_LIMIT_JUST_PASSED_MS = 10 * 60 * 1000;
+
+// claudeLimitZoneClock returns a formatter that reads an instant as wall-clock
+// fields in the named zone, or null when Intl does not know the zone.
+function claudeLimitZoneClock(zone) {
+  if (!CLAUDE_LIMIT_ZONE_NAME_RE.test(zone)) return null;
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: zone, hourCycle: 'h23',
+      year: 'numeric', month: 'numeric', day: 'numeric',
+      hour: 'numeric', minute: 'numeric', second: 'numeric',
+    });
+  } catch (_) {
+    return null; // RangeError: not a zone this runtime has
+  }
+}
+
+// claudeLimitWallClock reads utcMs on the zone's wall clock and returns it as
+// if those fields were UTC, so wall times can be compared and stepped with
+// plain Date arithmetic. (That value minus utcMs is the zone's offset.)
+function claudeLimitWallClock(clock, utcMs) {
+  const f = {};
+  for (const part of clock.formatToParts(new Date(utcMs))) f[part.type] = parseInt(part.value, 10);
+  return Date.UTC(f.year, f.month - 1, f.day, f.hour % 24, f.minute, f.second);
+}
+
+// claudeLimitInstant returns the UTC instant at which the zone's wall clock
+// reads the given fields. The zone's offset is taken at a first estimate and
+// then again at the corrected instant, which settles every wall time that
+// exists exactly once. One that a clock change skips or repeats lands on one
+// side of the change or the other, an hour apart; for a hold deadline either
+// is acceptable.
+function claudeLimitInstant(clock, year, month, day, hour, minute) {
+  const wall = Date.UTC(year, month, day, hour, minute);
+  const offsetAt = (utcMs) => claudeLimitWallClock(clock, utcMs) - Math.floor(utcMs / 1000) * 1000;
+  const estimate = wall - offsetAt(wall);
+  return wall - offsetAt(estimate);
+}
+
+// parseClaudeLimitResetMs returns the milliseconds from nowMs until the reset
+// the line states, or null when it states none this function may trust. The
+// clock is a parameter so the answer is a pure function of its inputs.
+//
+//   - Month, day and year: that date. Already past is null.
+//   - Month and day: the next time that date comes round, this year or next.
+//   - Time only: today in the stated zone if still ahead, else tomorrow,
+//     except inside CLAUDE_LIMIT_JUST_PASSED_MS, which is null.
+//
+// Never zero or negative: the result is a wait.
+function parseClaudeLimitResetMs(line, nowMs = Date.now()) {
+  if (!Number.isFinite(nowMs)) return null;
+  const m = CLAUDE_LIMIT_RESET_RE.exec(String(line || ''));
+  if (!m) return null;
+
+  const clock = claudeLimitZoneClock(m[7].trim());
+  if (!clock) return null;
+
+  const hour12 = parseInt(m[4], 10);
+  const minute = m[5] ? parseInt(m[5], 10) : 0;
+  if (hour12 < 1 || hour12 > 12 || minute > 59) return null;
+  const hour = (hour12 % 12) + (m[6].toLowerCase() === 'pm' ? 12 : 0);
+
+  // Today's date where the CLI is, which is not always today's date in UTC.
+  const today = new Date(claudeLimitWallClock(clock, nowMs));
+  let at = null;
+  if (m[1]) {
+    const word = m[1].toLowerCase();
+    const month = CLAUDE_LIMIT_MONTHS.findIndex((name) => name.startsWith(word));
+    const day = parseInt(m[2], 10);
+    if (month < 0) return null;
+    const years = m[3]
+      ? [parseInt(m[3], 10)]
+      : [today.getUTCFullYear(), today.getUTCFullYear() + 1];
+    for (const year of years) {
+      // Date.UTC rolls an impossible day forward (Feb 30 becomes Mar 2); a
+      // date that does not survive the round trip does not exist that year.
+      const check = new Date(Date.UTC(year, month, day));
+      if (check.getUTCMonth() !== month || check.getUTCDate() !== day) continue;
+      const candidate = claudeLimitInstant(clock, year, month, day, hour, minute);
+      if (candidate > nowMs) { at = candidate; break; }
+    }
+  } else {
+    const y = today.getUTCFullYear();
+    const mo = today.getUTCMonth();
+    const d = today.getUTCDate();
+    at = claudeLimitInstant(clock, y, mo, d, hour, minute);
+    if (at <= nowMs) {
+      if (nowMs - at <= CLAUDE_LIMIT_JUST_PASSED_MS) return null;
+      // Date.UTC carries day + 1 over a month or year end by itself.
+      at = claudeLimitInstant(clock, y, mo, d + 1, hour, minute);
+    } else {
+      // A reset just before the zone's midnight, read just after it: today's
+      // occurrence is a day ahead, but yesterday's has only just passed.
+      const before = claudeLimitInstant(clock, y, mo, d - 1, hour, minute);
+      if (Number.isFinite(before) && before <= nowMs && nowMs - before <= CLAUDE_LIMIT_JUST_PASSED_MS) return null;
+    }
+  }
+  if (at === null || !Number.isFinite(at)) return null;
+  const wait = at - nowMs;
+  if (wait <= 0 || wait > CLAUDE_LIMIT_RESET_MAX_MS) return null;
+  return wait;
+}
+
 // Codex uses a square error glyph, not "API Error:". Keep the glyph and
 // refusal at column zero; indented prompt/prose rows and fenced examples are not UI.
 // Scan fence context before taking the tail so a long quoted example stays inert.
@@ -244,11 +388,73 @@ function codexQuotaExhaustion(text) {
 // rather than the TUI's ■ banner. Only the last non-empty line counts, so
 // quoted refusal text earlier in task output cannot park the relay. The reset
 // text has no timezone, so recovery is always required.
-function headlessQuotaExhaustion(diagnostic, backend) {
-  if (backend !== 'codex') return null;
+//
+// Claude Code (`claude -p`) has its own line, and until it was listed here a
+// contributor on a production hive who had used up their weekly allowance was
+// given twelve more assignments in thirty hours: each run exited 1 within two
+// seconds, the relay reported an ordinary failure and asked for work again,
+// and every one of those assignments booked a failure cooldown on an issue
+// nothing was wrong with. The line, verbatim (the separator is U+00B7):
+//
+//   You've hit your weekly limit · resets Dec 1, 3pm (UTC)
+//
+// That is the only wording seen live. The others accepted here are the ones
+// the CLI's own message builder can produce for the same refusal, which is
+// `You've hit your <name>` or `You're out of usage credits`, then optionally
+// ` · resets ...`:
+//
+//   You've hit your limit                        (no name: the fallthrough
+//                                                 when overage is rejected)
+//   You've hit your <one or two words> limit     (weekly is the one seen; for
+//                                                 example session, 5-hour)
+//   You've hit your org's monthly spend limit
+//   You've hit your channel's monthly spend limit
+//   You're out of usage credits
+//
+// Matched as conservatively as the Codex rule: the last line only, anchored at
+// its first character, so the sentence quoted in task output or inside a shell
+// command is inert. And the sentence must END there, or go on only with a full
+// stop or the middle dot that introduces the reset: prose that merely starts
+// the same way ("...weekly limit of three retries") is not the CLI's refusal.
+// "rate limit" is left out on purpose. That is a throttle that clears in
+// seconds, not an allowance that is spent, and the ordinary failure path
+// already handles it.
+//
+// With a reset parseClaudeLimitResetMs can read, the result is
+// { resetMs, calendarReset: true } and the hold releases at that time. Without
+// one (no reset on the line, no zone, a time-only reset that has just passed,
+// one past the bound) it is { resetMs: null } and NOT requiresRecovery: the
+// caller's bounded fallback window applies and the relay tries again after it.
+// Codex needs requiresRecovery because its clock time can never be trusted;
+// here an unread reset is the exception, and parking a contributor until
+// someone restarts the relay is too high a price for it. nowMs is injected for
+// tests.
+//
+// Each backend keeps its own rule: the Codex line under `claude`, or the
+// Claude line under `codex` or under a proxy backend that merely runs the
+// claude binary, is somebody's task output and not this CLI's refusal.
+const CLAUDE_HEADLESS_LIMIT_RE = new RegExp('^(?:' + [
+  'You[’\']ve hit your (?!(?:[A-Za-z0-9-]+\\s+)?rate\\s)(?:[A-Za-z0-9][A-Za-z0-9-]*\\s+){0,2}limit',
+  'You[’\']ve hit your (?:org|channel)[’\']s monthly (?:spend|usage) limit',
+  'You[’\']re out of usage credits',
+].join('|') + ')\\s*(?:$|[.·])', 'i');
+
+function headlessQuotaExhaustion(diagnostic, backend, nowMs = Date.now()) {
   const line = String(diagnostic || '').trim();
-  if (!/^ERROR:\s+You[’']ve hit your usage limit\./i.test(line)) return null;
-  return { line: line.slice(0, 500), resetMs: null, requiresRecovery: true };
+  if (backend === 'codex') {
+    if (!/^ERROR:\s+You[’']ve hit your usage limit\./i.test(line)) return null;
+    return { line: line.slice(0, 500), resetMs: null, requiresRecovery: true };
+  }
+  // fakeclaude (fake-hub fixture, #24541) prints the same limit line the
+  // claude CLI prints, so the fixture's quota refusal is booked by the real
+  // hold logic rather than a parallel one.
+  if (backend === 'claude' || backend === 'fakeclaude') {
+    if (!CLAUDE_HEADLESS_LIMIT_RE.test(line)) return null;
+    const resetMs = parseClaudeLimitResetMs(line, nowMs);
+    if (resetMs === null) return { line: line.slice(0, 500), resetMs: null };
+    return { line: line.slice(0, 500), resetMs, calendarReset: true };
+  }
+  return null;
 }
 
 function paneQuotaExhaustion(text) {
@@ -271,6 +477,60 @@ function paneQuotaExhaustion(text) {
   return null;
 }
 
+// Claude Code's "Bypass Permissions mode" consent dialog, shown once per user
+// config when a session starts in bypassPermissions mode and
+// skipDangerousModePermissionPrompt is not set in the user settings:
+//
+//   WARNING: Claude Code running in Bypass Permissions mode
+//   ...
+//   ❯ 1. No, exit
+//     2. Yes, I accept
+//   Enter to confirm · Esc to exit
+//
+// The DEFAULT selection is "No, exit", so a bare Enter (what the generic
+// "Enter to confirm" handling sends) declines and Claude exits to the shell.
+// Accepting takes Down, then Enter. All three strings are required so a
+// transcript that merely quotes one of them cannot match.
+const CLAUDE_BYPASS_CONSENT_TAIL_LINES = 25;
+const CLAUDE_BYPASS_CONSENT_TITLE_RE = /Bypass Permissions mode/;
+const CLAUDE_BYPASS_CONSENT_ACCEPT_RE = /Yes, I accept/;
+const CLAUDE_BYPASS_CONSENT_DECLINE_RE = /No, exit/;
+const CLAUDE_BYPASS_CONSENT_ACCEPT_SELECTED_RE = /^\s*[❯>›]\s*(?:\d+\.\s*)?Yes, I accept/m;
+
+// claudeBypassConsent reports whether the consent dialog is on screen and
+// whether its selection cursor is already on "Yes, I accept".
+function claudeBypassConsent(text) {
+  const recent = paneTail(text, CLAUDE_BYPASS_CONSENT_TAIL_LINES);
+  const present = CLAUDE_BYPASS_CONSENT_TITLE_RE.test(recent) &&
+    CLAUDE_BYPASS_CONSENT_ACCEPT_RE.test(recent) &&
+    CLAUDE_BYPASS_CONSENT_DECLINE_RE.test(recent);
+  return { present, acceptSelected: present && CLAUDE_BYPASS_CONSENT_ACCEPT_SELECTED_RE.test(recent) };
+}
+
+// Claude Code's fullscreen-renderer upsell, drawn after the trust and
+// Bypass Permissions gates while ~/.claude.json's fullscreenUpsellSeenCount is
+// below its cap (hivecommons/hive#22725):
+//
+//   Try the new fullscreen renderer?
+//   ...
+//   ❯ 1. Yes, try it
+//     2. Not now
+//   Enter to confirm · Esc to cancel
+//
+// The modal hides the footer chrome classifyReadiness reads as ready, so
+// unrecognised it fell through to 'starting' and the relay waited silently
+// for CLI_READY_TIMEOUT_MS. The answer is always "Not now": switching the
+// agent (and, in local mode, the contributor's shared config) to another
+// renderer is not the relay's call. Title and both options are required so a
+// transcript that merely quotes the title cannot match.
+const CLAUDE_FULLSCREEN_UPSELL_TAIL_LINES = 25;
+function claudeFullscreenUpsell(text) {
+  const recent = paneTail(text, CLAUDE_FULLSCREEN_UPSELL_TAIL_LINES);
+  return /Try the new fullscreen renderer\?/.test(recent) &&
+    /\d\.\s*Yes, try it/.test(recent) &&
+    /2\.\s*Not now/.test(recent);
+}
+
 function blockingPromptKey(text, backend) {
   // codex: "Do you trust the contents of this directory?" → 1. Yes, continue
   if (/Do you trust the contents of this directory/.test(text)) return '1';
@@ -281,6 +541,17 @@ function blockingPromptKey(text, backend) {
   // persists, so this prompt stops coming back on every restart the way a
   // plain "Skip" would.
   if (/Update available/.test(text) && /Skip until next version/.test(text)) return '3';
+  // claude: the Bypass Permissions consent. Never a bare Enter (the default
+  // selection is "No, exit"): move to "Yes, I accept" first. The caller must
+  // send the keys one at a time and confirm the selection moved (see
+  // answerClaudeBypassConsent in bin/contributor-relay.js); when the cursor is
+  // already on "Yes, I accept" a bare Enter is correct and null is returned.
+  if (backend === 'claude') {
+    const consent = claudeBypassConsent(text);
+    if (consent.present) return consent.acceptSelected ? null : 'Down';
+    // The fullscreen-renderer upsell: option 2 is "Not now".
+    if (claudeFullscreenUpsell(text)) return '2';
+  }
   const recent = paneTail(text, 15);
   // claude: the folder trust prompt opens with the cursor on "No, exit", so a
   // bare Enter quits the CLI. Down moves to "Yes, I trust this folder"; the
@@ -289,10 +560,18 @@ function blockingPromptKey(text, backend) {
   // agy: "Terms of Service & Data Use" ends on a [Previous] [Done] button row
   // with focus on the CHECKBOX above it, where Enter toggles consent instead of
   // advancing ("enter Toggle"). A bare Enter therefore never leaves this page.
-  // Down moves to the button row, Right selects [Done]; the caller appends
+  // When the data-use/telemetry checkbox defaults to checked ([x]/[✓]), toggle
+  // it off with Enter first before moving Down Right to [Done] so auto-dismiss
+  // does not silently opt the contributor into telemetry (#24071). When already
+  // unchecked ([ ]), Down Right moves straight to [Done]; the caller appends
   // Enter. The other two steps (theme picker, folder trust) do advance on a
   // bare Enter and deliberately fall through to null.
-  if (backend === 'agy' && /Terms of Service & Data Use/.test(recent) && /\[(?:Previous|Back)\]\s+\[Done\]/.test(recent)) return 'Down Right';
+  if (backend === 'agy' && /\[(?:Previous|Back)\]\s+\[Done\]/.test(recent)) {
+    const tosTail = paneTail(text, 25);
+    if (/Terms of Service & Data Use/.test(tosTail)) {
+      return /\[[xX✓✔]\]/.test(tosTail) ? 'Enter Down Right' : 'Down Right';
+    }
+  }
   // agy: post-error feedback survey — "How's the CLI experience so far? Help us
   // improve: [1] Good [2] Fine [3] Bad [0] Skip" (#6541, rendered right after
   // the quota banner). Skip it: answering a satisfaction survey is not the
@@ -307,6 +586,11 @@ function blockingPromptKey(text, backend) {
 
 function classifyReadiness(text, backend) {
   if (backend === 'codex' && codexQuotaExhaustion(text)) return 'quota-exhausted';
+  // fakeclaude (the fake-hub fixture CLI, #24541) is claude-shaped on purpose:
+  // its login wall and ready chrome use the same wording so a client test of
+  // the interactive path exercises THIS classifier, not a special case. It
+  // draws no consent/trust menus, so only the readiness half is shared.
+  if (backend === 'fakeclaude') backend = 'claude';
   if (backend === 'claude') {
       // Order matters, as it does for bob and codex below: the blocked states
       // are classified FIRST, so a pane sitting on a login or trust gate is
@@ -331,6 +615,8 @@ function classifyReadiness(text, backend) {
       // flow that nothing in a container can finish. A human has to attach.
       if (/Select login method/.test(text)) return 'needs-login';
       if (/Choose the text style|trust this folder/.test(text)) return 'onboarding';
+      if (claudeBypassConsent(text).present) return 'onboarding';
+      if (claudeFullscreenUpsell(text)) return 'onboarding';
       // The first alternation below is startup-only: a welcome banner, the
       // account line printed just after login, the first-run tip. That made
       // claude readiness a one-shot property of the SPLASH SCREEN — and
@@ -428,6 +714,14 @@ function classifyReadiness(text, backend) {
       // "0" (Skip).
       if (/How'?s the CLI experience so far/i.test(recent) && /\[0\]\s*Skip/.test(recent)) return 'onboarding';
       if (/Choose your color scheme|Terms of Service & Data Use|Do you trust the contents|I trust this (?:folder|directory)|Welcome to (?:the )?Antigravity/i.test(recent)) return 'onboarding';
+      // Both first-run wizard screens push their heading above the 15-line
+      // tail on current agy: "Choose your color scheme:" sits ~25 lines above
+      // the bottom (22-line theme preview box), and "Terms of Service & Data
+      // Use" sits 16+ lines above the bottom. Check a wider tail only when the
+      // live wizard footer is in the 15-line tail so stale scrollback prose
+      // above a normal prompt still cannot match (#24071).
+      if (/\[Next\]/.test(recent) && /enter Confirm/i.test(recent) && /Choose your color scheme/i.test(paneTail(text, 35))) return 'onboarding';
+      if (/\[(?:Previous|Back)\]\s+\[Done\]/.test(recent) && /Terms of Service & Data Use/.test(paneTail(text, 25))) return 'onboarding';
       // agy shows "? for shortcuts" at the bottom when its interactive prompt
       // is ready. The generic />\s*$/ fires too early during splash, and the
       // wizard's selection cursor is also ❯.
@@ -563,9 +857,69 @@ const HUMAN_REQUIRED_BLOCKING_PATTERNS = [
   /\b(?:Paste|Enter).*(?:API key|token|code|password)\b/i,
 ];
 
+// OMP structured Ask modal (hivecommons/hive#21991). When an omp agent calls
+// its `ask` tool the turn is SUSPENDED on a bordered radio-choice dialog:
+//
+//   ╭─ Ask ─────────────────────────────────────╮
+//   │ Other open PRs already cover this. Stand down? │
+//   │ ❯ ◉ Stand down and discard local edits     │
+//   │   ○ Stand down and keep local edits        │
+//   │   Submit                                   │
+//   ╰────────────────────────────────────────────╯
+//     ⎋ Deciding whether to open a redundant PR
+//   ❓ > model > cwd ───────────20%───
+//   ╰─
+//
+// The activity row ("⎋ …") stays on screen while the dialog waits, so the
+// omp branch of classifyPane read the pane as WORKING and the task never
+// raised the blocked/attention signal. None of the generic detectors below
+// match it either: the line above the prompt is footer chrome, not a "?", and
+// the choices are radio rows, not a numbered menu.
+//
+// Only a LIVE dialog counts: the heading, a cursor-selected radio row and the
+// Submit row must sit in the recent tail, and everything after the Submit row
+// must be the short run of dialog border / activity row / footer that omp
+// draws under it, carrying the ❓ waiting icon. An answered Ask that scrolled
+// up above later output, or prose quoting the dialog, fails one of those.
+const OMP_ASK_TAIL_LINES = 20;
+const OMP_ASK_MAX_TRAILING_LINES = 6;
+function stripOmpAskChrome(line) {
+  return line.replace(/^[│\s]+/, '').replace(/[│\s]+$/, '');
+}
+function paneShowsOmpAskModal(text) {
+  const lines = String(text || '').split('\n').filter(line => line.trim()).slice(-OMP_ASK_TAIL_LINES);
+  let heading = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/^\s*╭─+\s*Ask\b/.test(lines[i])) { heading = i; break; }
+  }
+  if (heading < 0) return false;
+  const body = lines.slice(heading + 1).map(stripOmpAskChrome);
+  let submit = -1;
+  for (let i = body.length - 1; i >= 0; i--) {
+    if (/^(?:❯\s*)?\[?\s*Submit\s*\]?$/.test(body[i])) { submit = i; break; }
+  }
+  if (submit < 0) return false;
+  const choices = body.slice(0, submit);
+  const radioRows = choices.filter(line => /^(?:❯\s*)?[◉○]\s+\S/.test(line));
+  if (radioRows.length < 2 || !radioRows.some(line => /^❯\s*[◉○]/.test(line))) return false;
+  const trailing = body.slice(submit + 1);
+  return trailing.length <= OMP_ASK_MAX_TRAILING_LINES && trailing.some(line => line.includes('❓'));
+}
+
 // classifyBlockedOnHumanReason returns one of the BLOCKED_REASON_* constants,
 // or null when the pane is not blocked at all.
 function classifyBlockedOnHumanReason(text) {
+  // A live omp Ask dialog is a selection widget: typed prose would land in it
+  // as keystrokes and Enter would accept whatever default is highlighted
+  // (possibly destructive). So it is never a nudge-eligible QUESTION; the
+  // human-required veto still wins when its wording asks for one (#21991).
+  if (paneShowsOmpAskModal(text)) {
+    const recent = recentPaneLines(text, OMP_ASK_TAIL_LINES).join('\n');
+    if (HUMAN_REQUIRED_BLOCKING_PATTERNS.some(re => re.test(recent))) {
+      return BLOCKED_REASON_HUMAN_REQUIRED;
+    }
+    return BLOCKED_REASON_MENU;
+  }
   const lines = recentPaneLines(text);
   if (lines.length === 0) return null;
   const recent = lines.join('\n');
@@ -1110,6 +1464,104 @@ function classifyPane(text, backend, deps = {}) {
   return PANE_STATE_WORKING;
 }
 
+// ── Failure-reason classification (hivecommons/hive#22321, part of #22313) ───
+//
+// A task_failed the relay already declares failure_kind "environment" can say
+// WHICH environment failed through a closed failure_reason code, so the hub's
+// model rankings can stop charging harness, credential and provider failures
+// to the model without echoing client free text. environmentFailureReason
+// reads the failure's pane tail (the same capture failCurrentTask sends as
+// tmux_output) and returns one of the seven codes, or null when the tail shows
+// none of them — the caller then reports only what it knows from the exit
+// condition.
+//
+// Precision over recall, exactly like the detectors above: an agent WORKING ON
+// this very repository can print every string in these lists inside its task
+// output, so worded patterns are gated on the CLI's own error chrome ("API
+// Error:", a leading ● / ■ / ⚠ bullet, or an "ERROR:" / "Error:" prefix) and
+// status codes additionally require the "API Error:" chrome with whole-token
+// matching. Ordering matters and runs cheapest-signal-first: a login wall
+// beats credentials beats quota beats a provider 5xx, so a line carrying both
+// a 401 and an "API Error:" prefix lands on auth_required, not provider_5xx.
+const FAILURE_REASON_TAIL_LINES = 15;
+// The CLI's own error rendering. Two independent signals — chrome plus a
+// known pattern — are what keep task output that merely QUOTES a refusal from
+// being classified as the run's own failure.
+const FAILURE_REASON_LINE_CHROME_RE = /^\s*(?:[●■⚠✖]|ERROR:|Error:)/;
+const FAILURE_REASON_API_CHROME = 'api error:';
+const FAILURE_REASON_AUTH_PATTERNS = [
+  'please run /login',
+  'use /login',
+  'not logged in',
+  'login expired',
+  'oauth session expired',
+  'oauth token has expired',
+  'failed to authenticate',
+];
+const FAILURE_REASON_CREDENTIAL_PATTERNS = [
+  'no api key found for',
+  'invalid api key',
+  'missing api key',
+  'missing credential',
+  'api key not set',
+  'api key is required',
+];
+const FAILURE_REASON_QUOTA_PATTERNS = [
+  'usage limit',
+  'spend limit',
+  'spending limit',
+  'budget_exceeded',
+  'budget has been exceeded',
+  'out of usage credits',
+  'quota reached',
+  'quota exhausted',
+  'quota exceeded',
+  'rate limit',
+  'rate limited',
+];
+// Whole tokens only, so a request id or token count under the same chrome
+// cannot trip it (same rule as TRANSIENT_API_ERROR_STATUS_RE).
+const FAILURE_REASON_QUOTA_STATUS_RE = /\b429\b/;
+// 401 under the API-error chrome is authentication: /login fixes it (#4400).
+const FAILURE_REASON_AUTH_STATUS_RE = /\b401\b/;
+const FAILURE_REASON_5XX_PATTERNS = [
+  'overloaded_error',
+  'bad gateway',
+  'service unavailable',
+  'internal server error',
+];
+const FAILURE_REASON_5XX_STATUS_RE = /\b(?:500|502|503|504|529)\b/;
+const FAILURE_REASON_TOOLCHAIN_PATTERNS = [
+  'no space left on device',
+  'cannot connect to the docker daemon',
+  'is the docker daemon running',
+  'oci runtime',
+  'no such file or directory',
+];
+
+function environmentFailureReason(text) {
+  const lines = paneTail(String(text || ''), FAILURE_REASON_TAIL_LINES).split('\n');
+  for (const line of lines) {
+    const lower = line.toLowerCase();
+    const chromed = FAILURE_REASON_LINE_CHROME_RE.test(line);
+    const apiChrome = lower.includes(FAILURE_REASON_API_CHROME);
+    if (!chromed && !apiChrome) continue;
+    if (FAILURE_REASON_AUTH_PATTERNS.some((pat) => lower.includes(pat))) return 'auth_required';
+    if (apiChrome && FAILURE_REASON_AUTH_STATUS_RE.test(line)) return 'auth_required';
+    if (FAILURE_REASON_CREDENTIAL_PATTERNS.some((pat) => lower.includes(pat))) return 'missing_credentials';
+    if (FAILURE_REASON_QUOTA_PATTERNS.some((pat) => lower.includes(pat))) return 'quota_or_rate_limit';
+    if (apiChrome && FAILURE_REASON_QUOTA_STATUS_RE.test(line)) return 'quota_or_rate_limit';
+    if (FAILURE_REASON_5XX_PATTERNS.some((pat) => lower.includes(pat))) return 'provider_5xx';
+    if (apiChrome && FAILURE_REASON_5XX_STATUS_RE.test(line)) return 'provider_5xx';
+    if (FAILURE_REASON_TOOLCHAIN_PATTERNS.some((pat) => lower.includes(pat))) return 'container_or_toolchain';
+  }
+  // omp's "Error: No API key found for <provider>. Use /login, ..." is two
+  // signals on one line and lands above; codex's ■ banner and agy's ⚠ banner
+  // carry their own chrome. A quota banner with NO chrome at all is not
+  // classified from text: better an unspecified failure than a guess.
+  return null;
+}
+
 module.exports = {
   PANE_STATE_WORKING,
   PANE_STATE_BLOCKED_ON_HUMAN,
@@ -1122,10 +1574,12 @@ module.exports = {
   BLOCKED_REASON_MENU,
   BLOCKED_REASON_HUMAN_REQUIRED,
   blockingPromptKey,
+  claudeBypassConsent,
   classifyReadiness,
   recentPaneLines,
   classifyBlockedOnHumanReason,
   paneLooksBlockedOnHuman,
+  paneShowsOmpAskModal,
   paneTail,
   // An input widget still holding an unsubmitted prompt (#6717).
   PASTE_PLACEHOLDER_PATTERNS,
@@ -1138,7 +1592,11 @@ module.exports = {
   // set (#6541) — what lets the relay stop asking for work and come back.
   paneQuotaExhaustion,
   parseQuotaResetMs,
+  parseClaudeLimitResetMs,
+  CLAUDE_LIMIT_RESET_MAX_MS,
   paneShowsLoginRequiredError,
   paneUnknownAPIErrorLine,
+  // Failure-reason classification for task_failed (#22321, part of #22313).
+  environmentFailureReason,
   classifyPane,
 };

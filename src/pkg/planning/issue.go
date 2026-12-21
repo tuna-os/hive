@@ -146,9 +146,23 @@ func EpicFromIssue(store *beads.Store, issue github.Issue, body string) (*beads.
 	// meaningful even before decomposition; the classifier already knows lanes.
 	c := classify.Classify(issue)
 
-	epic, err := store.Create(title, beads.TypeEpic, beads.PriorityMedium, string(c.Lane), ref)
+	// Bead priority is computed from the issue's labels via
+	// governor.labels.priority, never chosen here: a mapped label above
+	// none sets it deterministically (urgent=0 through low=3), anything
+	// else keeps the medium default (hivecommons/hive#22215).
+	priority := beads.PriorityMedium
+	if scale := github.IssueLabelPriority(issue); scale != "" && scale != github.PriorityNone {
+		priority = beads.Priority(github.BeadPriority(scale))
+	}
+
+	epic, err := store.Create(title, beads.TypeEpic, priority, string(c.Lane), ref)
 	if err != nil {
 		return nil, fmt.Errorf("planning: creating epic for issue %s: %w", ref, err)
+	}
+	// The hive mints this epic under the lane actor; stamp it so kick
+	// outcomes do not count it as that agent's work (hivecommons/hive#20487).
+	if err := store.MarkHiveFiled(epic.ID); err != nil {
+		return nil, fmt.Errorf("planning: stamping provenance on epic %s: %w", epic.ID, err)
 	}
 
 	// Carry the issue body so BuildPrompt has DETAILS to plan against. Notes is

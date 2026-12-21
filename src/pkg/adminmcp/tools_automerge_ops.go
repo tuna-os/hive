@@ -54,6 +54,7 @@ const (
 	amList
 	amRepoPaths
 	amPinOnly
+	amPromotions      // per-repository branch-promotion rules (tools_automerge_promotions.go)
 	amFenceScopeRepos // per-repository map, sent as a patch (tools_automerge_fence_repos.go)
 )
 
@@ -86,6 +87,7 @@ const (
 	amWidenScope             // contributor_lane.auto_promotion_scope from repo to hive
 	amWidenPaths             // human_merge_paths loses a pattern
 	amWidenPinOnly           // human_merge_pin_only admits more repositories, paths, kinds or authors
+	amWidenPromote           // promotions adds a rule, an author or a looser head ref prefix
 )
 
 type amField struct {
@@ -114,8 +116,10 @@ var autoMergeFields = []amField{
 	{key: "human_merge_paths", kind: amRepoPaths, widen: amWidenPaths, why: "pull requests touching these paths no longer wait for a person to merge them"},
 	{key: "human_merge_pin_only", kind: amPinOnly, widen: amWidenPinOnly},
 	{key: "human_merge_owner_approval", kind: amList, entry: amEntryRepo, widen: amWidenAdd, why: "a trusted merger's approval of a pull request's head lets the hive merge it there although it touches a path a person must merge"},
+	{key: "promotions", kind: amPromotions, widen: amWidenPromote},
 	{key: "bot_takeover_enabled", kind: amBool, widen: amWidenOn, why: "the App re-authors trusted github-actions[bot] pull requests and merges its copy"},
 	{key: "dependency_bot_adopt_enabled", kind: amBool, widen: amWidenOn, why: "the hive adopts red trusted dependency-bot pull requests its review asked to change, and merges its fixed copy"},
+	{key: "dependency_bot_red_issue_enabled", kind: amBool, widen: amWidenNever, why: "the hive files one issue in the repository for a red dependency-bot pull request whose failing checks pass on the base; it merges nothing more"},
 	{key: "require_current_base_default", kind: amBool, widen: amWidenOff, why: "repositories without an override may merge without the current base tip"},
 	{key: "merge_train.enabled", kind: amBool},
 	{key: "merge_train.max_rebase_attempts", kind: amInt},
@@ -124,6 +128,7 @@ var autoMergeFields = []amField{
 	{key: "native_merge_queue.bases", kind: amList, entry: amEntryBase, widen: amWidenAdd, why: "more base branches hand pull requests to GitHub's merge queue"},
 	{key: "native_merge_queue.skip_current_base_gate", kind: amBool, widen: amWidenOn, why: "queue-enabled bases skip the current-base gate"},
 	{key: "native_merge_queue.probe_ttl", kind: amDuration},
+	{key: "queue_aware_base_sync", kind: amEnum, enum: config.QueueAwareBaseSyncModes},
 	{key: "trusted_authors.enabled", kind: amBool, widen: amWidenOn, why: "pull requests by authors who hold merge authority merge with no review"},
 	{key: "trusted_authors.repos", kind: amList, entry: amEntryRepo, widen: amWidenAllowList, why: "the trusted-author lane merges in more repositories"},
 	{key: "trusted_authors.require_role", kind: amEnum, enum: []string{config.RoleMerger, config.RoleOwner}, widen: amWidenRole, why: "authors at the merger role qualify, not only owners"},
@@ -146,7 +151,7 @@ var autoMergeFields = []amField{
 
 func (autoMergeUpdateOp) Name() string { return WriteOpAutoMergeUpdate }
 func (autoMergeUpdateOp) Description() string {
-	return "Change merge settings (auto_merge) through PATCH /api/config/auto-merge, the endpoint the dashboard's merge controls use. Owner only. Pass only what changes, shaped like the endpoint's body. A list takes {\"add\": [...], \"remove\": [...]}; human_merge_paths takes {\"owner/repo\": [every pattern for that repository]}, with null or [] removing that repository. human_merge_pin_only takes {\"owner/repo\": {\"enabled\": true, \"paths\": [...], \"kinds\": [...], \"trusted_authors\": [...]}}, the whole exception for that repository, with null removing it; the repository needs human_merge_paths. contributor_lane.workflow_fence_scope_repos takes {\"owner/repo\": \"all\" | \"human_merge_paths\"}, one repository's own workflow fence scope, with null returning it to the hive-wide scope; only the named repositories change. The preview reads the current settings and sends each changed list or map whole, keeping every entry you did not name, shows each change before and after, and says which changes let the hive merge more on its own. write_confirm refuses if any of those settings changed after the preview. This operation never merges a pull request."
+	return "Change merge settings (auto_merge) through PATCH /api/config/auto-merge, the endpoint the dashboard's merge controls use. Owner only. Pass only what changes, shaped like the endpoint's body. A list takes {\"add\": [...], \"remove\": [...]}; human_merge_paths takes {\"owner/repo\": [every pattern for that repository]}, with null or [] removing that repository. human_merge_pin_only takes {\"owner/repo\": {\"enabled\": true, \"paths\": [...], \"kinds\": [...], \"trusted_authors\": [...]}}, the whole exception for that repository, with null removing it; the repository needs human_merge_paths. promotions takes {\"owner/repo\": [{\"source\": \"main\", \"target\": \"stable\", \"authors\": [...], \"head_ref_prefix\": \"auto/promote-\"}]}, that repository's whole list of branch-promotion rules, with null or [] removing it; a rule lets a matching pull request whose head tree and test merge equal the current tree of a source branch that takes changes only through a pull request merge with no person, so the target inherits exactly the source's review guarantee; adding one is disclosed as widening. contributor_lane.workflow_fence_scope_repos takes {\"owner/repo\": \"all\" | \"human_merge_paths\"}, one repository's own workflow fence scope, with null returning it to the hive-wide scope; only the named repositories change. The preview reads the current settings and sends each changed list or map whole, keeping every entry you did not name, shows each change before and after, and says which changes let the hive merge more on its own. write_confirm refuses if any of those settings changed after the preview. This operation never merges a pull request."
 }
 
 func (autoMergeUpdateOp) InputSchema() map[string]any {
@@ -183,6 +188,8 @@ func (f *amField) schema() map[string]any {
 		return map[string]any{"type": "string", "enum": f.enum}
 	case amFenceScopeRepos:
 		return amFenceReposSchema()
+	case amPromotions:
+		return autoMergePromotionsSchema()
 	case amRepoPaths:
 		return map[string]any{"type": "object", "description": "owner/repo to every glob pattern that repository should hold; null or [] removes the repository. Repositories you do not name are kept.", "additionalProperties": map[string]any{"anyOf": []any{list, map[string]any{"type": "null"}}}}
 	case amPinOnly:
@@ -315,6 +322,9 @@ type amRow struct {
 func (c amPlanned) rows() []amRow {
 	if c.field.kind == amFenceScopeRepos {
 		return amFenceReposRows(c, c.fenceHiveWide)
+	}
+	if c.field.kind == amPromotions {
+		return autoMergePromotionRows(c)
 	}
 	if c.field.kind == amPinOnly {
 		before := autoMergePinOnlyValue(c.before)
@@ -545,6 +555,8 @@ func (f *amField) apply(before, raw any, projectRepos []string) (any, error) {
 		return applyRepoPaths(before, raw, projectRepos)
 	case amPinOnly:
 		return autoMergeApplyPinOnly(before, raw, projectRepos)
+	case amPromotions:
+		return autoMergeApplyPromotions(before, raw, projectRepos)
 	case amFenceScopeRepos:
 		return amFenceReposApply(before, raw, projectRepos)
 	default:
@@ -854,8 +866,8 @@ func autoMergePinOnlyEntryArg(repo string, raw any) (autoMergePinOnlyEntry, erro
 
 // autoMergeCheckPinOnlyGuarded refuses an enabled pin-only exception the change adds
 // or alters for a repository that has no human_merge_paths after the change,
-// as the endpoint does: the exception only lifts a human-merge-path hold, so
-// there it would never apply.
+// as the endpoint does: the exception only lifts the human-merge-path
+// refusal, so there it would never apply.
 func autoMergeCheckPinOnlyGuarded(plan amPlan, current map[string]any) error {
 	var pin *amPlanned
 	for i := range plan.changes {
@@ -891,7 +903,7 @@ func autoMergeCheckPinOnlyGuarded(plan amPlan, current map[string]any) error {
 }
 
 // autoMergePinOnlyKindsHelp describes each kind in the operation's schema.
-const autoMergePinOnlyKindsHelp = "Which pin bumps qualify. action-sha: a uses: owner/repo@<40-hex> line. image-digest: a FROM or image: line pinned by @sha256 digest. version-pin: a literal version: or ARG *_VERSION= value. " + autoMergePinOnlySHARefHelp + ". Nothing is on unless listed."
+const autoMergePinOnlyKindsHelp = "Which pin bumps qualify. action-sha: a uses: owner/repo@<40-hex> line. image-digest: a FROM or image: line pinned by @sha256 digest. version-pin: a literal version: or ARG *_VERSION= value. " + autoMergePinOnlySHARefHelp + ". A change of major version (# v4 -> # v7, 1.2.3 -> 2.0.0) is never a pin. Nothing is on unless listed."
 
 // autoMergePinOnlySHARefHelp says what action-sha-ref admits, for the schema
 // and for the preview of a change that turns it on. It has no closing full
@@ -1007,6 +1019,8 @@ func (f *amField) widening(before, after any, projectRepos []string) []string {
 		}
 	case amWidenPinOnly:
 		return autoMergePinOnlyWidening(before, after)
+	case amWidenPromote:
+		return autoMergePromotionsWidening(before, after)
 	case amWidenPaths:
 		was := repoPathsValue(before)
 		now, _ := after.(map[string][]string)

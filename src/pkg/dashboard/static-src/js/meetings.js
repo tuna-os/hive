@@ -10,7 +10,15 @@
     const MEETINGS_LIVE_STATES = { requested: 1, joining: 1, lobby: 1, live: 1 };
     let _meetingsList = null;
     let _meetingsError = '';
+    let _meetingsTrusted = [];
+    // Budget meters by meeting id and the hive-wide ceilings, from GET /api/meetings/budget.
+    let _meetingsBudget = {};
+    let _meetingsLedger = null;
+    // Levels the meter badges (the server's budget steps).
+    const MEETINGS_BUDGET_BADGES = { warning: 'budget 80%', degraded: 'budget 90%: shorter answers', exhausted: 'budget exhausted' };
     let _meetingsOpen = null; // { id, ws, meeting, lines, partial, intents, live }
+    // The row whose chevron has the focus after a toggle re-draws the list.
+    let _meetingsFocusRow = '';
     // Ended meetings are inbox items too (source "meeting").
     if (typeof INBOX_SOURCE_ICONS === 'object' && !INBOX_SOURCE_ICONS.meeting) INBOX_SOURCE_ICONS.meeting = '🎙';
 
@@ -54,13 +62,75 @@
         const r = await fetch('/api/meetings');
         const data = await r.json().catch(() => ({}));
         if (!r.ok) { _meetingsList = []; _meetingsError = data.error || ('HTTP ' + r.status); }
-        else { _meetingsList = data.meetings || []; _meetingsError = ''; _meetingsEmailIn = data.email_in || null; }
+        else { _meetingsList = data.meetings || []; _meetingsError = ''; _meetingsEmailIn = data.email_in || null; _meetingsTrusted = data.trusted_requesters || []; }
       } catch (e) {
         // Keep the last list; say the hive is unreachable instead of leaving "Loading meetings…".
         if (_meetingsList === null) _meetingsList = [];
         _meetingsError = 'Meetings are unreachable right now; retrying.';
       }
+      await fetchMeetingsBudget();
       renderMeetings();
+    }
+
+    // The meter is numbers only; a failure leaves the last one.
+    async function fetchMeetingsBudget() {
+      try {
+        const r = await fetch('/api/meetings/budget');
+        if (!r.ok) return;
+        const data = await r.json();
+        const byId = {};
+        (data.meetings || []).forEach(b => { byId[b.meeting_id] = b; });
+        _meetingsBudget = byId;
+        _meetingsLedger = data.ledger || null;
+      } catch (e) { /* transient */ }
+    }
+
+    // meetingsBudgetText is the meter's text alternative.
+    function meetingsBudgetText(b) {
+      return (b.percent || 0) + '% of the meeting budget used';
+    }
+
+    function meetingsBudgetHtml(b) {
+      if (!b || !b.token_budget) return '';
+      const text = meetingsBudgetText(b);
+      const badge = MEETINGS_BUDGET_BADGES[b.level];
+      const detail = (b.tokens_used || 0) + ' of ' + b.token_budget + ' tokens · ' + (b.intents_answered || 0) + ' answered' +
+        (b.skipped ? ' · ' + b.skipped + ' question' + (b.skipped === 1 ? '' : 's') + ' not answered' : '');
+      return '<div class="meetings-budget" data-level="' + escapeHtml(b.level || 'ok') + '">' +
+        '<div class="meetings-budget-line"><span class="meetings-budget-text">' + escapeHtml(text) + '</span>' +
+        '<span class="meetings-budget-num">' + escapeHtml(detail) + '</span>' +
+        (badge ? '<span class="kc-pill" data-status="' + (b.level === 'warning' ? 'syncing' : 'error') + '">' + escapeHtml(badge) + '</span>' : '') + '</div>' +
+        '<meter class="meetings-meter" min="0" max="100" low="79" high="89" optimum="0" value="' + Number(b.percent || 0) + '" aria-label="' + escapeHtml(text) + '" title="' + escapeHtml(text) + '">' + escapeHtml(text) + '</meter>' +
+        '</div>';
+    }
+
+    // The ceilings hive-wide, for the live view.
+    function meetingsLedgerText(l) {
+      if (!l) return '';
+      const part = (name, used, ceil) => ceil ? name + ' ' + used + ' of ' + ceil + ' tokens' : '';
+      return [part('hour', l.hourly_used || 0, l.hourly_ceiling), part('day', l.daily_used || 0, l.daily_ceiling)].filter(Boolean).join(' · ');
+    }
+
+    // meetingsSpekNoticeHtml shows the server's Spektacular status as one calm
+    // notice: the text before the first colon is the headline, the rest is the
+    // explanation, and a repo reference (hivecommons/name#123) is a link to
+    // that issue.
+    function meetingsSpekNoticeHtml(text) {
+      const raw = String(text || '');
+      const cut = raw.indexOf(': ');
+      const title = cut > 0 ? raw.slice(0, cut) : '';
+      const body = cut > 0 ? raw.slice(cut + 2) : raw;
+      const link = t => escapeHtml(t).replace(/hivecommons\/([A-Za-z0-9._-]+)#(\d+)/g, '<a href="https://github.com/hivecommons/$1/issues/$2" target="_blank" rel="noopener noreferrer">$&</a>');
+      return '<div class="meetings-notice" role="status">' + (title ? '<div class="meetings-notice-title">' + escapeHtml(title) + '</div>' : '') +
+        '<p class="meetings-notice-body">' + link(body) + '</p></div>';
+    }
+
+    // The questions skipped for budget, with their text (owner view only).
+    function meetingsSkippedHtml(live) {
+      const list = (live && live.skipped) || [];
+      if (!list.length) return '';
+      return '<section class="meetings-section"><h4 class="section-label meetings-section-label">Not answered: budget</h4><ul class="meetings-skipped">' +
+        list.map(q => '<li>' + escapeHtml((q.who ? q.who + ': ' : '') + (q.text || '')) + '</li>').join('') + '</ul></section>';
     }
     dashboardScheduleWork('meetings', fetchMeetings).catch(console.error);
     dashboardSetInterval('meetings', fetchMeetings, MEETINGS_POLL_MS);
@@ -101,6 +171,7 @@
       if (/^unreachable$/.test(raw)) return 'Left: none of its replies could be delivered to the meeting, in chat or by voice.';
       if (/consent_undelivered/.test(raw)) return 'Left: the consent notice could not be delivered' + (m.consent_error ? ' (' + m.consent_error + ')' : '') + '.';
       if (/lobby_timeout/.test(raw)) return 'Nobody admitted hive from the lobby in time.';
+      if (/quorum_lost_meeting/.test(raw)) return m.resumable ? 'The meeting service lost this meeting; hive can rejoin it.' : 'The meeting service restarted and lost this meeting.';
       if (/platform_unavailable/.test(raw)) return 'This meeting platform is not available on this hive right now.';
       if (/invalid_argument/.test(raw)) return 'The meeting service did not accept this meeting link.';
       if (/upstream_error|Vexa|answered 5\d\d/.test(raw)) return 'The meeting service could not start the bot.';
@@ -128,26 +199,34 @@
           '<span class="kc-pill" data-status="syncing">join request</span></div>' + meetingsReasonHtml(m) + '</div>' +
           '<div class="meetings-row-actions">' +
           '<button type="button" class="hv-btn btn-primary btn-sm" data-action="meetingsApproveRequest" data-arg0="' + escapeHtml(m.id) + '">Approve</button>' +
+          (m.platform === 'discord' && /^[0-9]{5,25}$/.test(m.requested_by.id || '') ?
+            '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="meetingsApproveAlways" data-arg0="' + escapeHtml(m.id) + '"' +
+            ' title="Approve now, and approve this person\'s future Discord requests automatically. Matched by their Discord user id, not their name.">Always approve this person</button>' : '') +
           '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="meetingsDeclineRequest" data-arg0="' + escapeHtml(m.id) + '">Decline</button>' +
           meetingsDeleteButtonHtml(m) + '</div></div>';
       }
       const state = m.state || '';
       const when = meetingsFormatTime(m.live_at || m.created_at);
       const meta = [MEETINGS_PLATFORM_LABELS[m.platform] || m.platform || '', when].filter(Boolean).join(' · ');
-      return '<div class="meetings-row' + (open ? ' is-open' : '') + '" data-state="' + escapeHtml(state) + '">' +
-        '<div class="meetings-row-main"><div class="meetings-row-head">' +
+      const pid = 'meetings-details-' + String(m.id).replace(/[^A-Za-z0-9_-]/g, '_');
+      return '<div class="meetings-item" data-meeting-item="' + escapeHtml(m.id) + '">' +
+        '<div class="meetings-row' + (open ? ' is-open' : '') + '" data-state="' + escapeHtml(state) + '">' +
+        rowChevronHtml('meetingsToggle', m.id, open, 'details of ' + meetingsLabel(m), pid) +
+        '<div class="meetings-row-main"><div class="meetings-row-head" data-action="meetingsToggle" data-arg0="' + escapeHtml(m.id) + '">' +
         '<span class="meetings-row-title" title="' + escapeHtml(m.url || '') + '">' + escapeHtml(meetingsLabel(m)) + '</span>' +
         '<span class="kc-pill" data-status="' + escapeHtml(MEETINGS_PILL_STATUS[state] || '') + '">' + escapeHtml(state) + '</span></div>' +
         (meta ? '<div class="muted-xs">' + escapeHtml(meta) + '</div>' : '') +
+        meetingsBudgetHtml(_meetingsBudget[m.id]) +
         meetingsReasonHtml(m) +
         (active && m.consent_error && !m.consent_posted_at ? '<div class="muted-xs" title="' + escapeHtml(m.consent_error) + '">chat unavailable: consent notice not posted yet</div>' : '') +
         (m.consent_via === 'voice' ? '<div class="muted-xs">consent notice spoken: the meeting chat could not deliver it</div>' : '') +
         (m.voice_enabled && !m.voice_capable ? '<div class="muted-xs">joined without voice; replies go to chat</div>' : '') +
         '</div><div class="meetings-row-actions">' +
-        '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="meetingsOpenPanel" data-arg0="' + escapeHtml(m.id) + '">' + (open ? 'Close' : 'Open') + '</button>' +
         (active ? meetingsVoiceToggleHtml(m) +
           '<button type="button" class="hv-btn btn-danger btn-sm" data-action="meetingsLeave" data-arg0="' + escapeHtml(m.id) + '">Leave</button>' : '') +
-        meetingsDeleteButtonHtml(m) + '</div></div>';
+        meetingsDeleteButtonHtml(m) + '</div></div>' +
+        (open ? '<div class="meetings-details" id="' + pid + '" role="region" aria-label="Details of ' + escapeHtml(meetingsLabel(m)) + '"><div id="meetings-live-panel"></div>' +
+          (typeof meetingDraftsRowPanelHtml === 'function' ? meetingDraftsRowPanelHtml() : '') + '</div>' : '') + '</div>';
     }
 
     // meetingsVoiceToggleHtml: the card's voice control names the action it
@@ -262,13 +341,23 @@
         html += '<div class="meetings-row-actions"><button type="button" class="hv-btn btn-secondary btn-sm" data-action="meetingsClearFinished"' +
           ' title="Delete every finished meeting after one confirm">🗑 Clear finished (' + finished.length + ')</button></div>';
       }
+      html += meetingsTrustedHtml();
       html += '<div class="meetings-list">' + (list.length ? list.map(meetingsRowHtml).join('') : (_meetingsError ? '' : '<p class="empty-dashed">No meetings yet.</p>')) + '</div>';
-      html += '<div id="meetings-live-panel"></div>';
       host.innerHTML = html;
+      // The open meeting's draft panel is a sibling of the live panel; fill
+      // it from the shared renderer on every list render.
+      if (typeof renderMeetingDrafts === 'function') renderMeetingDrafts();
       const liveCount = list.filter(m => MEETINGS_LIVE_STATES[m.state]).length;
       if (typeof refreshSectionCardShell === 'function') refreshSectionCardShell('meetings-section');
       if (typeof setSectionSummary === 'function') setSectionSummary('meetings-section', liveCount ? liveCount + ' live' : 'no live meetings');
       renderMeetingsLive();
+      if (typeof loadMeetingsImprove === 'function') loadMeetingsImprove();
+      if (_meetingsFocusRow) {
+        const want = _meetingsFocusRow;
+        _meetingsFocusRow = '';
+        const chev = Array.prototype.find.call(host.querySelectorAll('.row-chevron'), c => c.getAttribute('data-arg0') === want);
+        if (chev) chev.focus();
+      }
     }
 
     function meetingsField(name) { return document.querySelector('[data-meetings-field="' + name + '"]'); }
@@ -313,6 +402,30 @@
       fetchMeetings();
     }
 
+    async function meetingsApproveAlways(id) {
+      try { await meetingsPost('/api/meetings/' + encodeURIComponent(id) + '/approve', { always: true }); showToast('Hive is joining, and will join this person\'s future requests', 'success'); }
+      catch (e) { showToast('Approve failed: ' + e.message, 'error'); }
+      fetchMeetings();
+    }
+
+    async function meetingsUntrust(platform, uid) {
+      try {
+        const r = await fetch('/api/meetings/trusted/' + encodeURIComponent(platform) + '/' + encodeURIComponent(uid), { method: 'DELETE' });
+        if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || ('HTTP ' + r.status)); }
+        showToast('Removed. Their requests wait for approval again', 'success');
+      } catch (e) { showToast('Remove failed: ' + e.message, 'error'); }
+      fetchMeetings();
+    }
+
+    // meetingsTrustedHtml lists the people whose Discord requests join at once.
+    function meetingsTrustedHtml() {
+      const list = _meetingsTrusted || [];
+      if (!list.length) return '';
+      return '<div class="meetings-trusted"><div class="section-label m-0">Always approved on Discord</div>' + list.map(t =>
+        '<div class="meetings-row-actions"><span class="muted-xs">' + escapeHtml((t.name || 'unnamed') + ' (Discord id ' + t.id + ')') + '</span>' +
+        '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="meetingsUntrust" data-arg0="' + escapeHtml(t.platform) + '" data-arg1="' + escapeHtml(t.id) + '">Remove</button></div>').join('') + '</div>';
+    }
+
     async function meetingsDeclineRequest(id) {
       try { await meetingsPost('/api/meetings/' + encodeURIComponent(id) + '/decline'); }
       catch (e) { showToast('Decline failed: ' + e.message, 'error'); }
@@ -327,6 +440,13 @@
     function meetingsClosePanel() {
       if (_meetingsOpen && _meetingsOpen.ws) { try { _meetingsOpen.ws.close(); } catch (e) { /* already closed */ } }
       _meetingsOpen = null;
+    }
+
+    // meetingsToggle opens the details under the meeting's row, or folds them
+    // when they are already open. The chevron and the row title both call it.
+    function meetingsToggle(id) {
+      _meetingsFocusRow = id;
+      meetingsOpenPanel(id);
     }
 
     function meetingsOpenPanel(id) {
@@ -373,7 +493,10 @@
           break;
         }
         case 'notes': meetingsRefreshLive(o.id); break;
+        case 'budget': meetingsRefreshLive(o.id); break;
+        case 'dropped': meetingsRefreshLive(o.id); break;
         case 'reach': meetingsRefreshLive(o.id); break;
+        case 'health': meetingsRefreshLive(o.id); break;
         case 'spek': meetingsRefreshLive(o.id); break;
         default: break;
       }
@@ -385,7 +508,11 @@
         const r = await fetch('/api/meetings/' + encodeURIComponent(id));
         if (!r.ok) return;
         const data = await r.json();
-        if (_meetingsOpen && _meetingsOpen.id === id) { _meetingsOpen.live = data.live || null; renderMeetingsLive(); }
+        if (_meetingsOpen && _meetingsOpen.id === id) {
+          _meetingsOpen.live = data.live || null;
+          if (data.budget) _meetingsBudget[id] = data.budget;
+          renderMeetingsLive();
+        }
       } catch (e) { /* transient */ }
     }
 
@@ -404,30 +531,35 @@
       const notes = live.notes || {};
       const sections = ['summary', 'decisions', 'actions', 'questions', 'notes'];
       const notesHtml = sections.filter(s => (notes[s] || []).length).map(s =>
-        '<div><div class="section-label m-0">' + escapeHtml(s) + '</div><ul>' + notes[s].map(n => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul></div>').join('') || '<p class="muted-xs">No notes yet.</p>';
+        '<div class="meetings-notes-group"><div class="meetings-notes-label">' + escapeHtml(s) + '</div><ul>' + notes[s].map(n => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul></div>').join('') || '<p class="meetings-empty">No notes yet.</p>';
       const research = (live.research || []).map(it =>
         '<div class="meetings-research-item"><div><span class="badge">' + escapeHtml(it.status) + '</span> ' + escapeHtml(it.query) + '</div>' +
         (it.summary ? '<div class="muted-xs">' + escapeHtml(it.summary) + '</div>' : '') +
         (it.status === 'failed' && it.error ? '<div class="meetings-row-error">' + escapeHtml(it.error) + '</div>' : '') +
         (it.waiting && it.status === 'queued' ? '<div class="muted-xs">waiting behind another question</div>' : '') +
         (it.status === 'pending_approval' ? '<button type="button" class="hv-btn btn-primary btn-sm mt-2" data-action="meetingsApprove" data-arg0="' + escapeHtml(o.id) + '" data-arg1="' + escapeHtml(it.rid) + '">Approve research</button>' : '') +
-        '</div>').join('') || '<p class="muted-xs">No research yet.</p>';
+        '</div>').join('') || '<p class="meetings-empty">No research yet.</p>';
       const lines = o.lines.map(ev => meetingsLineHtml(ev, false)).join('') + (o.partial ? meetingsLineHtml(o.partial, true) : '');
       const intents = o.intents.map(i => '<div>' + escapeHtml(typeof i === 'string' ? i : JSON.stringify(i)) + '</div>').join('');
-      const spek = live.spek_status ? '<p class="kc-error muted-xs">' + escapeHtml(live.spek_status) + '</p>' :
-        (live.spek_mode ? '<p class="muted-xs">Spektacular: ' + escapeHtml(live.spek_mode) + '</p>' : '');
-      host.innerHTML = spek + meetingsReachHtml(live) + '<div class="meetings-live">' +
-        '<div><div class="section-label m-0">Transcript' + (o.ws ? '' : ' (disconnected)') + '</div><div class="meetings-transcript">' + (lines || '<p class="muted-xs">Waiting for the first words…</p>') + '</div></div>' +
-        '<div class="meetings-side"><div><div class="section-label m-0">Notes</div>' + notesHtml + '</div>' +
-        '<div><div class="section-label m-0">Research</div><div class="meetings-research">' + research + '</div></div>' +
-        '<div><div class="section-label m-0">Spek intents</div><div class="meetings-intents">' + (intents || '<p class="muted-xs">None yet.</p>') + '</div></div></div></div>';
+      const spek = live.spek_status ? meetingsSpekNoticeHtml(live.spek_status) :
+        (live.spek_mode ? '<p class="meetings-notice-line">Spektacular: ' + escapeHtml(live.spek_mode) + '</p>' : '');
+      const ledger = meetingsLedgerText(_meetingsLedger);
+      const sect = (label, body) => '<section class="meetings-section"><h4 class="section-label meetings-section-label">' + label + '</h4>' + body + '</section>';
+      const health = (live.health && live.health.note) ? '<p class="meetings-notice-line">' + escapeHtml(live.health.note) + '</p>' : '';
+      const head = spek + health + meetingsBudgetHtml(_meetingsBudget[o.id]) + (ledger ? '<p class="meetings-hivewide">Hive-wide: ' + escapeHtml(ledger) + '</p>' : '') + meetingsReachHtml(live);
+      host.innerHTML = (head ? '<div class="meetings-details-head">' + head + '</div>' : '') + '<div class="meetings-live">' +
+        sect('Transcript' + (o.ws ? '' : ' (disconnected)'), '<div class="meetings-transcript">' + (lines || '<p class="meetings-empty">Waiting for the first words…</p>') + '</div>') +
+        '<div class="meetings-side">' + sect('Notes', notesHtml) +
+        meetingsSkippedHtml(live) +
+        sect('Research', '<div class="meetings-research">' + research + '</div>') +
+        sect('Spek intents', '<div class="meetings-intents">' + (intents || '<p class="meetings-empty">None yet.</p>') + '</div>') + '</div></div>';
       const tr = host.querySelector('.meetings-transcript');
       if (tr) tr.scrollTop = tr.scrollHeight;
     }
 
     // Settings → Meetings: enable, Vexa gateway, write-only secrets.
     function renderGovMeetings() {
-      return '<div class="config-section" data-config-section="Meetings"><h3>Meetings</h3>' +
+      return '<div class="config-section" data-config-section="Meetings"><h3>Meetings ' + poweredByBadgeHtml('quorum') + '</h3>' +
         '<p class="text-muted fs-base">Send hive into Google Meet, Teams, Zoom or Discord meetings to take notes, ask clarifying questions and run research. ' +
         yamlHint('meetings.enabled') + ' ' + yamlHint('meetings.vexa.url') + ' ' + yamlHint('meetings.vexa.api_key_file') + ' ' + yamlHint('meetings.discord.token_file') + ' ' + yamlHint('meetings.transcribe_url') + ' ' + yamlHint('meetings.transcribe_token_file') + ' ' + yamlHint('meetings.tts_url') + ' ' + yamlHint('meetings.tts_token_file') + ' Changes apply after a restart.</p>' +
         '<div id="meetings-settings-inline"><p class="muted-xs">Loading…</p></div></div>';
@@ -442,10 +574,13 @@
         '<div class="meetings-settings-grid">' +
         '<label class="muted-note inbox-field">Vexa gateway URL<input class="kb-search-box mt-2" type="url" data-meetings-setting="vexa_url" placeholder="https://vexa.example.org" autocomplete="off" value="' + escapeHtml(s.vexa_url || '') + '"></label>' +
         '<label class="muted-note inbox-field">Vexa tenant key ' + (s.vexa_key_set ? '(set)' : '(not set)') + '<input class="kb-search-box mt-2" type="password" data-meetings-setting="vexa_api_key" placeholder="leave blank to keep" autocomplete="new-password"></label>' +
+        '<label class="muted-note inbox-field">Transcription service URL' + (s.transcribe_url_env_override ? ' (set by HIVE_MEETINGS_TRANSCRIBE_URL; env overrides this)' : '') + '<input class="kb-search-box mt-2" type="url" data-meetings-setting="transcribe_url" placeholder="http://vexa-transcription.meetings.svc.cluster.local:8000" autocomplete="off" value="' + escapeHtml(s.transcribe_url || '') + '"></label>' +
+        '<label class="muted-note inbox-field">TTS service URL' + (s.tts_url_env_override ? ' (set by HIVE_MEETINGS_TTS_URL; env overrides this)' : '') + '<input class="kb-search-box mt-2" type="url" data-meetings-setting="tts_url" placeholder="http://vexa-tts.meetings.svc.cluster.local:8880" autocomplete="off" value="' + escapeHtml(s.tts_url || '') + '"></label>' +
+        '<label class="muted-note inbox-field">Web search (SearXNG) URL' + (s.persona_searxng_url_env_override ? ' (set by HIVE_MEETINGS_PERSONA_SEARXNG_URL; env overrides this)' : '') + '<input class="kb-search-box mt-2" type="url" data-meetings-setting="persona_searxng_url" placeholder="http://searxng.meetings.svc.cluster.local:8080" autocomplete="off" value="' + escapeHtml(s.persona_searxng_url || '') + '"></label>' +
         '<label class="muted-note inbox-field">Discord bot token ' + (s.discord_token_set ? '(set)' : '(not set, optional)') + '<input class="kb-search-box mt-2" type="password" data-meetings-setting="discord_token" placeholder="leave blank to keep" autocomplete="new-password"></label>' +
         '<label class="muted-note inbox-field">Transcription token ' + (s.transcribe_token_set ? '(set)' : '(not set, needed for Discord)') + '<input class="kb-search-box mt-2" type="password" data-meetings-setting="transcribe_token" placeholder="leave blank to keep" autocomplete="new-password"></label>' +
         '<label class="muted-note inbox-field">TTS token ' + (s.tts_token_set ? '(set)' : '(not set, needed for Discord speech)') + '<input class="kb-search-box mt-2" type="password" data-meetings-setting="tts_token" placeholder="leave blank to keep" autocomplete="new-password"></label></div>' +
-        '<p class="muted-xs" data-meetings-setting="discord_hint">Discord needs three things: the Discord bot token, the transcribe URL (<code>meetings.transcribe_url</code> or <code>HIVE_MEETINGS_TRANSCRIBE_URL</code>; where the shared service runs in the same cluster, the in-cluster <code>http://vexa-transcription.meetings.svc.cluster.local:8000</code>) and the transcription token. Transcribe URL now: ' +
+        '<p class="muted-xs" data-meetings-setting="discord_hint">These URLs are saved in <code>hive.yaml</code> on the /data volume, so they survive image upgrades and a re-provisioned Deployment. A deployment env var (<code>HIVE_MEETINGS_TRANSCRIBE_URL</code> etc.) overrides the saved value; remove it after saving here so the YAML is authoritative. Discord needs three things: the Discord bot token, the transcribe URL (<code>meetings.transcribe_url</code> or <code>HIVE_MEETINGS_TRANSCRIBE_URL</code>; where the shared service runs in the same cluster, the in-cluster <code>http://vexa-transcription.meetings.svc.cluster.local:8000</code>) and the transcription token. Transcribe URL now: ' +
         (eff['meetings.transcribe_url'] ? '<code>' + escapeHtml(eff['meetings.transcribe_url']) + '</code>' : 'not set') + '. Discord speech also needs the TTS URL (<code>meetings.tts_url</code> or <code>HIVE_MEETINGS_TTS_URL</code>; in-cluster <code>http://vexa-tts.meetings.svc.cluster.local:8880</code>) and the TTS token. TTS URL now: ' +
         (eff['meetings.tts_url'] ? '<code>' + escapeHtml(eff['meetings.tts_url']) + '</code>' : 'not set') + '.</p>' +
         '<details class="mt-4"><summary class="muted-xs">Other meetings settings (hive.yaml or HIVE_MEETINGS_* env)</summary><table class="meetings-effective">' + rows + '</table></details>' +
@@ -470,7 +605,10 @@
 
     async function meetingsSaveSettings() {
       const errEl = meetingsSetting('error');
-      const body = { enabled: !!(meetingsSetting('enabled') || {}).checked, vexa_url: ((meetingsSetting('vexa_url') || {}).value || '').trim() };
+      const body = { enabled: !!(meetingsSetting('enabled') || {}).checked, vexa_url: ((meetingsSetting('vexa_url') || {}).value || '').trim(),
+        transcribe_url: ((meetingsSetting('transcribe_url') || {}).value || '').trim(),
+        tts_url: ((meetingsSetting('tts_url') || {}).value || '').trim(),
+        persona_searxng_url: ((meetingsSetting('persona_searxng_url') || {}).value || '').trim() };
       const key = ((meetingsSetting('vexa_api_key') || {}).value || '').trim();
       const tok = ((meetingsSetting('discord_token') || {}).value || '').trim();
       const tx = ((meetingsSetting('transcribe_token') || {}).value || '').trim();
@@ -487,4 +625,260 @@
       } catch (e) {
         if (errEl) errEl.textContent = e.message; else showToast('Save failed: ' + e.message, 'error');
       }
+    }
+
+    // ── Betty improvement: the continual-improvement loop's compact view ──
+    // GET /api/meetings/improve returns the loop's open candidates, the
+    // items it filed (with status) and the latest before/after
+    // measurements. The loop only files evidence and a recommended fix; it
+    // never edits Betty's prompts, config or knowledge.
+    // The block is a collapsible section built on the dashboard's section-card
+    // pattern (the left menu, Agents and Review cards use it): the same
+    // .dash-card-header / .section-header-toggle header, the same
+    // aria-expanded + aria-controls contract, and the shipped toggleSection()
+    // for the animation. It is called with persist:false, so this card never
+    // writes a hive-section-collapsed-* key: like the ClankeR agent roles
+    // block it starts collapsed on every load, and stays open only in memory
+    // across the panel's re-renders and polls.
+    const MEETINGS_IMPROVE_SECTION_ID = 'meetings-improve-panel';
+    const MEETINGS_IMPROVE_BODY_ID = 'meetings-improve-body';
+    const MEETINGS_IMPROVE_HEADER_ID = 'meetings-improve-header';
+    const MEETINGS_IMPROVE_SUMMARY_ID = 'meetings-improve-summary';
+    const MEETINGS_IMPROVE_MORE_ID = 'meetings-improve-more';
+    // Open candidates drawn per page while expanded. "Show more" adds another
+    // page, so a list that keeps growing never renders unbounded into the page.
+    const MEETINGS_IMPROVE_PAGE = 5;
+    // How long the section fold animation runs (sections.js
+    // SECTION_TRANSITION_MS); after it the body drops the inline max-height
+    // toggleSection() left so the DOM matches the rendered markup again.
+    const MEETINGS_IMPROVE_FOLD_MS = 200;
+    let _meetingsImprove = null;
+    let _meetingsImproveError = '';
+    // In memory only. Every page load starts collapsed and no key is written.
+    let _meetingsImproveOpen = false;
+    let _meetingsImproveShown = MEETINGS_IMPROVE_PAGE;
+
+    function meetingsImproveRec(rec) {
+      return (rec || '').replace(/-/g, ' ');
+    }
+
+    function meetingsImproveCountsHtml(counts) {
+      const order = ['repeated', 'corrected', 'gap', 'unsourced', 'slow'];
+      return order.filter(k => counts && counts[k]).map(k =>
+        '<span class="badge" title="' + escapeHtml(k) + '">' + escapeHtml(k + ' ' + counts[k]) + '</span>').join(' ');
+    }
+
+    function meetingsImproveCandidateHtml(c) {
+      return '<li class="meetings-improve-candidate">' +
+        '<div><strong>' + escapeHtml(c.question || c.theme) + '</strong> ' + meetingsImproveCountsHtml(c.counts) +
+        ' <span class="muted-xs">score ' + escapeHtml(String(Math.round(c.score))) + ' · ' + escapeHtml(c.intent || 'question') + '</span></div>' +
+        '<div class="muted-xs">Recommended: ' + escapeHtml(meetingsImproveRec(c.recommendation)) + '</div>' +
+        '</li>';
+    }
+
+    function meetingsImproveMeasuredHtml(m) {
+      if (!m) return '';
+      const pts = (m.delta_pts >= 0 ? '+' : '') + Math.round(m.delta_pts);
+      return '<div class="muted-xs">Before/after: ' + Math.round((m.rate_before || 0) * 100) + '% → ' +
+        Math.round((m.rate_after || 0) * 100) + '% (' + escapeHtml(pts) + ' pts; ' +
+        escapeHtml(String(m.after_asks || 0)) + ' asks after)</div>';
+    }
+
+    function meetingsImproveFiledHtml(f) {
+      const title = f.ref && f.ref.url
+        ? '<a href="' + escapeHtml(f.ref.url) + '" target="_blank" rel="noopener">' + escapeHtml(f.title || f.theme) + '</a>'
+        : escapeHtml(f.title || f.theme);
+      const pill = f.status === 'closed' ? 'ok' : 'syncing';
+      return '<li class="meetings-improve-filed"><div>' + title + ' <span class="kc-pill ' + pill + '">' + escapeHtml(f.status) + '</span></div>' +
+        (f.recommendation ? '<div class="muted-xs">' + escapeHtml(meetingsImproveRec(f.recommendation)) + '</div>' : '') +
+        meetingsImproveMeasuredHtml(f.measurement) + '</li>';
+    }
+
+    // meetingsImproveSummaryText is the one line the collapsed header keeps:
+    // how much work is waiting, what the loop has seen and done, and when it
+    // last ran. Every count is guarded, because an older hive may omit a field.
+    function meetingsImproveSummaryText(v) {
+      v = v || {};
+      const openCount = Array.isArray(v.open_candidates) ? v.open_candidates.length : 0;
+      const filedCount = Array.isArray(v.filed) ? v.filed.length : 0;
+      const measuredCount = Array.isArray(v.measurements) ? v.measurements.length : 0;
+      const signals = Number(v.signal_count);
+      const when = v.last_run ? 'last pass ' + meetingsFormatTime(v.last_run) : 'no pass yet';
+      return openCount + ' open · ' + (Number.isFinite(signals) ? signals : 0) + ' signals · ' +
+        filedCount + ' filed · ' + measuredCount + ' measured · ' + when;
+    }
+
+    function meetingsImproveBodyHtml(v, shown) {
+      const cands = Array.isArray(v.open_candidates) ? v.open_candidates : [];
+      const filed = Array.isArray(v.filed) ? v.filed : [];
+      const limit = Math.max(MEETINGS_IMPROVE_PAGE, Number(shown) || 0);
+      const visible = cands.slice(0, limit).map(meetingsImproveCandidateHtml).join('');
+      const remaining = cands.length - limit;
+      const more = remaining > 0
+        ? '<button type="button" class="hv-btn btn-ghost btn-sm" id="' + MEETINGS_IMPROVE_MORE_ID +
+          '" data-ux-tier="beginner" data-action="meetingsImproveShowMore" title="Show the next ' + MEETINGS_IMPROVE_PAGE +
+          ' open candidates">Show more (' + remaining + ' more)</button>'
+        : (cands.length > MEETINGS_IMPROVE_PAGE ? '<span class="muted-xs">Showing all ' + cands.length + '</span>' : '');
+      return '<div class="meetings-improve-cols">' +
+        '<section><h4 class="section-label meetings-section-label">Open candidates</h4><ul class="meetings-improve-list">' +
+        (visible || '<li class="muted-xs">No candidate above the evidence threshold.</li>') + '</ul>' + more + '</section>' +
+        '<section><h4 class="section-label meetings-section-label">Filed items</h4><ul class="meetings-improve-list">' +
+        (filed.map(meetingsImproveFiledHtml).join('') || '<li class="muted-xs">Nothing filed yet.</li>') + '</ul></section></div>';
+    }
+
+    // A failed pass stays visible even when the card is folded or empty.
+    function meetingsImproveLastErrorHtml(v) {
+      return v.last_error
+        ? '<p class="kc-error muted-xs" role="status">Betty improvement last pass failed: ' + escapeHtml(v.last_error) + '</p>'
+        : '';
+    }
+
+    // meetingsImproveCardHtml renders the collapsible card at a given state, so
+    // the markup ships in the state the section is in: no frame draws it
+    // expanded and then folds it a moment later.
+    function meetingsImproveCardHtml(v, open, shown) {
+      const collapsed = !open;
+      const bodyId = MEETINGS_IMPROVE_BODY_ID;
+      return '<div class="meetings-improve dash-card' + (collapsed ? ' collapsed' : '') + '">' + meetingsImproveLastErrorHtml(v) +
+        '<div class="dash-card-header section-header-toggle" id="' + MEETINGS_IMPROVE_HEADER_ID + '"' +
+        ' role="button" tabindex="0" aria-expanded="' + (collapsed ? 'false' : 'true') + '"' +
+        ' aria-controls="' + bodyId + '" data-ux-tier="beginner"' +
+        ' data-action="meetingsImproveToggle" data-keydown-action="meetingsImproveSectionKey" data-arg-types="e" data-keys="*"' +
+        ' title="Collapse or expand the Betty improvement details">' +
+        '<span class="section-chevron' + (collapsed ? ' collapsed' : '') + '" aria-hidden="true">▼</span>' +
+        '<span class="dash-card-title"><span class="dash-card-title-text">🐝 Betty improvement</span></span>' +
+        '<span class="dash-card-badges"></span><span class="dash-card-actions"></span>' +
+        '<span class="dash-card-summary" id="' + MEETINGS_IMPROVE_SUMMARY_ID + '">' + escapeHtml(meetingsImproveSummaryText(v)) + '</span>' +
+        '</div>' +
+        // The body ships byte-for-byte as the live DOM serialises it after
+        // meetingsImproveApplyOpenState() has drawn the same state: inert=""
+        // (a bare `inert` round-trips with the empty value) while folded and
+        // no style attribute in either state, because the inline max-height
+        // toggleSection() writes is cleared once its transition is over.
+        // That is what lets setIfChanged() skip a poll that changed nothing.
+        '<div class="dash-card-body section-body' + (collapsed ? ' collapsed' : '') + '" id="' + bodyId + '"' +
+        (collapsed ? ' inert=""' : '') + '>' +
+        meetingsImproveBodyHtml(v, shown) + '</div></div>';
+    }
+
+    // With no candidates, nothing filed and nothing measured there is nothing
+    // to expand: a compact line replaces the card rather than an empty region.
+    function meetingsImproveEmptyLineHtml(v) {
+      return meetingsImproveLastErrorHtml(v) + '<p class="muted-xs meetings-improve-empty">🐝 Betty improvement: no candidate above the evidence threshold yet · ' +
+        escapeHtml(meetingsImproveSummaryText(v)) + '</p>';
+    }
+
+    function meetingsImproveMarkup(v, err, open, shown) {
+      // The fetch/HTTP error is never inside the collapsible, so folding the
+      // section cannot hide it.
+      if (err) return '<p class="kc-error muted-xs" role="alert">Betty improvement: ' + escapeHtml(err) + '</p>';
+      if (!v) return '';
+      const cands = Array.isArray(v.open_candidates) ? v.open_candidates : [];
+      const filed = Array.isArray(v.filed) ? v.filed : [];
+      const measured = Array.isArray(v.measurements) ? v.measurements.length : 0;
+      if (!cands.length && !filed.length && !measured) return meetingsImproveEmptyLineHtml(v);
+      return meetingsImproveCardHtml(v, open, shown);
+    }
+
+    // meetingsImproveApplyOpenState draws the state into the card through the
+    // shipped toggleSection(), which owns the chevron, aria-expanded and the
+    // .dash-card.collapsed summary CSS. persist:false keeps it out of
+    // localStorage. `inert` keeps a folded body out of the tab order, which
+    // max-height and pointer-events alone do not.
+    function meetingsImproveApplyOpenState(animate) {
+      const body = document.getElementById(MEETINGS_IMPROVE_BODY_ID);
+      if (!body) return;
+      if (typeof toggleSection === 'function') {
+        toggleSection(MEETINGS_IMPROVE_SECTION_ID, { collapsed: !_meetingsImproveOpen, persist: false, animate: animate === true });
+      } else if (body.classList) {
+        body.classList.toggle('collapsed', !_meetingsImproveOpen);
+      }
+      const open = _meetingsImproveOpen;
+      if (open) body.removeAttribute('inert'); else body.setAttribute('inert', '');
+      // toggleSection() leaves max-height inline either way: a px value
+      // during an animated fold or unfold, none once expanded. Neither is
+      // needed afterwards (.collapsed wins with !important and .section-body
+      // already resolves to max-height: none), so clearing it after the
+      // transition is invisible and keeps the next poll a no-op: the rendered
+      // markup carries no style attribute in either state.
+      const clearSectionStyle = () => {
+        if (_meetingsImproveOpen === open && document.getElementById(MEETINGS_IMPROVE_BODY_ID) === body) body.removeAttribute('style');
+      };
+      if (animate === true) setTimeout(clearSectionStyle, MEETINGS_IMPROVE_FOLD_MS); else clearSectionStyle();
+    }
+
+    function meetingsImproveToggle() {
+      if (!_meetingsImproveOpen) {
+        // Re-opening starts at the first page again, so the fold always shows
+        // the top candidates rather than wherever a previous session stopped.
+        // The first page is redrawn under the still-folded card, so that is
+        // what unfolds; the header keeps focus across the redraw.
+        _meetingsImproveShown = MEETINGS_IMPROVE_PAGE;
+        if (renderMeetingsImprove()) {
+          const header = document.getElementById(MEETINGS_IMPROVE_HEADER_ID);
+          if (header && typeof header.focus === 'function') header.focus();
+        }
+      }
+      _meetingsImproveOpen = !_meetingsImproveOpen;
+      meetingsImproveApplyOpenState(true);
+    }
+
+    // The header's keyboard contract, matching the other section headers:
+    // Enter and Space toggle, Escape folds an open section. Keys typed inside
+    // a nested control (the show-more button) never reach it.
+    function meetingsImproveSectionKey(ev) {
+      if (!ev) return;
+      const key = ev.key;
+      if (key !== 'Enter' && key !== ' ' && key !== 'Spacebar' && key !== 'Escape') return;
+      const header = this && this.nodeType === 1 ? this : null;
+      if (header && ev.target && ev.target !== header && ev.target.closest &&
+        ev.target.closest('button,a,input,select,textarea,[role="button"]')) return;
+      ev.preventDefault();
+      if (key === 'Escape') {
+        if (!_meetingsImproveOpen) return;
+        _meetingsImproveOpen = false;
+        meetingsImproveApplyOpenState(true);
+        return;
+      }
+      meetingsImproveToggle();
+    }
+
+    function meetingsImproveShowMore() {
+      _meetingsImproveShown += MEETINGS_IMPROVE_PAGE;
+      renderMeetingsImprove();
+      const more = document.getElementById(MEETINGS_IMPROVE_MORE_ID);
+      const target = more || document.getElementById(MEETINGS_IMPROVE_HEADER_ID);
+      if (target && typeof target.focus === 'function') target.focus();
+    }
+
+    // renderMeetingsImprove draws the card and reports whether it wrote. A
+    // poll that changes nothing keeps the DOM (and any focus in it): the
+    // markup already ships in the current open state, so the open-state pass
+    // runs only after a real write, where it would otherwise leave inline
+    // style the markup never emits and make every later poll look changed.
+    function renderMeetingsImprove() {
+      const host = document.getElementById(MEETINGS_IMPROVE_SECTION_ID);
+      if (!host) return false;
+      if (!meetingsIsOwner()) { host.innerHTML = ''; return true; }
+      const html = meetingsImproveMarkup(_meetingsImprove, _meetingsImproveError, _meetingsImproveOpen, _meetingsImproveShown);
+      let wrote = true;
+      if (typeof setIfChanged === 'function') wrote = setIfChanged(host, html) !== false;
+      else host.innerHTML = html;
+      if (wrote) meetingsImproveApplyOpenState(false);
+      return wrote;
+    }
+
+    async function loadMeetingsImprove() {
+      if (!meetingsIsOwner()) return;
+      try {
+        const r = await fetch('/api/meetings/improve');
+        if (r.status === 503) { _meetingsImprove = null; _meetingsImproveError = ''; renderMeetingsImprove(); return; }
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+        _meetingsImprove = data;
+        _meetingsImproveError = '';
+      } catch (e) {
+        _meetingsImproveError = e.message;
+      }
+      renderMeetingsImprove();
     }

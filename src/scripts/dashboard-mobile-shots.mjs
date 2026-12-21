@@ -21,8 +21,13 @@
 //   clipped-by-strip: a topbar chip whose box pokes outside an overflow-clipping
 //   ancestor strip (how the ≡ drawer toggle lost its left edge on phones, #15476).
 //
-// General overflow findings remain reporting-only. Preparation/activity acceptance
-// violations exit 1; the existing workflow remains non-required/reporting-only.
+//   topbar-chips.json                top-bar chip overlap probe at desktop widths
+//     700-1600 with a long project name and every chip shown (#20787), plus
+//     topbar-<width>.png viewport shots.
+//
+// General overflow findings remain reporting-only. Top-bar chip overlaps
+// (#20787) and preparation/activity acceptance violations exit 1; the existing
+// workflow remains non-required/reporting-only.
 // Chrome missing is a local SKIP but a canonical CI failure.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -31,6 +36,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { preparationRailLayoutFixture } from './fixtures/dashboard-preparation-rail.mjs';
 import { activityDensityFixture } from './fixtures/dashboard-activity-density.mjs';
+import { topbarChipOverlapFixture } from './fixtures/dashboard-topbar-chips.mjs';
 import { waitForDashboardPaint, resetDashboardFixtureOverlays } from './fixtures/dashboard-browser-readiness.mjs';
 
 const CHROME_CANDIDATES = [
@@ -45,6 +51,9 @@ const STARTUP_RETRIES = 80;
 const STARTUP_DELAY_MS = 250;
 const PAGE_SETTLE_MS = 1500;
 const STATE_SETTLE_MS = 250;
+// How long a skin sidecar stylesheet may take to load over file:// before
+// the matrix row is marked failed.
+const SKIN_LOAD_TIMEOUT_MS = 5000;
 const PROFILE_DIR = path.join(process.cwd(), '.chrome-dashboard-mobile-shots');
 const IOS_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
 const IPAD_UA = 'Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
@@ -66,6 +75,17 @@ const VIEWPORTS = [
     dpr: 1, mobile: false, ua: DESKTOP_UA, activityOnly: true })),
 ];
 const THEMES = ['light', 'dark'];
+// Desktop widths for the top-bar chip overlap probe (#20787). The breaker chip
+// was clipped somewhere in this range; the operator's width was not recorded.
+const TOPBAR_WIDTHS = [700, 800, 900, 1024, 1110, 1280, 1366, 1440, 1600];
+// Built-in skin screenshot matrix (RFC #22969 S-08, gate G1): every built-in
+// skin at the reference phone and tablet sizes, in light and dark. The
+// sidecar CSS each row loads is byte-identical to the skin's own compiled
+// CSS (TestCommittedSidecarsMatchThemeCSS in pkg/dashboard/skin/gencss), so
+// a preset's shot is the preset's pre-skins shot — the zero-visual-change
+// proof — and an authored launch skin's shot is its document's look.
+const SKIN_SIDECAR_DIR = path.join(process.cwd(), 'src/pkg/dashboard/webstatic/testdata/skins');
+const SKIN_MATRIX_VIEWPORT_NAMES = ['390x844@3', '768x1024@2'];
 
 function parseArgs(argv) {
   const opts = { out: path.join(process.cwd(), 'dashboard-mobile-shots-out'), viewport: '', theme: '' };
@@ -265,6 +285,8 @@ async function main() {
   const preparationRailReport = [];
   const activityReport = [];
   const activityFailures = [];
+  const topbarReport = [];
+  const topbarFailures = [];
   const fixtureRoot = path.join(process.cwd(), 'src/pkg/dashboard/webstatic/testdata');
   const density = JSON.parse(fs.readFileSync(path.join(fixtureRoot, 'tracker-activity-density.json'), 'utf8'));
   const probes = ['tracker-header-geometry', 'tracker-decision-interaction', 'tracker-phone-chrome', 'tracker-phone-pill', 'tracker-phone-ergonomics', 'tracker-phone-card', 'tracker-text-floor', 'tracker-phone-attention-first'].map(name => ({
@@ -273,11 +295,20 @@ async function main() {
   // Phone tier (hivecommons/hive#17160): the chevron strip is hidden behind
   // the progress pill, so the decision-trigger probes (they hover a chevron
   // in the strip) have nothing to point at; the pill probe runs instead.
-  const PHONE_MEDIA = '(max-width: 640px), ((pointer: coarse) and (max-width: 820px))';
+  // Phone tier, including the landscape phone tier: the rows draw the compact
+  // phone form there too, so the strip-only decision probes must skip exactly
+  // where the shipped row query (tracker-row-phone.js) renders phone rows.
+  const PHONE_MEDIA = '(max-width: 640px), ((pointer: coarse) and (max-width: 820px)), ((max-width: 1024px) and (max-height: 500px) and (orientation: landscape) and (pointer: coarse))';
   const STRIP_PROBES = new Set(['tracker-decision-interaction']);
+  // Landscape phones draw the phone rows, but the portrait stacked-row probes
+  // (strip takeover, attention order, pill sheet) are tuned for the <=480px
+  // row; tracker-phone-chrome covers the landscape tier's chrome and rows.
+  const LANDSCAPE_SKIP_PROBES = new Set(['tracker-header-geometry', 'tracker-phone-attention-first', 'tracker-phone-pill', 'tracker-phone-card']);
   const PILL_REQUIRED_VIEWPORT = '390x844@3';
-  const CARD_MAX_MEDIAN_ROW_PX = 96;
-  const CARD_MIN_ROWS_IN_VIEW = 6;
+  // Approved phone geometry (hivecommons/hive#22814): the action bar paints
+  // at 26px and every action and stage badge carries a 44px hit area.
+  const CARD_ACTION_PAINT_PX = 26;
+  const CARD_HIT_MIN_PX = 44;
   const event = process.env.GITHUB_EVENT_PATH ? JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')) : {};
   const provenance = { head: event.pull_request?.head?.sha || process.env.GITHUB_SHA || 'unpublished-local',
     checkoutSHA: process.env.GITHUB_SHA || 'unpublished-local',
@@ -450,6 +481,22 @@ async function main() {
       return true;
     })()`;
 
+    const loadDashboard = async () => {
+      await send('Page.navigate', { url: `file://${process.cwd()}/src/pkg/dashboard/static/index.html` });
+      await sleep(PAGE_SETTLE_MS);
+      // Absolute production URLs cannot load from file://. Use the same
+      // checked-in sidecars rather than silently testing without tokens.
+      await evaluate(`Promise.all(${JSON.stringify(['tokens.css', 'components.css'].map(name => ({
+        name, url: `file://${process.cwd()}/src/pkg/dashboard/static/${name}`,
+      })))}.map(({name, url}) => new Promise((resolve, reject) => {
+        const link = document.querySelector('link[href="/' + name + '"]');
+        if (!link) return reject(new Error('Missing production stylesheet ' + name));
+        link.onload = () => resolve(true);
+        link.onerror = () => reject(new Error('Cannot load production stylesheet ' + name));
+        link.href = url;
+      })))`);
+    };
+
     for (const vp of viewports) {
       const landscape = vp.width > vp.height;
       await send('Emulation.setDeviceMetricsOverride', {
@@ -459,19 +506,7 @@ async function main() {
       await send('Emulation.setUserAgentOverride', { userAgent: vp.ua });
       await send('Emulation.setTouchEmulationEnabled', { enabled: vp.mobile });
       for (const theme of themes) {
-        await send('Page.navigate', { url: `file://${process.cwd()}/src/pkg/dashboard/static/index.html` });
-        await sleep(PAGE_SETTLE_MS);
-        // Absolute production URLs cannot load from file://. Use the same
-        // checked-in sidecars rather than silently testing without tokens.
-        await evaluate(`Promise.all(${JSON.stringify(['tokens.css', 'components.css'].map(name => ({
-          name, url: `file://${process.cwd()}/src/pkg/dashboard/static/${name}`,
-        })))}.map(({name, url}) => new Promise((resolve, reject) => {
-          const link = document.querySelector('link[href="/' + name + '"]');
-          if (!link) return reject(new Error('Missing production stylesheet ' + name));
-          link.onload = () => resolve(true);
-          link.onerror = () => reject(new Error('Cannot load production stylesheet ' + name));
-          link.href = url;
-        })))`);
+        await loadDashboard();
         await evaluate(setThemeJS(theme));
         const pageReadiness = await renderReady();
         let fixtureCleanup;
@@ -507,6 +542,10 @@ async function main() {
               results.push({ probe: probe.name, ok: true, result: { skipped: 'phone tier: the chevron strip is in the pill sheet, see tracker-phone-pill' } });
               continue;
             }
+            if (phone && landscape && LANDSCAPE_SKIP_PROBES.has(probe.name)) {
+              results.push({ probe: probe.name, ok: true, result: { skipped: 'landscape phone: the portrait stacked-row probes do not apply, tracker-phone-chrome covers this tier' } });
+              continue;
+            }
             const result = await evaluate(`(async () => {
               try { return { ok: true, result: await (${probe.source})({ dedicatedPreview: true }) }; }
               catch (error) {
@@ -522,10 +561,11 @@ async function main() {
             if (probe.name === 'tracker-phone-pill' && vp.name === PILL_REQUIRED_VIEWPORT && !(result.ok && result.result && result.result.phone === true && result.result.pills > 0)) {
               activityFailures.push(vp.name + ' ' + theme + ' progress pill must replace the strip at 390x844');
             }
-            // 390×844 acceptance for the card layout (hivecommons/hive#17161):
-            // median row ≤ 96px and ≥ 6 rows in view with the density fixture.
-            if (probe.name === 'tracker-phone-card' && vp.name === PILL_REQUIRED_VIEWPORT && !(result.ok && result.result && result.result.phone === true && result.result.median <= CARD_MAX_MEDIAN_ROW_PX && result.result.inView >= CARD_MIN_ROWS_IN_VIEW)) {
-              activityFailures.push(vp.name + ' ' + theme + ' card rows must have median height ≤ ' + CARD_MAX_MEDIAN_ROW_PX + 'px with ≥ ' + CARD_MIN_ROWS_IN_VIEW + ' rows in view at 390x844');
+            // 390×844 acceptance for the stacked row (hivecommons/hive#22814):
+            // actions paint at 26px, action and badge hit areas are 44px, and
+            // the title clamps and expands as approved.
+            if (probe.name === 'tracker-phone-card' && vp.name === PILL_REQUIRED_VIEWPORT && !(result.ok && result.result && result.result.phone === true && result.result.approved === true && result.result.actionPaintMax <= CARD_ACTION_PAINT_PX + 1 && result.result.actionHitMin >= CARD_HIT_MIN_PX - 1 && result.result.badgeHitMin >= CARD_HIT_MIN_PX - 1)) {
+              activityFailures.push(vp.name + ' ' + theme + ' phone rows must paint actions at ' + CARD_ACTION_PAINT_PX + 'px with ' + CARD_HIT_MIN_PX + 'px action and badge hit areas');
             }
             // Likewise the attention-first order and the count line
             // (hivecommons/hive#17162): at 390×844 the probe must have found
@@ -575,15 +615,105 @@ async function main() {
         await evaluate(resetJS);
       }
     }
+
+    // Top-bar chip overlap (#20787): no chip may cover another, and the
+    // center group's chips must never be cut short, at any desktop width.
+    if (!opts.viewport) {
+      for (const width of TOPBAR_WIDTHS) {
+        await send('Emulation.setDeviceMetricsOverride', {
+          width, height: 900, deviceScaleFactor: 1, mobile: false,
+          screenOrientation: { type: 'landscapePrimary', angle: 0 },
+        });
+        await send('Emulation.setUserAgentOverride', { userAgent: DESKTOP_UA });
+        await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+        await loadDashboard();
+        await evaluate(setThemeJS(themes[0]));
+        let result;
+        try {
+          await renderReady();
+          result = await evaluate('(' + topbarChipOverlapFixture.toString() + ')({ dedicatedPreview: true })');
+        } catch (error) {
+          result = { failures: [String(error.stack || error)] };
+        }
+        topbarReport.push({ width, theme: themes[0], provenance, ...result });
+        if (result.failures.length) topbarFailures.push(width + 'px: ' + result.failures.join('; '));
+        await screenshot(`topbar-${width}.png`, true);
+        console.log(`topbar ${width}px: ${result.failures.length} failure(s)`);
+      }
+    }
+
+    // Built-in skin screenshot matrix: swap #hive-skin-css to each sidecar
+    // the way js/skin-engine.js swaps it over http, one page load per
+    // viewport and theme, and capture a viewport shot per skin. A sidecar
+    // that fails to load or a blank capture is a matrix failure: the row is
+    // evidence only when it actually rendered.
+    if (!opts.viewport) {
+      const skinIndex = JSON.parse(fs.readFileSync(path.join(SKIN_SIDECAR_DIR, 'index.json'), 'utf8'));
+      const skins = (skinIndex.skins || []).filter(s => (s.surfaces || []).includes('spoke'));
+      const matrixViewports = VIEWPORTS.filter(v => SKIN_MATRIX_VIEWPORT_NAMES.includes(v.name));
+      if (!skins.length || !matrixViewports.length) throw new Error('Skin matrix found no spoke skins or no reference viewports');
+      const skinMatrix = [];
+      const skinMatrixFailures = [];
+      for (const vp of matrixViewports) {
+        const landscape = vp.width > vp.height;
+        await send('Emulation.setDeviceMetricsOverride', {
+          width: vp.width, height: vp.height, deviceScaleFactor: vp.dpr, mobile: vp.mobile,
+          screenOrientation: { type: landscape ? 'landscapePrimary' : 'portraitPrimary', angle: landscape ? 90 : 0 },
+        });
+        await send('Emulation.setUserAgentOverride', { userAgent: vp.ua });
+        await send('Emulation.setTouchEmulationEnabled', { enabled: vp.mobile });
+        for (const theme of themes) {
+          await loadDashboard();
+          await evaluate(setThemeJS(theme));
+          await evaluate(collapseAllJS);
+          for (const skin of skins) {
+            const applied = await evaluate(`(() => {
+              const href = ${JSON.stringify('file://' + path.join(SKIN_SIDECAR_DIR, skin.file))};
+              let link = document.getElementById('hive-skin-css');
+              if (!link) {
+                link = document.createElement('link');
+                link.id = 'hive-skin-css';
+                link.rel = 'stylesheet';
+                (document.head || document.documentElement).appendChild(link);
+                const themeLink = document.getElementById('hive-theme-css');
+                if (themeLink) themeLink.disabled = true;
+              }
+              return new Promise((resolve) => {
+                const giveUp = setTimeout(() => resolve(false), ${SKIN_LOAD_TIMEOUT_MS});
+                link.onload = () => { clearTimeout(giveUp); resolve(true); };
+                link.onerror = () => { clearTimeout(giveUp); resolve(false); };
+                link.setAttribute('href', href);
+              });
+            })()`);
+            await sleep(STATE_SETTLE_MS);
+            const file = `skin-${skin.id}-${vp.name}-${theme}.png`.replace(/[^A-Za-z0-9._@-]/g, '_');
+            const capture = await screenshot(file, true);
+            const row = {
+              skin: skin.id, version: skin.version, digest: skin.digest,
+              viewport: vp.name, theme, css: skin.file, applied, painted: capture.painted, file,
+            };
+            skinMatrix.push(row);
+            if (!applied) skinMatrixFailures.push(`${skin.id} ${vp.name} ${theme}: sidecar CSS did not load`);
+            if (!capture.painted) skinMatrixFailures.push(`${skin.id} ${vp.name} ${theme}: blank viewport capture`);
+            console.log(`skin ${skin.id} ${vp.name} ${theme}: applied=${applied} painted=${capture.painted}`);
+          }
+        }
+      }
+      fs.writeFileSync(path.join(opts.out, 'skin-matrix.json'), JSON.stringify({ provenance, skins: skinMatrix }, null, 2) + '\n');
+      if (skinMatrixFailures.length) throw new Error('Skin screenshot matrix failed: ' + skinMatrixFailures.join('; '));
+    }
   } finally {
     if (socket) socket.close();
     fs.writeFileSync(path.join(opts.out, 'overflow-report.json'), JSON.stringify(report, null, 2) + '\n');
     fs.writeFileSync(path.join(opts.out, 'preparation-rail-layout.json'), JSON.stringify(preparationRailReport, null, 2) + '\n');
     fs.writeFileSync(path.join(opts.out, 'activity-layout.json'), JSON.stringify({ provenance, runs: activityReport }, null, 2) + '\n');
+    fs.writeFileSync(path.join(opts.out, 'topbar-chips.json'), JSON.stringify(topbarReport, null, 2) + '\n');
     await cleanup();
   }
   console.log(`wrote ${report.length} finding(s) to ${path.join(opts.out, 'overflow-report.json')}`);
+  if (topbarFailures.length) console.error('Top-bar chip overlap failed: ' + topbarFailures.join(' | '));
   if (activityFailures.length) throw new Error('Activity browser acceptance failed: ' + activityFailures.join('; '));
+  if (topbarFailures.length) throw new Error('Top-bar chip overlap failed: ' + topbarFailures.join(' | '));
 }
 
 main().catch((err) => {

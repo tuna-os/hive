@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -387,6 +389,8 @@ type issueStagePRLinkFixture struct {
 	state          string
 	patches        atomic.Int32
 	patchedBody    string
+	// issueBodies serves GET /repos/hivecommons/hive/issues/N.
+	issueBodies map[int]string
 }
 
 func (f *issueStagePRLinkFixture) handler(t *testing.T) http.HandlerFunc {
@@ -400,6 +404,14 @@ func (f *issueStagePRLinkFixture) handler(t *testing.T) http.HandlerFunc {
 			f.patches.Add(1)
 			f.patchedBody = req.Body
 			_ = json.NewEncoder(w).Encode(map[string]any{"number": 1, "body": req.Body})
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/hivecommons/hive/issues/") {
+			n, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/repos/hivecommons/hive/issues/"))
+			if err != nil {
+				t.Fatalf("unexpected issue path %s", r.URL.Path)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": n, "state": "open", "body": f.issueBodies[n]})
 			return
 		}
 		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/graphql") {
@@ -449,6 +461,32 @@ func TestEnsureIssueStagePRLinkEditsHiveDefaultBranchPR(t *testing.T) {
 	}
 }
 
+// These are the affected PR descriptions from #24605, using #7 for the fixtures.
+var partialContributorDescriptions24605 = map[string]string{
+	"24545": "Refs #7 — first slice: `relay status` and `relay stop`. Still open on the issue: `relay start` (porting the container launch recipe out of the Justfile), and `drain` / `pause` / `resume` / `hand-back`, which need a control channel the relay owns in its instance directory. Listing the verbs in `hivectl capabilities` depends on #24536.",
+	"24556": "Refs #7. Still to do: advertise `github.sign_in_stdin` in `hivectl capabilities`. v6 does not have that command yet; open PR #24548 adds it.",
+	"24558": "Refs #7. Still open on the issue: listing `hive.result` in `hivectl capabilities`. The command comes in open PR #24548, and `hivectl.Features()` there is the one list to extend. The `relay` verbs come in #24545, which can wrap them with the same `reportsResult` helper.",
+}
+
+func TestEnsureIssueStagePRLinkKeepsPartialContributorDescriptions(t *testing.T) {
+	for name, body := range partialContributorDescriptions24605 {
+		t.Run(name, func(t *testing.T) {
+			f := &issueStagePRLinkFixture{body: body, base: "v6", defaultBranch: "v6", author: "hive[bot]"}
+			c := newIssueStagePRLinkClient(t, f)
+			got, err := c.EnsureIssueStagePRLink(context.Background(), "hivecommons/hive", 7, &IssueClaimContext{PRNumber: 1, Reference: true})
+			if err != nil {
+				t.Fatalf("EnsureIssueStagePRLink: %v", err)
+			}
+			if got.EditedBody || f.patches.Load() != 0 || got.Skipped != "partial-reference" {
+				t.Fatalf("result=%+v patches=%d patched=%q, want partial-reference no-op", got, f.patches.Load(), f.patchedBody)
+			}
+			if got := ClosingContradictions(body+"\n\nCloses #7", "hivecommons/hive"); len(got) != 1 || got[0] != 7 {
+				t.Fatalf("ClosingContradictions = %v, want [7]", got)
+			}
+		})
+	}
+}
+
 func TestEnsureIssueStagePRLinkLeavesPartialPRBodyAlone(t *testing.T) {
 	f := &issueStagePRLinkFixture{body: "## Fix\n\nPart of #7; leaves follow-up work open.", base: "v5", defaultBranch: "v5", author: "hive[bot]"}
 	c := newIssueStagePRLinkClient(t, f)
@@ -488,6 +526,98 @@ func TestEnsureIssueStagePRLinkRetrofitsRefsOnlyHivePR(t *testing.T) {
 	}
 	if again.EditedBody || f2.patches.Load() != 0 || again.Skipped != "already-closing" {
 		t.Fatalf("second result=%+v patches=%d, want marker to prevent a second rewrite", again, f2.patches.Load())
+	}
+}
+
+// TestEnsureIssueStagePRLinkKeepsRefsToParentEpic covers
+// hivecommons/hive#22850: projectbluefin/common#1881 said `Closes #1813` and
+// `Refs #1730 (other sub-issues of the dedupe plan remain open)`, and the
+// Reference repair rewrote the Refs to Fixes, arming auto-close of the open
+// parent epic #1730.
+func TestEnsureIssueStagePRLinkKeepsRefsToParentEpic(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		body        string
+		issueBodies map[int]string
+	}{
+		{
+			name: "leave-open-wording-on-refs-line",
+			body: "## Summary\n\nDedupe.\n\nCloses #1813\nRefs #1730 (other sub-issues of the dedupe plan remain open)",
+		},
+		{
+			name:        "refs-names-parent-of-closing-target",
+			body:        "## Summary\n\nDedupe.\n\nCloses #1813\nRefs #1730",
+			issueBodies: map[int]string{1813: "Move the duplicate.\n\n" + ParentMarker(1730)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &issueStagePRLinkFixture{body: tc.body, base: "v5", defaultBranch: "v5", author: "hive[bot]", issueBodies: tc.issueBodies}
+			c := newIssueStagePRLinkClient(t, f)
+			got, err := c.EnsureIssueStagePRLink(context.Background(), "hivecommons/hive", 1730, &IssueClaimContext{PRNumber: 1, PRURL: "https://github.com/hivecommons/hive/pull/1", Reference: true})
+			if err != nil {
+				t.Fatalf("EnsureIssueStagePRLink: %v", err)
+			}
+			if got.EditedBody || f.patches.Load() != 0 || got.Skipped != "partial-reference" {
+				t.Fatalf("result=%+v patches=%d patched=%q, want no rewrite of the parent's Refs", got, f.patches.Load(), f.patchedBody)
+			}
+		})
+	}
+
+	// A sibling closing target that is not #1730's child still lets the
+	// plain Refs repair run.
+	f := &issueStagePRLinkFixture{body: "Closes #1813\nRefs #1730", base: "v5", defaultBranch: "v5", author: "hive[bot]", issueBodies: map[int]string{1813: "Unrelated."}}
+	c := newIssueStagePRLinkClient(t, f)
+	got, err := c.EnsureIssueStagePRLink(context.Background(), "hivecommons/hive", 1730, &IssueClaimContext{PRNumber: 1, PRURL: "https://github.com/hivecommons/hive/pull/1", Reference: true})
+	if err != nil {
+		t.Fatalf("EnsureIssueStagePRLink: %v", err)
+	}
+	if !got.EditedBody || !strings.Contains(f.patchedBody, "Fixes #1730") {
+		t.Fatalf("result=%+v patched=%q, want the ordinary Refs repair", got, f.patchedBody)
+	}
+}
+
+// hivecommons/hive#23769: a body whose only "closing keyword" match is the
+// prose noun phrase in "**Review fix — #7 stays open:** `Refs #7`, not
+// `Closes`" must not be treated as already-closing — GitHub closes nothing
+// for that form, so the stage lane must take the partial-reference path
+// (no body edit, no re-arming of auto-close).
+func TestEnsureIssueStagePRLink_StaysOpenProseMatchIsPartial(t *testing.T) {
+	f := &issueStagePRLinkFixture{body: "**Review fix — #7 stays open:** `Refs #7`, not `Closes`. The follow-up belongs on #7.", base: "v5", defaultBranch: "v5", author: "hive[bot]"}
+	c := newIssueStagePRLinkClient(t, f)
+	got, err := c.EnsureIssueStagePRLink(context.Background(), "hivecommons/hive", 7, &IssueClaimContext{PRNumber: 1, PRURL: "https://github.com/hivecommons/hive/pull/1"})
+	if err != nil {
+		t.Fatalf("EnsureIssueStagePRLink: %v", err)
+	}
+	if got.EditedBody || f.patches.Load() != 0 || got.Skipped != "partial-reference" {
+		t.Fatalf("result=%+v patches=%d, want partial-reference no-op", got, f.patches.Load())
+	}
+}
+
+func TestRefsLineSaysStaysOpen(t *testing.T) {
+	for _, tc := range []struct {
+		line  string
+		issue int
+		want  bool
+	}{
+		{"Refs #1730 (other sub-issues of the dedupe plan remain open)", 1730, true},
+		{"Refs #7 — #7 stays open for the docs half", 7, true},
+		{"Refs #7; this does not close it", 7, true},
+		{"Refs #7 (partial)", 7, true},
+		{"Refs #7 — first slice: relay status", 7, true},
+		{"Refs #7 — first part: relay status", 7, true},
+		{"Refs #7 — first step: relay status", 7, true},
+		{"Refs #7. Still to come: relay start.", 7, true},
+		{"Refs #7. To do next: relay start.", 7, true},
+		{"Refs #7. The rest of the relay commands will ship separately.", 7, true},
+		{"Refs #7. The relay still reports its status.", 7, false},
+		{"Refs #7 (partial fix)", 7, true},
+		{"Refs #7 — implemented by this Hive PR.", 7, false},
+		{"Refs #7", 7, false},
+		{"Refs #7 opens a follow-up", 7, false},
+	} {
+		if got := refsLineSaysStaysOpen(tc.line, tc.issue); got != tc.want {
+			t.Errorf("refsLineSaysStaysOpen(%q, %d) = %v, want %v", tc.line, tc.issue, got, tc.want)
+		}
 	}
 }
 
@@ -575,7 +705,7 @@ func TestEnsureIssueStagePRLinkPreservesOwnerReference(t *testing.T) {
 		{name: "untrusted pasted decision marker", actor: "outsider", wantEdit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &issueStagePRLinkFixture{body: "Refs #7 — further expectations remain open on the issue.", base: "v5", defaultBranch: "v5", author: "hive[bot]", lastEditedAt: tc.edited, decisionAuthor: tc.actor, decisionBody: prDecisionHeadMarkerLine("head", prDecisionChangesRequested)}
+			f := &issueStagePRLinkFixture{body: "Refs #7", base: "v5", defaultBranch: "v5", author: "hive[bot]", lastEditedAt: tc.edited, decisionAuthor: tc.actor, decisionBody: prDecisionHeadMarkerLine("head", prDecisionChangesRequested)}
 			c := newIssueStagePRLinkClient(t, f)
 			got, err := c.EnsureIssueStagePRLink(context.Background(), "hivecommons/hive", 7, &IssueClaimContext{PRNumber: 1, Reference: true})
 			if err != nil || got.EditedBody != tc.wantEdit || (f.patches.Load() > 0) != tc.wantEdit {
@@ -627,5 +757,106 @@ func TestBodySaysIssueStaysOpenNumberBoundary(t *testing.T) {
 	}
 	if !bodySaysIssueStaysOpen("Leaving #12 open until the docs land.", repo, 12) {
 		t.Fatal("leaving #12 open should keep #12 open")
+	}
+}
+
+// The issue-link marker lands above the attribution trailer, never below it,
+// so the rewrite does not drop the PR from the PR-models count. A body
+// without a trailer gets the marker appended at the end, as before.
+func TestRewriteRefsIssueLinkToClosingKeepsTrailerLast(t *testing.T) {
+	const trailer = "-- hive: agent=scanner backend=codex model=gpt-6-astra"
+	const footer = "\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `671737a3b`"
+	for _, tc := range []struct{ name, body, want string }{
+		{"refs-above-trailer", "Work.\n\nRefs #7\n\n" + trailer, "Work.\n\nFixes #7\n\n" + issueLinkFixedMarker + "\n\n" + trailer},
+		{"refs-above-trailer-and-footer", "Work.\n\nRefs #7\n\n" + trailer + footer, "Work.\n\nFixes #7\n\n" + issueLinkFixedMarker + "\n\n" + trailer + footer},
+		{"refs-below-trailer", "Work.\n\n" + trailer + "\nRefs #7", "Work.\n\n" + issueLinkFixedMarker + "\n\n" + trailer + "\nFixes #7"},
+		{"trailer-first", trailer + "\n\nRefs #7", issueLinkFixedMarker + "\n\n" + trailer + "\n\nFixes #7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := rewriteRefsIssueLinkToClosing(tc.body, "hivecommons/hive", 7)
+			if !ok || got != tc.want {
+				t.Fatalf("rewrite = %v %q, want %q", ok, got, tc.want)
+			}
+			meta, ok := ParseAttributionTrailer(got)
+			if !ok || meta.Agent != "scanner" || meta.Model != "gpt-6-astra" {
+				t.Fatalf("ParseAttributionTrailer(%q) = %+v, %v; want the trailer kept", got, meta, ok)
+			}
+		})
+	}
+}
+
+func TestRewriteRefsIssueLinkToClosingWithoutTrailerAppendsMarker(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"plain", "## Summary\n\nWork.\n\nRefs #7\n", "## Summary\n\nWork.\n\nFixes #7\n\n<!-- hive:issue-link-fixed -->"},
+		{"trailer-then-prose", "Work.\n\n-- hive: agent=scanner backend=codex\n\nRefs #7\n\nMore prose.  \n", "Work.\n\n-- hive: agent=scanner backend=codex\n\nFixes #7\n\nMore prose.\n\n<!-- hive:issue-link-fixed -->"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := rewriteRefsIssueLinkToClosing(tc.body, "hivecommons/hive", 7)
+			if !ok || got != tc.want {
+				t.Fatalf("rewrite = %v %q, want %q", ok, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestLinkClosingIssuesForPRSkipsCodeExamples covers hivecommons/hive#22664:
+// the CreatePR hook must look up only the real closing target, never a number
+// a PR body shows inside a code span or fenced example.
+func TestLinkClosingIssuesForPRSkipsCodeExamples(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want []int
+	}{
+		{"example beside a real trailer", "`Fixes #12`, `hivecommons/hive#12` and `Fixes the bug in #12` are unchanged.\n\nCloses #22654", []int{22654}},
+		{"example only", "Usage:\n\n```\nFixes #12\n```\n`closes #13`", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mu      sync.Mutex
+				queried []int
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				var req struct {
+					Query     string         `json:"query"`
+					Variables map[string]any `json:"variables"`
+				}
+				_ = json.Unmarshal(raw, &req)
+				w.Header().Set("Content-Type", "application/json")
+				if strings.Contains(req.Query, "addCloseIssueReferences") {
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+						"addCloseIssueReferences": map[string]any{"issue": map[string]any{"number": 22654}},
+					}})
+					return
+				}
+				n, _ := req.Variables["issue"].(float64)
+				mu.Lock()
+				queried = append(queried, int(n))
+				mu.Unlock()
+				if int(n) != 22654 {
+					t.Errorf("looked up issue #%d, which only appears in a code example", int(n))
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+					"repository": map[string]any{
+						"defaultBranchRef": map[string]any{"name": "main"},
+						"pullRequest": map[string]any{
+							"id": "PR_1", "state": "OPEN", "baseRefName": "v6",
+							"closingIssuesReferences": map[string]any{"nodes": []any{}},
+						},
+						"issue": map[string]any{"id": "I_1", "state": "OPEN"},
+					},
+				}})
+			}))
+			t.Cleanup(srv.Close)
+			c := NewClientForTest(srv.URL, "hivecommons", []string{"hive"}, testLogger())
+			c.linkClosingIssuesForPR(context.Background(), "hivecommons", "hive", 22662, tt.body)
+			mu.Lock()
+			defer mu.Unlock()
+			if len(queried) != len(tt.want) || (len(tt.want) == 1 && queried[0] != tt.want[0]) {
+				t.Fatalf("looked up issues %v, want %v", queried, tt.want)
+			}
+		})
 	}
 }

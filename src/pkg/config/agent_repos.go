@@ -161,10 +161,10 @@ func (c *Config) ReposForAgent(agent string) []string {
 			// "unscoped" and would hand the agent every repo in $HIVE_REPOS.
 			return []string{}
 		}
-		return c.Project.Repos
+		return c.Project.ActiveRepos()
 	}
 	out := make([]string, 0, len(c.Project.Repos))
-	for _, repo := range c.Project.Repos {
+	for _, repo := range c.Project.ActiveRepos() {
 		if c.AgentServesRepo(agent, repo) {
 			out = append(out, repo)
 		}

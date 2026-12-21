@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	cruxconfig "github.com/hivecommons/crux/config"
 	"github.com/hivecommons/hive/pkg/attention"
 )
 
@@ -44,16 +45,77 @@ func (g GitHubConfig) SelfAuthorizationHoldEnvOverrideSet() bool {
 	return g.selfAuthorizationHoldEnvOverride != nil
 }
 
+// GitHubIdentities lists optional GitHub App identities that act beside the
+// author App (github.app_id). Phase 1 of #20153 defines only the reviewer
+// identity; nothing reads it yet, so setting it changes no behaviour.
+type GitHubIdentities struct {
+	// Reviewer is a second, least-privilege App that posts reviews so they do
+	// not come from the same bot that authored the PR. Its APPROVE is always
+	// posted as COMMENT, and merge stays on the author App.
+	Reviewer *GitHubAppIdentity `yaml:"reviewer,omitempty" json:"reviewer,omitempty"`
+}
+
+// GitHubAppIdentity names one GitHub App installation.
+type GitHubAppIdentity struct {
+	AppID          int64 `yaml:"app_id" json:"app_id"`
+	InstallationID int64 `yaml:"installation_id" json:"installation_id"`
+	// KeyFile is optional; empty means the per-app-id lookup
+	// (gh-app-key-<app_id>.pem, see pkg/appkey).
+	KeyFile string `yaml:"key_file,omitempty" json:"key_file,omitempty"`
+	// AppSlug is optional; it gives the "<slug>[bot]" login.
+	AppSlug string `yaml:"app_slug,omitempty" json:"app_slug,omitempty"`
+	// AllowApprove is NOT a setting. A reviewer APPROVE is always posted as
+	// COMMENT (maintainer decision on #20153). The field exists only so the
+	// loader can see the key and refuse it, instead of the YAML decoder
+	// silently dropping it.
+	AllowApprove interface{} `yaml:"allow_approve,omitempty" json:"-"`
+}
+
+// AllowedInstallationAccount names one GitHub account a hive accepts App
+// installations from. ID is the account's numeric ID and is the only field
+// matched: logins can be renamed and then re-registered by someone else.
+// Login is a readable label for the dashboard and logs.
+type AllowedInstallationAccount struct {
+	ID    int64  `yaml:"id" json:"id"`
+	Login string `yaml:"login,omitempty" json:"login,omitempty"`
+}
+
+// GitHubWebhooksConfig holds the owner's explicit webhook stance for this
+// hive (hivecommons/hive#23188).
+type GitHubWebhooksConfig struct {
+	// PollingOnly declares that this hive cannot receive webhooks at all
+	// (behind NAT, on a private tailnet, ...), so polling is the intended
+	// mode rather than a silent fallback. While set, the dashboard raises
+	// neither webhook banner and /api/status reports mode_reason_code
+	// owner_chose_polling instead of no_secret/no_deliveries. The API-budget
+	// cost of polling stays visible in the rate-limit views; this only
+	// silences the "set up a webhook" banners the owner cannot act on. A
+	// hive that never had a delivery and whose payload URL names a host
+	// GitHub cannot reach is detected without it (#23269); this key is the
+	// override for cases that detection misses.
+	PollingOnly bool `yaml:"polling_only,omitempty" json:"polling_only,omitempty"`
+}
+
+// WebhookPollingOnly reports whether the owner declared this hive
+// polling-only (github.webhooks.polling_only). Default false preserves the
+// #22441 webhook banners.
+func (g GitHubConfig) WebhookPollingOnly() bool {
+	return g.Webhooks.PollingOnly
+}
+
 type GitHubConfig struct {
-	SharedUIDReadToken bool                 `yaml:"shared_uid_read_token,omitempty" json:"shared_uid_read_token,omitempty"`
-	AppID              int64                `yaml:"app_id"`
-	InstallationID     int64                `yaml:"installation_id"`
-	DocsInstallationID int64                `yaml:"docs_installation_id"`
-	KeyFile            string               `yaml:"key_file"`
-	Token              string               `yaml:"token"`
-	OAuthClientID      string               `yaml:"oauth_client_id"`
-	Mentions           GitHubMentionsConfig `yaml:"mentions,omitempty" json:"mentions,omitempty"`
-	Actions            GitHubActionsConfig  `yaml:"actions,omitempty" json:"actions,omitempty"`
+	SharedUIDReadToken bool   `yaml:"shared_uid_read_token,omitempty" json:"shared_uid_read_token,omitempty"`
+	AppID              int64  `yaml:"app_id"`
+	InstallationID     int64  `yaml:"installation_id"`
+	DocsInstallationID int64  `yaml:"docs_installation_id"`
+	KeyFile            string `yaml:"key_file"`
+	Token              string `yaml:"token"`
+	// Identities holds optional extra GitHub App identities beside the author
+	// App above. Absent by default; see GitHubIdentities (#20153).
+	Identities    *GitHubIdentities    `yaml:"identities,omitempty" json:"identities,omitempty"`
+	OAuthClientID string               `yaml:"oauth_client_id"`
+	Mentions      GitHubMentionsConfig `yaml:"mentions,omitempty" json:"mentions,omitempty"`
+	Actions       GitHubActionsConfig  `yaml:"actions,omitempty" json:"actions,omitempty"`
 	// PRDetailTTLS bounds reuse of per-PR detail GETs whose head SHA and
 	// updated_at still match the cheap /pulls list payload.
 	PRDetailTTLS int `yaml:"pr_detail_ttl_s,omitempty"`
@@ -67,6 +129,21 @@ type GitHubConfig struct {
 	// "<slug>[bot]") whose issues count as hive-filed for twin, fold and
 	// rejected-twin dedupe. Also the only identity source for PAT-auth hives.
 	AdditionalBotLogins []string `yaml:"additional_bot_logins,omitempty" json:"additional_bot_logins,omitempty"`
+	// AllowedInstallationAccounts lists the GitHub accounts (orgs or users)
+	// this hive accepts GitHub App installations from, by numeric account ID
+	// (hivecommons/hive#22836). A public App can be installed by anyone; when
+	// this list is non-empty an installation on any other account is never
+	// used to mint a token, its webhooks are dropped before any handler runs,
+	// and it is reported on the dashboard. It is only uninstalled when
+	// RemoveOffListInstallations is also set. Empty keeps today's behavior.
+	// See docs/github-app-setup.md#restricting-which-accounts-may-install-the-app.
+	AllowedInstallationAccounts []AllowedInstallationAccount `yaml:"allowed_installation_accounts,omitempty" json:"allowed_installation_accounts,omitempty"`
+	// RemoveOffListInstallations opts in to deleting (DELETE
+	// /app/installations/{id}, which only the installing account can undo)
+	// every installation AllowedInstallationAccounts refuses, on its
+	// installation webhook and at startup. Off by default: the allowlist is
+	// report-only and refused installations stay installed.
+	RemoveOffListInstallations bool `yaml:"remove_off_list_installations,omitempty" json:"remove_off_list_installations,omitempty"`
 	// AgentReserveFloor reserves hourly GitHub REST calls for the hive itself
 	// before per-agent proxy budgets spend the remainder.
 	AgentReserveFloor int `yaml:"agent_reserve_floor,omitempty" json:"agent_reserve_floor,omitempty"`
@@ -91,6 +168,10 @@ type GitHubConfig struct {
 	// APIURL is the GitHub API base URL. Defaults to DefaultGitHubAPIURL.
 	// For GitHub Enterprise, set to e.g. "https://github.ibm.com/api/v3".
 	APIURL string `yaml:"api_url"`
+	// UnreachableThreshold is how many consecutive failed governor ticks mark
+	// GitHub unreachable on the dashboard. Zero uses the default (3);
+	// HIVE_GITHUB_UNREACHABLE_THRESHOLD overrides it.
+	UnreachableThreshold int `yaml:"unreachable_threshold,omitempty" json:"unreachable_threshold,omitempty"`
 	// APIReserve is the core REST quota floor where Hive sheds optional work.
 	APIReserve int `yaml:"api_reserve,omitempty"`
 	// APICritical is the lower core REST quota floor where Hive enters critical mode.
@@ -165,6 +246,9 @@ type GitHubConfig struct {
 	Notifications GitHubNotificationsConfig `yaml:"notifications,omitempty" json:"notifications,omitempty"`
 	// Attention is an opt-in, single-admitter condition episode ledger.
 	Attention attention.Config `yaml:"attention,omitempty" json:"attention,omitempty"`
+	// Webhooks holds the owner's explicit webhook stance; see
+	// GitHubWebhooksConfig (#23188).
+	Webhooks GitHubWebhooksConfig `yaml:"webhooks,omitempty" json:"webhooks,omitempty"`
 	// OAuthBaseURLOverride and OAuthAPIURLOverride redirect the DEVICE-FLOW LOGIN
 	// endpoints away from public github.com. They are a TEST SEAM ONLY — see the
 	// comment on OAuthBaseURL(). They carry the `-` yaml tag so they can never be
@@ -333,10 +417,26 @@ type GitLabConfig struct {
 	// self-managed instance "https://gitlab.example.com". The "/api/v4" path is
 	// appended by the client.
 	URL string `yaml:"gitlab_url,omitempty"`
-	// TokenEnv is the environment variable holding the GitLab access token.
-	// Defaults to DefaultGitLabTokenEnv. The token value is resolved via
-	// os.Getenv at runtime and never persisted in config.
-	TokenEnv string `yaml:"token_env,omitempty"`
+	// ForgeTokens names where the GitLab access token is read from: the env
+	// var token_env (default DefaultGitLabTokenEnv) or the file
+	// token_file, which must sit under an allowed secret dir. The token value
+	// is never persisted in config.
+	cruxconfig.ForgeTokens `yaml:",inline"`
+	// OAuthClientID is the client id of the GitLab OAuth application used for
+	// dashboard sign-in (hivecommons/hive#22087). Not a secret: GitLab shows
+	// it on the application page and it is only ever paired with the client
+	// secret, which is read from an env var. Empty (the default) turns the
+	// GitLab login provider off.
+	OAuthClientID string `yaml:"oauth_client_id,omitempty"`
+	// OAuthClientSecretEnv names the env var holding the GitLab OAuth
+	// application's client secret (default DefaultGitLabOAuthSecretEnv). The
+	// value is never persisted in config.
+	OAuthClientSecretEnv string `yaml:"oauth_client_secret_env,omitempty"`
+	// WebhookSecretEnv names the env var holding the shared secret GitLab
+	// sends back in the X-Gitlab-Token header on every webhook delivery
+	// (default DefaultGitLabWebhookSecretEnv). The value is never persisted
+	// in config.
+	WebhookSecretEnv string `yaml:"webhook_secret_env,omitempty"`
 }
 
 const (
@@ -344,6 +444,12 @@ const (
 	DefaultGitLabURL = "https://gitlab.com"
 	// DefaultGitLabTokenEnv is the default env var name for the GitLab token.
 	DefaultGitLabTokenEnv = "GITLAB_TOKEN"
+	// DefaultGitLabOAuthSecretEnv is the default env var name for the GitLab
+	// OAuth application's client secret.
+	DefaultGitLabOAuthSecretEnv = "GITLAB_OAUTH_CLIENT_SECRET" // #nosec G101 -- the env var name, not a credential.
+	// DefaultGitLabWebhookSecretEnv is the default env var name for the
+	// GitLab webhook secret.
+	DefaultGitLabWebhookSecretEnv = "GITLAB_WEBHOOK_SECRET" // #nosec G101 -- the env var name, not a credential.
 )
 
 // InstanceURL returns the configured GitLab instance root, defaulting to
@@ -355,13 +461,31 @@ func (g GitLabConfig) InstanceURL() string {
 	return g.URL
 }
 
-// TokenEnvName returns the env var name to read the GitLab token from,
-// defaulting to DefaultGitLabTokenEnv when unset.
-func (g GitLabConfig) TokenEnvName() string {
-	if g.TokenEnv == "" {
-		return DefaultGitLabTokenEnv
+// Credentials returns the GitLab block's token sources.
+func (g GitLabConfig) Credentials() cruxconfig.ForgeCredentials {
+	return cruxconfig.ForgeCredentials{DefaultEnv: DefaultGitLabTokenEnv, Tokens: g.ForgeTokens}
+}
+
+// OAuthClientSecret returns the GitLab OAuth application's client secret from
+// the env var OAuthClientSecretEnv names (default DefaultGitLabOAuthSecretEnv),
+// or "" when it is unset. The value never enters config or logs.
+func (g GitLabConfig) OAuthClientSecret() string {
+	name := strings.TrimSpace(g.OAuthClientSecretEnv)
+	if name == "" {
+		name = DefaultGitLabOAuthSecretEnv
 	}
-	return g.TokenEnv
+	return strings.TrimSpace(os.Getenv(name))
+}
+
+// WebhookSecret returns the GitLab webhook secret from the env var
+// WebhookSecretEnv names (default DefaultGitLabWebhookSecretEnv), or "" when
+// it is unset. The receiver fails closed on "" (hivecommons/hive#22087).
+func (g GitLabConfig) WebhookSecret() string {
+	name := strings.TrimSpace(g.WebhookSecretEnv)
+	if name == "" {
+		name = DefaultGitLabWebhookSecretEnv
+	}
+	return strings.TrimSpace(os.Getenv(name))
 }
 
 // GiteaConfig configures the Gitea/Forgejo forge (used when project.forge ==
@@ -377,15 +501,34 @@ type GiteaConfig struct {
 	// self-managed "https://gitea.example.com". The "/api/v1" path is appended by
 	// the client. There is no default; it must be supplied for the Gitea forge.
 	URL string `yaml:"gitea_url,omitempty"`
-	// TokenEnv is the environment variable holding the Gitea access token.
-	// Defaults to DefaultGiteaTokenEnv. The token value is resolved via
-	// os.Getenv at runtime and never persisted in config.
-	TokenEnv string `yaml:"token_env,omitempty"`
+	// ForgeTokens names where the Gitea access token is read from: the env
+	// var token_env (default DefaultGiteaTokenEnv) or the file
+	// token_file, which must sit under an allowed secret dir. The token value
+	// is never persisted in config.
+	cruxconfig.ForgeTokens `yaml:",inline"`
+	// OAuthClientID is the client id of the Gitea OAuth application used for
+	// dashboard sign-in (hivecommons/hive#22087). Not a secret. Empty (the
+	// default) turns the Gitea login provider off.
+	OAuthClientID string `yaml:"oauth_client_id,omitempty"`
+	// OAuthClientSecretEnv names the env var holding the Gitea OAuth
+	// application's client secret (default DefaultGiteaOAuthSecretEnv). The
+	// value is never persisted in config.
+	OAuthClientSecretEnv string `yaml:"oauth_client_secret_env,omitempty"`
+	// WebhookSecretEnv names the env var holding the secret Gitea uses to
+	// HMAC-sign webhook deliveries (X-Gitea-Signature, default
+	// DefaultGiteaWebhookSecretEnv). The value is never persisted in config.
+	WebhookSecretEnv string `yaml:"webhook_secret_env,omitempty"`
 }
 
 const (
 	// DefaultGiteaTokenEnv is the default env var name for the Gitea token.
 	DefaultGiteaTokenEnv = "GITEA_TOKEN"
+	// DefaultGiteaOAuthSecretEnv is the default env var name for the Gitea
+	// OAuth application's client secret.
+	DefaultGiteaOAuthSecretEnv = "GITEA_OAUTH_CLIENT_SECRET" // #nosec G101 -- the env var name, not a credential.
+	// DefaultGiteaWebhookSecretEnv is the default env var name for the Gitea
+	// webhook secret.
+	DefaultGiteaWebhookSecretEnv = "GITEA_WEBHOOK_SECRET" // #nosec G101 -- the env var name, not a credential.
 )
 
 // InstanceURL returns the configured Gitea instance root. Unlike GitLab there is
@@ -396,13 +539,71 @@ func (g GiteaConfig) InstanceURL() string {
 	return g.URL
 }
 
-// TokenEnvName returns the env var name to read the Gitea token from, defaulting
-// to DefaultGiteaTokenEnv when unset.
-func (g GiteaConfig) TokenEnvName() string {
-	if g.TokenEnv == "" {
-		return DefaultGiteaTokenEnv
+// Credentials returns the Gitea block's token sources.
+func (g GiteaConfig) Credentials() cruxconfig.ForgeCredentials {
+	return cruxconfig.ForgeCredentials{DefaultEnv: DefaultGiteaTokenEnv, Tokens: g.ForgeTokens}
+}
+
+// OAuthClientSecret returns the Gitea OAuth application's client secret from
+// the env var OAuthClientSecretEnv names (default DefaultGiteaOAuthSecretEnv),
+// or "" when it is unset. The value never enters config or logs.
+func (g GiteaConfig) OAuthClientSecret() string {
+	name := strings.TrimSpace(g.OAuthClientSecretEnv)
+	if name == "" {
+		name = DefaultGiteaOAuthSecretEnv
 	}
-	return g.TokenEnv
+	return strings.TrimSpace(os.Getenv(name))
+}
+
+// WebhookSecret returns the Gitea webhook secret from the env var
+// WebhookSecretEnv names (default DefaultGiteaWebhookSecretEnv), or "" when
+// it is unset. The receiver fails closed on "" (hivecommons/hive#22087).
+func (g GiteaConfig) WebhookSecret() string {
+	name := strings.TrimSpace(g.WebhookSecretEnv)
+	if name == "" {
+		name = DefaultGiteaWebhookSecretEnv
+	}
+	return strings.TrimSpace(os.Getenv(name))
+}
+
+// ForgejoConfig configures the Forgejo forge (used when project.forge ==
+// "forgejo"). It mirrors GiteaConfig: URL has no default, and the token itself
+// is never stored here, only the name of the environment variable that holds it
+// (default FORGEJO_TOKEN).
+type ForgejoConfig struct {
+	// URL is the Forgejo instance root, e.g. "https://codeberg.org". The
+	// "/api/v1" path is appended by the client. There is no default.
+	URL string `yaml:"forgejo_url,omitempty"`
+	// ForgeTokens names where the Forgejo access token is read from: the env
+	// var token_env (default DefaultForgejoTokenEnv) or the file
+	// token_file, which must sit under an allowed secret dir. The token value
+	// is never persisted in config.
+	cruxconfig.ForgeTokens `yaml:",inline"`
+	// Integration, when set, makes git clone and push on Forgejo repos use a
+	// short-lived JWT per token tier, signed by an operator-held key, instead
+	// of the access token. See ForgejoIntegrationConfig.
+	Integration *ForgejoIntegrationConfig `yaml:"integration,omitempty" json:"Integration,omitempty"`
+	// Login is the hive's own Forgejo username. Optional and not a secret: set
+	// it when the access token is limited to specific repositories, because
+	// such a token cannot read the token's own user through GET /user
+	// (#19994). The sweeps then use this login to recognize the hive's own
+	// pull requests and issues without that lookup.
+	Login string `yaml:"login,omitempty" json:"Login,omitempty"`
+}
+
+const (
+	// DefaultForgejoTokenEnv is the default env var name for the Forgejo token.
+	DefaultForgejoTokenEnv = "FORGEJO_TOKEN" // #nosec G101 -- the env var name, not a credential.
+)
+
+// InstanceURL returns the configured Forgejo instance root (possibly empty).
+func (g ForgejoConfig) InstanceURL() string {
+	return g.URL
+}
+
+// Credentials returns the Forgejo block's token sources.
+func (g ForgejoConfig) Credentials() cruxconfig.ForgeCredentials {
+	return cruxconfig.ForgeCredentials{DefaultEnv: DefaultForgejoTokenEnv, Tokens: g.ForgeTokens}
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -749,19 +950,31 @@ func (g GitHubConfig) ResolvedAppSlug() string {
 	return DefaultGitHubAppSlug
 }
 
-// NormalizedAppSlug returns AppSlug after applying public-github.com slug
-// migrations. GitHub Enterprise and third-party forges keep their explicit
-// slugs untouched.
+// NormalizedAppSlug returns AppSlug after applying slug migrations for THIS
+// hive's forge.
+//
+// THE FORGE IS THE SOURCE OF TRUTH, NEVER app_id. An app_id is an opaque number
+// that carries no forge information on its own, so letting it select the
+// normalization rule is how a public-forge hive carrying the enterprise App ID
+// had its slug rewritten to the enterprise slug: the second rule overwrote the
+// first because both matched. Reading the forge once, from Forge(), makes that
+// mixed state impossible to "normalize" into a coherent-looking wrong answer —
+// it stays visibly wrong (and is refused by ForgeIdentityMismatches).
+//
+// Public github.com applies the public migration. The known enterprise host
+// applies the enterprise migration. Any other forge (a third GHE instance) keeps
+// its explicit slug untouched, exactly as before.
 func (g GitHubConfig) NormalizedAppSlug() string {
 	slug := strings.TrimSpace(g.AppSlug)
 	if slug == "" {
 		return ""
 	}
-	if g.AppID == EnterpriseGitHubAppID || g.IsGHE() {
-		return NormalizeEnterpriseGitHubAppSlug(slug)
-	}
-	if g.AppID == PublicGitHubAppID || !g.IsGHE() {
+	forge := normalizeForgeHost(g.Forge())
+	switch {
+	case forge == ForgePublic:
 		return NormalizePublicGitHubAppSlug(slug)
+	case forge == normalizeForgeHost(EnterpriseGitHubBaseURL):
+		return NormalizeEnterpriseGitHubAppSlug(slug)
 	}
 	return slug
 }
@@ -786,6 +999,71 @@ func NormalizeEnterpriseGitHubAppSlug(slug string) string {
 	return slug
 }
 
+// forgeOfKnownAppSlug maps a KNOWN Hive/Visual Hive App slug to the forge that
+// registered it, or "" for any other slug.
+//
+// It is the slug-side companion to ForgeOfAppID, and exists for the same
+// reason: the install link is built from a slug, so a slug that positively
+// belongs to another forge's App registry must be refused even when the app_id
+// is absent or stale. Unknown slugs are never a mismatch — a per-instance App
+// (katamari-hive, acme-ghe) is a legitimate deployment.
+func forgeOfKnownAppSlug(slug string) string {
+	switch {
+	case strings.EqualFold(slug, PublicGitHubAppSlug),
+		strings.EqualFold(slug, LegacyGitHubAppSlug),
+		strings.EqualFold(slug, VizHivePublicAppSlug):
+		return ForgePublic
+	case strings.EqualFold(slug, EnterpriseGitHubAppSlug),
+		strings.EqualFold(slug, LegacyEnterpriseGitHubAppSlug),
+		strings.EqualFold(slug, VizHiveEnterpriseAppSlug):
+		return normalizeForgeHost(EnterpriseGitHubBaseURL)
+	}
+	return ""
+}
+
+// ForgeOfAppSlug is the exported form of forgeOfKnownAppSlug, for callers in
+// pkg/hub that must refuse a slug belonging to another forge's App registry.
+// Same contract: "" for an unrecognised slug, and unknown is never a mismatch.
+func ForgeOfAppSlug(slug string) string { return forgeOfKnownAppSlug(slug) }
+
+// AppInstallMismatch reports why this hive's App identity cannot be used to
+// build a GitHub App install link, or "" when it can.
+//
+// The install link names an App registry: github.com/apps/<slug> on public
+// GitHub, <host>/github-apps/<slug> on Enterprise. Those registries are
+// separate, so a link built from an App registered on the OTHER host sends the
+// user to a page that cannot list their repos — the exact live failure where a
+// github.com org was shown a github.ibm.com install URL. When the resolved
+// app_id or slug positively belongs to a different forge than the link's base,
+// there is no correct URL to emit; callers must render "not available" rather
+// than a plausible wrong link.
+//
+// Unknown App IDs and slugs are not mismatches (third forge, self-hosted).
+func (g GitHubConfig) AppInstallMismatch() string {
+	forge := normalizeForgeHost(g.Forge())
+	// An explicit `forge:` and populated forge URLs must agree. If they do not,
+	// no single forge is authoritative enough to build a link from. Empty URLs
+	// are silence, not disagreement, and are resolved from the explicit forge
+	// by AppInstallURL.
+	if strings.TrimSpace(g.Forge_) != "" && (strings.TrimSpace(g.BaseURL) != "" || strings.TrimSpace(g.APIURL) != "") {
+		if urlForge := normalizeForgeHost(g.HostLabel()); urlForge != forge {
+			return "forge " + forge + " does not match api_url/base_url forge " + urlForge +
+				" — the App install link would point at the wrong registry"
+		}
+	}
+	if appForge := ForgeOfAppID(g.ResolvedAppID()); appForge != "" && normalizeForgeHost(appForge) != forge {
+		return "app_id " + strconv.FormatInt(g.ResolvedAppID(), 10) + " does not belong to forge " + forge +
+			" (it is the App on " + appForge + ") — the App install link would 404"
+	}
+	if slug := g.ResolvedAppSlug(); slug != "" {
+		if slugForge := forgeOfKnownAppSlug(slug); slugForge != "" && normalizeForgeHost(slugForge) != forge {
+			return "app_slug " + strconv.Quote(slug) + " does not belong to forge " + forge +
+				" (it is the App on " + slugForge + ") — the App install link would 404"
+		}
+	}
+	return ""
+}
+
 // BotLogin returns the GitHub App bot login ("<app-slug>[bot]") when a GitHub
 // App is configured (AppID set), or "" otherwise. This is the account that
 // actually authors PRs and commits when the hive authenticates as an
@@ -801,6 +1079,35 @@ func (g GitHubConfig) BotLogin() string {
 		return ""
 	}
 	return g.ResolvedAppSlug() + "[bot]"
+}
+
+// ReviewerIdentity returns the opt-in reviewer App identity
+// (github.identities.reviewer). It reports true only when the reviewer has
+// both app_id and installation_id set AND the author App is usable
+// (HasUsableApp): the reviewer identity never stands in for a missing author
+// App. Absent identities return the zero value and false.
+func (g GitHubConfig) ReviewerIdentity() (GitHubAppIdentity, bool) {
+	if g.Identities == nil || g.Identities.Reviewer == nil {
+		return GitHubAppIdentity{}, false
+	}
+	r := *g.Identities.Reviewer
+	if r.AppID <= 0 || r.InstallationID <= 0 || !g.HasUsableApp() {
+		return GitHubAppIdentity{}, false
+	}
+	r.KeyFile = strings.TrimSpace(r.KeyFile)
+	r.AppSlug = strings.TrimSpace(r.AppSlug)
+	r.AllowApprove = nil
+	return r, true
+}
+
+// ReviewerBotLogin returns the reviewer App's bot login ("<slug>[bot]"), or
+// "" when no usable reviewer identity is configured or its app_slug is unset.
+func (g GitHubConfig) ReviewerBotLogin() string {
+	r, ok := g.ReviewerIdentity()
+	if !ok || r.AppSlug == "" {
+		return ""
+	}
+	return r.AppSlug + "[bot]"
 }
 
 // EffectiveAIAuthor returns the GitHub identity agents should author PRs and
@@ -863,14 +1170,30 @@ func (g GitHubConfig) AppAuthoredPRsEnabled() bool {
 // legible message naming the missing config instead of a button that 404s.
 // Public github.com keeps the default, where it is correct by construction.
 func (g GitHubConfig) AppInstallURL() string {
+	// A cross-forge identity has NO correct install URL. Return "" rather than
+	// a link into the wrong registry; callers render the mismatch message from
+	// AppInstallMismatch(). This is the live bug this guard exists for: a
+	// github.com hive handed the github.ibm.com App produced
+	// github.ibm.com/github-apps/.../installations/new, whose picker cannot see
+	// any github.com repo.
+	if msg := g.AppInstallMismatch(); msg != "" {
+		return ""
+	}
+	forge := normalizeForgeHost(g.Forge())
 	base := strings.TrimRight(g.ResolvedBaseURL(), "/")
-	if g.IsGHE() {
+	if forge != ForgePublic {
+		// The forge came from an explicit `forge:` with no URL fields: derive
+		// the base from it rather than letting ResolvedBaseURL fall back to
+		// github.com.
+		if strings.TrimSpace(g.BaseURL) == "" && strings.TrimSpace(g.APIURL) == "" {
+			base = "https://" + forge
+		}
 		// An explicit slug wins; otherwise only the forge-identity table may
 		// supply one — never DefaultGitHubAppSlug, which names no App here.
 		slug := strings.TrimSpace(g.AppSlug)
 		slug = NormalizeEnterpriseGitHubAppSlug(slug)
 		if slug == "" {
-			if id, ok := forgeIdentities[g.Forge()]; ok {
+			if id, ok := forgeIdentities[forge]; ok {
 				slug = id.AppSlug
 			}
 		}

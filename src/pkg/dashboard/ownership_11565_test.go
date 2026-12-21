@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
 )
@@ -348,6 +348,10 @@ func TestOwnershipHoldSources11565(t *testing.T) {
 		{"level gate and unknown", []string{github.HoldSourceLevelGate, github.HoldSourceUnknown}, want11565{OwnershipVerbReview, OwnershipReasonHoldSourceUnknown}, false},
 		{"person", []string{github.HoldSourcePerson, github.HoldSourceUnknown}, notYours11565, false},
 		{"dashboard pause", []string{github.HoldSourceDashboardPause}, notYours11565, false},
+		// Sources lost on the way (a webhook re-read) read as unknown,
+		// never as "Held by Hive policy ()".
+		{"no sources", nil, want11565{OwnershipVerbReview, OwnershipReasonHoldSourceUnknown}, false},
+		{"only blank sources", []string{" "}, want11565{OwnershipVerbReview, OwnershipReasonHoldSourceUnknown}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -361,6 +365,9 @@ func TestOwnershipHoldSources11565(t *testing.T) {
 			}
 			if tt.want.code == OwnershipReasonHoldSourceUnknown && !strings.Contains(got.Reason, "unknown") {
 				t.Fatalf("reason %q does not say the source is unknown", got.Reason)
+			}
+			if strings.Contains(got.Reason, "()") {
+				t.Fatalf("reason %q names an empty policy", got.Reason)
 			}
 		})
 	}
@@ -502,8 +509,8 @@ func TestOwnershipSafetyNet11565(t *testing.T) {
 }
 
 func TestOwnershipFixedSets11565(t *testing.T) {
-	if len(ownershipReasonVerbs) != 36+len(operatorWaitReasonVerbs) {
-		t.Fatalf("reason codes = %d, want the 20 of #11507, review_requires_human (#12329), blocked_unexplained (#12376), the three review-hold codes of #12377, the three PR gates of #12378, superseded_recommended_close (#13114), superseded_extra_files_review (#14176), adjudicator_handed_off (#13183), adopted_push_refused, the three issue-filter ADMIT codes, cited_lines_gone and the run and approval waits (#12380)", len(ownershipReasonVerbs))
+	if len(ownershipReasonVerbs) != 48+len(operatorWaitReasonVerbs) {
+		t.Fatalf("reason codes = %d, want the 20 of #11507, review_requires_human (#12329), blocked_unexplained (#12376), the three review-hold codes of #12377, bot_pr_review_changes, bot_pr_review_rerun (the same PR with a failed required check), bot_pr_optional_red (a bot's PR red only on non-required checks), workflow_runs_held (#22870), the three PR gates of #12378, superseded_recommended_close (#13114), superseded_extra_files_review (#14176), adjudicator_handed_off (#13183), adopted_push_refused, abandoned_recommended_close (governor.labels.stage.abandon_after), the three issue-filter ADMIT codes, cited_lines_gone, open_for_discussion, ci_reporting_stalled (#15941's owner rerun), hive_pr_fix_stalled (a stalled 070 hive PR nothing will fix) the run and approval waits (#12380) and the two blocked hand-merge codes (#21668), review_answered_required_check_missing (#23468), hive_capability_gap", len(ownershipReasonVerbs))
 	}
 	verbs := map[string]bool{}
 	for _, verb := range ownershipVerbOrder {

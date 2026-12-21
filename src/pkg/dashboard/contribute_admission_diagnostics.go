@@ -57,8 +57,10 @@ type AdmissionWithheldItem struct {
 	// the operator UI never carries a second copy of the reason vocabulary —
 	// the same "one admission path" rule that governs the decisions themselves.
 	Detail string `json:"detail,omitempty"`
-	// ClaimURL / ClaimAuthor are the open pull request that claims this issue
-	// (reason open_pr_claim). Public metadata from the governor's claim ledger.
+	// ClaimURL / ClaimAuthor are the pull request that claims this issue: an
+	// open one (reason open_pr_claim, open_pr_linked, covering_pr_stalled) or
+	// a merged one (merged_pr_claim, merged_claim_stale). Public metadata from
+	// the governor's claim ledger.
 	ClaimURL    string `json:"claim_url,omitempty"`
 	ClaimAuthor string `json:"claim_author,omitempty"`
 	// ClaimedBy / ClaimExpiresAt carry the live ISSUE claim behind an
@@ -122,12 +124,18 @@ const admissionCoveragePolicy = "readable blocked records are gated; unmapped lo
 // cannot disagree about the state they judged. It lives for exactly one
 // request/hydration and is never cached.
 type queueAdmissionSnapshot struct {
-	queue          []ReadyQueueItem
-	candidateTotal int
-	offerableTotal int
-	heldTotal      int
-	withheld       []AdmissionWithheldItem
-	coverage       AdmissionCoverage
+	queue []ReadyQueueItem
+	// candidateTotal is the contributor-workable candidate count: the raw
+	// scanner population minus umbrella and owner-only issues
+	// (hivecommons/hive#19078). candidateRawTotal is the raw population.
+	candidateTotal    int
+	candidateRawTotal int
+	umbrellaTotal     int
+	humanOnlyTotal    int
+	offerableTotal    int
+	heldTotal         int
+	withheld          []AdmissionWithheldItem
+	coverage          AdmissionCoverage
 }
 
 // convergenceDiagnosticsEnabled reports whether the #4246 diagnostics surface

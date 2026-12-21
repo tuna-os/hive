@@ -206,6 +206,35 @@
     }
     .badge-ready { background: #74df9a26; color: var(--green); border: 1px solid #74df9a4d; }
 
+    /* ── Forge picker (#22076) ──
+       Class-based on purpose: the style ratchet counts every style= attribute
+       and every raw font-size/padding value on this page, and debt may only
+       go down - so a new field ships as token-valued classes, not inline
+       styling. Mirrors the Project URL label/select shapes beside it. */
+    .forge-field { margin-bottom: var(--sp-6); }
+    .wizard-field-label {
+      display: block; font-size: var(--fs-base); color: var(--muted);
+      margin-bottom: var(--sp-3);
+    }
+    .wizard-field-control {
+      width: 100%; padding: var(--sp-4) var(--sp-5); background: var(--bg-soft);
+      border: 1px solid var(--line); border-radius: var(--r);
+      color: var(--text); font-size: var(--fs-base);
+    }
+    /* The Forgejo-only notes: hidden until the picker selects Forgejo. */
+    .forge-note {
+      display: none; font-size: var(--fs-sm);
+      margin-top: var(--sp-4); margin-bottom: var(--sp-0);
+    }
+
+    .description-field { margin-top: var(--sp-8); }
+    .description-optional { font-weight: 400; }
+    .description-error, .wizard-panel .description-help {
+      font-size: var(--fs-base); margin-top: var(--sp-3);
+    }
+    .description-error { color: var(--red); }
+    .wizard-panel .description-help { margin-bottom: var(--sp-0); }
+
     /* ── Alt sections (self-host / contribute) ── */
     .alt-section { scroll-margin-top: 5.5rem; }
     .alt-card {
@@ -311,6 +340,19 @@
       <div class="wizard-panel" id="panel-2">
         <h2>Your project</h2>
         <p>Paste the URL of the project or source repository the hive should manage. You can add more later from your dashboard.</p>
+        <div class="forge-field">
+          <label for="forge-kind" class="wizard-field-label">
+            Forge
+          </label>
+          <!-- The selector is additive (#22076): GitHub is the default and an
+               untouched form submits forge:"" exactly as before. Forgejo names
+               a Forgejo instance, self-hosted or Codeberg; the repository URL
+               then must carry that instance's host. -->
+          <select id="forge-kind" onchange="onForgeKindChange()" class="wizard-field-control">
+            <option value="">GitHub - github.com or GitHub Enterprise</option>
+            <option value="forgejo">Forgejo - self-hosted or Codeberg</option>
+          </select>
+        </div>
         <div>
           <label for="repo-manual" style="display:block;font-size:0.86rem;color:var(--muted);margin-bottom:var(--sp-3)">
             Project URL
@@ -330,6 +372,17 @@
             (<code>github.ibm.com</code> and similar) &mdash; we record which instance the project lives on
             and provision against it. Examples: <code>github.com/my-org/my-repo</code>,
             <code>https://github.ibm.com/my-org/my-repo</code>.
+          </p>
+          <!-- Shown only while Forgejo is picked. The flow must say what works
+               and what does not (#22076): the hive runs the Forgejo adapter
+               for the whole loop within the gaps the forge-parity epic
+               (#22066) tracks, and the Forgejo access token is not collected
+               by this form - it is supplied to the hive afterwards. -->
+          <p id="forgejo-note" class="forge-note">
+            Paste the full repository URL on your Forgejo instance, for example
+            <code>https://codeberg.org/my-org/my-repo</code>. The hive runs your project on the Forgejo
+            adapter; the Forgejo access token is not collected here and is supplied after provisioning.
+            See <a class="text-info" href="https://github.com/hivecommons/hive/blob/v5/src/docs/integrations/forgejo.md">what works on Forgejo</a> for the current gaps.
           </p>
         </div>
         <div style="display:flex;gap:var(--sp-5);margin-top:var(--sp-6)">
@@ -351,6 +404,27 @@
         <h2>Choose autonomy level</h2>
         <p>How much should the agents do on their own? Start low and increase as you build confidence. This only controls the mundane work &mdash; security patches, dependency updates, issue triage, test fixes &mdash; so your team can focus on what matters: innovation, outreach, and strategy.</p>
         <div class="acmm-options" id="acmm-options"></div>
+        <!-- What this hive works on (#24810). Contributors choose a hive from
+             the public list and /api/registry; without this line they see only
+             a project name. Stored on the request and applied to the hive's
+             project.description when it is provisioned. Prefilled from the
+             repository's GitHub description (prefillDescription). The server
+             checks it with config.ValidateHiveDescription; checkDescription
+             mirrors those rules so a bad value is reported here. -->
+        <div class="description-field">
+          <label for="req-description" class="wizard-field-label">
+            What this hive works on <span class="description-optional">(recommended)</span>
+          </label>
+          <input type="text" id="req-description" class="wizard-field-control" maxlength="200"
+            placeholder="Bug fixes and docs for the Bluefin images"
+            oninput="clearDescriptionError();updateSummary()" onblur="checkDescription()">
+          <div id="description-err" class="description-error" role="alert" hidden></div>
+          <p class="description-help">
+            One line for contributors deciding whether to help: what the project is and what kind of work
+            the hive does. It is listed next to your hive's name. Plain text, at most 200 characters, no links.
+            You can change it later in your hive's Settings.
+          </p>
+        </div>
 
         <!-- Who is asking. These live on step 3 rather than step 2 because
              step 2 is "Your project" — it asks about the project, and its
@@ -409,8 +483,9 @@
         <div id="request-summary" style="margin:var(--sp-7) var(--sp-0);padding:var(--sp-6);background:#080b0f85;border:1px solid var(--line);border-radius:.7rem;font-size:0.85rem">
           <div class="mb-4"><strong>Summary</strong></div>
           <div class="text-muted">Project: <span class="text-default" id="summary-repos">none added</span></div>
-          <div class="text-muted">GitHub: <span class="text-default" id="summary-forge">github.com</span></div>
+          <div class="text-muted"><span id="summary-forge-label">GitHub</span>: <span class="text-default" id="summary-forge">github.com</span></div>
           <div class="text-muted">ACMM Level: <span class="text-default" id="summary-acmm"></span></div>
+          <div class="text-muted">Works on: <span class="text-default" id="summary-description">&mdash;</span></div>
           <div class="text-muted">Name: <span class="text-default" id="summary-name">&mdash;</span></div>
           <div class="text-muted">Slack ID: <span class="text-default" id="summary-slack">&mdash;</span></div>
           <div class="text-muted">Country: <span class="text-default" id="summary-country">&mdash;</span></div>
@@ -420,10 +495,18 @@
              the hive's own dashboard knows its forge and renders a correct
              per-instance install link (githubAppInstallURL, from
              config.GitHubConfig.AppInstallURL). -->
-        <p style="font-size:0.8rem;margin-top:var(--sp-2)">
+        <p style="font-size:0.8rem;margin-top:var(--sp-2)" id="github-next-note">
           <strong>What happens next:</strong> an admin reviews your request. Once your hive is provisioned,
           its dashboard will prompt you to install the Hive GitHub App &mdash; with a link pointing at the
           right provider instance for your project. Nothing to install before then.
+        </p>
+        <!-- The Forgejo counterpart of the note above, swapped in by the forge
+             picker (#22076): no GitHub App exists on Forgejo, so the handoff
+             is the access token instead. -->
+        <p class="forge-note" id="forgejo-next-note">
+          <strong>What happens next:</strong> an admin reviews your request. Once your hive is provisioned,
+          it runs your project on your Forgejo instance; a Forgejo access token is supplied to it
+          afterwards (the <code>FORGEJO_TOKEN</code> its settings name). Nothing to install before then.
         </p>
         <div style="display:flex;gap:var(--sp-5);margin-top:var(--sp-6)">
           <button class="hv-btn btn-secondary btn-secondary" onclick="goToStep(2)">← Back</button>
@@ -444,14 +527,25 @@
       <pre><code>git clone https://github.com/hivecommons/hive.git
 cd hive
 
-cp src/hive.yaml.example src/hive.yaml
-# Edit src/hive.yaml: set your org, repos, and GitHub token
+# Generate the config before editing (Linux, macOS, and WSL2).
+# Compose needs the Go API on 3002; the dashboard stays on 3001.
+sed 's/^  port: 3001$/  port: 3002/' src/hive.yaml.example &gt; src/hive.yaml
+# REQUIRED: edit src/hive.yaml to set project.org and project.repos.
+# Set project.primary_repo to one of those repos or remove the field.
 
-echo "HIVE_GITHUB_TOKEN=ghp_your_token_here" > .env
-docker compose -f src/docker-compose.yaml up -d
+# Compose reads src/.env, beside src/docker-compose.yaml.
+install -m 600 /dev/null src/.env
+echo "HIVE_GITHUB_TOKEN=ghp_your_token_here" &gt;&gt; src/.env
+# REQUIRED: the dashboard auth proxy needs its own token.
+printf 'HIVE_DASHBOARD_TOKEN=%s\n' "$(openssl rand -hex 32)" &gt;&gt; src/.env
 
+docker compose -f src/docker-compose.yaml up -d --wait
+
+# Confirm the gateway and dashboard are healthy.
+curl -sf http://127.0.0.1:3001/api/health
 # Open the dashboard
 open http://localhost:3001</code></pre>
+      <p>Requires Docker Compose v2, Git, OpenSSL, and a GitHub token. See the <a class="text-info" href="https://github.com/hivecommons/hive/blob/HEAD/src/docs/quickstart-docker-compose.md">Docker Compose quick-start guide</a> for prerequisites and configuration details.</p>
       <p>A self-hosted hive is fully functional on its own &mdash; it does not need to be attached to hive.hivecommons.dev.</p>
       <h3>List your hive on this hub</h3>
       <p>You can list a hive you run yourself in the <a class="text-info" href="/#hives">Active Hives</a> table without asking anyone. Setting <code>HIVE_HUB_URL</code> on its own is <strong>not</strong> sufficient: the hub authenticates every heartbeat, so your hive needs a key the hub knows. You register for that key yourself:</p>
@@ -624,6 +718,8 @@ just contribute-hive              # start taking tasks</code></pre>
       var nm = contactValue('req-full-name', CONTACT_MAX_NAME);
       var sl = contactValue('req-slack-id', CONTACT_MAX_SLACK);
       document.getElementById('summary-name').textContent = nm || em;
+      var descEl = document.getElementById('summary-description');
+      if (descEl) descEl.textContent = descriptionValue() || em;
       document.getElementById('summary-slack').textContent = sl || em;
       /* Country reads back as "flag Name", or the em-dash when nothing was
          picked — the same "no evidence renders as nothing" rule the hub uses. */
@@ -640,12 +736,21 @@ just contribute-hive              # start taking tasks</code></pre>
       // GHE host (from a pasted enterprise repo URL) reads "github.ibm.com", a
       // plain github.com request reads "github.com". Never blank/ambiguous.
       var forgeEl = document.getElementById('summary-forge');
+      var forgeLabelEl = document.getElementById('summary-forge-label');
       if (forgeEl) {
         var fl = forgeLabel();
         forgeEl.textContent = fl;
-        forgeEl.title = fl === 'github.com'
-          ? 'This hive will run against public github.com'
-          : 'This hive will run against your GitHub Enterprise instance (' + fl + ')';
+        if (selectedForgeKind() === 'forgejo') {
+          if (forgeLabelEl) forgeLabelEl.textContent = 'Forgejo';
+          forgeEl.title = fl
+            ? 'This hive will run against your Forgejo instance (' + fl + ')'
+            : 'Pick a repository URL on your Forgejo instance';
+        } else {
+          if (forgeLabelEl) forgeLabelEl.textContent = 'GitHub';
+          forgeEl.title = fl === 'github.com'
+            ? 'This hive will run against public github.com'
+            : 'This hive will run against your GitHub Enterprise instance (' + fl + ')';
+        }
       }
     }
 
@@ -723,9 +828,57 @@ just contribute-hive              # start taking tasks</code></pre>
     /* One message, used wherever a forge is rejected. It states the limit, names
        the accepted forms, and says other forges are coming — a GitLab user
        should read this as a roadmap gap, not a refusal. */
-    var UNSUPPORTED_FORGE_MSG = ' is not supported yet. Hives can currently be provisioned on GitHub only' +
-      ' — github.com or a GitHub Enterprise host such as github.ibm.com.' +
-      ' Support for GitLab, Gitea, and other forges is planned.';
+    var UNSUPPORTED_FORGE_MSG = ' is not supported on GitHub. Hives can be provisioned on GitHub' +
+      ' (github.com or a GitHub Enterprise host such as github.ibm.com), or on a Forgejo instance' +
+      ' by picking Forgejo above. GitLab, Gitea and other forges are planned.';
+
+    /* The forge picker (#22076). '' (GitHub) keeps every validation rule in
+       this wizard exactly as it was; 'forgejo' accepts any well-formed
+       instance host, because a Forgejo instance can live on any host. The
+       server applies the same split (handleRequestProvision in
+       pkg/hub/saas_provisioning.go). */
+    function selectedForgeKind() {
+      var sel = document.getElementById('forge-kind');
+      return (sel && sel.value) === 'forgejo' ? 'forgejo' : '';
+    }
+
+    /* Swapping the picker re-checks the typed URL under the new policy (an
+       error shown for a Forgejo host clears once Forgejo is picked) and
+       refreshes the summary and the what-happens-next note. */
+    function onForgeKindChange() {
+      var fj = selectedForgeKind() !== '';
+      var note = document.getElementById('forgejo-note');
+      if (note) note.style.display = fj ? 'block' : 'none';
+      var ghNote = document.getElementById('github-next-note');
+      var fjNote = document.getElementById('forgejo-next-note');
+      if (ghNote && fjNote) {
+        ghNote.style.display = fj ? 'none' : 'block';
+        fjNote.style.display = fj ? 'block' : 'none';
+      }
+      validateManualRepo(false);
+      updateSummary();
+    }
+
+    /* A Forgejo instance host: two or more dot-separated labels of [a-z0-9-].
+       parseRepoRef already lower-cased the host; the server's
+       normalizeForgeHost enforces the same shape, so the two cannot drift
+       into accepting different spellings. No port: a host with one fails
+       here and the server alike. */
+    var FORGEJO_HOST_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+    function isPlausibleForgejoHost(host) {
+      return FORGEJO_HOST_RE.test((host || '').toLowerCase());
+    }
+
+    /* Shown when Continue is pressed with a bare "org/repo" while Forgejo is
+       picked: there is no default Forgejo instance the way github.com is the
+       default GitHub, so the instance host must come from the pasted URL.
+       The server rejects the same case, so refusing here reports it where it
+       can be fixed. */
+    var FORGEJO_HOST_REQUIRED_MSG = 'A Forgejo request needs the full repository URL on your instance - for example https://codeberg.org/my-org/my-repo';
+    /* A GitHub-shaped host pasted while Forgejo is picked. */
+    var FORGEJO_GITHUB_HOST_MSG = ' is a GitHub forge. Keep the Forge selector on GitHub for it, or paste the repository URL on your Forgejo instance.';
+    /* A host that is not a plausible instance host at all. */
+    var FORGEJO_BAD_HOST_MSG = ' is not a valid instance host - use the host your Forgejo instance runs on, such as codeberg.org or forgejo.example.com.';
 
     /* Shown when Continue is pressed with an empty field. This is NOT cosmetic:
        handleRequestProvision (pkg/hub/saas.go) rejects a request whose org or
@@ -766,6 +919,77 @@ just contribute-hive              # start taking tasks</code></pre>
     function contactValue(id, cap) {
       var el = document.getElementById(id);
       return ((el && el.value) || '').trim().slice(0, cap);
+    }
+
+    /* ---- Hive description (#24810) --------------------------------------
+       DESCRIPTION_MAX and DESCRIPTION_FORBIDDEN mirror HiveDescriptionMaxRunes
+       and hiveDescriptionForbidden in pkg/config/project_description.go. The
+       server is the enforcement; this only reports a bad value before the
+       round trip. */
+    var DESCRIPTION_MAX = 200;
+    var DESCRIPTION_FORBIDDEN = ['<', '>', '`', '](', '://', 'www.'];
+
+    function descriptionValue() {
+      var el = document.getElementById('req-description');
+      return ((el && el.value) || '').trim();
+    }
+
+    /* descriptionProblem returns why s is not a usable description, or ''. */
+    function descriptionProblem(s) {
+      if (!s) return '';
+      if (Array.from(s).length > DESCRIPTION_MAX) {
+        return 'Keep the description to ' + DESCRIPTION_MAX + ' characters or fewer.';
+      }
+      if (/[\u0000-\u001f\u007f-\u009f]/.test(s)) {
+        return 'Use a single line of plain text.';
+      }
+      var lower = s.toLowerCase();
+      for (var i = 0; i < DESCRIPTION_FORBIDDEN.length; i++) {
+        if (lower.indexOf(DESCRIPTION_FORBIDDEN[i]) !== -1) {
+          return 'Use plain text without links or markup (found "' + DESCRIPTION_FORBIDDEN[i] + '").';
+        }
+      }
+      return '';
+    }
+
+    function clearDescriptionError() {
+      var err = document.getElementById('description-err');
+      if (err) err.hidden = true;
+    }
+
+    /* checkDescription shows the problem with the typed description, if any,
+       and reports whether it is usable. */
+    function checkDescription() {
+      var problem = descriptionProblem(descriptionValue());
+      var err = document.getElementById('description-err');
+      if (err) {
+        err.textContent = problem;
+        err.hidden = !problem;
+      }
+      return !problem;
+    }
+
+    /* prefillDescription fills an EMPTY description field with the primary
+       repository's GitHub description, as a starting point the requester can
+       edit. Best effort and public github.com only: the call is anonymous
+       (this flow holds no GitHub token), a GitHub Enterprise or Forgejo
+       repository is skipped, and a description that would not pass the
+       server's rules is not offered. Any failure leaves the field as it was. */
+    function prefillDescription(repo) {
+      var el = document.getElementById('req-description');
+      if (!el || el.value.trim() || !repo || selectedForgeKind() === 'forgejo') return;
+      if (repo.github_host && repo.github_host !== 'github.com') return;
+      var full = repo.full_name || '';
+      if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(full)) return;
+      fetch('https://api.github.com/repos/' + full, { credentials: 'omit' })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(d) {
+          var desc = d && typeof d.description === 'string' ? d.description.trim() : '';
+          if (!desc || descriptionProblem(desc) || el.value.trim()) return;
+          el.value = desc;
+          updateSummary();
+        })
+        .catch(function() {});
     }
 
     /* ---- Country (optional, self-declared) ------------------------------
@@ -893,7 +1117,25 @@ just contribute-hive              # start taking tasks</code></pre>
         showRepoError(REPO_UNPARSEABLE_MSG);
         return null;
       }
-      if (!isSupportedForgeHost(ref.host)) {
+      if (selectedForgeKind() === 'forgejo') {
+        // Forgejo policy (#22076): the instance host must be present and
+        // plausible, and must not be a GitHub forge (that pair of choices is
+        // what the GitHub option of the picker is for). The server applies
+        // the same three checks, so a curl or a stale page cannot file
+        // something the wizard refused.
+        if (!ref.host) {
+          showRepoError(FORGEJO_HOST_REQUIRED_MSG);
+          return null;
+        }
+        if (isSupportedForgeHost(ref.host)) {
+          showRepoError(ref.host + FORGEJO_GITHUB_HOST_MSG);
+          return null;
+        }
+        if (!isPlausibleForgejoHost(ref.host)) {
+          showRepoError(ref.host + FORGEJO_BAD_HOST_MSG);
+          return null;
+        }
+      } else if (!isSupportedForgeHost(ref.host)) {
         showRepoError(ref.host + UNSUPPORTED_FORGE_MSG);
         return null;
       }
@@ -917,6 +1159,7 @@ just contribute-hive              # start taking tasks</code></pre>
       var repo = validateManualRepo(true);
       if (!repo) return;
       _selectedRepos = [repo];
+      prefillDescription(repo);
       goToStep(WIZARD_STEP_LEVEL);
     }
 
@@ -932,6 +1175,14 @@ just contribute-hive              # start taking tasks</code></pre>
     // non-blank so the cluster backfill cannot silently re-GHE it.
     function selectedForgeHost() {
       var withHost = _selectedRepos.find(function(r) { return r.github_host; });
+      if (selectedForgeKind() === 'forgejo') {
+        // No default instance for Forgejo the way github.com is the default
+        // GitHub: the host must come from the pasted URL, and
+        // validateManualRepo refuses to advance without one. Never fall back
+        // to 'github.com' here - that would file a Forgejo request the
+        // server rejects as GitHub-shaped.
+        return (withHost && withHost.github_host) || '';
+      }
       return (withHost && withHost.github_host) || 'github.com';
     }
 
@@ -955,6 +1206,11 @@ just contribute-hive              # start taking tasks</code></pre>
         if (nameEl) nameEl.focus();
         return;
       }
+      if (!checkDescription()) {
+        var descInput = document.getElementById('req-description');
+        if (descInput) descInput.focus();
+        return;
+      }
       btn.disabled = true;
       btn.textContent = 'Submitting...';
       try {
@@ -974,6 +1230,12 @@ just contribute-hive              # start taking tasks</code></pre>
           // Keep a cross-org entry qualified; strip the org when it matches.
           return (parts.length > 1 && parts[0] === reqOrg) ? parts.slice(1).join('/') : fn;
         }).join(',');
+        // The body carries every field the handler requires (the in-tree
+        // caller audit greps this object within a fixed window of the fetch),
+        // so keep it compact: explanatory comments live HERE, above the call.
+        // forge (#22076) is 'forgejo' when the picker says so, absent for
+        // GitHub - the server treats absent and 'github' the same, so a
+        // GitHub request is byte-for-byte what it was before.
         var resp = await fetch('/api/saas/request-provision', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
@@ -982,6 +1244,7 @@ just contribute-hive              # start taking tasks</code></pre>
             // Explicit forge, never blank: the GHE host if a repo carries one,
             // else literal "github.com". See selectedForgeHost().
             github_host: selectedForgeHost(),
+            forge: selectedForgeKind(),
             repos: reqRepos,
             primary_repo: reqRepos.split(',')[0],
             acmm_level: _selectedAcmm,
@@ -993,7 +1256,9 @@ just contribute-hive              # start taking tasks</code></pre>
             // Optional, and sent in the JSON BODY — never as a query parameter.
             // Country is personal data and a URL is the one place it would end
             // up in access logs, Referer headers and browser history.
-            country: selectedCountry()
+            country: selectedCountry(),
+            // Optional (#24810): becomes the hive's project.description.
+            description: descriptionValue()
           })
         });
         var data = await resp.json();

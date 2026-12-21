@@ -21,6 +21,25 @@
     const STAGE_TRACKER_SENTINEL_CHIP = 'sentinel';
     const STAGE_TRACKER_SENTINEL_TIP = 'Sentinel flagged security-relevant changes';
     const STAGE_TRACKER_SENTINEL_TIP_FALLBACK = 'possible security override, privilege escalation or codebase damage — a maintainer must review before merge';
+    // The one red "⚠ Sentinel" chip. The row and the "Let hive decide"
+    // dialog both draw it through stageTrackerSentinelAlertChipHtml, and both
+    // decide whether it shows through stageTrackerSentinelAlertOpen, from the
+    // payload's sentinel_alert minus the trusted-author notice. The dialog
+    // showed it for a PR whose row only said "sentinel" inside the amber
+    // gate pill's word, so the two could not be read side by side.
+    const STAGE_TRACKER_SENTINEL_ALERT_CHIP = '⚠ Sentinel';
+    function stageTrackerSentinelAlertOpen(item) {
+      return !!(item && item.sentinel_alert && !item.sentinel_notice);
+    }
+    // Pure: the chip markup; finding is its hover (the sentinel line, with
+    // the files when the caller has them). '' without a finding.
+    function stageTrackerSentinelAlertChipHtml(finding) {
+      const text = String(finding == null ? '' : finding);
+      if (!text.trim()) return '';
+      const attr = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      // The finding is the accessible name too, not only the hover.
+      return '<span class="ham-plan-chip" title="' + attr + '" aria-label="Sentinel alert — ' + attr + '">' + STAGE_TRACKER_SENTINEL_ALERT_CHIP + '</span>';
+    }
     // Merge-gate pills the server held back (payload deferred_modifiers:
     // sentinel, needs-human, needs-decision, a merge-time unauthorized
     // step) because the PR has not reached the gate yet: nothing a person
@@ -61,12 +80,12 @@
     const STAGE_TRACKER_NEEDS_HUMAN_STAGES = [15, 45, 85, 90];
     const STAGE_TRACKER_NEEDS_HUMAN_AUTHOR_STAGES = [71, 72];
     const STAGE_TRACKER_NEEDS_HUMAN_MODS = ['needs-human', 'needs-decision', 'unauthorized'];
-    const STAGE_TRACKER_NEEDS_HUMAN_TIP = 'Only a person can move these: triage needed, needs decision, human author must act, human merge, or a needs-human / hive-bot-lacks-permission pill';
+    const STAGE_TRACKER_NEEDS_HUMAN_TIP = 'Only a person can move these: triage needed, needs decision, human author must act, human merge, a needs-human / hive-bot-lacks-permission pill, or a PR held for a maintainer by a hive gate';
     const STAGE_TRACKER_ON_HOLD_TIP = 'Paused on purpose with a hold label — waiting on nobody; remove the hold to resume';
     // Label families a chip row is built from, in display order; other
     // labels follow when at least two items carry them.
     const STAGE_TRACKER_LABEL_FAMILIES = ['stage/', 'needs-', 'author/', 'role/', 'hold', 'on-hold', 'do-not-merge', 'hive-pause/'];
-    const STAGE_TRACKER_SORTS = ['furthest', 'waiting', 'newest', 'number', 'finisher'];
+    const STAGE_TRACKER_SORTS = ['furthest', 'waiting', 'newest', 'number', 'finisher', 'column'];
     // Attention tiers within a column (stageTrackerAttentionTier; same
     // values as Go): the pills that sink a row, and the direction button's
     // note that the arrow never flips the tier.
@@ -89,7 +108,7 @@
     const STAGE_TRACKER_REPO_CHIP_DEFAULT = 'multi';
     const STAGE_TRACKER_GROUP_KEY = 'hive.tracker.group';
     const STAGE_TRACKER_GROUP_COLLAPSED_KEY = 'hive.tracker.group.collapsed';
-    const STAGE_TRACKER_GROUPS = ['none', 'repo'];
+    const STAGE_TRACKER_GROUPS = ['none', 'repo', 'contributor'];
     const STAGE_TRACKER_GROUP_DEFAULT = 'none';
     const STAGE_TRACKER_GROUP_KEY_PREFIX = 'group:';
     // Palette slots --ham-repo-tint-0..N-1 in tokens.css.
@@ -103,7 +122,7 @@
     const STAGE_TRACKER_SHARED_COLLAPSED_KEY = 'hive.tracker.shared.collapsed';
     var _stageTrackerSharedCollapsed = {};
     function stageTrackerDefaultFilter() {
-      return { kind: 'all', repo: '', q: '', labels: [], needsHuman: false, onHold: false, waitingOnYou: false, attentionFirst: true, age: 'any', author: 'any', attention: false, acted: 'any', sort: 'furthest', dir: 'desc', size: STAGE_TRACKER_DEFAULT_PAGE_SIZE, page: 1 };
+      return { kind: 'all', repo: '', q: '', labels: [], needsHuman: false, onHold: false, waitingOnYou: false, yourTurn: false, yourTurnKind: 'all', attentionFirst: true, age: 'any', author: 'any', filedBy: '', attention: false, acted: 'any', sort: 'furthest', col: '', dir: 'desc', size: STAGE_TRACKER_DEFAULT_PAGE_SIZE, page: 1 };
     }
     var _stageTrackerFilter = stageTrackerDefaultFilter();
     // Type-to-filter text of the "all labels" dialog (not persisted).
@@ -118,11 +137,15 @@
       if (mods.indexOf('regressed') >= 0 && !stageTrackerRegressionHandled(item)) return 'Sent back';
       // Advisory (hivecommons/hive#15381): the chip is the headline.
       if (n === 0 && item.kind !== 'pr' && item.advisory && typeof item.advisory === 'object') return item.advisory.chip || 'Advisory · read & close';
+      // One state for a row a person must move (gated by the hive and the like).
+      if (typeof stageTrackerOpenNeedsHuman === 'function' && stageTrackerOpenNeedsHuman(item)) return STAGE_TRACKER_NEEDS_HUMAN_WORD + ' · ' + String(item.needs_human_why.reason || '').trim();
       if (n === 0 && mods.indexOf('hold') >= 0) return 'Open · on hold' + (holdLabels.length ? ' (' + holdLabels.join(', ') + ')' : '');
       if (n === 0 && mods.indexOf('blocked') >= 0) return 'Open · blocked';
       if (n === 0 && mods.indexOf('draft') >= 0) return 'Open · draft';
       // Guarded: test harnesses lift this function by name without the 000-new helpers.
-      if (n === 0 && typeof stageTrackerOpenTriageNeeded === 'function' && stageTrackerOpenTriageNeeded(item)) return 'Triage needed';
+      // An open contributor PR rides the triage word (hivecommons/hive#19843).
+      const triagePR = typeof stageTrackerTriagePRSuffix === 'function' ? stageTrackerTriagePRSuffix(item) : '';
+      if (n === 0 && typeof stageTrackerOpenTriageNeeded === 'function' && stageTrackerOpenTriageNeeded(item)) return 'Triage needed' + triagePR;
       if (n === 0 && typeof stageTrackerNewState === 'function' && stageTrackerNewState(item)) return 'New';
       // An issue parked on a person (045, or a pre-045 085 with no covering
       // PR) is parked itself, so no "(its PR)" suffix.
@@ -130,7 +153,7 @@
       switch (n) {
         case 0: return 'Open';
         case 10: return 'Waiting for a worker';
-        case 15: return 'Triage needed';
+        case 15: return 'Triage needed' + triagePR;
         case 17: return 'Possibly exists · needs author';
         case 18: return 'Open for discussion';
         case 20: return 'Claimed';

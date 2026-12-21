@@ -43,6 +43,7 @@ _inline.js
 # committed — see #5423.
 src/docs/design/_out/
 .gomod/
+.crux-src/
 
 # src/crux `make build` / `make smoke` outputs: the module binary and the
 # smoke test's socket + work dir. Build products, never source.
@@ -58,3 +59,7 @@ __pycache__/
 # `go build` output of src/cmd/workflow-survey (a 4.4 MB binary was committed
 # by mistake in #17679). Build product, never source.
 src/cmd/workflow-survey/workflow-survey
+
+# A raw CI run log committed by mistake in #16771. Local debugging output,
+# never source.
+.ci-log.txt

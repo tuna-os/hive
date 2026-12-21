@@ -19,7 +19,12 @@ import (
 
 const maxPRReviewPages = 3
 const PRReworkCacheFile = "pr-rework-cache.json"
-const prReworkCacheSchemaVersion = 2
+
+// prReworkCacheSchemaVersion is bumped whenever PRReworkStats gains a field a
+// cached row cannot carry: 3 adds FirstPushCIPassed and MaintainerCommitsKnown
+// (#22347); 4 adds FixCommitAuthors, HiveFixerCommits, HiveFixerCommitsKnown,
+// and ReviewerPauseDelayed (#24046).
+const prReworkCacheSchemaVersion = 4
 
 var (
 	PRReworkCachePath = filepath.Join(ReviewLinksDir, PRReworkCacheFile)
@@ -47,9 +52,12 @@ type prCommentEvent struct {
 	CreatedAt  time.Time
 }
 
-func (c *Client) enrichAttributedPRRework(ctx context.Context, prs []PullRequest) {
+// enrichAttributedPRRework stamps each attributed PR's rework stats, from the
+// rework cache or a fetch, and returns the cache as updated so the caller can
+// reuse it without reading the file again.
+func (c *Client) enrichAttributedPRRework(ctx context.Context, prs []PullRequest) map[string]PRReworkStats {
 	if c == nil {
-		return
+		return nil
 	}
 	cache := loadPRReworkCache()
 	changed := false
@@ -75,6 +83,7 @@ func (c *Client) enrichAttributedPRRework(ctx context.Context, prs []PullRequest
 	if changed {
 		storePRReworkCache(cache)
 	}
+	return cache
 }
 
 // MergedPRReworkCommits returns the number of commits pushed after the first
@@ -100,13 +109,32 @@ func (c *Client) cachedPRRework(ctx context.Context, repo string, number int, me
 	if cached, ok := cache[key]; ok {
 		return cached, nil
 	}
-	rework, err := c.fetchPRRework(ctx, PullRequest{Repo: repo, Number: number, MergedAt: mergedAt})
+	rework, err := c.fetchPRRework(ctx, c.prReworkSubject(ctx, repo, number, mergedAt))
 	if err != nil {
 		return PRReworkStats{}, err
 	}
 	cache[key] = rework
 	storePRReworkCache(cache)
 	return rework, nil
+}
+
+// prReworkSubject returns the PR the rework measurement reads, with the
+// author and creation time the quality columns need: without them the
+// maintainer-edit count is unknown and the first-push head cannot be told
+// apart (#22347). A failed read leaves them empty, as before.
+func (c *Client) prReworkSubject(ctx context.Context, repo string, number int, mergedAt time.Time) PullRequest {
+	pr := PullRequest{Repo: repo, Number: number, MergedAt: mergedAt}
+	if c == nil || c.client == nil {
+		return pr
+	}
+	owner, repoName := c.splitRepo(repo)
+	got, _, err := c.client.PullRequests.Get(ctx, owner, repoName, number)
+	if err != nil || got == nil {
+		return pr
+	}
+	pr.Author = safeGetLogin(got.GetUser())
+	pr.CreatedAt = got.GetCreatedAt().Time
+	return pr
 }
 
 func (c *Client) fetchPRRework(ctx context.Context, pr PullRequest) (PRReworkStats, error) {
@@ -122,7 +150,9 @@ func (c *Client) fetchPRRework(ctx context.Context, pr PullRequest) (PRReworkSta
 	if err != nil {
 		return PRReworkStats{}, err
 	}
-	return BuildPRReworkStatsWithComments(pr, reviews, comments, commits), nil
+	stats := BuildPRReworkStatsWithComments(pr, reviews, comments, commits)
+	stats.FirstPushCIPassed = c.firstPushCIPassed(ctx, pr, commits)
+	return stats, nil
 }
 
 func (c *Client) listPRReviewEvents(ctx context.Context, repo string, number int) ([]prReviewEvent, error) {
@@ -203,26 +233,51 @@ func BuildPRReworkStatsWithComments(pr PullRequest, reviews []prReviewEvent, com
 	followUpCommits := 0
 	fixerModels := map[string]bool{}
 	fixerBackends := map[string]bool{}
+	fixCommitAuthors := map[string]bool{}
+	hiveFixerCommits := 0
+	prAuthor := strings.ToLower(strings.TrimSpace(pr.Author))
 	for _, c := range commits {
-		if commitAfterFirstReview(firstReview, pr.MergedAt, c.AuthoredAt) {
+		if c.ParentCount > 1 {
+			continue
+		}
+		if !pr.MergedAt.IsZero() && !c.AuthoredAt.IsZero() && c.AuthoredAt.After(pr.MergedAt) {
+			continue
+		}
+		afterReview := commitAfterFirstReview(firstReview, pr.MergedAt, c.AuthoredAt)
+		if afterReview {
 			followUpCommits++
 		}
 		attempt := commitFixAttempt(c.Message)
 		if attempt > fixAttempts {
 			fixAttempts = attempt
 		}
-		if attempt > 0 {
-			meta, ok := ParseAttributionTrailer(c.Message)
-			if !ok {
-				continue
+		meta, hasTrailer := ParseAttributionTrailer(c.Message)
+		login := strings.ToLower(strings.TrimSpace(c.Author))
+		isBot := strings.HasSuffix(login, "[bot]")
+		isHiveFixer := isHiveFixerCommit(pr, prAuthor, login, isBot, meta, hasTrailer, attempt, afterReview)
+		if isHiveFixer {
+			hiveFixerCommits++
+			if afterReview || attempt > 0 || (login != "" && login != prAuthor) {
+				fixCommitAuthors[FixCommitAuthorHiveFixer] = true
 			}
-			model := NormalizeAttributionModel(meta.Model)
-			if model != "unknown" {
-				fixerModels[model] = true
+			if hasTrailer {
+				model := NormalizeAttributionModel(meta.Model)
+				if model != "unknown" {
+					fixerModels[model] = true
+				}
+				backend := NormalizeAttributionValue(meta.Backend)
+				if backend != "unknown" {
+					fixerBackends[backend] = true
+				}
 			}
-			backend := NormalizeAttributionValue(meta.Backend)
-			if backend != "unknown" {
-				fixerBackends[backend] = true
+			continue
+		}
+		if afterReview || attempt > 0 {
+			switch {
+			case login != "" && login != prAuthor && !isBot && !hasTrailer:
+				fixCommitAuthors[FixCommitAuthorMaintainer] = true
+			case login != "" && login == prAuthor && !isBot:
+				fixCommitAuthors[FixCommitAuthorContributor] = true
 			}
 		}
 	}
@@ -242,20 +297,44 @@ func BuildPRReworkStatsWithComments(pr PullRequest, reviews []prReviewEvent, com
 		backends = append(backends, backend)
 	}
 	sort.Strings(backends)
+	var fixAuthors []string
+	for authorClass := range fixCommitAuthors {
+		fixAuthors = append(fixAuthors, authorClass)
+	}
+	sort.Strings(fixAuthors)
 	stats := PRReworkStats{
-		ReviewRounds:        len(changeHeads),
-		FixAttempts:         fixAttempts,
-		HumanChangeRequests: humanChanges,
-		FollowUpCommits:     followUpCommits,
-		FirstReviewAt:       firstReview,
-		FixerModels:         models,
-		FixerBackends:       backends,
+		ReviewRounds:          len(changeHeads),
+		FixAttempts:           fixAttempts,
+		HumanChangeRequests:   humanChanges,
+		FollowUpCommits:       followUpCommits,
+		FirstReviewAt:         firstReview,
+		FixerModels:           models,
+		FixerBackends:         backends,
+		FixCommitAuthors:      fixAuthors,
+		HiveFixerCommits:      hiveFixerCommits,
+		HiveFixerCommitsKnown: prAuthor != "" && len(commits) > 0,
 	}
 	if !pr.MergedAt.IsZero() && !pr.CreatedAt.IsZero() {
 		stats.TimeToMergeMinutes = int(pr.MergedAt.Sub(pr.CreatedAt).Minutes())
 	}
-	stats.FirstPass = !pr.MergedAt.IsZero() && stats.ReviewRounds == 0 && stats.FixAttempts == 0 && stats.FollowUpCommits == 0
+	stats.FirstPass = !pr.MergedAt.IsZero() && stats.ReviewRounds == 0 && stats.FixAttempts == 0 && stats.FollowUpCommits == 0 && stats.HiveFixerCommits == 0
+	applyPRQualityStats(&stats, pr, commits)
 	return stats
+}
+
+func isHiveFixerCommit(pr PullRequest, prAuthor, login string, isBot bool, meta InvocationMeta, hasTrailer bool, attempt int, afterReview bool) bool {
+	if hasTrailer {
+		otherAuthor := login != "" && prAuthor != "" && login != prAuthor
+		agent := strings.TrimSpace(meta.Agent)
+		prAgent := strings.TrimSpace(pr.HiveAgent)
+		isContributorAgent := strings.EqualFold(agent, "contributor")
+		isFixerAgent := strings.EqualFold(agent, "fixer")
+		otherAgent := agent != "" && !isContributorAgent && (isFixerAgent || (prAgent != "" && !strings.EqualFold(agent, prAgent)))
+		if otherAuthor || attempt > 0 || (afterReview && otherAgent) {
+			return true
+		}
+	}
+	return isBot && attempt > 0
 }
 
 func commitAfterFirstReview(firstReview, mergedAt, authoredAt time.Time) bool {

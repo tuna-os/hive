@@ -24,6 +24,10 @@ func newDelegatedServer(t *testing.T, mock *repoItemDecisionMock) *Server {
 	srv := newRepoItemDecisionServer(t, mock)
 	// PR decisions fail closed without an enumeration snapshot.
 	srv.status = &StatusPayload{}
+	// The mid-flight guard fails closed on a PR whose review state it cannot
+	// read (hivecommons/hive#18889): serve the tracker rows of PRs #8 and #9
+	// as settled, head-less so they match whatever head a test's mock reports.
+	seedSettledTrackerPRs(srv, 8, 9)
 	return srv
 }
 
@@ -510,7 +514,7 @@ func TestDelegatedDecisionStuckReportsNoEffect(t *testing.T) {
 		t.Fatalf("why = %q", res.Why)
 	}
 	labels := optionLabels(res.Options)
-	for _, want := range []string{"Merge now as maintainer", "Re-run decision", "Close as superseded", "Send back for a new commit"} {
+	for _, want := range []string{"Merge PR…", "Re-run decision", "Close as superseded", "Leave a changes-requested review on GitHub"} {
 		if !strings.Contains(strings.Join(labels, "|"), want) || !strings.Contains(res.Next, want) {
 			t.Fatalf("options %v / next %q missing %q", labels, res.Next, want)
 		}
@@ -523,6 +527,16 @@ func TestDelegatedDecisionStuckReportsNoEffect(t *testing.T) {
 	}
 	if rerun == nil || !rerun.Enabled {
 		t.Fatalf("re-run option = %+v", rerun)
+	}
+	// A person's PR has no agent to carry a direction (#21557).
+	var sendBack *StageTrackerDecisionOption
+	for i := range res.Options {
+		if res.Options[i].Action == decisionActionDirection {
+			sendBack = &res.Options[i]
+		}
+	}
+	if sendBack == nil || sendBack.Enabled || sendBack.ReasonIfDisabled != decisionWhyNoDirectionCarrier {
+		t.Fatalf("send-back option = %+v", sendBack)
 	}
 	// One follow-up comment, plain words, stalled marker, never a decision.
 	if len(mock.comments) != 1 || len(mock.added) != 0 {
@@ -632,7 +646,12 @@ func TestReparkFromEvents(t *testing.T) {
 func TestDelegatedDecisionStuckIssueWording(t *testing.T) {
 	pinDelegatedClock(t, "2026-10-28T22:00:00Z")
 	prior := delegatedecision.Decision{Verdict: delegatedecision.VerdictApprove, Rule: "default-approve", Text: "approve", Rationale: "default"}
-	mock := &repoItemDecisionMock{issueLabels: []string{"help wanted", "triage/accepted", "approved-direction", "stage/045-needs-decision"}}
+	// The park lift cannot land (label deletes are refused), so the stuck
+	// state and its wording are what the operator must see.
+	mock := &repoItemDecisionMock{
+		issueLabels: []string{"help wanted", "triage/accepted", "approved-direction", "stage/045-needs-decision"},
+		removeError: http.StatusForbidden,
+	}
 	mock.priorComments = []string{delegatedecision.CommentBodyWith(prior, "h1", "writer", delegatedecision.CommentOptions{Kind: delegatedecision.KindIssue})}
 	srv := newDelegatedServer(t, mock)
 	w := postDelegated(t, srv, 7, "writer", `{"type":"issue","reason":"needs-decision","caption":"Needs decision"}`, nil)
@@ -653,7 +672,7 @@ func TestDelegatedDecisionStuckIssueWording(t *testing.T) {
 			t.Fatalf("PR wording / repeated headline in issue outcome %q: %q", res.Outcome, bad)
 		}
 	}
-	for _, want := range []string{"Approved to proceed — an agent may claim it at 2026-10-28T", "stage/045-needs-decision is still on the issue"} {
+	for _, want := range []string{"Approved to proceed — an agent may claim it at 2026-10-28T", "waiting for your decision; the park label is still on the issue"} {
 		if !strings.Contains(res.Outcome, want) {
 			t.Fatalf("outcome %q missing %q", res.Outcome, want)
 		}
@@ -670,6 +689,47 @@ func TestDelegatedDecisionStuckIssueWording(t *testing.T) {
 	// The follow-up comment carries the issue words too.
 	if len(mock.comments) != 1 || strings.Contains(mock.comments[0], "approved for merge") || !strings.Contains(mock.comments[0], "approved to proceed") {
 		t.Fatalf("comments = %v", mock.comments)
+	}
+}
+
+// TestDelegatedDecisionRepeatLiftsAStuckPark is hivecommons/hive#22827, the
+// hivecommons/crux#180 state: the decision is recorded, approved-direction is
+// applied, and stage/045-needs-decision never came off, so the issue is still
+// parked and every label-derived derivation keeps reading 045 as the reason.
+// A repeat click used to answer "no effect" and write nothing. It now runs the
+// idempotent un-park through the audited path: the park label comes off, no
+// second decision comment is posted, and the result says what was lifted.
+func TestDelegatedDecisionRepeatLiftsAStuckPark(t *testing.T) {
+	pinDelegatedClock(t, "2026-10-28T22:00:00Z")
+	prior := delegatedecision.Decision{Verdict: delegatedecision.VerdictApprove, Rule: "default-approve", Text: "approve", Rationale: "default"}
+	mock := &repoItemDecisionMock{issueLabels: []string{"help wanted", "triage/accepted", "approved-direction", "stage/045-needs-decision"}}
+	mock.priorComments = []string{delegatedecision.CommentBodyWith(prior, "h1", "writer", delegatedecision.CommentOptions{Kind: delegatedecision.KindIssue})}
+	srv := newDelegatedServer(t, mock)
+
+	w := postDelegated(t, srv, 7, "writer", `{"type":"issue","reason":"needs-decision","caption":"Needs decision"}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+	}
+	job := decodeDelegatedJob(t, w)
+	if job.Status != delegatedJobStatusDone || job.Result == nil {
+		t.Fatalf("job = %+v", job)
+	}
+	if job.Result.Action != rowActionReleased || job.Result.Rule != delegatedecision.GlossaryParkLabelStuck {
+		t.Fatalf("result = %+v", job.Result)
+	}
+	if !strings.Contains(job.Result.Outcome, "outlived the decision recorded at 2026-10-28T12:01:00Z") {
+		t.Fatalf("outcome = %q", job.Result.Outcome)
+	}
+	if removed := strings.Join(mock.removed, ","); !strings.Contains(removed, "045-needs-decision") {
+		t.Fatalf("the park label was not lifted: removed=%v", mock.removed)
+	}
+	// Idempotent: the un-park reply is the only write on the timeline, and no
+	// second `/hive decision` comment repeats the recorded decision.
+	if len(mock.comments) != 1 || strings.HasPrefix(mock.comments[0], "/hive decision ") {
+		t.Fatalf("comments = %v", mock.comments)
+	}
+	if !strings.Contains(mock.comments[0], "Un-parked by @writer") {
+		t.Fatalf("expected the un-park reply, got %v", mock.comments)
 	}
 }
 
@@ -709,7 +769,9 @@ func TestDelegatedStuckWhyReadsTheLane(t *testing.T) {
 			return i
 		}(), approve, delegatedDecisionRequest{}, selfApprove, delegatedecision.GlossaryNotMergedYet},
 		{"close fallback", pr, delegatedecision.Decision{Verdict: delegatedecision.VerdictCloseSuperseded}, delegatedDecisionRequest{}, selfApprove, delegatedecision.GlossaryNotClosedYet},
-		{"direction fallback", pr, delegatedecision.Decision{Verdict: delegatedecision.VerdictDirection}, delegatedDecisionRequest{}, selfApprove, delegatedecision.GlossaryNoNewCommit},
+		{"direction fallback", pr, delegatedecision.Decision{Verdict: delegatedecision.VerdictDirection}, delegatedDecisionRequest{}, selfApprove, delegatedecision.GlossaryAuthorLaneWaiting},
+		{"direction on a person's PR has no lane", func() delegatedecision.Input { i := pr; i.HumanAuthor = true; return i }(), delegatedecision.Decision{Verdict: delegatedecision.VerdictDirection}, delegatedDecisionRequest{}, selfApprove, delegatedecision.GlossaryAuthorLaneMissing},
+		{"direction lane failed", pr, delegatedecision.Decision{Verdict: delegatedecision.VerdictDirection}, delegatedDecisionRequest{Reason: "contributor-lane:kick-failed"}, selfApprove, delegatedecision.GlossaryAuthorLaneFailed},
 	}
 	for _, tc := range cases {
 		got := srv.delegatedStuckWhy(tc.in, tc.d, tc.req, tc.prior)
@@ -751,7 +813,7 @@ func TestDelegatedDecisionReadyForHumanMergeAnswersWithMergeOptions(t *testing.T
 	if res.Why != delegatedecision.GlossaryHumanMerge || res.Rule != delegatedHumanMergeRule {
 		t.Errorf("why=%q rule=%q", res.Why, res.Rule)
 	}
-	if !strings.Contains(res.Next, "Approve and let hive merge · Merge now as maintainer") || !strings.Contains(res.Next, "promote the author to trusted") {
+	if !strings.Contains(res.Next, "Approve and let hive merge · Merge PR…") || !strings.Contains(res.Next, "promote the author to trusted") {
 		t.Errorf("next = %q", res.Next)
 	}
 	if len(res.Options) < 2 || res.Options[0].Action != decisionActionQueueMerge || !res.Options[0].Enabled || res.Options[1].Action != decisionActionMergeNow || !res.Options[1].Enabled {
@@ -938,6 +1000,22 @@ func TestDelegatedDecisionLiftsStaleNeedsHuman(t *testing.T) {
 	}
 	if len(mock.removed) != 0 {
 		t.Fatalf("recommend-only lifted labels: %v", mock.removed)
+	}
+}
+
+// hivecommons/hive#19256: the lift runs after the decision's own writes,
+// when the caller's context is often already spent; it still takes the
+// park labels off instead of failing with `context deadline exceeded`.
+func TestDelegatedParkLiftSurvivesSpentContext(t *testing.T) {
+	mock := &repoItemDecisionMock{prForeign: true, prLabels: []string{"needs-human", stagelabels.NeedsDecision.Label()}}
+	srv := newDelegatedServer(t, mock)
+	in := delegatedecision.Input{Repo: "testorg/testrepo", Number: 8, Kind: delegatedecision.KindPR, Labels: mock.prLabels}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	<-ctx.Done()
+	lifted := srv.liftDelegatedParkLabels(ctx, in, delegatedecision.Decision{Verdict: delegatedecision.VerdictApprove})
+	if len(lifted) != 2 {
+		t.Fatalf("lifted = %v, removed = %v", lifted, mock.removed)
 	}
 }
 
@@ -1163,5 +1241,40 @@ func TestDelegatedAdvisoryClosesAsCompletedOrKeepsOpen(t *testing.T) {
 	}
 	if job.Result == nil || !strings.Contains(job.Result.Outcome, "Kept open") || !strings.Contains(job.Result.Outcome, "1/2 resolved") || strings.Contains(job.Result.Next, "Stays at") {
 		t.Fatalf("result = %+v", job.Result)
+	}
+}
+
+// TestDelegatedStuckSendBackNeedsACarrier covers hivecommons/hive#21557:
+// send back is enabled only when the direction is accepted (hive or clanker
+// PR, not adoption alone); issues keep Give direction.
+func TestDelegatedStuckSendBackNeedsACarrier(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      delegatedecision.Input
+		enabled bool
+		label   string
+	}{
+		{"person PR", delegatedecision.Input{Kind: delegatedecision.KindPR}, false, "Send back for a new commit"},
+		{"hive PR", delegatedecision.Input{Kind: delegatedecision.KindPR, HiveAuthored: true}, true, "Send back for a new commit"},
+		{"adopted PR", delegatedecision.Input{Kind: delegatedecision.KindPR, AdoptedByHive: true}, false, "Send back for a new commit"},
+		{"clanker PR", delegatedecision.Input{Kind: delegatedecision.KindPR, Labels: []string{"author/clanker"}}, true, "Send back for a new commit"},
+		{"hive-labelled PR", delegatedecision.Input{Kind: delegatedecision.KindPR, Labels: []string{"author/hive"}}, true, "Send back for a new commit"},
+		{"human-labelled PR", delegatedecision.Input{Kind: delegatedecision.KindPR, Labels: []string{"author/human"}}, false, "Send back for a new commit"},
+		{"issue", delegatedecision.Input{Kind: delegatedecision.KindIssue}, true, "Give direction"},
+	}
+	for _, tc := range cases {
+		found := false
+		for _, o := range delegatedStuckOptions(tc.in, delegatedecision.Decision{}, true, "", config.AuthorLabelsConfig{}) {
+			if o.Action != decisionActionDirection {
+				continue
+			}
+			found = true
+			if o.Enabled != tc.enabled || o.Label != tc.label || (o.ReasonIfDisabled == "") != tc.enabled {
+				t.Errorf("%s: option = %+v", tc.name, o)
+			}
+		}
+		if !found {
+			t.Errorf("%s: no direction option", tc.name)
+		}
 	}
 }

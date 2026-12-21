@@ -24,10 +24,13 @@ import (
 // adoptAPI layers the git-ref / pull-request routes the adoption needs on
 // top of stageAPI and records what the hive did.
 type adoptAPI struct {
-	mu          sync.Mutex
-	refs        map[string]string // refs/heads/x → sha
-	refUpdates  []string
-	pulls       []map[string]any
+	mu         sync.Mutex
+	refs       map[string]string // refs/heads/x → sha
+	refUpdates []string
+	pulls      []map[string]any
+	// openPRs is what GET pulls (the open-PR listing the covering-PR check
+	// reads, hivecommons/hive#18900) serves; none by default.
+	openPRs     []map[string]any
 	nextPR      int
 	superseders map[int]map[string]any // number → GET payload
 	prEdits     []string
@@ -84,9 +87,24 @@ type adoptAPI struct {
 	reruns              []int64
 	baseCheckReads      int
 	// issueComments are served by GET issues/n/comments (the adoption
-	// marker scan, hivecommons/hive#15052); commentReads counts the calls.
-	issueComments map[int][]map[string]any
-	commentReads  int
+	// marker scan, hivecommons/hive#15052); commentReads counts the calls,
+	// commentReadsOf the calls per issue or PR number.
+	issueComments  map[int][]map[string]any
+	commentReads   int
+	commentReadsOf map[int]int
+	// prReviews / prReviewComments are what GET pulls/n/reviews and
+	// pulls/n/comments answer (empty lists by default: the author-reply
+	// read of a due adoption); prReviewReadsOf / prReviewCommentReadsOf
+	// count the calls per PR.
+	prReviews              map[int][]map[string]any
+	prReviewComments       map[int][]map[string]any
+	prReviewReadsOf        map[int]int
+	prReviewCommentReadsOf map[int]int
+	failPRReviews          bool // GET pulls/n/reviews answers 500
+	// commentSincesOf / prReviewCommentSincesOf record the since query of
+	// each GET issues/n/comments and pulls/n/comments ("" for a full read).
+	commentSincesOf         map[int][]string
+	prReviewCommentSincesOf map[int][]string
 	// mergeStatus, when non-zero, is the status POST merges answers (the
 	// supersede replay onto the base); merges records base←head pairs;
 	// deletedRefs records DELETE git/refs targets.
@@ -112,6 +130,13 @@ func (a *adoptAPI) handle(w http.ResponseWriter, r *http.Request) bool {
 	defer a.mu.Unlock()
 	path := r.URL.Path
 	switch {
+	case r.Method == http.MethodGet && path == "/repos/acme/widget/pulls":
+		out := a.openPRs
+		if out == nil {
+			out = []map[string]any{}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+		return true
 	case r.Method == http.MethodGet && strings.Contains(path, "/collaborators/") && strings.HasSuffix(path, "/permission"):
 		a.permissionReads++
 		if a.onPermission != nil {
@@ -219,6 +244,14 @@ func (a *adoptAPI) handle(w http.ResponseWriter, r *http.Request) bool {
 		var n int
 		_, _ = sscanInt(strings.TrimPrefix(path, "/repos/acme/widget/issues/"), &n)
 		a.commentReads++
+		if a.commentReadsOf == nil {
+			a.commentReadsOf = map[int]int{}
+		}
+		a.commentReadsOf[n]++
+		if a.commentSincesOf == nil {
+			a.commentSincesOf = map[int][]string{}
+		}
+		a.commentSincesOf[n] = append(a.commentSincesOf[n], r.URL.Query().Get("since"))
 		out := a.issueComments[n]
 		if out == nil {
 			out = []map[string]any{}
@@ -234,6 +267,33 @@ func (a *adoptAPI) handle(w http.ResponseWriter, r *http.Request) bool {
 		a.superseders[n] = map[string]any{"number": n, "state": "open", "merged": false}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"number": n, "html_url": "https://github.com/acme/widget/pull/90"})
+		return true
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/repos/acme/widget/pulls/") && (strings.HasSuffix(path, "/reviews") || strings.HasSuffix(path, "/comments")):
+		var n int
+		_, _ = sscanInt(strings.TrimPrefix(path, "/repos/acme/widget/pulls/"), &n)
+		if a.prReviewReadsOf == nil {
+			a.prReviewReadsOf, a.prReviewCommentReadsOf = map[int]int{}, map[int]int{}
+		}
+		if a.failPRReviews && strings.HasSuffix(path, "/reviews") {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": "scripted failure"})
+			return true
+		}
+		out := a.prReviewComments[n]
+		if strings.HasSuffix(path, "/reviews") {
+			a.prReviewReadsOf[n]++
+			out = a.prReviews[n]
+		} else {
+			a.prReviewCommentReadsOf[n]++
+			if a.prReviewCommentSincesOf == nil {
+				a.prReviewCommentSincesOf = map[int][]string{}
+			}
+			a.prReviewCommentSincesOf[n] = append(a.prReviewCommentSincesOf[n], r.URL.Query().Get("since"))
+		}
+		if out == nil {
+			out = []map[string]any{}
+		}
+		_ = json.NewEncoder(w).Encode(out)
 		return true
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/repos/acme/widget/pulls/") && !strings.HasSuffix(path, "/commits"):
 		if a.failPRGet {
@@ -427,7 +487,7 @@ func adoptPR(number int, head string, labels ...string) *gh.PullRequest {
 	pr := nudgePR(number, head, labels...)
 	pr.Base = &gh.PullRequestBranch{Ref: gh.Ptr("v5")}
 	pr.Head.Repo = &gh.Repository{FullName: gh.Ptr("acme/widget")}
-	pr.Body = gh.Ptr("Fixes the widget.\n\nCloses #12\nfixes #13\n\n— hive: backend=pi model=gpt-6\n")
+	pr.Body = gh.Ptr("Fixes the widget.\n\nCloses #12\nfixes #13\n\n-- hive: backend=pi model=gpt-6\n")
 	return pr
 }
 
@@ -785,7 +845,7 @@ func TestAdoptionOnlineGraceThenAdopt(t *testing.T) {
 // superseding PR. Once the superseder merges the original is closed.
 func TestAdoptionOfflineGraceThenSupersederMergedClosesOriginal(t *testing.T) {
 	// A sink without Presence: the nudge-time graces apply (the author's
-	// `— hive:` trailer still makes the PR a clanker's).
+	// `-- hive:` trailer still makes the PR a clanker's).
 	fake := &fakeNudgeSink{outcome: ContributorNudgeOutcome{Mode: "comment"}}
 	h, done := newAdoptHarnessWith(t, fake, nudgeOnlySink{fake}, adoptPolicy())
 	defer done()
@@ -1912,17 +1972,18 @@ func TestAdoptionSupersedePersistsAtAdoptedHead(t *testing.T) {
 }
 
 // A fork PR the hive cannot push to (no "allow edits by maintainers") is
-// never moved into the base repository (hivecommons/hive#14306), so adopting
-// it only parked it at 085 on the next pass, minutes after its relay went
-// offline (projectbluefin/utah#919). It is not adopted: it stays at 072 with
-// its author's nudge and relay task, and goes to a person (085, one note)
-// only once the head has waited the 072 dwell. A new head re-arms the path.
+// never moved into the base repository (hivecommons/hive#14306). While its
+// author's relay is online it is not adopted: it stays at 072 with its
+// author's nudge and relay task, and goes to a person (085, one note) only
+// once the head has waited the 072 dwell (hivecommons/hive#15018). A new
+// head re-arms the path. An author away past the adoption clock is
+// TestAdoptionForkWithoutPushAuthorAwayGoesToDecision.
 func TestAdoptionForkWithoutPushStaysWithAuthorUntilDwell(t *testing.T) {
 	p := adoptPolicy()
 	p.AdoptInPlace = true
 	h, done := newAdoptHarness(t, ContributorNudgeOutcome{Mode: "comment"}, p)
 	defer done()
-	h.sink.presence = &ContributorPresence{Registered: true, Online: false}
+	h.sink.presence = &ContributorPresence{Registered: true, Online: true}
 	h.adopt.allowMaintainerEdits(7, false)
 	key := stageKey("acme", "widget", 7)
 	returned := []string{"stage/072-returned-to-contributor", "role/contributor", "author/clanker"}
@@ -1937,9 +1998,9 @@ func TestAdoptionForkWithoutPushStaysWithAuthorUntilDwell(t *testing.T) {
 
 	h.observe(forkPR(7, "aaa"), "conflicting")
 	stageIs(stagelabels.ReturnedToContributor, "nudged")
-	h.clock.advance(30 * time.Minute)
+	h.clock.advance(150 * time.Minute)
 	h.observe(forkPR(7, "aaa", returned...), "conflicting")
-	if rec := stageIs(stagelabels.ReturnedToContributor, "relay offline past after_offline"); !rec.ForkRehomeRefused("aaa") || rec.AdoptedHead != "" {
+	if rec := stageIs(stagelabels.ReturnedToContributor, "relay online past the online grace"); !rec.ForkRehomeRefused("aaa") || rec.AdoptedHead != "" {
 		t.Fatalf("decline not recorded, or recorded as an adoption: %+v", rec)
 	}
 	if len(adoptionComments(h.api)) != 0 || len(stalledComments(h.api)) != 0 || len(h.adopt.pulls) != 0 || len(h.adopt.refs) != 0 {
@@ -1947,7 +2008,7 @@ func TestAdoptionForkWithoutPushStaysWithAuthorUntilDwell(t *testing.T) {
 	}
 
 	// Short of the dwell (24h since the nudge): still the author's.
-	h.clock.advance(23 * time.Hour)
+	h.clock.advance(21 * time.Hour)
 	h.observe(forkPR(7, "aaa", returned...), "conflicting")
 	stageIs(stagelabels.ReturnedToContributor, "before the dwell")
 	if len(stalledComments(h.api)) != 0 {
@@ -1964,7 +2025,7 @@ func TestAdoptionForkWithoutPushStaysWithAuthorUntilDwell(t *testing.T) {
 	if len(notes) != 1 {
 		t.Fatalf("escalation note: %v", h.api.comments)
 	}
-	for _, s := range []string{"reason=" + want, "waited on its author at `stage/072-returned-to-contributor` for 24h", "lane reason `conflicting`", "comes from a fork (`mallory/widget`)", "**Ask (maintainer):**"} {
+	for _, s := range []string{"reason=" + want, "waited on its author at `stage/072-returned-to-contributor` for 24h", "lane reason `conflicting`", "comes from a fork (`mallory/widget`)", "**Ask (maintainer):**", "**Question (maintainer):**", "`/hive decision reroute`"} {
 		if !strings.Contains(notes[0], s) {
 			t.Fatalf("note missing %q:\n%s", s, notes[0])
 		}
@@ -1984,6 +2045,92 @@ func TestAdoptionForkWithoutPushStaysWithAuthorUntilDwell(t *testing.T) {
 	// The author pushes: the new head is theirs again, not a person's.
 	h.clock.advance(time.Minute)
 	h.observe(forkPR(7, "bbb", "stage/085-needs-decision", "role/contributor", "author/clanker"), "conflicting")
+	stageIs(stagelabels.ReturnedToContributor, "new head")
+}
+
+// hivecommons/hive#23077 (projectbluefin/media-writer#407): a fork PR at
+// 072 whose author's relay is offline past the adoption clock, and which
+// the hive cannot adopt for the fork, goes to 085 on the next pass with
+// reason adoption-stalled:fork-rehome-refused and one note asking the
+// maintainer to reroute it or leave it with its author, instead of reading
+// as the author's turn on GitHub until the 072 dwell ends. The relay coming
+// back online does not move it back (no 072/085 flip on one head,
+// hivecommons/hive#21584); a new head from the author does.
+func TestAdoptionForkWithoutPushAuthorAwayGoesToDecision(t *testing.T) {
+	p := adoptPolicy()
+	p.AdoptInPlace = true
+	h, done := newAdoptHarness(t, ContributorNudgeOutcome{Mode: "comment"}, p)
+	defer done()
+	h.sink.presence = &ContributorPresence{Registered: true, Online: false}
+	h.adopt.allowMaintainerEdits(7, false)
+	key := stageKey("acme", "widget", 7)
+	returned := []string{"stage/072-returned-to-contributor", "role/contributor", "author/clanker"}
+	parked := []string{"stage/085-needs-decision", "role/contributor", "author/clanker"}
+	stageIs := func(want stagelabels.Stage, when string) stagelabels.Record {
+		t.Helper()
+		rec, _ := h.e.stageStoreOrShared().Get(key)
+		if rec.Stage != want {
+			t.Fatalf("%s: stage %s, want %s (reason %q)", when, rec.Stage, want, rec.Reason)
+		}
+		return rec
+	}
+
+	h.observe(forkPR(7, "aaa"), "conflicting")
+	stageIs(stagelabels.ReturnedToContributor, "nudged")
+	h.clock.advance(30 * time.Minute)
+	h.observe(forkPR(7, "aaa", returned...), "conflicting")
+	if rec := stageIs(stagelabels.ReturnedToContributor, "adoption due"); !rec.ForkRehomeRefused("aaa") || rec.AdoptedHead != "" {
+		t.Fatalf("decline not recorded, or recorded as an adoption: %+v", rec)
+	}
+
+	h.api.reset()
+	h.clock.advance(5 * time.Minute)
+	h.observe(forkPR(7, "aaa", returned...), "conflicting")
+	want := stagelabels.LaneReasonAdoptionStalledPrefix + adoptStallForkRehomeRefused
+	if rec := stageIs(stagelabels.NeedsDecision, "author away, adoption refused for the fork"); rec.Reason != want {
+		t.Fatalf("reason %q, want %q", rec.Reason, want)
+	}
+	if !hasStageLabel(h.addedLabels(), stagelabels.NeedsDecision.Label()) {
+		t.Fatalf("085 not applied on GitHub: added=%v removed=%v", h.api.added, h.api.removed)
+	}
+	notes := stalledComments(h.api)
+	if len(notes) != 1 {
+		t.Fatalf("want exactly one question note: %v", h.api.comments)
+	}
+	for _, s := range []string{
+		"reason=" + want,
+		"offline past the adoption grace",
+		"**Question (maintainer):** reroute this PR's follow-up work to another contributor, or leave it with @mallory?",
+		"`/hive decision reroute`",
+		"`/hive decision reroute @login`",
+		"move the PR back to `stage/072-returned-to-contributor` by hand",
+		"`hold`",
+		"comes from a fork (`mallory/widget`)",
+	} {
+		if !strings.Contains(notes[0], s) {
+			t.Fatalf("note missing %q:\n%s", s, notes[0])
+		}
+	}
+	if len(adoptionComments(h.api)) != 0 || len(h.adopt.pulls) != 0 || len(h.adopt.refs) != 0 {
+		t.Fatalf("fork PR adopted or re-homed: comments=%v pulls=%v refs=%v", h.api.comments, h.adopt.pulls, h.adopt.refs)
+	}
+
+	// The relay comes back online on the same head: the PR stays at 085
+	// with no second note.
+	h.sink.presence = &ContributorPresence{Registered: true, Online: true}
+	for i := 0; i < 2; i++ {
+		h.api.reset()
+		h.clock.advance(time.Hour)
+		h.observe(forkPR(7, "aaa", parked...), "conflicting")
+		stageIs(stagelabels.NeedsDecision, "relay back online, same head")
+		if len(stalledComments(h.api)) != 0 || len(h.api.added) != 0 || len(h.api.removed) != 0 {
+			t.Fatalf("same head churned: added=%v removed=%v comments=%v", h.api.added, h.api.removed, h.api.comments)
+		}
+	}
+
+	// The author pushes: the new head is theirs again (072).
+	h.clock.advance(time.Minute)
+	h.observe(forkPR(7, "bbb", parked...), "conflicting")
 	stageIs(stagelabels.ReturnedToContributor, "new head")
 }
 
@@ -2875,6 +3022,22 @@ func TestAdoptionClosesCarriesRefs(t *testing.T) {
 	got := adoptionCloses("Refs #14389 — addresses root cause 2\nRefs #5\nCloses #12\nRefs #15395 - partial\nRefs #5 — again\n")
 	if len(got) != 4 || got[0] != "Refs #5" || got[1] != "Closes #12" || got[2] != "Refs #14389" || got[3] != "Refs #15395" {
 		t.Fatalf("adoptionCloses: %v", got)
+	}
+}
+
+func TestAdoptionClosesCarriesRefsWithTrailingText(t *testing.T) {
+	body := "Refs #24407 (partial: items 1-3)\r\n" +
+		"Refs #21: follow-up\n" +
+		"Refs acme/other#32, partial coverage\n" +
+		"Refs #21 with more context\n" +
+		"Refs #34 with a note\n" +
+		"Closes #12\n" +
+		"See Refs #99 for background\n" +
+		"Refs #98abc\n" +
+		"Refs\n#97 with context\n"
+	want := []string{"Closes #12", "Refs #24407", "Refs #21", "Refs acme/other#32", "Refs #34"}
+	if got := adoptionCloses(body); !slices.Equal(got, want) {
+		t.Fatalf("adoptionCloses() = %q, want %q", got, want)
 	}
 }
 

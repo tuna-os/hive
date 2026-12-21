@@ -51,10 +51,12 @@ FAKE_HOME="$WORK/home"
 STUB_BIN="$WORK/bin"
 CAPTURE="$WORK/runtime-argv"
 FAKE_RUNTIME_DIR="$WORK/runtime-dir"
-mkdir -p "$FAKE_HOME/.config/hive" "$STUB_BIN" "$FAKE_RUNTIME_DIR"
+FAKE_TMP="$WORK/tmp"
+mkdir -p "$FAKE_HOME/.config/hive" "$STUB_BIN" "$FAKE_RUNTIME_DIR" "$FAKE_TMP"
 
 printf '%s\n' \
   'HIVE_HUB=wss://hive.example.test/contribute' \
+  'HIVE_HUB_DISABLED=true' \
   'HIVE_REGISTRATION_TOKEN=placeholder-registration-token' \
   'AGENT_BACKEND=codex' \
   > "$FAKE_HOME/.config/hive/contributor.env"
@@ -207,7 +209,13 @@ ENV_UNSET=(
   -u HIVE_CONTRIBUTOR_IMAGE -u AGENT_MODEL -u AGENT_REASONING_EFFORT
   -u HIVE_CODEX_AUTO_USE_BANKED_RESET -u HIVE_SESSION -u HIVE_KRUN_KVM_DEVICE
   -u HIVE_AGENT_ROLE -u HIVE_CONTRIBUTOR_QUOTA_GUARD
+  -u HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED -u HIVE_CONTRIBUTOR_BUDGET_KIND -u HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD
   -u HIVE_CONTRIBUTOR_QUOTA_POOL_DIR -u HIVE_CONTRIBUTOR_QUOTA_POOL_ACCOUNT
+  -u HIVE_OMP_HOST_NETWORK -u HIVE_CONTRIBUTOR_CONFIG_DIR -u HIVE_CONTRIBUTOR_INSTANCE
+  -u HIVE_CONTRIBUTOR_QUOTA_MIN_REMAINING_PCT -u HIVE_CONTRIBUTOR_QUOTA_SHORT_MIN_REMAINING_PCT
+  -u HIVE_CONTRIBUTOR_QUOTA_WEEKLY_MIN_REMAINING_PCT -u HIVE_CONTRIBUTOR_QUOTA_SIMPLE_MIN_REMAINING_PCT
+  -u HIVE_CONTRIBUTOR_QUOTA_MEDIUM_MIN_REMAINING_PCT -u HIVE_CONTRIBUTOR_QUOTA_COMPLEX_MIN_REMAINING_PCT
+  -u HIVE_CONTRIBUTOR_QUOTA_UNKNOWN_MIN_REMAINING_PCT
 )
 for name in ANTHROPIC_API_KEY OPENROUTER_API_KEY OPENAI_API_KEY OPENAI_HOST \
   OPENAI_BASE_PATH GOOGLE_API_KEY GOOSE_API_KEY GOOSE_PROVIDER GOOSE_MODEL \
@@ -223,16 +231,22 @@ done
 run_recipe() {
   local runtime="$1" args="$2"
   shift 2
+  run_launch_recipe "$runtime" contribute-hive "$args" "$@"
+}
+
+run_launch_recipe() {
+  local runtime="$1" recipe="$2" args="$3"
+  shift 3
   rm -f "$CAPTURE" "$CAPTURE.smoke" "$CAPTURE.engine" "$CAPTURE.follow"
   (
     cd "$ROOT" || exit 1
     # shellcheck disable=SC2086 # recipe args split on purpose
     env "${ENV_UNSET[@]}" \
-      HOME="$FAKE_HOME" PATH="$STUB_BIN:$PATH" \
+      HOME="$FAKE_HOME" PATH="$STUB_BIN:$PATH" TMPDIR="$FAKE_TMP" \
       XDG_RUNTIME_DIR="$FAKE_RUNTIME_DIR" \
       RUNTIME_CAPTURE="$CAPTURE" HIVE_CONTAINER_RUNTIME="$runtime" \
       HIVE_SKIP_VERSION_CHECK=true HIVE_SKIP_PULL=true \
-      "$@" just contribute-hive $args 2>&1
+      "$@" just "$recipe" $args 2>&1
   )
 }
 
@@ -264,8 +278,11 @@ run_krun_mode() {
 # The captured argv with the per-run parts (work dir, container suffix)
 # replaced by stable placeholders.
 normalized_capture() {
+  # The env-file staging dir is a per-run mktemp under TMPDIR with a random
+  # suffix; fold both so the golden stays byte-stable across runs and hosts.
   sed -e "s#${WORK}#<WORK>#g" \
-    -e 's/hive-contributor-\([a-z]*\)-[0-9a-f]\{8\}/hive-contributor-\1-<id>/g' "${1:-$CAPTURE}"
+    -e 's/hive-contributor-\([a-z]*\)-[0-9a-f]\{8\}/hive-contributor-\1-<id>/g' \
+    -e 's/\(hive-env-stage\)\.[A-Za-z0-9]\{6\}/\1.<tmp>/g' "${1:-$CAPTURE}"
 }
 
 # Drops exactly what krun mode adds: --runtime krun, krun.* annotations, and
@@ -477,9 +494,13 @@ started_nothing "krun mode on macOS"
 
 # Defence in depth for an image launched by hand with an unknown backend: the
 # entrypoint must not suggest `just contribute-hive krun local`, since there
-# is no host CLI for it to fall back to (#13249). The stub PATH has no
-# `krun` binary, so detect_cli reports NOT_INSTALLED.
-OUT="$(cd "$ROOT" && env "${ENV_UNSET[@]}" HOME="$FAKE_HOME" PATH="$STUB_BIN:/usr/bin:/bin" \
+# is no host CLI for it to fall back to (#13249). Simulate a runner without
+# usable Node to ensure admission cannot mask the unsupported-backend error.
+NO_ADMISSION_BIN="$WORK/no-admission-bin"
+mkdir -p "$NO_ADMISSION_BIN"
+printf '%s\n' '#!/bin/sh' 'exit 127' > "$NO_ADMISSION_BIN/node"
+chmod +x "$NO_ADMISSION_BIN/node"
+OUT="$(cd "$ROOT" && env "${ENV_UNSET[@]}" HOME="$FAKE_HOME" PATH="$NO_ADMISSION_BIN:$STUB_BIN:/usr/bin:/bin" \
   AGENT_BACKEND=krun HIVE_HUB=wss://hive.example.test/contribute \
   HIVE_REGISTRATION_TOKEN=placeholder-registration-token \
   timeout 60 bash bin/contributor-agent.sh 2>&1)"; RC=$?
@@ -642,6 +663,21 @@ contains "omp in krun mode gets a TTY" "$(cat "$CAPTURE")" "--tty"
 contains "omp in krun mode prints the attach command" "$OUT" "podman attach hive-contributor-omp-"
 lacks "omp in krun mode prints no exec command" "$OUT" "exec -it"
 
+# omp takes pi's host-networking exception only when the operator opted in
+# (HIVE_OMP_HOST_NETWORK=1) and its primary model is served on this host, so
+# only that omp is refused in krun; without the opt-in, or hosted, it runs.
+OUT="$(run_krun "" omp CONTRIBUTOR_MODE= AGENT_MODEL=ollama/qwen3:8b HIVE_OMP_HOST_NETWORK=1)"; RC=$?
+check "krun with opted-in omp on a local model exits non-zero" "1" "$RC"
+contains "local-model omp refusal names the backend" "$OUT" "does not support backend 'omp' with HIVE_OMP_HOST_NETWORK=1 and a model served on this host"
+contains "local-model omp refusal explains host networking" "$OUT" "omp needs host networking to reach it"
+started_nothing "krun with opted-in omp on a local model"
+OUT="$(run_krun "" omp CONTRIBUTOR_MODE= AGENT_MODEL=ollama/qwen3:8b)"; RC=$?
+check "krun with omp on a local model but no opt-in still launches" "0" "$RC"
+lacks "krun without the opt-in is not refused for networking" "$OUT" "omp needs host networking"
+OUT="$(run_krun "" omp CONTRIBUTOR_MODE= AGENT_MODEL=openai-codex/gpt-5.6-luna HIVE_OMP_HOST_NETWORK=1)"; RC=$?
+check "krun with omp on a hosted model still launches with the opt-in set" "0" "$RC"
+lacks "krun with omp on a hosted model is not refused for networking" "$OUT" "omp needs host networking"
+
 # Interactive krun keeps every refusal: no docker, no local, no pi.
 OUT="$(run_krun docker codex CONTRIBUTOR_MODE=interactive)"; RC=$?
 check "interactive krun with docker exits non-zero" "1" "$RC"
@@ -695,6 +731,61 @@ check "a role set only in contributor.env is forwarded" "HIVE_AGENT_ROLE=scanner
 cp "$WORK/contributor.env.orig" "$FAKE_HOME/.config/hive/contributor.env"
 
 echo ""
+echo "-- omp gets host networking only when opted in and the model is on this host --"
+# Bridge networking makes "localhost" the container itself, so an omp whose
+# primary model is on a host-local server (ollama) fell back to a hosted
+# model. pi's --network host exception is opt-in for omp: it needs
+# HIVE_OMP_HOST_NETWORK=1 AND a local primary, on both runtimes.
+for runtime in docker podman; do
+  OUT="$(run_recipe "$runtime" omp AGENT_MODEL=ollama/qwen3:8b)"; RC=$?
+  check "$runtime: omp on a local model without the opt-in launches" "0" "$RC"
+  check "$runtime: omp on a local model without the opt-in keeps bridge networking" "" "$(arg_after --network)"
+  contains "$runtime: the launch says it stays bridged" "$OUT" "omp: selected model ollama/qwen3:8b is served on this host"
+  contains "$runtime: the launch says how to opt in" "$OUT" "set HIVE_OMP_HOST_NETWORK=1 in contributor.env"
+  lacks "$runtime: no host networking claimed without the opt-in" "$OUT" "uses host networking"
+  OUT="$(run_recipe "$runtime" omp AGENT_MODEL=ollama/qwen3:8b HIVE_OMP_HOST_NETWORK=1)"; RC=$?
+  check "$runtime: opted-in omp on a local model launches" "0" "$RC"
+  check "$runtime: opted-in omp on a local model gets host networking" "host" "$(arg_after --network)"
+  contains "$runtime: the launch says why" "$OUT" "the container uses host networking (as pi does)"
+  OUT="$(run_recipe "$runtime" omp AGENT_MODEL=openai-codex/gpt-5.6-luna HIVE_OMP_HOST_NETWORK=1)"; RC=$?
+  check "$runtime: omp on a hosted model launches with the opt-in set" "0" "$RC"
+  check "$runtime: omp on a hosted model keeps bridge networking even opted in" "" "$(arg_after --network)"
+  lacks "$runtime: no host-networking notice for a hosted model" "$OUT" "uses host networking"
+  lacks "$runtime: no opt-in hint for a hosted model" "$OUT" "HIVE_OMP_HOST_NETWORK"
+done
+# The reported case: no AGENT_MODEL, config.yml's default on ollama and a
+# hosted advisor, opted in through contributor.env (sourced like
+# AGENT_MODEL). Only the primary decides, so a hosted default with a local
+# advisor keeps bridge networking.
+mkdir -p "$FAKE_HOME/.omp/agent"
+printf '%s\n' 'modelRoles:' '  default: ollama/qwen3.6-35b-a3b-text:64k' '  advisor: openai-codex/gpt-5.6-luna' \
+  > "$FAKE_HOME/.omp/agent/config.yml"
+cp "$FAKE_HOME/.config/hive/contributor.env" "$WORK/contributor.env.orig"
+printf '%s\n' 'HIVE_OMP_HOST_NETWORK=1' >> "$FAKE_HOME/.config/hive/contributor.env"
+OUT="$(run_recipe docker omp)"; RC=$?
+check "omp with a local config.yml default, opted in via contributor.env, launches" "0" "$RC"
+check "omp with a local config.yml default, opted in via contributor.env, gets host networking" "host" "$(arg_after --network)"
+printf '%s\n' 'modelRoles:' '  default: openai-codex/gpt-5.6-luna' '  advisor: ollama/qwen3:8b' \
+  > "$FAKE_HOME/.omp/agent/config.yml"
+OUT="$(run_recipe docker omp)"; RC=$?
+check "omp with a hosted default and a local advisor launches" "0" "$RC"
+check "omp with a hosted default and a local advisor keeps bridge networking" "" "$(arg_after --network)"
+contains "the bridged launch names the model that decided" "$OUT" "omp: openai-codex/gpt-5.6-luna (the primary model) is not served on this host, so host networking was not granted and the container keeps bridge networking."
+# prewalk: omp plans on the hosted primary and hands the edits to the smol
+# role (prewalk.into's default), which is on ollama, so that model decides.
+printf '%s\n' 'modelRoles:' '  default: openai-codex/gpt-6-luna:max' '  smol: ollama/qwen3.6-35b-a3b-text:64k' \
+  '  advisor: openai-codex/gpt-6-luna:max' 'prewalk:' '  enabled: true' > "$FAKE_HOME/.omp/agent/config.yml"
+OUT="$(run_recipe docker omp)"; RC=$?
+check "omp with a hosted default and prewalk into a local smol role launches" "0" "$RC"
+check "omp with prewalk into a local smol role gets host networking" "host" "$(arg_after --network)"
+contains "the launch names the prewalk target that decided" "$OUT" "omp: selected model ollama/qwen3.6-35b-a3b-text:64k is served on this host (prewalk hands edits to it (prewalk.into @smol)"
+OUT="$(run_krun "" omp CONTRIBUTOR_MODE=)"; RC=$?
+check "krun refuses opted-in omp whose prewalk target is local" "1" "$RC"
+contains "the krun refusal names the prewalk target" "$OUT" "ollama/qwen3.6-35b-a3b-text:64k is served on this host (prewalk hands edits to it"
+cp "$WORK/contributor.env.orig" "$FAKE_HOME/.config/hive/contributor.env"
+rm -rf "$FAKE_HOME/.omp"
+
+echo ""
 echo "-- the quota-guard switches reach the contributor container --"
 # The relay's quota-guard banner tells the operator to set
 # HIVE_CONTRIBUTOR_QUOTA_GUARD=off at launch, or to run `just contribute-quota
@@ -721,10 +812,58 @@ if vol_args | grep -q 'hive-quota-pool'; then
 else
   pass "no pool dir means no quota-pool mount"
 fi
+for runtime in docker podman; do
+  OUT="$(run_contributor "$runtime" HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED=admit \
+    HIVE_CONTRIBUTOR_BUDGET_KIND=pay_per_use HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD=20)"; RC=$?
+  check "$runtime: launch with unprovisioned/budget switches succeeds" "0" "$RC"
+  check "$runtime: HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED is forwarded with -e" "HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED=admit" \
+    "$(env_args | grep '^HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED=')"
+  check "$runtime: HIVE_CONTRIBUTOR_BUDGET_KIND is forwarded with -e" "HIVE_CONTRIBUTOR_BUDGET_KIND=pay_per_use" \
+    "$(env_args | grep '^HIVE_CONTRIBUTOR_BUDGET_KIND=')"
+  check "$runtime: HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD is forwarded with -e" "HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD=20" \
+    "$(env_args | grep '^HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD=')"
+  OUT="$(run_contributor "$runtime")"; RC=$?
+  check "$runtime: launch with no unprovisioned/budget switches succeeds" "0" "$RC"
+  if env_args | grep -q '^HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED=\|^HIVE_CONTRIBUTOR_BUDGET_'; then
+    fail "$runtime: unset unprovisioned/budget switches add no -e argument"
+  else
+    pass "$runtime: unset unprovisioned/budget switches add no -e argument"
+  fi
+done
 OUT="$(run_krun "" codex HIVE_CONTRIBUTOR_QUOTA_GUARD=pause)"; RC=$?
 check "krun launch with a guard mode succeeds" "0" "$RC"
 check "krun forwards the guard mode too" "HIVE_CONTRIBUTOR_QUOTA_GUARD=pause" \
   "$(env_args | grep "^HIVE_CONTRIBUTOR_QUOTA_GUARD=")"
+
+# Stub projection so this exercises the actual named launcher and runtime
+# argv without depending on a built hivectl or a container daemon.
+INSTANCE_DIR="$FAKE_HOME/.config/hive/instances/acme-codex"
+mkdir -p "$INSTANCE_DIR"
+cp "$FAKE_HOME/.config/hive/contributor.env" "$INSTANCE_DIR/contributor.env"
+printf '%s\n' 'HIVE_CONTRIBUTOR_QUOTA_MIN_REMAINING_PCT=10' \
+  'HIVE_CONTRIBUTOR_QUOTA_SHORT_MIN_REMAINING_PCT=0' >> "$INSTANCE_DIR/contributor.env"
+cat > "$STUB_BIN/hivectl" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == "hives instance acme-codex" ]] || exit 1
+printf '%s\n' "$HOME/.config/hive/instances/acme-codex"
+EOF
+chmod +x "$STUB_BIN/hivectl"
+for runtime in docker podman; do
+  OUT="$(run_launch_recipe "$runtime" contribute-hive-instance acme-codex \
+    HIVECTL="$STUB_BIN/hivectl" HIVE_CONTRIBUTOR_QUOTA_MIN_REMAINING_PCT=50 \
+    HIVE_CONTRIBUTOR_QUOTA_WEEKLY_MIN_REMAINING_PCT=30 \
+    HIVE_CONTRIBUTOR_QUOTA_COMPLEX_MIN_REMAINING_PCT=40)"; RC=$?
+  check "$runtime named launch with quota reserves succeeds" "0" "$RC"
+  check "$runtime projected base reserve wins over the shell" "HIVE_CONTRIBUTOR_QUOTA_MIN_REMAINING_PCT=10" \
+    "$(env_args | grep '^HIVE_CONTRIBUTOR_QUOTA_MIN_REMAINING_PCT=')"
+  check "$runtime forwards an explicit zero short reserve" "HIVE_CONTRIBUTOR_QUOTA_SHORT_MIN_REMAINING_PCT=0" \
+    "$(env_args | grep '^HIVE_CONTRIBUTOR_QUOTA_SHORT_MIN_REMAINING_PCT=')"
+  check "$runtime forwards the shell's weekly reserve when no value is projected" \
+    "HIVE_CONTRIBUTOR_QUOTA_WEEKLY_MIN_REMAINING_PCT=30" \
+    "$(env_args | grep '^HIVE_CONTRIBUTOR_QUOTA_WEEKLY_MIN_REMAINING_PCT=')"
+  check "$runtime forwards launch-time complexity reserves" "HIVE_CONTRIBUTOR_QUOTA_COMPLEX_MIN_REMAINING_PCT=40" \
+    "$(env_args | grep '^HIVE_CONTRIBUTOR_QUOTA_COMPLEX_MIN_REMAINING_PCT=')"
+done
 
 # The pool directory is shared state, not a setting: the host's
 # `just contribute-quota` writes overrides into it and the relay reads them,
@@ -846,5 +985,26 @@ for runtime in docker podman; do
   check "$runtime stages CODEX_HOME instead of ~/.codex" \
     "custom-auth-fixture" "$(cat "$CAPTURE.auth" 2>/dev/null)"
 done
+
+echo ""
+echo "-- a stored GitHub sign-in replaces ~/.config/gh (#24539) --"
+mkdir -p "$FAKE_HOME/.config/hive/gh"
+printf '%s\n' 'github.com:' '    oauth_token: placeholder-signin-token' '    user: octocat' \
+  > "$FAKE_HOME/.config/hive/gh/hosts.yml"
+chmod 600 "$FAKE_HOME/.config/hive/gh/hosts.yml"
+for runtime in docker podman; do
+  OUT="$(run_contributor "$runtime")"; RC=$?
+  check "$runtime launch with a stored sign-in succeeds" "0" "$RC"
+  GOT="$(normalized_capture)"
+  lacks "$runtime does not mount the host's ~/.config/gh" "$GOT" "<WORK>/home/.config/gh:"
+  for target in /home/dev/.config/gh /home/dev/.config/hive/gh; do
+    if printf '%s\n' "$GOT" | grep -Eq "^<WORK>/tmp/hive-gh-stage\.[A-Za-z0-9]{6}:${target}:ro(,Z)?\$"; then
+      pass "$runtime mounts the staged sign-in read-only at $target"
+    else
+      fail "$runtime mounts the staged sign-in read-only at $target" "$(grep -n 'gh' <<<"$GOT")"
+    fi
+  done
+done
+rm -rf "$FAKE_HOME/.config/hive/gh"
 
 hive_test_report

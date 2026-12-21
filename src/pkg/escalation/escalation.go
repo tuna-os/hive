@@ -133,6 +133,16 @@ type Entry struct {
 	// Escalated is set once the escalation actions (comment + label) have
 	// fired, so they never repeat for the same PR.
 	Escalated bool `json:"escalated"`
+	// RaisedHere records that the hive itself raised this escalation: it is
+	// set only by MarkEscalated, which runs after the escalation comment was
+	// posted, and cleared wherever the entry un-parks or resets. Escalated
+	// alone cannot say this, because a needs-human label a person applied is
+	// adopted into the ledger as Escalated too, and LabelApplied is set by
+	// observing the label as well as by adding it. The required-green lift
+	// (Observation.RequiredGreen) only ever removes a needs-human the hive
+	// raised. An entry written before the field existed reads false, so it
+	// keeps the label until the head goes fully green or a person lifts it.
+	RaisedHere bool `json:"raised_here,omitempty"`
 	// LabelApplied records that the needs-human label was confirmed on the
 	// forge (either we added it successfully or we observed it present). It
 	// is what lets a LATER absence of the label be read as "a human removed
@@ -213,6 +223,26 @@ type Entry struct {
 	// "no-failed-runs"); "" when the failed jobs were re-run. It is only
 	// read together with TransientRerunSHA.
 	TransientRerunSkipped string `json:"transient_rerun_skipped,omitempty"`
+
+	// AwaitingDecision mirrors Observation.AwaitingDecision from the latest
+	// ObserveRed pass. DecisionBlockedSHA is the head an agent reported, in a
+	// note on the PR, it cannot fix without a person's decision. While both
+	// hold for the current red head no fix is re-dispatched
+	// (hivecommons/hive#22265); a person's reply lifts the park and clears
+	// DecisionBlockedSHA, and a new head no longer matches it.
+	AwaitingDecision   bool   `json:"awaiting_decision,omitempty"`
+	DecisionBlockedSHA string `json:"decision_blocked_sha,omitempty"`
+	// AgentNote is the latest note a hive agent posted on the PR while its
+	// red head was CurRedSHA, quoted in the escalation comment so the person
+	// sees what the fixer said, not only the check annotations.
+	AgentNote *AgentNote `json:"agent_note,omitempty"`
+	// DiagnosedFix is a hive agent's FIX_DIFF diagnosis naming concrete
+	// line-level fixes, posted after the hive escalated this PR at the fix
+	// loop cap. DiagnosedFixSent records that the one extra fix dispatch it
+	// earns was delivered, so a later diagnosis earns nothing more until
+	// the PR leaves this escalation (hivecommons/hive#23854).
+	DiagnosedFix     *AgentNote `json:"diagnosed_fix,omitempty"`
+	DiagnosedFixSent bool       `json:"diagnosed_fix_sent,omitempty"`
 }
 
 // Store is the on-PVC attempt ledger. All methods are safe for concurrent use.
@@ -323,6 +353,32 @@ type Observation struct {
 	// infrastructure, not this change. The fix loop re-runs the failed jobs
 	// once instead of kicking a fixer (transient_rerun.go).
 	TransientTriaged bool
+	// RequiredGreen reports a settled head that is red only on checks
+	// outside the base branch's required set while every required check
+	// passed: the required set is known and non-empty, each required check
+	// completed on the head with conclusion success, neutral or skipped, and
+	// no check is still running. The caller also requires that the forge
+	// reports the PR mergeable with only unrequired checks failing, that no
+	// reviewer verdict keeps needs-human on purpose, and, before a label is
+	// removed, that the hive itself added the label last.
+	// Such a head is Pending, not Red (nothing for a fixer to repair, and
+	// nothing that proves the loop converged), so the plain green lift never
+	// fires for it. Sweep reads RequiredGreen to lift a needs-human the hive
+	// raised itself (Entry.RaisedHere) from it.
+	RequiredGreen bool
+	// NoPushCapableFixer marks a red PR that no agent of this hive can push a
+	// repair to: its owner's mode cannot push contents and no push-capable
+	// fixer is configured (hivecommons/hive#20677). Sweep escalates it as soon
+	// as CI has settled on the head, instead of spending the re-dispatch
+	// budget on agents whose pushes are refused.
+	NoPushCapableFixer bool
+	// AwaitingDecision marks a PR parked for a person's decision
+	// (stage/085-needs-decision). On its own it does not stop repair: a
+	// parked red PR is still its fixer's to fix. Together with the fixer's
+	// own report that the current head is blocked on that decision
+	// (Entry.DecisionBlockedSHA) it stops the re-dispatches
+	// (hivecommons/hive#22265).
+	AwaitingDecision bool
 }
 
 // MarkSharedFailures classifies each red observation's failing checks as
@@ -451,6 +507,10 @@ type Result struct {
 	// UnparkReason is the human-readable sentence explaining an Unparked
 	// result. Empty unless Unparked is set.
 	UnparkReason string
+	// NoPusher is set when no agent of this hive can push a repair to the PR
+	// (Observation.NoPushCapableFixer) on a settled red head. A NewlyEscala
+	// result with NoPusher is escalated for that reason, not for spent budget.
+	NoPusher bool
 	// BaseRedHold is set on the first pass that sees a head red only on
 	// checks that are also red on the base branch (Observation.BaseRedChecks
 	// covering every failing check). The caller posts BaseRedHoldCommentBody
@@ -540,11 +600,37 @@ func (s *Store) Sweep(obs []Observation, threshold int) map[string]Result {
 			// branch returned here unconditionally, BEFORE the green branch
 			// below, so a PR that had recovered stayed escalated in the ledger
 			// and on the forge until a human noticed (hivecommons/hive#9473).
-			if !o.Red && !o.Pending {
+			//
+			// Only an escalation this ledger raised (RaisedHere) is lifted,
+			// and never one on a PR parked for a person's decision
+			// (AwaitingDecision). A needs-human an agent or a person placed
+			// is not a CI escalation, so a green head does not answer it:
+			// it stays until a person removes it (hivecommons/hive#23096,
+			// where a governance "owner must approve" ask was lifted ten
+			// minutes after it was asked and the PR merged unanswered). An
+			// entry written before RaisedHere existed reads false and keeps
+			// its label for a person to lift.
+			if !o.Red && !o.Pending && e.RaisedHere && !o.AwaitingDecision {
 				s.unparkLocked(e)
 				results[key] = Result{
 					Unparked:     true,
 					UnparkReason: "CI is green on the current head — returning this PR to the automated lane.",
+				}
+				continue
+			}
+			// Auto-un-park #1b: every required check passed on the head and
+			// only checks outside the required set are red. Such a head is
+			// Pending (since hivecommons/hive#15803 an advisory-only red
+			// draws no fix kick and counts no attempt), so #1 never fires for
+			// it and the label stayed until a person took it off, although
+			// GitHub would merge the PR as it stands. Only an escalation the
+			// hive raised itself is lifted here: a person's needs-human, or
+			// one this ledger merely observed, waits for a fully green head.
+			if e.RaisedHere && o.RequiredGreen && !o.AwaitingDecision {
+				s.unparkLocked(e)
+				results[key] = Result{
+					Unparked:     true,
+					UnparkReason: RequiredGreenUnparkReason,
 				}
 				continue
 			}
@@ -606,6 +692,20 @@ func (s *Store) Sweep(obs []Observation, threshold int) map[string]Result {
 		if e != nil && e.AutoUnparked {
 			e.AutoUnparked = false
 		}
+		// The hive raised this escalation but its needs-human never landed
+		// (the AddLabels call failed, so NeedsLabel would retry it), and the
+		// head now qualifies for the required-green lift. Adding the label
+		// only for the next pass to remove it again would page a person and
+		// then retract it, so the entry is returned to the automated lane
+		// here, quietly: no label to remove and no comment. AutoUnparked
+		// stays false, because there is no removal to retry and a later
+		// needs-human on this PR is not the hive's.
+		if e != nil && e.Escalated && e.RaisedHere && !e.LabelApplied && o.RequiredGreen {
+			s.unparkLocked(e)
+			e.AutoUnparked = false
+			results[key] = Result{}
+			continue
+		}
 		// Label absent but the ledger says we escalated AND confirmed the
 		// label: a human took the label off to return the PR to the automated
 		// lane ("Remove the needs-human label after addressing the root
@@ -614,6 +714,7 @@ func (s *Store) Sweep(obs []Observation, threshold int) map[string]Result {
 		// hands-off forever, which is what happened before.
 		if e != nil && e.Escalated && e.LabelApplied && s.now().Sub(e.LabelAppliedAt) >= LabelUnparkGrace {
 			e.Escalated = false
+			e.RaisedHere = false
 			e.LabelApplied = false
 			e.LabelAppliedAt = time.Time{}
 			e.RedSHAs = nil
@@ -622,6 +723,7 @@ func (s *Store) Sweep(obs []Observation, threshold int) map[string]Result {
 			// A person returned the PR to the lane: a fresh transient
 			// triage on the same head earns one more re-run.
 			e.TransientRerunSHA = ""
+			clearDiagnosedFix(e)
 			e.UpdatedAt = s.now()
 		}
 
@@ -682,6 +784,7 @@ func (s *Store) Sweep(obs []Observation, threshold int) map[string]Result {
 			e.ReEngagements = 0
 			e.LastReEngagedAt = time.Time{}
 			e.Escalated = false
+			e.RaisedHere = false
 			e.LabelApplied = false
 			e.RedSHAs = nil
 			e.RedTrees = nil
@@ -703,6 +806,7 @@ func (s *Store) Sweep(obs []Observation, threshold int) map[string]Result {
 		// than back to the reviewer.
 		if e.Escalated && containsLabel(o.Labels, ReviewerPassedLabel) && !containsLabel(o.Labels, NeedsHumanLabel) {
 			e.Escalated = false
+			e.RaisedHere = false
 			e.RedSHAs = nil
 			e.RedTrees = nil
 			e.ReEngagements = 0
@@ -736,7 +840,8 @@ func (s *Store) Sweep(obs []Observation, threshold int) map[string]Result {
 		// exhaustion on an unchanged red SHA is therefore escalation-worthy in
 		// its own right.
 		exhausted := e.ReEngagements >= MaxReEngagements
-		newly := !e.Escalated && (len(e.RedSHAs) >= threshold || exhausted)
+		noPusher := o.NoPushCapableFixer && !o.CIRunning
+		newly := !e.Escalated && (len(e.RedSHAs) >= threshold || exhausted || noPusher)
 		if newly {
 			// Remember which checks were shared at escalation time so a later
 			// pass can un-park the PR by itself once the shared incident
@@ -751,6 +856,7 @@ func (s *Store) Sweep(obs []Observation, threshold int) map[string]Result {
 			NeedsLabel:    e.Escalated && !e.LabelApplied,
 			ReEngagements: e.ReEngagements,
 			SharedChecks:  o.SharedChecks,
+			NoPusher:      noPusher,
 		}
 	}
 	// Prune PRs that left the open set (merged or closed) — but only once
@@ -910,6 +1016,7 @@ func (s *Store) recordRedHeadLocked(e *Entry, o Observation) {
 // removal is retried until a pass observes the label gone.
 func (s *Store) unparkLocked(e *Entry) {
 	e.Escalated = false
+	e.RaisedHere = false
 	e.LabelApplied = false
 	e.LabelAppliedAt = time.Time{}
 	e.RedSHAs = nil
@@ -920,6 +1027,7 @@ func (s *Store) unparkLocked(e *Entry) {
 	e.CurRedSHA = ""
 	e.FirstRedAt = time.Time{}
 	e.AutoUnparked = true
+	clearDiagnosedFix(e)
 	e.UpdatedAt = s.now()
 }
 
@@ -945,15 +1053,46 @@ func appendSHA(shas []string, sha string) []string {
 }
 
 // MarkEscalated records that escalation side effects fired for the PR, so they
-// are never repeated.
+// are never repeated. The caller reaches it only after the hive posted its own
+// escalation comment, so it is also the one place that sets RaisedHere.
 func (s *Store) MarkEscalated(repo string, number int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e := s.entries[Key(repo, number)]; e != nil {
 		e.Escalated = true
+		e.RaisedHere = true
+		clearDiagnosedFix(e)
 		e.UpdatedAt = s.now()
 	}
 	s.saveLocked()
+}
+
+// RequiredGreenLiftDue reports that Sweep would lift the PR's needs-human
+// on a required-green head (Observation.RequiredGreen): the hive raised the
+// escalation itself, no reporter-trust hold stands, and no earlier un-park is
+// still waiting for its label removal. The caller reads it to decide whether
+// the label's provenance is worth one forge read before the observation
+// reaches Sweep, so the read happens at most once per un-park.
+func (s *Store) RequiredGreenLiftDue(repo string, number int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[Key(repo, number)]
+	return e != nil && e.ReporterTrustReason == "" && e.Escalated && e.RaisedHere && !e.AutoUnparked
+}
+
+// DisownEscalation clears RaisedHere: the needs-human now on the PR was not
+// last added by the hive (a person removed it and put it back), so it is
+// theirs, and the required-green lift must never remove it. The entry stays
+// escalated. Clearing it also stops the caller from reading the label's
+// provenance again on later passes.
+func (s *Store) DisownEscalation(repo string, number int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.entries[Key(repo, number)]; e != nil && e.RaisedHere {
+		e.RaisedHere = false
+		e.UpdatedAt = s.now()
+		s.saveLocked()
+	}
 }
 
 // MarkLabelApplied records that the needs-human label is confirmed present
@@ -1003,6 +1142,12 @@ func (s *Store) SetReporterTrustReason(repo string, number int, reason string) b
 	}
 	if e.ReporterTrustReason == reason {
 		return e.Escalated
+	}
+	if reason == "" && e.ReporterTrustReason != "" && !e.Escalated {
+		// The released gate's needs-human was the hive's own policy hold,
+		// not a person's ask: the green lift may take it off, as it did
+		// before that lift required RaisedHere (hivecommons/hive#23096).
+		e.RaisedHere = true
 	}
 	e.ReporterTrustReason = reason
 	e.UpdatedAt = s.now()
@@ -1095,6 +1240,9 @@ func (s *Store) ObserveRed(obs []Observation) {
 	now := s.now()
 	for _, o := range obs {
 		key := Key(o.Repo, o.Number)
+		if e := s.entries[key]; e != nil {
+			e.observeDecisionPark(o.AwaitingDecision)
+		}
 		if o.Pending || (o.Red && o.Shared) {
 			// Inconclusive pass (checks running, the check fetch failed, or
 			// every failing check is shared/base breakage rather than this
@@ -1121,7 +1269,7 @@ func (s *Store) ObserveRed(obs []Observation) {
 		}
 		e := s.entries[key]
 		if e == nil {
-			e = &Entry{Machinery: MachineryVersion}
+			e = &Entry{Machinery: MachineryVersion, AwaitingDecision: o.AwaitingDecision}
 			s.entries[key] = e
 		}
 		if o.HeadSHA != e.CurRedSHA {
@@ -1293,6 +1441,7 @@ func (s *Store) reEngageEligibleLocked(repo string, number int, headSHA string, 
 		e.ReEngagements = 0
 		e.LastReEngagedAt = time.Time{}
 		e.Escalated = false
+		e.RaisedHere = false
 		e.LabelApplied = false
 		e.LabelAppliedAt = time.Time{}
 		e.RedSHAs = nil
@@ -1306,6 +1455,11 @@ func (s *Store) reEngageEligibleLocked(repo string, number int, headSHA string, 
 	// amnesty above may have just un-escalated an older-generation entry, in
 	// which case re-engagement proceeds on its fresh budget as intended.
 	if e.Escalated || e.ReporterTrustReason != "" {
+		return false
+	}
+	// The fixer said this head cannot be fixed without the decision the PR
+	// is parked on: another kick would only re-ask it (hivecommons/hive#22265).
+	if decisionBlockedLocked(e) {
 		return false
 	}
 	if e.ReEngagements >= MaxReEngagements {
@@ -1382,6 +1536,75 @@ type ReviewerHandoff struct {
 	At  time.Time
 }
 
+// FixerCandidate is one agent the fix loop considered for a PR and why it was
+// ruled out.
+type FixerCandidate struct {
+	Name   string
+	Mode   string
+	Reason string
+}
+
+// NoPusherDetail explains a no-push-capable-fixer escalation.
+type NoPusherDetail struct {
+	// Owner and OwnerMode are the agent that owns the PR and its mode.
+	Owner     string
+	OwnerMode string
+	// Candidates are the fixers considered, with the reason each was refused.
+	Candidates []FixerCandidate
+	// Suggested is the agent to name as review.fixer_agent; SuggestedMode is
+	// the mode it needs, empty when it already pushes.
+	Suggested     string
+	SuggestedMode string
+}
+
+// DraftFix is a ready-to-apply branch holding another agent's repair.
+type DraftFix struct {
+	Branch string
+}
+
+// NoPusherSnippet renders the hive.yaml excerpt that gives the hive a
+// push-capable fixer.
+func NoPusherSnippet(d NoPusherDetail) string {
+	agent, mode := d.Suggested, d.SuggestedMode
+	if agent == "" {
+		agent, mode = "quality", "ISSUES_AND_PRS"
+	}
+	var b strings.Builder
+	b.WriteString("review:\n  fixer_agent: " + agent + "\n  fixer_fallback_agents: [ci-maintainer]\n")
+	if mode != "" {
+		b.WriteString("agents:\n  " + agent + ":\n    enabled: true\n    mode: " + mode + "\n")
+	}
+	return b.String()
+}
+
+func writeNoPusherDetail(b *strings.Builder, d *NoPusherDetail, drafts []DraftFix) {
+	if d != nil {
+		fmt.Fprintf(b, "The PR is owned by agent `%s`", d.Owner)
+		if d.OwnerMode != "" {
+			fmt.Fprintf(b, ", which runs in mode `%s`. Only ISSUES_AND_PRS and above get a credential with contents:write", d.OwnerMode)
+		}
+		b.WriteString(". Fixers considered:\n\n")
+		for _, c := range d.Candidates {
+			fmt.Fprintf(b, "- `%s`", c.Name)
+			if c.Mode != "" {
+				fmt.Fprintf(b, " (%s)", c.Mode)
+			}
+			fmt.Fprintf(b, ": %s\n", c.Reason)
+		}
+		b.WriteString("\nTo let the hive repair it by itself, set this in hive.yaml:\n\n```yaml\n")
+		b.WriteString(NoPusherSnippet(*d))
+		b.WriteString("```\n\n")
+		b.WriteString("Until a fixer is configured the hive will not re-dispatch fixes for this PR; once one is, remove `" + NeedsHumanLabel + "` and the loop resumes.\n\n")
+	}
+	if len(drafts) > 0 {
+		b.WriteString("**A draft fix already exists.** Another agent pushed it but could not open a second PR. Apply it with:\n\n```sh\n")
+		for _, dr := range drafts {
+			fmt.Fprintf(b, "git fetch origin %s && git merge --no-edit FETCH_HEAD   # on this PR's branch, then push\n", dr.Branch)
+		}
+		b.WriteString("```\n\n")
+	}
+}
+
 // Evidence is everything the escalation comment renders about one PR.
 type Evidence struct {
 	// Attempts is the number of distinct fix attempts (red heads with
@@ -1402,6 +1625,20 @@ type Evidence struct {
 	// hunting for a bug in the PR instead of in the delivery path
 	// (hivecommons/hive#9472).
 	ReEngagements int
+	// NoPusher selects the wording for an escalation raised because no agent
+	// of this hive can push a repair to the PR (hivecommons/hive#20677).
+	NoPusher bool
+	// NoPusherDetail names who owns the PR and why each candidate fixer was
+	// ruled out; it makes the NoPusher wording actionable. nil renders the
+	// generic wording.
+	NoPusherDetail *NoPusherDetail
+	// DraftFixes are branches another agent pushed with a repair it could not
+	// open as a PR (hivecommons/hive#24923); they are offered ready to apply.
+	DraftFixes []DraftFix
+	// AgentNote is the latest note an agent left on the escalated head,
+	// quoted so the person sees the blocker the fixer named, not only the
+	// check annotations (hivecommons/hive#22265). nil when there is none.
+	AgentNote *AgentNote
 }
 
 // CommentBody renders the escalation comment posted on the PR. It leads with
@@ -1448,6 +1685,11 @@ func BaseRedHoldCommentBody(checks []string, incident int) string {
 	return b.String()
 }
 
+// RequiredGreenUnparkReason words the auto-un-park of an escalation the hive
+// raised once every required check is green on the head and only checks
+// outside the required set are still red (Observation.RequiredGreen).
+const RequiredGreenUnparkReason = "Every required check is green on the current head; only non-required checks are red, so this PR returns to the automated lane."
+
 // baseRedUnparkReason words the auto-un-park of an escalation the hive
 // raised over a red base branch.
 func baseRedUnparkReason(checks string, incident int) string {
@@ -1467,7 +1709,11 @@ func commentBody(ev Evidence, h *ReviewerHandoff) string {
 	attempts := ev.Attempts
 	var b strings.Builder
 	b.WriteString("## 🛑 Fix loop escalated — human attention needed\n\n")
-	if ev.Exhausted {
+	if ev.NoPusher {
+		b.WriteString("This PR is red and no agent of this hive can push a fix to its branch: the agent that owns it runs in a mode whose credential cannot push contents, and no push-capable fixer agent is configured and enabled. ")
+		b.WriteString("Rather than re-dispatch rework that would be refused, the hive escalated it right away. Fix it by hand, or give the hive a push-capable fixer (`review.fixer_agent` / `review.fixer_fallback_agents`).\n\n")
+		writeNoPusherDetail(&b, ev.NoPusherDetail, ev.DraftFixes)
+	} else if ev.Exhausted {
 		fmt.Fprintf(&b, "This PR has stayed red on the same commit through **%d delivered fix re-dispatch%s** with no new commit pushed (%d distinct red head%s seen). ", ev.ReEngagements, plural2(ev.ReEngagements), attempts, plural(attempts))
 	} else {
 		fmt.Fprintf(&b, "This PR has failed CI on **%d distinct fix attempts** (new commits, still red). ", attempts)
@@ -1494,6 +1740,10 @@ func commentBody(ev Evidence, h *ReviewerHandoff) string {
 		b.WriteString("ladder: the reviewer work list excludes `" + ReviewerPassedLabel + "` rows permanently, so from\n")
 		b.WriteString("here this PR is a human's or it is nobody's.\n\n")
 	}
+	if !ev.NoPusher && len(ev.DraftFixes) > 0 {
+		writeNoPusherDetail(&b, nil, ev.DraftFixes)
+	}
+	writeAgentNote(&b, ev.AgentNote)
 	if len(ev.FailingChecks) > 0 {
 		local, shared := splitShared(ev.FailingChecks, ev.SharedChecks)
 		if len(local) > 0 {

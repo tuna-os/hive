@@ -7,6 +7,8 @@ Hive checks a reported problem, assigns an agent, and applies the configured
 review and merge gates. That example describes a permitted workflow, not what
 every ACMM level allows.
 
+Hive is the work-governance plane for AI coding agents, not a model gateway or inference server; see [what Hive is and is not](what-is-hive.md#what-hive-is-and-is-not).
+
 Hive is AI-agent orchestration for open-source projects. A single Go binary
 enumerates GitHub issues and PRs, classifies them, and dispatches work to AI
 coding agents (Claude, Copilot, Codex, Antigravity, Goose) on adaptive cadences governed by
@@ -363,11 +365,22 @@ flowchart LR
     pr -->|merged| close["bd close"]
     bead -.->|"dep add"| bead2["Blocking bead"]
     gov["Governor"] -.->|"Reload() each cycle"| bead
+    gov -->|"route approved plan child"| routed["Routed copy in worker's store<br/>plan_route=approved · origin_bead"]
+    routed -->|"bd ready --actor X"| claim
 ```
 
 - **Types:** `bug · feature · task · epic · chore · decision · advisory`
 - **Status:** `open · in_progress · blocked · done · closed`
 - **Location:** `/data/beads/<agent>/beads.json` (+ archived `archive.jsonl`)
+- **Plan children are routed, not hoisted.** `Decompose` creates an epic's
+  children in the architect's store, where no worker's `bd ready` can see them.
+  Once the plan is approved, the governor's plan-child sweep copies each
+  `agent_suitable` child that is dependency-ready into an eligible worker's
+  store (`plan_route=approved`, `origin_bead=<origin id>`), so that worker's
+  own `bd ready --actor <name>` claims it. The origin child is marked
+  `plan_routed_to` (idempotent), the copy is re-gated if the plan is rejected,
+  and `/api/plans` counts the routed copy through `origin_bead` so the plan
+  view shows progress across stores (hivecommons/hive#24362).
 - Blocked writes and other findings land as `advisory` beads that the governor
   folds into its digest — the ledger is internal state, never mirrored to GitHub.
 

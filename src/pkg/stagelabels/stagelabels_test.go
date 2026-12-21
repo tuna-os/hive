@@ -647,14 +647,24 @@ func TestRecordNudgeStart(t *testing.T) {
 
 func TestNudgeReasonSlug(t *testing.T) {
 	for in, want := range map[string]string{
-		"":                               "unknown",
-		"   ":                            "unknown",
-		"check-failing:unit (lint)":      "check-failing",
-		"required-check-failing:unit":    "check-failing",
-		"optional-check-failing:links":   "check-failing",
-		"Changes Requested by @Reviewer": "changes-requested-by--reviewer",
-		"--merge_conflict.v2--":          "merge_conflict.v2",
-		"(only parenthetical)":           "unknown",
+		"":                                    "unknown",
+		"   ":                                 "unknown",
+		"check-failing:unit (lint)":           "check-failing",
+		"required-check-failing:unit":         "check-failing",
+		"optional-check-failing:links":        "check-failing",
+		"check-failure":                       "check-failing",
+		"status-error":                        "check-failing",
+		"check-timed_out":                     "check-failing",
+		"check-pending":                       "check-pending",
+		"reviewer-verdict:changes_requested":  NudgeReasonChangesRequested,
+		"contributor-lane:changes-requested":  NudgeReasonChangesRequested,
+		"Contributor-Lane:changes-requested ": NudgeReasonChangesRequested,
+		"reviewer-verdict:requires_human":     "reviewer-verdict",
+		"contributor-lane:no-verdict":         "contributor-lane",
+		"changes-requested":                   "changes-requested",
+		"Changes Requested by @Reviewer":      "changes-requested-by--reviewer",
+		"--merge_conflict.v2--":               "merge_conflict.v2",
+		"(only parenthetical)":                "unknown",
 	} {
 		if got := NudgeReasonSlug(in); got != want {
 			t.Errorf("NudgeReasonSlug(%q) = %q, want %q", in, got, want)
@@ -803,6 +813,32 @@ func TestStoreNoteAuthorAndByAuthor(t *testing.T) {
 	}
 	if got := st2.ByAuthor("alice", ReturnedToContributor); len(got) != 1 || got[0].Key != "acme/w#2" {
 		t.Fatalf("after recovery ByAuthor(072) = %+v", got)
+	}
+}
+
+// hivecommons/hive#24702: the dashboard lists every record in a stage,
+// regardless of author, so the queue view needs a stage-only lookup.
+func TestStoreByStage(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	st := NewStore(filepath.Join(t.TempDir(), "s.json"), func() time.Time { return now })
+
+	if got := st.ByStage(ReturnedToContributor); got != nil {
+		t.Fatalf("ByStage on empty store = %+v", got)
+	}
+	st.Observe("acme/w#2", ReturnedToContributor, "conflicting")
+	st.Observe("acme/w#1", ReturnedToContributor, "check-failing:unit")
+	st.Observe("acme/w#4", ReviewPending, "")
+	st.Observe("acme/w#3", ReturnedToContributor, "changes-requested")
+
+	got := st.ByStage(ReturnedToContributor)
+	if len(got) != 3 || got[0].Key != "acme/w#1" || got[1].Key != "acme/w#2" || got[2].Key != "acme/w#3" {
+		t.Fatalf("ByStage(072) = %+v", got)
+	}
+	if all := st.ByStage(None); len(all) != 4 {
+		t.Fatalf("ByStage(any) = %+v", all)
+	}
+	if got := st.ByStage(ReadyForHumanMerge); len(got) != 0 {
+		t.Fatalf("ByStage(stage with no records) = %+v", got)
 	}
 }
 
@@ -1980,5 +2016,78 @@ func TestStoreMarkNudgedCIFailure(t *testing.T) {
 	r, _ = s.Get(key)
 	if !reflect.DeepEqual(r.NudgeCIChecks, []string{"lint", "unit", "vet"}) || r.NudgeCIHead != "b" || r.NudgeCIAttempts != 2 || r.NudgeMode != "spawn" || !r.NudgeCIAt.Equal(now) {
 		t.Fatalf("after fold: %+v", r)
+	}
+}
+
+// A decision's lapse is noted once per (head, decision): a newer decision or
+// a new head notes again, nothing is recorded for an empty head or time or a
+// missing key, and the fields survive the store file's JSON round trip.
+func TestAdoptionDecisionLapseNoted(t *testing.T) {
+	s := &Store{items: map[string]Record{}}
+	const key = "o/r#1308"
+	at := time.Date(2026, 11, 25, 20, 13, 0, 0, time.UTC)
+	s.items[key] = Record{AdoptEscalatedHead: "aaa", AdoptEscalatedReason: "adoption-stalled:fork-rehome-refused"}
+	if r, _ := s.Get(key); r.AdoptionDecisionLapseNoted("aaa", at) {
+		t.Fatalf("fresh record reads as noted: %+v", r)
+	}
+	s.MarkAdoptionDecisionLapseNoted(key, "aaa", at)
+	r, _ := s.Get(key)
+	if !r.AdoptionDecisionLapseNoted("aaa", at) || r.AdoptionDecisionLapseNoted("aaa", at.Add(time.Hour)) || r.AdoptionDecisionLapseNoted("bbb", at) || r.AdoptionDecisionLapseNoted("", at) {
+		t.Fatalf("lapse not keyed by (head, decision): %+v", r)
+	}
+	s.dirty = false
+	s.MarkAdoptionDecisionLapseNoted(key, "aaa", at)
+	if s.dirty {
+		t.Fatal("re-marking the same lapse dirtied the store")
+	}
+	s.MarkAdoptionDecisionLapseNoted(key, "", at)
+	s.MarkAdoptionDecisionLapseNoted(key, "aaa", time.Time{})
+	s.MarkAdoptionDecisionLapseNoted("missing", "aaa", at)
+	if r, _ = s.Get(key); !r.AdoptionDecisionLapseNoted("aaa", at) {
+		t.Fatalf("empty head/time overwrote the lapse: %+v", r)
+	}
+	if _, ok := s.Get("missing"); ok {
+		t.Fatal("MarkAdoptionDecisionLapseNoted created a record")
+	}
+	s.MarkAdoptionDecisionLapseNoted(key, "aaa", at.Add(time.Hour))
+	if r, _ = s.Get(key); !r.AdoptionDecisionLapseNoted("aaa", at.Add(time.Hour)) || r.AdoptionDecisionLapseNoted("aaa", at) {
+		t.Fatalf("a newer decision did not replace the noted one: %+v", r)
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Record
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !back.AdoptionDecisionLapseNoted("aaa", at.Add(time.Hour)) {
+		t.Fatalf("lapse lost in the JSON round trip: %s", b)
+	}
+}
+
+// hivecommons/hive#24908: the sign-off attribution split is cached under its
+// own head marker. A record with no split cached (or one cached for another
+// head) reads as unknown — never as zero — so the stage pass re-reads the
+// commits rather than silently skipping the maintainer-fix election.
+func TestStoreNoteDCOSignoffSplitPerHead(t *testing.T) {
+	s := NewStore("", nil)
+	key := Key("acme/widget", 11)
+	if _, _, ok := (Record{}).DCOSignoffFor("a"); ok {
+		t.Fatal("empty record claimed a sign-off split")
+	}
+	s.Observe(key, ReviewPending, "check-pending")
+	s.NoteDCOSignoff(key, "a", 1, 0)
+	r, _ := s.Get(key)
+	if other, mismatched, ok := r.DCOSignoffFor("a"); !ok || other != 1 || mismatched != 0 {
+		t.Fatalf("cached split: %+v", r)
+	}
+	if _, _, ok := r.DCOSignoffFor("b"); ok {
+		t.Fatal("another head must not read the previous head's split")
+	}
+	s.NoteDCOSignoff(key, "b", 0, 1)
+	r, _ = s.Get(key)
+	if other, mismatched, ok := r.DCOSignoffFor("b"); !ok || other != 0 || mismatched != 1 {
+		t.Fatalf("head change: %+v", r)
 	}
 }

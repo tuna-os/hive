@@ -43,7 +43,7 @@ A PR that edits anything under `src/scripts/` must re-pin …
 | `tags` | Inline list. Always include `repo:<org>/<name>` — that is how `knowledge.agent_scopes.repos` recognises the entry's repository. |
 | `source` | Where the fact came from, so a reader can trace a moved `AGENTS.md` line to exactly one entry. |
 | `author` | Who wrote the entry — an agent name (`developer`) or a login (alias `owner`). A `draft` reaches a kick only for the agent that matches this and has opted into drafts; see [knowledge-toc.md](knowledge-toc.md#per-agent-scopes). |
-| `scope` | **Where the fact applies.** `paths` are repo-relative globs (`**` supported), `labels` are issue labels, `lanes` are base agent/lane names. An empty list means "no constraint on that dimension". |
+| `scope` | **Where the fact applies.** `paths` are repo-relative globs (`**` supported), `labels` are issue labels, `lanes` are base agent/lane names or unversioned workflow model names. An empty list means "no constraint on that dimension". |
 
 Rules of thumb:
 
@@ -69,10 +69,17 @@ when at least one declared dimension matches the kick — the kick's lane is in
 agent is working on matches a `paths` glob. Dimensions are OR-ed, so an entry
 scoped to `paths: [src/scripts/**]` and `labels: [area/ci]` shows up for either
 trigger. At kick time Hive knows the lane and the issue labels; file paths are
-known only to callers that have them (the mid-task advisor, tracked
-separately), so a `paths`-only entry is a lookup target for an agent reading
-this directory from its checkout until that lands. The gate is implemented by
-hivecommons/hive#17045.
+known only to callers that have them. A review swarm kick (reviewer and
+fixer) passes the files the PR changes (hivecommons/hive#24804), and there an
+entry whose `paths` match one of them is primed on scope alone, whatever its
+search score; for other kicks a `paths`-only entry is a lookup target for an
+agent reading this directory from its checkout. Only the first 200 characters
+of an entry's body reach a kick, so put the rule itself first. The gate is implemented by
+hivecommons/hive#17045. Workflow-dispatch kicks additionally match `lanes` against
+the bound model's unversioned name (for example `cncf-techdocs-assessment`),
+without replacing the base agent lane. This keeps workflow-specific reviewer
+rules available to whichever agent fills the profile, without leaking them to
+the same agent's unrelated work.
 
 ## How the directory reaches the primer
 
@@ -113,3 +120,9 @@ touch.
 The rules themselves (do not run the suite locally, never run it in an agent
 pane, fragment required, `--fix` first) stay in `AGENTS.md`; only the facts and
 reasons moved.
+
+## Reviewer-stated rules
+
+Rules that people state in review feedback on the hive's own PRs are written as entries of a local `review-rules` channel, tagged `pin`,
+scoped to the authoring agent's lane, with the source comment as `source`. A pinned, approved entry whose scope admits a kick is primed
+whatever the kick's keywords are. See [review-feedback-rules.md](review-feedback-rules.md).

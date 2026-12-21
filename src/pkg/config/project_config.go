@@ -9,12 +9,17 @@ import (
 )
 
 type ProjectConfig struct {
-	Org         string   `yaml:"org"`
-	Name        string   `yaml:"name"`
-	Repos       []string `yaml:"repos"`
-	AIAuthor    string   `yaml:"ai_author"`
-	PrimaryRepo string   `yaml:"primary_repo"`
-	OpenPRs     *bool    `yaml:"open_prs,omitempty"`
+	Org   string   `yaml:"org"`
+	Name  string   `yaml:"name"`
+	Repos []string `yaml:"repos"`
+	// InactiveRepos lists repos in Repos that hive stops polling (archived on
+	// GitHub). Maintained by the repo reconciler.
+	InactiveRepos []string `yaml:"inactive_repos,omitempty" json:"inactive_repos,omitempty"`
+	AIAuthor      string   `yaml:"ai_author"`
+	PrimaryRepo   string   `yaml:"primary_repo"`
+	OpenPRs       *bool    `yaml:"open_prs,omitempty"`
+	// PlainTextAgentFooter omits emoji from agent attribution footers.
+	PlainTextAgentFooter bool `yaml:"plain_text_agent_footer,omitempty" json:"plain_text_agent_footer,omitempty"`
 	// Forge selects the source forge for this project: "github" (default) or
 	// "gitlab". It is additive — an absent value means GitHub, so existing
 	// GitHub-only configs are unaffected. Use ForgeKind() to read it with the
@@ -52,6 +57,17 @@ type ProjectConfig struct {
 	// repos.<repo>.agents_md_max_bytes overrides this per repo (#18495).
 	AgentsMdMaxBytes int `yaml:"agents_md_max_bytes,omitempty"`
 
+	// AgentsMdPin pins the SHA-256 of the AGENTS.md a hosted spoke accepts from
+	// the forge (GHSA-5vwv-36q6-63ww residual, #24005). When set, a fetch whose
+	// hash differs is not adopted: the last accepted copy keeps serving kicks
+	// and the change is logged and audited so an operator can review it and
+	// move the pin. "sha256:<hex>" and a bare hex digest are both accepted.
+	// Empty (the default) is trust-on-first-use: the first content is accepted
+	// and its hash recorded, and any later change is held and surfaced the same
+	// way rather than silently becoming the next kick's instructions.
+	// repos.<repo>.agents_md_pin overrides this per repo.
+	AgentsMdPin string `yaml:"agents_md_pin,omitempty"`
+
 	// Style is the hive-wide house style: a short list of how-to-change rules
 	// prepended to every kick on every backend. A managed repo's HIVE_STYLE.md
 	// overrides it; when both this and StyleFile are empty the built-in text
@@ -64,6 +80,14 @@ type ProjectConfig struct {
 	// (not clipped) and the next source applies. Zero means 4096; values below
 	// 512 are raised to 512.
 	StyleMaxBytes int `yaml:"style_max_bytes,omitempty"`
+
+	// FiledForHelpReleaseAfter lets a hive hand an issue it filed for outside
+	// help back to its filer (hivecommons/hive#23105). Empty keeps the
+	// filed-for-help binding (#17299) until a maintainer removes the marker;
+	// a duration ("24h") admits the filing agent's own claim once the issue
+	// is that old; "off" never writes the marker, so a self-filed issue is
+	// the filer's to claim at once. See EffectiveFiledForHelpRelease.
+	FiledForHelpReleaseAfter string `yaml:"filed_for_help_release_after,omitempty" json:"filed_for_help_release_after,omitempty"`
 
 	// PausedRepos is the per-repo agent pause: the repos in Repos that are
 	// currently quiet. It is a RUN-STATE, and deliberately a SEPARATE list
@@ -110,6 +134,29 @@ type ProjectConfig struct {
 	// Empty means 6h; repo_policies[].red_main_threshold overrides it per
 	// repo. See RepoRedMainThreshold in repo_policy.go.
 	RedMainThreshold string `yaml:"red_main_threshold,omitempty" json:"red_main_threshold,omitempty"`
+	// RedMainCancelledIsRed makes a cancelled check run on a base branch
+	// count as red for base-red and the red-main breaker
+	// (hivecommons/hive#22658). Unset or false keeps a cancelled base run
+	// unknown (superseded). PR heads count cancelled as red regardless.
+	// repo_policies[].red_main_cancelled_is_red overrides it per repo. See
+	// RepoRedMainCancelledIsRed in repo_policy.go.
+	RedMainCancelledIsRed *bool `yaml:"red_main_cancelled_is_red,omitempty" json:"red_main_cancelled_is_red,omitempty"`
+	// DraftFirst opens hive and relay-contributor PRs as drafts and marks
+	// them ready once the work is complete (hivecommons/hive#22937), so a
+	// repository's full PR suite runs on the finished head instead of on
+	// every intermediate push. Off by default;
+	// repo_policies[].draft_first overrides it per repo. See draft_first.go.
+	DraftFirst bool `yaml:"draft_first,omitempty" json:"draft_first,omitempty"`
+	// DraftFirstSettle is how long a draft-first PR's head must stay
+	// unchanged before the hive marks it ready (a Go duration, default
+	// DefaultDraftFirstSettle). See draft_first.go.
+	DraftFirstSettle string `yaml:"draft_first_settle,omitempty" json:"draft_first_settle,omitempty"`
+	// RedMainSettledLookback is how many commits of a base branch, the tip
+	// included, a base read walks for a check's newest settled result
+	// (hivecommons/hive#22658): 1 to 100. Unset means 20;
+	// repo_policies[].red_main_settled_lookback overrides it per repo. See
+	// RepoRedMainSettledLookback in repo_policy.go.
+	RedMainSettledLookback *int `yaml:"red_main_settled_lookback,omitempty" json:"red_main_settled_lookback,omitempty"`
 	// WritingGuide is the hive owner's instruction for how the issues, PRs and
 	// reviews its agents write should READ — length, structure, register — as
 	// free text (hivecommons/hive#7667). It is rendered into every default
@@ -138,6 +185,13 @@ type ProjectConfig struct {
 	// Empty (the default) keeps Hive from removing any park label it did not
 	// add. Per-repo override: repo_policies[].label_driven_supersede_park_actors.
 	LabelDrivenSupersedeParkActors []string `yaml:"label_driven_supersede_park_actors,omitempty" json:"label_driven_supersede_park_actors,omitempty"`
+	// Description is the owner's one-line, plain-text summary of what this
+	// hive works on (hivecommons/hive#24543): at most 200 characters, no
+	// markup or links. The hive serves it as `description` on
+	// GET /api/contribute/status, and a hub lists it on GET /api/hives once
+	// the hive sends it on register or heartbeat. Empty means none. See
+	// ValidateHiveDescription.
+	Description string `yaml:"description,omitempty" json:"description,omitempty"`
 }
 
 const (
@@ -191,6 +245,8 @@ const (
 	ForgeGitLab = "gitlab"
 	// ForgeGitea selects the Gitea/Forgejo forge (self-managed or Codeberg).
 	ForgeGitea = "gitea"
+	// ForgeForgejo selects the Forgejo forge (self-managed or Codeberg).
+	ForgeForgejo = "forgejo"
 )
 
 // ForgeKind returns the configured forge kind, defaulting to ForgeGitHub when

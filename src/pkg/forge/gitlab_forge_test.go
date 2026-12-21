@@ -95,6 +95,7 @@ func TestGitLabGetRepo(t *testing.T) {
 		// already decoded by net/http and would hide the %2F.
 		gotPath = r.RequestURI
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Next-Page", "not-a-number")
 		_, _ = w.Write([]byte(cankedProjectJSON))
 	}))
 	defer srv.Close()
@@ -227,6 +228,75 @@ func TestGitLabListOpenChangeRequests(t *testing.T) {
 	// work_in_progress must be treated as draft.
 	if !crs[1].Draft {
 		t.Error("cr[1] (work_in_progress) should map to Draft=true")
+	}
+}
+
+func TestGitLabChangeRequestsForSourceIncludesClosedAcrossPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("state") != "all" || r.URL.Query().Get("scope") != "all" || r.URL.Query().Get("source_branch") != "topic" {
+			t.Errorf("query = %s", r.URL.RawQuery)
+		}
+		switch r.URL.Query().Get("page") {
+		case "1":
+			w.Header().Set("X-Next-Page", "2")
+			_, _ = w.Write([]byte(`[]`))
+		case "2":
+			_, _ = w.Write([]byte(`[{"iid":7,"state":"closed","author":{"username":"person"},"source_branch":"topic","source_project_id":1,"target_project_id":1,"labels":["merge-method/merge"]},{"iid":8,"source_branch":"topic","source_project_id":2,"target_project_id":1}]`))
+		default:
+			t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
+		}
+	}))
+	defer srv.Close()
+	crs, err := newTestGitLab(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic")
+	if err != nil || len(crs) != 1 || crs[0].Number != 7 || crs[0].Author != "person" || len(crs[0].Labels) != 1 || crs[0].Labels[0] != "merge-method/merge" {
+		t.Fatalf("change requests = %+v, error = %v", crs, err)
+	}
+}
+
+func TestGitLabChangeRequestsForSourceProbesFullPageWithoutHeader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "1":
+			_, _ = w.Write([]byte("[" + strings.Repeat(`{"iid":1,"source_branch":"other"},`, gitLabPerPage-1) + `{"iid":1,"source_branch":"other"}]`))
+		case "2":
+			_, _ = w.Write([]byte(`[{"iid":7,"author":{"username":"person"},"source_branch":"topic","source_project_id":1,"target_project_id":1}]`))
+		default:
+			t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
+		}
+	}))
+	defer srv.Close()
+	crs, err := newTestGitLab(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic")
+	if err != nil || len(crs) != 1 || crs[0].Number != 7 {
+		t.Fatalf("change requests = %+v, error = %v", crs, err)
+	}
+}
+
+func TestGitLabChangeRequestsForSourceRejectsUnreadableListing(t *testing.T) {
+	for _, body := range []string{`null`, `[{"iid":7,"author":{"username":"person"}}]`, `[{"iid":7,"source_branch":"topic","target_project_id":1}]`} {
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+			if _, err := newTestGitLab(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic"); err == nil {
+				t.Fatal("unreadable listing must not establish that the branch is safe")
+			}
+		})
+	}
+}
+
+func TestGitLabChangeRequestsForSourceRejectsInvalidPagination(t *testing.T) {
+	for _, next := range []string{"not-a-page", "0", "-1", "1"} {
+		t.Run(next, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("X-Next-Page", next)
+				_, _ = w.Write([]byte(`[]`))
+			}))
+			defer srv.Close()
+			if _, err := newTestGitLab(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic"); err == nil {
+				t.Fatal("invalid pagination must not establish that the branch is safe")
+			}
+		})
 	}
 }
 
@@ -471,8 +541,7 @@ func TestGitLabPaginationCap(t *testing.T) {
 	}
 }
 
-// TestGitLabPaginationBadNextPage ensures a non-numeric X-Next-Page header is
-// treated as "no more pages" (nextPage stays 0) rather than erroring.
+// TestGitLabPaginationBadNextPage rejects an invalid pagination header.
 func TestGitLabPaginationBadNextPage(t *testing.T) {
 	var requests int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -484,15 +553,11 @@ func TestGitLabPaginationBadNextPage(t *testing.T) {
 	defer srv.Close()
 
 	f := newTestGitLab(t, srv.URL, "hivecommons")
-	issues, err := f.ListOpenIssues(context.Background(), "hivecommons/hive")
-	if err != nil {
-		t.Fatalf("ListOpenIssues: %v", err)
+	if _, err := f.ListOpenIssues(context.Background(), "hivecommons/hive"); err == nil {
+		t.Fatal("invalid pagination must return an error")
 	}
 	if requests != 1 {
-		t.Errorf("made %d requests, want 1 (bad X-Next-Page => stop)", requests)
-	}
-	if len(issues) != 1 {
-		t.Errorf("collected %d issues, want 1", len(issues))
+		t.Errorf("made %d requests, want 1", requests)
 	}
 }
 
@@ -808,10 +873,12 @@ func TestGitLabRemoveLabel(t *testing.T) {
 // TestGitLabSetHold verifies SetHold(true) adds the hold label and SetHold(false)
 // removes it, hitting the right verbs/bodies.
 func TestGitLabSetHold(t *testing.T) {
-	var gotBody string
+	var gotBody, gotMethod, gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
+		gotMethod = r.Method
+		gotPath = r.RequestURI
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"iid":7}`))
 	}))
@@ -821,6 +888,11 @@ func TestGitLabSetHold(t *testing.T) {
 
 	if err := f.SetHold(context.Background(), "hive", 7, true); err != nil {
 		t.Fatalf("SetHold(true): %v", err)
+	}
+	// The hold gates a merge request, so it must land on the MR, not on the
+	// independently numbered issue with the same iid.
+	if want := "/api/v4/projects/hivecommons%2Fhive/merge_requests/7"; gotMethod != http.MethodPut || gotPath != want {
+		t.Errorf("SetHold(true) = %s %s, want PUT %s", gotMethod, gotPath, want)
 	}
 	if !strings.Contains(gotBody, `"add_labels":"hold"`) {
 		t.Errorf("SetHold(true) body = %q, want add_labels hold", gotBody)
@@ -1380,5 +1452,23 @@ func TestGitLabMerge_Validation(t *testing.T) {
 	}
 	if err := f.Merge(context.Background(), "repo", 1, MergeOptions{Strategy: "unsupported-strategy"}); err == nil {
 		t.Error("expected error with unsupported strategy, got nil")
+	}
+}
+
+func TestGitLabListOpenIssuesCarriesBodyAndUpdatedAt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"iid": 3, "title": "t", "description": "the body", "state": "opened",
+			"created_at": "2026-11-01T12:00:00Z", "updated_at": "2026-11-02T08:00:00Z",
+			"author": {"username": "alice"}}]`))
+	}))
+	defer srv.Close()
+
+	issues, err := newTestGitLab(t, srv.URL, "acme").ListOpenIssues(context.Background(), "acme/widgets")
+	if err != nil {
+		t.Fatalf("ListOpenIssues: %v", err)
+	}
+	if len(issues) != 1 || issues[0].Body != "the body" || issues[0].UpdatedAt.IsZero() {
+		t.Fatalf("issues = %+v, want one with the description as body and updated_at", issues)
 	}
 }

@@ -58,20 +58,27 @@
        hard reload does not flash the decision pills disabled; when the
        answer lands, repaint the tracker once — only if something changed. */
     function hiveAuthResolved() {
-      const before = (window._hiveAuthKnown ? 'k' : '') + '|' + String(window._hiveUser || '') + '|' + String(window._hiveRole || '');
+      const signature = () => [window._hiveAuthKnown, window._hiveUser, window._hiveRole, window._hiveGitHubLogin].join('|');
+      const before = signature();
       window._hiveAuthKnown = true;
       return function() {
-        const after = 'k|' + String(window._hiveUser || '') + '|' + String(window._hiveRole || '');
-        if (after === before) return;
+        if (signature() === before) return;
         if (typeof renderStageTracker === 'function' && typeof _stageTracker !== 'undefined' && _stageTracker) renderStageTracker();
       };
     }
 
-    function showGHAuthState(loggedIn, username, avatarURL, role, displayName) {
+    function showGHAuthState(loggedIn, username, avatarURL, role, displayName, linkedLogin) {
       const repaintTracker = hiveAuthResolved();
       if (username) window._hiveUser = username;
+      const login = String(username || '').replace(/^github:/i, '');
+      window._hiveGitHubLogin = loggedIn ? linkedLogin || (/^[\w-]+$/.test(login) ? login : '') : '';
       if (role) window._hiveRole = role;
       if (typeof subscriptionGaugeRefresh === 'function') subscriptionGaugeRefresh();
+      if (typeof accountIdentityRefresh === 'function') accountIdentityRefresh();
+      // The breaker chip first renders at DOMContentLoaded, before the role is
+      // known, so an owner saw a disabled "paused" chip with no way to resume
+      // until the next status poll (#19778). Repaint it for the real role.
+      if (typeof refreshFleetBreakerState === 'function') refreshFleetBreakerState();
       const banner = document.getElementById('gh-auth-banner');
       const topBtn = document.getElementById('oc-gh-login-btn');
       const avatarWrap = document.getElementById('oc-gh-avatar-wrap');
@@ -167,6 +174,77 @@
       hiveSyncGHUserMenuTrigger();
     }
 
+    /* Top bar "? Help" menu. Same .avatar-menu dropdown as the account menu;
+       its items mirror the sidebar Help group. Enter/Space on the trigger
+       toggle it (native button click), ArrowDown/ArrowUp open it on the first
+       or last item and move between items, Home/End jump, Escape closes it and
+       returns focus to the trigger (the capture-phase hiveDismissTopOverlay
+       handler), and Tab, a click outside or a click on an item closes it. */
+    function hiveHelpMenuItems() {
+      const menu = document.getElementById('oc-help-menu');
+      if (!menu) return [];
+      return Array.from(menu.querySelectorAll('[role="menuitem"]')).filter(el => el.style.display !== 'none' && !el.hidden);
+    }
+    function hiveSyncHelpMenuTrigger() {
+      const menu = document.getElementById('oc-help-menu');
+      const btn = document.getElementById('welcome-topbar-btn');
+      if (menu && btn) btn.setAttribute('aria-expanded', menu.hidden ? 'false' : 'true');
+    }
+    function openHelpMenu(focusWhich) {
+      const menu = document.getElementById('oc-help-menu');
+      if (!menu) return;
+      menu.hidden = false;
+      hiveSyncHelpMenuTrigger();
+      const items = hiveHelpMenuItems();
+      if (focusWhich && items.length) (focusWhich === 'last' ? items[items.length - 1] : items[0]).focus();
+    }
+    function closeHelpMenu(returnFocus) {
+      const menu = document.getElementById('oc-help-menu');
+      if (!menu || menu.hidden) return;
+      menu.hidden = true;
+      hiveSyncHelpMenuTrigger();
+      if (returnFocus) {
+        const btn = document.getElementById('welcome-topbar-btn');
+        if (btn) btn.focus();
+      }
+    }
+    function toggleHelpMenu() {
+      const menu = document.getElementById('oc-help-menu');
+      if (!menu) return;
+      if (menu.hidden) openHelpMenu(null); else closeHelpMenu(false);
+    }
+    document.addEventListener('click', function(e) {
+      const wrap = document.getElementById('oc-help-menu-wrap');
+      const menu = document.getElementById('oc-help-menu');
+      if (!wrap || !menu || menu.hidden) return;
+      if (!wrap.contains(e.target)) { closeHelpMenu(false); return; }
+      // Choosing an item runs its action (delegated handler) and closes the menu.
+      if (e.target.closest && e.target.closest('#oc-help-menu [role="menuitem"]')) closeHelpMenu(false);
+    });
+    document.addEventListener('keydown', function(e) {
+      const menu = document.getElementById('oc-help-menu');
+      const btn = document.getElementById('welcome-topbar-btn');
+      if (!menu || !btn) return;
+      if (e.target === btn && menu.hidden && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        openHelpMenu(e.key === 'ArrowUp' ? 'last' : 'first');
+        return;
+      }
+      if (menu.hidden || (!menu.contains(document.activeElement) && document.activeElement !== btn)) return;
+      if (e.key === 'Tab') { closeHelpMenu(false); return; }
+      const items = hiveHelpMenuItems();
+      if (!items.length) return;
+      const idx = items.indexOf(document.activeElement);
+      let next = -1;
+      if (e.key === 'ArrowDown') next = (idx + 1) % items.length;
+      else if (e.key === 'ArrowUp') next = idx <= 0 ? items.length - 1 : idx - 1;
+      else if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = items.length - 1;
+      if (next < 0) return;
+      e.preventDefault();
+      items[next].focus();
+    });
+
     document.addEventListener('click', function(e) {
       const wrap = document.getElementById('oc-gh-avatar-wrap');
       if (wrap && !wrap.contains(e.target)) {
@@ -205,6 +283,49 @@
        that key, and it is NOT in the file, so the owner must have it escrowed
        to restore. With no key configured the server refuses (412) rather than
        producing an unencrypted archive. */
+    /* Übersicht widget export (RFC #22969 S-51). The avatar menu's ⬇ macOS widgets
+       row fetches a ready widget file with this hive's origin, a freshly
+       minted read-only widget token and the skin choice baked in, and shows
+       it in the in-app export viewer (copy-based, like every other export —
+       the dashboard does not synthesize browser file downloads). Minting
+       rotates the hive's single widget token, so a previously exported
+       widget stops updating until it is re-exported; the toast says so.
+       Per-panel and pinned-skin variants come from the same endpoint:
+       ?per_panel=1 and ?skin=<ref>. */
+    async function openWidgetExport() {
+      hiveCloseGHUserMenu();
+      const skin = (typeof window.hiveSkinCurrent === 'function' && window.hiveSkinCurrent()) || '';
+      let resp;
+      try {
+        resp = await fetch('/api/widget/export' + (skin ? ('?skin=' + encodeURIComponent(skin)) : ''), { credentials: 'same-origin', cache: 'no-store' });
+      } catch (e) {
+        showToast('Widget export failed: network error', 'error');
+        return;
+      }
+      if (!resp.ok) {
+        let msg = 'Widget export failed (' + resp.status + ')';
+        try { const d = await resp.json(); if (d && d.error) msg = d.error; } catch (e) { /* non-JSON body */ }
+        showToast(msg, 'error');
+        return;
+      }
+      const data = await resp.json();
+      if (!data || !Array.isArray(data.files) || !data.files.length) {
+        showToast('Widget export returned no files', 'error');
+        return;
+      }
+      if (data.rotated && typeof showToast === 'function') {
+        showToast('A new widget token was minted — previously exported widgets need a re-export to keep updating.', 'info');
+      }
+      const file = data.files[0];
+      hiveExportViewer({
+        title: 'Übersicht widget',
+        filename: file.name,
+        text: file.contents,
+        note: 'Copy this once into ~/Library/Application Support/Übersicht/widgets/' + String(file.name || '').split('/')[0] + '/. After that it updates itself in place (at most once a day) from GET /api/widget/source/<name>, keeping your configuration; set AUTOUPDATE = false inside it to opt out. One widget per panel or a pinned skin: GET /api/widget/export?per_panel=1 (and &skin=<id>).',
+      });
+    }
+    window.openWidgetExport = openWidgetExport;
+
     async function downloadHiveBackup() {
       const btn = document.getElementById('oc-gh-menu-backup');
       if (btn && btn.dataset.busy === '1') return;
@@ -300,9 +421,9 @@
          falls back to an initials avatar and the server-resolved
          display_name. */
       var ghAvatar = roleData.user.indexOf(':') === -1
-        ? 'https://github.com/' + roleData.user + '.png'
+        ? ghAvatarURL(roleData.user)
         : '';
-      showGHAuthState(true, roleData.user, ghAvatar, roleData.role, roleData.display_name);
+      showGHAuthState(true, roleData.user, ghAvatar, roleData.role, roleData.display_name, roleData.github_login);
       return true;
     }
 

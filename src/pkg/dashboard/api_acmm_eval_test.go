@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hivecommons/hive/pkg/adminmcp"
 	"github.com/hivecommons/hive/pkg/dashboard/collect"
 	ghpkg "github.com/hivecommons/hive/pkg/github"
+	"github.com/hivecommons/hive/pkg/issueshape"
 )
 
 // acmmEvalTestLogger returns a quiet logger for these tests.
@@ -637,8 +639,16 @@ func TestHandleACMMEvaluation_JSONShape(t *testing.T) {
 		t.Fatalf("failed to decode response: %v; body=%s", err, rec.Body.String())
 	}
 
-	if eval.CriteriaTotal != len(universalCriteria) {
-		t.Fatalf("CriteriaTotal = %d, want %d (len(universalCriteria))", eval.CriteriaTotal, len(universalCriteria))
+	// CriteriaTotal counts scored criteria only (#20125); the unscored ones
+	// are still listed in CriteriaResults below.
+	scoredCriteria := 0
+	for _, c := range universalCriteria {
+		if c.Scored() {
+			scoredCriteria++
+		}
+	}
+	if eval.CriteriaTotal != scoredCriteria {
+		t.Fatalf("CriteriaTotal = %d, want %d (scored criteria in universalCriteria)", eval.CriteriaTotal, scoredCriteria)
 	}
 	if eval.LastEvaluatedAt == "" {
 		t.Fatal("expected LastEvaluatedAt to be set")
@@ -972,14 +982,38 @@ func TestHandleACMMCreateIssue_BodyFormattingAndLabels(t *testing.T) {
 	}
 }
 
-func TestHandleACMMCreateIssue_LabelCreateFailsButNotAlreadyExists_NoLabelsAssigned(t *testing.T) {
+// acmmLabelServer serves a repository whose label writes fail as failCreate
+// decides (nil error means the create succeeds) and whose label reads find
+// every label but those in absent. It captures the issue create request.
+func acmmLabelServer(t *testing.T, failCreate func(name string) int, absent ...string) (*httptest.Server, *map[string]interface{}) {
+	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/myorg/repo1/labels", func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, `{"message":"some other failure"}`, http.StatusInternalServerError)
+		var label map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&label)
+		name, _ := label["name"].(string)
+		if code := failCreate(name); code != 0 {
+			http.Error(w, `{"message":"label create refused"}`, code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"name": name})
 	})
-	var captured map[string]interface{}
+	mux.HandleFunc("/repos/myorg/repo1/labels/", func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/repos/myorg/repo1/labels/")
+		for _, a := range absent {
+			if name == a {
+				http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"name": name})
+	})
+	captured := &map[string]interface{}{}
 	mux.HandleFunc("/repos/myorg/repo1/issues", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&captured)
+		_ = json.NewDecoder(r.Body).Decode(captured)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"number": 7, "html_url": "https://github.com/myorg/repo1/issues/7",
@@ -987,6 +1021,24 @@ func TestHandleACMMCreateIssue_LabelCreateFailsButNotAlreadyExists_NoLabelsAssig
 	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
+	return ts, captured
+}
+
+func acmmStrings(v interface{}) []string {
+	raw, _ := v.([]interface{})
+	var out []string
+	for _, l := range raw {
+		out = append(out, l.(string))
+	}
+	return out
+}
+
+// A failure to create the acmm label drops only that label: the gap issue
+// keeps ai-fix-requested so it still reaches the work queue, and the
+// response names the label it was filed without instead of reporting a
+// plain create (#25113).
+func TestHandleACMMCreateIssue_LabelCreateFails_KeepsAIFixRequestedAndReportsMissing(t *testing.T) {
+	ts, captured := acmmLabelServer(t, func(string) int { return http.StatusForbidden })
 
 	s := NewServer(0, acmmEvalTestLogger())
 	deps := testDeps(t)
@@ -994,13 +1046,75 @@ func TestHandleACMMCreateIssue_LabelCreateFailsButNotAlreadyExists_NoLabelsAssig
 	s.RegisterAPI(deps)
 
 	rec := doPost(s, "/api/acmm/issue", map[string]interface{}{
-		"repo": "repo1", "criterion_id": "acmm:claude-md",
+		"repo": "repo1", "criterion_id": "acmm:agent-instructions",
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
 	}
-	if captured["labels"] != nil {
-		t.Fatalf("expected no labels field when label creation genuinely failed, got %v", captured["labels"])
+	sent := acmmStrings((*captured)["labels"])
+	if acmmEvalContainsStr(sent, "acmm") || !acmmEvalContainsStr(sent, "ai-fix-requested") {
+		t.Fatalf("issue create labels = %v, want ai-fix-requested without acmm", sent)
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got := acmmStrings(resp["labels_missing"]); len(got) != 1 || got[0] != "acmm" {
+		t.Fatalf("labels_missing = %v, want [acmm]; body=%s", got, rec.Body.String())
+	}
+	if got := acmmStrings(resp["labels"]); acmmEvalContainsStr(got, "acmm") || !acmmEvalContainsStr(got, "ai-fix-requested") {
+		t.Fatalf("labels = %v, want ai-fix-requested without acmm", got)
+	}
+}
+
+// When the create itself cannot ensure ai-fix-requested, the response says
+// so: the owner ruled that a result must never report created with that
+// label silently missing (#24546, #25113).
+func TestHandleACMMCreateIssue_AIFixRequestedCannotBeEnsured_Reported(t *testing.T) {
+	ts, captured := acmmLabelServer(t, func(name string) int {
+		if name == "ai-fix-requested" {
+			return http.StatusForbidden
+		}
+		return 0
+	}, "ai-fix-requested")
+
+	s := NewServer(0, acmmEvalTestLogger())
+	deps := testDeps(t)
+	deps.GHClient = ghpkg.NewClientForTest(ts.URL, "myorg", []string{"repo1"}, acmmEvalTestLogger())
+	s.RegisterAPI(deps)
+
+	rec := doPost(s, "/api/acmm/issue", map[string]interface{}{
+		"repo": "repo1", "criterion_id": "acmm:agent-instructions",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if sent := acmmStrings((*captured)["labels"]); acmmEvalContainsStr(sent, "ai-fix-requested") || !acmmEvalContainsStr(sent, "acmm") {
+		t.Fatalf("issue create labels = %v, want acmm without ai-fix-requested", sent)
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got := acmmStrings(resp["labels_missing"]); !acmmEvalContainsStr(got, "ai-fix-requested") {
+		t.Fatalf("labels_missing = %v, want ai-fix-requested; body=%s", got, rec.Body.String())
+	}
+	if got := acmmStrings(resp["labels"]); acmmEvalContainsStr(got, "ai-fix-requested") {
+		t.Fatalf("labels = %v, must not list a label the issue does not carry", got)
+	}
+}
+
+// The admin MCP batch item carries the same labels_missing field.
+func TestACMMIssueOutcome_CarriesLabelsMissing(t *testing.T) {
+	item := acmmIssueOutcome(adminmcp.ACMMIssueItem{CriterionID: "acmm:agent-instructions"}, acmmFiledIssue{
+		number: 7, url: "https://github.com/myorg/repo1/issues/7", labels: []string{"ai-fix-requested"}, labelsMissing: []string{"acmm"},
+	}, "created")
+	if item.Action != "created" || len(item.LabelsMissing) != 1 || item.LabelsMissing[0] != "acmm" {
+		t.Fatalf("item = %+v, want action created with labels_missing [acmm]", item)
+	}
+	raw, _ := json.Marshal(item)
+	if !strings.Contains(string(raw), `"labels_missing":["acmm"]`) {
+		t.Fatalf("item JSON = %s, want labels_missing", raw)
 	}
 }
 
@@ -1031,7 +1145,7 @@ func TestHandleACMMCreateIssue_LabelAlreadyExists_LabelsStillAssigned(t *testing
 	s.RegisterAPI(deps)
 
 	rec := doPost(s, "/api/acmm/issue", map[string]interface{}{
-		"repo": "repo1", "criterion_id": "acmm:claude-md",
+		"repo": "repo1", "criterion_id": "acmm:agent-instructions",
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
@@ -1046,13 +1160,13 @@ func TestHandleACMMCreateIssue_LabelAlreadyExists_LabelsStillAssigned(t *testing
 func TestHandleACMMCreateIssue_ReusesOpenIssue(t *testing.T) {
 	var criterion *ACMMCriterion
 	for i := range universalCriteria {
-		if universalCriteria[i].ID == "acmm:claude-md" {
+		if universalCriteria[i].ID == "acmm:agent-instructions" {
 			criterion = &universalCriteria[i]
 			break
 		}
 	}
 	if criterion == nil {
-		t.Fatal("fixture criterion acmm:claude-md not found in universalCriteria")
+		t.Fatal("fixture criterion acmm:agent-instructions not found in universalCriteria")
 	}
 	title, _ := acmmIssueContent(criterion)
 
@@ -1119,7 +1233,7 @@ func TestHandleACMMCreateIssue_ReusesOpenIssue(t *testing.T) {
 }
 
 func TestHandleACMMCreateIssue_UnknownLevelNameFallback(t *testing.T) {
-	// acmm:claude-md is a known criterion; if its level had no name entry
+	// acmm:agent-instructions is a known criterion; if its level had no name entry
 	// the handler must fall back to "Unknown" in the issue body. We can't
 	// mutate universalCriteria safely across parallel tests, so instead
 	// verify the fallback function directly covers the same code path used
@@ -1147,7 +1261,7 @@ func TestHandleACMMCreateIssue_GHIssueCreateError(t *testing.T) {
 	s.RegisterAPI(deps)
 
 	rec := doPost(s, "/api/acmm/issue", map[string]interface{}{
-		"repo": "repo1", "criterion_id": "acmm:claude-md",
+		"repo": "repo1", "criterion_id": "acmm:agent-instructions",
 	})
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
@@ -1194,7 +1308,7 @@ func TestHandleACMMCreateIssue_NilConfig(t *testing.T) {
 	s.RegisterAPI(deps)
 
 	rec := doPost(s, "/api/acmm/issue", map[string]interface{}{
-		"repo": "repo1", "criterion_id": "acmm:claude-md",
+		"repo": "repo1", "criterion_id": "acmm:agent-instructions",
 	})
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500 for nil config", rec.Code)
@@ -1290,4 +1404,239 @@ func acmmEvalContainsStr(list []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestCheckCriterion_AnyDepthFindsNestedTests(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/myorg/repo1/git/trees/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"sha": "abc", "truncated": false,
+			"tree": []map[string]interface{}{
+				{"path": "kustomization", "type": "tree"},
+				{"path": "kustomization/tests", "type": "tree"},
+				{"path": "kustomization/tests/app/test.yml", "type": "blob"},
+			},
+		})
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	s := NewServer(0, acmmEvalTestLogger())
+	deps := testDeps(t)
+	deps.GHClient = ghpkg.NewClientForTest(ts.URL, "myorg", []string{"repo1"}, acmmEvalTestLogger())
+	s.RegisterAPI(deps)
+
+	var testSuite, e2e ACMMCriterion
+	for _, c := range universalCriteria {
+		switch c.ID {
+		case "acmm:prereq-test-suite":
+			testSuite = c
+		case "acmm:prereq-e2e":
+			e2e = c
+		}
+	}
+	cache := map[string]map[string]bool{"": {"kustomization": true, "kustomization/": true}}
+	if !s.checkCriterion(t.Context(), "myorg", "repo1", testSuite, cache) {
+		t.Fatal("expected nested kustomization/tests/ to satisfy the test suite criterion")
+	}
+	if s.checkCriterion(t.Context(), "myorg", "repo1", e2e, cache) {
+		t.Fatal("E2E criterion must stay root-only")
+	}
+}
+
+func TestNestedPatternExists_Guards(t *testing.T) {
+	cases := []struct {
+		name      string
+		paths     []string
+		truncated bool
+		patterns  []string
+		want      bool
+	}{
+		{"nested tests dir", []string{"pkg/tests/a_test.go"}, false, []string{"tests/"}, true},
+		{"node_modules excluded", []string{"node_modules/x/tests/a.js"}, false, []string{"tests/"}, false},
+		{"vendor excluded", []string{"vendor/x/spec/a.rb"}, false, []string{"spec/"}, false},
+		{"too deep", []string{"a/b/c/d/e/f/tests/x"}, false, []string{"tests/"}, false},
+		{"nested codecov file not matched", []string{"packages/app/codecov.yml"}, false, []string{"codecov.yml"}, false},
+		{"nested go.mod not matched", []string{"vendor/x/go.mod", "svc/go.mod"}, false, []string{"go.mod"}, false},
+		{"truncated tree falls back to root-only", []string{"pkg/tests/a_test.go"}, true, []string{"tests/"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/repos/myorg/repo1/git/trees/", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				var entries []map[string]interface{}
+				for _, p := range tc.paths {
+					entries = append(entries, map[string]interface{}{"path": p, "type": "blob"})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"sha": "abc", "truncated": tc.truncated, "tree": entries})
+			})
+			ts := httptest.NewServer(mux)
+			t.Cleanup(ts.Close)
+			s := NewServer(0, acmmEvalTestLogger())
+			deps := testDeps(t)
+			deps.GHClient = ghpkg.NewClientForTest(ts.URL, "myorg", []string{"repo1"}, acmmEvalTestLogger())
+			s.RegisterAPI(deps)
+			if got := s.nestedPatternExists(t.Context(), "myorg", "repo1", tc.patterns, map[string]map[string]bool{}); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUniversalCriteria_AgentInstructionsAnySingleFile(t *testing.T) {
+	s := NewServer(0, acmmEvalTestLogger())
+	var c ACMMCriterion
+	for _, u := range universalCriteria {
+		if u.ID == "acmm:agent-instructions" {
+			c = u
+		}
+	}
+	if c.ID == "" {
+		t.Fatal("acmm:agent-instructions criterion missing")
+	}
+	cache := map[string]map[string]bool{"": {"AGENTS.md": true}}
+	if !s.checkCriterion(context.TODO(), "o", "r", c, cache) {
+		t.Fatal("AGENTS.md alone must satisfy the instruction criterion")
+	}
+}
+
+func TestUniversalCriteria_CodeStyleConfigNames(t *testing.T) {
+	s := NewServer(0, acmmEvalTestLogger())
+	var c ACMMCriterion
+	for _, u := range universalCriteria {
+		if u.ID == "acmm:prereq-code-style" {
+			c = u
+		}
+	}
+	for _, name := range []string{".prettierrc.yml", "eslint.config.ts", "biome.jsonc", ".ruff.toml", "stylelint.config.js"} {
+		cache := map[string]map[string]bool{"": {name: true}, "config/checkstyle": {}}
+		if !s.checkCriterion(context.TODO(), "o", "r", c, cache) {
+			t.Errorf("%s should satisfy the code style criterion", name)
+		}
+	}
+}
+
+// acmmTestCriterion returns the universal criterion with id.
+func acmmTestCriterion(t *testing.T, id string) *ACMMCriterion {
+	t.Helper()
+	for i := range universalCriteria {
+		if universalCriteria[i].ID == id {
+			return &universalCriteria[i]
+		}
+	}
+	t.Fatalf("criterion %s missing from universalCriteria", id)
+	return nil
+}
+
+// TestACMMIssueContent_GuidesContributorAgent (#22275): a gap issue names one
+// recommended file, says what must not change, gives a check the agent can
+// run, and still passes CreateIssue's placeholder guard (#22269).
+func TestACMMIssueContent_GuidesContributorAgent(t *testing.T) {
+	for _, tc := range []struct {
+		id, file string
+	}{
+		{"acmm:prereq-code-style", ".editorconfig"},
+		{"acmm:prereq-pr-template", ".github/pull_request_template.md"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			c := acmmTestCriterion(t, tc.id)
+			title, body := acmmIssueContent(c)
+
+			if !strings.HasPrefix(body, "**Summary:** ") {
+				t.Errorf("body does not open with a one-line summary:\n%s", body)
+			}
+			if i, j := strings.Index(body, "**Summary:**"), strings.Index(body, "## ACMM Gap:"); i < 0 || j < 0 || i > j {
+				t.Errorf("summary must come before the ACMM metadata:\n%s", body)
+			}
+			if got := strings.Count(body, "**Recommended file:**"); got != 1 {
+				t.Errorf("body names %d recommended files, want 1:\n%s", got, body)
+			}
+			if !strings.Contains(body, "**Recommended file:** `"+tc.file+"`") {
+				t.Errorf("body does not recommend %s:\n%s", tc.file, body)
+			}
+			// The full pattern list is kept, folded away.
+			if !strings.Contains(body, "<details>") || !strings.Contains(body, "</details>") {
+				t.Errorf("pattern list is not folded into a <details> block:\n%s", body)
+			}
+			for _, p := range c.Patterns {
+				if !strings.Contains(body, "`"+p+"`") {
+					t.Errorf("body lost pattern %q", p)
+				}
+			}
+
+			i := strings.Index(body, "### Do not change")
+			if i < 0 {
+				t.Fatalf("body has no \"Do not change\" section:\n%s", body)
+			}
+			doNotChange := body[i:]
+			if end := strings.Index(doNotChange[len("### Do not change"):], "### "); end >= 0 {
+				doNotChange = doNotChange[:len("### Do not change")+end]
+			}
+			for _, want := range []string{".github/workflows/", "Existing files", "Other files from the ACMM pattern list"} {
+				if !strings.Contains(doNotChange, want) {
+					t.Errorf("\"Do not change\" section lacks %q:\n%s", want, doNotChange)
+				}
+			}
+
+			if !strings.Contains(body, "### Check") || !strings.Contains(body, "git status --short") {
+				t.Errorf("body has no git status --short check step:\n%s", body)
+			}
+
+			for _, text := range []string{title, body} {
+				if span, ok := issueshape.UnsubstitutedTemplatePlaceholder(text); ok {
+					t.Errorf("gap issue carries placeholder %q that CreateIssue refuses", span)
+				}
+			}
+		})
+	}
+
+	codeStyle := acmmTestCriterion(t, "acmm:prereq-code-style")
+	if _, body := acmmIssueContent(codeStyle); !strings.Contains(body, "linter or formatter") {
+		t.Errorf("code-style gap issue does not warn off linter and formatter configs:\n%s", body)
+	}
+	prTemplate := acmmTestCriterion(t, "acmm:prereq-pr-template")
+	if _, body := acmmIssueContent(prTemplate); !strings.Contains(body, "**The hive reads this file.**") ||
+		!strings.Contains(body, "do not invent commands") {
+		t.Errorf("PR-template gap issue does not say the hive reads it:\n%s", body)
+	}
+	if _, body := acmmIssueContent(codeStyle); strings.Contains(body, "**The hive reads this file.**") {
+		t.Errorf("code-style gap issue says the hive reads a file it does not read")
+	}
+}
+
+// TestACMMIssueRecommendationsSatisfyCriterion: an agent that adds exactly
+// the recommended file must close the gap, and the file must not be a
+// workflow, which agents cannot push.
+func TestACMMIssueRecommendationsSatisfyCriterion(t *testing.T) {
+	for id, rec := range acmmIssueRecommendations {
+		c := acmmTestCriterion(t, id)
+		matched := false
+		for _, p := range c.Patterns {
+			if p == rec.file || (strings.HasSuffix(p, "/") && strings.HasPrefix(rec.file, p)) {
+				matched = true
+			}
+		}
+		if !matched {
+			t.Errorf("%s: recommended file %s matches none of its patterns %v", id, rec.file, c.Patterns)
+		}
+		if strings.HasPrefix(rec.file, ".github/workflows/") {
+			t.Errorf("%s: recommends workflow %s, which agents cannot push", id, rec.file)
+		}
+	}
+}
+
+// TestACMMIssueContent_EveryGapIssueHasDoNotChangeAndCheck: the standard
+// sections appear on every gap issue, not only the recommended ones.
+func TestACMMIssueContent_EveryGapIssueHasDoNotChangeAndCheck(t *testing.T) {
+	for i := range universalCriteria {
+		c := &universalCriteria[i]
+		_, body := acmmIssueContent(c)
+		for _, want := range []string{"**Summary:** ", "### Do not change", ".github/workflows/", "git status --short"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s: gap issue lacks %q", c.ID, want)
+			}
+		}
+	}
 }

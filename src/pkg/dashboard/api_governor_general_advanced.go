@@ -1,10 +1,12 @@
 package dashboard
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 )
 
@@ -19,7 +21,8 @@ const (
 
 // handleGovernorGeneralAdvancedGet returns the general-tab advanced settings
 // (governor eval interval and loop pacing, the hive-wide default explain
-// mode, and the attribution-trailer toggle) so the Governor dialog's General tab can prefill
+// mode, the attribution-trailer toggle, the plain-text agent footer toggle,
+// project.description, issues.write_for_floor_tier and the issue-writing agents) so the Governor dialog's General tab can prefill
 // its controls. OWNER-ONLY, matching the rest of the governor-config surface.
 func (s *Server) handleGovernorGeneralAdvancedGet(w http.ResponseWriter, r *http.Request) {
 	if !requireOwnerRole(w, r) {
@@ -29,7 +32,7 @@ func (s *Server) handleGovernorGeneralAdvancedGet(w http.ResponseWriter, r *http
 		jsonError(w, "config unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	jsonResponse(w, generalAdvancedSectionResponse(s.deps.Config))
+	jsonResponse(w, s.generalAdvancedSectionResponse(s.deps.Config))
 }
 
 // handleGovernorGeneralAdvancedPut updates the general-tab advanced settings.
@@ -44,10 +47,28 @@ func (s *Server) handleGovernorGeneralAdvancedPut(w http.ResponseWriter, r *http
 		jsonError(w, "config unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	// Held through the save so a chat proposal Apply (#23516) is bound to
+	// the value it was made against and cannot interleave with a save.
+	s.agentConfigMu.Lock()
+	defer s.agentConfigMu.Unlock()
+	var raw json.RawMessage
 	var body generalAdvancedBody
-	if err := decodeBody(r, &body); err != nil {
+	if err := decodeBody(r, &raw); err != nil || json.Unmarshal(raw, &body) != nil {
 		jsonError(w, "invalid body", http.StatusBadRequest)
 		return
+	}
+	// A chat card Apply carries X-Hive-Chat-Proposal and is checked against
+	// its stored proposal (governor.explain_mode only); without the header
+	// this is a normal save.
+	apply, applyOK := s.chatConfigHiveApplyBegin(w, r, "governor", raw)
+	if !applyOK {
+		return
+	}
+	var viaProposal *chatConfigProposal
+	if apply != nil {
+		w = apply.w
+		defer apply.finish()
+		viaProposal = &apply.p
 	}
 
 	// --- validate before mutating anything ---
@@ -72,6 +93,15 @@ func (s *Server) handleGovernorGeneralAdvancedPut(w http.ResponseWriter, r *http
 		}
 	}
 
+	// project.description is shown on a hub's public listing: refuse markup,
+	// links, extra lines and overlong values with the validator's reason.
+	if body.Description != nil {
+		if err := config.ValidateHiveDescription(*body.Description); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
 	// --- apply ---
 	cfg := s.deps.Config
 	if body.EvalIntervalS != nil {
@@ -86,6 +116,19 @@ func (s *Server) handleGovernorGeneralAdvancedPut(w http.ResponseWriter, r *http
 		v := *body.AttributionTrailer
 		cfg.Governor.AttributionTrailer = &v
 	}
+	// Read on every kick and every issue request: no restart needed.
+	if body.WriteForFloorTier != nil {
+		cfg.Issues.WriteForFloorTier = *body.WriteForFloorTier
+	}
+	// Read when an agent session launches: new sessions pick it up.
+	if body.PlainTextAgentFooter != nil {
+		cfg.Project.PlainTextAgentFooter = *body.PlainTextAgentFooter
+	}
+	// Served on GET /api/contribute/status, which the hub's listing reads on
+	// the next heartbeat. Empty clears it.
+	if body.Description != nil {
+		cfg.Project.Description = strings.TrimSpace(*body.Description)
+	}
 	// Empty is a real value here — it CLEARS the hive default and hands the
 	// question back to HIVE_EXPLAIN_MODE — so this writes whatever was sent
 	// rather than skipping on "".
@@ -96,18 +139,29 @@ func (s *Server) handleGovernorGeneralAdvancedPut(w http.ResponseWriter, r *http
 	if err := s.saveConfig(); err != nil {
 		s.logger.Error("failed to persist config after general-advanced update", "error", err)
 	}
-	s.auditFromRequest(r, "config_governor_general_advanced", auditDetail("section", "general_advanced"), "")
+	s.auditFromRequest(r, "config_governor_general_advanced", chatConfigViaDetail(auditDetail("section", "general_advanced"), viaProposal, viaProposal != nil, "", ""), "")
 	s.refreshAndPersist()
-	jsonResponse(w, generalAdvancedSectionResponse(cfg))
+	jsonResponse(w, s.generalAdvancedSectionResponse(cfg))
 }
 
 // generalAdvancedSectionResponse renders the general-tab advanced settings for
 // the dashboard, resolving attribution_trailer's tri-state to the boolean the
 // hive actually acts on so the UI never has to know the default.
-func generalAdvancedSectionResponse(cfg *config.Config) map[string]interface{} {
+func (s *Server) generalAdvancedSectionResponse(cfg *config.Config) map[string]interface{} {
 	return map[string]interface{}{
 		"eval_interval_s":     cfg.Governor.EvalIntervalS,
 		"attribution_trailer": cfg.Governor.AttributionTrailerEnabled(),
+		// project.plain_text_agent_footer: footers without the emoji.
+		"plain_text_agent_footer": cfg.Project.PlainTextAgentFooter,
+		// project.description: the hive's one-line summary on a hub's listing.
+		"description": cfg.Project.Description,
+		// issues.write_for_floor_tier: how the hive's agents write the work
+		// items they file for contributors. It never changes who may take one.
+		"write_for_floor_tier": cfg.Issues.WriteForFloorTierEnabled(),
+		// The agents whose kicks carry the issue-writing block, with the
+		// backend and model each runs now, shown next to the switch whether
+		// it is on or off. Facts only: nothing is ranked or compared.
+		"write_for_floor_tier_writers": s.issueWritingAgents(cfg),
 		// The CONFIGURED value ("" = no hive default set), so the form can show
 		// "not set" rather than pretending the operator chose the fallback...
 		"explain_mode": cfg.Governor.ExplainMode,
@@ -229,4 +283,58 @@ func (b governorLoopSettings) apply(g *config.GovernorConfig) {
 	if b.ProviderBudgetProbeIntervalS != nil {
 		g.ProviderBudget.ProbeIntervalS = *b.ProviderBudgetProbeIntervalS
 	}
+}
+
+// issueWriterAgent is one agent whose kicks carry the issue-writing block
+// (issues.write_for_floor_tier), with the backend and model it runs now.
+type issueWriterAgent struct {
+	Agent   string `json:"agent"`
+	Backend string `json:"backend"`
+	Model   string `json:"model"`
+}
+
+// issueWritingAgentLister is the scheduler's IssueWritingAgents: the enabled
+// agents whose kick template renders ${WRITING_GUIDE}, from the same
+// template chain the kicks use.
+type issueWritingAgentLister interface {
+	IssueWritingAgents() []string
+}
+
+// issueWritingAgents lists the issue-writing agents with each one's current
+// backend and model: the runtime's, with a backend or model override
+// applied (as the agent cards show it), else the configured ones. It is
+// always a list, empty when the scheduler cannot say.
+func (s *Server) issueWritingAgents(cfg *config.Config) []issueWriterAgent {
+	out := []issueWriterAgent{}
+	if s == nil || s.deps == nil || cfg == nil {
+		return out
+	}
+	lister, ok := s.deps.Scheduler.(issueWritingAgentLister)
+	if !ok || lister == nil {
+		return out
+	}
+	names := lister.IssueWritingAgents()
+	if len(names) == 0 {
+		return out
+	}
+	var statuses map[string]*crux.Process
+	if s.deps.AgentMgr != nil {
+		statuses = s.deps.AgentMgr.AllStatuses()
+	}
+	for _, name := range names {
+		w := issueWriterAgent{Agent: name}
+		if proc := statuses[name]; proc != nil {
+			w.Backend, w.Model = proc.Config.Backend, proc.Config.Model
+			if proc.BackendOverride != "" {
+				w.Backend = proc.BackendOverride
+			}
+			if proc.ModelOverride != "" {
+				w.Model = proc.ModelOverride
+			}
+		} else if a, ok := cfg.Agents[name]; ok {
+			w.Backend, w.Model = a.Backend, a.Model
+		}
+		out = append(out, w)
+	}
+	return out
 }

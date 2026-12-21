@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 )
 
 // fastSessionQueue shortens this server's worker pacing. It is set before any
@@ -424,14 +424,23 @@ func TestSessionsSendIsQueuedUntilThePaneIsIdle(t *testing.T) {
 // fakeQueueClock is a hand-advanced clock for the queue worker's fail-open
 // deadline, so the test never depends on how fast the machine runs.
 type fakeQueueClock struct {
-	mu  sync.Mutex
-	cur time.Time
+	mu    sync.Mutex
+	cur   time.Time
+	reads int
 }
 
 func (c *fakeQueueClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.reads++
 	return c.cur
+}
+
+// Reads is how many times the worker has read the clock so far.
+func (c *fakeQueueClock) Reads() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reads
 }
 
 func (c *fakeQueueClock) Advance(d time.Duration) {
@@ -464,6 +473,13 @@ func TestSessionsSendFailsOpenAfterTheDeadline(t *testing.T) {
 	waitSessionsFor(t, "the worker to pick up the head", func() bool {
 		return sessionOf(t, e, callerRW, id)["queue"].(map[string]any)["items"].([]any)[0].(map[string]any)["delivering"] == true
 	})
+	// The head is marked delivering before waitSessionIdle fixes its deadline
+	// (it first waits out the startup auto-answer), so advancing the clock now
+	// could land before the deadline is taken and push it out of reach. Only
+	// this worker reads the fake clock: once for start, once for the deadline,
+	// then once per poll. A third read means the deadline is fixed and the
+	// worker is polling the busy pane.
+	waitSessionsFor(t, "the worker to fix its deadline", func() bool { return clock.Reads() >= 3 })
 	clock.Advance(deadline - time.Second)
 	e.waitPolls(t, 10)
 	if typed := e.rt.typedTexts(); len(typed) != 0 {
@@ -543,6 +559,25 @@ func TestSessionsQueueCancelBoundsAndEndedSession(t *testing.T) {
 	}
 }
 
+// copilotIdleArrowPane is the bottom of a Copilot CLI 1.0.118 pane at an empty
+// composer (#24217): it draws ❯, not > or ›.
+const copilotIdleArrowPane = ` /data/session-sandbox/workspace/.sessions/482ec700e989/hivecommons/hive [⎇ hive-session/482ec700e989*%]   Run on: This computer ctrl+e change environment
+────────────────────────────────
+❯ 
+────────────────────────────────
+ ← open sidebar · Interactive · Manual Approval · / commands · ? help · tab next tab      Claude Sonnet 5.5`
+
+// copilotQuestionFormPane is Copilot's ask-user form: a bare ❯ above its
+// "esc cancel" footer, which a Send must never be typed into as the answer.
+const copilotQuestionFormPane = ` ○ Asking user Waiting for response
+ Copilot needs information.
+ What would you like me to actually do right now?
+ [Concrete task]  Target repo (if applicable)
+ Concrete task
+ e.g. 'Audit observability in hivecommons/pluk and file a telemetry issue' or 'Just explain the policy above'
+ ❯
+ enter accept · tab next · ctrl+d decline · esc cancel`
+
 func TestSessionPaneIdleHeuristics(t *testing.T) {
 	cases := []struct {
 		name, vendor, pane string
@@ -556,8 +591,15 @@ func TestSessionPaneIdleHeuristics(t *testing.T) {
 		{"claude permission prompt", "claude", "Allow Bash(rm -rf)?\n  1. Yes\n  2. No\n", false},
 		{"codex empty prompt", "codex", "› \n  send ⏎  quit ctrl+c\n", true},
 		{"codex working", "codex", "• Working (3s • esc to interrupt)\n› \n", false},
+		{"codex braille logo over an empty prompt", "codex", "⢀⣾⣿⣿⡿⠛⠋⠉⠉⣹⣿⣿⣶⣄\n  ⠉⠙⠛⠛⠿⣿⣿⠿⠋\n› \n", true},
+		{"lone spinner frame", "claude", "⠋\n> \n", false},
 		{"copilot idle", "copilot", "> \n", true},
 		{"copilot cancel hint", "copilot", "Thinking (ctrl+c to cancel)\n> \n", false},
+		{"copilot empty arrow composer", "copilot", copilotIdleArrowPane, true},
+		{"copilot arrow draft", "copilot", "────────\n❯ draft\n────────\n ← open sidebar · Interactive · / commands", false},
+		{"copilot question form", "copilot", copilotQuestionFormPane, false},
+		{"claude empty arrow composer", "claude", "╭──────────╮\n│ ❯        │\n╰──────────╯\n  ? for shortcuts", true},
+		{"claude arrow draft", "claude", "╭──────────╮\n│ ❯ draft  │\n╰──────────╯\n  ? for shortcuts", false},
 		{"unknown vendor default prompt", "goose", "some output\n❯ \n", true},
 		{"unknown vendor busy", "goose", "esc to interrupt\n❯ \n", false},
 		{"nothing drawn yet", "claude", "", false},

@@ -9,9 +9,12 @@ import (
 	"strings"
 	"time"
 
+	gh "github.com/google/go-github/v72/github"
 	"github.com/hivecommons/hive/pkg/authorkind"
+	itemblocker "github.com/hivecommons/hive/pkg/blocker"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/review"
+	"github.com/hivecommons/hive/pkg/stageengine/prstage"
 	"github.com/hivecommons/hive/pkg/stagelabels"
 )
 
@@ -101,6 +104,10 @@ type PullRequestApprovalEvent struct {
 	// (hivecommons/hive#17863). No hive lane reads the relayed `/lgtm`;
 	// the `/approve` comment carries the attribution they use.
 	LGTMSkipped bool
+	// ParkLabelsOpen lists the park labels (`needs-human`, the 085
+	// needs-decision stage label) the approval could not remove after
+	// retrying: the PR is still parked on GitHub and not merge-eligible.
+	ParkLabelsOpen []string
 	// ReportingError preserves partial progress: the native approval stands,
 	// but comments, labels or stage reporting must be retried/reconciled.
 	ReportingError string
@@ -221,6 +228,11 @@ type PullRequestApprovalOptions struct {
 	// Delegated decisions may not clear a newly arrived hold or sentinel.
 	GuardSentinelLabel string
 	VerifyActorWrite   bool
+	// Delegated says the hive's delegate approved for actor ("Let hive
+	// decide"); it is stored on the record (review.HumanChangeRequest.Delegated)
+	// so the approval never stands in for a person's own, such as the answer
+	// to a changes request the author replied to.
+	Delegated bool
 	// Recorded runs after the durable approval, before optional reporting.
 	Recorded func(PullRequestApprovalEvent)
 	// ReportingTimeout bounds lock admission and network reporting, not fsync.
@@ -316,14 +328,17 @@ func ParsePRApprovalCommandComment(body string) (command, actor, head string, ok
 // prDecisionTarget is what one open-PR read tells a dashboard decision:
 // the head, whether the hive opened the PR, and — when it did not —
 // whether a contributor's hive did (author/clanker), so a direction has a
-// hive to carry it to.
+// hive to carry it to. adoptedInPlace marks a clanker PR the hive adopted
+// in place and can still push (hiveOwnsAdoptedBranch): the direction is
+// the hive's own fixer's, not the contributor's.
 type prDecisionTarget struct {
-	head         string
-	selfAuthored bool
-	clanker      bool
-	author       string
-	labels       []string
-	bodyDigest   string
+	head           string
+	selfAuthored   bool
+	clanker        bool
+	adoptedInPlace bool
+	author         string
+	labels         []string
+	bodyDigest     string
 }
 
 // SetAuthorKindLabels installs the live governor.labels.author resolver.
@@ -332,6 +347,16 @@ func (c *Client) SetAuthorKindLabels(fn func() authorkind.Names) {
 	if c != nil {
 		c.authorKindLabels = fn
 	}
+}
+
+// prAuthorKind reads a PR's author/<kind> stamp under the live
+// governor.labels.author names (default names when none are installed).
+func (c *Client) prAuthorKind(labels []string) authorkind.Kind {
+	names := authorkind.Names{}
+	if c.authorKindLabels != nil {
+		names = c.authorKindLabels()
+	}
+	return authorkind.FromLabels(labels, names)
 }
 
 func (c *Client) openPullRequestDecisionTarget(ctx context.Context, owner, name string, number int) (prDecisionTarget, error) {
@@ -351,19 +376,129 @@ func (c *Client) openPullRequestDecisionTarget(ctx context.Context, owner, name 
 		t.head = strings.TrimSpace(pr.GetHead().GetSHA())
 	}
 	t.labels = issueLabelNames(pr.Labels)
-	names := authorkind.Names{}
-	if c.authorKindLabels != nil {
-		names = c.authorKindLabels()
-	}
-	kind := authorkind.FromLabels(t.labels, names)
+	kind := c.prAuthorKind(t.labels)
 	t.selfAuthored = c.isHiveAccount(pr.GetUser()) || kind == authorkind.Hive
 	if !t.selfAuthored {
 		// Require the repository's classification stamp here. PR-body
 		// markers are author-controlled hints for the sweep, not sufficient
 		// evidence to accept a dashboard direction on a person's PR.
 		t.clanker = kind == authorkind.Clanker
+		t.adoptedInPlace = t.clanker && c.hiveOwnsAdoptedBranch(ctx, owner, name, number, t.head, pr)
 	}
 	return t, nil
+}
+
+// hiveOwnsAdoptedBranch reports whether the hive adopted repo#number in
+// place and still owns and can push its branch at head, so a maintainer's
+// direction is its own fixer's to carry rather than the contributor's
+// (projectbluefin/utah-packages#1309 was decided "hive's fixer: ..." and
+// then returned to the contributor at 072). It reads the stage store the
+// sweep keeps and the blocker ledger the fixer reports to, and applies
+// adoptedBranchOwned. Anything it cannot confirm keeps the contributor's
+// routing.
+func (c *Client) hiveOwnsAdoptedBranch(ctx context.Context, owner, name string, number int, head string, pr *gh.PullRequest) bool {
+	if c == nil || pr == nil {
+		return false
+	}
+	repo := owner + "/" + name
+	rec, ok := stagelabels.Shared().Get(stagelabels.Key(repo, number))
+	if !ok {
+		return false
+	}
+	headRepo := strings.TrimSpace(pr.GetHead().GetRepo().GetFullName())
+	// A deleted fork (no head repo) reads as a fork nobody can push.
+	push := prstage.AdoptedPushFacts{Fork: headRepo == "" || !strings.EqualFold(headRepo, repo), MaintainerCanModify: pr.GetMaintainerCanModify()}
+	if push.Fork && push.MaintainerCanModify {
+		// The App cannot push a fork whose diff changes .github/workflows/
+		// (projectbluefin/testsuite#1037), and nothing may be recorded about
+		// it yet: list the files as the dashboard's delegate does. A list
+		// that cannot be read or is incomplete is not confirmation.
+		wf, ok := c.prChangesWorkflowPath(ctx, owner, name, number, pr.GetChangedFiles())
+		if !ok {
+			return false
+		}
+		push.WorkflowPath = wf
+	}
+	if e, ok := itemblocker.Shared().Get(repo, number); ok && e.Blocks() && e.Blocker.Kind.IsCapability() {
+		push.Capability = e.Blocker.Kind.Short()
+	}
+	return adoptedBranchOwned(rec, head, push)
+}
+
+// prChangesWorkflowPath reports whether the PR's diff changes a file under
+// .github/workflows/, and whether the whole file list was read (changed is
+// GitHub's changed_files count; a shorter list is not the whole diff).
+func (c *Client) prChangesWorkflowPath(ctx context.Context, owner, name string, number, changed int) (workflow, ok bool) {
+	if c == nil || c.client == nil {
+		return false, false
+	}
+	seen := 0
+	opts := &gh.ListOptions{PerPage: listPerPage}
+	for {
+		page, resp, err := c.client.PullRequests.ListFiles(WithRESTCaller(ctx, "hive:pr_decision_adopted"), owner, name, number, opts)
+		if err != nil {
+			return false, false
+		}
+		for _, f := range page {
+			seen++
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(f.GetFilename())), ".github/workflows/") {
+				return true, true
+			}
+		}
+		if resp == nil || resp.NextPage == 0 {
+			break
+		}
+		opts.Page = resp.NextPage
+	}
+	return false, seen >= changed
+}
+
+// adoptedBranchOwned is the rule the PR-decision relay routes by: whether
+// the hive adopted a PR in place and still owns and can push its branch at
+// head, so a direction on that head is its own fixer's. push carries the
+// PR's shape (fork, maintainer edits, whether a fork's diff changes
+// .github/workflows/)
+// and any capability blocker; the record's half is filled here. It holds
+// only for an in-place adoption (never a supersession, whose copy PR takes
+// the fixes) at a head the adoption settled on or the hive recorded
+// pushing, with no escalation on that head a decision would not release
+// (prstage.AdoptionEscalationOutlastsDecision) and no push refusal
+// (prstage.AdoptedPushFacts.Refusal, the same rule the dashboard's
+// delegate reads). A head the contributor pushed since the last sweep is
+// not owned. The yielded-head mark is not consulted: a yield clears the
+// adoption itself, and the hive may adopt the same head again.
+func adoptedBranchOwned(rec stagelabels.Record, head string, push prstage.AdoptedPushFacts) bool {
+	head = strings.TrimSpace(head)
+	if head == "" || !rec.AdoptedInPlace() || rec.AdoptedBy > 0 || rec.Superseded() {
+		return false
+	}
+	if head != rec.AdoptedHead && !rec.HivePushedHead(head) {
+		return false
+	}
+	if rec.AdoptionEscalated(head) && prstage.AdoptionEscalationOutlastsDecision(rec.AdoptEscalatedReason) {
+		return false
+	}
+	push.FromRecord(rec, head)
+	return push.Refusal() == ""
+}
+
+// PullRequestDirectionReachesHiveFixer reports whether a direction recorded
+// on repo#number now would go to the hive's own fixer: the answer
+// RecordOperatorPullRequestDecision routes by for a contributor's PR the
+// hive adopted in place (hiveOwnsAdoptedBranch). The delegate reads it
+// before posting, so its comment does not promise the fixer where the
+// relay will route the direction elsewhere or refuse it. A read error is
+// false.
+func (c *Client) PullRequestDirectionReachesHiveFixer(ctx context.Context, repo string, number int) bool {
+	if c == nil || c.client == nil || number <= 0 {
+		return false
+	}
+	owner, name := c.splitRepo(repo)
+	if validateRepoRef(owner, name) != nil {
+		return false
+	}
+	t, err := c.openPullRequestDecisionTarget(ctx, owner, name, number)
+	return err == nil && t.adoptedInPlace
 }
 
 func (c *Client) operatorPRTarget(repo string, number int, actor, what string) (owner, name string, err error) {
@@ -431,6 +566,12 @@ func (c *Client) RecordOperatorPullRequestApprovalWith(ctx context.Context, repo
 		}
 	}
 	full := owner + "/" + name
+	// The approval posts `/lgtm` and `/approve` and releases the PR to the
+	// merge gate, so an open change request refuses it unless the operator
+	// recorded an audited override first (#20067).
+	if err := c.GateChangesRequested(ctx, full, number, ChangesRequestedGateActionApprove, PRAuditPathDashboard); err != nil {
+		return PullRequestApprovalEvent{}, err
+	}
 	event := PullRequestApprovalEvent{Repo: full, Number: number, HeadSHA: head, Actor: actor, ProwManaged: ProwManagedLabels(labels)}
 	if opts.HumanChangeRequests != nil {
 		if head == "" {
@@ -440,6 +581,7 @@ func (c *Client) RecordOperatorPullRequestApprovalWith(ctx context.Context, repo
 			Repo: full, Number: number, HeadSHA: head, BodyDigest: target.bodyDigest,
 			Source: review.HumanChangeRequestSourceDecision, SourceID: operatorDecisionMarkerID,
 			Actor: actor, Body: prDecisionApproveBody, Kind: review.HumanChangeRequestKindApprove,
+			Delegated: opts.Delegated,
 		}
 		start := time.Now()
 		if err := opts.HumanChangeRequests.Record(req); err != nil {
@@ -479,7 +621,9 @@ const defaultApprovalReportingTimeout = 15 * time.Second
 func (c *Client) reportOperatorPullRequestApproval(ctx context.Context, owner, name string, number int, actor, head string, selfAuthored bool, labels []string, opts PullRequestApprovalOptions, event *PullRequestApprovalEvent) error {
 	full := owner + "/" + name
 	if opts.LiftNeedsHuman {
-		event.NeedsHumanLifted = slices.Contains(c.liftPRDecisionParkLabels(ctx, full, number, head, labels), issueNeedsHumanLabel)
+		lifted, failed := c.liftPRDecisionParkLabels(ctx, full, number, head, labels)
+		event.NeedsHumanLifted = slices.Contains(lifted, issueNeedsHumanLabel)
+		event.ParkLabelsOpen = failed
 	}
 	if label := strings.TrimSpace(opts.SentinelLabel); label != "" {
 		if labelPresent(labels, label) {
@@ -497,7 +641,7 @@ func (c *Client) reportOperatorPullRequestApproval(ctx context.Context, owner, n
 		event.SentinelAcknowledged = c.RecordReviewEvidenceSentinelAck(full, number, head, actor, now())
 	}
 	if event.Recorded {
-		event.Stage = c.applyPRDecisionStage(ctx, owner, name, number, head, actor, prDecisionApprove, selfAuthored)
+		event.Stage = c.applyPRDecisionStage(ctx, owner, name, number, head, actor, prDecisionApprove, selfAuthored, false)
 		c.logPRDecision(full, number, head, actor, prDecisionApprove, event.Stage, false)
 	}
 	prowRejected, err := c.prowRejectedHiveCommands(ctx, owner, name, number)
@@ -520,7 +664,8 @@ func (c *Client) reportOperatorPullRequestApproval(ctx context.Context, owner, n
 		// the sentinel/workflow-approval readers key on; once posted for a
 		// head it is not posted again (CommandsSkipped above).
 		for _, command := range commands {
-			if err := c.CreateIssueComment(ctx, full, number, renderPRApprovalCommandComment(command, actor, head)); err != nil {
+			body := renderPRApprovalCommandComment(command, actor, head)
+			if err := retryApprovalWrite(ctx, func() error { return c.CreateIssueComment(ctx, full, number, body) }); err != nil {
 				return fmt.Errorf("posting %s on %s/%s#%d: %w", command, owner, name, number, err)
 			}
 		}
@@ -528,6 +673,9 @@ func (c *Client) reportOperatorPullRequestApproval(ctx context.Context, owner, n
 			c.logger.Info("pull request approval commands posted by dashboard decision", "repo", event.Repo, "pr", number, "actor", actor, "head", head, "lgtm_skipped_self_authored", event.LGTMSkipped)
 		}
 		event.ProwRejected = c.awaitProwRejection(ctx, owner, name, number, event.ProwManaged)
+	}
+	if len(event.ParkLabelsOpen) > 0 {
+		return errors.Join(ctx.Err(), fmt.Errorf("could not remove %s from %s/%s#%d", strings.Join(event.ParkLabelsOpen, ", "), owner, name, number))
 	}
 	return ctx.Err()
 }
@@ -564,9 +712,17 @@ func ProwManagedLabels(labels []string) bool {
 const prDecisionApproveBody = "approve"
 
 func (c *Client) warnOperatorApproval(what, repo string, number int, head string, err error) {
-	if c.logger != nil {
-		c.logger.Warn("dashboard approval: "+what, "repo", repo, "pr", number, "head", head, "error", err)
+	if c.logger == nil {
+		return
 	}
+	// A reporting budget that ran out is transient: the native approval
+	// stands, ReportingError carries it and the reconcile retries. Warning
+	// per timeout fed the repeated-error self-reporter (#21828).
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		c.logger.Info("dashboard approval: "+what+"; will retry", "repo", repo, "pr", number, "head", head, "error", err)
+		return
+	}
+	c.logger.Warn("dashboard approval: "+what, "repo", repo, "pr", number, "head", head, "error", err)
 }
 
 // RecordOperatorPullRequestDecision records a maintainer's direction on an
@@ -579,10 +735,28 @@ func (c *Client) warnOperatorApproval(what, repo string, number int, head string
 // direction is carried to that contributor's hive
 // instead: it stands as a changes-requested review on the head, the PR
 // goes to 072 returned-to-contributor and the contributor nudge delivers
-// the text (hivecommons/hive#15159). A PR a person opened has no hive to
+// the text (hivecommons/hive#15159), unless the hive adopted that PR in
+// place and still owns its branch (hiveOwnsAdoptedBranch): then the hive's
+// own fixer takes the text, the PR stays at 074 adopted-by-hive and the
+// contributor is not addressed. A PR a person opened has no hive to
 // carry it: ErrPullRequestNotHiveAuthored, leave a review instead. The
 // caller is responsible for having verified actor's write access.
 func (c *Client) RecordOperatorPullRequestDecision(ctx context.Context, repo string, number int, actor, decision string, store review.HumanChangeRequestStore) (PullRequestDecisionEvent, error) {
+	return c.RecordOperatorPullRequestDecisionWith(ctx, repo, number, actor, decision, store, PullRequestDecisionOptions{})
+}
+
+// PullRequestDecisionOptions are the optional facts a recorded direction
+// carries.
+type PullRequestDecisionOptions struct {
+	// Delegated says the hive's delegate wrote the direction for actor
+	// ("Let hive decide"); it is stored on the record
+	// (review.HumanChangeRequest.Delegated).
+	Delegated bool
+}
+
+// RecordOperatorPullRequestDecisionWith is RecordOperatorPullRequestDecision
+// plus opts.
+func (c *Client) RecordOperatorPullRequestDecisionWith(ctx context.Context, repo string, number int, actor, decision string, store review.HumanChangeRequestStore, opts PullRequestDecisionOptions) (PullRequestDecisionEvent, error) {
 	owner, name, err := c.operatorPRTarget(repo, number, actor, "RecordOperatorPullRequestDecision")
 	if err != nil {
 		return PullRequestDecisionEvent{}, err
@@ -613,14 +787,15 @@ func (c *Client) RecordOperatorPullRequestDecision(ctx context.Context, repo str
 		return PullRequestDecisionEvent{}, ErrPullRequestNotHiveAuthored
 	}
 	req := review.HumanChangeRequest{
-		Repo:     owner + "/" + name,
-		Number:   number,
-		HeadSHA:  head,
-		Source:   review.HumanChangeRequestSourceDecision,
-		SourceID: operatorDecisionMarkerID,
-		Actor:    actor,
-		Body:     decision,
-		Kind:     mode.kind(),
+		Repo:      owner + "/" + name,
+		Number:    number,
+		HeadSHA:   head,
+		Source:    review.HumanChangeRequestSourceDecision,
+		SourceID:  operatorDecisionMarkerID,
+		Actor:     actor,
+		Body:      decision,
+		Kind:      mode.kind(),
+		Delegated: opts.Delegated,
 	}
 	// Record before replying: a reply without a record would promise a fix
 	// nothing is queued to make.
@@ -628,16 +803,21 @@ func (c *Client) RecordOperatorPullRequestDecision(ctx context.Context, repo str
 		return PullRequestDecisionEvent{}, fmt.Errorf("recording dashboard decision on %s/%s#%d: %w", owner, name, number, err)
 	}
 	event := PullRequestDecisionEvent{Repo: owner + "/" + name, Number: number, HeadSHA: head, Actor: actor, Decision: decision, Mode: string(mode), ToContributor: target.author}
-	if selfAuthored {
+	if selfAuthored || target.adoptedInPlace {
 		event.ToContributor = ""
 	}
+	event.AdoptedInPlace = target.adoptedInPlace
 	// The decision answers the park: the labels that asked for it come off
 	// in the same write, or the next label-derived pass re-parks the row
 	// the person just un-parked.
-	event.ParkLabelsLifted = len(c.liftPRDecisionParkLabels(ctx, event.Repo, number, head, labels))
-	stage := c.applyPRDecisionStage(ctx, owner, name, number, head, actor, mode, selfAuthored)
+	lifted, _ := c.liftPRDecisionParkLabels(ctx, event.Repo, number, head, labels)
+	event.ParkLabelsLifted = len(lifted)
+	stage := c.applyPRDecisionStage(ctx, owner, name, number, head, actor, mode, selfAuthored, target.adoptedInPlace)
 	reply := renderPRDecisionReply(actor, head, mode)
-	if !selfAuthored {
+	switch {
+	case target.adoptedInPlace:
+		reply = renderPRDecisionAdoptedReply(actor, head, decision)
+	case !selfAuthored:
 		reply = renderPRDecisionToContributorHiveReply(actor, head, target.author, decision)
 	}
 	body := reply + "\n\n_Recorded from the hive dashboard._"
@@ -654,20 +834,51 @@ func (c *Client) RecordOperatorPullRequestDecision(ctx context.Context, repo str
 var prDecisionParkLabels = []string{issueNeedsHumanLabel, stagelabels.NeedsDecision.Label(), NeedsDecisionStageLabel}
 
 // liftPRDecisionParkLabels removes every prDecisionParkLabels entry present
-// in labels from repo#number and returns the ones it removed. A failed
-// removal is logged, not returned: the decision record stands and the
-// stage engine's park-lift derives the same answer.
-func (c *Client) liftPRDecisionParkLabels(ctx context.Context, repo string, number int, head string, labels []string) []string {
-	var lifted []string
+// in labels from repo#number, retrying each removal a bounded number of
+// times, and returns the ones it removed and the ones it could not. A failed
+// removal is logged; the decision record stands, and the caller surfaces the
+// still-worn labels instead of reporting the PR as released.
+func (c *Client) liftPRDecisionParkLabels(ctx context.Context, repo string, number int, head string, labels []string) (lifted, failed []string) {
 	for _, label := range prDecisionParkLabels {
 		if !labelPresent(labels, label) {
 			continue
 		}
-		if err := c.RemoveLabel(ctx, repo, number, label); err != nil {
+		if err := retryApprovalWrite(ctx, func() error { return c.RemoveLabel(ctx, repo, number, label) }); err != nil {
 			c.warnOperatorApproval(label+" not lifted", repo, number, head, err)
+			failed = append(failed, label)
 			continue
 		}
 		lifted = append(lifted, label)
 	}
-	return lifted
+	return lifted, failed
+}
+
+// approvalWriteAttempts bounds how often one GitHub write of an approval
+// (label removal, relayed command) is tried; approvalWriteRetryDelay is the
+// pause before the first retry and grows linearly. Both are variables so
+// tests do not sleep.
+var (
+	approvalWriteAttempts   = 3
+	approvalWriteRetryDelay = 750 * time.Millisecond
+)
+
+// retryApprovalWrite runs write until it succeeds, the attempts are used up
+// or ctx ends. Pacing sheds a write for a short window, so a brief retry
+// recovers the common failure without leaving the approval half-applied.
+func retryApprovalWrite(ctx context.Context, write func() error) error {
+	var err error
+	for attempt := 1; attempt <= approvalWriteAttempts; attempt++ {
+		if err = write(); err == nil {
+			return nil
+		}
+		if attempt == approvalWriteAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(attempt) * approvalWriteRetryDelay):
+		}
+	}
+	return err
 }

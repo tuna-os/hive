@@ -1,8 +1,7 @@
     // ── Customers: a profile per person (hivecommons/hive#18742) ──
-    // GET /api/customers returns the viewer's own profile ("me") and, for
-    // the owner and read-write users, every customer and every suggested
-    // person. A read-only user sees only "me" and edits it through
-    // POST /api/customers/me/edit. Nothing shown here leaves the hive.
+    // GET /api/customers returns every customer and every suggested person
+    // to the owner, mergers and read-write users; the server refuses every
+    // other role, so the page never asks. Nothing shown here leaves the hive.
     const CUSTOMERS_POLL_MS = 60000;
     const CUSTOMERS_KIND_LABELS = {
       hive_user: 'Hive user', github: 'GitHub', email: 'Email', git_email: 'Git email', discord: 'Discord',
@@ -16,9 +15,17 @@
     const CUSTOMERS_ORIGIN_LABELS = { hive_user: 'hive user', manual: 'added by hand', accepted: 'accepted suggestion' };
     // The short origin pill on a row; the long wording stays in its tooltip.
     const CUSTOMERS_ORIGIN_SHORT = { hive_user: 'hive user', manual: 'added', accepted: 'accepted' };
+    // Long names of the public sources an affiliation suggestion can come from
+    // (customers.enrichment); the chip shows the short key.
+    const CUSTOMERS_AFFILIATION_SOURCES = { gitdm: 'cncf/gitdm', crowddev: 'crowd.dev (LFX Insights)' };
     // A row shows this many identity pills and tag pills, then "+N".
     const CUSTOMERS_SOURCE_PILLS_SHOWN = 2;
     const CUSTOMERS_TAG_PILLS_SHOWN = 3;
+    // A row that moved by less than this after a re-draw is left alone.
+    const CUSTOMERS_ANCHOR_MIN_DELTA_PX = 1;
+    // When an opened profile starts below the bottom of the screen, the page
+    // scrolls just enough to show this much of its top, and no more.
+    const CUSTOMERS_REVEAL_PX = 48;
     // A GitHub login: letters, digits and single hyphens, at most 39 long.
     const CUSTOMERS_GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
     // The avatar box is 28 CSS pixels (see .customers-avatar); the picture is
@@ -28,7 +35,8 @@
     const CUSTOMERS_EVIDENCE_SHOWN = 5;
     let _customersData = null;
     let _customersError = '';
-    // The open profile; null shows the list.
+    // The profile open under its row, or null when every row is collapsed. It
+    // survives a refresh: the list is drawn again around it.
     let _customersOpen = null;
     // The open profile's timeline, read from the customer graph
     // (POST /api/graph) a page at a time.
@@ -46,20 +54,62 @@
     function customersIsFull() { return !!(_customersData && _customersData.full); }
     function customersIsOwner() { return !!(_customersData && _customersData.owner); }
 
-    // ── Visibility: the section shows only while customers are enabled ──
+    // ── Role gate: customer information is owner, merger and read-write ──
+    // The server refuses every customers route below read-write, so the page
+    // never asks: no fetch, no poll, no skeleton. Until /api/role settles the
+    // role is unknown and treated as read-only (fail closed, like the
+    // server). The gate is the CUSTOMERS_ROLE_DENIED_CLASS on the section,
+    // never the dashboard hide-preference (dashboard-section-hidden), which
+    // a viewer can toggle back on from the sidebar.
+    const CUSTOMERS_ROLE_DENIED_CLASS = 'customers-role-denied';
+    const CUSTOMERS_ROLE_DENIED_OPEN_CLASS = 'customers-role-denied-open';
+    const CUSTOMERS_ROLE_DENIED_TEXT = 'Customers are not available for your role.';
+    function customersRoleKnown() { return window._hiveRoleSettled === true || window._hiveRole !== undefined; }
+    function customersViewerAllowed() { return typeof dashboardRoleAtLeast === 'function' && dashboardRoleAtLeast(window._hiveRole || 'read', 'read-write'); }
+    function customersRoleDenied() { return customersRoleKnown() && !customersViewerAllowed(); }
+    // A deep link (#section-customers-section) is an explicit visit: a denied
+    // role sees the panel that says so, never a list, a spinner or a
+    // half-rendered section.
+    function customersDeepLinked() { return String(location.hash || '').split('?')[0] === '#section-customers-section'; }
+
+    // ── Visibility: the section shows only while customers are enabled and
+    // the viewer's role may see it ──
     function customersApplyVisibility() {
-      const on = customersIsEnabled();
+      const denied = customersRoleDenied();
+      const on = !denied && customersIsEnabled();
+      const reveal = denied && customersDeepLinked();
+      const show = on || reveal;
       const el = document.getElementById('customers-section');
       const nav = document.querySelector('.oc-nav-item[data-section="customers-section"]');
-      const changed = (el && el.hidden === on) || (nav && nav.hidden === on);
-      if (el) el.hidden = !on;
+      const changed = (el && el.hidden === show) || (nav && nav.hidden === on);
+      if (el) {
+        el.classList.toggle(CUSTOMERS_ROLE_DENIED_CLASS, denied);
+        el.classList.toggle(CUSTOMERS_ROLE_DENIED_OPEN_CLASS, reveal);
+        el.hidden = !show;
+      }
       if (nav) nav.hidden = !on;
       if (changed && typeof dashboardApplyLayout === 'function' && typeof dashboardLayoutNormalize === 'function') {
         dashboardApplyLayout(dashboardLayoutNormalize(dashboardLayoutRead()));
       }
     }
 
+    // A denied viewer who follows a deep link gets the explicit panel, the
+    // same way ocNavigate unhides a section it is asked to show: the viewer's
+    // own hide-preference must not keep the answer invisible either.
+    function customersRevealDeniedPanel() {
+      if (!customersRoleDenied() || !customersDeepLinked()) return;
+      if (typeof dashboardSectionHidden === 'function' && typeof dashboardSetSectionHidden === 'function' && dashboardSectionHidden('customers-section')) {
+        dashboardSetSectionHidden('customers-section', false);
+      }
+      renderCustomers();
+      const el = document.getElementById('customers-section');
+      if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView();
+    }
+
     async function fetchCustomers() {
+      // A role the server will refuse is never asked: the one request that
+      // could leak is not made.
+      if (customersRoleKnown() && !customersViewerAllowed()) { customersApplyVisibility(); return; }
       try {
         const r = await fetch('/api/customers');
         const data = await r.json().catch(() => ({}));
@@ -75,8 +125,27 @@
       customersApplyVisibility();
       renderCustomers();
     }
-    dashboardScheduleWork('customers', fetchCustomers).catch(console.error);
-    dashboardSetInterval('customers', fetchCustomers, CUSTOMERS_POLL_MS);
+
+    // The poll starts only for a role the server will answer.
+    let _customersPollStarted = false;
+    function customersStartPolling() {
+      if (_customersPollStarted || !customersViewerAllowed()) return;
+      _customersPollStarted = true;
+      dashboardScheduleWork('customers', fetchCustomers).catch(console.error);
+      dashboardSetInterval('customers', fetchCustomers, CUSTOMERS_POLL_MS);
+    }
+    function customersOnRoleReady() {
+      customersApplyVisibility();
+      if (customersRoleDenied()) { customersRevealDeniedPanel(); return; }
+      customersStartPolling();
+    }
+    (window._hiveRoleListeners = window._hiveRoleListeners || []).push(customersOnRoleReady);
+    window.addEventListener('hashchange', function () {
+      customersApplyVisibility();
+      customersRevealDeniedPanel();
+    });
+    customersApplyVisibility();
+    if (customersRoleKnown()) customersOnRoleReady();
 
     async function customersRequest(method, path, body) {
       const init = { method: method };
@@ -142,7 +211,7 @@
     // What the panel remembers across a refresh: which disclosures are open
     // (the Suggested group and each "Why is this suggested?"), which groups
     // are expanded, and which picker is showing.
-    let _customersUi = { open: {}, expanded: {}, picker: '', profilePicker: false };
+    let _customersUi = { open: {}, expanded: {}, picker: '', profilePicker: false, focusRow: '', anchorRow: '', revealRow: '' };
 
     function customersInitial(name) {
       const m = /[A-Za-z0-9]/.exec(String(name || ''));
@@ -174,7 +243,7 @@
       const face = icon || escapeHtml(customersInitial(name));
       let img = '';
       if (login && CUSTOMERS_GITHUB_LOGIN.test(login) && customersAvatarsOn()) {
-        img = '<img class="customers-avatar-img" src="https://github.com/' + encodeURIComponent(login) + '.png?size=' + CUSTOMERS_AVATAR_FETCH_PX + '" alt="' + escapeHtml(name) + '" width="' + CUSTOMERS_AVATAR_PX + '" height="' + CUSTOMERS_AVATAR_PX + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-error-action="gh19">';
+        img = '<img class="customers-avatar-img" src="' + ghAvatarURL(login, CUSTOMERS_AVATAR_FETCH_PX) + '" alt="' + escapeHtml(name) + '" width="' + CUSTOMERS_AVATAR_PX + '" height="' + CUSTOMERS_AVATAR_PX + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-error-action="gh19">';
       }
       return '<span class="customers-avatar"' + (title ? ' title="' + escapeHtml(title) + '"' : '') + '><span class="customers-initial" aria-hidden="true">' + face + '</span>' + img + '</span>';
     }
@@ -194,6 +263,125 @@
       return ids.slice(0, CUSTOMERS_SOURCE_PILLS_SHOWN).map(i =>
         '<span class="kc-pill customers-pill customers-source" data-kind="' + escapeHtml(i.kind) + '" data-claimed="' + (i.claimed ? 'true' : 'false') + '" title="' + escapeHtml(label(i)) + '">' + escapeHtml(i.value) + '</span>').join('') +
         customersMorePill(ids.slice(CUSTOMERS_SOURCE_PILLS_SHOWN).map(label));
+    }
+
+    // The optional descriptive fields of a profile, in display order.
+    const CUSTOMERS_PROFILE_FIELDS = [
+      { key: 'real_name', label: 'Real name', max: 120 },
+      { key: 'organization', label: 'Organization', max: 120 },
+      { key: 'location', label: 'Location', max: 120 },
+      { key: 'country', label: 'Country (code or name)', max: 120 }
+    ];
+
+    // CUSTOMERS_REFRESH_RELOAD_MS: how long after "Refresh from profiles" for
+    // everyone the list is read again, so the first pass shows.
+    const CUSTOMERS_REFRESH_RELOAD_MS = 5000;
+
+    // CUSTOMERS_PROFILE_SOURCES: the forge a profile-fill value was read
+    // from, by the rule it carries (#19302).
+    const CUSTOMERS_PROFILE_SOURCES = { github_profile: 'GitHub', ghe_profile: 'GitHub Enterprise', gitlab_profile: 'GitLab', gitea_profile: 'Gitea', linear_profile: 'Linear' };
+
+    // customersFieldSourceLabel: the forge an automatic field came from, or
+    // '' for anything else.
+    function customersFieldSourceLabel(f) {
+      return (f && Object.prototype.hasOwnProperty.call(CUSTOMERS_PROFILE_SOURCES, f.rule)) ? CUSTOMERS_PROFILE_SOURCES[f.rule] : '';
+    }
+
+    // customersFieldProvenance: where an automatic field came from, for its
+    // tooltip: the source, the login it was read for and when.
+    function customersFieldProvenance(f) {
+      if (f && f.rule === 'location') return 'Derived from the location';
+      if (f && f.rule === 'gitdm_auto_accepted') return 'Auto-accepted from cncf/gitdm (a GitHub login match, auto-accept policy gitdm_high). Dismiss clears it.';
+      const label = customersFieldSourceLabel(f) || 'GitHub';
+      let t = 'From the public ' + label + ' profile';
+      if (f && f.login) t += ' of ' + f.login;
+      if (f && f.rule) t += ' (source=' + f.rule + ')';
+      if (f && typeof f.at === 'string' && f.at) t += ', fetched ' + f.at.slice(0, 10);
+      return t;
+    }
+
+    function customersProfileValue(p, key) {
+      const f = (p && p.profile && p.profile[key]) || {};
+      return typeof f.value === 'string' ? f.value : '';
+    }
+
+    // CUSTOMERS_HUB_LABELS: where a hub value came from, by its rule
+    // (pkg/customers HubLabel, #19306). A hub value without a known rule was
+    // shared with consent.
+    const CUSTOMERS_HUB_LABELS = {
+      hub_consent: 'from hub: entered by the person, shared with consent',
+      hub_person: 'from hub: entered by the person',
+      hub_admin: 'from hub: set by a hub admin',
+      hub_email_domain: 'from hub: derived from an organization email domain',
+      hub_browser_language: 'from hub: inferred from browser language',
+      hub_unrecorded: 'from hub: source not recorded'
+    };
+    function customersHubLabel(f) {
+      return CUSTOMERS_HUB_LABELS[(f && f.rule) || ''] || CUSTOMERS_HUB_LABELS.hub_consent;
+    }
+
+    // customersOrgPill: the organization as one small pill, with where it came
+    // from in its tooltip. Nothing is shown when there is none.
+    function customersOrgPill(p) {
+      const v = customersProfileValue(p, 'organization');
+      if (!v) return '';
+      const f = p.profile.organization;
+      const why = f.source === 'manual' ? 'Set by ' + (f.by || 'a person') : (f.source === 'hub' ? customersHubLabel(f) : customersFieldProvenance(f));
+      const src = f.source === 'manual' || f.source === 'hub' ? f.source : 'auto';
+      return '<span class="kc-pill customers-pill customers-org" data-source="' + src + '" title="' + escapeHtml('Organization - ' + why) + '">' + escapeHtml(v) + '</span>';
+    }
+
+    // customersFlagEmoji: the flag for an ISO 3166 alpha-2 code, or '' when the
+    // code is not two letters. Some systems draw the flag as the two letters,
+    // so the code is always shown as text beside it.
+    function customersFlagEmoji(code) {
+      if (typeof code !== 'string' || !/^[A-Z]{2}$/.test(code)) return '';
+      return String.fromCodePoint(0x1F1E6 + code.charCodeAt(0) - 65, 0x1F1E6 + code.charCodeAt(1) - 65);
+    }
+
+    // customersCountryName: the country's name in the browser language, or the
+    // code itself when the browser cannot name it.
+    function customersCountryName(code) {
+      try {
+        const n = new Intl.DisplayNames(undefined, { type: 'region' }).of(code);
+        if (n) return n;
+      } catch (e) { /* no Intl.DisplayNames: fall back to the code */ }
+      return code;
+    }
+
+    // customersCountryPill: a compact flag and ISO code on the row. The name is
+    // the accessible label, so the meaning never depends on the emoji.
+    function customersCountryPill(p) {
+      const code = customersProfileValue(p, 'country');
+      if (!/^[A-Z]{2}$/.test(code)) return '';
+      const name = customersCountryName(code);
+      const f = p.profile.country;
+      const why = f.source === 'manual' ? 'Set by ' + (f.by || 'a person') : (f.source === 'hub' ? 'From the hub' : customersFieldProvenance(f));
+      return '<span class="kc-pill customers-pill customers-country" role="img" aria-label="' + escapeHtml('Country: ' + name) + '" title="' + escapeHtml(name + ' - ' + why) + '">' +
+        '<span aria-hidden="true">' + customersFlagEmoji(code) + '</span> ' + escapeHtml(code) + '</span>';
+    }
+
+    // customersAffiliationSourceChip: for a suggestion that came from
+    // enrichment (customers.enrichment), a chip naming the public source and
+    // the dates it gives. Offline guesses have no chip.
+    function customersAffiliationSourceChip(s) {
+      if (!s || !s.source) return '';
+      const label = CUSTOMERS_AFFILIATION_SOURCES[s.source] || s.source;
+      const dates = s.from && s.until ? s.from + ' to ' + s.until : (s.from ? 'since ' + s.from : (s.until ? 'until ' + s.until : ''));
+      const title = 'From ' + label + (dates ? ', ' + dates : '') + '. Public data; nothing is saved until you accept.';
+      return '<span class="kc-pill customers-pill customers-affiliation-source" data-source="' + escapeHtml(s.source) + '" title="' + escapeHtml(title) + '">' + escapeHtml(s.source) + '</span>' +
+        (dates ? ' <span class="muted-xs">' + escapeHtml(dates) + '</span>' : '');
+    }
+
+    // customersAffiliationHtml: the likely organization, with its evidence, as
+    // a suggestion to accept or dismiss. Nothing is saved until Accept.
+    function customersAffiliationHtml(p) {
+      const s = p && p.affiliation_suggestion;
+      if (!s || !s.value) return '';
+      const why = s.source ? customersAffiliationSourceChip(s) : '<span class="muted-xs">(' + escapeHtml(s.evidence || 'a guess') + ')</span>';
+      return '<div class="customers-inline" data-customers-field="affiliation-suggestion"><span>Likely: <strong>' + escapeHtml(s.value) + '</strong> ' + why + '</span>' +
+        '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersAffiliationAccept" data-arg0="' + escapeHtml(s.value) + '">Accept</button>' +
+        '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersAffiliationDismiss" data-arg0="' + escapeHtml(s.value) + '">Dismiss</button></div>';
     }
 
     // customersOriginPill: where the person came from, in one short word.
@@ -251,9 +439,11 @@
     }
 
     // ── List ──
-    // One line per customer: picture, name, then pills (identities, origin,
-    // tags, goals to review, satisfaction), the date, the actions. On a narrow
-    // screen the pills wrap under the name.
+    // One slim line per customer: chevron, picture, name, then pills
+    // (identities, origin, tags, goals to review, satisfaction) and the date.
+    // The chevron and the row both open the profile in place, under the row;
+    // the open row stays open across a refresh. On a narrow screen the pills
+    // wrap under the name.
     function customersRowHtml(p, isMe) {
       const goals = customersGoalsSplit(p);
       const pill = customersLevelPill(p.satisfaction && p.satisfaction.level);
@@ -264,12 +454,17 @@
       if (pending) extra.push('<span class="kc-pill customers-pill" title="' + pending + ' suggestion' + (pending === 1 ? '' : 's') + ' to review">' + pending + ' to review</span>');
       const updated = customersFormatTime(p.updated_at);
       const name = p.name || p.id || '';
-      return '<div class="customers-card" data-customer="' + escapeHtml(p.id) + '" data-me="' + (isMe ? 'true' : 'false') + '">' +
+      const rid = escapeHtml(isMe ? 'me' : p.id);
+      const open = !!(_customersOpen && (isMe ? _customersOpen.me : (!_customersOpen.me && _customersOpen.id === p.id)));
+      const pid = 'customers-profile-' + String(isMe ? 'me' : p.id).replace(/[^A-Za-z0-9_-]/g, '_');
+      return '<div class="customers-item" data-customer-item="' + rid + '">' +
+        '<div class="customers-card" data-customer="' + escapeHtml(p.id) + '" data-me="' + (isMe ? 'true' : 'false') + '" data-open="' + open + '" data-action="customersToggle" data-arg0="' + rid + '">' +
+        rowChevronHtml('customersToggle', isMe ? 'me' : p.id, open, 'profile of ' + name, pid) +
         customersAvatarHtml(name, customersGithubLogin(p), '', '') +
         '<div class="customers-row-main"><span class="customers-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>' + (isMe ? '<span class="badge customers-me">me</span>' : '') +
-        customersSourcePills(p) + customersOriginPill(p, updated) + customersTagPills(p) + extra.join('') + pill + '</div>' +
-        (updated ? '<span class="muted-xs customers-updated" title="Last updated">' + escapeHtml(updated) + '</span>' : '') +
-        '<div class="customers-row-actions"><button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersOpen" data-arg0="' + (isMe ? 'me' : escapeHtml(p.id)) + '">' + (isMe ? 'My profile' : 'Open') + '</button></div></div>';
+        customersSourcePills(p) + customersOriginPill(p, updated) + customersOrgPill(p) + customersCountryPill(p) + customersTagPills(p) + extra.join('') + pill + '</div>' +
+        (updated ? '<span class="muted-xs customers-updated" title="Last updated">' + escapeHtml(updated) + '</span>' : '') + '</div>' +
+        (open ? '<div class="customers-profile" id="' + pid + '" role="region" aria-label="Profile of ' + escapeHtml(name) + '">' + customersProfileHtml(_customersOpen) + '</div>' : '') + '</div>';
     }
 
     // customersPickerHtml lists the current customers, Me first, for a
@@ -351,6 +546,7 @@
       const people = data.people || [];
       const suggestions = data.suggestions || [];
       out += customersAddFormHtml();
+      out += '<div class="customers-inline"><button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersRefreshAllProfiles" title="Look every customer up again on their public forge profile, a few at a time">Refresh from profiles</button></div>';
       out += '<div class="customers-block"><div class="section-label m-0">Customers</div><div class="customers-list">' +
         (people.length ? people.map(p => customersRowHtml(p, false)).join('') : '<p class="empty-dashed">No other customers yet. Add one, or accept a suggestion.</p>') + '</div></div>';
       out += '<details class="customers-block customers-suggested" data-ui-key="suggested"' + (_customersUi.open.suggested ? ' open' : '') + '><summary class="customers-summary">Suggested (' + suggestions.length + ')</summary>' +
@@ -377,29 +573,37 @@
       if (!fixed) {
         buttons += '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersIdentityRemove" data-arg0="' + escapeHtml(key) + '">Remove</button>';
       }
-      return '<div class="customers-row" data-claimed="' + (i.claimed ? 'true' : 'false') + '"><span class="badge">' + escapeHtml(CUSTOMERS_KIND_LABELS[i.kind] || i.kind) + '</span>' +
-        '<div class="customers-row-main"><div class="customers-row-title">' + escapeHtml(i.value) + '</div>' +
-        (meta.length ? '<div class="muted-xs">' + escapeHtml(meta.join(' · ')) + '</div>' : '') + '</div>' + buttons + '</div>';
+      return '<tr data-claimed="' + (i.claimed ? 'true' : 'false') + '"><td><span class="badge">' + escapeHtml(CUSTOMERS_KIND_LABELS[i.kind] || i.kind) + '</span></td>' +
+        '<th scope="row" class="customers-ident-value">' + escapeHtml(i.value) + '</th>' +
+        '<td class="muted-xs">' + escapeHtml(meta.join(' · ')) + '</td>' +
+        '<td class="customers-ident-actions">' + buttons + '</td></tr>';
     }
 
     function customersIdentitiesHtml(p) {
       const ids = p.identities || [];
       const note = customersIsFull() ? '' : '<p class="muted-xs">What you add here is shown as unconfirmed until the hive owner or a read-write user confirms it.</p>';
       return '<div class="customers-block"><div class="section-label m-0">Identities</div>' + note +
-        '<div class="customers-list">' + (ids.length ? ids.map(i => customersIdentityRowHtml(p, i)).join('') : '<p class="empty-dashed">No identities.</p>') + '</div>' +
+        (ids.length ? '<div class="customers-table-wrap"><table class="customers-ident-table"><thead><tr><th scope="col">Type</th><th scope="col">Identity</th><th scope="col">Source</th><th scope="col" aria-label="Actions"></th></tr></thead><tbody>' + ids.map(i => customersIdentityRowHtml(p, i)).join('') + '</tbody></table></div>' : '<p class="empty-dashed">No identities.</p>') +
         '<div class="customers-inline"><label>Known by<select class="kb-search-box" data-customers-field="identity-kind">' + customersKindOptions() + '</select></label>' +
         '<label>Login, address or id<input class="kb-search-box" type="text" maxlength="254" data-customers-field="identity-value" autocomplete="off"></label>' +
         '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersIdentityAdd">Add identity</button></div></div>';
     }
 
+    // customersTagChipHtml is the toggle form of the row's tag pill: the same
+    // pill classes and tones, as a button. Off is dimmed; a tag hive set carries
+    // a small "auto" marker, a tag a person set carries the dot the row shows.
     function customersTagChipHtml(name, tag) {
       const state = tag ? tag.state : 'off';
       const source = tag ? tag.source : 'auto';
       const on = state === 'on';
-      const why = !tag ? 'Not set' : (source === 'manual' ? 'Set by ' + (tag.by || 'a person') : (tag.rule ? 'Automatic: ' + tag.rule : 'Automatic'));
-      let out = '<button type="button" class="badge customers-chip" data-state="' + state + '" data-source="' + escapeHtml(source) + '" aria-pressed="' + on + '" title="' + escapeHtml(why) + '"' +
-        ' data-action="customersTagSet" data-arg0="' + escapeHtml(name) + '" data-arg1="' + (on ? 'off' : 'on') + '">' + escapeHtml(name) + (tag ? ' · ' + (source === 'manual' ? 'manual' : 'auto') : '') + '</button>';
-      if (tag && source === 'manual') {
+      const manual = !!tag && source === 'manual';
+      const isDefault = ((_customersData && _customersData.default_tags) || []).indexOf(name) >= 0;
+      const why = !tag ? 'Not set' : (manual ? 'Set by ' + (tag.by || 'a person') : (tag.rule ? 'Automatic: ' + tag.rule : 'Automatic'));
+      let out = '<button type="button" class="kc-pill customers-pill customers-tag customers-tag-toggle"' + (isDefault ? ' data-tag="' + escapeHtml(name) + '"' : '') + ' data-state="' + state + '" data-source="' + escapeHtml(source) + '" aria-pressed="' + on + '" title="' + escapeHtml(why) + '"' +
+        ' data-action="customersTagSet" data-arg0="' + escapeHtml(name) + '" data-arg1="' + (on ? 'off' : 'on') + '">' +
+        (manual ? '<span class="customers-tag-dot" aria-hidden="true"></span>' : '') + escapeHtml(name) +
+        (tag && !manual ? '<span class="customers-tag-auto">auto</span>' : '') + (manual ? '<span class="customers-sr"> (set by hand)</span>' : '') + '</button>';
+      if (manual) {
         out += '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersTagSet" data-arg0="' + escapeHtml(name) + '" data-arg1="auto" title="Hand this tag back to the automatic rules">Reset to automatic</button>';
       }
       return out;
@@ -453,6 +657,51 @@
         (sg ? '<div class="customers-row" data-satisfaction-suggestion="true"><div class="customers-row-main"><div>Hive suggests ' + customersLevelPill(sg.level) + '</div>' + customersEvidenceHtml(sg.evidence) + '</div>' +
           '<button type="button" class="hv-btn btn-primary btn-sm" data-action="customersSatisfactionConfirm">Confirm</button>' +
           '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersSatisfactionReject">Reject</button></div>' : '') + '</div>';
+    }
+
+    // customersDetailsHtml: real name, organization and location, compact.
+    // Each says whether GitHub or a person set it; a field set by hand has a
+    // button that hands it back to the automatic source. Everyone who can
+    // open the profile may edit these, a read-only user on their own.
+    // customersPublicContributionsHtml: read-only public activity from
+    // enrichment (customers.enrichment.devstats), each row linking out to the
+    // source. Nothing here can be edited; it comes from a public dashboard.
+    function customersPublicContributionsHtml(p) {
+      const rows = ((p && p.public_contributions) || []).filter(a => a && a.project);
+      if (!rows.length) return '';
+      const items = rows.map(function (a) {
+        const label = escapeHtml(a.project) + ': ' + escapeHtml(String(a.contributions || 0)) + ' contributions' + (a.period ? ' <span class="muted-xs">(' + escapeHtml(a.period) + ')</span>' : '');
+        const src = ' <span class="kc-pill customers-pill customers-affiliation-source" data-source="' + escapeHtml(a.source || '') + '">' + escapeHtml(a.source || '') + '</span>';
+        const url = String(a.url || '');
+        const link = /^https:\/\//.test(url) ? ' <a href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer" title="Open on ' + escapeHtml(a.source || 'the source') + '" aria-label="Open ' + escapeHtml(a.project) + ' on ' + escapeHtml(a.source || 'the source') + '"><span aria-hidden="true">&#8599;</span></a>' : '';
+        return '<li data-customers-field="public-contribution">' + label + src + link + '</li>';
+      }).join('');
+      return '<div class="customers-block" data-customers-field="public-contributions"><div class="section-label m-0">Public contributions</div>' +
+        '<ul class="customers-public-contributions">' + items + '</ul>' +
+        '<div class="muted-xs">Public data from CNCF devstats, looked up by GitHub login. Read only.</div></div>';
+    }
+
+    function customersDetailsHtml(p) {
+      const rows = CUSTOMERS_PROFILE_FIELDS.map(function (f) {
+        const cur = (p.profile && p.profile[f.key]) || {};
+        const manual = cur.source === 'manual';
+        // A hub value carries its hub label (#19163, #19306); editing it
+        // here makes it manual.
+        const mark = cur.value ? (manual ? 'set by hand' : (cur.source === 'hub' ? customersHubLabel(cur) : (cur.rule === 'location' ? 'from location' : (cur.rule === 'gitdm_auto_accepted' ? 'auto-accepted from cncf/gitdm' : 'from ' + (customersFieldSourceLabel(cur) || 'GitHub'))))) : (manual ? 'cleared by hand' : 'not known');
+        const tip = cur.value && cur.source === 'auto' ? ' title="' + escapeHtml(customersFieldProvenance(cur)) + '"' : '';
+        return '<label>' + escapeHtml(f.label) + ' <span class="muted-xs"' + tip + '>(' + mark + ')</span>' +
+          '<input class="kb-search-box" type="text" maxlength="' + f.max + '" data-customers-field="profile-' + f.key + '" value="' + escapeHtml(cur.value || '') + '"></label>' +
+          (manual ? '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersProfileReset" data-arg0="' + f.key + '" title="Let the public profile fill this in again">Auto</button>' : '') +
+          (cur.value && cur.source === 'auto' && cur.rule === 'gitdm_auto_accepted' ? '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersAffiliationDismiss" data-arg0="' + escapeHtml(cur.value) + '" title="Clear this auto-accepted organization and do not accept it again">Dismiss</button>' : '');
+      }).join('');
+      const cc = customersProfileValue(p, 'country');
+      const ccLine = /^[A-Z]{2}$/.test(cc) ? '<div class="muted-xs" data-customers-field="country-line"><span aria-hidden="true">' + customersFlagEmoji(cc) + '</span> ' + escapeHtml(cc) + ' ' + escapeHtml(customersCountryName(cc)) + '</div>' : '';
+      return '<div class="customers-block"><div class="section-label m-0">Details</div>' + ccLine +
+        '<div class="customers-inline">' + rows + '</div>' + customersAffiliationHtml(p) +
+        '<div class="customers-inline"><button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersProfileSave">Save details</button>' +
+        (customersIsFull() ? '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersRefreshProfile" title="Read this person\'s public forge profile now and fill the fields nobody set by hand">Refresh from profiles</button>' : '') +
+        '</div></div>' +
+        customersPublicContributionsHtml(p);
     }
 
     function customersNotesHtml(p) {
@@ -581,15 +830,12 @@
         '<div class="customers-inline"><button type="button" class="hv-btn btn-danger btn-sm" data-action="customersForget">Forget this person</button></div></div>';
     }
 
+    // The profile opens under its row, so the row already shows the picture,
+    // the name and the pills; the profile adds only Rename and its sections.
     function customersProfileHtml(p) {
-      const name = p.name || p.id || '';
-      return '<div class="customers-profile-head"><button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersClose">← Customers</button>' +
-        customersAvatarHtml(name, customersGithubLogin(p), '', '') +
-        '<div class="customers-profile-name"><span class="customers-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>' + (p.me ? '<span class="badge customers-me">me</span>' : '') + '</div>' +
-        '<div class="customers-chips">' + customersSourcePills(p) + customersOriginPill(p, '') + customersTagPills(p) + customersLevelPill(p.satisfaction && p.satisfaction.level) + '</div>' +
-        '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersRename">Rename</button></div>' +
+      return '<div class="customers-profile-head"><button type="button" class="hv-btn btn-secondary btn-sm" data-action="customersRename">Rename</button></div>' +
         '<div class="hive-dialog-error" role="alert" data-customers-field="profile-error"></div>' +
-        customersGoalsHtml(p) + customersSatisfactionHtml(p) + customersTagsHtml(p) + customersIdentitiesHtml(p) + customersAttachHtml(p) +
+        customersDetailsHtml(p) + customersGoalsHtml(p) + customersSatisfactionHtml(p) + customersTagsHtml(p) + customersIdentitiesHtml(p) + customersAttachHtml(p) +
         customersActivityHtml(p) + customersGraphHtml(p) + customersMergeHtml(p) + customersNotesHtml(p) + customersForgetHtml(p);
     }
 
@@ -597,6 +843,19 @@
       refreshSectionCardShell('customers-section');
       const host = document.getElementById('customers-panel');
       if (!host) return;
+      // A row to keep in place or to bring into view belongs to this re-draw
+      // only; a later background refresh must not act on it.
+      const anchorId = _customersUi.anchorRow;
+      const revealId = _customersUi.revealRow;
+      _customersUi.anchorRow = '';
+      _customersUi.revealRow = '';
+      // A role below read-write never sees a list, a count or a spinner:
+      // the one explicit answer, and nothing else.
+      if (customersRoleDenied()) {
+        host.innerHTML = '<p class="empty-dashed">' + escapeHtml(CUSTOMERS_ROLE_DENIED_TEXT) + '</p>';
+        setSectionSummary('customers-section', 'unavailable');
+        return;
+      }
       if (_customersError && !_customersData) {
         host.innerHTML = '<p class="kc-error muted-xs">' + escapeHtml(_customersError) + '</p>';
         setSectionSummary('customers-section', 'unavailable');
@@ -608,12 +867,61 @@
       // Typing in a form must survive the background refresh.
       const active = document.activeElement;
       if (active && host.contains(active) && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT')) return;
-      // A refresh keeps the page where the person was reading.
+      // A refresh keeps the page where the person was reading. An expand or
+      // collapse keeps the row that was clicked where it was on screen.
       const y = window.scrollY;
-      host.innerHTML = _customersOpen ? customersProfileHtml(_customersOpen) : customersListHtml(data);
-      if (Math.abs(window.scrollY - y) > 1) window.scrollTo(window.scrollX, y);
+      const anchorEl = anchorId ? customersRowEl(host, anchorId) : null;
+      const anchorTop = anchorEl ? anchorEl.getBoundingClientRect().top : null;
+      host.innerHTML = customersListHtml(data);
+      if (Math.abs(window.scrollY - y) > CUSTOMERS_ANCHOR_MIN_DELTA_PX) window.scrollTo(window.scrollX, y);
+      if (anchorTop !== null) customersKeepRow(host, anchorId, anchorTop);
+      else if (revealId) customersRevealRow(host, revealId);
       const pick = host.querySelector('[data-customers-picker] [data-customers-field="picker-filter"]');
       if (pick && _customersUi.focusPicker) { _customersUi.focusPicker = false; pick.focus(); }
+      // A toggle re-draws the list; the focus goes back to the chevron it came
+      // from, without scrolling the page to it.
+      if (_customersUi.focusRow) {
+        const want = _customersUi.focusRow;
+        _customersUi.focusRow = '';
+        const chev = Array.prototype.find.call(host.querySelectorAll('.row-chevron'), c => c.getAttribute('data-arg0') === want);
+        if (chev) chev.focus({ preventScroll: true });
+      }
+    }
+
+    // customersRowEl is the list item (row plus its open profile) of one
+    // customer, "me" for the viewer's own.
+    function customersRowEl(host, id) {
+      return Array.prototype.find.call(host.querySelectorAll('[data-customer-item]'), el => el.getAttribute('data-customer-item') === id) || null;
+    }
+
+    // customersKeepRow puts the row back at the screen position it had before
+    // a re-draw, so the profile opens (or folds) in place under it instead of
+    // the page jumping to it. The page only scrolls on its own when the row is
+    // on screen and its opened profile starts below the bottom of the screen,
+    // and then just enough to show the profile's top: at most the row's own
+    // height plus CUSTOMERS_REVEAL_PX. A row the person has scrolled away from
+    // is left alone.
+    function customersKeepRow(host, id, top) {
+      const row = customersRowEl(host, id);
+      if (!row) return;
+      const delta = row.getBoundingClientRect().top - top;
+      if (Math.abs(delta) >= CUSTOMERS_ANCHOR_MIN_DELTA_PX) window.scrollBy(0, delta);
+      const profile = row.querySelector('.customers-profile');
+      if (!profile) return;
+      const view = window.innerHeight || document.documentElement.clientHeight || 0;
+      const rowTop = row.getBoundingClientRect().top;
+      const r = profile.getBoundingClientRect();
+      if (view > 0 && rowTop >= 0 && rowTop < view && r.top >= view) window.scrollBy(0, r.top - view + Math.min(CUSTOMERS_REVEAL_PX, r.height));
+    }
+
+    // customersRevealRow brings a customer's row (not its whole profile) into
+    // view when the profile was opened from somewhere other than the row, such
+    // as a person in another profile's graph. The row lands at the nearest
+    // screen edge and the profile opens under it.
+    function customersRevealRow(host, id) {
+      const row = customersRowEl(host, id);
+      const card = row && row.querySelector('.customers-card');
+      if (card && typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'nearest' });
     }
 
     // The open state of each disclosure is kept, so a refresh or an action
@@ -666,7 +974,7 @@
       if (gone && _customersData && _customersData.suggestions) _customersData.suggestions = _customersData.suggestions.filter(x => x && x.id !== gone);
       customersShow();
       await fetchCustomers();
-      if (!_customersOpen) customersFocusSuggestion(next);
+      customersFocusSuggestion(next);
     }
 
     // customersShow replaces the panel after an action, even when a field in
@@ -746,16 +1054,31 @@
     }
 
     // ── Actions ──
-    async function customersOpen(id) {
+    // inPlace is true when the person opened the profile from its own row (or
+    // the open profile is re-read): the row stays put and the profile opens
+    // under it. Opened from elsewhere, such as a person in another profile's
+    // graph, the row is brought into view instead.
+    async function customersOpen(id, inPlace) {
       _customersUi.profilePicker = false;
       try {
         _customersOpen = await customersRequest('GET', '/api/customers/' + encodeURIComponent(id));
+        const rid = _customersOpen && _customersOpen.me ? 'me' : id;
+        if (inPlace === true) _customersUi.anchorRow = rid; else _customersUi.revealRow = rid;
         customersShow();
         customersTimelineLoad(true);
-      } catch (e) { showToast('Could not open the profile: ' + e.message, 'error'); }
+      } catch (e) { _customersUi.focusRow = ''; _customersUi.anchorRow = ''; _customersUi.revealRow = ''; showToast('Could not open the profile: ' + e.message, 'error'); }
+    }
+
+    // customersToggle opens the profile under its row, or folds it when it is
+    // already open. The chevron and the row both call it.
+    function customersToggle(id) {
+      const open = !!(_customersOpen && (id === 'me' ? _customersOpen.me : (!_customersOpen.me && _customersOpen.id === id)));
+      _customersUi.focusRow = id;
+      if (open) customersClose(); else customersOpen(id, true);
     }
 
     function customersClose() {
+      if (_customersOpen) _customersUi.anchorRow = _customersOpen.me ? 'me' : _customersOpen.id;
       _customersOpen = null;
       _customersUi.profilePicker = false;
       customersShow();
@@ -774,7 +1097,8 @@
         customersShow();
         if (p.hinted) showToast('That identity already belongs to another customer. Nothing was linked; it is now a "Same person?" question on both profiles.', 'warning');
         else if (done) showToast(done, 'success');
-      } catch (e) { customersProfileError(e.message); }
+        return true;
+      } catch (e) { customersProfileError(e.message); return false; }
     }
 
     async function customersAdd() {
@@ -841,18 +1165,25 @@
     // customer (an id, or "me") instead of accepting them as a new one. The
     // server folds it in with the merge, so Undo merge on that customer's
     // profile takes it back.
+    // customersIsOpenTarget: is this customer (an id, or "me") the profile
+    // that is open? A suggestion's picker can name any customer now that the
+    // list and an open profile are on the page together.
+    function customersIsOpenTarget(into) {
+      return !!(_customersOpen && (into === 'me' ? _customersOpen.me : (!_customersOpen.me && _customersOpen.id === into)));
+    }
+
     async function customersAttach(sid, into) {
       const next = customersNeighbour(sid);
       try {
         const p = await customersRequest('POST', '/api/customers/suggestions/' + encodeURIComponent(sid) + '/accept', { into: into });
         showToast('Added to ' + (p.name || 'the customer') + '. Undo it from their profile, under Merge.', 'success');
-        if (_customersOpen) {
+        if (customersIsOpenTarget(into)) {
           _customersOpen = p;
           _customersTimeline = { id: '', nodes: [], next: '', error: '', loading: false };
           customersTimelineLoad(true);
         }
       } catch (e) {
-        if (_customersOpen) customersProfileError(e.message); else showToast('Could not add: ' + e.message, 'error');
+        if (customersIsOpenTarget(into)) customersProfileError(e.message); else showToast('Could not add: ' + e.message, 'error');
       }
       _customersUi.picker = '';
       _customersUi.profilePicker = false;
@@ -910,6 +1241,53 @@
 
     function customersSatisfactionReject() { customersEdit({ op: 'satisfaction_reject' }); }
 
+    // customersProfileSave saves the details that changed, one edit each.
+    async function customersProfileSave() {
+      if (!_customersOpen) return;
+      let saved = 0;
+      for (const f of CUSTOMERS_PROFILE_FIELDS) {
+        if (!_customersOpen) return;
+        const next = customersFieldValue('profile-' + f.key);
+        if (next === customersProfileValue(_customersOpen, f.key)) continue;
+        if (!(await customersEdit({ op: 'profile', field: f.key, value: next }))) return;
+        saved++;
+      }
+      if (saved) showToast('Details saved', 'success');
+    }
+
+    function customersProfileReset(key) { customersEdit({ op: 'profile', field: key, state: 'auto' }, 'Handed back to the public profile'); }
+
+    // customersRefreshProfile: "Refresh from profiles" on the open profile
+    // (#19302). The hive reads the public forge profile now and fills the
+    // fields nobody set by hand.
+    async function customersRefreshProfile() {
+      if (!_customersOpen) return;
+      const id = _customersOpen.me ? 'me' : _customersOpen.id;
+      try {
+        const out = await customersRequest('POST', '/api/customers/' + encodeURIComponent(id) + '/refresh-profile', {});
+        if (out.customer) _customersOpen = out.customer;
+        customersShow();
+        const fill = out.fill || {};
+        if (fill.skipped) showToast('Not refreshed: ' + String(fill.skipped).replace(/_/g, ' '), 'warning');
+        else showToast(fill.filled ? 'Details filled from public profiles' : 'Public profiles checked: nothing new', 'success');
+        fetchCustomers();
+      } catch (e) { customersProfileError(e.message); }
+    }
+
+    // customersRefreshAllProfiles: "Refresh from profiles" for everyone. The
+    // hive looks every customer up again in the background, a few per pass.
+    async function customersRefreshAllProfiles() {
+      try {
+        await customersRequest('POST', '/api/customers/refresh-profiles', {});
+        showToast('Refreshing every customer from public profiles, a few at a time', 'success');
+        setTimeout(fetchCustomers, CUSTOMERS_REFRESH_RELOAD_MS);
+      } catch (e) { showToast(e.message, 'error'); }
+    }
+
+    function customersAffiliationAccept(value) { customersEdit({ op: 'profile', field: 'organization', value: value }, 'Organization set'); }
+
+    function customersAffiliationDismiss(value) { customersEdit({ op: 'affiliation_dismiss', value: value }, 'Suggestion dismissed'); }
+
     function customersNotesSave() { customersEdit({ op: 'notes', notes: (customersField('notes') || {}).value || '' }, 'Notes saved'); }
 
     // customersHintAnswer answers a "Same person?" question about the open
@@ -926,7 +1304,7 @@
         await fetchCustomers();
         // The focus moves on to the next question, else back to the profile.
         const host = document.getElementById('customers-panel');
-        const target = host && ((nextHint && host.querySelector('[data-hint="' + nextHint + '"] button')) || host.querySelector('[data-action="customersClose"]'));
+        const target = host && ((nextHint && host.querySelector('[data-hint="' + nextHint + '"] button')) || host.querySelector('.row-chevron[aria-expanded="true"]'));
         if (target) target.focus();
       } catch (e) { customersProfileError(e.message); }
     }
@@ -973,7 +1351,7 @@
       try {
         const fresh = await customersRequest('POST', '/api/customers/' + encodeURIComponent(id) + '/split', { identities: [key], name: name });
         showToast('Split off as ' + (fresh.name || 'a new customer'), 'success');
-        await customersOpen(id);
+        await customersOpen(id, true);
         fetchCustomers();
       } catch (e) { customersProfileError(e.message); }
     }

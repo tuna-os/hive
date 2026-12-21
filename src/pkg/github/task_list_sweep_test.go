@@ -107,6 +107,8 @@ type taskListSweepFixture struct {
 	IsPR        bool
 	AuthorLogin string
 	AuthorType  string // "User" (default) or "Bot"
+	// SubIssues is the issue's sub_issues_summary block (nil = none).
+	SubIssues *IssueChildren
 }
 
 // taskListMergedPR is a closed+merged PR on the wire whose title/body may
@@ -129,6 +131,16 @@ type sweepObservations struct {
 	comments       map[int][]sweepMockComment // issue number → current in-mock comment list
 	labelsAdded    map[int][]string
 	nextCommentID  int64
+	// remote serves GET /issues/{n} for items that are not open-issue
+	// fixtures (a blocker a remainder names); an unknown number is a 404.
+	remote  map[int]sweepRemoteItem
+	fetched []int
+}
+
+// sweepRemoteItem is one issue or pull request served by GET /issues/{n}.
+type sweepRemoteItem struct {
+	State string // "open" or "closed"
+	IsPR  bool
 }
 
 type sweepMockComment struct {
@@ -144,6 +156,7 @@ func newSweepObservations() *sweepObservations {
 		comments:       map[int][]sweepMockComment{},
 		labelsAdded:    map[int][]string{},
 		nextCommentID:  1_000_000,
+		remote:         map[int]sweepRemoteItem{},
 	}
 }
 
@@ -204,6 +217,9 @@ func taskListSweepServer(t *testing.T, org, repo string, issues []taskListSweepF
 			entry["user"] = map[string]any{"login": iss.AuthorLogin, "type": authorType}
 			if iss.IsPR {
 				entry["pull_request"] = map[string]any{"url": fmt.Sprintf("/repos/%s/%s/pulls/%d", org, repo, iss.Number)}
+			}
+			if iss.SubIssues != nil {
+				entry["sub_issues_summary"] = iss.SubIssues
 			}
 			wire = append(wire, entry)
 		}
@@ -328,6 +344,24 @@ func taskListSweepServer(t *testing.T, org, repo string, issues []taskListSweepF
 				_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
 				return
 			}
+		}
+
+		if len(parts) == 1 && r.Method == "GET" {
+			obs.mu.Lock()
+			item, ok := obs.remote[n]
+			obs.fetched = append(obs.fetched, n)
+			obs.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "Not Found"})
+				return
+			}
+			entry := map[string]any{"number": n, "state": item.State}
+			if item.IsPR {
+				entry["pull_request"] = map[string]any{"url": fmt.Sprintf("/repos/%s/%s/pulls/%d", org, repo, n)}
+			}
+			_ = json.NewEncoder(w).Encode(entry)
+			return
 		}
 
 		if len(parts) == 1 && r.Method == "PATCH" {
@@ -543,6 +577,56 @@ func TestSweepTaskListIssue_NoMergedPR_DoesNotClose(t *testing.T) {
 	}
 	if obs.totalCreates() != 0 {
 		t.Errorf("commentsPosted total = %d; a no-merged-PR skip must not spam a comment", obs.totalCreates())
+	}
+}
+
+// TestSweepTaskListIssue_PartiallyAddressedNeedsClosingPR is #19956 on the
+// task-list path: a hive/partially-addressed issue with every box ticked is
+// not closed by a merged PR that only says Refs, but is closed by one that
+// says Fixes. An unlabelled issue keeps the #7071 behaviour (Refs suffices).
+func TestSweepTaskListIssue_PartiallyAddressedNeedsClosingPR(t *testing.T) {
+	org, repo := "hivecommons", "hive"
+	fixtures := []taskListSweepFixture{
+		{Number: 710, Body: "- [x] a\n- [x] b\n" + hiveTrailer, Labels: []string{PartiallyAddressedLabel}, AuthorLogin: "hive-app[bot]"},
+		{Number: 711, Body: "- [x] a\n- [x] b\n" + hiveTrailer, Labels: []string{PartiallyAddressedLabel}, AuthorLogin: "hive-app[bot]"},
+		{Number: 712, Body: "- [x] a\n- [x] b\n" + hiveTrailer, AuthorLogin: "hive-app[bot]"},
+	}
+	merged := []taskListMergedPR{
+		{Number: 810, Title: "partial work", Body: "Refs #710"},
+		{Number: 811, Title: "finish it", Body: "Fixes #711"},
+		{Number: 812, Title: "checklist work", Body: "Refs #712"},
+	}
+	server, obs := taskListSweepServer(t, org, repo, fixtures, merged)
+	defer server.Close()
+	c := newTestClient(t, server, org, []string{repo})
+
+	if _, err := c.SweepCompletedTaskListIssues(context.Background(), TaskListSweepOptions{}); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	closed := map[int]bool{}
+	for _, n := range obs.closed {
+		closed[n] = true
+	}
+	if closed[710] {
+		t.Errorf("partially-addressed issue 710 closed by a Refs-only PR")
+	}
+	if len(obs.commentsPosted[710]) != 0 {
+		t.Errorf("partially-addressed issue 710 got a closure comment: %v", obs.commentsPosted[710])
+	}
+	if !closed[711] {
+		t.Errorf("partially-addressed issue 711 not closed by a Fixes PR; closed = %v", obs.closed)
+	}
+	if !closed[712] {
+		t.Errorf("unlabelled issue 712 not closed by its Refs PR (#7071); closed = %v", obs.closed)
+	}
+}
+
+func TestAnyClosingMergedRef(t *testing.T) {
+	if anyClosingMergedRef(nil) || anyClosingMergedRef([]mergedPRRef{{Number: 1, Reference: true}}) {
+		t.Fatal("non-closing refs reported as closing")
+	}
+	if !anyClosingMergedRef([]mergedPRRef{{Number: 1}, {Number: 2, Closing: true}}) {
+		t.Fatal("closing ref not found")
 	}
 }
 

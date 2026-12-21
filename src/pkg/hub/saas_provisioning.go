@@ -46,7 +46,14 @@ type ProvisionRequest struct {
 	// github.com, otherwise a GitHub Enterprise host (github.ibm.com,
 	// github.cisco.com, …). Captured so an admin can see which instance a
 	// request targets before deciding where to place the hive.
-	GitHubHost  string `json:"github_host,omitempty"`
+	GitHubHost string `json:"github_host,omitempty"`
+	// Forge names the forge family the requested project lives on. "" (the
+	// default, and the value on every request filed before #22076) and
+	// "github" both mean the GitHub path, byte-for-byte unchanged. "forgejo"
+	// means the project lives on a Forgejo instance whose host GitHubHost
+	// carries (codeberg.org, forgejo.example.com). omitempty keeps legacy
+	// records byte-identical on disk.
+	Forge       string `json:"forge,omitempty"`
 	Org         string `json:"org"`
 	Repos       string `json:"repos"`
 	PrimaryRepo string `json:"primary_repo"`
@@ -79,6 +86,13 @@ type ProvisionRequest struct {
 	// fallback for records that never got one. omitempty so requests filed
 	// before this field existed round-trip unchanged.
 	Country string `json:"country,omitempty"`
+
+	// Description is the requester's one-line answer to "what does this hive
+	// work on?" (#24810), checked with config.ValidateHiveDescription when the
+	// request is filed. Approval copies it onto the hive record, and the claim
+	// push delivers it to the spoke as project.description, the text a hub lists
+	// next to the hive's name. Empty means the requester left it blank.
+	Description string `json:"description,omitempty"`
 
 	// Decision audit. Previously a request only carried its final Status, so
 	// once it left "pending" there was no record of WHO decided, WHEN, or —
@@ -271,9 +285,9 @@ func enrichProvisionRequests(requests []ProvisionRequest) []ProvisionRequest {
 // messaging shipped with no user having a slack_id, settable only by hand one
 // user at a time; approval is the natural point of capture.
 //
-// It only ever FILLS A BLANK. An admin who has already curated these fields (or
-// a user who corrected them later) outranks whatever was typed into a request
-// form, and a re-approval must not silently revert that.
+// It fills blank name and Slack fields without undoing an explicit name clear.
+// A wizard country can replace an admin assignment or inference, but not a
+// user choice already on the record: approval may lag behind a profile edit.
 //
 // Nil-safe on both sides: it runs on the approval path beside other work that
 // can legitimately leave either side absent, and must not panic there.
@@ -281,22 +295,18 @@ func applyRequestContactToUser(user *SaaSUser, pr *ProvisionRequest) {
 	if user == nil || pr == nil {
 		return
 	}
-	if user.FullName == "" && pr.FullName != "" {
-		user.FullName = truncateRunes(strings.TrimSpace(pr.FullName), maxContactNameLen)
+	if name := strings.TrimSpace(pr.FullName); name != "" && user.FullName == "" &&
+		profileProvenanceRank(user.FullNameSource) < profileProvenanceRank(countrySourceUser) {
+		user.FullName = truncateRunes(name, maxContactNameLen)
+		user.FullNameSource = countrySourceUser
 	}
 	if user.SlackID == "" && pr.SlackID != "" {
 		user.SlackID = truncateRunes(strings.TrimSpace(pr.SlackID), maxContactSlackIDLen)
 	}
-	// The explicit pick outranks anything Accept-Language inferred at login, so
-	// unlike the two fields above this one overwrites a value already on the
-	// record — but only when the request actually carries a choice. Re-normalize
-	// rather than trusting the stored request: it may predate the validation.
-	if code := normalizeCountryCode(pr.Country); code != "" {
-		// The wizard pick is a deliberate statement BY THE USER, so it carries
-		// the same provenance the self-service endpoint stamps. Without this,
-		// an approval would leave the record looking "inferred", and the
-		// priority rule would hold only by the accident of the value being
-		// non-empty.
+	// A request's repository owner (Org) is not the requester's company.
+	// Re-normalize the country rather than trusting older stored requests.
+	if code := normalizeCountryCode(pr.Country); code != "" &&
+		profileProvenanceRank(effectiveCountrySource(user)) < profileProvenanceRank(countrySourceUser) {
 		setUserCountry(user, code, countrySourceUser)
 	}
 }
@@ -397,6 +407,13 @@ func (s *HubServer) handleRequestProvision(w http.ResponseWriter, r *http.Reques
 		FullName    string `json:"full_name"`
 		SlackID     string `json:"slack_id"`
 		Country     string `json:"country"`
+		// Description is optional: what the hive works on, for contributors
+		// choosing a hive (#24810).
+		Description string `json:"description"`
+		// Forge optionally names a non-GitHub forge family for the request
+		// (#22076): "forgejo" today. Absent, "" and "github" all mean the
+		// GitHub path below, so every existing caller is unchanged.
+		Forge string `json:"forge"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
@@ -425,6 +442,14 @@ func (s *HubServer) handleRequestProvision(w http.ResponseWriter, r *http.Reques
 	// country is two uppercase letters, and a client that never sends the field
 	// behaves exactly as before this shipped.
 	body.Country = normalizeCountryCode(body.Country)
+	// The description is public text a hub lists next to the hive's name, so it
+	// gets the same rules as the dashboard's Settings field: refused rather
+	// than silently rewritten, so the requester sees why.
+	body.Description = strings.TrimSpace(body.Description)
+	if err := config.ValidateHiveDescription(body.Description); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "description: "+err.Error())
+		return
+	}
 	// Accept a pasted org/repo URL, not just a bare name. Users read
 	// "GitHub Organization" and paste the org's URL; the old validator rejected
 	// ":" and "/" and returned a bare "invalid org name" that explained nothing.
@@ -435,6 +460,29 @@ func (s *HubServer) handleRequestProvision(w http.ResponseWriter, r *http.Reques
 	if ghHost != "" {
 		body.GitHubHost = ghHost
 	}
+	// Forge selection (#22076). The field is OPTIONAL and additive: absent,
+	// "" and "github" all take the GitHub path exactly as before, so every
+	// caller that never heard of Forgejo is unchanged. "forgejo" switches the
+	// meaning of the host field from "which GitHub" to "which Forgejo
+	// instance": any well-formed host can be a Forgejo instance (codeberg.org,
+	// forgejo.example.com), so the GitHub-only shape rule cannot apply to it,
+	// but a host that IS a GitHub forge (github.com, github.ibm.com) names no
+	// Forgejo instance and is refused rather than silently mis-recorded.
+	// Anything else is an unknown forge and is refused with the supported
+	// list, the same refuse-don't-guess rule the wizard's allow-list follows.
+	body.Forge = strings.ToLower(strings.TrimSpace(body.Forge))
+	switch body.Forge {
+	case "", string(ForgeGitHub):
+		body.Forge = ""
+	case string(ForgeForgejo):
+		if looksLikeGitHubForgeHost(body.GitHubHost) {
+			http.Error(w, fmt.Sprintf(`{"error":"%s is a GitHub forge, not a Forgejo instance - keep the forge as GitHub for it, or name the host your Forgejo instance runs on (e.g. codeberg.org or forgejo.example.com)"}`, body.GitHubHost), http.StatusBadRequest)
+			return
+		}
+	default:
+		http.Error(w, fmt.Sprintf(`{"error":"unsupported forge %q - request a hive on GitHub (github.com or a GitHub Enterprise host) or on Forgejo; GitLab and Gitea are not supported yet"}`, body.Forge), http.StatusBadRequest)
+		return
+	}
 	// The forge is REQUIRED. A bare org name ("z-innersource") does not say
 	// whether the org lives on github.com or on a GitHub Enterprise instance,
 	// and the hub cannot guess: the wrong choice provisions the hive against
@@ -443,6 +491,10 @@ func (s *HubServer) handleRequestProvision(w http.ResponseWriter, r *http.Reques
 	// "https://github.ibm.com/" and isValidName rejects ":" and "/", so
 	// validating the raw value would reject a form the form itself advertises.
 	forgeHost, ok := normalizeForgeHost(body.GitHubHost)
+	if !ok && body.Forge == string(ForgeForgejo) {
+		http.Error(w, `{"error":"a Forgejo instance host is required - enter the host your org lives on (e.g. codeberg.org or forgejo.example.com); without it we cannot tell which Forgejo instance to provision against"}`, http.StatusBadRequest)
+		return
+	}
 	if !ok {
 		http.Error(w, `{"error":"a GitHub forge is required — enter the host your org lives on (e.g. github.com or github.ibm.com); without it we cannot tell which GitHub to provision against"}`, http.StatusBadRequest)
 		return
@@ -550,6 +602,7 @@ func (s *HubServer) handleRequestProvision(w http.ResponseWriter, r *http.Reques
 		UserID:       userID,
 		UserIDSource: userIDSource,
 		GitHubHost:   body.GitHubHost,
+		Forge:        body.Forge,
 		Org:          body.Org,
 		Repos:        body.Repos,
 		PrimaryRepo:  primaryRepo,
@@ -558,6 +611,7 @@ func (s *HubServer) handleRequestProvision(w http.ResponseWriter, r *http.Reques
 		FullName:     body.FullName,
 		SlackID:      body.SlackID,
 		Country:      body.Country,
+		Description:  body.Description,
 		RequestedAt:  time.Now().UTC().Format(time.RFC3339),
 		Status:       provisionStatusPending,
 	}
@@ -687,6 +741,9 @@ func (s *HubServer) handleApproveProvision(w http.ResponseWriter, r *http.Reques
 	// requested value in its own field is what lets the delivery reconcile below
 	// remain correct — and idempotent — across any number of heartbeats.
 	h.RequestedACMMLevel = acmm
+	// Always overwrite, blank included: a recycled placeholder must not carry
+	// the previous tenant's description to the new owner's hive (#24810).
+	h.Description = pr.Description
 	// Re-arm the level handshake for this claim. A placeholder is reused across
 	// assignments, so a flag left true by a previous tenancy would suppress
 	// delivery for the new owner.
@@ -714,6 +771,32 @@ func (s *HubServer) handleApproveProvision(w http.ResponseWriter, r *http.Reques
 	// created without one — stamp the pool it came from rather than leaving a
 	// blank that later resolves to the wrong (default) cluster's App/host.
 	s.ensureClusterIDForClaim(h, pool)
+	// A Forgejo request (#22076): the project lives on a Forgejo instance, not
+	// on any GitHub, so the GitHub host-override and cluster-backfill logic
+	// below must not touch this hive. Record the forge family and the instance
+	// host exactly as the operator forge switch does (handleSwitchForge's
+	// non-GitHub branch), and re-arm the same delivery handshake: the claim
+	// push (projectConfigForHiveID) then carries project.forge and
+	// forgejo.forgejo_url to the spoke on its next heartbeats. The admin's
+	// github_host override is ignored here on purpose - it names a GitHub, and
+	// a GitHub host on a Forgejo hive is the half-applied identity this branch
+	// exists to prevent.
+	if pr.Forge == string(ForgeForgejo) {
+		host := strings.TrimSpace(pr.GitHubHost)
+		if host == "" {
+			host = strings.TrimSpace(h.GitHubHost)
+		}
+		if host == "" {
+			http.Error(w, `{"error":"the request names a Forgejo forge but no instance host - ask the requester to re-file with the Forgejo instance URL"}`, http.StatusBadRequest)
+			return
+		}
+		h.Forge = string(ForgeForgejo)
+		h.GitHubHost = host
+		h.GitHubBaseURL = "https://" + host
+		h.GitHubAPIURL = ""
+		h.RequestedGitHubHost = host
+		h.ForgeDelivered = false
+	} else
 	// The requester already told us which GitHub their org lives on (parsed
 	// from the org URL they pasted, or picked explicitly), so honour it. Before
 	// this, approve dropped github_host entirely — only the manual assign path
@@ -792,6 +875,7 @@ func (s *HubServer) handleApproveProvision(w http.ResponseWriter, r *http.Reques
 	// Manage Access — only the admin who provisioned the placeholder did — and
 	// on a heartbeat-only cluster (the heartbeat-only cluster) that stale list is what gets
 	// delivered to the spoke.
+	customerProfileMu.Lock()
 	user := loadSaaSUser(targetUsername)
 	if user == nil {
 		user = ensureSaaSUser(targetUsername)
@@ -805,6 +889,7 @@ func (s *HubServer) handleApproveProvision(w http.ResponseWriter, r *http.Reques
 	if err := saveSaaSUser(user); err != nil {
 		s.logger.Warn("assigned placeholder but failed to grant owner access", "user", targetUsername, "hive", hiveID, "error", err)
 	}
+	customerProfileMu.Unlock()
 
 	// Mark the request fulfilled, recording who approved it and which hive the
 	// requester actually received — that pairing is the whole point of the
@@ -1433,7 +1518,37 @@ func projectConfigForHiveID(hiveID, curOrg string, curRepos []string, curPrimary
 		pushACMM = h.RequestedACMMLevel
 	}
 
+	// A Forgejo hive (#22076): deliver the forge family and the instance root
+	// with the claim so the spoke adopts project.forge and forgejo.forgejo_url
+	// as a pair - config validation requires the URL the moment the kind is
+	// forgejo, so adopting one without the other would leave a config that
+	// cannot load. Both stay empty on every GitHub hive, and the spoke reads
+	// empty as "the hub is not speaking to these fields", so a GitHub claim is
+	// byte-for-byte unchanged.
+	pushForge, pushForgejoURL := "", ""
+	if h.Forge == string(ForgeForgejo) {
+		pushForge = string(ForgeForgejo)
+		pushForgejoURL = strings.TrimRight(strings.TrimSpace(h.GitHubBaseURL), "/")
+		if pushForgejoURL == "" && h.GitHubHost != "" && !strings.EqualFold(h.GitHubHost, publicForgeHost) {
+			// A record whose BaseURL was never written (approved before this
+			// field existed, or hand-edited): the instance host still names the
+			// instance, so derive the root from it rather than pushing a forge
+			// with no URL - which validation on the spoke would refuse.
+			pushForgejoURL = "https://" + h.GitHubHost
+		}
+	}
+
+	// The requester's description (#24810) rides the claim push only, never a
+	// later URL/ACMM/forge push: once the claim is delivered the spoke's
+	// Settings own project.description, and re-sending it would undo an owner
+	// who cleared it. The spoke also adopts it only while its own is blank.
+	pushDescription := ""
+	if needClaimPush {
+		pushDescription = h.Description
+	}
+
 	return &HeartbeatProjectConfig{
+		Description:  pushDescription,
 		Org:          h.Org,
 		Repos:        pushRepos,
 		PrimaryRepo:  pushPrimary,
@@ -1463,6 +1578,8 @@ func projectConfigForHiveID(hiveID, curOrg string, curRepos []string, curPrimary
 		// knows the agents' GitHub account — the spoke owns it — and the spoke
 		// treats an empty author as "leave mine alone". Setting it from this
 		// struct would reintroduce the blanking bug.
+		Forge:      pushForge,
+		ForgejoURL: pushForgejoURL,
 	}
 }
 
@@ -1753,11 +1870,38 @@ func (s *HubServer) handleAssignHive(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"app_private_key must be a PEM private key"}`, http.StatusBadRequest)
 			return
 		}
-		s.storePendingGitHubAppConfig(hiveID, &HeartbeatGitHubAppConfig{
+		// NEVER accept an App from another forge. The admin override is the one
+		// path that can carry a raw app_id, and a github.com hive with the
+		// Enterprise App ID is exactly how an onboarding "install" link ended up
+		// pointing at github.ibm.com. Refuse the request rather than queue it.
+		hiveForge := electedForgeForHive(h, s.clusterForHive(h))
+		if hiveForge == "" && hiveClaimed(h) {
+			hiveForge = publicForgeHost
+		}
+		if msg := crossForgeAppMismatch(hiveForge, appID); msg != "" {
+			s.logger.Warn("assign: refusing a cross-forge GitHub App supplied in the assign request",
+				"hive_id", hiveID,
+				"hive_forge", hiveForge,
+				"mismatch", msg,
+				"remedy", "supply the app_id/installation_id/key for the App registered on this hive's forge",
+			)
+			writeJSONError(w, http.StatusBadRequest, msg+" — refusing to assign a cross-forge App")
+			return
+		}
+		pending := &HeartbeatGitHubAppConfig{
 			AppID:          appID,
 			InstallationID: installID,
 			PrivateKey:     strings.TrimSpace(body.AppPrivateKey),
-		})
+		}
+		// Queue the COMPLETE identity set. An app_id without its slug and forge
+		// URLs lets the spoke keep the previous forge's URLs, which either
+		// builds a wrong install link or makes the spoke refuse the delivery as
+		// inconsistent. Known Apps therefore carry their slug and URLs too.
+		if appForge := config.ForgeOfAppID(appID); appForge != "" {
+			pending.AppSlug = config.SlugOfAppID(appID)
+			pending.APIURL, pending.BaseURL = forgeURLsFor(appForge)
+		}
+		s.storePendingGitHubAppConfig(hiveID, pending)
 		appDelivered = true
 	}
 

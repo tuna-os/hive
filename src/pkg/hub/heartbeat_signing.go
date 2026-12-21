@@ -61,16 +61,17 @@ func (h *heartbeatSeqState) next(hiveID string, now time.Time) int64 {
 // through here on its way to the wire: a self-service hive never receives a
 // fenced field, signed or not.
 func (s *HubServer) signHeartbeatResponse(w http.ResponseWriter, resp *HeartbeatResponse, hiveID string) {
-	if withheld := fenceSelfServiceHeartbeatResponse(resp, hiveID); len(withheld) > 0 && s.logger != nil {
+	if withheld := fenceSelfServiceHeartbeatResponse(resp, hiveID, s.selfService); len(withheld) > 0 && s.logger != nil {
 		s.logger.Warn("heartbeat: credential fence withheld fields from self-service hive",
 			"hive_id", hiveID, "fields", strings.Join(withheld, ","))
 	}
-	seed := s.ssoSigningSeed()
+	now := time.Now()
+	// #20102: the generation set, never the raw master, picks the key.
+	seed := s.ssoSigningSeedForHive(hiveID, now)
 	if seed == "" || hiveID == "" {
 		// No key or no identity: leave the response unsigned (legacy behaviour).
 		return
 	}
-	now := time.Now()
 	resp.SigHiveID = hiveID
 	resp.SigSeq = hbSeq.next(hiveID, now)
 	resp.SigSignedAt = now.Unix()

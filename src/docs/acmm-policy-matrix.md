@@ -9,6 +9,8 @@ catch mistakes are put in place. Hive enforces each level in code: the level
 decides which agents run, in which policy mode, with which GitHub permissions.
 Background: [the ACMM paper](https://arxiv.org/abs/2604.09388).
 
+**GitHub App prerequisite:** L3 and above need a GitHub App. Agents open issues, claims, reviews, PRs, and merges through request relays that start only when the hive has a usable App; on a PAT-only hive those requests stay queued and nothing processes them. A PAT is enough for L1-L2 only. See [GitHub App setup](github-app-setup.md).
+
 **Terms used in the tables:** a **PR** is a pull request proposing a code
 change; **CI** is continuous integration (automated checks); **GH Auth** means
 GitHub credentials. **Beads** are internal work-ledger entries, not GitHub
@@ -267,9 +269,11 @@ gated. Defaults (override under `writeback.kinds.<kind>`):
 | --- | --- | --- | --- | --- |
 | `sentinel` comment + `sentinel-alert` label | dashboard only | dashboard only | opt-in label only | all PRs |
 | `hold_gate_notice` (mergeability / drift) | — | hive PRs only | hive PRs only | hive PRs only |
+| `stack_retarget` (re-target a hive stack layer whose lower layer closed unmerged; see [stacked-prs.md](stacked-prs.md)) | — | hive PRs only | hive PRs only | hive PRs only |
 | `stage_label`, `needs_decision_comment` on foreign PRs | internal tracking | internal tracking | opt-in label | opt-in label |
-| `supersession_notice`, `duplicate_fix_notice`, `reporter_trust_hold`, `human_merge_path_release`, `covered_by_pr_label`, `issue_close`, `parent_issue_edit`, `gate_comment` | — | — | opt-in label | opt-in label |
+| `supersession_notice`, `person_takeover_notice`, `duplicate_fix_notice`, `reporter_trust_hold`, `human_merge_path_release`, `covered_by_pr_label`, `issue_close`, `parent_issue_edit`, `gate_comment` | — | — | opt-in label | opt-in label |
 | `supersession_close`, `contributor_adopt`, `ci_rerun`, `base_refresh`, `bot_rebase_request` | — | — | — | opt-in label |
+| `self_satisfy_approval` (`lgtm` + `approved` on a green, clean hive/trusted PR) | — | — | — | yes |
 | `verdict_label` | L3: opt-in label | opt-in label | opt-in label | opt-in label |
 | `claim_comment` | — | opt-in label | opt-in label | opt-in label |
 | `welcome_comment` | — | — | opt-in label | all items |
@@ -281,8 +285,18 @@ gated. Defaults (override under `writeback.kinds.<kind>`):
 on a bot PR it needs the opt-in label unless
 `writeback.kinds.ci_rerun.unlabeled_min_level` is set, and a refused re-run
 hands the PR to a person with the reason. `bot_rebase_request` only ticks
-Renovate's rebase/retry box; a stranded Dependabot PR is handed to a person
-instead, because Dependabot refuses commands from apps.
+Renovate's rebase/retry box, for a stranded bot PR or for a red bot PR the
+stale-red base refresh would otherwise have updated; a stranded Dependabot PR
+is handed to a person instead, because Dependabot refuses commands from apps.
+
+`person_takeover_notice` is the notice (and the check when its grace runs
+out) of the opt-in timer that takes over a person's idle sent-back PR
+(`governor.labels.stage.adoption.person_after`; see
+[stage-labels.md](labels-and-control-signals/stage-labels.md)). Until it has
+a `writeback.kinds.person_takeover_notice` override of its own, it follows
+`supersession_notice`'s override, so existing hives see no change; setting
+`require_label: false` on it lets the timer reach unlabelled PRs while every
+other `supersession_notice` write still needs the opt-in label.
 
 `blocked_repair` replaces a marker-less `blocked` the hive applied with a
 `needs-human` ask (see
@@ -443,6 +457,16 @@ For a deliberate one-off recovery, include `release_level_holds: true` on this
 PUT; Hive removes only its own level-applied `hold` labels whose latest hold
 event was by the App and comments on each PR with the operator and target level.
 
+**Before the change:** `GET /api/packs/{N}/preflight` lists the settings the
+target level needs that the hive does not have yet. Each pack declares them
+under `requires:` in its file in `src/pkg/config/packs/`. L5 and L6 need the
+input classifier (a model endpoint or a tool-less `ioscan.classifier.backend`,
+because the classifier fails closed there when it cannot answer) and a
+Trajectory Review reviewer endpoint and model. Text past the classifier's
+per-pass call limit or daily quota is withheld at L5–L6 too, while the
+classifier fails closed, so a busy hive needs a limit that fits its traffic;
+see [ioscan.md](ioscan.md), **What still passes**.
+
 What happens when the level changes (`handlePackSetLevel` → `ApplyPack`):
 
 1. The new level is written to `acmm_level` in `hive.yaml` and persisted.
@@ -527,4 +551,6 @@ the `hive-merge` relay, App self-authored sweep, and proxy direct-merge seam.
 The dashboard toggle (`POST /api/repos/auto-merge`) is gated asymmetrically:
 switching auto-merge *off* needs the same tier as pausing the repo (verified
 owner or GitHub repo write), but switching it back *on* restores Hive's merge
-authority and requires a verified owner (#9070).
+authority and requires a verified owner (#9070). The admin MCP `repository.auto_merge`
+operation sends the same request, and is owner only in both directions because
+its preview first reads the owner-only merge settings.

@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 )
 
 // Sandbox review spools (hivecommons/hive#14986). A reviewer whose kicks run
@@ -57,13 +57,12 @@ import (
 // relies on.
 //
 // The spool is typed (hivecommons/hive#18572, #18573). An envelope's kind
-// says which relay a request is for: review (the default, hive-review),
-// issue (hive-open-issue) or topic (hive-topic). Each kind is staged in its
-// own dir and runs through the handler that serves it in-pod:
-// handleOneReviewRequest, handleOneIssueRequest, or the topic handler cmd/hive
-// installs over the agents' bead stores. The kind is bound into the MAC
-// (crux.SandboxSpoolMAC), so a request signed as one kind is refused as any
-// other, and the seen-MAC replay guard is shared across kinds.
+// selects review, issue, topic, or step, staged separately and delivered to
+// handleOneReviewRequest, handleOneIssueRequest, the topic relay, or the step
+// handler respectively. The manifest's agent supplies attribution for every
+// kind. The kind is bound into the MAC (crux.SandboxSpoolMAC), so a request
+// signed as one kind is refused as any other, and the seen-MAC replay guard
+// is shared across kinds.
 
 // sandboxReviewSpoolsDirForTest lets tests point the relay at a temp dir.
 var sandboxReviewSpoolsDirForTest string
@@ -163,6 +162,27 @@ func (s sandboxReviewSpool) workspace() (dir, rel string) {
 // processSandboxReviewSpools delivers every registered spool, then drops the
 // manifests of kicks that have ended and left nothing to deliver.
 func (c *Client) processSandboxReviewSpools(ctx context.Context, nowFn func() time.Time) {
+	// One tick over every spool shares a memory of the issues it creates, so
+	// a twin request staged in the same sweep (from this or another spool)
+	// folds into them before the open-issue listing shows them (#25187).
+	ctx = withRecentIssueCreates(ctx)
+	c.drainSandboxSpools(ctx, nowFn, func(staging string, s sandboxReviewSpool) {
+		src := c.spoolSource(s)
+		c.processReviewRequestDir(ctx, staging, src, nowFn)
+		c.processSandboxIssueDir(ctx, stagingFor(staging, crux.SandboxSpoolKindIssue), src, nowFn)
+		c.processSandboxTopicDir(ctx, stagingFor(staging, crux.SandboxSpoolKindTopic), src, nowFn)
+		c.processSandboxStepDir(ctx, stagingFor(staging, crux.SandboxSpoolKindStep), s.Agent, nowFn)
+	})
+}
+
+// drainSandboxSpools is one pass over every registered spool: ingest its
+// signed requests into staging, serve the staging dirs with serve, mirror
+// their results back into the spool, and drop the manifest of a kick that
+// has ended and left nothing to deliver. The GitHub review watcher
+// (processSandboxReviewSpools) and the forge relay (ServeSandboxSpools)
+// share it, so the manifest checks, MAC verification, staging and result
+// mirroring cannot drift between them.
+func (c *Client) drainSandboxSpools(ctx context.Context, nowFn func() time.Time, serve func(staging string, s sandboxReviewSpool)) {
 	for _, s := range c.loadSandboxReviewSpools(nowFn()) {
 		if ctx.Err() != nil {
 			return
@@ -176,15 +196,17 @@ func (c *Client) processSandboxReviewSpools(ctx context.Context, nowFn func() ti
 		// A missing workspace (a run-stage worktree is removed when its kick
 		// returns) leaves nothing to ingest or reply to, but whatever was
 		// already staged is still delivered.
+		// Settled files are mirrored into the spool, but a request set aside
+		// as .bad/.denied/.rejected stays staged until the kick ends.
+		for _, kind := range crux.SandboxSpoolKinds {
+			SweepSettledRequestFiles(c.logger, stagingFor(staging, kind), SettledRequestTTL, nowFn())
+		}
 		ws, rel := s.workspace()
 		root, err := os.OpenRoot(ws)
 		if err == nil {
 			c.ingestSandboxSpool(root, rel, staging, s.Key, nowFn())
 		}
-		src := c.spoolSource(s)
-		c.processReviewRequestDir(ctx, staging, src, nowFn)
-		c.processSandboxIssueDir(ctx, stagingFor(staging, crux.SandboxSpoolKindIssue), src, nowFn)
-		c.processSandboxTopicDir(ctx, stagingFor(staging, crux.SandboxSpoolKindTopic), src, nowFn)
+		serve(staging, s)
 		spoolPending := false
 		if root != nil {
 			for _, kind := range crux.SandboxSpoolKinds {

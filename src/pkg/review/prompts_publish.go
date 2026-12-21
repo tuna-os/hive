@@ -75,10 +75,20 @@ func buildRoutingInstruction(pr PullRequest) string {
 	b.WriteString("If your verdict is requires_human or reject, the FIRST line of the comment must be exactly:\n")
 	b.WriteString("  **HUMAN DECISION NEEDED** — <one line naming the decision only a human can make>\n")
 	b.WriteString("A maintainer triaging a long queue filters on that marker; without it a blocking finding reads as one more comment and is skipped.\n")
-	if handle := mentionableAuthor(pr.Author); handle != "" {
+	handle := mentionableAuthor(pr.Author)
+	deciders := mentionableDeciders(pr.Deciders, handle)
+	switch {
+	case handle != "" && pr.AuthorCanDecide:
 		fmt.Fprintf(&b, "On that same line, mention @%s (the PR author) so the person who can act is notified.\n", handle)
-	} else {
+	case len(deciders) > 0:
+		fmt.Fprintf(&b, "On that same line, mention %s (a merger on this hive with write access to this repository) so a person who can make the decision is notified.\n", strings.Join(deciders, " "))
+	default:
+		b.WriteString("No one who can make this decision is known to the hive: say on that same line that a maintainer of this repository must decide, and @-mention no one.\n")
+	}
+	if handle == "" {
 		b.WriteString("Do NOT @-mention the PR author: this PR was opened by an app or bot account, so a mention notifies nobody. The marker line is the routing.\n")
+	} else if !pr.AuthorCanDecide {
+		fmt.Fprintf(&b, "@%s (the PR author) is not a merger on this hive with write access to this repository and cannot make this decision: do not address the decision to them or write it as their turn. Mention them only for context (for example `cc @%s for context`).\n", handle, handle)
 	}
 	b.WriteString("Before raising a maintainer decision, check the linked issue/spec and the PR body. If the answer is stated there, do not ask: cite it (`per #<issue>: ...`) and judge against it. Raise a decision question only when the answer is genuinely absent AND the choice is a risk class (permissions/tokens/secrets/credentials; security-sensitive paths such as .github/workflows, OWNERS, auth, crypto; data loss, destructive migrations, irreversible actions; merge/trust/ACMM-level/role policy; external side effects such as publishing, releases, billing, outbound email or notifications to humans; licensing/legal). Mark such a question with `<!-- hive-decision-risk: high -->` so it always reaches a person; naming, sequencing, defaults, config shape, scope and changelog wording are the hive's own call on a Hive-authored PR.\n")
 	b.WriteString("A workflow diff that only removes or narrows `permissions:` scopes is NOT a permissions/sensitive-path risk class: do not raise a decision question or mark it high-risk for that reason alone.\n")
@@ -100,6 +110,22 @@ func mentionableAuthor(author string) string {
 		return ""
 	}
 	return a
+}
+
+// mentionableDeciders renders the merger logins as @-handles, dropping bots,
+// apps, the author (already handled on its own) and duplicates.
+func mentionableDeciders(logins []string, author string) []string {
+	seen := map[string]bool{strings.ToLower(author): true}
+	var out []string
+	for _, login := range logins {
+		h := mentionableAuthor(login)
+		if h == "" || seen[strings.ToLower(h)] {
+			continue
+		}
+		seen[strings.ToLower(h)] = true
+		out = append(out, "@"+h)
+	}
+	return out
 }
 
 // permissionsTighteningGuidance is the direction-aware carve-out for the
@@ -134,6 +160,23 @@ const permissionsTighteningGuidance = "Narrowing GitHub Actions permissions is n
 // TestVerdictSchemaExampleValidates keeps this literal honest.
 const VerdictSchemaExample = `{"lane":"review-swarm","kind":"review","perspective":"correctness","verdict":"requires_human","confidence":0.75,"repo":"owner/repo","number":123,"head_sha":"<Head SHA, copied verbatim>","body_digest":"<Review body digest, copied verbatim>","summary":"one paragraph: the judgement and why","findings":[{"title":"short finding title","severity":"high","summary":"mechanism and consequence","file":"path/to/file.go","line":41,"review_scope":"in-scope"}],"prs_opened":[],"beads_filed":[]}`
 
+// VerdictPROpenedItemExample and VerdictBeadFiledItemExample are one valid
+// element of each bookkeeping array that VerdictSchemaExample leaves empty.
+// An agent that did file a bead had to guess the element shape and kept
+// omitting type and title, so the relay refused the same verdict over and over
+// (hivecommons/hive#20823). TestVerdictListItemExamplesValidate keeps these
+// literals honest.
+const (
+	VerdictPROpenedItemExample  = `{"repo":"owner/repo","number":456,"title":"PR title"}`
+	VerdictBeadFiledItemExample = `{"id":"bead-id","type":"task","title":"bead title"}`
+)
+
+// VerdictListItemShapes is quoted next to VerdictSchemaExample in the relay's
+// refusal so the element shapes are never left to be guessed.
+const VerdictListItemShapes = "prs_opened items look like " + VerdictPROpenedItemExample +
+	"; beads_filed items look like " + VerdictBeadFiledItemExample +
+	" with type one of task, bug, advisory, feature; leave either array as [] when nothing was opened or filed"
+
 const reportedConfidenceInstruction = "Each perspective MUST include confidence, chosen independently of its verdict from these fixed bins:\n" +
 	"0.95 = claim verified directly in the diff and tests.\n" +
 	"0.85 = verified in the diff, tests not checked or absent.\n" +
@@ -163,7 +206,7 @@ func writeAuthorModelLine(b *strings.Builder, pr PullRequest) {
 // writeIndependentReviewSection adds the shared independent-review
 // instruction when the planner chose a model for this kick.
 func writeIndependentReviewSection(b *strings.Builder, opts PromptOptions) {
-	if section := PerspectiveIndependentReviewSection(opts.ReviewBackend, opts.ReviewModel); section != "" {
+	if section := PerspectiveIndependentReviewSection(opts.ReviewBackend, opts.ReviewModel, opts.ReviewEffort); section != "" {
 		b.WriteString(section)
 		b.WriteString("\n\n")
 	}

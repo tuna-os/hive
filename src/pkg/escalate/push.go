@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/hivecommons/hive/pkg/prosefilter"
 )
 
 const defaultHTTPTimeout = 10 * time.Second
@@ -36,17 +38,27 @@ const (
 // ellipsis marks text shortened to fit a provider limit.
 const ellipsis = "…"
 
+// Sink names, as registered with the dispatcher and as DispatchTo addresses
+// them (#25214).
+const (
+	SinkNtfy      = "ntfy"
+	SinkPushover  = "pushover"
+	SinkPagerDuty = "pagerduty"
+	SinkEmail     = "email"
+)
+
 type NtfySink struct {
 	URL, Token string
 	Client     *http.Client
 }
 
-func (s *NtfySink) Name() string { return "ntfy" }
+func (s *NtfySink) Name() string { return SinkNtfy }
 func (s *NtfySink) Deliver(ctx context.Context, ev Event) error {
 	// Scrub here as well as in Dispatch: the sinks are exported and can be
 	// delivered to directly, so the guarantee must not depend on which door
 	// the event came through.
 	ev = scrubEvent(ev)
+	ev = filterEventProse(ev)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL, strings.NewReader(ntfyMessage(ev.Body, ev.Link)))
 	if err != nil {
 		return redactURLError(err)
@@ -85,9 +97,10 @@ type PushoverSink struct {
 	Client            *http.Client
 }
 
-func (s *PushoverSink) Name() string { return "pushover" }
+func (s *PushoverSink) Name() string { return SinkPushover }
 func (s *PushoverSink) Deliver(ctx context.Context, ev Event) error {
 	ev = scrubEvent(ev)
+	ev = filterEventProse(ev)
 	endpoint := s.URL
 	if endpoint == "" {
 		endpoint = "https://api.pushover.net/1/messages.json"
@@ -122,9 +135,10 @@ type PagerDutySink struct {
 	Client     *http.Client
 }
 
-func (s *PagerDutySink) Name() string { return "pagerduty" }
+func (s *PagerDutySink) Name() string { return SinkPagerDuty }
 func (s *PagerDutySink) Deliver(ctx context.Context, ev Event) error {
 	ev = scrubEvent(ev)
+	ev = filterEventProse(ev)
 	endpoint := s.URL
 	if endpoint == "" {
 		endpoint = "https://events.pagerduty.com/v2/enqueue"
@@ -251,4 +265,12 @@ func truncateBytes(s string, max int) string {
 		cut--
 	}
 	return s[:cut] + ellipsis
+}
+
+// filterEventProse applies the outbound dash rule (hivecommons/hive#19103) to
+// the text a person reads in a push alert.
+func filterEventProse(ev Event) Event {
+	ev.Title = prosefilter.SanitizeTitle(ev.Title)
+	ev.Body = prosefilter.Sanitize(ev.Body)
+	return ev
 }

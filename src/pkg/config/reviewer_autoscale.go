@@ -82,12 +82,18 @@ type ReviewerAutoscaleConfig struct {
 	MemPerReviewerMB int     `yaml:"mem_per_reviewer_mb,omitempty" json:"mem_per_reviewer_mb,omitempty"`
 }
 
-// EffectiveMin returns Min or its default.
+// EffectiveMin returns Min or its default, never above MaxAgentReplicas:
+// EffectiveMax lifts itself to the minimum, and the entrypoint provisions
+// replica names only up to the cap.
 func (a ReviewerAutoscaleConfig) EffectiveMin() int {
+	min := DefaultReviewerAutoscaleMin
 	if a.Min > 0 {
-		return a.Min
+		min = a.Min
 	}
-	return DefaultReviewerAutoscaleMin
+	if min > MaxAgentReplicas {
+		min = MaxAgentReplicas
+	}
+	return min
 }
 
 // EffectiveMax returns Max or its default, never above MaxAgentReplicas.
@@ -111,6 +117,24 @@ func (a ReviewerAutoscaleConfig) EffectiveTargetBacklogPerReviewer() int {
 		return a.TargetBacklogPerReviewer
 	}
 	return DefaultReviewerAutoscaleTargetBacklog
+}
+
+// EffectiveTargetBacklog is the lane-generic spelling of
+// EffectiveTargetBacklogPerReviewer (pkg/review/autoscale.Band).
+func (a ReviewerAutoscaleConfig) EffectiveTargetBacklog() int {
+	return a.EffectiveTargetBacklogPerReviewer()
+}
+
+// EffectiveCPUPerReplica is the lane-generic spelling of
+// EffectiveCPUPerReviewer.
+func (a ReviewerAutoscaleConfig) EffectiveCPUPerReplica() float64 {
+	return a.EffectiveCPUPerReviewer()
+}
+
+// EffectiveMemPerReplicaMB is the lane-generic spelling of
+// EffectiveMemPerReviewerMB.
+func (a ReviewerAutoscaleConfig) EffectiveMemPerReplicaMB() int {
+	return a.EffectiveMemPerReviewerMB()
 }
 
 // EffectiveScaleUpCycles returns the sustained scale-up length or its default.

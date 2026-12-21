@@ -11,9 +11,10 @@ Thank you for helping improve Hive. This guide is for contributing code and docu
 - Not sure why the hive has not picked up your issue? It automatically works issues only from OWNER, MEMBER, and COLLABORATOR authors; anyone else waits for a maintainer to add `triage/accepted`. See [Reporter trust and escalation](GOVERNANCE.md#reporter-trust-and-escalation) for what those roles mean, [how to become a trusted reporter](GOVERNANCE.md#how-to-become-a-trusted-reporter), and how to escalate.
 - Pull requests are welcome too, and nothing above changes how they are reviewed.
 - Discuss design and review questions in public issues and pull requests so decisions remain public and searchable.
-- A proposal or design question goes in an issue labelled `proposal` (or `kind/design`). Until someone claims it, the hive shows it as **Open for discussion** (`stage/018-open-for-discussion`), not as agent work waiting to be picked up; `/claim` it when you want to take it on, and it moves through the pipeline like any other issue. See [stage labels](src/docs/labels-and-control-signals/stage-labels.md).
+- A proposal or design question goes in an issue labelled `proposal` (or `kind/design`), titled `📝 RFC: ...` for larger changes; see the [RFC and proposal process](src/docs/rfc-process.md) for when one is needed, who decides, and how accepted RFCs are tracked. Until someone claims it, the hive shows it as **Open for discussion** (`stage/018-open-for-discussion`), not as agent work waiting to be picked up; `/claim` it when you want to take it on, and it moves through the pipeline like any other issue. See [stage labels](src/docs/labels-and-control-signals/stage-labels.md).
 - Follow the [CNCF Code of Conduct](https://github.com/cncf/foundation/blob/main/code-of-conduct.md), adopted in [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [Hive governance](GOVERNANCE.md).
 - Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
+- Using AI tools is welcome. Follow the Hive Commons [AI Contribution Policy](https://github.com/hivecommons/.github/blob/main/AI_POLICY.md): disclose AI help in the PR description, review the output yourself, and sign off only your own commits. To write a policy for your own project, start from the [AI contribution policy template](src/docs/ai-contribution-policy.md).
 - Extending Hive? Start with the [Integration guide](src/docs/integration-guide.md) for the current work source, ClankeR/Flue-style external execution, and Spektacular Project Inception seams.
 
 ## Repository layout
@@ -22,7 +23,7 @@ Thank you for helping improve Hive. This guide is for contributing code and docu
   - `src/cmd/hive` — main Hive binary.
   - `src/cmd/hivectl`, `src/cmd/apiproxy`, `src/cmd/hive-backup` — supporting command-line tools.
   - `src/pkg/` — Go packages for GitHub integration, scheduling, policies, dashboards, hubs, backups, and related runtime behavior.
-  - `src/crux/` — the Crux agent runtime (agent manager, inference, sandbox, egress proxy, tool approval) as a nested Go module; see [`src/docs/design/crux.md`](src/docs/design/crux.md).
+  - the Crux agent runtime (agent manager, inference, sandbox, egress proxy, tool approval) is the external Go module [`github.com/hivecommons/crux`](https://github.com/hivecommons/crux); see [`src/docs/design/crux.md`](src/docs/design/crux.md).
   - `src/policies/` — policy prompts and rule files used by the deterministic/agent pipeline. Treat policy changes like code: review the behavior they enable, test where possible, and explain risk in the PR.
   - `src/deploy/` and `src/examples/` — deployment manifests and example configuration.
   - `src/docs/` — architecture and operator/developer reference material.
@@ -42,18 +43,19 @@ authoritative line policy). Pick your base branch by the kind of change:
 
 | Base branch | Use it for |
 | --- | --- |
-| `v5` (default) | Bug fixes, security fixes, dependency updates, docs, operability improvements, and structural or protocol-level changes (the latter gated by public `[v5 RFC]` issues per [ROADMAP.md](ROADMAP.md#v5--current-stable-line)). `v5` is the stable line: it publishes `candidate`/`latest` and is promoted to `stable` after soak. |
-| `v4` | **Feature-frozen maintenance line** (in effect since 2026-09-21, v4 SHA `c354a5008`; policy [#6346](https://github.com/hivecommons/hive/issues/6346), [ROADMAP.md](ROADMAP.md#v4--maintenance-line)): security fixes and critical fixes only. The required `freeze-gate` check (repository variable `V4_FEATURE_FREEZE`) rejects any v4 PR not carrying `security`, `agent/security`, `priority/critical-urgent`, or `v4-freeze-exempt` and escalates it `needs-human` — retarget anything else at `v5`. v4→v5 movement is cherry-pick-only. Runbook: [src/docs/v4-freeze-runbook.md](src/docs/v4-freeze-runbook.md). |
-| `v6` | Dashboard-optional-operation work under the [#7563 epic](https://github.com/hivecommons/hive/issues/7563) only — such PRs are out of scope on `v4` and `v5` (see [ROADMAP.md](ROADMAP.md#v6--dashboard-optional-operation-line-open)). GitHub only derives the issue-list PR icon from `Fixes #N` for default-branch PRs; hive links `v6` PRs to their issues itself via `addCloseIssueReferences` when it opens them or sees them as strong claims ([#11888](https://github.com/hivecommons/hive/issues/11888)), so keep the explicit `Fixes #N` in the body. |
+| `v6` (default) | The default branch and a release line. It publishes `edge` and `candidate`, and `stable` is promoted from its `candidate` after soak ([src/docs/release-channels.md](src/docs/release-channels.md)). Dashboard-optional-operation work under the [#7563 epic](https://github.com/hivecommons/hive/issues/7563) lands here ([ROADMAP.md](ROADMAP.md#v6--dashboard-optional-operation-line-open)). GitHub only derives the issue-list PR icon from `Fixes #N` for default-branch PRs; hive links non-default-branch PRs to their issues itself via `addCloseIssueReferences` when it opens them or sees them as strong claims ([#11888](https://github.com/hivecommons/hive/issues/11888)), so keep the explicit `Fixes #N` in the body. |
+| `v5` | A release line (`v5.x.y` tags) that still publishes `:latest`; bug fixes, security fixes, dependency updates, docs and operability improvements, and structural or protocol-level changes (the latter gated by public `[v5 RFC]` issues per [ROADMAP.md](ROADMAP.md#v5--current-stable-line); see the [RFC process](src/docs/rfc-process.md)). |
+| `v7` | A release line (`v7.x.y` tags) kept as a current copy of `v6` by `v7-sync.yml`. Follow a maintainer's guidance before targeting it. |
+| `v4` | **Historical.** Retired from CI by [#23260](https://github.com/hivecommons/hive/pull/23260); it is no longer in `release_lines`. It was the feature-frozen maintenance line (policy [#6346](https://github.com/hivecommons/hive/issues/6346), [ROADMAP.md](ROADMAP.md#v4--maintenance-line), runbook [src/docs/v4-freeze-runbook.md](src/docs/v4-freeze-runbook.md)). |
 
 The `main` branch is not the active target for changes. When in doubt, or if a
 maintainer asks for a different base, follow the maintainer's guidance.
 
-Before starting work (substitute your chosen base branch for `v5`):
+Before starting work (substitute your chosen base branch for `v6`):
 
 ```bash
 git fetch origin
-git switch -c <topic-branch> origin/v5
+git switch -c <topic-branch> origin/v6
 ```
 
 ## Local development
@@ -66,7 +68,7 @@ go build ./... ./crux/...
 go test ./... ./crux/...
 ```
 
-`src/` is a two-module Go workspace (`src/go.work`): the root module plus the Crux agent runtime at [`src/crux/`](src/crux/) (`github.com/hivecommons/hive/crux`). `./...` covers the root module only, so the Crux module is named explicitly as `./crux/...`. The Go version is declared in [`src/go.mod`](src/go.mod) (and mirrored in `src/crux/go.mod`). Install that version or newer compatible tooling before building.
+`src/` holds the root Go module; the Crux agent runtime is consumed as the external module `github.com/hivecommons/crux`, so `./...` covers the whole in-repo Go surface. The Go version is declared in [`src/go.mod`](src/go.mod). Install that version or newer compatible tooling before building.
 
 ## Contributor `just` recipes
 
@@ -150,6 +152,16 @@ Static analysis runs in CI (`go vet`, `golangci-lint`, `gosec`, and
 Fix findings rather than suppressing them; when a suppression is genuinely
 right, comment why at the suppression site.
 
+`gosec` blocks a PR on any new HIGH finding that is not in
+[`.github/gosec-high-baseline.json`](.github/gosec-high-baseline.json). Fix it,
+or add `#nosec <rule> -- <reason>` naming why the input is bounded. Never add
+to the baseline: it is code-owner-reviewed and only shrinks. gosec's G703/G704
+taint results vary between runs, so if one fires on code you did not touch,
+re-run the job once before suppressing. Semgrep rules (`.semgrep/`), the CodeQL
+query (`.github/codeql/`) and zizmor run from
+[`.github/workflows/static-security.yml`](.github/workflows/static-security.yml);
+see [`.semgrep/README.md`](.semgrep/README.md).
+
 ## Optional git hooks
 
 The repository includes `githooks/post-checkout`. Install it only if you want the local checkout guard:
@@ -205,7 +217,7 @@ git push --force-with-lease
 To add sign-offs across a branch, rebase with sign-off and then force-push:
 
 ```bash
-git rebase --signoff origin/v5
+git rebase --signoff origin/v6
 git push --force-with-lease
 ```
 
@@ -232,20 +244,18 @@ rewritten; their failures are resolved by maintainer disposition, not by you.
   `git rebase --signoff`.
 - **DCO squash attribution** (`.github/workflows/dco-squash-attribution.yml`,
   the "Sign-off survives the squash" check) — runs on every pull request.
-  Requires at least one `Signed-off-by:` on each branch commit to name **you,
-  the PR author** — your commit email or your own GitHub noreply address. A
-  sign-off naming anyone else fails, whether that identity is a bot
-  ([#6798](https://github.com/hivecommons/hive/issues/6798)) or a *different
-  human's* noreply address
-  ([#6971](https://github.com/hivecommons/hive/issues/6971)). GitHub's squash
-  merge writes the landing commit with the *PR author* as author while keeping
-  the branch commit's message — and therefore its `Signed-off-by:` — so a
-  trailer naming someone other than you lands as a permanently mismatched
-  sign-off on history that can no longer be fixed. A sign-off that is valid on
-  each branch commit can still fail here. Fix: re-sign the branch commits with
-  your own identity (`git rebase --signoff` after setting your `user.email`).
-  The check is skipped when the PR author is itself a bot, because a
-  bot-authored squash commit creates no mismatch.
+  Requires every branch commit's `Signed-off-by:` to name a **human** who is
+  represented in the squash commit: the PR author, the author of any commit in
+  the PR (GitHub's squash adds a `Co-authored-by:` trailer for each), or a
+  human named in a `Co-authored-by:` trailer. A bot's sign-off
+  ([#6798](https://github.com/hivecommons/hive/issues/6798)) or a sign-off for
+  a human tied to nobody in the PR
+  ([#6971](https://github.com/hivecommons/hive/issues/6971)) fails. Several
+  humans and hive agents may push to one PR; see
+  [Multi-author and agent PRs](#multi-author-and-agent-prs). Fix: re-sign the
+  commit as the person who is contributing it, or credit its author with a
+  `Co-authored-by:` trailer. The check is skipped when the PR author is itself
+  a bot, because a bot-authored squash commit creates no mismatch.
 - **DCO push-delta gate** (`.github/workflows/dco-push-delta.yml`) — runs on
   direct pushes to `v4`/`v5` and checks exactly the commits that push
   introduced ([#6756](https://github.com/hivecommons/hive/issues/6756)). This
@@ -297,6 +307,25 @@ different-human sign-off sailed through to protected history
 ([#6971](https://github.com/hivecommons/hive/issues/6971)). With a single
 source of truth they cannot disagree about what a valid sign-off looks like.
 
+### Multi-author and agent PRs
+
+More than one person (and more than one hive agent) can push to the same PR.
+Each commit keeps its own author and its own sign-off, and the squash lands
+under the PR author with a `Co-authored-by:` trailer for every other commit
+author, so every human is attributed. See
+[`src/docs/dco-multi-author-signoff.md`](src/docs/dco-multi-author-signoff.md)
+for the full rules. In short:
+
+- Sign your own commits (`git commit -s`). A second human's commit on your PR
+  stays signed by them; do not re-sign it as yourself.
+- A commit authored by an agent needs the Signed-off-by of the human who owns
+  or dispatched it (the PR author or a listed co-author). An `Assisted-by:` or
+  `Co-authored-by:` agent trailer is welcome and is never read as a sign-off.
+- Never add a bot's `Signed-off-by:` in place of a human's, and never sign off
+  for someone else. A sign-off for an account that is not the PR author, a
+  commit author or a `Co-authored-by:` human in the PR fails the
+  "Sign-off survives the squash" check.
+
 ## Crediting issue authors
 
 When your PR resolves an issue somebody else filed, credit them on the commit with a `Co-authored-by:` trailer ([#6588](https://github.com/hivecommons/hive/issues/6588)). This is what turns "thanks, closing" into a contribution that GitHub actually records: a co-authored commit puts the filer in the repository's contributor list and on their own contribution graph.
@@ -333,8 +362,8 @@ When a fix PR merges with `Closes #N`, `Fixes #N`, or `Resolves #N`, the issue c
 
 ## Pull requests
 
-- Target `v5` for all code and documentation contributions (the active development branch). `v4` is feature-frozen and accepts security and critical fixes only (see the base-branch table above).
-- Start PR titles with the repository's emoji convention: `✨ feature: ...`, `🐛 fix: ...`, `📖 docs: ...`, `📖 proposal: ...`, `⚠️` for a breaking change, `🌱` for chores and everything else. The required `PR Type` check accepts only `⚠ ✨ 🐛 📖 🚀 🌱`, so `📝` fails it; the hive rewrites a leading `📝` on `proposal:`/`rfc:` to `📖`.
+- Target the base branch from the table above (the default branch, `v6`, unless a maintainer says otherwise). `v4` is retired from CI and no longer takes PRs.
+- Start PR titles with the repository's emoji convention: `✨ feature: ...`, `🐛 fix: ...`, `📖 docs: ...`, `📖 proposal: ...`, `⚠️` for a breaking change, `🔒` for a security change (accepted as a `⚠` breaking change), `🌱` for chores and everything else. The required `PR Type` check accepts only `⚠ ✨ 🐛 📖 🚀 🌱 🏃 🔒` (each also in shortcode form such as `:lock:`), so `📝` fails it; the hive rewrites a leading `📝` on `proposal:`/`rfc:` to `📖`.
 - Include `Fixes #<issue>` lines for issues the PR closes.
 - Credit the issue's author with a `Co-authored-by:` trailer on the commit when the PR resolves somebody else's issue — see [Crediting issue authors](#crediting-issue-authors).
 - Describe what changed, why, and how you tested it.

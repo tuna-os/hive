@@ -57,7 +57,9 @@ set -euo pipefail
 
 REQ_DIR="${HIVE_OPEN_PR_REQ_DIR:-/var/run/hive-metrics/pr-requests}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ISSUE_COAUTHOR="${SCRIPT_DIR}/../src/scripts/issue-coauthor.sh"
+# The agent image ships the helper at /usr/local/bin/issue-coauthor; a checkout
+# of this repository runs it from src/scripts. Kept on one line so tests can stub it.
+ISSUE_COAUTHOR="$(if [ -f /usr/local/bin/issue-coauthor ]; then echo /usr/local/bin/issue-coauthor; else echo "${SCRIPT_DIR}/../src/scripts/issue-coauthor.sh"; fi)"
 
 extract_closing_issue_numbers() {
   if ! command -v python3 >/dev/null 2>&1; then
@@ -147,10 +149,82 @@ check_issue_author_coauthors() {
       continue
     fi
     echo "hive-open-pr: WARN: HEAD is missing issue #${issue} trailer: ${trailer}" >&2
-    echo "hive-open-pr: WARN: add it before pushing (for example: src/scripts/issue-coauthor.sh --amend ${issue})" >&2
+    echo "hive-open-pr: WARN: add it before pushing (for example: issue-coauthor --amend ${issue}, or src/scripts/issue-coauthor.sh --amend ${issue} in a checkout of this repository)" >&2
   done <<EOF_COAUTHOR_ISSUES
 $(printf '%s' "$body" | extract_closing_issue_numbers)
 EOF_COAUTHOR_ISSUES
+}
+
+# check_closing_keywords refuses a closing keyword (Close/Fix/Resolve and their
+# forms, followed by #N or owner/repo#N) that would close an issue the PR only
+# resolves in part (tuna-os/.github#423, option A): (a) the line also contains
+# `needs-human`, or (b) the issue carries `hive/workflows-lane` and the PR
+# changes no file under .github/workflows/. Ported from tuna-os/.github
+# scripts/check-closing-keywords.py. The author writes `Part of #N` or
+# `Refs #N` instead. Label or changed-file lookups that fail never refuse (the
+# check only fires on evidence); (a) needs no lookup.
+check_closing_keywords() {
+  repo="$1"; body="$2"; base="$3"
+  command -v python3 >/dev/null 2>&1 || return 0
+  changed_file="$(mktemp)"
+  have_changed=0
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git rev-parse --verify HEAD >/dev/null 2>&1; then
+    for ref in ${base:+"origin/$base"} origin/HEAD origin/main main; do
+      if git rev-parse --verify --quiet "$ref" >/dev/null 2>&1 &&
+         git diff --name-only "$ref"...HEAD >"$changed_file" 2>/dev/null; then
+        have_changed=1
+        break
+      fi
+    done
+  fi
+  [ -n "${HIVE_OPEN_PR_CHANGED_FILES:-}" ] && { printf '%s\n' "$HIVE_OPEN_PR_CHANGED_FILES" >"$changed_file"; have_changed=1; }
+  set +e
+  printf '%s' "$body" | python3 -c '
+import json, re, subprocess, sys
+
+repo, changed_path, have_changed, gh = sys.argv[1:5]
+body = sys.stdin.read()
+changed = open(changed_path).read().split("\n") if have_changed == "1" else None
+KW = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?([^\n]*)")
+REF = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([0-9]+)\b")
+cache = {}
+def labels(r, n):
+    k = (r, n)
+    if k not in cache:
+        try:
+            out = subprocess.run([gh, "api", "repos/%s/issues/%s" % (r, n), "--jq", "[.labels[].name]"],
+                                 capture_output=True, text=True, timeout=30)
+            cache[k] = json.loads(out.stdout) if out.returncode == 0 else []
+        except Exception:
+            cache[k] = []
+    return cache[k]
+problems = []
+fence = False
+for line in body.splitlines():
+    if line.lstrip().startswith(("```", "~~~")):
+        fence = not fence
+    if fence:
+        continue
+    for m in KW.finditer(line):
+        tail = re.split(r"(?i)\b(?:refs?|references|related\s+to|see|part\s+of)\b", m.group(1), maxsplit=1)[0]
+        for r, n in REF.findall(tail):
+            ref = "%s#%s" % (r, n) if r else "#" + n
+            if "needs-human" in line:
+                problems.append("%s: closing keyword on a line that contains needs-human (%s)" % (ref, line.strip()))
+            elif changed is not None and not any(c.startswith(".github/workflows/") for c in changed) \
+                    and "hive/workflows-lane" in labels(r or repo, n):
+                problems.append("%s: issue is labelled hive/workflows-lane but the PR changes no file under .github/workflows/" % ref)
+if problems:
+    print("hive-open-pr: REFUSING a closing keyword for an issue this PR resolves only in part:", file=sys.stderr)
+    for p in problems:
+        print("hive-open-pr:   " + p, file=sys.stderr)
+    print("hive-open-pr: write `Part of #N` or `Refs #N` instead of Closes/Fixes/Resolves. No request was written.", file=sys.stderr)
+    sys.exit(1)
+' "$repo" "$changed_file" "$have_changed" "${HIVE_GH_BIN:-gh}"
+  rc=$?
+  set -e
+  rm -f "$changed_file"
+  [ "$rc" -eq 0 ] || exit "$rc"
 }
 
 REPO=""; HEAD=""; BASE=""; TITLE=""; BODY=""; BODY_FILE=""; ISSUES=""
@@ -260,6 +334,7 @@ if [ -z "$REPO" ] || [ -z "$HEAD" ] || [ -z "$TITLE" ]; then
   exit 2
 fi
 
+check_closing_keywords "$REPO" "$BODY" "$BASE"
 check_issue_author_coauthors "$REPO" "$BODY"
 warn_if_head_not_on_remote "$HEAD"
 

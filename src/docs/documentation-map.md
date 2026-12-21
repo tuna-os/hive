@@ -17,20 +17,26 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 ### First installation
 
 - [Hosted Hive Hub onboarding](hosted-hub.md) — signing in at `https://hive.hivecommons.dev`, requesting a hosted hive, installing the GitHub App, configuring model gateways and Copilot login, reading `/fleet`, and fixing common setup problems.
+- [Ask AI help](ask-ai-help.md) — the optional Ask panel on the hub and hive dashboards: what leaves, consent, hub relay and direct modes, configuration keys and the docs-link fallback (#19177).
 - [Hub Fleet activity page](hub-fleet-activity.md) — the read-only `/activity` board of open issues and PRs across the hives you can see: per-viewer scoping, hive chips, group-by-hive freshness headers, always-visible truncation and stale-source disclosures, 15-second ETag polling, and display mode (`?kiosk=1`, `?display=1`, `am.*` views and `hub-activity` playlists).
 - [Docker Compose quick start](quickstart-docker-compose.md) — default standalone installation, prerequisites, and verification.
 - [Podman quick start](quickstart-podman.md) — standalone Quadlet/systemd installation, with rootless/rootful prerequisites.
 - [Kubernetes deployment](kubernetes-deployment.md) — standalone cluster installation, storage, authentication, and dashboard access. Related: [health checks](health-checks.md).
+- [Opening a hive that is down or upgrading](hosted-hive-upgrade-gate.md) - the hub's waiting page on `/open` and the nginx-ingress error fallback for hosted hives, with the cluster apply steps.
 - [Manual provisioning](manual-provisioning.md) — **Operator:** choose standalone Kubernetes, hub-reachable provisioning, or heartbeat-only provisioning.
+- [Try Hive on kind](try-hive-on-kind.md) - run a single-replica Hive on a local kind cluster with the `src/deploy/kustomize/overlays/kind/` overlay.
+- [Register a self-hosted hive on a hub](register-self-hosted-hive.md) - optionally list a hive you run yourself on a hub such as hive.hivecommons.dev; the hub keeps directory metadata only.
 
 ### Configuration and day-to-day control
 
 - [Self-hosted hub deployment](hub-deployment.md) — `HIVE_MODE=hub`, hub storage, heartbeat secrets, and SaaS spoke registration.
 - [`CAP_NET_ADMIN` and self-hosted spokes](net-admin-requirement.md) — **Operator:** diagnose fail-closed startup, grant required network capabilities, or understand the explicit advisory-only opt-out.
+- [Editing `hive.yaml`](editing-hive-yaml.md) — find the persisted config, choose Settings or YAML, and verify a reload or restart.
 - [Config layering](config-layering.md) — how ConfigMap seed, PVC dashboard overlay, and runtime config interact.
 - [Operator reference](operator-reference.md) — top-level config blocks, hive flags/env, GitHub token scopes, and image provenance.
 - [Running a hive at ACMM Level 6](running-at-level-6.md) — preparation, GitHub/coverage/knowledge/Hive/ClankeR settings, weekly routine, and incident recovery.
 - [Maintainer commands](maintainer-commands.md) — slash-command reference for `/hive approve`, `/hive decision`, `/hive done`, `/hive help`, `/fixed`, `/reopen`, and label/assignment helpers.
+- [Inbound issue intake](issue-intake.md) - file a GitHub issue by typing an idea into a bound chat channel: operator-only allowlist, channel-to-repo or channel-to-project bindings, title/body shape, provenance and idempotency, with Discord as the first transport (#25186).
 - [Token mint](token-mint.md) — the opt-in `mint:` block (`pkg/mint`): what a minted token grants, key lifecycle, and the trust boundary an operator must get right before enabling it. Companion to [ADR-0007](adr/0007-token-mint.md).
 - [Changelog](../../CHANGELOG.md) — recent user-visible changes and release notes.
 - [Work-source terminology](work-source-terminology.md) — glossary and audit notes for keeping user-facing copy neutral across GitHub, GitLab, Gitea, Linear, Jira, and future work sources.
@@ -40,8 +46,11 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [Release channels](release-channels.md) — `stable`/`candidate`/`edge` moving image tags, per-line channel ownership (`v5` → `candidate`/`latest`, `v6` → `edge`, `v4` → none), switching a hive to a channel, the version pill, and the timeline for when a hive follows `stable` after the tag moves.
 - [Digest-verifiable rollback](release-rollback.md) — **Operator:** pin all three images to prior builds, stop conflicting automation, and verify running digests.
 - [Outcome benchmarks](benchmarks/README.md) — compare change quality, review, timing, and cost from stored evidence; includes monthly reports and generated README cards.
+- [Quality report and README badges](quality-report.md) — how the generated report behind the README badges is built, where each badge value comes from, how often it refreshes, and when it reads `unknown` or `stale`.
 - [v5 GA readiness bar](v5-ga.md) — measurable release-train, migration, safety, and governance criteria that must be evidenced before v5 can be promoted beyond the active-development `edge` channel.
 - [v5 GA candidate week sequencing](v5-candidate-week.md) — dependency-ordered plan for the remaining human-gated GA-bar steps: candidate-SHA designation, candidate-pinned measurements, the two bound exercises, and the v4 freeze evaluation.
+- [v6 readiness bar](v6-readiness.md) - what the `v6` line must demonstrate before any build from it reaches operators through a release channel.
+- [v6 readiness live-exercise runbook](v6-readiness-runbook.md) - **Maintainer:** the live exercises that finish the v6 readiness bar on a real hive.
 - [Stable soak and promotion policy (v5 line)](stable-soak-policy.md) — **Release maintainer:** normal promotion gates, emergency checklist, closure evidence, and per-image rollback ledger.
 - [HiveCommons migration tracker](hivecommons-migration.md) — phased org/package migration status, operator promises, and sequenced closeout checklist.
 - [v4 → v5 forward-port sync policy](v5-sync-policy.md) — proposed cadence, ownership, merge-commit top-up procedure, and the PR/review contract for keeping `v5` topped up with `v4`; protects the v5 GA bar from unbounded drift.
@@ -57,27 +66,45 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 
 - [Work source providers](integrations/work-source-providers.md) — **Developer:** implement an adapter. To configure an existing tracker, use [Work sources](work-sources.md).
 - [Forges: GitLab, Gitea and Forgejo](integrations/forges.md) — `project.forge`, the `gitlab:`/`gitea:` keys, which `pkg/forge` operations each adapter supports, which governor writes already use them, and how the dashboard shows the forge.
+- [Forgejo](integrations/forgejo.md): what Hive does with a Forgejo repository on v5 today (partial, in progress), the `forgejo:` config keys, and the open work in [#19494](https://github.com/hivecommons/hive/issues/19494).
 - [OpenBao Transit as the spoke keystore](integrations/openbao.md) — **Opt-in:** `HIVE_KEYSTORE_PROVIDER=openbao` seals the spoke's secrets at rest through an OpenBao transit engine; the `HIVE_OPENBAO_*` variables, token and Kubernetes auth, rotation, the refuse-to-boot failure mode and a dev-mode walkthrough.
 - [Hive Labels and Control Signals](labels-and-control-signals.md) — authoritative operator reference for labels, holds, approvals, contributor skip labels, planning labels, and dashboard bands. The old [Hive issue labels](issue-labels.md) page redirects here.
 - [Central stage engine implementation plan](stage-engine-plan.md) — the ADR-0025 rollout plan for `pkg/stageengine`: the PR sequence, shadow→enforce gates, and the facts/deriver/writer seams the issue and PR sweeps share.
 - [GitHub webhooks: cadence, patch and reconcile](webhooks.md) — configure event-driven updates, understand snapshot accuracy, and diagnose fallback to polling.
+- [Agent-first GUI](agent-first-gui.md) — the RFC phase-1 `/ask` canvas: typed and spoken ask, composable result cards, the guardrails phase 1 keeps, and the RFC questions left open (#23416).
 - [Spoke dashboard](dashboard.md) — the static dashboard FAQ panel contract: not ACMM-gated, no JS/fetch, grouped L1-L6/runs/contributors/claims/cost help, and guarded config-key references.
+- [Buzzsaw CI panel](buzzsaw-panel.md) — opt-in, read-only Throughput card fed by Buzzsaw's serve API: how to enable it, what it shows, and how it behaves when Buzzsaw is off or unreachable.
 - [Dashboard sections explained](dashboard-sections.md) — plain-language operator help for every dashboard section: what it shows, how its numbers are worked out, what to do about them, when it appears, and which settings change it. The **?** mark on each section title opens its entry.
 - [Dashboard settings explained](settings.md) — one entry per Settings tab: what it controls and which guide explains it. The **?** mark next to each setting opens its guide or this page.
 - [Dashboard feedback](feedback.md) — reporting bugs and requesting features from the spoke dashboard, including diagnostics, screenshot handling, hub relay, user-auth, and fallback issue paths.
 - [Dashboard source layout](dashboard-source-layout.md) — `static/index.html` is generated from per-area CSS/JS/HTML sources in `static-src/` via `make dashboard-gen`; how to edit, add an area, and resolve merge conflicts.
+- [UI render evidence](ui-render-evidence.md) — the screenshots a UI pull request carries (desktop and phone, light and dark, fixture data), the one sticky comment that indexes them, how to read them, and what they do not prove.
 - [Dashboard design system](dashboard-design-system.md) — shared token catalogue, component variants, migration rules, ratchet plan, and #8536 theme override contract for spoke, contributor, and hub dashboard surfaces.
+- [Skin format reference](skins-format.md) — the skin document format: surfaces, tokens, feel, per-device layouts, widget/chart choices, digests, validation codes, schema location, and limits.
+- [First-skin tutorial](skins-first-skin.md) — hand-walk a person from Settings to Skin Studio to a saved, applied, per-device skin.
+- [Agents guide: authoring skins](skins-agents.md) — how Bob/Claude/Copilot/Antigravity authors a skin: the bounded prompt contract (GET /api/skins/authoring), validation flow, preview/diff/confirm, no network calls.
+- [Experience layers guide](skins-layers.md) — the adaptive view stack (gate, experience, look, viewer tweaks), ACMM levels × tiers, control tags, level-up reveal, untagged-control ratchet.
+- [Skin review policy](skins-review-policy.md) — what a skin may and may not do (tokens not structural chrome — ADR-0018 layoutGuardCSS), marketplace/moderation expectations, and security rules (server-side compilation only, digest verification).
 - [Dashboard glossary and sidebar IA](dashboard-glossary.md) — the operator-facing names used by the dashboard and the ADR-0018 sidebar information architecture.
 - [The `auto-update` Compose profile](auto-update-profile.md) — what unattended Watchtower updates cost you, what the Docker socket proxy does and does **not** fix, and why Kubernetes should not use this profile at all.
 - [Environment variable reference](env-vars.md) — centralized list of runtime, deployment, hub, backup, and contributor environment variables.
+- [Dashboard UI map](dashboard-ui-map.md) - where each dashboard section and Setting is, by the words the screen shows.
+- [Dashboard chat](dashboard-chat.md) - the browser chat panel (`POST /api/chat`) on the same chat service as Slack, Discord, Teams, Matrix and Telegram.
+- [Dashboard history reads](dashboard-history-api.md) - **Developer:** how `/api/history`, `/api/cost/history` and `/api/knowledge/fact-history` cap their arrays at 512 points by default.
+- [Activity monitor copy inventory](dashboard-copy-inventory.md) - **Developer reference:** the operator-visible activity monitor strings and their wording before and after [#15394](https://github.com/hivecommons/hive/issues/15394).
+- [Hive on your iPhone Home Screen](ios-widget.md) - a Home Screen widget for a hive, beyond the Add to Home Screen bookmark.
+- [Hive widgets on Linux desktops](linux-desktop-widgets.md) - KDE Plasma and GNOME desktop widgets with named, revocable read-only keys.
+- [Monitoring with Prometheus and Grafana](monitoring.md) - **Operator:** turn on `/metrics` (off by default), scrape it, chart it and alert on it.
 ### Recovery, moves, and fleet health
 
+- [Data janitor](data-janitor.md): the automatic `/data` cleanup, its size guard, the knobs, and the hub's stale-slot reset.
 - [DiskPressure recovery runbook](diskpressure-recovery-runbook.md) — diagnose storage eviction, recover safely, and expand or migrate volumes.
 - [Agent backend-auth failure recovery runbook](backend-auth-recovery-runbook.md) — identify affected agents, re-authenticate the backend, and clear recovered fleet reports.
 - [Fork PR stalled on Prow presubmits recovery runbook](fork-pr-presubmit-stall-runbook.md) — start missing presubmits with `/ok-to-test` and apply `/lgtm` and `/approve` as a person when relayed ones are rejected.
 - [Kick refusals](kick-refusals.md) — what `kick_refusal` and "Kick failed" mean in the dashboard: every reason a kick is refused, what to do, and when it is normal.
 - [Troubleshooting](troubleshooting.md) — container logs, config validation, agent tmux sessions, dashboard auth, GitHub credential checks, and GitHub App workflow-permission push rejections.
 - [Admin MCP reference](https://github.com/hivecommons/hive/blob/v6/src/docs/admin-mcp.md) (v6) — diagnostic reads for logs, startup output, request logs, agent terminals and kick logs, and crash/restart/memory evidence via the admin MCP: `log_sources`, `log_read` and its diagnostic read companions, and what still needs a host shell.
+- [Hub MCP reference](https://github.com/hivecommons/hive/blob/v6/src/docs/hub-mcp.md) (v6), the Hub MCP endpoint at `POST /api/hub/mcp`: `list_hives` and `fleet_health` for the hives visible to a Hub session, `list_registry` and `contributor_trust_tiers` for the public registry, and `write_preview` / `write_confirm` for a few writes on one hosted hive as the caller, plus scoped read-only tokens an owner mints for one hive (`/api/hub/mcp/tokens`).
 - [Community and support](community.md) — Discord, contributor portal, issue tracker, and where to ask Hive Commons questions.
 - [Integration guide](integration-guide.md) — third-party extension surfaces for work source providers, ClankeR/Flue-style external execution, and Spektacular-backed Project Inception.
 - [Cross-cluster migration](cross-cluster-migration.md) — the manual procedure for moving a hive between clusters.
@@ -104,8 +131,11 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [`hive-open-pr`](hive-open-pr.md) — how agents open pull requests as the App bot instead of via `gh pr create`: the flags, the UID-ownership anchor that makes the request forge-resistant, and the asynchronous contract (exit `0` means requested, not opened).
 - [`hive-merge`](hive-merge.md) — how agents merge pull requests as the App bot instead of the GitHub MCP `merge_pull_request` tool: the flags, the F4 target-binding (pinned head SHA + governor merge-eligible list), and the retry/re-engagement behavior when required checks are still red.
 - [Native merge queue](native-merge-queue.md) — how the auto-merge lanes enqueue eligible PRs into GitHub's native merge queue (App auth only), the `native-merge-queued`/`native-merge-queue-*` stage reasons, and how Hive withdraws only its own entries when a gate breaks.
+- [Fork PR automation](fork-pr-automation.md): how the merge sweep applies `ok-to-test` once per head after a soak and re-homes a fork PR whose only failing check is `native-queue-policy`'s fork-head refusal; the `auto_merge.fork_prs.*` keys, the `HIVE_FORK_PR_AUTOMATION=0` kill switch, and the skip reasons.
 - [`hive-open-issue`](hive-open-issue.md) — **Agent/developer reference:** request issue creation, comments, or claims through the App bot, with deduplication and retries.
 - [Review-bot threads on hive-mediated PRs](review-bot-threads.md) — route bot feedback back to the authoring agent while protecting human review threads.
+- [Workflow applier](workflow-applier.md) - **Operator and maintainer:** land an approved `.github/workflows/` change when the App token cannot push workflow files.
+- [Reviewer-stated rules from review feedback](review-feedback-rules.md): how the review-feedback sweep captures rules and sources of truth a person states on a hive PR into the knowledge store, gates them on reviewer trust, loads them into the matching agent's next runs, and proposes the text when its home is another project's repo.
 - [Network and port requirements](network-requirements.md) — inbound ports, proxy paths, egress, and firewall guidance.
 - [TLS, HTTPS, and certificates](tls-setup.md) — termination patterns and certificate ownership.
 - [Security notes](security.md) — log scrubbing and secret redaction guarantees/limits.
@@ -124,6 +154,7 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [vibe-kanban mirror and dispatch](vibe-kanban.md) — default-off side-car that mirrors one repository's admitted hive queue onto a local vibe-kanban board, records board pick-ups as shadow executions, and documents the opt-in `pkg/extwork/vibekanban` report-only workspace dispatch adapter.
 - [Audit campaign](audit-campaign.md) — **Owner-triggered; publication off by default:** run report-only inspections with credential guards, stage receipts, and explicit publication gates.
 - [Public snapshots](snapshots.md) — read-only `/snapshot`, custom CSS, and frame-ancestor sharing.
+- [CLI reference](cli-reference.md): landing page for every Hive command-line tool (`hive`, `hivectl`, `crux`, `bd`, `hive-gh`) and where each one's full reference lives.
 - [hivectl](hivectl.md) — command-line client for the dashboard API, including
   [`hivectl tui`](hivectl.md#tui--live-terminal-dashboard), the full-screen
   terminal dashboard: keybindings, pane cadence, and v1 boundaries. See
@@ -149,15 +180,39 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 ## Contributors and access
 
 - [Getting started as a first-time contributor](../../docs/getting-started-contributing.md) — the end-to-end path for a first code or documentation contribution, tying the reference docs together and answering the Hive-specific questions they don't.
+- [AI contribution policy template](ai-contribution-policy.md): a fill-in `AI_POLICY.md` for any project, with an ACMM-level section, and how Hive agents disclose AI use.
+- [RFC and proposal process](rfc-process.md) — when a change needs an RFC, how to file a `📝 RFC:` issue, who decides, what accepted means, how RFCs are tracked and closed, and where to see open ones.
 - [Local development](../../docs/development.md) — the local workflow for contributing to the Go codebase on `v4`: prerequisites, build, and test loop.
 - [ClankeR contributor relay](contributor-relay.md) — local contributor setup, multi-hub subscriptions, moving a relay to another machine, and role requests.
+- [Concurrent isolated contributor relays](contributor-relay.md#concurrent-isolated-relays) — **v6:** per-Hive backend/model setup, separate launch terminals, scoped controls, restart rules, and runtime limitations.
+- [Contributor console diagnostics](contributor-console-diagnostics.md) - **v6:** opt-in sharing of the launcher and relay console output with a hive: capture scope, consent, redaction limits, routing, retention, the offline limitation, and readback through MCP `log_read` and the dashboard.
 - [Hive-curated good first issues](good-first-issue.md) — find or configure contributor-friendly work, welcome comments, relay links, and qualification rules.
 - [Backend smoke](backend-smoke.md) — **CI-maintainer reference, not an operator task:** interpret CLI integration canaries and their failure reports.
+- [Fake-hub test fixture](fakehub-fixture.md) — the published fake hub and `fake-claude` backend (`ghcr.io/hivecommons/hive-fakehub`, tagged with each hive release) for clients that need end-to-end relay tests without a live hive, credentials or AI quota: fixture schema, scripted faults, and the `/_fake/state` inspection endpoint.
 - [CLI pins and the automated pin bump](cli-pins.md) — **Maintainer:** update pinned CLI versions/digests through tested, labelled PRs.
 - [Contributor trust tiers and delegated agent roles](contributor-trust-and-roles.md) — newcomer/contributor/trusted/merger/advisor semantics, **Acting as**, grants, and delegatable roles.
+- [Run a hive agent role in your ClankeR](clanker-hive-agent-roles.md) — **v6:** role eligibility checks, role work lanes and claiming, the CI lane, the reviewer verdict path and hive doctor reporting, and how the hive records a contributor-run role.
 - [Credly badges](credly-badges.md) — planned integration design; currently a placeholder mapping only.
 - [Battle Log and Hive of the Week](hive-of-the-week.md) — the public showpiece feed for leaderboard pages: scrubbed activity feed, the featured project with embed snippets, and the Gource log.
 - [Contributor social cards](social-cards.md) — public cacheable 1200×630 SVG cards and share landing pages for players, achievements, and leaderboards.
+- [Contributor registration token expiry and rotation](contributor-token-policy.md) - the issued, expiry and last-used fields on registration tokens and how rotation works.
+- [Sign-off and authorship on multi-author and agent PRs](dco-multi-author-signoff.md) - which human Signed-off-by the "Sign-off survives the squash" check accepts when several people and agents push to one PR.
+- [Hub login token](hub-login-token.md) - audit of the token the hub's GitHub OAuth sign-in yields: what it is used for, how long it lives, and what the empty-scope request guarantees.
+- [Model rankings](model-rankings.md) - how Most effective models (`/contribute`) and PRs by model rank models from one shared aggregation.
+
+## Workflows
+
+- [Workflows in hive](workflows/overview.md) - the three equal ways to bring a DAG into hive (DAG workflows, GitHub Actions import, Tekton import), how they relate to lifecycle models, when to use each, and which ones hive executes.
+- [DAG workflows](workflows/dag-workflows.md) - author a DAG of agent steps that hive runs itself: the `TaskWorkflow` spec, `depends_on` fan-out and fan-in, params and prompt templates, validation rules and limits, how a run executes, retries, timeouts and `on_failure`, and a worked example. A peer of the two import guides below.
+- [Importing GitHub Actions workflows](workflows/import-github-actions.md) - turn a repository's workflow files into a draft lifecycle model: dashboard and API, how jobs and `needs` map into the model, and a worked example.
+- [Importing Tekton pipelines](workflows/import-tekton.md) - the same for Tekton files and for a live cluster through `kubectl`: context, RBAC, `runAfter` mapping, Pipelines-as-Code triggers and a worked example.
+- [Task workflows](task-workflows.md) - configure and run a regression pipeline: agent pools, the spec, saving and enabling, runs, cron schedules, run-trigger tokens and settings.
+- [Task workflows on OpenShift with Bob](task-workflows-openshift.md) - SCC, overlay, per-agent UID and sandbox Job choices for step reports, with each claim marked verified or not.
+- [Secrets for task workflows](workflow-secrets.md) - Bob key, Jenkins and OpenShift tokens through Kubernetes Secrets, ESO and Vault, plus rotation.
+- [App Connect pilot pack](appconnect-pilot.md) - idempotent CI triggers with run.id, ACMM permissions for workflow agents, zero-GitHub check and walkthrough.
+- [Task workflow notifications](workflows/task-workflow-notifications.md) - optional, off-by-default signed run and step notifications: configuration, payload, how a receiver verifies the HMAC signature, delivery and target rules.
+- [Workflow models](design/workflow-models.md) - **developer/design:** the `workflow.hivecommons.dev/v1alpha1` format, compiler, editor, Simulate, agent dispatch and marketplace.
+- [CNCF TechDocs AI-assisted assessment](workflows/techdocs-assessment.md) - the first curated workflow model: intake, drafter and verifier dispatch, and human gates.
 
 ## Configuration and agents
 
@@ -187,15 +242,21 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [Knowledge curator](knowledge-curator.md) — configure fact extraction, sources, vaults, document imports, code maps, and retention.
 - [Knowledge confidence scoring](knowledge-confidence.md) — interpret confidence badges and score explanations.
 - [Knowledge lifecycle states](knowledge-lifecycle.md) — approve, deprecate, or supersede facts and keep stale knowledge out of prompts.
+- [Deprecated knowledge entries](knowledge-deprecations.md) — the stale knowledge-store entries listed in #23349, their claims, and the page that now owns each one; the owner-run `hivectl knowledge state` call is separate.
 - [Scoped knowledge table of contents](knowledge-toc.md) — **Developer reference:** list and read knowledge through API/MCP.
 - [Public knowledge MCP endpoint](public-knowledge-mcp.md) — the owner-switched, read-only `POST /mcp/knowledge` surface that lets any external agent (Goose, Claude, Copilot) read a hive's operational knowledge without a session; what is and is not exposed, and client configuration.
 - [Skill registry](skills.md) — opt agents into reusable skills; covers registry/repository lookup, live reload, and whole-skill size limits.
 - [House style](house-style.md) — the short how-to-change section that opens every kick; repo `HIVE_STYLE.md` > `project.style` > built-in, size-capped and ioscan-checked.
 - [AGENTS.md repo instructions](agents-md.md) — add repository instructions and skills to kicks; requires a configured local checkout.
 - [Agent peer-awareness logging (pluk)](agent-logging.md) — pluk log format, `hive-panes`, availability, and retention.
+- [Agent harness footprint](agent-harness-footprint.md) — research record for #379: measured and vendor-claimed memory/CPU of pi, codex, crush and other harnesses, the tuning-first recommendation, and the `hack/harness-footprint/measure.py` script for measuring active sessions.
 - [Experiment Lab (Nous)](experiment-lab.md) — experiment lifecycle, dashboard/API configuration, fast-fail bounds, and the gate-decision flow. No `nous:` block in `hive.yaml`.
+- [hive-status](hive-status.md) - the supported way for the supervisor agent to read agent health, instead of reading `/data/hive-state.json`.
+- [Jev smart classifier](jev-smart-classifier.md) - **Optional:** TypeSafe AI's Jev as an advisory measurement backend for lane, tier and triage decisions.
+- [Repository knowledge entries](knowledge-entries.md) - **Developer:** scoped facts about this repository under `src/docs/knowledge/`, kept out of `AGENTS.md`.
 - [Hive-self background experiments (Nous)](nous-hive-self-experiments.md) — background-only self-improvement experiment mode, outcome questions (including user satisfaction), cohorts, guardrails, and auto-revert. Hidden from spoke dashboards and Experiment Lab.
 - [GitHub write surface](github-write-surface.md) — inventory agent and system writes, their audit coverage, and opt-in per-lane restrictions.
+- [Outbound text: no em-dashes](outbound-prose.md) - the shared dash filter, every outbound path it covers (proxy agent writes, notifications, meetings, hub posts, commit messages), the `HIVE_AGENT_PROSE_FILTER` switch and the CI inventory guard.
 - [Compact GitHub CLI reads (`hive-gh`) and one-line denials](github-cli-compact.md) — **Agent/developer reference:** compact output fields, full-read escape hatch, and denial codes.
 - [GitHub App setup](github-app-setup.md) — the Forge App on GitHub and GitHub Enterprise: app creation, permissions, Setup URL, and `/gh-setup`.
 - [Forge setup: GitLab, Gitea, and Forgejo](forge-app-setup.md) — **Adapter/reference only:** explains configured adapter surfaces and why a complete hive still requires GitHub.
@@ -213,7 +274,7 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [SOC 2 control mapping (not a compliance claim)](soc2-control-mapping.md) — maps common auditor change-management questions to bundle fields, with sample policy language and the gaps Hive does not cover.
 - [Duplicate PR sweep](duplicate-sweep.md) — **Opt-in; recommendations only:** identify overlapping PRs and suggest which to keep. Never closes them automatically.
 - [Code scanning issues](code-scanning.md) — the opt-in `code_scanning` block (per-repo `enabled`, `min_severity`, `include_tools`, `exclude_rules`, `max_new_issues_per_run`): the severity scale, the default OSSF Scorecard posture exclusions, how alerts group into one-PR issues, the hidden `hive:code-scanning` marker, closing on fixed/dismissed, the `security_events` App permission and its dashboard notice, the `/api/status` `code_scanning` block, and changing the settings from the dashboard, `GET`/`PUT /api/config/code-scanning` or the admin MCP.
-- [Upstream watch](upstream-watch.md) — the opt-in `upstream_watch` block (per-repo `upstream` or the GitHub fork parent, `sources`, `pr_labels`, `max_issues_per_run`, `label`, `start_from`) and the poll loop it drives: the first-pass start point (fork point or `start_from`), the truncated-listing rule, classification, fork applicability, labelled `upstream:` issues with a hidden `upstream-ref` marker, dedupe and dismissal, and the `/data/upstream-watch.json` state file.
+- [Upstream watch](upstream-watch.md) — the opt-in `upstream_watch` block (per-repo `upstream` or the GitHub fork parent, `sources` — including the opt-in `commits` source — `branch`, `pr_labels`, `exclude_paths`, `max_issues_per_run`, `label`, `start_from`, `candidates`, `candidates_since`) and the poll loop it drives: the first-pass start point (fork point or `start_from`), the truncated-listing rule, classification, fork applicability, labelled `upstream:` issues with a hidden `upstream-ref` marker, the rolling branch sync issue, dedupe and dismissal, the opt-in `upstream-candidate` labelling of fork fixes the upstream still lacks (code-only apply check, backfill, removal), and the `/data/upstream-watch.json` state file.
 - [Hold-gated review queue triage](review-queue-triage.md) — the triage-class policy for the human review queue (T0 fixes, T1 behavior-adjacent, T2 additive), the shipped `review_class` presentational sort in `last-actionable.json` and the dashboard PR list, and the open mechanism options awaiting maintainer decisions (#6183).
 - [Retro lane](retro-lane.md) — the opt-in (`retro.enabled`) post-completion pass that reconstructs a record for each closed bead and flags patterns such as excessive fix attempts or kicks; deterministic by default, with LLM analysis separately opt-in.
 - [Work sources](work-sources.md) — `governor.work_source`: the four `type` options (`github` default, `github_projects`, `linear`, `jira`), Jira Cloud/Data Center deployment modes, config fields, required credentials, and priority/hold-label mapping per source.
@@ -221,6 +282,8 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [Lite enrollment](lite-enrollment.md) — the zero-repo-secret on-ramp: `hivectl enroll OWNER/REPO` adds a repo to a spoke's `project.repos`, with prerequisites and the hosted lite-spoke path.
 - [ACMM policy fragments](../../examples/acmm/README.md) — per-level ACMM policy references.
 - [Sandbox isolation and agent guardrails](sandbox-isolation.md) — isolation layers and operator guardrail notes.
+- [Validating the Bob command guard](bob-guard-validation.md) — how a team with a real Bob checks the local deny-list (`scripts/bob-guard-validate.sh`) and reads its PASS/FAIL table.
+- [Restricting a Bob agent](bob-agent-restrictions.md) — MCP connections, command and tool deny rules, Job service account and egress allowlist for Bob.
 - [Per-agent gh restrictions](../../config/restrictions/README.md) — file-based wrapper denials in `/etc/hive/restrictions/`.
 - [Podman rootless CI](podman-rootless-ci.md) — rootless Podman contract for `contribute-hive`.
 - [Podman Quadlet `.kube` compatibility spike](podman-quadlet-kube-spike.md) — why the standalone Kubernetes overlay is not a safe direct source for Podman units.
@@ -233,6 +296,7 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [Gap analysis: OpenAI Agents API](backend-gap-openai-agents-api.md) — **Design/evaluation:** assess hosted tools, metering, and write paths outside Hive's proxy.
 - [Omnigent CLI contract and policy composition](backend-omnigent-cli-contract.md) — **Experimental/unconfined backend reference:** launch contract, credentials, safety flags, refusal gate, and policy composition.
 - [Inference backends](../../docs/inference-backends.md) — vLLM, llm-d, LiteLLM, and Model Gateway troubleshooting.
+- [Evaluation: generic AI gateway in front of the model backend](ai-gateway-evaluation.md) — **Design/evaluation, not a commitment:** how model traffic flows today, a vendor-neutral recipe using existing gateway configuration, what that configuration cannot express, and a spike plan with named pass/fail thresholds. LiteLLM stays the supported default (#18989).
 - [apiproxy](apiproxy.md) — Anthropic-compatible proxy logging and deployment notes.
 - [Outreach anti-spam ruleset](../../docs/outreach-antispam.md) — the deduplication and anti-spam rules the outreach agent operates under across awesome lists, project issues, directories, and community threads.
 - [v1 to v2 migration](../../docs/migration-v1-v2.md) — **historical.** Both ends of this migration are retired; v2 was retired in August 2026. Kept for operators still on v1, who should read it alongside [v2 → v4 migration](migration-v2-v4.md) above. New deployments do not need it.
@@ -241,6 +305,7 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 
 - [What Hive is](what-is-hive.md) — product fit, hosting choices, concepts, permission levels, related projects, and community entry points.
 - [Architecture](architecture.md) — process model, governor loop, guardrails, hub/spoke, and walkthrough.
+- [Integration orchestration](integration-orchestration.md) - **Developer/design:** authoring admission above coordinated preparation and GitHub's native queue; not a merge engine, and every existing guard stays authoritative.
 - [Automatic repo ACMM onboarding reconciler](design/repo-acmm-onboarding.md) — proposed design for per-repo ACMM targets, gap-to-work reconciliation, human hand-off, waivers, and anti-gaming controls (RFC #6235).
 - [Hive federation design](../../docs/federation-design.md) — the multi-hive registry: live `/api/hives` endpoints, project onboarding, contributor flow across hubs, and what remains future design work.
 - [Public roadmap](roadmap.md) — available foundations, current/future direction, release-line status, completed work, and dated decision evidence. Not a delivery promise.
@@ -250,9 +315,15 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [CNCF reference architecture](cncf-reference-architecture.md) — CNCF submission/reference template.
 - [Podman CI runner map](podman-ci-runner-map.md) — measured hosted-runner capabilities and which Podman lane goes where; SELinux is the only lane needing non-hosted infrastructure.
 - [CI runner labels](ci-runner-labels.md) — how `runs-on:` picks the self-hosted fleet, why a fork must degrade to a GitHub-hosted runner, and the one variable `hivecommons` sets.
+- [Contributing drift gate](contributing-drift-gate.md) - the reusable workflow that fails a repo's CI when a command it runs is not mentioned in its CONTRIBUTING.md or README.md, its exemptions file, and how a sibling repo pins it by SHA.
+- [Refresh-only heads](ci-refresh-only-heads.md) - which heavy CI jobs (Docker multi-arch, FOSSA, Mutation) skip a verified hive App base refresh that leaves the PR diff unchanged, and the fail-safe proof behind the skip.
+- [Stacked pull requests](stacked-prs.md) - GitHub native stacks and carrier stack PRs: which PRs the governor leaves to their stack, how it detects them, and the CI re-run back-off.
+- [Session taint design](design/session-taint.md) - **design/proposal:** a session-level record of what an agent has read and the rules that would hold or deny later pushes, comments and PRs against it, off by default with an observe-only first phase (RFC #18987).
 - [Gate-integrity invariants for agent lanes](design/gate-integrity-invariants.md) — proposed write-gate rules for agent lanes: no history rewrites on branches a lane did not create, no sign-off on other authors' commits, and hold-gated demotion for gate manipulation.
 - [Crux: the agent runtime boundary](design/crux.md) — **Design record:** runtime separation, module boundary, staged rollout, and naming decision.
+- [One authorization point for writes](design/authorization-decision-point.md) - design for a single decision seam, decision events and per-decision scoped credentials across the proxy, relays and push broker (RFC #18988); the first slice, a shadow-mode check of the push broker's changed-files guard, is shipped, off by default and enforces nothing.
 - [Customers: a profile per person and a customer graph](design/customers.md) — proposed design for the Customers section, the people store, the read-only graph endpoint, and inferred goals and satisfaction (RFC #18742).
+- [Customers enrichment](customers-enrichment.md) - public affiliation (gitdm, crowd.dev) and activity (devstats) for confirmed customers; enrichment defaults off, with what each source sends.
 - [Design documents](design/README.md) — browse records labelled shipped, partly shipped, design-only, or historical; proposals are not current behavior.
 - [Discord reaction-consensus issue promotion](design/discord-issue-promotion.md) — proposed design for turning Discord reaction consensus into an audited Hive label write that composes with `project.issue_filter.require_labels` (RFC #6239).
 - [GitHub @-mention triggers](design/github-mention-triggers.md) — **v6 development branch only:** summon agents from issues/PRs with the existing permission guards; not a v5 feature.
@@ -272,11 +343,13 @@ Some documents describe planned or design-only work rather than live features. T
 - [Security model — agent safety inventory](security-model.md) — threat/control/verification table; runtime, context, credential, code-admission, contributor, detection, platform and human-control layers; residual gaps and running-hive audit steps.
 - [Hive trust levels vs Copilot assisted permissions](copilot-permissions-comparison.md) — compare per-action permissions with Hive's levels, lanes, proxy, holds, and review gates.
 - [Compliance controls](compliance.md) — map framework controls to settings, inspect posture, and understand coverage gaps. **Not a certification.**
+- [Post-quantum migration ADR](adr/0101-post-quantum-migration.md) and [RSA / classical public-key inventory (CSV)](adr/rsa-inventory.csv) — **Proposed**: where hive uses RSA, ECDSA and Ed25519, who controls each algorithm, quantum exposure, and the phased migration plan including the IBM/mlca verdict.
 - [Security threat model](security-threat-model.md) — actors, boundaries, layered defenses, known gaps, and reporting.
 - [OSS Scanner threat model](../../.oss-scanner/threat_model.md) — the scanner-facing companion kept at the repository root with [its Dockerfile](../../.oss-scanner/Dockerfile): where untrusted input enters, which packages matter most, how to exercise a hive offline, and the severity rubric used to triage findings from [Anthropic's OSS Scanner](https://red.anthropic.com/oss-scanner/).
 - [Security response process](security-response.md) — report a vulnerability, identify responders, follow handling/escalation steps, and understand commitments and limits.
 - [CNCF TAG-Security self-assessment](security-self-assessment.md) — the CNCF Incubation self-assessment artifact: metadata, actors/actions/goals, critical security components with file/line citations, project compliance, secure development practices, vulnerability response process, and the three most significant known weaknesses stated plainly.
 - [ioscan red-team evaluation](ioscan-red-team.md) — measured adversarial/benign test results, false positives, known gaps, and containment evidence.
+- [Prompt-injection defences compared with trentina](prompt-injection-trentina-comparison.md) — trentina's gateway strategies mapped to Hive's controls, with the gaps worth closing (tool-output scanning, MCP tool pinning, delimiter and exfil-URL rules, a benign corpus gate).
 - [CNCF General Technical Review](general-technical-review.md) — the full Day 0/1/2 GTR questionnaire answered against this repository, cited file-by-file, with every currently-unanswerable question marked `[NEEDS OPERATOR INPUT]` rather than guessed at.
 - [Heartbeat bearer cutover](heartbeat-bearer-cutover.md) — retiring the fleet-wide heartbeat bearer, whose possession proves only "some provisioned spoke" and lets any spoke heartbeat as any hive, in favour of the per-hive key — without re-provisioning the fleet, and the precondition that gates the removal.
 - [Rootless Podman startup and exit-77 behavior](podman-rootless-startup-spike.md) — measured rootless matrix: fail-closed exit 77, gate installation under `--cap-add NET_ADMIN`, proven interception, and what is still unproven.
@@ -297,3 +370,4 @@ Some documents describe planned or design-only work rather than live features. T
 - [Intent verification](intent-verification.md) — tier-based change authorization for merge eligibility.
 - [Rootless Podman CI seam](podman-rootless-ci.md) — documented test intent and static contract for contributor-container runtime handling.
 - [Release-line carry-forward guard](release-line-guard.md) — the nine workflows pinned to hardcoded version-branch names, the single source of truth they are asserted against, and what to edit when a new release line is cut.
+- [Branch protection runbook](branch-protection-runbook.md) — the GHSA-cjrc-j8qw-hv72 response: why contributor task keys can push an unprotected release branch, the CI guard that fails closed when v6/v7 lose protection, the checked-in ruleset definitions an admin applies with one command, and what each option breaks (release path, buzzsaw queue, Tide).

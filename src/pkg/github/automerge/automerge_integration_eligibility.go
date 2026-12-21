@@ -49,10 +49,10 @@ func (c *Engine) integrationReadOnlyOptions() Options {
 	options.isolatedSweepMemory = true
 	options.StageTracker = NewStageTracker()
 	options.BasePreparation = NewBasePreparationStore("")
-	// A private held-run ledger: the contributor lane claims a head before it
-	// calls the approve API, and this probe's transport refuses that call. On
-	// the process-wide ledger the claim would mark the head as tried, and the
-	// real sweep would never approve it.
+	// A private held-run ledger as defence in depth: the held-run approver
+	// skips read-only passes before claiming a head (#23791), but on the
+	// process-wide ledger any claim here would mark the head as tried, and
+	// the real sweep would never approve it.
 	options.HeldRunApprovals = &hgithub.HeldRunApprovals{}
 	// Review requirements remain intact; a diagnostic probe must not enqueue
 	// a planner repair or overwrite the real tracker/preparation observations.
@@ -116,6 +116,15 @@ func (c *Engine) IntegrationEligibility(ctx context.Context, repo, base string, 
 	default:
 		author := hgithub.SafeGetLogin(pr.GetUser())
 		if _, ownLane := c.sweepLaneForAuthor(author); ownLane {
+			if options.IntegrationSelfAllowed == nil || !options.IntegrationSelfAllowed() {
+				return nil, "normal self-authored flag/ACMM admission is disabled or unknown", nil
+			}
+			_, reason, err = c.trySweepSelfAuthoredPR(ctx, repo, owner, name, number, false)
+		} else if c.promotionLaneOwns(ctx, owner, name, pr) {
+			// A branch-promotion pull request belongs to the self-authored
+			// sweep's promotion lane (automerge_promotion_lane.go), under the
+			// same admission as the App's own; the contributor lane would
+			// only hand it back.
 			if options.IntegrationSelfAllowed == nil || !options.IntegrationSelfAllowed() {
 				return nil, "normal self-authored flag/ACMM admission is disabled or unknown", nil
 			}

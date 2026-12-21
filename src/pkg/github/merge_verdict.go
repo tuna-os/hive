@@ -38,6 +38,21 @@ const (
 	MergeVerdictUnknown MergeVerdictState = "unknown"
 )
 
+// MergeReasonBlockedCIPending is the verdict reason of a PR GitHub reports
+// blocked only because its CI has not finished: no conflict, no failing or
+// missing required check, and no other branch-protection rule named. It is
+// the state a restart's cold cache leaves a stage-090 PR in
+// (hivecommons/hive#22582).
+const MergeReasonBlockedCIPending = "blocked \u2014 CI pending"
+
+// BlockedOnPendingCI reports a blocked verdict whose only named cause is CI
+// still pending. Such a verdict is not the author's to fix and is not an
+// unread merge state: it resolves on the next refresh that sees the checks
+// report.
+func (v MergeVerdict) BlockedOnPendingCI() bool {
+	return v.State == MergeVerdictBlocked && v.Reason == MergeReasonBlockedCIPending
+}
+
 // MergeVerdict is one PR's sweep classification with the reason an operator
 // reads in the pill tooltip. Reason is display text: for Eligible it names
 // what is still outstanding on the GitHub side that the sweep chooses to
@@ -50,8 +65,41 @@ type MergeVerdict struct {
 	// whose auto-merge switch is off (config.RepoAutoMergeEnabled: an owner
 	// override, or a hive below ACMM L6). No Hive sweep merges there, so the
 	// verdict is outstanding rather than eligible and only a person can land
-	// it — the dashboard's your-turn decision reads this flag.
+	// it — the dashboard's your-turn decision reads this flag. It also marks
+	// a PR that passes every per-PR gate in a repo whose auto-merge is on
+	// but whose merge relay the contributor lane refuses for a reason no Hive
+	// lane will clear (a trust or admission reason, or the lane switched off
+	// or scoped to other repos): no Hive lane merges it either. And it marks
+	// a PR the base only merges through GitHub's merge queue, or one the
+	// human-merge rule keeps for a person (a human-merge label, the
+	// human-merge-path label, or a breaking-change title); those two also
+	// leave the eligible bucket, so merge-eligible.json does not list them.
+	// In a repo whose auto-merge is off it also marks a verdict that is
+	// outstanding for a Hive-side gate, unknown because GitHub's
+	// mergeability was not read, or blocked only because CI is still pending:
+	// no sweep merges there either way.
+	// Only the dashboard reads the flag itself.
 	HandMerge bool `json:"hand_merge,omitempty"`
+	// ReviewChangesRequested marks a verdict for a PR whose current head the
+	// hive's review returned for changes (a changes_requested verdict that
+	// does not also hold the head for a person), whichever gate stopped it
+	// first, as opposed to a head the review has not produced a verdict for
+	// yet. Such a verdict never becomes a hand merge in a repo whose
+	// auto-merge is off: the review asked for a new head. A requires_human or
+	// reject head is not marked; the review's own hold brings it to a person.
+	// It changes no merge bucket and no reason; the hand-merge marking and the
+	// dashboard's waiting-on-the-author wording read it.
+	ReviewChangesRequested bool `json:"review_changes_requested,omitempty"`
+	// CIReportingStall is the stalled observation behind a verdict whose
+	// reason is the hive's own ci-reporting-stalled reason: GitHub still
+	// reports a required check unfinished after its Actions job finished,
+	// confirmed past the propagation grace on this head (CIReportingStallFor).
+	// The classifier sets it only when the reason it records is that stall,
+	// read from the evaluation's structured observation, never parsed from
+	// reason text (a check name a contributor chose can appear there). It
+	// changes no merge bucket, state or reason; only the dashboard's
+	// your-turn decision reads it.
+	CIReportingStall *CIReportingObservation `json:"ci_reporting_stall,omitempty"`
 }
 
 // MergeVerdictKey is the map key the governor records verdicts under and the

@@ -95,6 +95,41 @@ print(login.lower())
 ' 2>/dev/null
 }
 
+# github_api_get <path-under-api-root> — print the JSON body of one GitHub REST
+# GET, or return 1 on ANY error (network, non-2xx, missing token scope). Callers
+# treat a failure as "no evidence", so an API outage can only ever make a check
+# stricter, never looser.
+#
+# DCO_GITHUB_API_FIXTURES names a directory of canned responses for tests and
+# offline runs. When it is set the network is never touched: the response for
+# <path> is read from <dir>/<path>.json with every `/ ? & =` in <path> turned
+# into `_`, and a missing file is an API error.
+github_api_get() {
+  api_path="$1"
+  if [ -n "${DCO_GITHUB_API_FIXTURES:-}" ]; then
+    fixture="${DCO_GITHUB_API_FIXTURES%/}/$(printf '%s' "$api_path" | tr '/?&=' '____').json"
+    [ -f "$fixture" ] || return 1
+    cat "$fixture"
+    return
+  fi
+
+  api_base="${DCO_GITHUB_API_URL:-${GITHUB_API_URL:-https://api.github.com}}"
+  github_token=$(printenv GITHUB_TOKEN 2>/dev/null || true)
+  auth_args=()
+  if [ -n "$github_token" ]; then
+    auth_name=Authorization
+    auth_scheme=$(printf "Beare%s" r)
+    auth_header=$(printf "%s: %s %s" "$auth_name" "$auth_scheme" "$github_token")
+    auth_args=(-H "$auth_header")
+  fi
+
+  curl -fsSL \
+    -H 'Accept: application/vnd.github+json' \
+    -H 'X-GitHub-Api-Version: 2022-11-28' \
+    "${auth_args[@]}" \
+    "${api_base%/}/${api_path}" 2>/dev/null
+}
+
 author_login_for_commit() {
   sha_arg="$1"
   mapped=$(mapped_author_login "$sha_arg" || true)
@@ -102,7 +137,18 @@ author_login_for_commit() {
     printf '%s' "$mapped"
     return 0
   fi
-  github_api_author_login "$sha_arg" || true
+  api_login=$(github_api_author_login "$sha_arg" || true)
+  if [ -n "$api_login" ]; then
+    printf '%s' "$api_login"
+    return 0
+  fi
+  # A GitHub noreply author address encodes the account structurally, so a
+  # rate-limited or tokenless commits API must not erase it. Without this
+  # fallback the pre-merge gate's degraded path reads a provable mismatch as
+  # "cannot tell", and a different person's sign-off rides a squash onto
+  # protected history (the squash of #21104 landed that way, #21119).
+  author_email=$(git log -1 --format=%ae "$sha_arg" 2>/dev/null || true)
+  github_noreply_login "$author_email" 2>/dev/null || true
 }
 
 # Print the GitHub login encoded in a noreply address: both the plain

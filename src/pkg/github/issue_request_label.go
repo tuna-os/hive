@@ -40,6 +40,7 @@ var reservedExactLabels = []string{
 	"needs-direction",    // retired park label (hivecommons/hive#12683); never written again
 	"blocked",            // workflow skip marker
 	AutoMergeQueuedLabel, // lgtm: queues the merge
+	HumanMergePathLabel,  // needs-owner-merge: a person merges it; the human-merge-path gate (and its boot migration) writes it as the App
 	// Hive-managed verification state that no longer lives under hive/
 	// since the 🐝 spelling (#11888); it follows open-PR evidence.
 	CoveredByPRLabel,
@@ -48,8 +49,13 @@ var reservedExactLabels = []string{
 // reservedLabelPrefixes are namespaces owned by the hive itself: claim
 // ownership (`hive/claimed-by-<agent>`), the PR-claim bookkeeping labels and
 // most verification state labels are written by hive code paths that read
-// them back as fact, and the `stage/*` family the reconcilers compute.
-var reservedLabelPrefixes = []string{"hive/", stagelabels.Prefix}
+// them back as fact, the `stage/*` family the reconcilers compute, and
+// `merge-method/*`, which lets a lane push onto a person's PR branch, so a
+// lane must not grant it to itself (hivecommons/hive#19545).
+var reservedLabelPrefixes = []string{"hive/", stagelabels.Prefix, mergeMethodLabelPrefix}
+
+// mergeMethodLabelPrefix is the namespace of stagelabels.MergeCommitLabel.
+const mergeMethodLabelPrefix = "merge-method/"
 
 // agentRecordableHiveStateLabels are the narrow exceptions agents may add
 // because hive explicitly asks for them as the agent's audited verdict. The

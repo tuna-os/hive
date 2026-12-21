@@ -74,6 +74,12 @@ type Detail struct {
 	DCOUnsignedHive     int
 	DCOUnsignedOther    int
 	DCOSquashUnsafeHive int
+	// DCOSquashUnsafeOther / DCOMismatchedSignoff split the signed commits
+	// the PR author did not certify (hivecommons/hive#24908): self-signed by
+	// another author (a maintainer's fix on someone else's PR — merge-commit
+	// material), or signed by nobody involved (no merge method repairs it).
+	DCOSquashUnsafeOther int
+	DCOMismatchedSignoff int
 	// MergeCommit says the pass elected a merge commit for the head
 	// (mergeCommitElection); MergeCommitRefused names why it could not
 	// when squash-unsafe hive commits are present ("" when it did or the
@@ -89,6 +95,12 @@ type Detail struct {
 	// head (projectbluefin/testsuite#1037).
 	ManualMergeRule string
 	SentinelAlert   bool
+	// SquashOnly says the repo forbids merge commits
+	// (auto_merge.squash_only, the policy mergeCommitElection reads), filled
+	// at the same point, so every case of that ask names the routes a
+	// squash-only repo has instead of a merge commit
+	// (projectbluefin/bluefin-bling#200).
+	SquashOnly bool
 	// DCOGate / DCOGateHead record whether the CI gate saw a DCO context
 	// on the head (required-check set or reported status/check run): the
 	// detected "this repo enforces DCO" signal the 072 override needs when
@@ -142,6 +154,11 @@ type Observation struct {
 	Detail     Detail
 	// Author, Title, URL and OpenedAt feed the stage-072 contributor nudge.
 	Author string
+	// AuthorAssociation is GitHub's author_association for the PR author
+	// from the list payload (OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, …);
+	// "" when the payload carried none. The stale contributor PR idle clock
+	// reads it as a stable trust signal (never flags a maintainer's PR).
+	AuthorAssociation string
 	// AuthorKind is who wrote the PR (authorkind.Detect), set on the
 	// resolved observation by ApplyStageLabels before the nudge/adoption
 	// hooks run: only an author/clanker PR has a hive to interrupt.
@@ -191,6 +208,12 @@ type Observation struct {
 	// ApplyStageLabels from the label event and the hive's notice comment
 	// (hivecommons/hive#15020); nil when not held or unreadable.
 	Hold *stagelabels.HoldProvenance
+	// HumanMergePathLabel marks a PR wearing the needs-owner-merge label
+	// the human-merge-path rule put on (the App applied it last and its
+	// notice is on the thread), read by ApplyStageLabels. It is not a hold:
+	// the route reads the label as that rule, a person's merge, rather than
+	// as a breaking change.
+	HumanMergePathLabel bool
 }
 
 // Verdict is a lane's opinion about a PR's stage.
@@ -231,12 +254,24 @@ type ReviewVerdict struct {
 	// Approved is true when the aggregate verdict for the head is approve and
 	// merge-eligible.
 	Approved bool
+	// ReviewAskedAt is the earliest time one of the reviews behind the
+	// approving verdict for the head was asked for: every reviewer read the
+	// pull request at or after it. Zero when Approved is false, or when a
+	// perspective of the verdict has no report with a dispatch time for the
+	// head (an approve carried from an earlier head with no review session
+	// has none, and neither has an advisory review). Nothing routes on it:
+	// the merge lanes pass it to the client as evidence for the hive's own
+	// review threads (github.OwnThreadsEvidence).
+	ReviewAskedAt time.Time
 	// ReviewOff is true when no verdict for the head exists and none can
 	// come: a reviewer agent is configured, but this hive does not dispatch
 	// the review swarm (review.require_approval or review.fan_out is off).
 	// The lane then skips with contributor-lane:review-off instead of
 	// contributor-lane:no-verdict, which reads as a review on its way.
 	ReviewOff bool
+	// ReviewPaused means every configured reviewer is temporarily paused.
+	// Existing head verdicts still stand; an unreviewed head waits.
+	ReviewPaused bool
 	// Verdict is the aggregate verdict for routing, if any.
 	Verdict           string
 	DecisionRequested bool

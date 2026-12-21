@@ -17,10 +17,19 @@ const (
 	fixRemoveLeftStage072 = "left-stage-072"
 	// fixRemovePRClosed: the dispatch check read the PR merged or closed.
 	fixRemovePRClosed = "pr-closed"
+	// fixRemoveReasonCleared: the dispatch check found the queued conflict
+	// reason no longer holds for the PR's current head (#21903).
+	fixRemoveReasonCleared = "reason-cleared"
+	// fixRemoveCarried: the PR is carried by an open stack PR, whose own
+	// CI is the one to fix (hivecommons/hive#22615).
+	fixRemoveCarried = "carried-in-stack"
 	// fixRemoveRelayGaveUp: the relay failed the fix fixTaskMaxAttempts times.
 	fixRemoveRelayGaveUp = "relay-gave-up"
 	// fixRemoveRerouteCancelled: an operator's reroute lapsed or moved on.
 	fixRemoveRerouteCancelled = "reroute-cancelled"
+	// fixRemoveReleasedToQueue: an operator released the PR to the unclaimed
+	// queue; the fresh holder-less copy replaces whatever was queued.
+	fixRemoveReleasedToQueue = "released-to-queue"
 	// fixRemoveFleetCardPrefix + a fleetReworkGone* check: the fleet card
 	// found the PR no longer open for the contributor.
 	fixRemoveFleetCardPrefix = "fleet-card-not-open:"
@@ -29,11 +38,13 @@ const (
 // The check in reworkCandidateGone that found a rework candidate is no
 // longer an open PR of the contributor's.
 const (
-	fleetReworkGoneAdopted     = "adopted-by-hive"
-	fleetReworkGoneNotListed   = "not-in-open-listing"
-	fleetReworkGoneForgeClosed = "forge-cache-closed"
-	fleetReworkGoneSuperseded  = "superseded"
-	fleetReworkGoneUnseen      = "stage-record-unseen"
+	fleetReworkGoneAdopted      = "adopted-by-hive"
+	fleetReworkGoneNotListed    = "not-in-open-listing"
+	fleetReworkGoneForgeClosed  = "forge-cache-closed"
+	fleetReworkGoneLookupClosed = "github-read-closed"
+	fleetReworkGoneStateUnknown = "open-state-unknown"
+	fleetReworkGoneSuperseded   = "superseded"
+	fleetReworkGoneUnseen       = "stage-record-unseen"
 )
 
 // predates reports whether the open-PR listing ran before the evidence that
@@ -42,13 +53,19 @@ const (
 // and a stage pass observed it after the listing. Such a listing cannot
 // vouch that the PR left. A listing whose time is unknown predates nothing.
 func (idx openPRIndex) predates(rec stagelabels.Record, hasRec bool, enqueuedAt time.Time) bool {
-	if idx.listedAt.IsZero() {
+	return predatesEvidence(idx.listedAt, rec, hasRec, enqueuedAt)
+}
+
+// predatesEvidence reports whether an open/closed snapshot taken at `at`
+// predates the fix enqueue or a stage-pass observation in 071/072.
+func predatesEvidence(at time.Time, rec stagelabels.Record, hasRec bool, enqueuedAt time.Time) bool {
+	if at.IsZero() {
 		return false
 	}
-	if enqueuedAt.After(idx.listedAt) {
+	if enqueuedAt.After(at) {
 		return true
 	}
-	return hasRec && rec.Stage.WaitsOnPush() && !rec.Superseded() && rec.LastSeen.After(idx.listedAt)
+	return hasRec && rec.Stage.WaitsOnPush() && !rec.Superseded() && rec.LastSeen.After(at)
 }
 
 // statusListedAt is StatusPayload.ListedAt for a snapshot built from
@@ -81,7 +98,7 @@ func (h *ContributeWSHub) retryReturnedFixAfter(user string, backoff time.Durati
 			}
 		}
 		if conns, online := h.liveConnectionsFor(user, time.Now()); online {
-			h.dispatchFixes(user, conns, false)
+			h.dispatchFixes(conns, false)
 		}
 	})
 }

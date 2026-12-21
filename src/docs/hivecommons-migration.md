@@ -22,13 +22,13 @@ closing them.
   [#5778](https://github.com/hivecommons/hive/issues/5778).
 - The transferred GHCR packages are `ghcr.io/hivecommons/hive`,
   `ghcr.io/hivecommons/hive-hub`, `ghcr.io/hivecommons/hive-contributor`, and
-  `ghcr.io/hivecommons/pr-verifier`; old `ghcr.io/kubestellar/*` image
-  references remain compatibility references while the migration is completed.
+  `ghcr.io/hivecommons/pr-verifier`; the old `ghcr.io/kubestellar/*` images are
+  no longer mirrored and stopped updating on 2026-12-01 (#20944).
 - Any future deprecation of `kubestellar` package names will be announced in the
   changelog, release-channel docs, upgrade guide, and dashboard/operator notices
   before enforcement.
 - Rollback guidance stays digest-based: operators can pin immutable short-SHA
-  tags while both namespaces are kept equivalent.
+  tags. New builds are published only under `ghcr.io/hivecommons/*`.
 
 ## Phase plan
 
@@ -83,7 +83,11 @@ closing them.
    `.github/workflows/pr-verifier.yml` no longer pulls this image: it records
    `PR Type` and `PR Issue` from the in-repo port of the same v0.4.3 rules
    (`.github/scripts/pr-verifier.cjs`), so the ARM64 constraint above no
-   longer applies to Hive's verifier.
+   longer applies to Hive's verifier. Since
+   [#19040](https://github.com/hivecommons/hive/issues/19040) the workflow
+   and that script are gone: the hive posts `verify PR contents`, `PR Type`
+   and `PR Issue` itself as commit statuses, so Hive's own repository no
+   longer uses the image at all.
 6. **Hosted hub web domain** — In progress under
    [#5951](https://github.com/hivecommons/hive/issues/5951); the canonical hub
    is `https://hive.hivecommons.dev`, while `https://hive.kubestellar.io`
@@ -113,6 +117,8 @@ That only works while the browser sends the cookie to the sibling at all, and it
 does so solely because of the cookie's `Domain` attribute — which the hub derives
 from **the registrable domain of its own canonical host** (`HIVE_HUB_PUBLIC_URL`
 → `sessionCookieDomain`, `src/pkg/hub/saas.go`).
+`HIVE_HUB_SESSION_COOKIE_DOMAIN` can narrow that scope but never widen it, so a
+sibling outside the narrowed scope is signed out too.
 
 So the bridge has a precondition:
 

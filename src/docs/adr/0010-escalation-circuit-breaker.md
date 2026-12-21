@@ -31,7 +31,8 @@ PR goes green, and marks escalation once the threshold is crossed. The default
 threshold is three distinct red SHAs. When escalation fires, Hive posts a comment
 headed "Fix loop escalated — human attention needed", includes failing checks
 and raw failure evidence when available, and applies the `needs-human` label so
-future fix dispatch skips the PR.
+future fix dispatch skips the PR. When an agent left a note on the escalated
+head, the comment quotes the latest one above the check annotations.
 
 ### Bound retries on an unchanged head
 
@@ -71,6 +72,15 @@ lane returning an escalated PR to the lane allows one more. Before this,
 projectbluefin/common#1647 spent all six kicks on one head whose agent had
 answered each one with "infrastructure, not this change".
 
+A head is also not re-engaged while the PR is parked at
+`stage/085-needs-decision` **and** an agent's own note on that head said it
+cannot be fixed without that decision (`Entry.DecisionBlockedSHA`,
+[#22265]). A person's reply that lifts the park clears the mark, and a new
+head never matches it, so dispatch resumes either way. A parked red PR with
+no such note is still repaired.
+
+[#22265]: https://github.com/hivecommons/hive/issues/22265
+
 ### Exclude independently confirmed shared failures
 
 Shared CI breakage is not a fix attempt. A check is shared only when it fails
@@ -84,6 +94,39 @@ budget. Attempts are counted per head TREE, so an empty `ci: retrigger` commit
 does not consume one. An escalation is un-parked automatically —
 `needs-human` removed, ledger reset, one comment saying why — when the head
 goes green or when the shared breakage it escalated over clears.
+
+An escalation the hive raised itself (the ledger records that when it posts
+the escalation comment) is also un-parked on a head red only on optional
+checks, when all of these hold:
+
+- the required set the hive resolved for the base branch (rulesets, classic
+  branch protection, or a declared `auto_merge.required_checks`) is known and
+  non-empty, none of the failing checks is in it, every check in it completed
+  on the head with success, neutral or skipped, and no check is still running;
+- GitHub reports the PR mergeable, with `mergeable_state` `unstable`
+  (mergeable, only checks it does not require failing);
+- the PR carries neither `reviewer-recommend-close` nor `reviewer-handoff`,
+  the reviewer verdicts that leave `needs-human` in place on purpose;
+- the newest `needs-human` label event on the PR is the hive App's own
+  `labeled`. This is one read of the PR's issue events, made only when every
+  other condition holds; a read error holds the un-park for that pass, and a
+  label a person put back last is theirs from then on and is never lifted.
+
+Such a head draws no re-dispatch from the stuck-red reaper and counts no
+attempt. The PR merges through the lane, which gates on the same resolved set.
+Where `auto_merge.required_checks` is declared, the merge-eligible classifier
+also files it as merge-eligible. In a repository with no declared set that
+classifier (which reads the declared set only) still lists the PR as CI
+failing, so its owner may still get a FIX-BEFORE-NEW nudge for the optional
+red check, exactly as when a person removes the label. The PR follow-up router
+may likewise send the owner one CI-failure follow-up for that head, as it does
+for any settled red head that is not escalated.
+Without this lift the label stayed on a PR GitHub would merge as it stands
+until a person removed it (Danathar/tududi#658). A `needs-human` a person
+applied, or one the ledger only observed, keeps waiting for a fully green head
+or a person. If the hive's own label never landed (the label call failed) and
+the head qualifies, the ledger returns the PR to the automated lane without
+adding the label at all.
 
 ### Hand off after one reviewer pass
 
@@ -118,7 +161,9 @@ not agent authors: their red PRs are not fix loops to break.
 
 The fleet stops spending cycles on fix loops that are not converging and gives a
 human the evidence needed to unblock the PR. The ledger is deterministic and
-language-agnostic: it keys on CI state, head SHAs, and elapsed time rather than
-agent judgment. The trade-off is that some recoverable failures will require
+language-agnostic: it keys on CI state, head SHAs, and elapsed time; the one
+agent input is a fixer's note reporting a decision blocker on a 085-parked
+head, which only pauses re-dispatch on that head. The trade-off is that some
+recoverable failures will require
 manual label removal after the cap, and stale/failure detection depends on the
 quality of CI observations and excerpts available during enumeration.

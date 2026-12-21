@@ -1,12 +1,14 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -147,10 +149,71 @@ func (c *Config) DegradeContradictingLaunchCmds() []LaunchCmdDegradation {
 	return degraded
 }
 
+// modelIDRewriteLogged remembers which (agent, from, to) rewrites were already
+// warned about. The rewrite is in memory only, so every config reload repeats
+// it; warning each time floods the log and trips the fleet self-report
+// (unclassified_error_repeated). Repeats log at debug.
+var modelIDRewriteLogged sync.Map
+
+// ModelIDNormalization records one agent whose stored model id the loader
+// rewrote to its backend's naming convention for the same Claude model.
+type ModelIDNormalization struct {
+	Agent   string
+	Backend string
+	From    string
+	To      string
+}
+
+// NormalizeModelIDConventions rewrites, for every claude- and copilot-backend
+// agent, a Claude model id stored in the OTHER CLI's naming convention to the
+// one its own CLI accepts (CanonicalizeModelForBackend): claude-sonnet-5.5 on
+// claude becomes claude-sonnet-5-5, claude-sonnet-5-5 on copilot becomes
+// claude-sonnet-5.5. Each rewrite is recorded in c.ModelIDNormalizations so
+// the dashboard can warn about it.
+//
+// The wrong spelling is carried over when an agent is switched between the
+// two backends and keeps its model. The Claude CLI rejects the dotted id on
+// every kick ("There's an issue with the selected model"); the Copilot CLI
+// rejects the dashed one and silently falls back to another model. The
+// dashboard's model dropdown used to match the two spellings as the same
+// model, so the stored value looked correct. Normalizing at load repairs
+// agents already in that state on the next boot; the dashboard write paths
+// normalize at set time so new ones are not created.
+func (c *Config) NormalizeModelIDConventions() []ModelIDNormalization {
+	var fixed []ModelIDNormalization
+	for name, agent := range c.Agents {
+		to, changed := CanonicalizeModelForBackend(agent.Backend, agent.Model)
+		if !changed {
+			continue
+		}
+		fixed = append(fixed, ModelIDNormalization{Agent: name, Backend: agent.Backend, From: agent.Model, To: to})
+		logLevel := slog.LevelDebug
+		if _, seen := modelIDRewriteLogged.LoadOrStore(name+"\x00"+agent.Model+"\x00"+to, struct{}{}); !seen {
+			logLevel = slog.LevelWarn
+		}
+		slog.Default().Log(context.Background(), logLevel, "config: rewrote a Claude model id to the naming convention of the agent's backend",
+			"hive_id", c.HiveID,
+			"agent", name,
+			"file", agent.SourceFile(),
+			"backend", agent.Backend,
+			"from", agent.Model,
+			"to", to,
+		)
+		agent.Model = to
+		c.Agents[name] = agent
+	}
+	sort.Slice(fixed, func(i, j int) bool { return fixed[i].Agent < fixed[j].Agent })
+	c.ModelIDNormalizations = append(c.ModelIDNormalizations, fixed...)
+	return fixed
+}
+
 // validateAgentOverlay runs the per-agent gates that an overlay file can
 // realistically violate. Deliberately the same calls validateAgents makes, so
 // a file rejected here is exactly a file that would have failed the whole load.
 func (c *Config) validateAgentOverlay(name string, agent AgentConfig) error {
+	if err := ValidateAgentNameNotReserved(name); err != nil {
+		return err
+	}
 	if err := c.Governor.ValidateBackend(agent.Backend); err != nil {
 		return err
 	}
@@ -165,6 +228,9 @@ func (c *Config) validateAgentOverlay(name string, agent AgentConfig) error {
 	}
 	if !ValidateExplainMode(agent.ExplainMode) {
 		return fmt.Errorf("invalid explain_mode %q (must be off, brief, or full, or empty to inherit %s)", agent.ExplainMode, ExplainModeEnvVar)
+	}
+	if err := ValidateAutoCompactWindowTokens(agent.AutoCompactWindowTokens); err != nil {
+		return err
 	}
 	if err := ValidateKickTemplateName(agent.KickTemplate); err != nil {
 		return err
@@ -327,6 +393,15 @@ func (c *Config) ClearAgentRemoved(name string) bool {
 // routed to the base agent's overlay instead, with the replica's identity
 // (id, beads_dir) restored to the base's. A review head cannot be routed —
 // its backend and model differ from the base by design — so it is refused.
+//
+// The file's `paused` value is the file's own: SaveAgentFile keeps whatever
+// the file already says and never writes the in-memory pause. A dashboard
+// edit of a paused agent (model, effort, pack reconcile) used to copy
+// `paused: true` into the file, and because a file pause is carried over
+// every other layer at load, a later resume lasted only until the next
+// restart (hivecommons/hive#20628). Pause state persists through
+// SetAgentPausedAndSave; a resume clears a file pause through it. The write
+// holds saveMu so it cannot interleave with that clear.
 func SaveAgentFile(dir, name string, agent AgentConfig) error {
 	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
 		return fmt.Errorf("invalid agent name %q", name)
@@ -350,6 +425,9 @@ func SaveAgentFile(dir, name string, agent AgentConfig) error {
 		agent.ReplicaIndex = 0
 		agent.ReplicaCount = 0
 	}
+	if err := ValidateAgentNameNotReserved(name); err != nil {
+		return fmt.Errorf("refusing to save agent overlay %s: %w", name, err)
+	}
 	if err := (GovernorConfig{}).ValidateLaunchCmdBackend(agent.Backend, agent.LaunchCmd); err != nil {
 		return fmt.Errorf("refusing to save agent overlay %s: %w", name, err)
 	}
@@ -361,20 +439,119 @@ func SaveAgentFile(dir, name string, agent AgentConfig) error {
 	agent.Managed = false
 	agent.ClearLoadState()
 
+	path := filepath.Join(dir, name+".yaml")
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	agent.Paused = agentFilePaused(path)
+
 	data, err := yaml.Marshal(&agent)
 	if err != nil {
 		return fmt.Errorf("marshaling agent %s: %w", name, err)
 	}
+	return writeAgentFileAtomic(path, data, 0o644)
+}
 
-	path := filepath.Join(dir, name+".yaml")
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+// agentFilePaused reports whether the agent file at path says `paused: true`.
+// A missing or unparseable file counts as not paused.
+func agentFilePaused(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var cur struct {
+		Paused bool `yaml:"paused"`
+	}
+	if yaml.Unmarshal(data, &cur) != nil {
+		return false
+	}
+	return cur.Paused
+}
+
+// writeAgentFileAtomic writes data to path through a uniquely named temp
+// file in the same directory and renames it into place, so two writers can
+// never rename each other's half-written file over the agent file.
+func writeAgentFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("creating temp file for agent file %s: %w", path, err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("writing agent file %s: %w", tmpPath, err)
 	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("writing agent file %s: %w", tmpPath, err)
+	}
+	if err := os.Chmod(tmpPath, perm); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("setting mode on agent file %s: %w", tmpPath, err)
+	}
 	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("renaming agent file %s: %w", path, err)
 	}
 	return nil
+}
+
+// ClearAgentFilePause sets `paused: false` in dir/<name>.yaml when the file
+// sets `paused: true`, and reports whether it changed the file. Every other
+// key, comment and value in the file is kept: only the pause is the resume's
+// to clear, and rewriting the whole entry through SaveAgentFile would also
+// re-validate (and could refuse) fields the resume never touched. A missing
+// file is not an error. See SetAgentPausedAndSave (hivecommons/hive#20628).
+func ClearAgentFilePause(dir, name string) (bool, error) {
+	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
+		return false, fmt.Errorf("invalid agent name %q", name)
+	}
+	path := filepath.Join(dir, name+".yaml")
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("reading agent file %s: %w", path, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, fmt.Errorf("reading agent file %s: %w", path, err)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return false, fmt.Errorf("parsing agent file %s: %w", path, err)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return false, nil
+	}
+	root := doc.Content[0]
+	changed := false
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value != "paused" {
+			continue
+		}
+		val := root.Content[i+1]
+		var on bool
+		if val.Kind != yaml.ScalarNode || val.Decode(&on) != nil || !on {
+			continue
+		}
+		val.Tag = "!!bool"
+		val.Value = "false"
+		val.Style = 0
+		changed = true
+	}
+	if !changed {
+		return false, nil
+	}
+	out, err := yaml.Marshal(&doc)
+	if err != nil {
+		return false, fmt.Errorf("marshaling agent file %s: %w", path, err)
+	}
+	if err := writeAgentFileAtomic(path, out, info.Mode().Perm()); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // RemoveAgentFile deletes dir/<name>.yaml.

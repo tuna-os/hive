@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/convergence"
 	ghpkg "github.com/hivecommons/hive/pkg/github"
 )
 
@@ -99,6 +100,48 @@ func withheldCases() []withheldCase {
 			decorate: func(issue map[string]any) { issue["is_tracker"] = true },
 		},
 		{
+			name:   "umbrella label",
+			reason: withheldReasonUmbrella,
+			decorate: func(issue map[string]any) {
+				issue["labels"] = []any{"epic"}
+			},
+		},
+		{
+			name:   "umbrella body marker",
+			reason: withheldReasonUmbrella,
+			decorate: func(issue map[string]any) {
+				issue["body"] = "plan\n<!-- hive:umbrella -->\n"
+			},
+		},
+		{
+			name:   "umbrella task list of two",
+			reason: withheldReasonUmbrella,
+			decorate: func(issue map[string]any) {
+				issue["body"] = "- [ ] #11\n- [ ] #12\n"
+			},
+		},
+		{
+			// A parent with open sub-issues is the tracker rule's case
+			// (contributeTrackerHoldFor), not an umbrella.
+			name:   "parent with open sub-issues",
+			reason: withheldReasonTracker,
+			decorate: func(issue map[string]any) {
+				issue["children"] = map[string]any{"total": float64(3), "completed": float64(1)}
+			},
+			evidence: func(t *testing.T, item AdmissionWithheldItem) {
+				if !strings.Contains(item.Detail, "has 2 open sub-issues") {
+					t.Errorf("detail = %q, want the open sub-issue count", item.Detail)
+				}
+			},
+		},
+		{
+			name:   "human-only label",
+			reason: withheldReasonHumanOnly,
+			decorate: func(issue map[string]any) {
+				issue["labels"] = []any{"human-only"}
+			},
+		},
+		{
 			name:   "completion cooldown",
 			reason: withheldReasonCooldown,
 			arrange: func(t *testing.T, hub *ContributeWSHub, s *Server) {
@@ -126,6 +169,25 @@ func withheldCases() []withheldCase {
 			evidence: func(t *testing.T, item AdmissionWithheldItem) {
 				if item.CooldownUntil == "" {
 					t.Error("a failure-cooldown refusal must carry its expiry")
+				}
+			},
+		},
+		{
+			// #23488: a remembered live-gate refusal withholds the issue from
+			// the queue with the gate's own reason, exactly as selectTask
+			// skips it — the snapshot must not advertise it as ready while
+			// every assignment pass refuses it at the live check.
+			name:   "live gate refusal",
+			reason: withheldReasonLiveGate,
+			arrange: func(t *testing.T, hub *ContributeWSHub, s *Server) {
+				hub.markAssignBlocked(withheldKey601, time.Now(), assignGateBlockedTTL, "awaiting triage: needs one of triage/accepted")
+			},
+			evidence: func(t *testing.T, item AdmissionWithheldItem) {
+				if item.CooldownUntil == "" {
+					t.Error("a live-gate refusal must carry the expiry the gate enforces")
+				}
+				if !strings.Contains(item.Detail, "awaiting triage") {
+					t.Errorf("detail = %q, want the live gate's refusal reason", item.Detail)
 				}
 			},
 		},
@@ -287,6 +349,198 @@ func withheldCases() []withheldCase {
 				if !strings.Contains(item.Detail, "merged PR #133") || !strings.Contains(item.Detail, "days ago") ||
 					!strings.Contains(item.Detail, "close it or say what remains") {
 					t.Errorf("detail = %q, want the question put to the maintainer", item.Detail)
+				}
+			},
+		},
+		{
+			// A verdict citing a PR that really merged is settled evidence:
+			// stale after SettledClaimStaleAfter, and the prose names the
+			// merged PR, as before.
+			name:   "merged-PR verdict claim stale",
+			reason: contributorAdmissionReasonMergedClaimStale,
+			arrange: func(t *testing.T, hub *ContributeWSHub, s *Server) {
+				mergedAt := time.Now().Add(-(ghpkg.SettledClaimStaleAfter + 24*time.Hour))
+				s.deps.IssueClaimed = func(repo string, number int) (ghpkg.IssueClaim, bool) {
+					if number == 601 {
+						return ghpkg.IssueClaim{
+							PRNumber: 544,
+							PRURL:    "https://github.com/octo/demo/pull/544",
+							PRAuthor: "mendezr",
+							MergedPR: true, MergedAt: mergedAt,
+							ObservedAt: mergedAt, FirstObservedAt: mergedAt,
+							Source: ghpkg.ClaimSourceVerdict,
+						}, true
+					}
+					return ghpkg.IssueClaim{}, false
+				}
+			},
+			evidence: func(t *testing.T, item AdmissionWithheldItem) {
+				if !strings.Contains(item.Detail, "verdict citing merged PR #544") {
+					t.Errorf("detail = %q, want the merged PR the verdict cited", item.Detail)
+				}
+			},
+		},
+		{
+			// A verified no_work_needed verdict citing a PR that merged a day
+			// ago is settled evidence: withheld exactly as before, but the PR
+			// is merged, so the row must not call it open or "existing".
+			name:   "fresh merged-PR verdict claim is not an open PR",
+			reason: contributorAdmissionReasonMergedPRClaim,
+			arrange: func(t *testing.T, hub *ContributeWSHub, s *Server) {
+				mergedAt := time.Now().Add(-26 * time.Hour)
+				s.deps.IssueClaimed = func(repo string, number int) (ghpkg.IssueClaim, bool) {
+					if number == 601 {
+						return ghpkg.IssueClaim{
+							PRNumber: 544,
+							PRURL:    "https://github.com/octo/demo/pull/544",
+							PRAuthor: "mendezr",
+							MergedPR: true, MergedAt: mergedAt,
+							ObservedAt: time.Now(), FirstObservedAt: mergedAt,
+							Source: ghpkg.ClaimSourceVerdict, SourceReporter: "ct-1",
+						}, true
+					}
+					return ghpkg.IssueClaim{}, false
+				}
+			},
+			evidence: func(t *testing.T, item AdmissionWithheldItem) {
+				if item.ClaimURL != "https://github.com/octo/demo/pull/544" {
+					t.Errorf("claim_url = %q, want the merged PR's URL", item.ClaimURL)
+				}
+				if item.ClaimAuthor != "mendezr" {
+					t.Errorf("claim_author = %q, want mendezr", item.ClaimAuthor)
+				}
+				for _, want := range []string{"verdict citing merged PR #544", "1 day ago", "waiting for the issue to be closed", "After 7 days"} {
+					if !strings.Contains(item.Detail, want) {
+						t.Errorf("detail = %q, want it to contain %q", item.Detail, want)
+					}
+				}
+				if lower := strings.ToLower(item.Detail); strings.Contains(lower, "existing pull request") || strings.Contains(lower, "open") {
+					t.Errorf("detail = %q, must not describe a merged PR as open or existing", item.Detail)
+				}
+			},
+		},
+		{
+			// The scan's own merged closing claim, inside the window before
+			// merged_claim_stale: same hold, merged wording.
+			name:   "fresh merged closing claim is not an open PR",
+			reason: contributorAdmissionReasonMergedPRClaim,
+			arrange: func(t *testing.T, hub *ContributeWSHub, s *Server) {
+				mergedAt := time.Now().Add(-2 * time.Hour)
+				s.deps.IssueClaimed = func(repo string, number int) (ghpkg.IssueClaim, bool) {
+					if number == 601 {
+						return ghpkg.IssueClaim{
+							PRNumber: 133,
+							PRURL:    "https://github.com/octo/demo/pull/133",
+							PRAuthor: "hive-bot",
+							Closing:  true, MergedPR: true, MergedAt: mergedAt,
+							ObservedAt: time.Now(), FirstObservedAt: mergedAt,
+						}, true
+					}
+					return ghpkg.IssueClaim{}, false
+				}
+			},
+			evidence: func(t *testing.T, item AdmissionWithheldItem) {
+				if !strings.HasPrefix(item.Detail, "Fixed by merged PR #133 less than a day ago; waiting for the issue to be closed") {
+					t.Errorf("detail = %q, want the merged PR and its age", item.Detail)
+				}
+			},
+		},
+		{
+			// An external author's merged closing PR is not settled: it never
+			// becomes merged_claim_stale, so its row must not promise that a
+			// maintainer will be asked.
+			name:   "merged external claim says merged and promises nothing",
+			reason: contributorAdmissionReasonMergedPRClaim,
+			arrange: func(t *testing.T, hub *ContributeWSHub, s *Server) {
+				mergedAt := time.Now().Add(-(ghpkg.SettledClaimStaleAfter + 24*time.Hour))
+				s.deps.IssueClaimed = func(repo string, number int) (ghpkg.IssueClaim, bool) {
+					if number == 601 {
+						return ghpkg.IssueClaim{
+							PRNumber:       77,
+							PRURL:          "https://github.com/octo/demo/pull/77",
+							PRAuthor:       "contributor",
+							ExternalAuthor: true, Closing: true,
+							MergedPR: true, MergedAt: mergedAt,
+							ObservedAt: time.Now(), FirstObservedAt: mergedAt,
+						}, true
+					}
+					return ghpkg.IssueClaim{}, false
+				}
+			},
+			evidence: func(t *testing.T, item AdmissionWithheldItem) {
+				if !strings.Contains(item.Detail, "merged PR #77") || strings.Contains(item.Detail, "After ") {
+					t.Errorf("detail = %q, want the merged PR and no promise of merged_claim_stale", item.Detail)
+				}
+			},
+		},
+		{
+			// A verdict citing an OPEN PR (one that later closed unmerged
+			// in the case behind this fix) is a weak external claim, not settled evidence. However long it has
+			// covered the issue it is an open-PR claim, never
+			// merged_claim_stale, and never described as a merge.
+			name:   "open-PR verdict claim never goes stale",
+			reason: contributorAdmissionReasonOpenPRClaim,
+			arrange: func(t *testing.T, hub *ContributeWSHub, s *Server) {
+				verdictAt := time.Now().Add(-(ghpkg.SettledClaimStaleAfter + 24*time.Hour))
+				s.deps.IssueClaimed = func(repo string, number int) (ghpkg.IssueClaim, bool) {
+					if number == 601 {
+						return ghpkg.IssueClaim{
+							PRNumber:  544,
+							PRURL:     "https://github.com/octo/demo/pull/544",
+							PRAuthor:  "claimer",
+							PRState:   ghpkg.PRStateOpen,
+							Reference: true, ExternalAuthor: true,
+							ObservedAt: time.Now(), FirstObservedAt: verdictAt,
+							Source: ghpkg.ClaimSourceVerdict,
+						}, true
+					}
+					return ghpkg.IssueClaim{}, false
+				}
+			},
+			evidence: func(t *testing.T, item AdmissionWithheldItem) {
+				if item.ClaimURL != "https://github.com/octo/demo/pull/544" {
+					t.Errorf("claim_url = %q, want the open PR's URL", item.ClaimURL)
+				}
+				if strings.Contains(strings.ToLower(item.Detail), "merged") {
+					t.Errorf("detail = %q, must not describe an open PR as merged", item.Detail)
+				}
+			},
+		},
+		{
+			// governor.labels.stage.abandon_after: the ledger's covering PR
+			// is flagged abandoned. The issue stays locked (a, b); only the
+			// reason and its detail change (c).
+			name:   "covering PR stalled (ledger claim)",
+			reason: contributorAdmissionReasonCoveringPRStalled,
+			arrange: func(t *testing.T, hub *ContributeWSHub, s *Server) {
+				hub.stageStore = abandonedCoveringStore(t, coveringStalledRepo, 4242, true)
+				s.deps.IssueClaimed = coveringClaim(601, coveringStalledRepo, 4242, false)
+			},
+			evidence: func(t *testing.T, item AdmissionWithheldItem) {
+				if item.ClaimURL != coveringStalledURL(4242) {
+					t.Errorf("claim_url = %q, want the stalled PR's URL", item.ClaimURL)
+				}
+				for _, want := range []string{"Open PR #4242 stalled 9d", "close it or take it over", "the owner decides", "check-failing:unit"} {
+					if !strings.Contains(item.Detail, want) {
+						t.Errorf("detail = %q, want it to contain %q", item.Detail, want)
+					}
+				}
+			},
+		},
+		{
+			name:   "covering PR stalled (live link)",
+			reason: contributorAdmissionReasonCoveringPRStalled,
+			arrange: func(t *testing.T, hub *ContributeWSHub, s *Server) {
+				hub.stageStore = abandonedCoveringStore(t, coveringStalledRepo, 4243, true)
+				s.deps.IssueClaimed = func(string, int) (ghpkg.IssueClaim, bool) { return ghpkg.IssueClaim{}, false }
+				s.deps.OpenPRLinkingIssue = coveringLink(601, coveringStalledRepo, 4243)
+			},
+			evidence: func(t *testing.T, item AdmissionWithheldItem) {
+				if item.ClaimURL != coveringStalledURL(4243) || item.ClaimAuthor != "contributor" {
+					t.Errorf("claim = %q by %q, want the stalled PR", item.ClaimURL, item.ClaimAuthor)
+				}
+				if !strings.Contains(item.Detail, "Open PR #4243 stalled") {
+					t.Errorf("detail = %q, want the stalled PR named", item.Detail)
 				}
 			},
 		},
@@ -578,21 +832,128 @@ func TestWithheld_EveryReasonHasALabel(t *testing.T) {
 		contributorAdmissionReasonDependencyBlocked,
 		contributorAdmissionReasonDependencyUnknown,
 		withheldReasonDisabledRepo,
+		filterUnsupportedForge,
 		withheldReasonRepoUnmintable,
 		withheldReasonTracker,
+		withheldReasonUmbrella,
+		withheldReasonHumanOnly,
 		withheldReasonCooldown,
 		withheldReasonNoWorkNeeded,
 		withheldReasonFailureCooldown,
 		withheldReasonInFlight,
 		withheldReasonContributorFilter,
 		withheldReasonAssignedToOther,
+		withheldReasonLiveGate,
 		contributorAdmissionReasonIssueChurn,
 		contributorAdmissionReasonMergedClaimStale,
+		contributorAdmissionReasonMergedPRClaim,
+		contributorAdmissionReasonClosesOnNextRun,
 		contributorAdmissionReasonIssueClaim,
+		contributorAdmissionReasonOwnerGrace,
+		contributorAdmissionReasonCoveringPRStalled,
+		contributorAdmissionReasonHeld,
+		contributorAdmissionReasonAwaitingTriage,
 	}
 	for _, reason := range reasons {
 		if label, ok := withheldReasonLabels[reason]; !ok || label == "" {
 			t.Errorf("reason %q has no operator-facing label", reason)
+		}
+	}
+}
+
+// Every reason the ladder can emit has a short tag for the lifecycle card's
+// Held back rows. Iterating withheldReasonLabels (rather than a copied list)
+// means a new reason that ships with its label but not its tag fails here. The
+// convergence reasons a dependency row carries verbatim and the card's own
+// codes are checked too. No tag may contain an em or en dash.
+func TestWithheldReasonTag_EveryReasonHasATag(t *testing.T) {
+	reasons := []string{
+		convergence.ReasonWaitingForDependency,
+		convergence.ReasonDependencyUnknown,
+		convergence.ReasonObserverUnavailable,
+	}
+	for reason := range withheldReasonLabels {
+		reasons = append(reasons, reason)
+	}
+	for _, reason := range reasons {
+		tag, ok := withheldReasonTags[reason]
+		if !ok || tag == "" {
+			t.Errorf("reason %q has no Held back tag", reason)
+			continue
+		}
+		if got := withheldReasonTag(AdmissionWithheldItem{Reason: reason}, config.HubConfig{}); got != tag {
+			t.Errorf("withheldReasonTag(%q) = %q, want %q", reason, got, tag)
+		}
+	}
+	for code, td := range triageHeldTags {
+		if td[0] == "" || td[1] == "" {
+			t.Errorf("card code %q needs both a tag and hover text, got %q", code, td)
+		}
+	}
+	all := []string{withheldOtherTagPrefix, withheldUnrecordedTag, withheldLabelNote("needs-triage")}
+	for _, tag := range withheldReasonTags {
+		all = append(all, tag)
+	}
+	for _, td := range triageHeldTags {
+		all = append(all, td[0], td[1])
+	}
+	for _, s := range all {
+		if strings.ContainsAny(s, "\u2014\u2013@") {
+			t.Errorf("tag text %q contains an em/en dash or @", s)
+		}
+	}
+}
+
+// An unknown reason is never blank: a dependency row from a degraded observer
+// falls back on its Ready condition, any other code is shown as "Other: <code>",
+// and a row with no code reads "Reason not recorded".
+func TestWithheldReasonTag_UnknownFallsBack(t *testing.T) {
+	hub := config.HubConfig{}
+	cases := []struct {
+		item AdmissionWithheldItem
+		want string
+	}{
+		{AdmissionWithheldItem{Reason: "SomeObserverDown", Ready: "Unknown"}, "Dependency unclear"},
+		{AdmissionWithheldItem{Reason: "SomeOtherBlock", Ready: "False"}, "Waiting on another issue"},
+		{AdmissionWithheldItem{Reason: "brand_new_gate"}, "Other: brand_new_gate"},
+		{AdmissionWithheldItem{}, withheldUnrecordedTag},
+	}
+	for _, tc := range cases {
+		if got := withheldReasonTag(tc.item, hub); got != tc.want {
+			t.Errorf("withheldReasonTag(%+v) = %q, want %q", tc.item, got, tc.want)
+		}
+	}
+}
+
+// Label refusals name the label: the default skip labels read as words, the
+// hive's configured already-done label is recognised whatever it is, and any
+// other label is shown as itself.
+func TestWithheldReasonTag_NamesTheLabel(t *testing.T) {
+	custom := config.HubConfig{ContributeAlreadyDoneLabel: "status/done"}
+	cases := []struct {
+		reason, label string
+		hub           config.HubConfig
+		want          string
+	}{
+		{contributorAdmissionReasonLabelSkipped, "needs-triage", config.HubConfig{}, "Needs triage"},
+		{contributorAdmissionReasonLabelSkipped, "Needs-Triage", config.HubConfig{}, "Needs triage"},
+		{contributorAdmissionReasonLabelSkipped, config.DefaultContributeAlreadyDoneLabel, config.HubConfig{}, "Marked already done"},
+		{contributorAdmissionReasonLabelSkipped, "status/done", custom, "Marked already done"},
+		{contributorAdmissionReasonLabelSkipped, config.DefaultNeedsDecisionLabel, config.HubConfig{}, "Needs a decision"},
+		{contributorAdmissionReasonLabelSkipped, config.LegacyNeedsDecisionLabel, config.HubConfig{}, "Needs a decision"},
+		{contributorAdmissionReasonLabelSkipped, "epic", config.HubConfig{}, "Epic or tracker"},
+		{contributorAdmissionReasonLabelSkipped, "tracking", config.HubConfig{}, "Epic or tracker"},
+		{contributorAdmissionReasonLabelSkipped, "discussion", config.HubConfig{}, "Discussion"},
+		{contributorAdmissionReasonLabelSkipped, "question", config.HubConfig{}, "Question"},
+		{contributorAdmissionReasonLabelSkipped, "wayfinder:grilling", config.HubConfig{}, "Label: wayfinder:grilling"},
+		{contributorAdmissionReasonLabelSkipped, "", config.HubConfig{}, "Skip label"},
+		{contributorAdmissionReasonWorkflowBlocked, "blocked", config.HubConfig{}, "Blocked"},
+		{contributorAdmissionReasonWorkflowBlocked, "", config.HubConfig{}, "Blocked"},
+	}
+	for _, tc := range cases {
+		item := AdmissionWithheldItem{Reason: tc.reason, SkippedLabel: tc.label}
+		if got := withheldReasonTag(item, tc.hub); got != tc.want {
+			t.Errorf("%s label %q: tag = %q, want %q", tc.reason, tc.label, got, tc.want)
 		}
 	}
 }
@@ -623,7 +984,7 @@ func TestRejectingContributorFilter(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := rejectingContributorFilter(hub, "org/repo", tc.title, tc.author, tc.labels); got.Filter != tc.want {
+			if got := rejectingContributorFilter(hub, "org/repo", tc.title, tc.author, tc.labels, false); got.Filter != tc.want {
 				t.Fatalf("rejectingContributorFilter filter = %q, want %q", got.Filter, tc.want)
 			}
 		})
@@ -712,7 +1073,7 @@ func TestRepoContributeFiltersAgreeBetweenSelectionAndWithheld(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			selectionDecision := hub.EvaluateContributeFilters(tc.repo, "fix", "human", tc.labels)
-			withheldDecision := rejectingContributorFilter(hub, tc.repo, "fix", "human", tc.labels)
+			withheldDecision := rejectingContributorFilter(hub, tc.repo, "fix", "human", tc.labels, false)
 			if selectionDecision != withheldDecision {
 				t.Fatalf("selection decision %+v disagrees with withheld decision %+v", selectionDecision, withheldDecision)
 			}
@@ -731,6 +1092,75 @@ func TestRepoContributeFiltersAgreeBetweenSelectionAndWithheld(t *testing.T) {
 			}
 			if item.Detail != tc.wantDetail {
 				t.Fatalf("detail = %q, want %q", item.Detail, tc.wantDetail)
+			}
+		})
+	}
+}
+
+// TestMergedPRClaimDetail_NamesTheMergeNotAnOpenPR pins the merged_pr_claim
+// sentence: what fixed the issue, how long ago it merged, that the hold waits
+// for the issue to close, and (for a settled claim only) when a maintainer is
+// asked. It never says "open" or "existing" about a merged PR.
+func TestMergedPRClaimDetail_NamesTheMergeNotAnOpenPR(t *testing.T) {
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name  string
+		claim ghpkg.IssueClaim
+		want  string
+	}{
+		{"merged PR today", ghpkg.IssueClaim{PRNumber: 133, MergedPR: true, MergedAt: now.Add(-3 * time.Hour)},
+			"Fixed by merged PR #133 less than a day ago; waiting for the issue to be closed. After 7 days a maintainer is asked to close it or say what remains"},
+		{"merged-PR verdict", ghpkg.IssueClaim{PRNumber: 544, MergedPR: true, MergedAt: now.Add(-50 * time.Hour), Source: ghpkg.ClaimSourceVerdict},
+			"Fixed by a verified no_work_needed verdict citing merged PR #544 2 days ago; waiting for the issue to be closed. After 7 days a maintainer is asked to close it or say what remains"},
+		{"commit verdict", ghpkg.IssueClaim{MergedPR: true, MergedAt: now.Add(-25 * time.Hour), Source: ghpkg.ClaimSourceVerdict},
+			"Fixed by a verified no_work_needed verdict 1 day ago; waiting for the issue to be closed. After 7 days a maintainer is asked to close it or say what remains"},
+		{"external merged PR", ghpkg.IssueClaim{PRNumber: 77, ExternalAuthor: true, Closing: true, MergedPR: true, MergedAt: now.Add(-3 * time.Hour)},
+			"Fixed by merged PR #77 less than a day ago; waiting for the issue to be closed"},
+		{"no merge time recorded", ghpkg.IssueClaim{PRNumber: 78, ExternalAuthor: true, MergedPR: true},
+			"Fixed by merged PR #78; waiting for the issue to be closed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mergedPRClaimDetail(tc.claim, now)
+			if got != tc.want {
+				t.Fatalf("detail = %q, want %q", got, tc.want)
+			}
+			if strings.ContainsAny(got, "\u2014\u2013@") {
+				t.Fatalf("detail = %q contains an em/en dash or @", got)
+			}
+		})
+	}
+}
+
+// mergedClaimStaleDetail says "merged" only when the ledger records a merge
+// (a verdict citing an open PR that later closed unmerged used to read
+// "citing merged PR #N"). Merged-PR, commit and plain merged claims keep their text.
+func TestMergedClaimStaleDetail_SaysMergedOnlyForAMerge(t *testing.T) {
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	at := now.Add(-9 * 24 * time.Hour)
+	cases := []struct {
+		name  string
+		claim ghpkg.IssueClaim
+		want  string
+	}{
+		{"merged PR", ghpkg.IssueClaim{PRNumber: 133, MergedPR: true, MergedAt: at}, "Fixed by merged PR #133 9 days ago"},
+		{"merged-PR verdict", ghpkg.IssueClaim{PRNumber: 544, MergedPR: true, MergedAt: at, Source: ghpkg.ClaimSourceVerdict}, "Fixed by a verified no_work_needed verdict citing merged PR #544 9 days ago"},
+		{"commit verdict", ghpkg.IssueClaim{MergedPR: true, MergedAt: at, Source: ghpkg.ClaimSourceVerdict}, "Fixed by a verified no_work_needed verdict 9 days ago"},
+		// Unreachable through admission (an open-PR verdict is never
+		// settled, so never stale); only the merge wording is pinned.
+		{"open-PR verdict", ghpkg.IssueClaim{PRNumber: 544, Reference: true, ExternalAuthor: true, FirstObservedAt: at, Source: ghpkg.ClaimSourceVerdict}, "citing PR #544"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mergedClaimStaleDetail(tc.claim, now)
+			if tc.claim.MergedPR {
+				if !strings.HasPrefix(got, tc.want) {
+					t.Fatalf("detail = %q, want prefix %q", got, tc.want)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.want) || strings.Contains(strings.ToLower(got), "merged") {
+				t.Fatalf("detail = %q, want %q and no mention of a merge", got, tc.want)
 			}
 		})
 	}

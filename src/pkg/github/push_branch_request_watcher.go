@@ -15,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hivecommons/crux/gitidentity"
+	"github.com/hivecommons/hive/pkg/cipressure"
 )
 
 // PushBranchRequestDir is where agents drop push-branch requests. An agent that
@@ -62,6 +65,9 @@ type PushBranchRequest struct {
 	// branch can replace its own previous head. Never a plain --force: the
 	// lease fails the push if the remote moved under someone else's commit.
 	ForceWithLease bool `json:"force_with_lease,omitempty"`
+	// Answers, when "review", marks a push that answers a review ask: push
+	// coalescing (#22652) never parks it behind the PR's in-flight run.
+	Answers string `json:"answers,omitempty"`
 }
 
 // PushBranchResponse is written back next to a consumed request (as
@@ -74,6 +80,11 @@ type PushBranchResponse struct {
 	Attempts int    `json:"attempts,omitempty"`
 	Error    string `json:"error,omitempty"`
 	At       string `json:"at"`
+	// Parked marks a request held back by push coalescing (#22652): it stays
+	// queued and is pushed once the PR's required run completes. ParkedSince
+	// is when it was first parked.
+	Parked      bool   `json:"parked,omitempty"`
+	ParkedSince string `json:"parked_since,omitempty"`
 }
 
 // PushBranchRequestAuthorizer decides whether a push-branch request may
@@ -90,7 +101,14 @@ type pushBranchExecFunc func(ctx context.Context, dir string, env []string, name
 
 var pushBranchExec pushBranchExecFunc = runPushBranchCommand
 
+// pushBranchExecTimeout bounds one git command of the push watcher, so a
+// checkout that makes git block (a FIFO behind include.path, a stalled
+// remote) cannot stall every later request.
+const pushBranchExecTimeout = 5 * time.Minute
+
 func runPushBranchCommand(ctx context.Context, dir string, env []string, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, pushBranchExecTimeout)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
@@ -212,13 +230,41 @@ func pushBranchRemoteURL(owner, repo string) string {
 // directory and would otherwise run as the hive's UID with this environment —
 // including the App token header — visible to them. GIT_CONFIG_* pairs have
 // command-line precedence, so they override anything set in the checkout.
+//
+// The same holds for the keys that decide where the credentialed request goes
+// (hivecommons/hive#19959): system and global config are turned off, askpass
+// programs are unset in the environment and in config, TLS verification and
+// git's default redirect policy are pinned, signing (which runs gpg.program)
+// is off for push and log, submodules are never pushed, and git may only
+// speak the remote's own scheme. Keys no command-scope value can neutralise
+// (url.*.insteadOf, http.<url>.*, http.proxy and the TLS trust settings) are
+// refused before the push by pushBranchConfigRefusal.
 func pushBranchGitEnv(dir, remote, header string) []string {
-	env := []string{"GIT_TERMINAL_PROMPT=0"}
+	env := []string{
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_SYSTEM=" + os.DevNull,
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_ASKPASS=",
+		"SSH_ASKPASS=",
+		// A missing object in a partial clone would otherwise start a
+		// fetch from the checkout's promisor remote, with its proxy.
+		"GIT_NO_LAZY_FETCH=1",
+	}
+	if scheme := pushBranchRemoteScheme(remote); scheme != "" {
+		env = append(env, "GIT_ALLOW_PROTOCOL="+scheme)
+	}
 	pairs := [][2]string{
 		{"safe.directory", dir},
 		{"core.hooksPath", os.DevNull},
 		{"core.fsmonitor", "false"},
 		{"credential.helper", ""},
+		{"core.askPass", ""},
+		{"http.sslVerify", "true"},
+		{"http.followRedirects", "initial"},
+		{"push.recurseSubmodules", "no"},
+		{"push.gpgSign", "false"},
+		{"log.showSignature", "false"},
 	}
 	if header != "" {
 		pairs = append(pairs, [2]string{"http." + strings.TrimRight(remote, "/") + ".extraHeader", header})
@@ -230,6 +276,20 @@ func pushBranchGitEnv(dir, remote, header string) []string {
 			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, p[1]))
 	}
 	return env
+}
+
+// pushBranchRemoteScheme is the lowercased scheme of an http(s) remote URL,
+// or "" for anything else (then GIT_ALLOW_PROTOCOL is left to git's default).
+func pushBranchRemoteScheme(remote string) string {
+	scheme, _, ok := strings.Cut(remote, "://")
+	if !ok {
+		return ""
+	}
+	switch scheme = strings.ToLower(scheme); scheme {
+	case "https", "http":
+		return scheme
+	}
+	return ""
 }
 
 // StartPushBranchRequestWatcher runs a loop that pushes branches for request
@@ -279,18 +339,109 @@ func (c *Client) StartPushBranchRequestWatcher(ctx context.Context, authz PushBr
 }
 
 func (c *Client) processPushBranchRequests(ctx context.Context, nowFn func() time.Time) {
+	SweepSettledRequestFiles(c.logger, pushBranchRequestDir(), SettledRequestTTL, nowFn())
 	entries, err := os.ReadDir(pushBranchRequestDir())
 	if err != nil {
 		return
 	}
+	var paths []string
 	for _, e := range entries {
 		name := e.Name()
 		if e.IsDir() || !strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".result.json") {
 			continue
 		}
-		path := filepath.Join(pushBranchRequestDir(), name)
+		paths = append(paths, filepath.Join(pushBranchRequestDir(), name))
+	}
+	admitted, parked := c.admitPushBranchRequests(paths, nowFn())
+	for _, p := range parked {
+		c.logger.Debug("push-branch-request watcher: parked under CI pressure", slog.String("path", p))
+	}
+	for _, path := range admitted {
 		c.handleOnePushBranchRequest(ctx, path, nowFn)
 	}
+}
+
+// PushClosenessFunc reports how close the PR of repo's branch is to merging.
+type PushClosenessFunc func(repo, branch string) cipressure.Closeness
+
+// SetPushCloseness installs the closeness lookup that orders push-branch
+// requests while a repo's CI is saturated (#22651); nil clears it.
+func (c *Client) SetPushCloseness(fn PushClosenessFunc) {
+	if c == nil {
+		return
+	}
+	if fn == nil {
+		c.pushCloseness.Store(nil)
+		return
+	}
+	c.pushCloseness.Store(&fn)
+}
+
+// pushPressureGate is the CI pressure gate the push watcher reads; a
+// package seam for tests.
+var pushPressureGate = cipressure.Default
+
+// admitPushBranchRequests splits this tick's request files under CI pressure
+// (#22651). Requests for repos that are not saturated in enforce mode, and
+// files that cannot be read or parsed (handleOnePushBranchRequest owns their
+// quarantine), keep directory order and go first. Requests for saturated
+// repos follow in closeness-to-merge order, age-boosted from when the
+// watcher first listed the file (never its mtime: the requesting agent
+// controls that and could backdate it past the throttle); those not
+// admitted are parked: the file stays where it
+// is and is reconsidered on every tick, so it goes out once the level drops
+// or the age boost admits it.
+func (c *Client) admitPushBranchRequests(paths []string, now time.Time) (admitted, parked []string) {
+	gate := pushPressureGate
+	var closeness PushClosenessFunc
+	if fn := c.pushCloseness.Load(); fn != nil {
+		closeness = *fn
+	}
+	seen := c.pushFirstSeenAt(paths, now)
+	var cands []cipressure.Candidate
+	for _, path := range paths {
+		data, _, err := readUntrustedFile(path, requestMaxBytes)
+		var req PushBranchRequest
+		if err != nil || json.Unmarshal(data, &req) != nil || !gate.Saturated(req.Repo) {
+			admitted = append(admitted, path)
+			continue
+		}
+		cand := cipressure.Candidate{Key: path, Since: seen[path]}
+		if closeness != nil {
+			cand.Closeness = closeness(req.Repo, strings.TrimPrefix(strings.TrimSpace(req.Branch), "refs/heads/"))
+		}
+		cands = append(cands, cand)
+	}
+	in, out := cipressure.Order(cands, now, gate.AgeBoost())
+	for _, cand := range in {
+		admitted = append(admitted, cand.Key)
+	}
+	for _, cand := range out {
+		parked = append(parked, cand.Key)
+	}
+	return admitted, parked
+}
+
+// pushFirstSeenAt returns when the watcher first listed each of paths,
+// recording now for paths new this tick. paths is the whole directory
+// listing, so entries for files that are gone are dropped.
+func (c *Client) pushFirstSeenAt(paths []string, now time.Time) map[string]time.Time {
+	c.pushFirstSeenMu.Lock()
+	defer c.pushFirstSeenMu.Unlock()
+	seen := make(map[string]time.Time, len(paths))
+	for _, p := range paths {
+		t, ok := c.pushFirstSeen[p]
+		if !ok {
+			t = now
+		}
+		seen[p] = t
+	}
+	c.pushFirstSeen = seen
+	out := make(map[string]time.Time, len(seen))
+	for p, t := range seen {
+		out[p] = t
+	}
+	return out
 }
 
 // ProcessPushBranchRequestsOnce runs a single scan+process pass. Test/CLI entry point.
@@ -374,6 +525,12 @@ func (c *Client) handleOnePushBranchRequest(ctx context.Context, path string, no
 		return
 	}
 
+	// A request parked behind an in-flight run (#22652) is re-checked on its
+	// own slower cadence, without spending API calls on every tick.
+	if pushBranchParkedRecently(path, nowFn()) {
+		return
+	}
+
 	attempts := priorPushBranchAttempts(path) + 1
 
 	// The default branch is refused whatever the allowlist says: agents
@@ -391,9 +548,33 @@ func (c *Client) handleOnePushBranchRequest(ctx context.Context, path string, no
 		return
 	}
 
+	// Never a person's PR branch (#20631): a squash merge of that PR would
+	// ship this push under the person's name. The relay pushes with a
+	// hive-minted token from the control plane, so the egress proxy's
+	// person's-PR rule never sees it; the same rule is applied here, before
+	// any git command runs. A failed lookup is retried, never read as "no PR".
+	// The same listing reports a merge-commit-exempt person's PR, whose
+	// added commits are checked for lane identities below.
+	reason, exempt, err := c.PersonPRHeadVerdict(ctx, owner, repoName, branch, "")
+	if err != nil {
+		c.recordPushBranchFailure(path, req, attempts, err.Error(), nowFn)
+		return
+	} else if reason != "" {
+		c.refusePushBranchRequest(ctx, path, req, owner, repoName, branch, reason, nowFn)
+		return
+	}
+
+	// Push coalescing (#22652): a push to a PR whose required run is still
+	// queued or running waits for that run, unless it answers a failure on
+	// the run or a review ask.
+	if c.parkPushBranchIfRunInFlight(ctx, path, req, owner, repoName, branch, attempts, nowFn) {
+		return
+	}
+
 	remote := pushBranchRemoteURL(owner, repoName)
-	header, _ := c.gitAuthHeader(ctx)
-	env := pushBranchGitEnv(req.Dir, remote, header)
+	// Commands that read the agent's checkout run without the auth header:
+	// only the push, from a hive-owned GIT_DIR, carries it (#19959).
+	env := pushBranchGitEnv(req.Dir, remote, "")
 
 	// Resolve the local head being pushed so the audit entry and result name
 	// the exact commit. A branch that does not exist locally can never push.
@@ -410,34 +591,295 @@ func (c *Client) handleOnePushBranchRequest(ctx context.Context, path string, no
 	// what later makes the automerge DCO stage re-author the PR
 	// (hivecommons/hive#16619); refusing it here keeps the fix at the source.
 	// Hooks are neutralised by pushBranchGitEnv, so the relay checks itself.
-	if log, err := pushBranchExec(ctx, req.Dir, env, "git", "log", "--no-merges", "--format="+unsignedHiveCommitFormat, sha, "--not", "--remotes"); err == nil {
-		if bad := unsignedHiveCommits(log, c.pushHiveIdentities()); len(bad) > 0 {
-			c.denyPushBranchRequest(path, req, fmt.Sprintf("commit %s is authored by hive identity %q without a Signed-off-by trailer; hive-authored commits must be signed off at creation (git commit -s)", bad[0].SHA, bad[0].Author), nowFn)
+	if log, err := pushBranchExec(ctx, req.Dir, env, "git", UnsignedHiveCommitLogArgs(sha)...); err == nil {
+		if reason := HiveCommitSignoffRefusal(log, HiveCommitIdentities{Logins: c.pushHiveIdentities()}); reason != "" {
+			c.refusePushBranchRequest(ctx, path, req, owner, repoName, branch, reason, nowFn)
+			return
+		}
+	}
+
+	// Queue-aware base sync: a lone clean merge of the queue-gated base is not
+	// worth a CI restart (enforce mode only; see pushBranchBaseMergeRefusal).
+	if reason := c.pushBranchBaseMergeRefusal(ctx, req.Dir, env, req.Repo, defBranch, sha); reason != "" {
+		c.refusePushBranchRequest(ctx, path, req, owner, repoName, branch, reason, nowFn)
+		return
+	}
+
+	// Refuse a checkout whose own config could redirect the push
+	// (hivecommons/hive#19959). The push below never reads that config; the
+	// refusal tells the agent its checkout is set up to redirect pushes.
+	listing, err := pushBranchExec(ctx, req.Dir, env, "git", pushBranchConfigListArgs...)
+	if err != nil {
+		c.recordPushBranchFailure(path, req, attempts,
+			fmt.Sprintf("reading the git config of %s: %s", req.Dir, firstOutputLines(listing, 3)), nowFn)
+		return
+	}
+	if reason := pushBranchConfigRefusal(listing); reason != "" {
+		c.refusePushBranchRequest(ctx, path, req, owner, repoName, branch, reason, nowFn)
+		return
+	}
+
+	repoInfo, err := pushBranchExec(ctx, req.Dir, env, "git", pushBranchRepoInfoArgs...)
+	if err != nil {
+		c.recordPushBranchFailure(path, req, attempts,
+			fmt.Sprintf("locating the git dir of %s: %s", req.Dir, firstOutputLines(repoInfo, 3)), nowFn)
+		return
+	}
+	gitDir, isolation, cleanup, err := pushBranchIsolatedGitDir(repoInfo, branch, sha, fileUID)
+	if err != nil {
+		c.refusePushBranchRequest(ctx, path, req, owner, repoName, branch, err.Error(), nowFn)
+		return
+	}
+	defer cleanup()
+	header, _ := c.gitAuthHeader(ctx)
+	pushEnv := append(pushBranchGitEnv(gitDir, remote, header), isolation...)
+
+	var exemptOld string
+	if exempt {
+		name, email, ok := gitidentity.AgentIdentity(req.Agent)
+		if !ok {
+			c.refusePushBranchRequest(ctx, path, req, owner, repoName, branch, "exempt person's PR: the lane's commit identity could not be resolved", nowFn)
+			return
+		}
+		lane := gitidentity.SignoffLane{Name: name, Emails: []string{email}}
+		if c.appBotLogin != "" {
+			id := c.AppBotUserID(ctx)
+			if id == 0 {
+				c.recordPushBranchFailure(path, req, attempts, "exempt person's PR: the App bot identity could not be resolved", nowFn)
+				return
+			}
+			if _, appEmail, ok := gitidentity.AppLinkedAgentIdentity(req.Agent, id, c.appBotLogin); ok {
+				lane.Emails = append(lane.Emails, appEmail)
+			}
+		}
+		exemptOld, err = ExemptPushIdentityCheck(ctx, gitDir, pushEnv, remote, branch, sha, lane,
+			func(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+				return pushBranchExec(ctx, dir, env, "git", args...)
+			})
+		if err != nil {
+			if errors.Is(err, ErrExemptPushIdentity) {
+				c.refusePushBranchRequest(ctx, path, req, owner, repoName, branch, "exempt person's PR: "+err.Error(), nowFn)
+				return
+			}
+			c.recordPushBranchFailure(path, req, attempts, "exempt person's PR: "+err.Error(), nowFn)
+			return
+		}
+		// A fast-forward is required with or without --force-with-lease: a
+		// forced rewrite of a person's PR head can drop the person's own
+		// commits even when every commit it adds is the lane's (#20933).
+		if _, err := pushBranchExec(ctx, gitDir, ExemptPushHistoryEnv(pushEnv), "git", "merge-base", "--is-ancestor", exemptOld, sha); err != nil {
+			if req.ForceWithLease {
+				c.refusePushBranchRequest(ctx, path, req, owner, repoName, branch, ExemptForcePushRefusal, nowFn)
+				return
+			}
+			// Retried, not denied: the remote head may move on (or the
+			// history become readable) before the next attempt, and only
+			// a non-lane identity or a force is a final verdict (#20751).
+			c.recordPushBranchFailure(path, req, attempts, "exempt person's PR: push is not a fast-forward or its history could not be read", nowFn)
 			return
 		}
 	}
 
 	args := []string{"push"}
-	if req.ForceWithLease {
+	if exempt {
+		args = append(args, "--force-with-lease=refs/heads/"+branch+":"+exemptOld)
+	} else if req.ForceWithLease {
 		args = append(args, "--force-with-lease")
 	}
 	args = append(args, remote, "refs/heads/"+branch+":refs/heads/"+branch)
-	if out, err := pushBranchExec(ctx, req.Dir, env, "git", args...); err != nil {
+	if out, err := pushBranchExec(ctx, gitDir, pushEnv, "git", args...); err != nil {
+		// A --force-with-lease refusal is not necessarily final: git says
+		// "(stale info)" when the checkout's view of the remote branch is
+		// out of date, not when the remote holds someone else's work. Refresh
+		// the remote and decide (#21225).
+		if req.ForceWithLease && !exempt && pushBranchLeaseStale(out) {
+			c.recoverPushBranchLease(ctx, path, req, branch, sha, remote, repoInfo, header, fileUID, gitDir, pushEnv, attempts, nowFn)
+			return
+		}
 		c.recordPushBranchFailure(path, req, attempts,
 			fmt.Sprintf("git push failed: %s", firstOutputLines(out, 3)), nowFn)
 		return
 	}
 
-	c.recordWriteAudit(AuditActionAgentBranchPushed, InvocationMeta{Agent: req.Agent},
-		WriteTarget{Repo: req.Repo},
-		"branch", branch,
-		"sha", sha,
-		"force_with_lease", strconv.FormatBool(req.ForceWithLease))
+	c.finishPushBranchSuccess(ctx, path, req, branch, sha, attempts, nowFn)
+}
+
+// finishPushBranchSuccess audits, records and reports a branch the relay
+// published, whether on the first attempt or after a refreshed lease.
+func (c *Client) finishPushBranchSuccess(ctx context.Context, path string, req PushBranchRequest, branch, sha string, attempts int, nowFn func() time.Time) {
+	c.deliverAuditRecord(AgentBranchPushedAuditRecord(req.Agent, req.Repo, branch, sha, req.ForceWithLease))
+	recordPushBranchPushed(req.Repo, branch, nowFn())
 	c.writePushBranchResult(path, PushBranchResponse{OK: true, Branch: branch, SHA: sha, Attempts: attempts, At: nowFn().UTC().Format(time.RFC3339)})
 	_ = os.Remove(path)
+	c.notifyAgentAction(AgentAction{Agent: req.Agent, Kind: AgentActionPush, Repo: req.Repo, Branch: branch, SHA: sha, At: nowFn()})
 	c.logger.Info("push-branch-request watcher: branch pushed",
 		slog.String("repo", req.Repo), slog.String("branch", branch),
 		slog.String("sha", sha), slog.String("agent", req.Agent))
+}
+
+// pushBranchLeaseStale reports whether a failed push was refused by git
+// because the --force-with-lease check could not confirm the remote: "(stale
+// info)" when the checkout has no up-to-date remote-tracking ref to check the
+// lease against, and "(fetch first)" when the lease's expected value no longer
+// matches the remote. Both say the remote branch moved after the agent last
+// fetched, which a fetch can turn into a fresh, correct lease.
+func pushBranchLeaseStale(output string) bool {
+	return strings.Contains(output, "(stale info)") || strings.Contains(output, "(fetch first)")
+}
+
+// pushBranchLeaseRejectedPrefix starts every failure message the lease
+// recovery records. It is also the fleet-report class's log keyword
+// (fleetreport.ClassPushBranchLeaseRejected), so an exhausted or refused
+// lease is reported as that class rather than unclassified_error_repeated.
+const pushBranchLeaseRejectedPrefix = "lease rejected: "
+
+// pushBranchLeaseLogFormat lists the commit id and author of the commits the
+// remote holds and the local branch does not; the lease recovery reads it to
+// decide whether the remote moved to this lane's own commit.
+const pushBranchLeaseLogFormat = "%H%x1f%an%x1f%ae%x1e"
+
+// pushBranchLeaseRef is the scratch ref the recovery fetches the remote branch
+// into, inside the hive-owned scratch git dir. It never touches the agent's
+// refs.
+func pushBranchLeaseRef(branch string) string {
+	return "refs/hive-push-lease/" + branch
+}
+
+// recoverPushBranchLease turns a stale --force-with-lease refusal into either
+// a refreshed, still-leased push or a named refusal (#21225).
+//
+// The lease exists so a force push never overwrites work the lane did not
+// author. "(stale info)" only says the local view of the remote is old, so the
+// watcher fetches the remote branch into a hive-owned scratch repo and asks:
+//
+//   - is the fetched head an ancestor of (or equal to) the local commit? Then
+//     the push is a fast-forward and cannot lose anything: retry with a lease
+//     naming the fetched head.
+//   - otherwise, are every commit the remote has and the local branch lacks
+//     authored by this same lane? Then the remote holds the lane's own newer
+//     work, which a rework push may replace: retry with the refreshed lease.
+//   - anything else (a foreign author, or commit history that cannot be read)
+//     is a real conflict: refuse and name it. Never retry blind, and never
+//     fall back to a plain force push.
+func (c *Client) recoverPushBranchLease(ctx context.Context, path string, req PushBranchRequest, branch, sha, remote, repoInfo, header string, fileUID int, gitDir string, pushEnv []string, attempts int, nowFn func() time.Time) {
+	leaseDir, leaseIsolation, cleanup, err := pushBranchLeaseGitDir(repoInfo, fileUID)
+	if err != nil {
+		c.recordPushBranchFailure(path, req, attempts,
+			pushBranchLeaseRejectedPrefix+"could not prepare a lease refresh: "+err.Error(), nowFn)
+		return
+	}
+	defer cleanup()
+	leaseEnv := append(pushBranchGitEnv(leaseDir, remote, header), leaseIsolation...)
+	leaseRef := pushBranchLeaseRef(branch)
+
+	if out, err := pushBranchExec(ctx, leaseDir, leaseEnv, "git", "fetch", "--no-tags", remote, "+refs/heads/"+branch+":"+leaseRef); err != nil {
+		c.recordPushBranchFailure(path, req, attempts,
+			pushBranchLeaseRejectedPrefix+"could not refresh the remote branch: "+firstOutputLines(out, 3), nowFn)
+		return
+	}
+	out, err := pushBranchExec(ctx, leaseDir, leaseEnv, "git", "rev-parse", "--verify", leaseRef)
+	remoteSHA := strings.TrimSpace(out)
+	if err != nil || !pushBranchSHAPattern.MatchString(remoteSHA) {
+		c.recordPushBranchFailure(path, req, attempts,
+			pushBranchLeaseRejectedPrefix+fmt.Sprintf("could not read the refreshed remote head of %s: %s", branch, firstOutputLines(out, 3)), nowFn)
+		return
+	}
+
+	// A remote head that is an ancestor of (or equal to) the local commit is
+	// a fast-forward: no commit the lane did not author can be lost.
+	if _, err := pushBranchExec(ctx, leaseDir, leaseEnv, "git", "merge-base", "--is-ancestor", remoteSHA, sha); err == nil {
+		c.pushBranchWithRefreshedLease(ctx, path, req, branch, sha, remote, remoteSHA, gitDir, pushEnv, attempts, nowFn)
+		return
+	}
+
+	// The remote holds commits the local branch does not. Read their authors:
+	// only the lane's own commits may be replaced by the rework push.
+	logOut, err := pushBranchExec(ctx, leaseDir, leaseEnv, "git", "log", "--no-merges",
+		"--format="+pushBranchLeaseLogFormat, sha+".."+remoteSHA)
+	if err != nil {
+		// Whose commits they are is unreadable, so overwriting could drop
+		// someone else's work. Refuse; do not retry blind.
+		c.denyPushBranchLease(path, req, branch, remoteSHA, "", nowFn,
+			"the commits the remote holds could not be read: "+firstOutputLines(logOut, 3))
+		return
+	}
+	// Only THIS lane's commits may be replaced. A commit by another lane, or
+	// by the App bot, is still work this agent did not author and must not
+	// overwrite; the branch push is the requesting agent's own publication.
+	if foreign := pushBranchForeignAuthor(logOut, []string{req.Agent}); foreign != "" {
+		c.denyPushBranchLease(path, req, branch, remoteSHA, foreign, nowFn, "")
+		return
+	}
+	c.pushBranchWithRefreshedLease(ctx, path, req, branch, sha, remote, remoteSHA, gitDir, pushEnv, attempts, nowFn)
+}
+
+// pushBranchWithRefreshedLease retries the push with the lease naming the
+// fetched remote head. It stays a --force-with-lease: a plain --force would
+// let the push land even if the remote moves again between the fetch and the
+// push.
+func (c *Client) pushBranchWithRefreshedLease(ctx context.Context, path string, req PushBranchRequest, branch, sha, remote, remoteSHA, gitDir string, pushEnv []string, attempts int, nowFn func() time.Time) {
+	args := []string{
+		"push",
+		"--force-with-lease=refs/heads/" + branch + ":" + remoteSHA,
+		remote,
+		"refs/heads/" + branch + ":refs/heads/" + branch,
+	}
+	if out, err := pushBranchExec(ctx, gitDir, pushEnv, "git", args...); err != nil {
+		c.recordPushBranchFailure(path, req, attempts,
+			pushBranchLeaseRejectedPrefix+"the refreshed lease push failed: "+firstOutputLines(out, 3), nowFn)
+		return
+	}
+	c.logger.Info("push-branch-request watcher: stale lease refreshed, push retried",
+		slog.String("repo", req.Repo), slog.String("branch", branch),
+		slog.String("remote_head", remoteSHA), slog.String("agent", req.Agent))
+	c.finishPushBranchSuccess(ctx, path, req, branch, sha, attempts, nowFn)
+}
+
+// pushBranchForeignAuthor returns the author of the first commit in log that
+// no identity in ids names, or "" when every commit is a hive/lane commit.
+func pushBranchForeignAuthor(log string, ids []string) string {
+	for _, rec := range strings.Split(log, "\x1e") {
+		rec = strings.TrimSpace(rec)
+		if rec == "" {
+			continue
+		}
+		f := strings.SplitN(rec, "\x1f", 3)
+		if len(f) < 3 {
+			return "(unreadable commit author)"
+		}
+		name, email := strings.TrimSpace(f[1]), strings.TrimSpace(f[2])
+		if hiveIdentityForCommitter(name, email, ids) == "" {
+			return strings.TrimSpace(name + " <" + email + ">")
+		}
+	}
+	return ""
+}
+
+// denyPushBranchLease refuses a stale-lease push the lane must not resolve
+// itself: the remote holds someone else's commit (author), or its commits
+// could not be read (why). The result names the conflict so the agent can
+// fetch and rebase, and the WARN message carries the lease_rejected keyword
+// the fleet report groups it under.
+func (c *Client) denyPushBranchLease(path string, req PushBranchRequest, branch, remoteSHA, author string, nowFn func() time.Time, why string) {
+	head := remoteSHA
+	if len(head) > 12 {
+		head = head[:12]
+	}
+	var reason string
+	switch {
+	case why != "":
+		reason = fmt.Sprintf("lease rejected: remote branch %s moved to %s and %s; refusing rather than overwrite commits whose authors could not be verified; fetch and rebase before pushing again", branch, head, why)
+	case author != "":
+		reason = fmt.Sprintf("lease rejected: remote branch %s moved to %s, authored by %s, which lane %q did not author; refusing rather than overwrite it; fetch and rebase before pushing again", branch, head, author, req.Agent)
+	default:
+		reason = fmt.Sprintf("lease rejected: remote branch %s moved to %s and this lane must not overwrite it; fetch and rebase before pushing again", branch, head)
+	}
+	c.writePushBranchResult(path, PushBranchResponse{OK: false, Branch: req.Branch, Error: reason, At: nowFn().UTC().Format(time.RFC3339)})
+	_ = os.Rename(path, path+".denied")
+	c.logger.Warn("push-branch-request watcher: lease rejected: remote branch moved to a commit this lane did not author",
+		slog.String("repo", req.Repo), slog.String("branch", branch),
+		slog.String("remote_head", remoteSHA), slog.String("agent", req.Agent),
+		slog.String("error", reason))
 }
 
 // recordPushBranchFailure writes the failed attempt's result and applies the
@@ -447,7 +889,13 @@ func (c *Client) recordPushBranchFailure(path string, req PushBranchRequest, att
 	c.writePushBranchResult(path, PushBranchResponse{OK: false, Branch: req.Branch, Attempts: attempts, Error: errMsg, At: nowFn().UTC().Format(time.RFC3339)})
 	if attempts >= pushBranchMaxAttempts {
 		_ = os.Rename(path, path+".exhausted")
-		c.logger.Warn("push-branch-request watcher: push failed, giving up after max attempts",
+		// A lease rejection that outlived its retries is reported under its
+		// own class, not as an unclassified runtime error (#21225).
+		msg := "push-branch-request watcher: push failed, giving up after max attempts"
+		if strings.HasPrefix(errMsg, pushBranchLeaseRejectedPrefix) {
+			msg = "push-branch-request watcher: lease rejected: push failed, giving up after max attempts"
+		}
+		c.logger.Warn(msg,
 			slog.String("repo", req.Repo), slog.String("branch", req.Branch),
 			slog.Int("attempts", attempts), slog.String("error", errMsg))
 		return
@@ -516,6 +964,41 @@ type unsignedHiveCommit struct {
 	Author string
 }
 
+// HiveCommitIdentities names the hive's own commit identities: the commits a
+// push relay refuses to publish without a Signed-off-by trailer. The GitHub
+// push watcher fills Logins with GitHub logins; the forge push relay fills it
+// with the configured forge user and EmailDomains with the lanes' commit
+// email domain (hivecommons/hive#19960).
+type HiveCommitIdentities struct {
+	// Logins match a commit by author name, or by the local part of its
+	// author email: a GitHub noreply or App-slug address, or a forge's
+	// "<login>@noreply.<host>" address.
+	Logins []string
+	// EmailDomains match a commit whose author email is at one of these
+	// domains, case-insensitively.
+	EmailDomains []string
+}
+
+// UnsignedHiveCommitLogArgs is the git argv (without "git" itself) that
+// lists the non-merge commits a push of sha would publish, those no
+// remote-tracking ref of the checkout already has, in the format
+// HiveCommitSignoffRefusal reads.
+func UnsignedHiveCommitLogArgs(sha string) []string {
+	return []string{"log", "--no-merges", "--format=" + unsignedHiveCommitFormat, sha, "--not", "--remotes"}
+}
+
+// HiveCommitSignoffRefusal reads the output of UnsignedHiveCommitLogArgs and
+// returns why the push is refused when a commit authored by one of ids has no
+// Signed-off-by trailer, or "" when every hive commit is signed off. Commits
+// by anyone else are not checked; the DCO check on the PR handles those.
+func HiveCommitSignoffRefusal(log string, ids HiveCommitIdentities) string {
+	bad := unsignedHiveCommits(log, ids)
+	if len(bad) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("commit %s is authored by hive identity %q without a Signed-off-by trailer; hive-authored commits must be signed off at creation (git commit -s)", bad[0].SHA, bad[0].Author)
+}
+
 // pushHiveIdentities lists the logins whose commits must be signed off: the
 // App bot and the configured hive identity (ai_author + App login).
 func (c *Client) pushHiveIdentities() []string {
@@ -529,11 +1012,10 @@ func (c *Client) pushHiveIdentities() []string {
 }
 
 // unsignedHiveCommits parses `git log --format=unsignedHiveCommitFormat`
-// output and returns the commits authored by one of logins (by name, or by a
-// GitHub noreply / App-slug address) whose message has no Signed-off-by
-// trailer. Commits by anyone else are not the relay's concern; the DCO check
-// on the PR handles those.
-func unsignedHiveCommits(log string, logins []string) []unsignedHiveCommit {
+// output and returns the commits authored by one of ids whose message has no
+// Signed-off-by trailer. Commits by anyone else are not the relay's concern;
+// the DCO check on the PR handles those.
+func unsignedHiveCommits(log string, ids HiveCommitIdentities) []unsignedHiveCommit {
 	var bad []unsignedHiveCommit
 	for _, rec := range strings.Split(log, "\x1e") {
 		rec = strings.TrimSpace(rec)
@@ -545,7 +1027,10 @@ func unsignedHiveCommits(log string, logins []string) []unsignedHiveCommit {
 			continue
 		}
 		sha, name, email, msg := strings.TrimSpace(f[0]), strings.TrimSpace(f[1]), strings.TrimSpace(f[2]), f[3]
-		login := hiveIdentityForCommitter(name, email, logins)
+		login := hiveIdentityForCommitter(name, email, ids.Logins)
+		if login == "" {
+			login = hiveEmailDomainIdentity(email, ids.EmailDomains)
+		}
 		if login == "" || signedTrailerLineRE.MatchString(msg) {
 			continue
 		}
@@ -577,6 +1062,23 @@ func hiveIdentityForCommitter(name, email string, logins []string) string {
 		if strings.EqualFold(name, login) || strings.EqualFold(name, slug) ||
 			strings.EqualFold(local, login) || strings.EqualFold(local, slug) {
 			return login
+		}
+	}
+	return ""
+}
+
+// hiveEmailDomainIdentity returns email when it is an address at one of
+// domains, or "" otherwise.
+func hiveEmailDomainIdentity(email string, domains []string) string {
+	i := strings.LastIndexByte(email, '@')
+	if i < 0 {
+		return ""
+	}
+	host := email[i+1:]
+	for _, d := range domains {
+		d = strings.TrimSpace(d)
+		if d != "" && strings.EqualFold(host, d) {
+			return email
 		}
 	}
 	return ""

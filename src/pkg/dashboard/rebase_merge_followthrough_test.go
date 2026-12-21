@@ -32,7 +32,7 @@ func useRebaseMergeStore(t *testing.T) *rebasemerge.Store {
 	return store
 }
 
-// "Merge now as maintainer" on a PR GitHub reports dirty is not a
+// "Merge PR…" on a PR GitHub reports dirty is not a
 // 405: the approval is recorded first (/lgtm + /approve), the
 // follow-through is armed, the rebase note is left, nothing is merged, and
 // the answer is 202 rebase-queued (hivecommons/hive#14822).
@@ -178,14 +178,18 @@ func TestRebaseMergeRowCaptionFollowedAndOptions(t *testing.T) {
 			t.Fatalf("merge-now offered at 085 without needs-rebase: %+v", plain.Options)
 		}
 	}
-	// 090 relabel: merge-now is the secondary answer behind "Approve and
-	// let hive merge", renamed for the rebase.
+	// 090: a conflicting branch cannot enter the queue, so the rebase
+	// follow-through leads and the queue offer is greyed with its reason
+	// (hivecommons/hive#24311, #24344).
 	hm := decisionForHumanMerge(StageTrackerItem{Repo: "o/r", Number: 7, Kind: "pr", Stage: 90, BaseRef: "v5", Labels: []string{"needs-rebase"}}, false)
-	if hm.Options[0].Action != decisionActionQueueMerge || hm.Options[1].Action != decisionActionMergeNow || hm.Options[1].Label != rebaseMergeFollowThroughLabel || hm.Options[1].Consequence != rebaseMergeFollowThroughConsequence(7, "v5") {
+	if hm.Options[0].Action != decisionActionMergeNow || hm.Options[0].Label != rebaseMergeFollowThroughLabel || hm.Options[0].Consequence != rebaseMergeFollowThroughConsequence(7, "v5") {
 		t.Fatalf("090 options = %+v", hm.Options[:2])
 	}
+	if q := hm.Options[1]; q.Action != decisionActionQueueMerge || q.Enabled || q.ReasonIfDisabled != decisionWhyConflictingQueue {
+		t.Fatalf("090 queue offer = %+v, want greyed on a conflicting branch", q)
+	}
 	hmPlain := decisionForHumanMerge(StageTrackerItem{Repo: "o/r", Number: 7, Kind: "pr", Stage: 90, BaseRef: "v5"}, false)
-	if hmPlain.Options[1].Label != "Merge now as maintainer" {
+	if hmPlain.Options[1].Label != "Merge PR…" {
 		t.Fatalf("090 plain option = %+v", hmPlain.Options[1])
 	}
 	// Settled: the caption is the lane's again; a stale record is dropped.
@@ -331,6 +335,43 @@ func TestRepoItemDecisionApproveOnDirtyPRQueuesRebase(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &resp)
 	if w.Code != http.StatusOK || resp.Rebase != nil || resp.Result == nil || len(resp.Result.Options) != 0 || !strings.Contains(resp.Result.Next, "next merge pass") {
 		t.Fatalf("clean approve: code=%d resp=%+v", w.Code, resp.Result)
+	}
+}
+
+// Approve on a conflicting dependency bot's PR (a renovate/ head ref under a
+// dependency-bot App): no rebase episode opens, because the router never
+// hands such a request to a fixer (the bot rebases its own branch, and a
+// hive push would stop it for good), and the toast does not promise a
+// rebase. Rebase-then-merge stays on offer.
+func TestRepoItemDecisionApproveOnDirtyDependencyBotPRQueuesNoRebase(t *testing.T) {
+	attempts := useRebaseAttemptsStore(t)
+	mock := &repoItemDecisionMock{prAuthor: "mergeraptor[bot]", prHeadRef: "renovate/human-merge-paths-actions", prMergeState: "dirty", prLabels: []string{"stage/085-needs-decision", "needs-rebase"}}
+	srv := newRepoItemDecisionServer(t, mock)
+
+	w := postRepoItemDecisionAs(t, srv, 8, "writer", "merger", `{"decision":"approve","type":"pr"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("approve on dirty bot PR: code=%d body=%s", w.Code, w.Body.String())
+	}
+	var resp repoItemDecisionResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if resp.Rebase != nil {
+		t.Fatalf("no rebase may be queued for a dependency bot's branch: %+v", resp.Rebase)
+	}
+	if _, ok := attempts.Get("testorg/testrepo", 8); ok {
+		t.Fatal("approve must not open a rebase episode on a dependency bot's branch")
+	}
+	if mock.updates != 0 {
+		t.Fatalf("a dependency bot's branch gets no update-branch: %d", mock.updates)
+	}
+	res := resp.Result
+	if res == nil || res.Outcome != "Approved: #8 conflicts with main. A dependency bot owns this branch and rebases it itself, so hive does not rebase it." {
+		t.Fatalf("result = %+v", res)
+	}
+	if strings.Contains(res.Outcome, "hive will rebase") || !strings.Contains(res.Next, "hive asks it to rebase") {
+		t.Fatalf("outcome = %q next = %q", res.Outcome, res.Next)
+	}
+	if len(res.Options) != 1 || res.Options[0].Action != decisionActionMergeNow || res.Options[0].Consequence != rebaseMergeFollowThroughConsequence(8, "main") {
+		t.Fatalf("options = %+v", res.Options)
 	}
 }
 

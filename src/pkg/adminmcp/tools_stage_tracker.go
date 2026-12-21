@@ -16,7 +16,7 @@ import (
 // repository.item_* write ops are the monitor's row actions, each the same
 // request the dashboard's button sends (tracker-actions.js
 // stageTrackerActionRequest). The merge actions ("Approve and let hive merge",
-// "Merge now as maintainer") are not offered: they are the queue-automerge
+// "Merge PR…") are not offered: they are the queue-automerge
 // exclusion in another form.
 const (
 	ToolStageTrackerRead         = "stage_tracker_read"
@@ -43,6 +43,9 @@ const (
 // stageTrackerSummaryKeys are the fields a summary row keeps: what the
 // monitor's row shows (stage, wait, decision, links, blocker) without the
 // activity strips, history and Sentinel detail. view=full keeps every field.
+// sentinel_notice rides with sentinel_alert: without it a trusted author's
+// informational notice (no label, not a merge gate) reads as a blocking alert
+// whose label is missing.
 var stageTrackerSummaryKeys = []string{
 	"repo", "number", "kind", "title", "url", "author", "author_kind",
 	"stage", "stage_slug", "stage_label", "stage_since", "reason", "caption",
@@ -50,7 +53,7 @@ var stageTrackerSummaryKeys = []string{
 	"needs_human", "on_hold", "hold", "waiting_on_you", "wait_kind", "human_attention",
 	"blocked_on", "blocked_on_pr", "blocker", "decision_needed",
 	"linked_prs", "linked_issues", "nested_under", "superseded_by",
-	"sentinel_alert", "sentinel_reason", "merge_gate", "soak_remaining_seconds",
+	"sentinel_alert", "sentinel_notice", "sentinel_reason", "merge_gate", "soak_remaining_seconds",
 	"regressed_from", "regressed_to", "regressed_reason",
 	"last_operator_action", "decided", "updated_at",
 }
@@ -76,9 +79,9 @@ func stageTrackerReadSchema() map[string]any {
 		"stage":          map[string]any{"type": "integer", "minimum": 0, "description": "Only items at this stage number (stages[] lists them)."},
 		"needs_human":    map[string]any{"type": "boolean"},
 		"on_hold":        map[string]any{"type": "boolean"},
-		"waiting_on_you": map[string]any{"type": "boolean", "description": "Items parked on the operator or maintainers (a decision, a human merge, an approval), as the monitor's \"waiting on you\" view; wait_kind says which."},
+		"waiting_on_you": map[string]any{"type": "boolean", "description": "Items parked on the operator or maintainers (a decision, a human merge, an approval), as in the monitor's Your turn view; wait_kind says which."},
 		"view":           map[string]any{"type": "string", "enum": []string{stageTrackerViewSummary, stageTrackerViewFull}, "description": "summary (default) keeps the row's fields; full keeps every field, history and activity included."},
-		"recent":         map[string]any{"type": "boolean", "description": "Also return recently_merged and recently_closed, capped by limit."},
+		"recent":         map[string]any{"type": "boolean", "description": "Also return recently_merged and recently_closed: the PRs merged or closed in the last 30 minutes, capped by limit. For merges over a longer window use merged_prs_read."},
 	}
 }
 
@@ -435,7 +438,7 @@ func previewItemKind(args map[string]any, item map[string]any, provider Provider
 
 func (repositoryRescanOp) Name() string { return WriteOpRepositoryRescan }
 func (repositoryRescanOp) Description() string {
-	return "Re-evaluate now: ask the hive to rescan its repositories through POST /api/repos/rescan (the Activity monitor's \"Re-evaluate now\")."
+	return "Refresh from GitHub: ask the hive to rescan its repositories through POST /api/repos/rescan (the Activity monitor's \"Refresh from GitHub\")."
 }
 func (repositoryRescanOp) InputSchema() map[string]any { return emptySchema() }
 func (repositoryRescanOp) Preview(_ context.Context, _ map[string]any) (WritePreview, error) {

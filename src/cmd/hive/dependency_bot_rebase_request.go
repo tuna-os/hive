@@ -13,6 +13,8 @@ import (
 
 	"github.com/hivecommons/hive/pkg/escalation"
 	"github.com/hivecommons/hive/pkg/github"
+	"github.com/hivecommons/hive/pkg/github/automerge"
+	"github.com/hivecommons/hive/pkg/stagelabels"
 	"github.com/hivecommons/hive/pkg/writeback"
 )
 
@@ -43,6 +45,17 @@ import (
 // the sweep used to post could not work. Where the sweep would have asked,
 // it hands the PR to a person at once, and the comment says that someone
 // with push access has to comment the command.
+//
+// The stale-red pass (stale_red_bot_rebase.go) asks through the same request
+// for a bot branch that is red and behind when the base already passes its
+// failing checks, and records it here with a Trigger. Such a record holds the
+// other hand-offs for one window; if the head has not moved by then and is
+// still red, a person gets the PR with reason depBotHandoffStaleRed.
+//
+// A head GitHub's merge queue rejected for being behind its base is asked
+// about at once (queueRejectedStep), through the same request and record as
+// a stranded branch: the native-queue lanes never queue that head again and
+// leave the rebase to the bot.
 
 // depBotHandoffStranded is the hand-off reason for a PR whose bot will not
 // rebase it.
@@ -50,6 +63,13 @@ const depBotHandoffStranded = "bot-will-not-rebase"
 
 // depBotStrandedReasonText is the plain-words reason shown with the hand-off.
 const depBotStrandedReasonText = "dependency bot will not rebase this branch"
+
+// depBotHandoffQueueRejected is the hand-off reason for a PR whose head
+// GitHub's merge queue rejected as behind its base, when the bot cannot be
+// asked to rebase it or has not after being asked. It is resolved by a new
+// head only: a queue base may report the PR "blocked" while it is behind, so
+// GitHub's merge state is no evidence the branch caught up.
+const depBotHandoffQueueRejected = "merge-queue-rejected-behind"
 
 // Rebase request mechanisms, recorded in depBotRebaseState.Via.
 const (
@@ -73,11 +93,19 @@ const depBotDependabotNoAppText = "Hive cannot ask Dependabot to rebase it, beca
 // StuckSince is when the head was first seen behind or conflicting (zero
 // while it is not); RequestedAt is when the bot was asked to rebase this
 // head (zero until then). A new head replaces the record.
+//
+// Trigger is set when the stale-red pass made the request
+// (staleRedBotTrigger*), with BaseSHA the base tip it asked against and
+// Checks the failing checks it asked about; it is empty for a request this
+// sweep made for a stranded branch.
 type depBotRebaseState struct {
 	HeadSHA     string    `json:"head_sha"`
 	StuckSince  time.Time `json:"stuck_since,omitzero"`
 	RequestedAt time.Time `json:"requested_at,omitzero"`
 	Via         string    `json:"via,omitempty"`
+	Trigger     string    `json:"trigger,omitempty"`
+	BaseSHA     string    `json:"base_sha,omitempty"`
+	Checks      []string  `json:"checks,omitempty"`
 }
 
 // depBotBranchFacts is what the PR's commit list says about one head, read
@@ -106,6 +134,15 @@ const (
 	// depBotStrandedHandoff: hand the PR to a person now with
 	// depBotHandoffStranded.
 	depBotStrandedHandoff
+	// depBotStrandedStaleRedHandoff: the stale-red pass asked the bot to
+	// rebase this head one window ago, the head has not moved and it is
+	// still red; hand the PR to a person with depBotHandoffStaleRed.
+	depBotStrandedStaleRedHandoff
+	// depBotStrandedQueueRejectedHandoff: GitHub's merge queue rejected
+	// this head as behind its base and the bot cannot be asked to rebase it,
+	// or was asked one window ago and has not; hand the PR to a person with
+	// depBotHandoffQueueRejected.
+	depBotStrandedQueueRejectedHandoff
 )
 
 // depBotCommitLister reads a PR's commits. *github.Client satisfies it.
@@ -193,12 +230,41 @@ func depBotRenovateBranch(pr github.PullRequest) bool {
 }
 
 // depBotRebaseCheck carries what the stranded check needs for one pass.
+// queueRejectedBehind is the native-queue lanes' mark
+// (depBotQueueRejectedBehindFor); nil turns the merge-queue trigger off.
 type depBotRebaseCheck struct {
-	store  *depBotConflictStore
-	reader depBotPRReader
-	window time.Duration
-	now    time.Time
-	logger *slog.Logger
+	store               *depBotConflictStore
+	reader              depBotPRReader
+	window              time.Duration
+	now                 time.Time
+	logger              *slog.Logger
+	queueRejectedBehind func(repo string, number int, head string) bool
+	// ciPressureParked, when set, parks every rebase request on a repo
+	// whose CI queue is busy or worse (#22650): askRenovate answers retry.
+	ciPressureParked func(repo string) bool
+}
+
+// depBotQueueRejectionReader is a reader that answers the merge-queue
+// question itself instead of through the auto-merge engine (a fake in
+// tests).
+type depBotQueueRejectionReader interface {
+	NativeQueueRejectedBehind(repo string, number int, head string) bool
+}
+
+// depBotQueueRejectedBehindFor returns the question the merge-queue trigger
+// asks: did GitHub's merge queue reject this exact head because it was
+// behind its base? It reads the mark the native-queue lanes keep
+// (automerge.Engine.NativeQueueRejectedBehind) through an engine over the
+// sweep's own client, which shares the lanes' memory; it makes no API call.
+// A reader that is neither returns nil: nothing is asked.
+func depBotQueueRejectedBehindFor(reader depBotPRReader) func(repo string, number int, head string) bool {
+	if r, ok := reader.(depBotQueueRejectionReader); ok {
+		return r.NativeQueueRejectedBehind
+	}
+	if client, ok := reader.(*github.Client); ok && client != nil {
+		return automerge.New(client, automerge.Options{}).NativeQueueRejectedBehind
+	}
+	return nil
 }
 
 // requestPossible reports, without writing or recording a refusal, whether
@@ -274,6 +340,12 @@ func (c depBotRebaseCheck) rebasesNever(ctx context.Context, repo, key string, p
 // step is the stranded check for one hand-off candidate whose head has no
 // terminal check hold.
 func (c depBotRebaseCheck) step(ctx context.Context, repo, key string, pr github.PullRequest) depBotStrandedStep {
+	if next, ok := c.staleRedStep(key, pr); ok {
+		return next
+	}
+	if next, ok := c.queueRejectedStep(ctx, repo, key, pr); ok {
+		return next
+	}
 	if !depBotStuck(pr) {
 		if depBotMergeStateKnown(pr) {
 			c.store.clearStuck(key, pr.HeadSHA)
@@ -337,9 +409,186 @@ func (c depBotRebaseCheck) step(ctx context.Context, repo, key string, pr github
 	return c.request(ctx, repo, key, pr, conflict)
 }
 
+// staleRedStep is the stranded check for a head the stale-red pass asked the
+// bot to rebase (a record with a Trigger for this head). GitHub may not call
+// such a PR behind at all (it says "behind" only where the base requires
+// up-to-date branches), so it does not wait for depBotStuck: the request
+// holds the other hand-offs for one window, and then a head that is still red
+// goes to a person. ok is false when there is no such record, or when the
+// head is no longer red: the regular stranded check then decides.
+func (c depBotRebaseCheck) staleRedStep(key string, pr github.PullRequest) (depBotStrandedStep, bool) {
+	st, found := c.store.rebaseState(key)
+	if !found || st.Trigger == "" || st.RequestedAt.IsZero() || !strings.EqualFold(st.HeadSHA, pr.HeadSHA) {
+		return depBotStrandedNone, false
+	}
+	if c.now.Sub(st.RequestedAt) < c.window {
+		return depBotStrandedHold, true
+	}
+	if !strings.EqualFold(strings.TrimSpace(pr.CIStatus), "failure") {
+		// The red cleared on this head (a re-run passed): no stale-red
+		// hand-off; the regular stranded check decides for a head that is
+		// still behind or conflicting.
+		return depBotStrandedNone, false
+	}
+	return depBotStrandedStaleRedHandoff, true
+}
+
+// queueRejectedStep asks the bot to rebase a head GitHub's merge queue
+// rejected because it was behind its base (queueRejectedBehind: the
+// failed_checks rejection the native-queue lanes hold until the head
+// changes, watched or rebuilt from the mutation journal after a restart).
+// The lanes never queue that head again and leave a bot's branch to the
+// bot, but Renovate does not rebase a branch that is merely behind unless
+// its rebaseWhen says so, so the PR waited until a person ticked the box.
+//
+// It does not wait for depBotStuck or the window: a queue base whose rules
+// do not require up-to-date branches reports such a PR "blocked", and the
+// queue has already shown that this head cannot merge as it is. The bot is
+// asked once per head, through the same request and persisted record as a
+// stranded branch (askRenovate, markRebaseRequested), so a restart does not
+// ask again and the bot's new head starts over. Dependabot is never asked
+// (it refuses commands from apps), nor a branch carrying someone else's
+// non-merge commit (the regeneration would drop it), nor a PR the
+// bot_rebase_request gate would refuse. ok is false when this trigger does
+// not apply: the regular stranded check then decides, as before. Dependabot
+// is left out entirely: the lanes update a Dependabot branch themselves.
+//
+// A head the bot cannot be asked about, or one it was asked about and has
+// not moved one window later, goes to a person
+// (depBotStrandedQueueRejectedHandoff). Before, nothing did:
+// projectbluefin/utah-packages#1417 (hivecommons/hive#21665) sat for hours
+// in "In the merge queue. It merges on its own." after GitHub dropped it,
+// because the lanes hold the head as behind (stage 100) and never queue it
+// again, the bot was not asked, and a queue base that reports the PR
+// "blocked" never reaches the regular stranded check. The hand-off is the
+// only write: the hive still never updates the bot's branch nor re-queues
+// the rejected head.
+func (c depBotRebaseCheck) queueRejectedStep(ctx context.Context, repo, key string, pr github.PullRequest) (depBotStrandedStep, bool) {
+	if c.queueRejectedBehind == nil || strings.EqualFold(pr.Author, depBotDependabotAuthor) {
+		return depBotStrandedNone, false
+	}
+	if c.store.queueRejectedSettledFor(key, pr.HeadSHA) {
+		// Judged on this head without a request: a person updates it.
+		if c.queueRejectedBehind(repo, pr.Number, pr.HeadSHA) {
+			return depBotStrandedQueueRejectedHandoff, true
+		}
+		return depBotStrandedNone, false
+	}
+	if st, found := c.store.rebaseState(key); found && !st.RequestedAt.IsZero() && strings.EqualFold(st.HeadSHA, pr.HeadSHA) {
+		// Asked once on this head already, by this trigger or another. A
+		// base that reports the PR behind or conflicting keeps the regular
+		// stranded check; on any other the head waits one window for the
+		// bot, then goes to a person. That includes a stale-red request
+		// (Trigger): staleRedStep decides first and only passes the head on
+		// once it is no longer red.
+		if depBotStuck(pr) || !c.queueRejectedBehind(repo, pr.Number, pr.HeadSHA) {
+			return depBotStrandedNone, false
+		}
+		if c.now.Sub(st.RequestedAt) < c.window {
+			return depBotStrandedHold, true
+		}
+		return depBotStrandedQueueRejectedHandoff, true
+	}
+	if !c.queueRejectedBehind(repo, pr.Number, pr.HeadSHA) {
+		return depBotStrandedNone, false
+	}
+	if !c.requestPossible(repo, pr) {
+		c.logger.Info("dependency-bot PR rejected by the merge queue as behind; bot_rebase_request not allowed, handing to a person",
+			"repo", repo, "pr", pr.Number, "head", pr.HeadSHA)
+		return depBotStrandedQueueRejectedHandoff, true
+	}
+	facts, ok := c.facts(ctx, repo, key, pr)
+	if !ok {
+		// The commit list could not be read: read again next pass, and
+		// keep the other hand-offs back meanwhile.
+		return depBotStrandedHold, true
+	}
+	if facts.ForeignWork {
+		c.logger.Info("dependency-bot PR rejected by the merge queue as behind carries someone else's commits; not asking the bot to regenerate it",
+			"repo", repo, "pr", pr.Number, "head", pr.HeadSHA)
+		c.store.markQueueRejectedSettled(key, pr.HeadSHA)
+		return depBotStrandedQueueRejectedHandoff, true
+	}
+	preview := fmt.Sprintf("tick the rebase/retry checkbox on %s#%d at %s (the merge queue rejected this head as behind its base)",
+		repo, pr.Number, stagelabels.ShortSHA(pr.HeadSHA))
+	switch c.askRenovate(ctx, repo, pr, preview) {
+	case depBotAskRetry:
+		return depBotStrandedHold, true
+	case depBotAskTicked:
+		c.store.markRebaseRequested(key, pr.HeadSHA, depBotViaRenovateCheckbox, c.now)
+		c.logger.Info("ticked Renovate's rebase/retry box on a PR the merge queue rejected as behind its base",
+			"repo", repo, "pr", pr.Number, "head", pr.HeadSHA, "base", pr.BaseRef)
+		return depBotStrandedHold, true
+	case depBotAskAlreadyTicked:
+		c.store.markRebaseRequested(key, pr.HeadSHA, depBotViaAlreadyTicked, c.now)
+		c.logger.Info("rebase/retry box already ticked on a PR the merge queue rejected as behind its base",
+			"repo", repo, "pr", pr.Number, "head", pr.HeadSHA, "base", pr.BaseRef)
+		return depBotStrandedHold, true
+	case depBotAskNoCheckbox:
+		c.logger.Info("dependency-bot PR rejected by the merge queue as behind has no rebase/retry box; handing to a person",
+			"repo", repo, "pr", pr.Number, "head", pr.HeadSHA)
+	case depBotAskRefused:
+		c.logger.Info("bot_rebase_request refused by the write-back gate; handing a PR the merge queue rejected as behind to a person",
+			"repo", repo, "pr", pr.Number, "head", pr.HeadSHA)
+	}
+	c.store.markQueueRejectedSettled(key, pr.HeadSHA)
+	return depBotStrandedQueueRejectedHandoff, true
+}
+
+// depBotAsk is what one rebase request through the bot's own mechanism did.
+type depBotAsk int
+
+const (
+	// depBotAskRefused: the write-back gate (bot_rebase_request) refused,
+	// or the reader cannot make the request; nothing was written.
+	depBotAskRefused depBotAsk = iota
+	// depBotAskRetry: the head moved under the request, or the request
+	// failed; try again next pass.
+	depBotAskRetry
+	// depBotAskNoCheckbox: the PR description has no rebase/retry box; the
+	// bot offers no way to ask.
+	depBotAskNoCheckbox
+	// depBotAskTicked: the box was ticked (depBotViaRenovateCheckbox).
+	depBotAskTicked
+	// depBotAskAlreadyTicked: someone already ticked the box
+	// (depBotViaAlreadyTicked); nothing was written.
+	depBotAskAlreadyTicked
+)
+
+// askRenovate is the one rebase request both callers share: the write-back
+// gate (which records a refusal), then Renovate's rebase/retry box, pinned
+// to pr's head. preview is what the gate records.
+func (c depBotRebaseCheck) askRenovate(ctx context.Context, repo string, pr github.PullRequest, preview string) depBotAsk {
+	requester, ok := c.reader.(depBotRebaseRequester)
+	if !ok {
+		return depBotAskRefused
+	}
+	if c.ciPressureParked != nil && c.ciPressureParked(repo) {
+		// Parked under CI pressure: asked again on a later pass.
+		return depBotAskRetry
+	}
+	if !c.requestAllowed(ctx, repo, pr, preview) {
+		return depBotAskRefused
+	}
+	state, err := requester.RequestRenovateRebase(ctx, repo, pr.Number, pr.HeadSHA)
+	switch {
+	case errors.Is(err, github.ErrDependencyBotHeadMoved):
+		return depBotAskRetry
+	case err != nil:
+		c.logger.Warn("dependency-bot rebase request failed; will retry next pass", "repo", repo, "pr", pr.Number, "error", err)
+		return depBotAskRetry
+	}
+	switch state {
+	case github.RenovateRebaseCheckboxUnticked:
+		return depBotAskTicked
+	case github.RenovateRebaseCheckboxTicked:
+		return depBotAskAlreadyTicked
+	}
+	return depBotAskNoCheckbox
+}
+
 // request asks the bot to rebase pr's head once.
 func (c depBotRebaseCheck) request(ctx context.Context, repo, key string, pr github.PullRequest, conflict bool) depBotStrandedStep {
-	requester := c.reader.(depBotRebaseRequester)
 	refused := func() depBotStrandedStep {
 		if conflict {
 			return depBotStrandedNone
@@ -354,23 +603,16 @@ func (c depBotRebaseCheck) request(ctx context.Context, repo, key string, pr git
 			"repo", repo, "pr", pr.Number, "head", pr.HeadSHA)
 		return depBotStrandedHandoff
 	}
-	if !c.requestAllowed(ctx, repo, pr, "tick the rebase/retry checkbox") {
+	switch c.askRenovate(ctx, repo, pr, "tick the rebase/retry checkbox") {
+	case depBotAskRefused:
 		return refused()
-	}
-	state, err := requester.RequestRenovateRebase(ctx, repo, pr.Number, pr.HeadSHA)
-	switch {
-	case errors.Is(err, github.ErrDependencyBotHeadMoved):
+	case depBotAskRetry:
 		return depBotStrandedHold
-	case err != nil:
-		c.logger.Warn("dependency-bot rebase request failed; will retry next pass", "repo", repo, "pr", pr.Number, "error", err)
-		return depBotStrandedHold
-	}
-	switch state {
-	case github.RenovateRebaseCheckboxUnticked:
+	case depBotAskTicked:
 		c.store.markRebaseRequested(key, pr.HeadSHA, depBotViaRenovateCheckbox, c.now)
 		c.logger.Info("ticked Renovate's rebase/retry box on a stranded PR", "repo", repo, "pr", pr.Number, "head", pr.HeadSHA)
 		return depBotStrandedHold
-	case github.RenovateRebaseCheckboxTicked:
+	case depBotAskAlreadyTicked:
 		// Someone already asked; give the bot one window from now.
 		c.store.markRebaseRequested(key, pr.HeadSHA, depBotViaAlreadyTicked, c.now)
 		return depBotStrandedHold
@@ -415,6 +657,32 @@ func dependencyBotStrandedComment(pr github.PullRequest, st depBotRebaseState, f
 		// command itself (depBotViaDependabotLegacy): Dependabot refused it.
 		b.WriteString(depBotDependabotNoAppText + " ")
 		fix = "someone with push access comments `" + github.DependabotRecreateCommand + "` on this PR (it discards any commits on the branch that are not Dependabot's), or rebases the branch by hand."
+	}
+	b.WriteString("To fix it, " + fix)
+	return b.String()
+}
+
+// dependencyBotQueueRejectedComment is the hand-off comment for
+// depBotHandoffQueueRejected.
+func dependencyBotQueueRejectedComment(pr github.PullRequest, st depBotRebaseState, facts depBotBranchFacts, factsKnown bool, window time.Duration) string {
+	name := dependencyBotDisplayName(pr.Author)
+	var b strings.Builder
+	fmt.Fprintf(&b, "GitHub's merge queue removed this %s PR without merging it, and its branch is behind %s. "+
+		"Hive does not queue the same head again, and it leaves updating a dependency bot's branch to the bot. ", name, depBotBaseTarget(pr.BaseRef))
+	fix := "update the branch by hand or have the bot rebase it, or close the PR so the bot can open a fresh one. Hive picks the PR up again on its own once the head changes."
+	asked := strings.EqualFold(st.HeadSHA, pr.HeadSHA) && !st.RequestedAt.IsZero()
+	switch {
+	case asked && st.Via == depBotViaRenovateCheckbox:
+		fmt.Fprintf(&b, "Hive ticked the rebase/retry box %s ago and the branch has not moved since. ", depBotHours(window))
+		fix = "check the bot's logs or dependency dashboard for why it did not regenerate the branch, " + fix
+	case asked && st.Via == depBotViaAlreadyTicked:
+		fmt.Fprintf(&b, "The rebase/retry box has been ticked for over %s and the branch has not moved. ", depBotHours(window))
+		fix = "check the bot's logs or dependency dashboard for why it did not regenerate the branch, " + fix
+	case factsKnown && facts.ForeignWork:
+		b.WriteString("Hive did not ask the bot to regenerate it, because that would drop commits someone else pushed to the branch. ")
+		fix = "rebase the branch by hand keeping those commits, or, if they may go, " + fix
+	default:
+		b.WriteString("Hive could not ask the bot to rebase it: the PR has no rebase/retry box, or asking is not allowed here. ")
 	}
 	b.WriteString("To fix it, " + fix)
 	return b.String()
@@ -476,6 +744,36 @@ func (s *depBotConflictStore) markRebaseRequested(key, headSHA, via string, at t
 	s.saveRebaseLocked()
 }
 
+// markStaleRedRebaseRequested records a stale-red request on headSHA
+// against baseSHA. A repeat on the same head (a later base tip) keeps the
+// first request's time and mechanism, so the hand-off still comes one window
+// after the bot was first asked about this head. It also notes the request
+// per PR (staleRedLast), which outlives the head, so the bot's next head red
+// on the same checks is not asked about again.
+func (s *depBotConflictStore) markStaleRedRebaseRequested(key, headSHA, baseSHA, trigger, via string, checks []string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rebase == nil {
+		s.rebase = map[string]*depBotRebaseState{}
+	}
+	st := s.rebase[key]
+	if st == nil || !strings.EqualFold(st.HeadSHA, headSHA) {
+		st = &depBotRebaseState{HeadSHA: headSHA}
+		s.rebase[key] = st
+	}
+	if st.RequestedAt.IsZero() {
+		st.RequestedAt, st.Via = at, via
+	}
+	st.Trigger, st.BaseSHA = trigger, baseSHA
+	st.Checks = append([]string(nil), checks...)
+	s.saveRebaseLocked()
+	if s.staleRedLast == nil {
+		s.staleRedLast = map[string]*depBotStaleRedAsk{}
+	}
+	s.staleRedLast[key] = &depBotStaleRedAsk{HeadSHA: headSHA, Trigger: trigger, Checks: append([]string(nil), checks...), At: at}
+	s.saveStaleRedLocked()
+}
+
 func (s *depBotConflictStore) rebaseState(key string) (depBotRebaseState, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -502,9 +800,47 @@ func (s *depBotConflictStore) pruneRebase(open map[string]github.PullRequest) {
 			delete(s.branchFacts, k)
 		}
 	}
+	for k := range s.staleRedNotOwnLabel {
+		if _, ok := open[k]; !ok {
+			delete(s.staleRedNotOwnLabel, k)
+		}
+	}
+	for k := range s.queueRejectedSettled {
+		if _, ok := open[k]; !ok {
+			delete(s.queueRejectedSettled, k)
+		}
+	}
 	if changed {
 		s.saveRebaseLocked()
 	}
+	staleRedChanged := false
+	for k := range s.staleRedLast {
+		if _, ok := open[k]; !ok {
+			delete(s.staleRedLast, k)
+			staleRedChanged = true
+		}
+	}
+	if staleRedChanged {
+		s.saveStaleRedLocked()
+	}
+}
+
+// queueRejectedSettledFor reports whether the merge-queue trigger already
+// judged headSHA without a request (queueRejectedStep).
+func (s *depBotConflictStore) queueRejectedSettledFor(key, headSHA string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sha, ok := s.queueRejectedSettled[key]
+	return ok && strings.EqualFold(sha, headSHA)
+}
+
+func (s *depBotConflictStore) markQueueRejectedSettled(key, headSHA string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.queueRejectedSettled == nil {
+		s.queueRejectedSettled = map[string]string{}
+	}
+	s.queueRejectedSettled[key] = headSHA
 }
 
 func (s *depBotConflictStore) branchFactsFor(key, headSHA string) (depBotBranchFacts, bool) {

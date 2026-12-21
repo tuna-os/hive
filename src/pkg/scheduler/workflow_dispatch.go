@@ -117,6 +117,10 @@ type WorkflowDispatchCandidate struct {
 	// Prior is the earlier hand-off of the same key that was not started,
 	// when this one is its retry.
 	Prior *WorkflowDispatchEntry
+	// SameAgent is true when the retry goes back to an agent that already
+	// did not start the hand-off, because no other agent qualifies
+	// (hivecommons/hive#20877).
+	SameAgent bool
 }
 
 // WorkflowDispatchSkip is an item the plan did not hand off, and why.
@@ -125,6 +129,13 @@ type WorkflowDispatchSkip struct {
 	// Profile is the model profile the item is handed to.
 	Profile string
 	Reason  string
+	// Replayed is the not-started hand-off whose stored reason Reason
+	// repeats (WorkflowSkipNotStarted); nil for any other skip.
+	Replayed *WorkflowDispatchEntry
+	// Wait says why the item does not go back to the same agent yet (the
+	// cooldown, a hold label) when no other agent qualifies; empty for any
+	// other skip.
+	Wait string
 }
 
 // Skip reasons.
@@ -161,6 +172,12 @@ type WorkflowDispatchPlanDeps struct {
 	// RetryAgent resolves the agent for the retry of a hand-off the agents
 	// in tried did not start: never one of them.
 	RetryAgent func(d github.WorkflowDispatch, tried []string) (string, bool)
+	// SameAgent decides whether a retry no other agent can take goes back
+	// to the agent Agent resolved (one that already did not start it): ok
+	// once the cooldown has passed and nothing holds the item, else wait
+	// says why not yet (hivecommons/hive#20877). Nil never retries the same
+	// agent. Eligible was already checked for that agent.
+	SameAgent func(d github.WorkflowDispatch, prior WorkflowDispatchEntry) (wait string, ok bool)
 }
 
 // PlanWorkflowDispatch decides which owned items to hand off now. Items
@@ -218,22 +235,35 @@ func PlanWorkflowDispatch(items []github.WorkflowDispatch, deps WorkflowDispatch
 				prior = &p
 			}
 		}
+		same := false
 		if prior != nil && len(prior.Tried) > 0 {
-			// The retry goes to a different agent, or to nobody.
+			// The retry goes to a different agent; when none qualifies, back
+			// to the one the profile resolves to after a cooldown
+			// (hivecommons/hive#20877), or to nobody.
+			primary := agent
 			agent, ok = "", false
 			if deps.RetryAgent != nil {
 				agent, ok = deps.RetryAgent(d, prior.Tried)
 			}
 			if !ok {
-				skips = append(skips, WorkflowDispatchSkip{Ref: ref, Profile: d.Target.Profile, Reason: WorkflowSkipNotStarted + ": " + prior.Reason})
-				continue
+				wait := "the hive never hands it back to the same agent"
+				if deps.SameAgent != nil {
+					var back bool
+					if wait, back = deps.SameAgent(d, *prior); back {
+						agent, ok, same = primary, true, true
+					}
+				}
+				if !ok {
+					skips = append(skips, WorkflowDispatchSkip{Ref: ref, Profile: d.Target.Profile, Reason: WorkflowSkipNotStarted + ": " + prior.Reason, Replayed: prior, Wait: wait})
+					continue
+				}
 			}
 			if deps.Eligible != nil && !deps.Eligible(agent) {
 				skips = append(skips, WorkflowDispatchSkip{Ref: ref, Profile: d.Target.Profile, Reason: WorkflowSkipIneligible})
 				continue
 			}
 		}
-		out = append(out, WorkflowDispatchCandidate{Dispatch: d, Agent: agent, Key: key, Trigger: trigger, Prior: prior})
+		out = append(out, WorkflowDispatchCandidate{Dispatch: d, Agent: agent, Key: key, Trigger: trigger, Prior: prior, SameAgent: same})
 	}
 	return out, skips
 }
@@ -313,6 +343,11 @@ func defaultWorkflowDispatchTemplate(c WorkflowDispatchCandidate) string {
 	b.WriteString("\n\nStarted by: ${TRIGGER}.\n")
 	if c.Prior != nil && c.Prior.Agent != "" && c.Prior.Agent != c.Agent {
 		fmt.Fprintf(&b, "An earlier hand-off of this item to %s was not started (%s), so it comes to you.\n", c.Prior.Agent, c.Prior.Reason)
+	} else if c.Prior != nil && c.Prior.Agent == c.Agent {
+		// The same agent again, because no other agent may do the work
+		// (hivecommons/hive#20877): say what the last turn ended on so it
+		// is not simply repeated.
+		fmt.Fprintf(&b, "You were handed this item before and the hand-off was not started (%s). No other agent may do this work, so it comes back to you: open the deliverable this time, or end your turn on a line that says why you cannot.\n", c.Prior.Reason)
 	}
 	b.WriteString("\n")
 	if len(d.Target.Instructions) > 0 {
@@ -405,7 +440,44 @@ func workflowDeliverableLines(d github.WorkflowDispatch) []string {
 	if len(guarded) > 0 {
 		lines = append(lines, "Do not apply "+backtickJoin(guarded)+": those labels record a person's gate.")
 	}
+	if status := statusLabels(d.Profile); len(status) > 0 {
+		lines = append(lines, "Do not add or remove "+backtickJoin(status)+": the hive sets those status labels from the item's state.")
+	}
 	return lines
+}
+
+// statusLabels are the model's state-bound labels that nothing reads back:
+// no rule, event or gate names them, so they only mirror the state and the
+// stage reconciler owns them (TechDocs' whose-turn labels,
+// hivecommons/hive#19609). Labels that are also inputs (triage/accepted,
+// verified) are a person's or another system's and are left out.
+func statusLabels(p *workflowmodel.Profile) []string {
+	if p == nil {
+		return nil
+	}
+	input := func(name string) bool {
+		for _, set := range [][]string{p.InputLabels, p.GuardedLabels} {
+			for _, pattern := range set {
+				pattern = strings.ToLower(strings.TrimSpace(pattern))
+				if name == pattern || (strings.HasSuffix(pattern, "*") && strings.HasPrefix(name, strings.TrimSuffix(pattern, "*"))) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, e := range p.Labels.Entries {
+		name := strings.TrimSpace(e.Name)
+		k := strings.ToLower(name)
+		if e.State == "" || name == "" || seen[k] || input(k) {
+			continue
+		}
+		seen[k] = true
+		out = append(out, name)
+	}
+	return out
 }
 
 // carriedLabels are the item's labels the model declares with no state of
@@ -499,6 +571,11 @@ type WorkflowDispatchEntry struct {
 	Status string `json:"status,omitempty"`
 	// Reason says why a hand-off was not started.
 	Reason string `json:"reason,omitempty"`
+	// ReasonAt is when Reason was decided and ReasonSession the hand-off
+	// session that decided it (WorkflowHandoffSession); both empty on a
+	// record written before provenance was kept.
+	ReasonAt      *time.Time `json:"reason_at,omitempty"`
+	ReasonSession string     `json:"reason_session,omitempty"`
 	// Attempts counts the hand-offs of this key to an agent that could do
 	// the work; Tried names those agents. A hand-off to an agent that may
 	// not do what the profile needs counts for neither.
@@ -506,6 +583,15 @@ type WorkflowDispatchEntry struct {
 	Tried    []string `json:"tried,omitempty"`
 	// CheckedAt is when Status was last decided.
 	CheckedAt *time.Time `json:"checked_at,omitempty"`
+	// LastOutput is what the agent last showed when a hand-off was found not
+	// started: its stand-down line, or the tail of its final screen
+	// (bounded and scrubbed, WorkflowHandoffLastOutputMaxRunes), so the next
+	// failure can be diagnosed (hivecommons/hive#20877).
+	LastOutput string `json:"last_output,omitempty"`
+	// ParkedAt is when the item was handed to a person (needs-human and one
+	// comment) because max attempts were not started; nil until then. It
+	// keeps the park to one comment per run of attempts.
+	ParkedAt *time.Time `json:"parked_at,omitempty"`
 }
 
 // workflowDispatchLogMax bounds the durable log; past it the oldest
@@ -552,8 +638,13 @@ func OpenWorkflowDispatchLog(path string) (*WorkflowDispatchLog, error) {
 // record exists and it is not a hand-off that was not started and may still
 // be retried (WorkflowDispatchEntry.Retryable).
 func (l *WorkflowDispatchLog) Done(key string) bool {
+	return l.DoneUnder(key, DefaultWorkflowHandoffRetryPolicy())
+}
+
+// DoneUnder is Done with the hive's configured retry policy.
+func (l *WorkflowDispatchLog) DoneUnder(key string, p WorkflowHandoffRetryPolicy) bool {
 	e, ok := l.Get(key)
-	return ok && !e.Retryable()
+	return ok && !e.RetryableUnder(p)
 }
 
 // Get returns the record of key.

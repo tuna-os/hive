@@ -34,9 +34,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/hive/crux/cruxtest"
+	"github.com/hivecommons/crux/cruxtest"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/github"
@@ -53,6 +53,8 @@ var clientSetterAllowlist = map[string]string{
 	"SetRepos": "constructor argument (every rebuild passes b.cfg.Project.Repos); " +
 		"re-synced on config reload, bootState overrides and heartbeat project claims",
 	"SetAppBotLogin": "constructor argument: NewClientFromAppWithBotLogin records the bot login itself",
+	"SetReviewedPRReader": "not a GitHub client hook: nil keeps the GitHub REST read for the review verdict writer; " +
+		"the forge relay's verdict client gets a PullView-backed reader from github.NewReviewVerdictClient (#20292)",
 	"SetApprovalDesk": "not wired in production: the self-authored auto-merge sweep receives " +
 		"the approval desk through automerge.Options.ApprovalDesk",
 	"SetMergeRequestPolicy": "combined form of SetMergeRequestAllowUnprotectedBaseRepos and " +
@@ -67,13 +69,35 @@ var clientSetterAllowlist = map[string]string{
 		"startRequestRelays installs the per-repo forge router on whichever client the merge relay " +
 		"runs on, and every rebuilt client re-arms the relays (armRequestRelays), so the selector is " +
 		"reinstalled alongside the merge authorizer it routes (#14113)",
+	"SetNativeQueueOptedIn": "owned by the request-relay supervisor, like SetMergeRequestPolicyGate: " +
+		"startRequestRelays installs the auto_merge.native_merge_queue opt-in check on whichever client " +
+		"the merge relay runs on (the relay's watcher both raises and revalidates the " +
+		"merge-queue-required banner), and every rebuilt client re-arms the relays (armRequestRelays), " +
+		"so the check is reinstalled with them",
 	"SetSandboxSpoolRelays": "owned by the request-relay supervisor, like SetMergeRequestPolicyGate: " +
 		"startRequestRelays installs the sandbox spool's issue authorizer and topic handler on whichever " +
 		"client the review relay (which drains the spool) runs on, and every rebuilt client re-arms the " +
 		"relays (armRequestRelays), so they are reinstalled with the relays (#18572, #18573)",
+	"SetSandboxStepHandler": "owned by the request-relay supervisor and reinstalled on each relay client; " +
+		"the forge relay installs it on its own verdict client",
 	"SetStageFactSink": "test seam: production uses the client's own default stage FactSink " +
 		"(enforce-mode reconciler over stagelabels.Shared()), which every rebuilt client " +
 		"constructs lazily on first use (ADR-0025, #13009)",
+	"SetStageLabelerFor": "owned by the stage engine: stageEngineReconciler (stage_engine.go) installs " +
+		"the per-repo forge selector on the client it is handed whenever the hive mixes forges, and " +
+		"every sweep calls it with the live client, so a rebuilt client gets the selector on its next " +
+		"sweep (#22086)",
+	"SetExternalReviewerFunc": "owned by the dashboard's external review verdict route " +
+		"(pkg/dashboard/api_external_review_verdict.go), which installs the grant resolver from the " +
+		"live config on every request, so a rebuilt client gets the resolver on its next request " +
+		"rather than at boot (#24977)",
+	"SetExternalVerdictOwnerFunc": "owned by the same external verdict route, which installs " +
+		"the live owner resolver alongside the grant resolver before submitting each verdict, " +
+		"including on a rebuilt client",
+	"SetExternalVerdictLimits": "owned by the same external verdict route, which installs the " +
+		"live reviewer and per-PR admission limits from config before submitting each verdict, " +
+		"including on a rebuilt client; the limiter is only read from that same submission, so " +
+		"the install always precedes the read",
 }
 
 // clientResyncSetters may be called directly on b.ghClient outside
@@ -84,6 +108,8 @@ var clientResyncSetters = map[string]bool{
 	"SetRepos":                true,
 	"SetHoldLabels":           true,
 	"SetNeverClaimLabels":     true,
+	"SetContributorGrace":     true,
+	"SetFiledForHelpRelease":  true,
 	"SetSkipIssuesWithOpenPR": true,
 	"SetSentinelAlertLabel":   true,
 	"SetExemptLabels":         true,
@@ -539,7 +565,7 @@ func TestGitHubClientRebuildSitesUseSharedConstructor(t *testing.T) {
 					switch {
 					case recv == "github" && sel.Sel.Name == "NewClientFromAppWithBotLogin":
 						gotConstructors[fn] = true
-					case recv == "b" && sel.Sel.Name == "newConfiguredGitHubAppClient":
+					case recv == "b" && (sel.Sel.Name == "newConfiguredGitHubAppClient" || sel.Sel.Name == "newConfiguredGitHubPATClient"):
 						rebuildSites++
 					case recv == "b" && sel.Sel.Name == "adoptGitHubClient":
 						// #9621: the rebuilt client goes live through the one
@@ -568,7 +594,7 @@ func TestGitHubClientRebuildSitesUseSharedConstructor(t *testing.T) {
 						}
 						if name == "newClient" && x.Tok == token.DEFINE {
 							call, ok := rhs.(*ast.CallExpr)
-							if !ok || exprString(call.Fun) != "b.newConfiguredGitHubAppClient" {
+							if !ok || (exprString(call.Fun) != "b.newConfiguredGitHubAppClient" && exprString(call.Fun) != "b.newConfiguredGitHubPATClient") {
 								t.Errorf("%s: newClient built without b.newConfiguredGitHubAppClient; a rebuilt "+
 									"client must get every boot-time hook (#9614)", fn)
 							}
@@ -591,10 +617,11 @@ func TestGitHubClientRebuildSitesUseSharedConstructor(t *testing.T) {
 			t.Errorf("expected %s to construct the App client; the source walk may be broken", fn)
 		}
 	}
-	// The dashboard's ReinitGitHubFunc, the config watcher and the heartbeat
-	// App delivery. Fewer means a site stopped using the shared constructor
-	// (or the walk is broken).
-	const knownRebuildSites = 3
+	// The dashboard's ReinitGitHubFunc, the config watcher (App identity and
+	// PAT rotation), the heartbeat App delivery and the dashboard PAT
+	// rotation (#19633). Fewer means a site stopped using the shared
+	// constructor (or the walk is broken).
+	const knownRebuildSites = 5
 	if rebuildSites < knownRebuildSites {
 		t.Errorf("found %d calls to b.newConfiguredGitHubAppClient, want at least %d rebuild sites", rebuildSites, knownRebuildSites)
 	}

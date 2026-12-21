@@ -162,7 +162,7 @@ func TestIssueRequestWatcher_CrossRepoChildUnmanagedParentRefused(t *testing.T) 
 	dir := withIssueDir(t)
 
 	if _, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[scanner] child", Agent: "scanner", Body: "work",
+		Repo: "o/r", Title: "[scanner] child", Agent: "scanner", Body: "work — additional report details",
 		Parent: 5, ParentRepo: "elsewhere/unmanaged",
 	}); err != nil {
 		t.Fatal(err)
@@ -251,7 +251,7 @@ func TestDecomposedChildren_CrossRepoSubIssues(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := NewClientForTest(srv.URL, "o", []string{"r", "companion"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	children, open, ok, err := c.decomposedChildren(context.Background(), "o", "r", 7)
+	children, open, _, ok, err := c.decomposedChildren(context.Background(), "o", "r", 7)
 	if err != nil || !ok || open != 0 {
 		t.Fatalf("children=%v open=%d ok=%v err=%v", children, open, ok, err)
 	}

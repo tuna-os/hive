@@ -174,8 +174,8 @@ lease generation, approving actor, plan epic id, and timestamp; `GET
 /api/runs/{key}` includes it in the observed `stages` timeline between the held
 plan receipt and the implement-stage transition.
 
-When Spek strict mode invalidates an approved plan, `plan status <name>`
-reports `document_status: stale`. Hive maps that status to a human hold instead
+When Spek strict mode invalidates an approved plan, `spektacular status <name>
+--format json` reports the plan's `document_status: stale`. Hive maps that status to a human hold instead
 of retrying or advancing: the run remains on the plan lease, `waiting_on` becomes
 `human` with `waiting_reason: stale_plan`, and the timeline records a blocked
 event until a fresh plan is reviewed and approved. Spek status
@@ -234,9 +234,15 @@ subsequent reds.
 ## How long-running runs start
 
 Long-running runs are the Hive workflow behind `spec` -> `plan` -> `implement`
-work. The workflow is default-off: with `runs.spektacular.enabled` unset or
-`false`, Hive does not create the first stage lease and does not
-start the Spek poll loop.
+work. The workflow is default-off: with the selected planning engine's
+`enabled` switch unset or `false` (`runs.spektacular.enabled` for the default
+engine; `runs.openspec.enabled` / `runs.speckit.enabled` for the optional
+engines, see [Selecting a planning engine](spektacular.md#selecting-a-planning-engine)),
+Hive does not create the first stage lease and does not start the poll loop.
+Settings -> Features -> Long-running runs carries both the **Planning engine**
+select and the optional engines' enable switches, binary paths and poll
+intervals, so the workflow can be turned on from the dashboard as well as from
+hive.yaml.
 
 ## How a run starts
 
@@ -247,7 +253,7 @@ that lease to agents when `governor.work_source.run_stages` is enabled. Repeated
 admission of the same repo/issue is idempotent and leaves one run active.
 
 Today the admission path is **run triage**: when `runs.triage.enabled` and
-`runs.spektacular.enabled` are both true, incoming actionable issues
+the selected engine's `enabled` switch are both true, incoming actionable issues
 classified as `spec` call `AdmitRun` before the ordinary direct-fix dispatch
 path. (Inception approval, `POST /api/inception/approve` with an explicit
 issue, was the second path; it was retired with the inception API, which now

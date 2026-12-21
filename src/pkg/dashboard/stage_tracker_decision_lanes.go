@@ -42,7 +42,7 @@ func decisionForParked(it StageTrackerItem, held bool) *StageTrackerDecision {
 	if held {
 		d.Blocker += " " + decisionHeldBlocker(it.Hold)
 	}
-	retry := decisionOption(decisionActionRetry, "Re-evaluate now", true, "")
+	retry := decisionOption(decisionActionRetry, "Refresh from GitHub", true, "")
 	retry.Consequence = "Re-reads GitHub and recomputes the stage"
 	d.Options = []StageTrackerDecisionOption{retry, decisionDelegateOption(held, "Hive explains what it can do here"), decisionHoldOption(held)}
 	if !slices.Contains(it.Modifiers, modNeedsHuman) {
@@ -71,7 +71,7 @@ func decisionForUnauthorized(it StageTrackerItem, held bool) *StageTrackerDecisi
 	if held {
 		d.Blocker += " " + decisionHeldBlocker(it.Hold)
 	}
-	retry := decisionOption(decisionActionRetry, "Re-evaluate now", true, "")
+	retry := decisionOption(decisionActionRetry, "Refresh from GitHub", true, "")
 	retry.Consequence = "Re-reads GitHub; hive resumes once the step is done"
 	d.Options = []StageTrackerDecisionOption{retry, decisionDelegateOption(held, "Hive explains which step it may not take"), decisionHoldOption(held)}
 	if !slices.Contains(it.Modifiers, modNeedsHuman) {
@@ -82,8 +82,10 @@ func decisionForUnauthorized(it StageTrackerItem, held bool) *StageTrackerDecisi
 
 // decisionForWaitingOnAuthor: a human-authored PR at 071 Needs author /
 // 072 Returned to contributor — the hive waits for its author to push.
-// The hive never adopts a human's PR, so the person's choices are to wait,
-// hold, or close it (hivecommons/hive#15078).
+// The hive never adopts a human's PR on its own, so the person's choices
+// are to wait, hold, or close it (hivecommons/hive#15078) — unless the
+// repository opted into the takeover timer (it.PersonTakeover), and then
+// the question says when the hive takes it over (hivecommons/hive#19395).
 func decisionForWaitingOnAuthor(it StageTrackerItem, held bool) *StageTrackerDecision {
 	who := "its author"
 	if a := strings.TrimSpace(it.Author); a != "" {
@@ -96,7 +98,13 @@ func decisionForWaitingOnAuthor(it StageTrackerItem, held bool) *StageTrackerDec
 		what = "a new commit (" + clause + ")"
 	}
 	d.Question = "This PR waits on " + who + " to push " + what + ". The hive never rewrites a person's PR; it waits unless you say otherwise."
+	if pt := it.PersonTakeover; pt != nil && pt.Text != "" {
+		d.Question = "This PR waits on " + who + " to push " + what + ". " + pt.Text
+	}
 	d.Blocker = "Nothing for the hive to do until " + who + " pushes."
+	if it.PersonTakeover != nil {
+		d.Blocker = "The hive waits for " + who + " to push, or for this repository's takeover timer."
+	}
 	if held {
 		d.Blocker += " " + decisionHeldBlocker(it.Hold)
 	}
@@ -125,7 +133,22 @@ func decisionForWaitingOnContributor(it StageTrackerItem, held bool, now time.Ti
 		gone = "is online but has not answered " + plural(a.Nudges, "nudge")
 	}
 	d.Question = who + " " + gone + " and the hive is not adopting on its own; take the PR over now, or reroute its follow-up work to another clanker?"
+	if pt := it.PersonTakeover; pt != nil && pt.Text != "" {
+		// An owner's agent PR in a repository with the takeover timer on
+		// (hivecommons/hive#19395): the hive will adopt it on its own.
+		d.Question = who + " " + gone + ". " + pt.Text + " Take the PR over now, or reroute its follow-up work to another clanker?"
+	}
 	d.Blocker = "The PR waits on " + who + "'s hive; adoption is held (" + a.BlockerReason() + ")."
+	if it.PersonTakeover != nil {
+		d.Blocker = "The PR waits on " + who + "'s hive; adoption is held (" + a.BlockerReason() + ") until this repository's takeover timer runs."
+	}
+	if a.BlockedBy == stagelabels.AdoptBlockedForkRehomeRefused {
+		// Neither the clock, Adopt now nor the person-PR takeover timer
+		// adopts a fork head the hive cannot push to, so the question
+		// offers no takeover and the timer's promise is dropped.
+		d.Question = who + " " + gone + ". The hive cannot push to this fork's branch, so it will not adopt the PR and Adopt now cannot take it over; reroute its follow-up work to another clanker, or leave it with its author?"
+		d.Blocker = "The PR waits on " + who + "'s hive; the hive cannot push to this fork's branch, so it will not adopt it (" + a.BlockedBy + "). It stays with its author."
+	}
 	if held {
 		d.Blocker += " " + decisionHeldBlocker(it.Hold)
 	}
@@ -157,8 +180,12 @@ func decisionForAdoption(it StageTrackerItem, held bool, now time.Time) *StageTr
 	if held {
 		d.Blocker += " " + decisionHeldBlocker(it.Hold)
 	}
+	adoptOK, adoptWhy := !held, "Release the hold first"
+	if it.Takeover != nil && it.Takeover.AdoptNowReason == takeoverAdoptNowDisabledWorkflowPath {
+		adoptOK, adoptWhy = false, takeoverAdoptNowDisabledWorkflowPath
+	}
 	d.Options = []StageTrackerDecisionOption{
-		decisionOption(decisionActionAdopt, "Adopt (hive takes over)", !held, "Release the hold first"),
+		decisionOption(decisionActionAdopt, "Adopt (hive takes over)", adoptOK, adoptWhy),
 	}
 	d.Options = append(d.Options, takeoverDecisionOptions(it.Takeover, held)...)
 	d.Options = append(d.Options, decisionHoldOption(held))
@@ -233,13 +260,15 @@ func decisionPlainReason(base string) string {
 	case stageengineprstage.AutoMergeReasonHumanMergePath, stageengineprstage.AutoMergeReasonHumanMergePathEvidence:
 		return "it touches files a person must merge"
 	case stageengineprstage.AutoMergeReasonHumanMergeRequired:
-		return "it is a breaking change (⚠️ title or needs-owner-merge label) — the owner merges it"
+		return "it has a breaking-change title or the needs-owner-merge label (a breaking change or a human-merge path), so the owner merges it"
 	case stageengineprstage.AutoMergeReasonIntentUnauthorized, stageengineprstage.AutoMergeReasonIntentEvidence:
 		return "the hive could not confirm the author's merge intent"
 	case stageengineprstage.AutoMergeReasonMergeRefusedReview:
 		return "GitHub requires a review the hive cannot give"
 	case stageengineprstage.AutoMergeReasonMergeRefusedMethod:
 		return "GitHub refused the hive's merge method"
+	case stageengineprstage.ContributorLaneReasonNoLinkedIssue:
+		return "it links no issue, so the hive cannot tell which claim it fulfils and does not trust its author yet"
 	}
 	// The shared decision glossary (pkg/delegatedecision) covers the
 	// reasons the lane shares with the delegate — changes requested,
@@ -251,5 +280,9 @@ func decisionPlainReason(base string) string {
 	if text := humanizeStageReason(base); text != "" {
 		return text
 	}
-	return "the hive parked it"
+	return decisionPlainReasonFallback
 }
+
+// decisionPlainReasonFallback is what decisionPlainReason says of a lane
+// reason it has no words for.
+const decisionPlainReasonFallback = "the hive parked it"

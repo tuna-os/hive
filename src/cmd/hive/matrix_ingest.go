@@ -24,6 +24,12 @@ const matrixIngestInterval = 2 * time.Minute
 // buffers remain memory-only; restarting never restores captured code.
 const sentinelHeadsStatePath = "/data/sentinel-heads.json"
 
+// sentinelReleasesStatePath keeps the maintainer-release corpus behind the
+// Security tab's sentinel refinement proposals across restarts
+// (hivecommons/hive#22246): the (path, shape) pairs recorded when a
+// maintainer releases a hold, and the proposals a maintainer dismissed.
+const sentinelReleasesStatePath = "/data/sentinel-releases.json"
+
 // matrixIngestState serializes incremental passes so concurrent callers must
 // not read the same new head twice.
 type matrixIngestState struct {
@@ -59,7 +65,8 @@ func runMatrixIngest(ctx context.Context, ghClient *github.Client, cfg *config.C
 		return false, 0
 	}
 	st.lastRun = now
-	opts := sentinelSweepOptions(cfg, ghClient, dashSrv)
+	// The ingest loop is handed the hive's live config.
+	opts := sentinelSweepOptions(cfg, cfg, ghClient, dashSrv)
 	// The sentinel's own repo gate still applies; the matrix allowlist
 	// narrows it to the repos the kiosk can show.
 	sentinelAllowed, matrix := opts.RepoAllowed, cfg.Dashboard.Matrix

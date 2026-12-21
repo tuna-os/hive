@@ -148,3 +148,76 @@ func TestAnsweredReviewOnUnpushableAdoptedBranchStaysYourTurn(t *testing.T) {
 		})
 	}
 }
+
+// A `/hive decision approve` comment recorded on the head answers the
+// review's question, but the board lifts the hold only by the release rules
+// (#12962), which do not read the comment. The row stays the owner's and
+// names the recorded approval and what lifts the hold, instead of saying
+// nobody answered while the PR's reply says the approval is kept.
+func TestRecordedDecisionApprovalNamedOnTheReviewHold(t *testing.T) {
+	pr := withHead12329(hivePR11565("stage/070-fixing"), "head-2")
+	asked := verdict12377(pr, "head-2", review.VerdictRequiresHuman) // recorded now-2h
+	askedAgain := verdict12377(pr, "head-2", review.VerdictRequiresHuman)
+	askedAgain.RecordedAt = ownershipNow11565.Add(-30 * time.Minute)
+	approval := decisionAnswer(pr, "head-2", review.HumanChangeRequestKindApprove, ownershipNow11565.Add(-time.Hour))
+	reviewApproval := approval
+	reviewApproval.Source = review.HumanChangeRequestSourceReview
+
+	for _, tc := range []struct {
+		name     string
+		verdicts []review.Aggregate
+		reqs     []review.HumanChangeRequest
+		named    bool
+	}{
+		{name: "approval recorded after the question", verdicts: []review.Aggregate{asked}, reqs: []review.HumanChangeRequest{approval}, named: true},
+		{name: "no answer", verdicts: []review.Aggregate{asked}},
+		{name: "the swarm asked again after the approval", verdicts: []review.Aggregate{askedAgain}, reqs: []review.HumanChangeRequest{approval}},
+		{name: "a review-backed approval is left to the release ledger", verdicts: []review.Aggregate{asked}, reqs: []review.HumanChangeRequest{reviewApproval}},
+		{name: "approval on another head", verdicts: []review.Aggregate{asked}, reqs: []review.HumanChangeRequest{decisionAnswer(pr, "head-1", review.HumanChangeRequestKindApprove, ownershipNow11565.Add(-time.Hour))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decidePROwnership(pr, false, answeredEnv(t, tc.verdicts, review.DispatchState{}, tc.reqs...))
+			checkOwnership11565(t, got, want11565{OwnershipVerbReview, OwnershipReasonReviewRequiresHuman})
+			if named := strings.Contains(got.Reason, "@Danathar's /hive decision approve on this head is recorded"); named != tc.named {
+				t.Fatalf("reason %q names the recorded approval = %v, want %v", got.Reason, named, tc.named)
+			}
+		})
+	}
+}
+
+// projectbluefin/common#1855: the fix cycle cap made the head's verdict
+// requires_human (fixer-exhausted:6), and a maintainer's changes-requested
+// review on that head read "the hive is fixing it" for hours while no fix
+// kick was ever sent. An answer the fixer will not be kicked for stays with
+// the owner, with the ways out.
+func TestAnsweredReviewOnFixCapHeadStaysYourTurn(t *testing.T) {
+	pr := withHead12329(hivePR11565("stage/085-needs-decision"), "head-2")
+	answered := ownershipNow11565.Add(-time.Hour)
+	review6 := decisionAnswer(pr, "head-2", review.HumanChangeRequestKindChanges, answered)
+	review6.Source = review.HumanChangeRequestSourceReview
+	byCount := verdict12377(pr, "head-2", review.VerdictRequiresHuman)
+	byCount.FixAttempts, byCount.MaxFixAttempts = 6, 6
+	byReason := verdict12377(pr, "head-2", review.VerdictRequiresHuman)
+	byReason.Reasons = []string{"fix cycle cap reached (6/6)"}
+
+	for _, tc := range []struct {
+		name    string
+		verdict review.Aggregate
+	}{
+		{name: "attempts at the cap", verdict: byCount},
+		{name: "cap named in the verdict reasons", verdict: byReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decidePROwnership(pr, false, answeredEnv(t, []review.Aggregate{tc.verdict}, review.DispatchState{}, review6))
+			checkOwnership11565(t, got, want11565{OwnershipVerbReview, OwnershipReasonReviewLoopCap})
+			if got.WaitingElsewhere || strings.Contains(got.Reason, "the hive is fixing it") {
+				t.Fatalf("got %+v, want the owner's turn", got)
+			}
+			for _, want := range []string{"@Danathar answered Hive's review on this head", "fix cycle cap", "/hive decision approve"} {
+				if !strings.Contains(got.Reason, want) {
+					t.Fatalf("reason %q lacks %q", got.Reason, want)
+				}
+			}
+		})
+	}
+}

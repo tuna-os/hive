@@ -94,14 +94,17 @@ const (
 	// NeedsDecision.
 	PreMergeSoak
 	// TriageNeeded is stage/015: an ISSUE that is actionable but no
-	// maintainer has looked at it yet — it carries the reporter-trust
-	// awaiting label (`needs-triage`) or the gate holds it in the
-	// reporter_triage bucket. Never derived from who filed it: hive-,
-	// agent- and trusted-human-filed issues are 010. A display and
-	// tracking state, NOT a gate: the scanner claims from 015 exactly as
-	// from 010 (the reporter-trust gate withholds `needs-triage` issues on
-	// its own). Appended for the same persisted-enum reason as
-	// NeedsDecision.
+	// maintainer has looked at it yet: an untrusted (or unknown) author's
+	// issue carries the reporter-trust awaiting label (`needs-triage`), or
+	// the gate holds it in the reporter_triage bucket. Issues this hive's
+	// own accounts file, and issues from authors the reporter-trust
+	// predicate trusts, are 010 even when a triage bot such as Prow put the
+	// label on them (owner decision hivecommons/hive#13298;
+	// pkg/github issueAuthorTrusted). A display and tracking state, NOT a
+	// gate: the scanner claims from 015 exactly as from 010. What withholds
+	// an untrusted reporter's issue from agents is the reporter-trust gate
+	// (when enabled) and the contributor skip list, not this stage.
+	// Appended for the same persisted-enum reason as NeedsDecision.
 	TriageNeeded
 	// PossiblyExisting is stage/017-possible-existing: an ISSUE the
 	// prior-art gate parked because something that looks like it already
@@ -270,7 +273,7 @@ func (s Stage) For(k Item) Stage {
 // stage; nothing else in the hive hard-codes a stage label string.
 var Table = []Definition{
 	{Stage: Actionable, Number: 10, Slug: "actionable", Description: "Triaged; eligible for the hive to pick up", Dwell: 24 * time.Hour, Issue: true},
-	{Stage: TriageNeeded, Number: 15, Slug: "triage-needed", Description: "Actionable but held by the reporter-trust gate: awaiting a maintainer's triage label", Dwell: TriageNeededDwell, Issue: true},
+	{Stage: TriageNeeded, Number: 15, Slug: "triage-needed", Description: "Actionable but awaiting a maintainer's first look: untrusted author or reporter-trust hold", Dwell: TriageNeededDwell, Issue: true},
 	{Stage: PossiblyExisting, Number: PossiblyExistingNumber, Slug: PossiblyExistingSlug, Description: "Possibly exists · needs author: prior art found; confirm the gap or close before an agent takes it", Issue: true},
 	{Stage: OpenForDiscussion, Number: OpenForDiscussionNumber, Slug: OpenForDiscussionSlug, Description: "Open for discussion: proposal / design issue with no live claim; claimable, no agent work queued", Issue: true},
 	{Stage: Claimed, Number: 20, Slug: "claimed", Description: "Claimed by the scanner or a relay contributor", Dwell: 2 * time.Hour, Issue: true},
@@ -857,6 +860,11 @@ type Desired struct {
 	// MergeCommit is the merge-method verdict for the head;
 	// MergeCommitUnknown leaves `merge-method/merge` as found.
 	MergeCommit MergeCommitState
+	// StageLabel is the bound workflow model's own spelling of Stage's
+	// label (`stage/020-accepted` for 020, #19611). Empty, or a label
+	// outside Stage's number band, means the built-in label
+	// (Stage.LabelAs).
+	StageLabel string
 	// Clear names labels outside the stage/role/author/health families
 	// that the item must not carry at this stage: a hive-stamped signal
 	// the stage has made stale (the reporter-trust awaiting label
@@ -895,7 +903,7 @@ func Plan(current []string, want Desired) (add, remove []string) {
 			wanted[strings.ToLower(l)] = l
 		}
 	}
-	wantLabel(want.Stage.Label())
+	wantLabel(want.Stage.LabelAs(want.StageLabel))
 	wantLabel(want.Role.Label())
 	wantLabel(want.KindLabels.Label(want.Kind))
 	if want.Stalled {
@@ -1073,8 +1081,10 @@ var Renames = map[string]Stage{
 	"stage/072-needs-author": ReturnedToContributor,
 }
 
-// Current returns the stage a label set carries, or None. An unknown
-// `stage/*` label (stale table entry, health marker) yields None. Should an
+// Current returns the stage a label set carries, or None. A `stage/NNN-*`
+// label is read by its number (StageOfLabel), so a workflow model's own
+// slug in a built-in number band carries that stage (#19611); a label at a
+// number the table does not have, or a health marker, yields None. Should an
 // item transiently carry two stage labels (mid-migration, before the
 // reconciler's next pass), the furthest along wins. Labels are normalized
 // (lowercased and trimmed) before matching, so Current and IssueCoveredByPR
@@ -1082,14 +1092,8 @@ var Renames = map[string]Stage{
 func Current(labels []string) Stage {
 	cur := None
 	for _, l := range labels {
-		l = strings.ToLower(strings.TrimSpace(l))
-		if s, ok := Renames[l]; ok && cur.Before(s) {
+		if s, ok := StageOfLabel(l); ok && cur.Before(s) {
 			cur = s
-		}
-		for _, d := range Table {
-			if l == d.Stage.Label() && cur.Before(d.Stage) {
-				cur = d.Stage
-			}
 		}
 	}
 	return cur

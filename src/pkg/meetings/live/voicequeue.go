@@ -36,6 +36,8 @@ const (
 	// behind: past it the ack would land seconds after the request, about
 	// when the answer itself is due.
 	ackMaxBacklog = 8 * time.Second
+	// voiceRestInChat closes a long answer said in brief.
+	voiceRestInChat = "The details are in chat."
 	// restInChatGap is the least time between two "rest in chat" notes.
 	restInChatGap = 30 * time.Second
 	// maxReplyDrain bounds the ready replies one turn of the session loop
@@ -147,7 +149,7 @@ func (s *session) flushVoice(ctx context.Context) {
 	sort.SliceStable(batch, func(i, j int) bool {
 		return utf8.RuneCountInString(batch[i].text) < utf8.RuneCountInString(batch[j].text)
 	})
-	moved := false
+	moved, spoken := false, false
 	batched := len(batch) > 1
 	for _, a := range batch {
 		now := s.now()
@@ -164,15 +166,30 @@ func (s *session) flushVoice(ctx context.Context) {
 				// intro): never the whole line in both channels.
 				l.spoken, l.text, l.alsoChat = short, a.text, true
 			}
-			if accepted = s.sendReply(ctx, l); accepted && l.job != nil {
-				s.voice.queued(now, l.said())
+			if strings.TrimSpace(l.rep.Spoken) == "" {
+				// A long answer is said as its first sentence, the whole
+				// of it goes to chat once: first audio and the say call
+				// stay well inside their limits.
+				if brief, ok := betty.BriefVoice(l.spoken); ok {
+					l.spoken, l.alsoChat = brief+" "+voiceRestInChat, true
+				}
+			}
+			if accepted = s.sendReply(ctx, l); accepted {
+				spoken = true
+				if l.job != nil {
+					s.voice.queued(now, l.said())
+				}
 			}
 		}
 		if a.then != nil {
 			a.then(accepted)
 		}
 	}
-	if moved && s.persona != nil {
+	// "The rest is in chat" is only true when something was said: when
+	// every answer in the flush went to chat, the room has no rest to be
+	// pointed at, and the note is a phantom line (the live battery spoke it
+	// over a summary that was entirely in chat, #21470).
+	if moved && spoken && s.persona != nil {
 		now := s.now()
 		if s.voice.restNoted.IsZero() || now.Sub(s.voice.restNoted) >= restInChatGap {
 			note := s.persona.RestInChatText()

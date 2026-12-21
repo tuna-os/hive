@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -13,11 +14,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hivecommons/hive/crux/agentsmd"
-	"github.com/hivecommons/hive/crux/skillreg"
+	"github.com/hivecommons/crux/agentsmd"
+	"github.com/hivecommons/crux/confighash"
+	"github.com/hivecommons/crux/skillreg"
 	"github.com/hivecommons/hive/pkg/authorkind"
 	"github.com/hivecommons/hive/pkg/claims"
 	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/evidence/complexity"
 	"github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/issueshape"
 	"github.com/hivecommons/hive/pkg/knowledge"
@@ -41,18 +44,38 @@ const maxIssuesToPrime = 5
 //     out of it), but it is a checkout of policies.repo, so it is used ONLY when
 //     that repo IS the repo being asked about. Otherwise it would inject the
 //     config repo's AGENTS.md into work on an unrelated repo.
-//  3. the forge — when neither local root is configured and a GitHub client is
-//     wired (SetAgentsMdFetcher), AGENTS.md is fetched from the repo's default
-//     branch and materialised under remoteAgentsMdDir (#17090). Hosted spokes
-//     keep no clones at all, so without this they never injected anything.
+//  3. the forge — when neither local root is configured (or the configured one
+//     is empty, see below) and a GitHub client is wired (SetAgentsMdFetcher),
+//     AGENTS.md is fetched from the repo's default branch and materialised
+//     under remoteAgentsMdDir (#17090). Hosted spokes keep no clones at all, so
+//     without this they never injected anything.
 //
-// Neither local root is checked for existence here: agentsmd.Parse tolerates a missing
-// directory or file and yields "", and primeAgentsMd logs which root came up
-// empty. One stat per kick to say the same thing earlier is not worth it.
+// A local root is used as configured when no fetcher is wired, since there is
+// nothing to fall back to. With a fetcher wired, a local root that is missing
+// or empty (a failed or unpopulated mount) is reported once at warn and the
+// forge is used instead, so a bad mount no longer turns injection off silently
+// (#20009). A populated checkout is always kept, even one with no AGENTS.md or
+// skills/, because other readers of the root (house style's HIVE_STYLE.md)
+// have no forge fallback. That costs one directory read per kick.
 func (s *Scheduler) agentsRepoRoot(repo string) string {
 	if s.cfg == nil {
 		return ""
 	}
+	if root := s.localAgentsRepoRoot(repo); root != "" {
+		if s.agentsMdFetcherOrNil() == nil || !localRootMissingOrEmpty(root) {
+			return root
+		}
+		if _, warned := s.checkoutMissingWarned.LoadOrStore(root, struct{}{}); !warned {
+			s.logger.Warn("agentsmd: configured checkout root is missing or empty, falling back to GitHub",
+				"repo", repo, "root", root)
+		}
+	}
+	return s.remoteAgentsRepoRoot(repo)
+}
+
+// localAgentsRepoRoot returns the configured local root for repo (checkouts_dir,
+// then policies.local_dir for its own repo), or "" when none is configured.
+func (s *Scheduler) localAgentsRepoRoot(repo string) string {
 	if root := s.cfg.Project.CheckoutRootFor(repo); root != "" {
 		return root
 	}
@@ -60,7 +83,20 @@ func (s *Scheduler) agentsRepoRoot(repo string) string {
 		sameRepo(s.cfg.Policies.Repo, s.cfg.Project.Org, repo) {
 		return local
 	}
-	return s.remoteAgentsRepoRoot(repo)
+	return ""
+}
+
+// localRootMissingOrEmpty reports whether root does not exist or has no
+// entries. Any other read error is treated as "present": the root is kept and
+// the readers report their own failures, as before.
+func localRootMissingOrEmpty(root string) bool {
+	f, err := os.Open(root)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(1)
+	return len(names) == 0 && err == io.EOF
 }
 
 // sameRepo reports whether a git source's repo field names org/repo. The source
@@ -128,8 +164,18 @@ func (s *Scheduler) primeAgentsMd(repo, repoRoot string) string {
 	// that applied so the operator can act on it (#17318).
 	effectiveCap := agentsmd.EffectiveMaxBytes(capBytes)
 	source, _ := os.ReadFile(filepath.Join(repoRoot, agentsmd.AgentsFileName))
-	if qualified := s.agentsMdStatusRepo(repo); qualified != "" {
+	qualified := s.agentsMdStatusRepo(repo)
+	// Hash the bytes as consumed and make a change visible (#24005). The hash
+	// is recorded on the dashboard's existing AGENTS.md status surface and, on
+	// a change, in the audit log.
+	hashName := qualified
+	if hashName == "" {
+		hashName = repoRoot
+	}
+	sourceHash := confighash.Observe("agentsmd", hashName, source)
+	if qualified != "" {
 		agentsmd.RecordStatus(qualified, agentsmd.InjectionStatus{
+			SourceSHA256:    sourceHash,
 			SourceBytes:     len(source),
 			RenderedBytes:   len(section),
 			CapBytes:        effectiveCap,
@@ -197,12 +243,12 @@ var skillsRegistryDir = "/data/skills"
 // issue/PR lists; without a cap one long skill file could crowd out the actual
 // work queue. Skills are dropped whole (never truncated mid-body) so an agent
 // never receives half an instruction.
-const maxSkillsInjectionBytes = 8192
+const maxSkillsInjectionBytes = skillreg.MaxInjectionBytes
 
-// primeSkills resolves the skills agentName declares in config against the
-// host-local skill registry, falling back to repo-local AGENTS.md skills, and
-// renders them for injection into the kick. A registry skill wins when both
-// sources define the same name.
+// primeSkills resolves the hive-wide default skills (skills.default) plus the
+// skills agentName declares in config against the host-local skill registry,
+// falling back to repo-local AGENTS.md skills, and renders them for injection
+// into the kick. A registry skill wins when both sources define the same name.
 //
 // It is tolerant at every step: no declared skills, missing registry or repo
 // files, and names with no matching skill all yield "" rather than an error, so
@@ -210,6 +256,15 @@ const maxSkillsInjectionBytes = 8192
 // Loading happens per kick (not once at startup) so an operator editing either
 // source sees it take effect on the next kick without a restart.
 func (s *Scheduler) primeSkills(agentName, repoRoot string) string {
+	return s.primeSkillsForRepo(agentName, "", repoRoot)
+}
+
+// primeSkillsForRepo is primeSkills for the kick's primary repo. When repo has
+// no local checkout (repoRoot is empty or the GitHub-fetched cache root), each
+// declared skill the registry lacks is fetched from the repo's skills/
+// directory first, so a hosted or API-only spoke gets repo skills too
+// (#20009). An empty repo disables that fetch.
+func (s *Scheduler) primeSkillsForRepo(agentName, repo, repoRoot string) string {
 	if s.cfg == nil {
 		return ""
 	}
@@ -228,21 +283,9 @@ func (s *Scheduler) primeSkills(agentName, repoRoot string) string {
 			requested = spec.Skills
 		}
 	}
+	requested = s.cfg.Skills.EffectiveSkills(requested)
 	if len(requested) == 0 {
 		return ""
-	}
-
-	var repoCfg *agentsmd.AgentsConfig
-	if repoRoot != "" {
-		var err error
-		repoCfg, err = agentsmd.Parse(repoRoot, s.logger)
-		if err != nil {
-			// Parse is tolerant and should not error; log defensively and keep
-			// resolving against the registry.
-			s.logger.Warn("skillreg: cannot parse repo skills, continuing with registry",
-				"agent", agentName, "root", repoRoot, "error", err)
-			repoCfg = nil
-		}
 	}
 
 	reg := skillreg.NewRegistry()
@@ -252,6 +295,35 @@ func (s *Scheduler) primeSkills(agentName, repoRoot string) string {
 		// fallback.
 		s.logger.Warn("skillreg: cannot load skills registry, continuing with repo skills",
 			"dir", skillsRegistryDir, "error", err)
+	}
+
+	if repo != "" && s.isRemoteRepoRoot(repo, repoRoot) {
+		// The registry wins on a name collision, so only names it lacks are
+		// worth a fetch.
+		var missing []string
+		for _, name := range requested {
+			if name = strings.TrimSpace(name); name == "" {
+				continue
+			}
+			if _, ok := reg.Get(name); !ok {
+				missing = append(missing, name)
+			}
+		}
+		if root := s.syncRemoteRepoSkills(repo, missing); root != "" {
+			repoRoot = root
+		}
+	}
+
+	var repoCfg *agentsmd.AgentsConfig
+	if repoRoot != "" {
+		repoCfg, err = agentsmd.Parse(repoRoot, s.logger)
+		if err != nil {
+			// Parse is tolerant and should not error; log defensively and keep
+			// resolving against the registry.
+			s.logger.Warn("skillreg: cannot parse repo skills, continuing with registry",
+				"agent", agentName, "root", repoRoot, "error", err)
+			repoCfg = nil
+		}
 	}
 
 	resolved := reg.ResolveRequested(repoCfg, requested)
@@ -275,6 +347,14 @@ func (s *Scheduler) primeSkills(agentName, repoRoot string) string {
 		return ""
 	}
 	section := skillreg.InjectionText(kept)
+	// Hash the skill text as consumed so a change to the registry or a repo's
+	// skills is visible in the audit log (#24005). Keyed per agent and repo:
+	// two agents can declare different skill sets over the same registry.
+	hashName := agentName
+	if key := s.agentsMdStatusRepo(repo); key != "" {
+		hashName = agentName + "@" + key
+	}
+	confighash.Observe("skills", hashName, []byte(section))
 	s.logger.Info("skillreg: injecting skills into kick",
 		"agent", agentName,
 		"dir", skillsRegistryDir,
@@ -346,6 +426,66 @@ func (s *Scheduler) primeKnowledge(agentName string, issues []github.Issue) stri
 // carried for the agent — a fresh KickSummary (the mid-task advisor's kick
 // identity, #17155) and the rendered slugs (KickPrimedSlugs, #17052).
 func (s *Scheduler) primeKnowledgeStats(agentName string, issues []github.Issue) knowledgeInjection {
+	return s.primeKnowledgeStatsForWorkflow(agentName, issues, "")
+}
+
+// PrimeWorkflowDispatch adds the same scoped, lifecycle-filtered and byte-capped
+// knowledge as a generic kick, plus the bound model as an additional lane. The
+// model name is a search term so reviewer rules do not depend on an intake
+// issue's title mentioning the assessment rubric.
+func (s *Scheduler) PrimeWorkflowDispatch(msg KickMessage, d github.WorkflowDispatch) KickMessage {
+	model, _, _ := strings.Cut(d.Model, "@")
+	issues := []github.Issue{{Repo: d.Repo, Number: d.Number, Title: d.Title + " " + model, Labels: d.Labels}}
+	inj := s.primeKnowledgeStatsForWorkflow(msg.Agent, issues, model)
+	s.logKnowledgeInjection(msg.Agent, inj, 0, 0)
+	if inj.Section != "" {
+		msg.Message = inj.Section + "\n\n" + msg.Message
+	}
+	return msg
+}
+
+// PrimeReviewKick adds "# Relevant Knowledge" to a review swarm kick for
+// repo#number, matched on the files the PR changes (hivecommons/hive#24804):
+// an entry scoped to one of those paths is carried whatever its search
+// score, under the agent's knowledge.agent_scopes and the usual byte cap.
+// changedFiles is called only when a primer is set, so a hive without
+// knowledge never reads the PR's files. Like a contributor's task render it
+// records nothing for the resident kick. Without a primer or without known
+// paths the message is returned unchanged.
+func (s *Scheduler) PrimeReviewKick(msg KickMessage, repo string, number int, changedFiles func() ([]string, bool)) KickMessage {
+	s.mu.RLock()
+	primer := s.primer
+	cfg := s.cfg
+	s.mu.RUnlock()
+	if primer == nil || changedFiles == nil {
+		return msg
+	}
+	paths, known := changedFiles()
+	if !known || len(paths) == 0 {
+		return msg
+	}
+	inj, _ := s.renderKnowledgeAt(primer, cfg, msg.Agent, []github.Issue{{Repo: repo, Number: number}}, "", paths)
+	s.logKnowledgeInjection(msg.Agent, inj, 0, 0)
+	if inj.Section != "" {
+		msg.Message = inj.Section + "\n\n" + msg.Message
+	}
+	return msg
+}
+
+// PrimeComplexityDelta prepends the advisory complexity and static-warning
+// delta for the PR's head (hivecommons/hive#21516) to a reviewer or author
+// kick, so both sides see what the change did to the touched Go files. It
+// is information only: no gate reads it. A nil or empty delta leaves the
+// message unchanged.
+func PrimeComplexityDelta(message string, d *complexity.Delta) string {
+	section := d.Section()
+	if section == "" {
+		return message
+	}
+	return section + "\n" + message
+}
+
+func (s *Scheduler) primeKnowledgeStatsForWorkflow(agentName string, issues []github.Issue, workflow string) knowledgeInjection {
 	s.mu.RLock()
 	primer := s.primer
 	cfg := s.cfg
@@ -358,7 +498,7 @@ func (s *Scheduler) primeKnowledgeStats(agentName string, issues []github.Issue)
 		limit = len(issues)
 	}
 	s.recordKickSummary(agentName, issues[:limit])
-	inj, slugs := s.renderKnowledge(primer, cfg, agentName, issues[:limit])
+	inj, slugs := s.renderKnowledge(primer, cfg, agentName, issues[:limit], workflow)
 	if inj.Primed {
 		s.primedSlugs.Store(agentName, slugs)
 	}
@@ -381,7 +521,7 @@ func (s *Scheduler) primeKnowledgeForTask(agentName string, task github.Issue) k
 	if primer == nil {
 		return knowledgeInjection{}
 	}
-	inj, _ := s.renderKnowledge(primer, cfg, agentName, []github.Issue{task})
+	inj, _ := s.renderKnowledge(primer, cfg, agentName, []github.Issue{task}, "")
 	s.logTaskKnowledgeSource(agentName, task, inj)
 	return inj
 }
@@ -430,18 +570,32 @@ func (s *Scheduler) logTaskKnowledgeSource(agentName string, task github.Issue, 
 // the wiki layers for issues and renders the section, returning the slugs it
 // rendered for a caller that records them. It writes no scheduler state other
 // than the cap-log dedupe key, which only picks the log level.
-func (s *Scheduler) renderKnowledge(primer *knowledge.Primer, cfg *config.Config, agentName string, issues []github.Issue) (knowledgeInjection, []string) {
-	if len(issues) == 0 {
-		return knowledgeInjection{}, nil
-	}
+func (s *Scheduler) renderKnowledge(primer *knowledge.Primer, cfg *config.Config, agentName string, issues []github.Issue, workflow string) (knowledgeInjection, []string) {
+	return s.renderKnowledgeAt(primer, cfg, agentName, issues, workflow, nil)
+}
 
-	keywords := extractKeywordsFor(cfg, issues)
-	if len(keywords) == 0 {
-		s.logger.Debug("knowledge primer: no keywords extracted from issues", "issue_count", len(issues))
-		return knowledgeInjection{}, nil
+// renderKnowledgeAt is renderKnowledge for a caller that knows which files
+// the work touches: paths join the kick context, so path-scoped entries are
+// admitted, and feed the search query.
+func (s *Scheduler) renderKnowledgeAt(primer *knowledge.Primer, cfg *config.Config, agentName string, issues []github.Issue, workflow string, paths []string) (knowledgeInjection, []string) {
+	// Without issues or keywords there is nothing to rank, but pinned entries
+	// (reviewer-stated rules, #19094) load on scope alone, so the primer still
+	// runs when it has any; PrimeForKick then returns only those.
+	var keywords []string
+	if len(issues) > 0 {
+		keywords = extractKeywordsFor(cfg, issues)
 	}
-
-	s.logger.Info("knowledge primer: searching", "keywords", len(keywords), "sample", keywordSample(keywords))
+	if len(keywords) == 0 && len(paths) == 0 {
+		if !primer.HasPinned() {
+			if len(issues) > 0 {
+				s.logger.Debug("knowledge primer: no keywords extracted from issues", "issue_count", len(issues))
+			}
+			return knowledgeInjection{}, nil
+		}
+		s.logger.Debug("knowledge primer: no keywords, priming pinned entries only", "issue_count", len(issues))
+	} else {
+		s.logger.Info("knowledge primer: searching", "keywords", len(keywords), "sample", keywordSample(keywords))
+	}
 	var scope *knowledge.TOCScope
 	if sc, ok := cfg.KnowledgeAgentScope(agentName); ok {
 		agentScope := knowledge.AgentScope(sc.Layers, sc.Repos, sc.Types, sc.Tags, sc.IncludeStates)
@@ -451,6 +605,8 @@ func (s *Scheduler) renderKnowledge(primer *knowledge.Primer, cfg *config.Config
 		scope = &agentScope
 	}
 	kc := kickContextFor(cfg, agentName, issues)
+	kc.Workflow = workflow
+	kc.Paths = paths
 	primed := primer.PrimeForKick(context.Background(), scope, kc, keywords)
 	// The issue's own terms matched nothing: search again with the terms
 	// earlier releases used, so leaving the hive's routing words out never
@@ -621,8 +777,8 @@ func (s *Scheduler) KickSummary(agentName string) (KickSummary, bool) {
 // kickContextFor is the kick context a scoped knowledge entry is matched
 // against (#17045): the base lane name (a replica resolves to the agent it
 // replicates) and the union of the primed issues' labels. File paths are not
-// known on the kick path, so entries scoped by paths alone wait for a caller
-// that has them.
+// known on the resident kick path; a caller that has them (PrimeReviewKick,
+// #24804) adds them through renderKnowledgeAt.
 func kickContextFor(cfg *config.Config, agentName string, issues []github.Issue) knowledge.KickContext {
 	kc := knowledge.KickContext{Lane: cfg.BaseAgentName(agentName)}
 	seen := make(map[string]bool)

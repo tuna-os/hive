@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hivecommons/hive/pkg/delegatedecision"
+	"github.com/hivecommons/hive/pkg/hooks"
 	"github.com/hivecommons/hive/pkg/stagelabels"
 )
 
@@ -53,6 +54,8 @@ const (
 type repoItemPRFacts struct {
 	Author, HeadSHA, Title, URL string
 	OpenedAt                    time.Time
+	// Labels are the PR's current labels, as the one read reports them.
+	Labels []string
 }
 
 func (s *Server) repoItemPRFacts(ctx context.Context, repoFull string, number int) (repoItemPRFacts, error) {
@@ -64,21 +67,34 @@ func (s *Server) repoItemPRFacts(ctx context.Context, repoFull string, number in
 	if st := pr.GetState(); st != "" && !strings.EqualFold(st, "open") {
 		return repoItemPRFacts{}, fmt.Errorf("%s#%d is not open", repoFull, number)
 	}
+	labels := make([]string, 0, len(pr.Labels))
+	for _, l := range pr.Labels {
+		labels = append(labels, l.GetName())
+	}
 	return repoItemPRFacts{
 		Author: strings.TrimSpace(pr.GetUser().GetLogin()), HeadSHA: pr.GetHead().GetSHA(),
-		Title: pr.GetTitle(), URL: pr.GetHTMLURL(), OpenedAt: pr.GetCreatedAt().Time,
+		Title: pr.GetTitle(), URL: pr.GetHTMLURL(), OpenedAt: pr.GetCreatedAt().Time, Labels: labels,
 	}, nil
 }
 
 // ensureStageRecord returns the PR's stage record, observing it at 072 when
 // the sweep has not recorded it yet (the mark must have a record to live on).
 func ensureStageRecord(store *stagelabels.Store, key string) stagelabels.Record {
-	if rec, ok := store.Get(key); ok {
-		return rec
-	}
-	store.Observe(key, stagelabels.ReturnedToContributor, "operator-action")
-	rec, _ := store.Get(key)
+	rec, _ := observeStageRecord(store, key)
 	return rec
+}
+
+// observeStageRecord is ensureStageRecord with the store's transition, so an
+// operator action that actually moved the record can report it. A record the
+// sweep already wrote reports no change: the action confirms the stage rather
+// than moving it.
+func observeStageRecord(store *stagelabels.Store, key string) (stagelabels.Record, stagelabels.Transition) {
+	if rec, ok := store.Get(key); ok {
+		return rec, stagelabels.Transition{}
+	}
+	tr := store.Observe(key, stagelabels.ReturnedToContributor, "operator-action")
+	rec, _ := store.Get(key)
+	return rec, tr
 }
 
 // handleRepoItemAdoptNow is {"decision":"adopt","force":true}.
@@ -209,23 +225,50 @@ func rerouteReason(rec stagelabels.Record, comment string) (reason, check string
 
 // handleRepoItemReroute is {"decision":"reroute","to":"<login>|any"}.
 func (s *Server) handleRepoItemReroute(ctx context.Context, w http.ResponseWriter, repoFull string, number int, user, comment, to string) {
-	if s.contributeHub == nil {
-		jsonError(w, RerouteNoneOnlineReason, http.StatusConflict)
+	out, code, err := s.rerouteRepoItem(ctx, repoFull, number, user, comment, to)
+	if err != nil {
+		jsonError(w, err.Error(), code)
 		return
 	}
+	jsonResponse(w, repoItemDecisionResponse{OK: true, Repo: repoFull, Number: number, Decision: repoItemDecisionReroute, Status: "rerouted",
+		Result: repoItemRerouteResult(repoFull, number, out, s.reroutePickupTimeout())})
+}
+
+// rerouteRepoItem hands the PR's follow-up work to another online clanker:
+// the fix queue entry, the stage record's reroute note, the note on the PR,
+// the audit line and the pickup timer. It is the one path behind the
+// dashboard's Reroute and a maintainer's `/hive decision reroute` on the PR
+// (RerouteFromDecision). On error, code is the HTTP status that names it.
+func (s *Server) rerouteRepoItem(ctx context.Context, repoFull string, number int, user, comment, to string) (RerouteOutcome, int, error) {
+	if s.contributeHub == nil {
+		return RerouteOutcome{}, http.StatusConflict, errors.New(RerouteNoneOnlineReason)
+	}
 	if !s.stageAdoptionEnabled() {
-		jsonError(w, "reroute requires governor.labels.stage.adoption to be enabled on this hive (its fallback is Adopt now)", http.StatusConflict)
-		return
+		return RerouteOutcome{}, http.StatusConflict, errors.New("reroute requires governor.labels.stage.adoption to be enabled on this hive (its fallback is Adopt now)")
 	}
 	gh := s.deps.GHClient
 	facts, err := s.repoItemPRFacts(ctx, repoFull, number)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusBadGateway)
-		return
+		return RerouteOutcome{}, http.StatusBadGateway, err
 	}
 	store := s.stageStoreOrShared()
 	key := stagelabels.Key(repoFull, number)
-	rec := ensureStageRecord(store, key)
+	rec, tr := observeStageRecord(store, key)
+	if tr.Changed && !tr.Suppressed {
+		// An operator's reroute moved the record: report it to the hooks,
+		// before the reroute note below and independently of any GitHub
+		// label write, which no path here performs.
+		hooks.EmitStageChange(hooks.StageChange{
+			Repo:       repoFull,
+			Number:     number,
+			Title:      facts.Title,
+			URL:        facts.URL,
+			Author:     facts.Author,
+			From:       tr.Prev.Slug(),
+			To:         tr.Next.Slug(),
+			ObservedAt: time.Now(),
+		})
+	}
 	reason, check := rerouteReason(rec, comment)
 	out, err := s.contributeHub.Reroute(RerouteRequest{
 		Repo: repoFull, Number: number, HeadSHA: facts.HeadSHA, Title: facts.Title, URL: facts.URL, OpenedAt: facts.OpenedAt,
@@ -237,19 +280,39 @@ func (s *Server) handleRepoItemReroute(ctx context.Context, w http.ResponseWrite
 		if errors.Is(err, ErrNoRerouteTarget) {
 			code = http.StatusConflict
 		}
-		jsonError(w, err.Error(), code)
-		return
+		return RerouteOutcome{}, code, err
 	}
 	now := time.Now()
 	store.NoteReroute(key, facts.HeadSHA, out.To, user, reason, now)
 	if err := gh.CreateIssueComment(ctx, repoFull, number, renderRepoItemRerouteComment(facts.Author, out.To, user, reason, s.reroutePickupTimeout())); err != nil {
-		jsonError(w, "posting reroute note: "+err.Error(), http.StatusBadGateway)
-		return
+		return RerouteOutcome{}, http.StatusBadGateway, fmt.Errorf("posting reroute note: %w", err)
 	}
 	s.audit.LogRecord(user, auditRepoItemDecisionReroute, auditDetail("repo", repoFull, "number", strconv.Itoa(number), "type", "pr", "to", out.To, "mode", out.Mode, "relay_failed", strconv.FormatBool(out.RelayFailed)), "", repoFull, number)
 	s.armReroutePickup(repoFull, number, facts.HeadSHA, out.To, user)
-	jsonResponse(w, repoItemDecisionResponse{OK: true, Repo: repoFull, Number: number, Decision: repoItemDecisionReroute, Status: "rerouted",
-		Result: repoItemRerouteResult(repoFull, number, out, s.reroutePickupTimeout())})
+	return out, 0, nil
+}
+
+// RerouteFromDecision answers a trusted maintainer's `/hive decision
+// reroute [@login]` on a PR (hivecommons/hive#23077): the same reroute the
+// dashboard row's Reroute performs, so a fork PR parked at 085 because the
+// hive cannot adopt it can be handed on from GitHub. The caller (the PR
+// un-park sweep) has already checked the actor's merger trust. to is a
+// clanker login or "" / "any" for any online one. The reply says what
+// happened, or why nothing did.
+func (s *Server) RerouteFromDecision(ctx context.Context, repoFull string, number int, actor, to string) string {
+	if s == nil {
+		return "Reroute is not available on this hive; nothing changed."
+	}
+	to = strings.TrimPrefix(strings.TrimSpace(to), "@")
+	if to == "" {
+		to = "any"
+	}
+	out, _, err := s.rerouteRepoItem(ctx, repoFull, number, actor, "", to)
+	if err != nil {
+		return fmt.Sprintf("Not rerouted: %s. Nothing changed; the PR stays parked for a decision.", strings.TrimSuffix(err.Error(), "."))
+	}
+	res := repoItemRerouteResult(repoFull, number, out, s.reroutePickupTimeout())
+	return res.Outcome + " " + res.Next
 }
 
 func repoItemRerouteResult(repoFull string, number int, out RerouteOutcome, timeout time.Duration) *RowActionResult {

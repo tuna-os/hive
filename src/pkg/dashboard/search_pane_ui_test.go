@@ -26,7 +26,7 @@ func TestSearchPaneRegisteredAsSection(t *testing.T) {
 		}
 	}
 	render := jsFunctionBody(t, html, "function renderRepos(repos)")
-	for _, want := range []string{"repoHealthEnsure(cardRepo);", "${pausedPill}${repoHealthSlotHTML(cardRepo)}</span>"} {
+	for _, want := range []string{"repoHealthEnsure(cardRepo);", "${pausedPill}${inactiveBadge}${repoHealthSlotHTML(cardRepo)}</span>"} {
 		if !strings.Contains(render, want) {
 			t.Errorf("renderRepos does not render the repo health badge in the card header: missing %q", want)
 		}
@@ -125,6 +125,16 @@ const fixture = {
   assert.equal(calls.pop(), '/api/search?probe=1', 'the availability probe runs no query');
   assert.equal(els['search-section'].style.display, '', 'an enabled but unready index keeps the pane');
   assert.ok(els['search-results'].innerHTML.includes('search index unavailable'));
+
+  // A disabled index answers the probe 200 {available:false} instead of the
+  // 404 the browser logged as a console error on every load; the pane must
+  // hide on it exactly as it did on the 404.
+  reply = () => ({ status: 200, body: { available: false } });
+  els['search-section'].style.display = '';
+  nav.hidden = false;
+  assert.equal(await searchPaneFetch('/api/search?probe=1'), null);
+  assert.equal(els['search-section'].style.display, 'none', 'available:false hides the section');
+  assert.equal(nav.hidden, true, 'available:false hides the nav item');
 })().catch(e => { console.error(e); process.exit(1); });
 `)
 }

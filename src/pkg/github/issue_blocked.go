@@ -228,6 +228,77 @@ func blockedOnRefsFromReasons(reasons []string) []blockedOnRef {
 	return out
 }
 
+// BlockedKindOwnerAction is the kind of a blocked-on marker whose blocker is
+// a person's action outside this issue's own work (a permission to grant, an
+// account to configure, a decision in another repository). No PR or issue
+// closes it, so the sweep keeps the label until a human lifts it.
+const BlockedKindOwnerAction = "owner-action"
+
+// blockedOwnerReasonMaxRunes bounds the reason a marker carries; the reason
+// is shown on the row and must stay one short line.
+const blockedOwnerReasonMaxRunes = 200
+
+// blockedOwnerReasonPrefix opens the enumeration's filtered reason for a
+// block that waits on a person: "blocked owner-action: <reason>". It starts
+// with the blocked prefix (IsBlockedIssueReason) but never with "blocked on
+// ", so parseBlockedOnReason does not read it as a PR or issue.
+const blockedOwnerReasonPrefix = blockedFilterReasonPrefix + " " + BlockedKindOwnerAction + ": "
+
+// blockedOwnerMarkerRE matches `<!-- hive:blocked-on kind=owner-action
+// reason="..." -->`; the reason attribute is optional.
+var blockedOwnerMarkerRE = regexp.MustCompile(`<!--\s*hive:blocked-on\s+kind=` + BlockedKindOwnerAction + `(?:\s+reason="([^"]*)")?\s*-->`)
+
+// blockedOwnerReasonStripRE removes what could close the marker or break its
+// quoting from a reason.
+var blockedOwnerReasonStripRE = regexp.MustCompile(`-->|[<>"\x00-\x1f]`)
+
+// cleanBlockedOwnerReason folds a free-text reason into one short line that
+// is safe inside the marker's quoted attribute.
+func cleanBlockedOwnerReason(reason string) string {
+	r := strings.Join(strings.Fields(blockedOwnerReasonStripRE.ReplaceAllString(reason, " ")), " ")
+	if rs := []rune(r); len(rs) > blockedOwnerReasonMaxRunes {
+		r = strings.TrimSpace(string(rs[:blockedOwnerReasonMaxRunes]))
+	}
+	return r
+}
+
+// BlockedOwnerMarker renders the marker that says a `blocked` issue waits on
+// a person's action, with the reason in one line.
+func BlockedOwnerMarker(reason string) string {
+	m := "<!-- hive:blocked-on kind=" + BlockedKindOwnerAction
+	if r := cleanBlockedOwnerReason(reason); r != "" {
+		m += ` reason="` + r + `"`
+	}
+	return m + " -->"
+}
+
+// ParseBlockedOwnerMarker returns the first owner-action marker in text and
+// its reason (empty when the marker carries none).
+func ParseBlockedOwnerMarker(text string) (reason string, ok bool) {
+	m := blockedOwnerMarkerRE.FindStringSubmatch(text)
+	if m == nil {
+		return "", false
+	}
+	return cleanBlockedOwnerReason(m[1]), true
+}
+
+// ParseBlockedOwnerReason reads a filtered reason written for an
+// owner-action block ("blocked owner-action: <reason>") back into the
+// reason. A bare "blocked owner-action" has an empty reason.
+func ParseBlockedOwnerReason(reason string) (string, bool) {
+	r := strings.TrimSpace(reason)
+	if r == strings.TrimSpace(blockedOwnerReasonPrefix[:len(blockedOwnerReasonPrefix)-1]) {
+		return "", true
+	}
+	rest, ok := strings.CutPrefix(r, blockedOwnerReasonPrefix)
+	return strings.TrimSpace(rest), ok
+}
+
+// blockedOwnerFilterReason is the filtered reason for an owner-action block.
+func blockedOwnerFilterReason(reason string) string {
+	return strings.TrimSpace(blockedOwnerReasonPrefix + cleanBlockedOwnerReason(reason))
+}
+
 // ParseBlockedOnReason returns the PR a blockedFilterReason names ("blocked
 // on owner/repo#N"); false for every other reason.
 func ParseBlockedOnReason(reason string) (repo string, pr int, ok bool) {
@@ -291,6 +362,12 @@ func blockedFilterReason(body string) string {
 	}
 	if repo, issue, ok := parseBlockedOnIssueMarker(body); ok {
 		return blockedFilterReasonPrefix + " on " + blockedOnIssueReasonWord + repo + "#" + strconv.Itoa(issue)
+	}
+	if reason, ok := ParseBlockedOwnerMarker(body); ok {
+		return blockedOwnerFilterReason(reason)
+	}
+	if name, ok := ParseBlockedArtifactMarker(body); ok {
+		return blockedArtifactReasonPrefix + name
 	}
 	if at, ok := gfi.ParseRecheckAfter(body); ok {
 		return blockedFilterReasonPrefix + " until " + at.Format(time.RFC3339)
@@ -381,6 +458,10 @@ type reviewBacklogBaseProbe struct {
 	pr      int
 	loaded  bool
 	baseRef string
+	// author and headRef come from the same fetch, for
+	// DependencyBotPR.
+	author  string
+	headRef string
 	exists  map[string]bool
 }
 
@@ -393,21 +474,41 @@ func (p *reviewBacklogBaseProbe) BaseRef(ctx context.Context) string {
 	if p == nil || p.c == nil || p.c.client == nil {
 		return ""
 	}
-	if !p.loaded {
-		p.loaded = true
-		owner, name := p.c.splitRepo(p.repo)
-		pr, _, err := p.c.client.PullRequests.Get(ctx, owner, name, p.pr)
-		if err == nil && pr != nil {
-			p.baseRef = strings.TrimSpace(pr.GetBase().GetRef())
-		}
-	}
+	p.load(ctx)
 	return p.baseRef
 }
 
+// DependencyBotPR reports whether the PR is a dependency bot's
+// (DependencyBotBranch): the bot rewrites its branch on each run, so the
+// hive never fixes it there. False when the PR could not be read.
+func (p *reviewBacklogBaseProbe) DependencyBotPR(ctx context.Context) bool {
+	if p == nil || p.c == nil || p.c.client == nil {
+		return false
+	}
+	p.load(ctx)
+	return DependencyBotBranch(p.headRef, p.author)
+}
+
+// load fetches the PR once per pass; a failure leaves every field empty.
+func (p *reviewBacklogBaseProbe) load(ctx context.Context) {
+	if p.loaded {
+		return
+	}
+	p.loaded = true
+	owner, name := p.c.splitRepo(p.repo)
+	pr, _, err := p.c.client.PullRequests.Get(ctx, owner, name, p.pr)
+	if err == nil && pr != nil {
+		p.baseRef = strings.TrimSpace(pr.GetBase().GetRef())
+		p.author = strings.TrimSpace(pr.GetUser().GetLogin())
+		p.headRef = strings.TrimSpace(pr.GetHead().GetRef())
+	}
+}
+
 // FileMissingOnBase reports true only when the probe can say for certain the
-// file does not exist on the base branch: the PR introduces it, so the finding
-// is blocked on the PR. Any uncertainty (no base ref, lookup error, empty
-// path) reports false.
+// file does not exist on the base branch. That alone does not prove the PR
+// introduces it: the caller must also see the path among the PR's changed
+// files before parking the finding on the PR (hivecommons/hive#21224). Any
+// uncertainty (no base ref, lookup error, empty path) reports false.
 func (p *reviewBacklogBaseProbe) FileMissingOnBase(ctx context.Context, file string) bool {
 	file = strings.TrimSpace(file)
 	if file == "" {
@@ -447,7 +548,16 @@ func blockedBacklogLabels(labels []string) []string {
 func blockedBacklogNote(repo string, pr int, file, baseRef string) string {
 	var b strings.Builder
 	b.WriteString(BlockedOnMarker(repo, pr))
-	fmt.Fprintf(&b, "\n**Blocked on PR #%d.** `%s` does not exist on `%s`; this finding tracks code the PR introduces, so there is nothing to ship until it lands. The hive lifts the `blocked` label when the PR merges or closes.\n\n", pr, strings.TrimSpace(file), baseRef)
+	fmt.Fprintf(&b, "\n**No action needed: waiting on PR #%d.** `%s` does not exist on `%s`; this finding tracks code the PR introduces, so there is nothing to ship until it lands. The hive lifts the `blocked` label when the PR merges or closes.\n\n", pr, strings.TrimSpace(file), baseRef)
+	return b.String()
+}
+
+// notInRepoBacklogNote is the body section that explains a finding whose cited
+// path is absent on the base branch and untouched by the reviewed PR: the path
+// is not part of this PR's change, so it cannot be code the PR introduces.
+func notInRepoBacklogNote(file, baseRef string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n**Cited path is not in this change.** `%s` does not exist on `%s`, and the PR does not change it, so this finding is not about code the PR adds. It may cite another repository's file or a mistyped path; confirm the evidence before working it. The item is not parked on the PR.\n\n", strings.TrimSpace(file), baseRef)
 	return b.String()
 }
 
@@ -501,7 +611,9 @@ type blockedIssueTarget struct {
 // whose `blocked` the hive itself applied is lifted as a defect
 // (liftBlockedMarkerless, hivecommons/hive#13364); every other marker-less
 // block is a relay's verdict or a person's and stays. Lookup failures are
-// counted and skipped.
+// counted and skipped. Each pass also keeps `hive/waiting-on-pr` on the
+// blocked issues that wait on one open PR alone, and off the rest
+// (syncWaitingOnPRLabels, hivecommons/hive#23076).
 func ReconcileBlockedIssues(ctx context.Context, client *Client, result *ActionableResult, logger *slog.Logger) BlockedIssueResult {
 	var res BlockedIssueResult
 	if client == nil || client.client == nil || result == nil {
@@ -527,11 +639,15 @@ func ReconcileBlockedIssues(ctx context.Context, client *Client, result *Actiona
 // BlockedSweepOptions configures SweepBlockedIssues.
 type BlockedSweepOptions struct {
 	Repos []string
+	// WaitForBaseChecks resolves the dependent PR's repository policy.
+	// Nil (or no workflow names) leaves the PR sweep's merge-only hold unchanged.
+	WaitForBaseChecks func(repo string) []string
 }
 
 // SweepBlockedIssues lists open issues with the `blocked` label across repos
 // and reconciles their blocker status (unblocking settled blockers, re-targeting
-// on supersede, stripping help wanted on open blockers).
+// on supersede, stripping help wanted on open blockers, keeping
+// `hive/waiting-on-pr` in step with the wait).
 func (c *Client) SweepBlockedIssues(ctx context.Context, opts BlockedSweepOptions) (BlockedIssueResult, error) {
 	if c == nil || c.client == nil {
 		return BlockedIssueResult{}, ErrNoGitHubClient
@@ -586,7 +702,12 @@ func (c *Client) reconcileBlockedTargets(ctx context.Context, targets []blockedI
 	}
 	lookups := 0
 	now := blockedSweepNow()
-	for _, t := range targets {
+	// verdicts: whether each target waits on an open PR alone, for
+	// syncWaitingOnPRLabels after the pass (hivecommons/hive#23076). A pass
+	// that read the comments and found anything else says waitNo; one that
+	// could not tell leaves waitUnknown.
+	verdicts := make([]waitVerdict, len(targets))
+	for i, t := range targets {
 		if ctx.Err() != nil {
 			break
 		}
@@ -601,16 +722,39 @@ func (c *Client) reconcileBlockedTargets(ctx context.Context, targets []blockedI
 		// so the body's markers no longer count.
 		var blockers []blockedOnRef
 		fromComment := false
+		// owner: the block waits on a person's action (kind=owner-action),
+		// from the body's reason or the newest comment marker.
+		ownerReason, owner := ParseBlockedOwnerReason(t.reason)
+		// artifact: the block waits on input, a file named artifactName
+		// (hivecommons/hive#22011); landed once a later comment links it.
+		artifactName, artifact := ParseBlockedArtifactReason(t.reason)
+		artifactLanded := false
 		if lookups < blockedSweepCommentLookups {
 			lookups++
 			scan, err := c.blockedSweepComments(ctx, t.repo, t.number, t.recheckAfter)
 			scanned = err == nil
+			if scanned {
+				verdicts[i] = waitNo
+			}
 			if scan.ok {
 				prRepo, prNumber, onIssue, ok = scan.prRepo, scan.pr, scan.issue, scan.ok
 				noteBlockedOnSeenRef(t.repo, t.number, blockedOnRef{repo: scan.prRepo, number: scan.pr, issue: scan.issue})
 				blockers, fromComment = scan.refs, true
+				owner = false
 			}
-			if !ok && !t.recheckAfter.IsZero() && !now.Before(t.recheckAfter) {
+			if scan.owner {
+				ownerReason, owner = scan.ownerReason, true
+			}
+			switch {
+			case scan.artifact != "":
+				artifactName, artifact, artifactLanded = scan.artifact, true, scan.artifactLanded
+				ok, owner = false, false
+			case scan.ok || scan.owner:
+				artifact = false
+			case artifact && scanned:
+				artifactLanded = artifactLinkedIn(scan.bodies, artifactName)
+			}
+			if !ok && !owner && !artifact && !t.recheckAfter.IsZero() && !now.Before(t.recheckAfter) {
 				if t.opsTracking && isRecheckSoakRepo(t.repo) {
 					// hivecommons/hive#13311: a maintainer's soak checklist
 					// on the hive's own project gets evidence, not a lift.
@@ -621,6 +765,20 @@ func (c *Client) reconcileBlockedTargets(ctx context.Context, targets []blockedI
 				}
 			}
 		}
+		if !ok && artifact {
+			c.forgetBlockedOwner(t.repo, t.number)
+			reconcileBlockedArtifact(ctx, c, t, artifactName, artifactLanded, &res, logger)
+			continue
+		}
+		if !ok && owner {
+			// A person's action holds this block: no PR or issue closing
+			// lifts it, and the marker (not the label's actor, which is the
+			// hive bot for a relay too) says it was applied on purpose.
+			c.rememberBlockedOwner(t.repo, t.number, ownerReason)
+			stripBlockedHelpWanted(ctx, c, t, &res, logger)
+			continue
+		}
+		c.forgetBlockedOwner(t.repo, t.number)
 		if !ok {
 			// No tracked PR, no deadline, no ops-tracking: a review-backlog
 			// item the hive blocked with no marker is a bug (a blocked
@@ -664,6 +822,7 @@ func (c *Client) reconcileBlockedTargets(ctx context.Context, targets []blockedI
 			}
 			res.Errors++
 			logger.Warn("blocked sweep: tracked PR lookup failed", "repo", t.repo, "issue", t.number, "pr", prRepo+"#"+strconv.Itoa(prNumber), "error", err)
+			verdicts[i] = waitUnknown
 			continue
 		}
 		if settled {
@@ -678,6 +837,7 @@ func (c *Client) reconcileBlockedTargets(ctx context.Context, targets []blockedI
 				if yErr != nil {
 					res.Errors++
 					logger.Warn("blocked sweep: superseding PR lookup failed", "repo", t.repo, "issue", t.number, "pr", prRepo+"#"+strconv.Itoa(supersededBy), "error", yErr)
+					verdicts[i] = waitUnknown
 					continue
 				}
 				if ySettled {
@@ -688,6 +848,7 @@ func (c *Client) reconcileBlockedTargets(ctx context.Context, targets []blockedI
 					}
 					note := blockedSupersededSettledNote(prRepo, supersededBy, prNumber, c.unblockAdmission(t.labels))
 					c.postUnblockedNote(ctx, t.repo, t.number, note, logger)
+					verdicts[i] = waitNo
 					res.Unblocked++
 					logger.Info("blocked sweep: issue unblocked", "repo", t.repo, "issue", t.number, "pr", prRepo+"#"+strconv.Itoa(supersededBy), "superseded", prNumber)
 					continue
@@ -718,6 +879,11 @@ func (c *Client) reconcileBlockedTargets(ctx context.Context, targets []blockedI
 				note := fmt.Sprintf("%s\nRe-targeted: blocker #%d was superseded by #%d.", BlockedOnMarker(prRepo, supersededBy), prNumber, supersededBy)
 				if err := c.CreateIssueCommentBudgeted(ctx, t.repo, t.number, note); err != nil {
 					logger.Warn("blocked sweep: re-target note not posted", "repo", t.repo, "issue", t.number, "error", err)
+					// The marker still names the closed PR; the next pass
+					// retries the re-target, so the label waits for it.
+					verdicts[i] = waitUnknown
+				} else if !owner && !artifact {
+					verdicts[i] = waitYes
 				}
 				stripBlockedHelpWanted(ctx, c, t, &res, logger)
 				res.Retargeted++
@@ -732,12 +898,19 @@ func (c *Client) reconcileBlockedTargets(ctx context.Context, targets []blockedI
 			}
 			note := blockedPRSettledNote(prRepo+"#"+strconv.Itoa(prNumber), c.unblockAdmission(t.labels))
 			c.postUnblockedNote(ctx, t.repo, t.number, note, logger)
+			verdicts[i] = waitNo
 			res.Unblocked++
 			logger.Info("blocked sweep: issue unblocked", "repo", t.repo, "issue", t.number, "pr", prRepo+"#"+strconv.Itoa(prNumber))
 			continue
 		}
+		// An owner step or an awaited artifact beside the PR still asks a
+		// person for something (selfClearingWaitMarker agrees).
+		if scanned && !owner && !artifact {
+			verdicts[i] = waitYes
+		}
 		stripBlockedHelpWanted(ctx, c, t, &res, logger)
 	}
+	c.syncWaitingOnPRLabels(ctx, targets, verdicts, logger)
 	return res
 }
 
@@ -945,6 +1118,39 @@ func blockedFilterReasonFor(repo string, number int, body string) string {
 		return blockedFilterReasonPrefix + " on " + seen
 	}
 	return blockedFilterReason(body)
+}
+
+// blockedOwnerKey keys the owner-action reason cache.
+func blockedOwnerKey(repo string, number int) string {
+	return strings.ToLower(repo) + "#" + strconv.Itoa(number)
+}
+
+// rememberBlockedOwner records, for the next enumeration, the owner-action
+// reason the sweep read from a comment marker: the enumeration reads only
+// issue bodies, and the relay's marker is a comment.
+func (c *Client) rememberBlockedOwner(repo string, number int, reason string) {
+	c.blockedOwnerReasons.Store(blockedOwnerKey(repo, number), cleanBlockedOwnerReason(reason))
+}
+
+// forgetBlockedOwner drops a remembered reason once the sweep no longer finds
+// an owner-action marker.
+func (c *Client) forgetBlockedOwner(repo string, number int) {
+	c.blockedOwnerReasons.Delete(blockedOwnerKey(repo, number))
+}
+
+// blockedReasonFor is blockedFilterReasonFor plus the sweep's remembered
+// owner-action reason for a block whose marker is in a comment.
+func (c *Client) blockedReasonFor(repo string, number int, body string) string {
+	reason := blockedFilterReasonFor(repo, number, body)
+	if reason != blockedFilterReasonPrefix {
+		return reason
+	}
+	if v, ok := c.blockedOwnerReasons.Load(blockedOwnerKey(repo, number)); ok {
+		if r, isStr := v.(string); isStr {
+			return blockedOwnerFilterReason(r)
+		}
+	}
+	return reason
 }
 
 // blockedPRSettledNote is the note posted when the PR a blocked issue
@@ -1422,15 +1628,26 @@ func blockedDeadlineNote(deadline string) string {
 // issue is set when the newest blocked-on marker is the issue form, so
 // prRepo and pr then name an issue.
 type blockedSweepScan struct {
-	prRepo        string
-	pr            int
-	issue         bool
-	ok            bool
+	prRepo string
+	pr     int
+	issue  bool
+	ok     bool
+	// owner is set when the newest marker is an owner-action one; ok stays
+	// false then, so no PR or issue path runs, and ownerReason carries why.
+	owner         bool
+	ownerReason   string
 	deadlineNoted bool
 	evidenceNoted bool
 	// refs: every blocker that newest marker-bearing comment names, when
 	// there are several (blockedOnRefsIfSeveral); nil otherwise.
 	refs []blockedOnRef
+	// artifact is the file the newest marker waits on when that marker is
+	// the artifact form (ok and owner stay false then); artifactLanded is
+	// set once a later comment links it. bodies are the comment bodies,
+	// oldest first, for a body marker's check.
+	artifact       string
+	artifactLanded bool
+	bodies         []string
 }
 
 // blockedSweepComments reads the issue's comments once: the newest
@@ -1450,7 +1667,7 @@ func (c *Client) blockedSweepComments(ctx context.Context, repo string, number i
 	}
 	for i := len(comments) - 1; i >= 0; i-- {
 		body := comments[i].GetBody()
-		if !scan.ok {
+		if !scan.ok && !scan.owner {
 			scan.prRepo, scan.pr, scan.ok = ParseBlockedOnMarker(body)
 			if !scan.ok {
 				scan.prRepo, scan.pr, scan.ok = parseBlockedOnIssueMarker(body)
@@ -1459,6 +1676,9 @@ func (c *Client) blockedSweepComments(ctx context.Context, repo string, number i
 			if scan.ok {
 				scan.refs = blockedOnRefsIfSeveral(body)
 			}
+			if !scan.ok {
+				scan.ownerReason, scan.owner = ParseBlockedOwnerMarker(body)
+			}
 		}
 		if passed != "" && strings.Contains(body, blockedUnblockedMarker) && strings.Contains(body, passed) {
 			scan.deadlineNoted = true
@@ -1466,6 +1686,17 @@ func (c *Client) blockedSweepComments(ctx context.Context, repo string, number i
 		if strings.Contains(body, recheckEvidenceMarkerPrefix) {
 			scan.evidenceNoted = true
 		}
+	}
+	scan.bodies = make([]string, 0, len(comments))
+	for _, cm := range comments {
+		scan.bodies = append(scan.bodies, cm.GetBody())
+	}
+	if name, landed, ok := blockedArtifactWait("", scan.bodies); ok {
+		// The newest marker waits on an artifact: an older PR, issue or
+		// owner-action marker no longer holds the block.
+		scan.prRepo, scan.pr, scan.issue, scan.ok = "", 0, false, false
+		scan.owner, scan.ownerReason = false, ""
+		scan.artifact, scan.artifactLanded = name, landed
 	}
 	return scan, nil
 }

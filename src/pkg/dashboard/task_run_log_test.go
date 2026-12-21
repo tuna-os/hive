@@ -62,6 +62,7 @@ func TestDeriveScenario_Table(t *testing.T) {
 		// client-reported kind or signal.
 		{outcomeAbandoned, "", "", abandonCauseHandback, scenarioAbandonedHandback},
 		{outcomeAbandoned, "", "", abandonCauseDisconnect, scenarioAbandonedDisconnect},
+		{outcomeAbandoned, "", "", abandonCauseRelease, scenarioAbandonedRelease},
 		{outcomeAbandoned, "", "", "", scenarioAbandonedOther},
 		{outcomeAbandoned, "", "", "something-new", scenarioAbandonedOther},
 		// An abandonment carrying stray client fields must not be reclassified
@@ -160,6 +161,7 @@ func TestReadTaskRunStats_Aggregates(t *testing.T) {
 		mk(time.Hour, "claude", "completed", completionSignalVerdict, "", 100),
 		mk(time.Hour, "claude", "completed", completionSignalChromeIdle, "", 300),
 		mk(time.Hour, "claude", "failed", "", TaskFailureKindEnvironment, 0),
+		mk(time.Hour, "claude", outcomeBlocked, "", "", 900),
 		mk(time.Hour, "codex", "completed", "", "", 50),
 		// Outside a 1-day window; must be excluded from a windowed read.
 		mk(48*time.Hour, "claude", "completed", completionSignalVerdict, "", 10),
@@ -793,7 +795,8 @@ func TestHandleContributeRunStats_ModelsCarryScenarioSplit(t *testing.T) {
 			t.Errorf("scenarios[%q] = %#v on the model, %d on the backend", k, sc[k], v)
 		}
 	}
-	if m["abandoned"] != 1.0 || m["failure_rate"] != 1.0/3.0 {
-		t.Errorf("abandoned/failure_rate = %#v/%#v, want 1 and 1/3", m["abandoned"], m["failure_rate"])
+	// #21751: the only failure is an environment one, which failure_rate omits.
+	if m["abandoned"] != 1.0 || m["failure_rate"] != 0.0 {
+		t.Errorf("abandoned/failure_rate = %#v/%#v, want 1 and 0", m["abandoned"], m["failure_rate"])
 	}
 }

@@ -168,9 +168,32 @@ type Entry struct {
 	// it. Empty on records written before the field existed; those fail
 	// closed.
 	ObservedHeldHeadSHA string `json:"observed_held_head_sha,omitempty"`
+	// ReleasedHead and ReleasedBy record a dashboard release against the
+	// head supplied by the operator. ReArm clears them for the next hold.
+	ReleasedHead string `json:"released_head,omitempty"`
+	ReleasedBy   string `json:"released_by,omitempty"`
+	// ReHoldEventID identifies the label transition created by this guard.
+	// A later transition invalidates ownership even if it was by the same App.
+	// Zero is a legacy entry; ReHoldUnproven means the new transition could
+	// not be proven; ReHoldNone means the guard never re-held this entry.
+	ReHoldEventID int64 `json:"re_hold_event_id,omitempty"`
 	// HeldAt is when the snapshot was first recorded.
 	HeldAt    time.Time `json:"held_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+const (
+	// ReHoldUnproven marks a guard re-hold whose label event was not proven.
+	ReHoldUnproven int64 = -1
+	// ReHoldNone marks a first-hold snapshot the guard has not re-held.
+	ReHoldNone int64 = -2
+)
+
+// ApprovalReleasable reports whether a standing approval may release this
+// entry's hold: only a guard re-hold with proven (or legacy) provenance.
+// Callers skip the GitHub approval probe otherwise.
+func (e Entry) ApprovalReleasable() bool {
+	return e.ReHoldEventID >= 0
 }
 
 // Drift is the verdict comparing a lift-time head against the hold snapshot.
@@ -199,6 +222,17 @@ type Store struct {
 	// clock is the time source; nil means time.Now().UTC(). Overridable via
 	// SetClock so retention tests are deterministic.
 	clock func() time.Time
+}
+
+var defaultStoreOnce sync.Once
+var defaultStore *Store
+
+// DefaultStore is shared by the dashboard and the governor.
+func DefaultStore() *Store {
+	defaultStoreOnce.Do(func() {
+		defaultStore = Load("/data/metrics/hold-guard.json")
+	})
+	return defaultStore
 }
 
 // Load reads the ledger at path, returning an empty usable store on any error
@@ -237,7 +271,7 @@ func (s *Store) Snapshot(repo string, number int, headSHA string, commits []Comm
 		return false
 	}
 	now := s.now()
-	e := &Entry{HeadSHA: headSHA, ObservedHeldHeadSHA: headSHA, HeldAt: now, UpdatedAt: now}
+	e := &Entry{HeadSHA: headSHA, ObservedHeldHeadSHA: headSHA, ReHoldEventID: ReHoldNone, HeldAt: now, UpdatedAt: now}
 	e.CommitSHAs, e.Authors = commitSets(commits)
 	s.entries[key] = e
 	s.saveLocked()
@@ -287,6 +321,21 @@ func (s *Store) Clear(repo string, number int) {
 	s.saveLocked()
 }
 
+// RecordRelease records a successful dashboard release only for an existing
+// hold episode. The guard checks the actor's current trust and the exact head.
+func (s *Store) RecordRelease(repo string, number int, head, actor string) {
+	head, actor = strings.TrimSpace(head), strings.TrimSpace(actor)
+	if head == "" || actor == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.entries[Key(repo, number)]; e != nil {
+		e.ReleasedHead, e.ReleasedBy = head, actor
+		s.saveLocked()
+	}
+}
+
 // MarkCommented records that the drift comment posted for the current drift
 // episode, so a retried hold-label write never duplicates the evidence.
 func (s *Store) MarkCommented(repo string, number int) {
@@ -320,8 +369,24 @@ func (s *Store) ReArm(repo string, number int, headSHA string, commits []Commit)
 	e.ObservedHeldHeadSHA = headSHA
 	e.CommitSHAs, e.Authors = commitSets(commits)
 	e.Commented = false
+	e.ReHoldEventID = ReHoldUnproven
+	e.ReleasedHead, e.ReleasedBy = "", ""
 	e.UpdatedAt = now
 	s.saveLocked()
+}
+
+// RecordReHoldEvent binds a successful guard label write to its GitHub event.
+// The head check prevents a delayed lookup from attaching to a newer episode.
+func (s *Store) RecordReHoldEvent(repo string, number int, headSHA string, eventID int64) {
+	if headSHA == "" || eventID <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.entries[Key(repo, number)]; e != nil && e.HeadSHA == headSHA {
+		e.ReHoldEventID = eventID
+		s.saveLocked()
+	}
 }
 
 // IsHygieneMerge reports whether head is provably the merge-from-base the hive
@@ -641,6 +706,23 @@ type GateLift struct {
 	ActorIsHive bool
 	// ActorIsBot reports that a bot or GitHub App removed the label.
 	ActorIsBot bool
+	// DashboardActor is the person a hive-App-authored dashboard hold note
+	// names for this removal, when the hive removed the label for a release
+	// from the Hive dashboard (#20450). Empty otherwise.
+	DashboardActor string
+}
+
+// WithTrustedDashboardActor reads a hive lift as the human lift it was when
+// the hive removed the gate label for a person who released the hold from
+// the Hive dashboard and trusted reports that person a trusted merger now
+// (#20450). Every other lift is returned unchanged, so a hive or bot lift
+// without such a record still fails closed.
+func (l GateLift) WithTrustedDashboardActor(trusted func(string) bool) GateLift {
+	if !l.ActorIsHive || strings.TrimSpace(l.DashboardActor) == "" || trusted == nil || !trusted(l.DashboardActor) {
+		return l
+	}
+	l.ActorIsHive, l.ActorIsBot = false, false
+	return l
 }
 
 // LiftCoversCurrentHead reports whether the gate lift reviewed the PR's
@@ -736,7 +818,7 @@ func CommentBody(d Drift) string {
 	}
 
 	b.WriteString("A human should review the FULL diff at the current head — a rebase or force-push renames every commit, so everything above needs eyes even if it looks familiar. ")
-	b.WriteString("Removing the hold label after that review is the fresh approval: the guard has re-pinned its snapshot to the current head, so a clean lift re-opens the merge lanes.\n")
+	b.WriteString("To lift this re-hold, remove the `" + ReHoldLabel + "` label after reviewing, or submit an approval of the current head as a trusted merger. Other hold labels and merge requirements still apply.\n")
 	return b.String()
 }
 

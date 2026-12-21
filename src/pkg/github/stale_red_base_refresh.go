@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	gh "github.com/google/go-github/v72/github"
+	"github.com/hivecommons/hive/pkg/escalation"
 	"github.com/hivecommons/hive/pkg/writeback"
 )
 
@@ -41,6 +43,17 @@ type StaleRedBaseState struct {
 	// running or completed). The stale-red verdict does not read it; the
 	// missing-check refresh takes it as evidence that a check exists today.
 	Reported map[string]bool
+	// SucceededAt is when each latest run that concluded "success" finished
+	// (absent for any other conclusion, skipped and neutral included, or
+	// when GitHub gave no time). Only the dependency-bot red-CI issue reads
+	// it, to require a real pass on the base no older than the PR's failure;
+	// the stale-red and missing-check paths read Completed and Red as before.
+	SucceededAt map[string]time.Time
+	// SucceededStartedAt is when each of those successful runs started.
+	// The dependency-bot red-CI issue's base proof must have started after
+	// the PR's failure did: a base run that started before the breakage
+	// proves nothing about it, however late it finished.
+	SucceededStartedAt map[string]time.Time
 }
 
 // StaleRedBaseVerdict is what the base tip says about a PR's failing checks.
@@ -92,13 +105,23 @@ func (c *Client) StaleRedBaseStateFor(ctx context.Context, repo, baseRef string)
 	if err != nil || !exists {
 		return StaleRedBaseState{}, exists, err
 	}
+	st, err := c.staleRedBaseStateAt(ctx, repo, sha)
+	if err != nil {
+		return StaleRedBaseState{}, true, err
+	}
+	return st, true, nil
+}
+
+// staleRedBaseStateAt reads the latest completed check run per name on the
+// commit sha (meta checks excluded).
+func (c *Client) staleRedBaseStateAt(ctx context.Context, repo, sha string) (StaleRedBaseState, error) {
 	owner, name := c.splitRepo(repo)
 	var all []*gh.CheckRun
 	opts := &gh.ListCheckRunsOptions{ListOptions: gh.ListOptions{PerPage: 100}}
 	for {
 		runs, resp, err := c.client.Checks.ListCheckRunsForRef(ctx, owner, name, sha, opts)
 		if err != nil {
-			return StaleRedBaseState{}, true, fmt.Errorf("listing check runs on %s/%s@%s: %w", owner, name, shortSHA(sha), err)
+			return StaleRedBaseState{}, fmt.Errorf("listing check runs on %s/%s@%s: %w", owner, name, shortSHA(sha), err)
 		}
 		if runs != nil {
 			all = append(all, runs.CheckRuns...)
@@ -108,7 +131,7 @@ func (c *Client) StaleRedBaseStateFor(ctx context.Context, repo, baseRef string)
 		}
 		opts.Page = resp.NextPage
 	}
-	st := StaleRedBaseState{SHA: sha, Completed: map[string]bool{}, Red: map[string]bool{}, Reported: map[string]bool{}}
+	st := StaleRedBaseState{SHA: sha, Completed: map[string]bool{}, Red: map[string]bool{}, Reported: map[string]bool{}, SucceededAt: map[string]time.Time{}, SucceededStartedAt: map[string]time.Time{}}
 	for _, cr := range latestCheckRunsByNameAndApp(all) {
 		n := cr.GetName()
 		if n == "" || isMetaCheck(n) {
@@ -119,11 +142,68 @@ func (c *Client) StaleRedBaseStateFor(ctx context.Context, repo, baseRef string)
 			continue
 		}
 		st.Completed[n] = true
+		if at := cr.GetCompletedAt().Time; cr.GetConclusion() == "success" && !at.IsZero() {
+			st.SucceededAt[n] = at
+			if started := cr.GetStartedAt().Time; !started.IsZero() {
+				st.SucceededStartedAt[n] = started
+			}
+		}
 		if checkConclusionIsRed(cr.GetConclusion()) {
 			st.Red[n] = true
 		}
 	}
-	return st, true, nil
+	return st, nil
+}
+
+// StaleRedBehindBy returns how many commits of baseSHA the head headSHA
+// lacks. It only reads (one compare): the stale-red pass asks it about a
+// dependency bot's branch, which the hive never updates itself; it asks the
+// bot to rebase instead (cmd/hive/stale_red_bot_rebase.go).
+func (c *Client) StaleRedBehindBy(ctx context.Context, repo, baseSHA, headSHA string) (int, error) {
+	if c == nil || c.client == nil {
+		return 0, ErrNoGitHubClient
+	}
+	owner, name := c.splitRepo(repo)
+	cmp, _, err := c.client.Repositories.CompareCommits(WithRESTCaller(ctx, "hive:stale_red_base_refresh"), owner, name, baseSHA, headSHA, &gh.ListOptions{PerPage: 1})
+	if err != nil {
+		return 0, fmt.Errorf("comparing %s/%s@%s with head %s: %w", owner, name, shortSHA(baseSHA), shortSHA(headSHA), err)
+	}
+	return cmp.GetBehindBy(), nil
+}
+
+// StaleRedNeedsHumanLabeledByApp reports whether the newest needs-human
+// labeled or unlabeled event on PR number in repo is a `labeled` by the
+// hive's App bot (latestLabelEventByApp). The stale-red pass reads it right
+// before asking a dependency bot to rebase a PR that the dependency-bot
+// sweep's own red-CI hand-off labelled, so a person who took the label off
+// and put it back is not overruled. A client with no App bot login reports
+// false.
+func (c *Client) StaleRedNeedsHumanLabeledByApp(ctx context.Context, repo string, number int) (bool, error) {
+	if c == nil || c.client == nil {
+		return false, ErrNoGitHubClient
+	}
+	owner, name := c.splitRepo(repo)
+	byApp, _, err := c.latestLabelEventByApp(WithRESTCaller(ctx, "hive:stale_red_base_refresh"), owner, name, number, escalation.NeedsHumanLabel)
+	return byApp, err
+}
+
+// CommitCommittedAt returns the committer date of sha in repo. A commit
+// cannot be pushed before it is committed, so a base tip committed after a
+// check run completed reached the base after that run.
+func (c *Client) CommitCommittedAt(ctx context.Context, repo, sha string) (time.Time, error) {
+	if c == nil || c.client == nil {
+		return time.Time{}, ErrNoGitHubClient
+	}
+	owner, name := c.splitRepo(repo)
+	commit, _, err := c.client.Git.GetCommit(WithRESTCaller(ctx, "hive:stale_red_base_refresh"), owner, name, sha)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("reading commit %s/%s@%s: %w", owner, name, shortSHA(sha), err)
+	}
+	at := commit.GetCommitter().GetDate().Time
+	if at.IsZero() {
+		return time.Time{}, fmt.Errorf("reading commit %s/%s@%s: no committer date", owner, name, shortSHA(sha))
+	}
+	return at, nil
 }
 
 // StaleRedRefreshOutcome is what RefreshStaleRedPR did for one PR.
@@ -150,6 +230,20 @@ type StaleRedRefreshOutcome struct {
 // first. A repository whose base refresh belongs to the automerge
 // preparation front (auto_merge.require_current_base) is left to it.
 func (c *Client) RefreshStaleRedPR(ctx context.Context, pr PullRequest, base StaleRedBaseState) (StaleRedRefreshOutcome, error) {
+	// Queue-aware base sync (hivecommons/hive#22646): on a queue-gated base
+	// the merge queue re-tests on the current base, so this sync would only
+	// restart the PR's CI; enforce leaves the branch behind. Like the push
+	// relay's guard (#22648) the writer consults the verdict only in
+	// enforce, the only mode that refuses a base sync. The missing-check
+	// refresh is not gated: a head that never ran a newly required check
+	// stays allowed its one refresh.
+	if c.QueueAwareBaseSyncEnforced() {
+		if d := c.ShouldSkipBaseSync(ctx, BaseSyncCandidate{
+			Repo: pr.Repo, Base: pr.BaseRef, Number: pr.Number, MergeState: pr.MergeableState,
+		}); d.Skip {
+			return StaleRedRefreshOutcome{Settled: true, Skipped: "queue-gated-base"}, nil
+		}
+	}
 	return c.refreshPRBehindBase(ctx, pr, base.SHA, "hive:stale_red_base_refresh", "failing checks green on the base tip")
 }
 

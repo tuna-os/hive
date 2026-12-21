@@ -106,28 +106,37 @@ func TestRouteHumanFixEvidence(t *testing.T) {
 	}
 }
 
-// TestRouteHumanPendingStaysAtReview: no current-head verdict, or a head
-// nothing has reported on yet, is 050 — never 090.
+// TestRouteHumanPendingStaysAtReview: no current-head verdict, on any head
+// or one nothing has reported on yet, is 050; an approved head nothing has
+// reported on is 060. Never 090 either way.
 func TestRouteHumanPendingStaysAtReview(t *testing.T) {
 	e := readyEvidence()
 	e.Verdict = VerdictPending
 	if r := RouteHuman(e); r.Stage != ReviewPending {
 		t.Fatalf("pending verdict route = %+v", r)
 	}
-	e = readyEvidence()
 	e.HeadFresh = true
 	e.Checks = CheckSummary{Known: true}
 	if r := RouteHuman(e); r.Stage != ReviewPending {
-		t.Fatalf("fresh head route = %+v", r)
+		t.Fatalf("fresh head + pending verdict route = %+v", r)
 	}
-	// A fresh head with a hold still waits for the verdict first.
+	// A fresh head with an approve verdict for it was 050 "no reviewer
+	// verdict" here, which the same head left for 060 whenever the check
+	// read failed. The reviewer has answered for this head, so it waits at
+	// 060 for its checks, still never 090.
+	e = readyEvidence()
+	e.HeadFresh = true
+	e.Checks = CheckSummary{Known: true}
+	if r := RouteHuman(e); r.Stage != Reviewed || !containsString(r.Reasons, "no check has reported on this head yet") {
+		t.Fatalf("fresh head + approve route = %+v", r)
+	}
+	// A hold rides the same 060 as a gate.
 	e.Holds = []string{"hold"}
-	if r := RouteHuman(e); r.Stage != ReviewPending {
-		t.Fatalf("fresh head + hold route = %+v", r)
+	if r := RouteHuman(e); r.Stage != Reviewed || len(r.Gates) == 0 {
+		t.Fatalf("fresh head + approve + hold route = %+v", r)
 	}
-	// Unless the verdict for that head is already requires_human: the
-	// reviewer has answered, so the PR is a decision, not a wait
-	// (hivecommons/hive#13115).
+	// A requires_human verdict for that head is an answer as well: the PR
+	// is a decision, not a wait (hivecommons/hive#13115).
 	e = readyEvidence()
 	e.HeadFresh = true
 	e.Checks = CheckSummary{Known: true}
@@ -141,32 +150,118 @@ func TestRouteHumanPendingStaysAtReview(t *testing.T) {
 	}
 }
 
-// TestRouteHumanGates: a sentinel alert or a hold-class label is a gate,
-// not a stage (hivecommons/hive#17327). A green, reviewed head keeps 090
-// with the gate in Reasons and Gates so the entry comment and the
-// decision popover still explain the stop; the lanes refuse the merge on
-// the label itself.
+func TestRouteHumanPausedReviewersWait(t *testing.T) {
+	e := readyEvidence()
+	e.Verdict, e.ReviewPaused = VerdictPending, true
+	r := RouteHuman(e)
+	if r.Stage != ReviewPending || len(r.Reasons) != 1 || r.Reasons[0] != ReviewersPausedReason {
+		t.Fatalf("paused reviewers = %+v", r)
+	}
+	for _, want := range []string{"reviewer agents are paused", "Claude sign-in expired", "signs the hive back in"} {
+		if !strings.Contains(r.Reasons[0], want) {
+			t.Fatalf("pause reason missing %q: %s", want, r.Reasons[0])
+		}
+	}
+	if strings.Contains(r.Reasons[0], "never") || strings.Contains(r.Reasons[0], "no reviewer agent is configured") {
+		t.Fatalf("pause described as permanent: %+v", r)
+	}
+	e.Verdict = VerdictApproved
+	if r := RouteHuman(e); r.Stage != ReadyForHumanMerge {
+		t.Fatalf("pause must not erase an approval: %+v", r)
+	}
+	e.Verdict = VerdictRequiresHuman
+	if r := RouteHuman(e); r.Stage != NeedsDecision {
+		t.Fatalf("pause must not erase a real decision: %+v", r)
+	}
+	e.Verdict, e.DecisionParked = VerdictPending, true
+	if r := RouteHuman(e); r.Stage != NeedsDecision {
+		t.Fatalf("pause must not release an explicit decision park: %+v", r)
+	}
+}
+
+// TestRouteHumanApprovedFreshHeadIsReviewed: a sentinel-blocked
+// contributor PR whose head the reviewer approved, while its workflow runs
+// wait for a maintainer's "Approve and run", so nothing has reported on
+// it. The route is 060 with the sentinel as the gate whether the check
+// read succeeded (fresh head, required check missing or required set
+// unknown) or failed: the same head no longer flips 050 and 060 on the
+// read. A head with no verdict yet is still 050, and a requires_human
+// verdict still asks for the decision.
+func TestRouteHumanApprovedFreshHeadIsReviewed(t *testing.T) {
+	const sentinelGate = "a sentinel alert is open on this PR"
+	base := func() Evidence {
+		return Evidence{
+			Head:       "aff9bf545ee76ef183279676b17eb59f2bcc7a01",
+			Verdict:    VerdictApproved,
+			HeadFresh:  true,
+			Checks:     CheckSummary{Known: true, Missing: []string{"Unit tests"}},
+			Sentinel:   true,
+			Cause:      CauseTrust,
+			AuthorKind: authorkind.Clanker,
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*Evidence)
+		want   Stage
+		reason string
+	}{
+		{"fresh head, required check missing", func(*Evidence) {}, Reviewed, "no check has reported on this head yet"},
+		{"fresh head, required set unknown", func(e *Evidence) { e.Checks.Missing = nil }, Reviewed, "no check has reported on this head yet"},
+		{"check read failed", func(e *Evidence) { e.HeadFresh, e.Checks = false, CheckSummary{} }, Reviewed, "checks could not be read"},
+		{"fresh head, no verdict yet", func(e *Evidence) { e.Verdict = VerdictPending }, ReviewPending, "no reviewer verdict for this head yet"},
+		{"fresh head, requires_human", func(e *Evidence) { e.Verdict = VerdictRequiresHuman }, NeedsDecision, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := base()
+			tc.mutate(&e)
+			r := RouteHuman(e)
+			if r.Stage != tc.want {
+				t.Fatalf("stage = %v, want %v (route %+v)", r.Stage, tc.want, r)
+			}
+			if r.Stage == ReadyForHumanMerge {
+				t.Fatalf("route = %+v: a head nothing has reported on is never 090", r)
+			}
+			if tc.reason != "" && !containsString(r.Reasons, tc.reason) {
+				t.Fatalf("reasons = %v, want %q", r.Reasons, tc.reason)
+			}
+			if !containsString(r.Gates, sentinelGate) {
+				t.Fatalf("gates = %v, want the sentinel gate kept", r.Gates)
+			}
+		})
+	}
+}
+
+// TestRouteHumanGates: holds prevent 090, while a sentinel alone remains a
+// gate on the progress stage. Earlier author and pending stages are preserved.
 func TestRouteHumanGates(t *testing.T) {
 	cases := []struct {
 		name   string
 		mutate func(*Evidence)
 		want   string
+		stage  Stage
 	}{
-		{"sentinel", func(e *Evidence) { e.Sentinel = true }, "a sentinel alert is open on this PR"},
-		{"hold", func(e *Evidence) { e.Holds = Holds([]string{"Hold", "kind/bug"}) }, "the `hold` label is set"},
-		{"do-not-merge family", func(e *Evidence) { e.Holds = Holds([]string{"do-not-merge/work-in-progress"}) }, "the `do-not-merge/work-in-progress` label is set"},
-		{"needs-decision", func(e *Evidence) { e.Holds = Holds([]string{"needs-decision"}) }, "the `needs-decision` label is set"},
+		{"sentinel", func(e *Evidence) { e.Sentinel = true }, "a sentinel alert is open on this PR", ReadyForHumanMerge},
+		{"hold", func(e *Evidence) { e.Holds = Holds([]string{"Hold", "kind/bug"}) }, "the `hold` label is set", NeedsDecision},
+		{"do-not-merge family", func(e *Evidence) { e.Holds = Holds([]string{"do-not-merge/work-in-progress"}) }, "the `do-not-merge/work-in-progress` label is set", NeedsDecision},
+		{"needs-decision", func(e *Evidence) { e.Holds = Holds([]string{"needs-decision"}) }, "the `needs-decision` label is set", NeedsDecision},
+		{"ready-for-review", func(e *Evidence) { e.Holds = Holds([]string{"ready-for-review"}) }, "the `ready-for-review` label is set", ReadyForHumanMerge},
+		{"decision-needed", func(e *Evidence) { e.Holds = Holds([]string{"decision-needed"}) }, "the `decision-needed` label is set", NeedsDecision},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := readyEvidence()
 			tc.mutate(&e)
 			r := RouteHuman(e)
-			if r.Stage != ReadyForHumanMerge || !containsString(r.Reasons, tc.want) || !containsString(r.Gates, tc.want) {
+			if r.Stage != tc.stage || !containsString(r.Reasons, tc.want) || !containsString(r.Gates, tc.want) {
 				t.Fatalf("route = %+v", r)
 			}
-			got := ReadyComment(r, "`role/newcomer`")
-			if !strings.Contains(got, "Held: "+tc.want+". The hive never merges this head while the gate stands.") || strings.Contains(got, "Blocked only by") {
+			if tc.stage == NeedsDecision {
+				if got := DecisionActions(r); !strings.Contains(got, "remove that label") {
+					t.Fatalf("DecisionActions = %q", got)
+				}
+			} else if got := ReadyComment(r, "`role/newcomer`"); !strings.Contains(got, "Held: "+tc.want+". The hive never merges this head while the gate stands.") || strings.Contains(got, "Blocked only by") {
 				t.Fatalf("ReadyComment = %q", got)
 			}
 			// The gate rides every stage: CI pending keeps 060, no verdict
@@ -193,8 +288,8 @@ func TestRouteHumanGates(t *testing.T) {
 	e.Sentinel = true
 	e.Holds = []string{"hold"}
 	r := RouteHuman(e)
-	if len(r.Gates) != 2 || !strings.Contains(ReadyComment(r, ""), "Held: a sentinel alert is open on this PR; the `hold` label is set.") {
-		t.Fatalf("multi-gate route = %+v / %q", r, ReadyComment(r, ""))
+	if r.Stage != NeedsDecision || len(r.Gates) != 2 || !strings.Contains(DecisionActions(r), "remove that label") {
+		t.Fatalf("multi-gate route = %+v / %q", r, DecisionActions(r))
 	}
 	// A hive superseding PR's own hard stop already names the gate at 085.
 	hs := readyEvidence()
@@ -257,10 +352,9 @@ func TestRouteHumanDecision(t *testing.T) {
 // human decision (hivecommons/hive#14568, rationguard#401). It settles a
 // requires_human verdict, and with a manual-merge lane rule — the hive never
 // merges CI workflow edits itself — it moves the PR to 090 with the one
-// step left named: the merge click. Anything else still outstanding (the
-// sentinel label still on, a hold, a reviewer-less verdict, a fork guard)
-// keeps the 085 decision, and a rule the person has not approved stays
-// an open 085 as before.
+// step left named: the merge click. An outstanding hold, a reviewer-less
+// verdict, or a fork guard keeps the 085 decision. A sentinel alone remains
+// a gate on 090; a rule the person has not approved stays 085 as before.
 func TestRouteHumanApproved(t *testing.T) {
 	const workflow = "the PR edits CI workflow / action files, which the lane never merges unattended"
 	manual := func(e *Evidence) {
@@ -330,9 +424,8 @@ func TestRouteHumanApproved(t *testing.T) {
 				e.HumanApprover, e.Holds = "octocat", Holds([]string{"hold"})
 				manual(e)
 			},
-			wantStage: ReadyForHumanMerge, wantManual: true,
-			wantLaneReason: "contributor-lane:workflow-path" + HumanApprovedReasonSuffix + "octocat",
-			wantReason:     "the `hold` label is set",
+			wantStage:  NeedsDecision,
+			wantReason: "the `hold` label is set",
 		},
 		{
 			name:       "approved but no reviewer configured",
@@ -563,17 +656,15 @@ func TestDecisionCommentNamesActionsPerLane(t *testing.T) {
 		t.Fatalf("contributor-lane comment promises a hive push:\n%s", got)
 	}
 
-	// A hold-class label is a gate riding the head's real stage, not an 085
-	// park (hivecommons/hive#17327): the entry comment names each label a
-	// person must lift and never offers an approval as the way out.
+	// Holds on otherwise ready heads park at 085 until their labels are lifted.
 	held := readyEvidence()
 	held.SelfAuthored = true
 	held.Holds = Holds([]string{"hold", "do-not-merge/wip"})
 	r = RouteHuman(held)
-	if r.Stage != ReadyForHumanMerge || len(r.Gates) != 2 {
+	if r.Stage != NeedsDecision || len(r.Gates) != 2 {
 		t.Fatalf("hold route = %+v", r)
 	}
-	if got := ReadyComment(r, ""); !strings.Contains(got, "Held: the `do-not-merge/wip` label is set; the `hold` label is set.") || !strings.Contains(got, "lift the hold") {
+	if got := DecisionComment(r); !strings.Contains(got, "do-not-merge/wip") || !strings.Contains(got, "`hold`") {
 		t.Fatalf("held comment does not name the labels to clear:\n%s", got)
 	} else if strings.Contains(got, "approve this head") {
 		t.Fatalf("held comment offers an approval as the way out:\n%s", got)
@@ -788,7 +879,7 @@ func TestRouteHumanForkGuard(t *testing.T) {
 	e.ForkGuard = []string{"Canary"}
 	r := RouteHuman(e)
 	const want = "check `Canary` refuses pull requests from a fork, so neither the author nor the hive can turn it green: a maintainer must push this branch to the repository (or run or approve it for head `abc1234` as the repository requires). A run that passed on an earlier head does not cover `abc1234`, even when the change itself is the same: a rebase or a merge of the base changes the code the check runs. The check's own failure message on this head says what to run"
-	if r.Stage != NeedsDecision || r.LaneReason != "" || !containsString(r.Reasons, want) {
+	if r.Stage != NeedsDecision || r.LaneReason != LaneReasonForkGuardPrefix+"Canary" || !containsString(r.Reasons, want) {
 		t.Fatalf("fork-guard route = %+v", r)
 	}
 	if containsString(r.Reasons, decisionConsequenceReason) {
@@ -801,8 +892,20 @@ func TestRouteHumanForkGuard(t *testing.T) {
 	two.ForkGuard = []string{"Canary", "Publish"}
 	two.Checks.Red = []string{"Canary", "Publish"}
 	const wantTwo = "checks `Canary`, `Publish` refuse pull requests from a fork, so neither the author nor the hive can turn them green: a maintainer must push this branch to the repository (or run or approve them for head `abc1234` as the repository requires). A run that passed on an earlier head does not cover `abc1234`, even when the change itself is the same: a rebase or a merge of the base changes the code the checks run. Each check's own failure message on this head says what to run"
-	if r := RouteHuman(two); r.Stage != NeedsDecision || !containsString(r.Reasons, wantTwo) {
+	if r := RouteHuman(two); r.Stage != NeedsDecision || r.LaneReason != LaneReasonForkGuardPrefix+"Canary,Publish" || !containsString(r.Reasons, wantTwo) {
 		t.Fatalf("two fork-guard checks route = %+v", r)
+	}
+	// The fork guard is the recorded reason whatever lane reason handed the
+	// PR over (a gate such as sentinel-blocked, projectbluefin/utah-packages
+	// #1258); a requires_human question owed beside it keeps the verdict's.
+	gate := e
+	gate.Cause, gate.LaneReason, gate.Sentinel = CauseTrust, "contributor-lane:sentinel-blocked", true
+	if r := RouteHuman(gate); r.Stage != NeedsDecision || r.LaneReason != LaneReasonForkGuardPrefix+"Canary" || !containsString(r.Reasons, want) || !containsString(r.Gates, "a sentinel alert is open on this PR") {
+		t.Fatalf("fork-guard route under a sentinel gate = %+v", r)
+	}
+	asks := forkGuardFenceEvidence()
+	if r := RouteHuman(asks); r.Stage != NeedsDecision || r.LaneReason != "" {
+		t.Fatalf("fork guard beside a requires_human question: route = %+v, want 085 with no fork-guard reason", r)
 	}
 	e.Checks.Red = []string{"Canary", "unit"}
 	if r := RouteHuman(e); r.Stage != ReturnedToContributor || r.LaneReason != "check-failing:unit" || !containsString(r.Reasons, "red checks: unit") {
@@ -815,16 +918,17 @@ func TestRouteHumanForkGuard(t *testing.T) {
 	}
 }
 
-// hivecommons/hive#15202: a requires_human verdict on a PR a person pushed
-// themselves routes to 071 Needs author with the reviewer's question (the
-// human the reviewer wants IS the author), never to 085 and never to
-// adoption. A conflicting head names the rebase. A hive or clanker PR, a
-// trusted approval, a hold, a sentinel or a lane rule keep the 085 route.
-func TestRouteHumanAuthorOwesAnswer(t *testing.T) {
+// hivecommons/hive#20750: a requires_human verdict on a PR a person pushed
+// themselves is the maintainer's decision (085), the same as on a hive or
+// clanker PR. It used to route to 071 Needs author (hivecommons/hive#15202),
+// leaving the question with an author who cannot settle it. A conflicting
+// head is still the author's to rebase (071); a hold or sentinel rides the
+// 085 route as a gate; no route emits the retired 071 reason.
+func TestRouteHumanPersonRequiresHumanIsDecision(t *testing.T) {
 	human := func(e *Evidence) {
 		e.AuthorKind = authorkind.Human
 		e.Verdict = VerdictRequiresHuman
-		e.Cause, e.CauseReason = CauseDecision, "contributor-lane:decision-requested"
+		e.Cause, e.CauseReason = CauseDecision, ""
 		e.DecisionQuestion = "@clubanderson should this land before the freeze?"
 	}
 	cases := []struct {
@@ -834,19 +938,19 @@ func TestRouteHumanAuthorOwesAnswer(t *testing.T) {
 		wantLane   string
 		wantReason string
 	}{
-		{"human author question → 071", func(e *Evidence) {}, NeedsAuthor, LaneReasonReviewerQuestion, "reviewer question: @clubanderson should this land before the freeze?"},
-		{"human author summary → 071", func(e *Evidence) {
+		{"human author question → 085", func(e *Evidence) {}, NeedsDecision, "", "reviewer question: @clubanderson should this land before the freeze?"},
+		{"human author summary → 085", func(e *Evidence) {
 			e.DecisionQuestion = ""
 			e.HumanSummaries = []string{"security requires human: confirm the token scope"}
-		}, NeedsAuthor, LaneReasonReviewerQuestion, "reviewer summary: security requires human: confirm the token scope"},
+		}, NeedsDecision, "", "reviewer summary: security requires human: confirm the token scope"},
 		{"human author conflicting → 071 needs rebase", func(e *Evidence) { e.Conflict = true }, NeedsAuthor, LaneReasonConflicting, "merge conflict with the base branch"},
-		{"human author no cause reason → 071", func(e *Evidence) { e.Cause, e.CauseReason = CauseTrust, "" }, NeedsAuthor, LaneReasonReviewerQuestion, "the reviewer asked the author a question @abc1234"},
-		{"clanker author keeps 085", func(e *Evidence) { e.AuthorKind = authorkind.Clanker }, NeedsDecision, "", "the reviewer swarm returned `requires_human` @abc1234"},
-		{"hive author keeps 085", func(e *Evidence) { e.AuthorKind = authorkind.Hive }, NeedsDecision, "", "the reviewer swarm returned `requires_human` @abc1234"},
-		{"self-authored keeps 085", func(e *Evidence) { e.SelfAuthored = true }, NeedsDecision, "", "the reviewer swarm returned `requires_human` @abc1234"},
-		{"hold rides the author route as a gate", func(e *Evidence) { e.Holds = Holds([]string{"hold"}) }, NeedsAuthor, LaneReasonReviewerQuestion, "reviewer question: @clubanderson should this land before the freeze?"},
-		{"sentinel rides the author route as a gate", func(e *Evidence) { e.Sentinel = true }, NeedsAuthor, LaneReasonReviewerQuestion, "reviewer question: @clubanderson should this land before the freeze?"},
-		{"lane rule keeps 085", func(e *Evidence) { e.CauseReason = "the lane excludes `workflow-paths` edits" }, NeedsDecision, "", "the lane excludes `workflow-paths` edits"},
+		{"human author no cause reason → 085", func(e *Evidence) { e.Cause, e.CauseReason = CauseTrust, "" }, NeedsDecision, "", "the reviewer swarm returned `requires_human` @abc1234"},
+		{"clanker author → 085", func(e *Evidence) { e.AuthorKind = authorkind.Clanker }, NeedsDecision, "", "the reviewer swarm returned `requires_human` @abc1234"},
+		{"hive author → 085", func(e *Evidence) { e.AuthorKind = authorkind.Hive }, NeedsDecision, "", "the reviewer swarm returned `requires_human` @abc1234"},
+		{"self-authored → 085", func(e *Evidence) { e.SelfAuthored = true }, NeedsDecision, "", "the reviewer swarm returned `requires_human` @abc1234"},
+		{"hold rides the decision as a gate", func(e *Evidence) { e.Holds = Holds([]string{"hold"}) }, NeedsDecision, "", "reviewer question: @clubanderson should this land before the freeze?"},
+		{"sentinel rides the decision as a gate", func(e *Evidence) { e.Sentinel = true }, NeedsDecision, "", "reviewer question: @clubanderson should this land before the freeze?"},
+		{"lane rule → 085", func(e *Evidence) { e.CauseReason = "the lane excludes `workflow-paths` edits" }, NeedsDecision, "", "the lane excludes `workflow-paths` edits"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -860,10 +964,13 @@ func TestRouteHumanAuthorOwesAnswer(t *testing.T) {
 			if tc.wantLane != "" && r.LaneReason != tc.wantLane {
 				t.Fatalf("lane reason = %q want %q (%+v)", r.LaneReason, tc.wantLane, r)
 			}
+			if r.LaneReason == LaneReasonReviewerQuestion {
+				t.Fatalf("route emitted the retired 071 reason: %+v", r)
+			}
 		})
 	}
-	// A trusted merger's approval on the head still settles the verdict
-	// ahead of the author route.
+	// A trusted merger's approval on the head still settles the verdict:
+	// neither 071 nor 085.
 	e := readyEvidence()
 	human(&e)
 	e.HumanApprover = "clubanderson"
@@ -1063,7 +1170,7 @@ func TestDecisionActionsHumanMergePathOwnerApproval(t *testing.T) {
 	for _, want := range []string{
 		"Needs a decision, not a merge",
 		"a trusted merger approves this head (`abc1234`) with a GitHub **Approve** review, a `/hive decision approve` reply",
-		"or a `/hive approve` reply; that releases the hive's hold for this repository's human-merge paths",
+		"or a `/hive approve` reply; that releases the hive's `needs-owner-merge` label for this repository's human-merge paths",
 		"the hive merges the PR once the other gates clear",
 		"A new push needs a new approval",
 	} {
@@ -1082,5 +1189,94 @@ func TestDecisionActionsHumanMergePathOwnerApproval(t *testing.T) {
 	stray.ApprovalReleasesPathHold = true
 	if r := RouteHuman(stray); r.ApprovalReleasesPathHold || strings.Contains(DecisionActions(r), "human-merge paths") {
 		t.Fatalf("path-hold release offered without a manual-merge reason: %+v", r)
+	}
+}
+
+// A lane sends a merge only after its own CI gate passed, and GitHub then
+// refused it for something a person has to do (an approving review, a merge
+// method, open review conversations). A check still red on the head is one
+// the lane merges past, so it does not send the PR to a repair stage: the
+// route is the 085 that asks for the person's step, with the red check in
+// the head digest. A dependency bot's pull requests refused for missing
+// approvals read 070 fixing under an optional check instead, and the
+// approval was never asked for.
+func TestRouteHumanMergeRefusedKeepsDecisionOverRedCheck(t *testing.T) {
+	const cause = "GitHub refused the merge: branch protection requires an approving review"
+	refused := func() Evidence {
+		e := readyEvidence()
+		e.Cause, e.CauseReason, e.LaneReason = CauseDecision, cause, "merge-refused:review-required"
+		e.Checks = CheckSummary{Total: 3, Green: 2, Red: []string{"e2e"}, Known: true}
+		e.MergeRefused = true
+		return e
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Evidence)
+	}{
+		{"self-authored", func(e *Evidence) { e.SelfAuthored = true }},
+		{"clanker", func(e *Evidence) { e.AuthorKind = authorkind.Clanker }},
+		{"human", func(e *Evidence) { e.AuthorKind = authorkind.Human }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := refused()
+			tc.mutate(&e)
+			r := RouteHuman(e)
+			if r.Stage != NeedsDecision || r.LaneReason != "" || !containsString(r.Reasons, cause) {
+				t.Fatalf("route = %+v, want 085 naming GitHub's refusal with the lane's reason kept", r)
+			}
+			for _, reason := range r.Reasons {
+				if strings.HasPrefix(reason, "red checks:") {
+					t.Fatalf("route asks the author to fix a check the lane merges past: %+v", r)
+				}
+			}
+			if !strings.Contains(r.Summary, "2/3 checks green, red: e2e") {
+				t.Fatalf("summary = %q, want the red check named", r.Summary)
+			}
+			if got := DecisionComment(r); !strings.Contains(got, cause) || !strings.Contains(got, "2/3 checks green, red: e2e") {
+				t.Fatalf("DecisionComment = %q, want the refusal and the red check in the head digest", got)
+			}
+		})
+	}
+
+	// Without a refused merge the same head is red CI, as before.
+	e := refused()
+	e.SelfAuthored, e.MergeRefused = true, false
+	if r := RouteHuman(e); r.Stage != Fixing || r.LaneReason != "check-failing:e2e" {
+		t.Fatalf("red check without a refused merge: route = %+v, want 070 check-failing:e2e", r)
+	}
+
+	// What stops the merge itself still goes back to the author: GitHub
+	// lands no conflicting head, a missing sign-off is the author's to add,
+	// and a change request is theirs to answer.
+	e = refused()
+	e.SelfAuthored, e.Conflict = true, true
+	if r := RouteHuman(e); r.Stage != Fixing || r.LaneReason != LaneReasonConflicting || len(r.Reasons) != 1 {
+		t.Fatalf("conflict beside a refused merge: route = %+v, want 070 for the conflict alone", r)
+	}
+	e = refused()
+	e.SelfAuthored, e.DCO = true, DCONo
+	if r := RouteHuman(e); r.Stage != Fixing || r.LaneReason != LaneReasonDCOMissing || len(r.Reasons) != 1 {
+		t.Fatalf("missing DCO beside a refused merge: route = %+v, want 070 for the sign-off alone", r)
+	}
+	e = refused()
+	e.SelfAuthored, e.Verdict = true, VerdictChangesRequested
+	if r := RouteHuman(e); r.Stage != Fixing || r.LaneReason != LaneReasonChangesRequested || len(r.Reasons) != 1 {
+		t.Fatalf("changes requested beside a refused merge: route = %+v, want 070 for the verdict alone", r)
+	}
+	e = refused()
+	e.SelfAuthored, e.HumanChangeRequester = true, "alice"
+	if r := RouteHuman(e); r.Stage != Fixing || r.LaneReason != LaneReasonHumanChangesRequested || len(r.Reasons) != 1 {
+		t.Fatalf("a person's change request beside a refused merge: route = %+v, want 070 for that request alone", r)
+	}
+
+	// A fork guard red beside the refusal keeps its own 085 ask: the
+	// maintainer who approves the merge is the person who can run it, and
+	// the digest still names it.
+	e = refused()
+	e.AuthorKind = authorkind.Clanker
+	e.Checks = CheckSummary{Total: 3, Green: 2, Red: []string{"Canary"}, Known: true}
+	e.ForkGuard = []string{"Canary"}
+	if r := RouteHuman(e); r.Stage != NeedsDecision || r.LaneReason != LaneReasonForkGuardPrefix+"Canary" || !strings.Contains(r.Summary, "2/3 checks green, red: Canary") {
+		t.Fatalf("fork guard beside a refused merge: route = %+v, want 085 under %sCanary with the guard in the digest", r, LaneReasonForkGuardPrefix)
 	}
 }

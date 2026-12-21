@@ -14,6 +14,7 @@ import (
 	"time"
 
 	gh "github.com/google/go-github/v72/github"
+	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/forgestate"
 	"github.com/hivecommons/hive/pkg/sentinel"
 	"github.com/hivecommons/hive/pkg/writeback"
@@ -85,6 +86,20 @@ type SentinelSweepOptions struct {
 	// strict no-op. PRs the sentinel skips (unchanged heads, exempt authors)
 	// are not observed.
 	PatchObserver func(SentinelPatchObservation)
+	// PromotionsForRepo returns the auto_merge.promotions rules for one
+	// "owner/repo" (config.Config.PromotionRulesFor), and nil where the
+	// promotion merge lane does not run, so nothing is exempted where a
+	// person merges. A pull request one of them names whose source branch is
+	// protected and whose head tree is, read live, exactly the source
+	// branch's current tree (VerifyPromotion) is not flagged sensitive_path
+	// again (sentinel.PromotionExemptRules); every other rule still applies.
+	// Each exemption is logged and audited as a promotion_decision
+	// (decision=sentinel-exempt) with the head, source tip and tree, and the
+	// head is not remembered as evaluated, so the next pass checks it again.
+	// nil means no repository has a promotion rule.
+	PromotionsForRepo func(repo string) []config.PromotionRule
+	// AutoRefine is sentinel.auto_refine (#22248); the zero value is off.
+	AutoRefine config.SentinelAutoRefine
 }
 
 // sentinelEvaluatorForRepo is the evaluator config for one "owner/repo":
@@ -254,10 +269,44 @@ type SentinelSweepEvent struct {
 	Suppressed bool
 	// SuppressedReason is the gate's reason when Suppressed.
 	SuppressedReason string
+	// Cleared is set when HeadSHA matched no rule and the sweep removed the
+	// alert label the hive itself added for an earlier head's finding
+	// (hivecommons/hive#19262). Findings is empty; ClearedHead names the
+	// earlier head, whose finding stays recorded for audit.
+	Cleared     bool
+	ClearedHead string
+	// Released is set when a maintainer release of a sentinel hold was
+	// observed this pass (hivecommons/hive#22246): the label was removed
+	// after review (directly, or through a dashboard approval bound to the
+	// head) and the sweep honoured it. ReleasedBy names the releasing
+	// maintainer when the sweep could read it, and ReleaseRecords carries
+	// one (path, shape) entry per refinable flagged path for the Security
+	// tab's refinement proposals. Findings is empty and nothing was written
+	// to GitHub for the release itself.
+	Released       bool
+	ReleasedBy     string
+	ReleaseRecords []SentinelReleaseRecord
+	// AutoRefined lists the (path, shape) pairs opt-in auto-refinement
+	// (sentinel.auto_refine, #22248) refined because of this release, each
+	// journaled with its supporting releases. Empty unless enabled.
+	AutoRefined []SentinelAutoRefinement
 }
 
 // Rules lists the triggered rule names.
 func (e SentinelSweepEvent) Rules() []string { return sentinel.Rules(e.Findings) }
+
+// ReleaseRecordSummary renders the recorded (path, shape) pairs on one
+// line, "path (shape), …", or "none" for a release with no refinable path.
+func (e SentinelSweepEvent) ReleaseRecordSummary() string {
+	if len(e.ReleaseRecords) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(e.ReleaseRecords))
+	for _, r := range e.ReleaseRecords {
+		parts = append(parts, r.Path+" ("+r.Shape+")")
+	}
+	return strings.Join(parts, ", ")
+}
 
 // SentinelSweepResult summarizes one pass.
 type SentinelSweepResult struct {
@@ -265,6 +314,14 @@ type SentinelSweepResult struct {
 	Flagged    []SentinelSweepEvent
 	Notified   []SentinelSweepEvent
 	Remediated []SentinelSweepEvent
+	// Cleared lists PRs whose hive-added alert label was removed because
+	// the current head is clean (SentinelSweepEvent.Cleared).
+	Cleared []SentinelSweepEvent
+	// Released lists maintainer releases of sentinel holds the sweep
+	// observed and honoured this pass (SentinelSweepEvent.Released,
+	// hivecommons/hive#22246): the (path, shape) pairs they recorded feed
+	// the Security tab's refinement proposals.
+	Released []SentinelSweepEvent
 	// Suppressed lists findings the write-back gate kept off GitHub
 	// (dashboard/API only).
 	Suppressed []SentinelSweepEvent
@@ -281,7 +338,7 @@ type SentinelSweepResult struct {
 }
 
 func (r *SentinelSweepResult) actions() int {
-	return len(r.Flagged) + len(r.Notified) + len(r.Remediated)
+	return len(r.Flagged) + len(r.Notified) + len(r.Remediated) + len(r.Cleared) + len(r.Released)
 }
 
 // sentinelHeadsSeen remembers the head SHA each PR was last evaluated at so
@@ -296,6 +353,39 @@ type sentinelHeadsSeen struct {
 	seen   map[string]string
 	path   string
 	logger *slog.Logger
+	// promoted remembers, per pull request, the head the promotion
+	// exemption last applied to and the source tip it matched
+	// (sentinelPromotionExemption). In memory only: after a restart a head
+	// is judged against the current source again.
+	promoted map[string]sentinelPromotionMark
+}
+
+// sentinelPromotionMark is one exempted promotion head and the source tip
+// it matched.
+type sentinelPromotionMark struct {
+	head, source, sourceSHA string
+}
+
+func (s *sentinelHeadsSeen) rememberPromotion(key string, mark sentinelPromotionMark) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.promoted == nil {
+		s.promoted = map[string]sentinelPromotionMark{}
+	}
+	s.promoted[key] = mark
+}
+
+func (s *sentinelHeadsSeen) promotion(key string) (sentinelPromotionMark, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.promoted[key]
+	return m, ok
+}
+
+func (s *sentinelHeadsSeen) forgetPromotion(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.promoted, key)
 }
 
 // isSeen reports whether key was last evaluated at head without recording
@@ -305,6 +395,19 @@ func (s *sentinelHeadsSeen) isSeen(key, head string) bool {
 	defer s.mu.Unlock()
 	prev, ok := s.seen[key]
 	return ok && prev == head && head != ""
+}
+
+// forget drops key so its head is evaluated again on the next pass: a
+// labelled PR whose evaluation failed must not stay judged on a head the
+// sweep never finished reading.
+func (s *sentinelHeadsSeen) forget(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seen[key]; !ok {
+		return
+	}
+	delete(s.seen, key)
+	s.saveLocked()
 }
 
 func (s *sentinelHeadsSeen) unchanged(key, head string) bool {
@@ -646,6 +749,22 @@ func (c *Client) sentinelEvaluatePR(ctx context.Context, result *SentinelSweepRe
 		return
 	}
 	event.Repo = repo
+	if event.Cleared {
+		result.Cleared = append(result.Cleared, event)
+		result.ReposHit[repo]++
+		if opts.Audit != nil {
+			opts.Audit(event)
+		}
+		return
+	}
+	if event.Released {
+		result.Released = append(result.Released, event)
+		result.ReposHit[repo]++
+		if opts.Audit != nil {
+			opts.Audit(event)
+		}
+		return
+	}
 	c.recordReviewEvidenceSentinel(repo, pr, event.Findings, event.Blocked, time.Now())
 	if event.Suppressed {
 		result.Suppressed = append(result.Suppressed, event)
@@ -681,8 +800,18 @@ func (c *Client) trySentinelPR(ctx context.Context, displayRepo, owner, repo str
 		return SentinelSweepEvent{}, false, nil
 	}
 	if hasAlertLabel && decision.Block {
-		// Already alerted on; a maintainer has not cleared it yet.
-		return SentinelSweepEvent{}, false, nil
+		// The label is on. It used to end the evaluation here for good, so
+		// a finding on an early head kept the label on every later head
+		// (hivecommons/hive#19262). Now only a head this sweep already
+		// evaluated is skipped; a new head is judged on its own files.
+		if c.sentinelHeads.unchanged(key, head) {
+			return SentinelSweepEvent{}, false, nil
+		}
+		event, acted, err := c.trySentinelLabelledHead(ctx, displayRepo, owner, repo, pr, label, decision, opts)
+		if err != nil {
+			c.sentinelHeads.forget(key)
+		}
+		return event, acted, err
 	}
 	files, err := listPRFilesWithPatch(ctx, c.client, owner, repo, pr)
 	if err != nil {
@@ -692,7 +821,38 @@ func (c *Client) trySentinelPR(ctx context.Context, displayRepo, owner, repo str
 		c.observeSentinelPatch(ctx, owner, repo, pr, files, opts.PatchObserver)
 	}
 	findings := sentinel.Evaluate(sentinel.PR{Author: author, Title: pr.GetTitle(), Files: files}, opts.sentinelEvaluatorForRepo(owner+"/"+repo))
+	if len(findings) > 0 {
+		var exempted bool
+		findings, exempted = c.sentinelPromotionExemption(ctx, displayRepo, owner, repo, key, pr, findings, opts)
+		if exempted {
+			// Not a verdict on this head for good: the source branch can move
+			// on, a rule can be removed, the pull request can be retargeted.
+			// The next pass evaluates the head again.
+			c.sentinelHeads.forget(key)
+		}
+	}
+	// No findings: v5's clean-head path below clears a label the hive added
+	// for an earlier head (a trusted author's PR) before returning.
 	if len(findings) == 0 {
+		if hasAlertLabel {
+			// A trusted author's PR still wearing a label the hive added
+			// for an earlier head (before the author was trusted, say).
+			// Judged once per head, like the blocking path.
+			if c.sentinelHeads.unchanged(key, head) {
+				return SentinelSweepEvent{}, false, nil
+			}
+			event, acted, err := c.clearStaleSentinelAlert(ctx, displayRepo, owner, repo, pr, label)
+			if err != nil {
+				c.sentinelHeads.forget(key)
+			}
+			return event, acted, err
+		}
+		if !decision.Block {
+			// Only a trusted author's finding is folded into the status
+			// card, so only their PRs can carry a section naming an older
+			// head.
+			c.markSentinelNoticeSectionClean(ctx, displayRepo, number, head)
+		}
 		return SentinelSweepEvent{}, false, nil
 	}
 	event := SentinelSweepEvent{Number: number, Author: author, Title: pr.GetTitle(), HeadSHA: head, Findings: findings, Blocked: decision.Block, TrustedReason: decision.TrustedReason}
@@ -757,7 +917,19 @@ func (c *Client) trySentinelPR(ctx context.Context, displayRepo, owner, repo str
 		// which the first pass re-evaluated the unchanged head and
 		// re-labelled the cleared PR (#11686, seen on #11614). The clearance is remembered
 		// where it is durable: the marker comment itself.
-		return SentinelSweepEvent{}, false, nil
+		//
+		// The release is also what the feedback loop learns from
+		// (#22246): the (path, shape) pairs of this head's findings are
+		// recorded, observe-only, for the Security tab's refinement
+		// proposals. Naming the releaser costs a timeline read, made once
+		// per head per process; a failure records without the login.
+		releaser := c.resolveSentinelReleaser(ctx, owner, repo, number, head, label)
+		records := c.noteSentinelRelease(displayRepo, pr, findings, files, head, releaser, time.Now())
+		return SentinelSweepEvent{
+			Number: number, Author: author, Title: pr.GetTitle(), HeadSHA: head,
+			Released: true, ReleasedBy: releaser, ReleaseRecords: records,
+			AutoRefined: c.sentinelAutoRefineAfterRelease(records, opts),
+		}, true, nil
 	}
 	if decision.Block && !hasAlertLabel && origin > 0 && c.sentinelOriginCleared(ctx, owner, repo, origin, head, label) {
 		// The App's copy of a head a maintainer already cleared on the
@@ -782,6 +954,7 @@ func (c *Client) trySentinelPR(ctx context.Context, displayRepo, owner, repo str
 			return SentinelSweepEvent{}, false, err
 		}
 		note := fmt.Sprintf(sentinelClearedNote, clearedBy, label)
+		releaser := clearedBy
 		if !cleared {
 			// The removal came before this head, but a push that leaves
 			// every flagged change as reviewed (a merge of the base branch,
@@ -799,12 +972,21 @@ func (c *Client) trySentinelPR(ctx context.Context, displayRepo, owner, repo str
 				return SentinelSweepEvent{}, false, err
 			}
 			cleared, note = releasedBy != "", fmt.Sprintf(sentinelReleasedNote, releasedBy, label)
+			releaser = releasedBy
 		}
 		if cleared {
 			if err := c.recordSentinelClearance(ctx, owner, repo, number, note, markerBody); err != nil {
 				return SentinelSweepEvent{}, false, err
 			}
-			return SentinelSweepEvent{}, false, nil
+			// The release feeds the feedback loop (#22246): observe-only,
+			// after the durable clearance record, so a recording failure
+			// can never cost the head its clearance.
+			records := c.noteSentinelRelease(displayRepo, pr, findings, files, head, releaser, time.Now())
+			return SentinelSweepEvent{
+				Number: number, Author: author, Title: pr.GetTitle(), HeadSHA: head,
+				Released: true, ReleasedBy: releaser, ReleaseRecords: records,
+				AutoRefined: c.sentinelAutoRefineAfterRelease(records, opts),
+			}, true, nil
 		}
 	}
 	if !decision.Block {
@@ -841,6 +1023,7 @@ func (c *Client) trySentinelPR(ctx context.Context, displayRepo, owner, repo str
 	if err := c.EnsureIssueLabel(ctx, owner+"/"+repo, label, opts.LabelColor, opts.LabelDescription); err != nil {
 		return SentinelSweepEvent{}, false, fmt.Errorf("ensuring %s label: %w", label, err)
 	}
+	c.resyncSentinelLabelDescription(ctx, owner, repo, label, opts.LabelDescription)
 	_, resp, err := c.client.Issues.AddLabelsToIssue(ctx, owner, repo, number, []string{label}) // writeback:gated
 	c.noteWritebackOutcome(displayRepo, resp, err)
 	if err != nil {
@@ -853,6 +1036,113 @@ func (c *Client) trySentinelPR(ctx context.Context, displayRepo, owner, repo str
 	}
 	c.clearSentinelNoticeSection(ctx, displayRepo, number)
 	return event, true, nil
+}
+
+// sentinelPromotionExemption sets aside the sensitive_path finding
+// (sentinel.PromotionExemptRules) on a branch-promotion pull request: one an
+// auto_merge.promotions rule names (base, author, head ref) whose source
+// branch takes changes only through pull requests and whose head tree is,
+// read from GitHub now, exactly the source branch's current tree, in one of
+// the two accepted head shapes (VerifyPromotion).
+// A promotion carries every sensitive file the source changed, so the
+// finding would hold every promote. Every other finding is kept. Any
+// mismatch or read error keeps every finding: the pull request takes
+// today's path. The bool reports that the exemption applied, so the caller
+// does not remember the head as evaluated.
+//
+// The live check runs only for a pull request a rule names and only when
+// sensitive_path fired, so every other pull request costs nothing. The pull
+// request is read again after its files were listed (they are listed by
+// number): a head that moved in between keeps every finding.
+//
+// A head the exemption already applied to keeps it when the only change is
+// that the source branch moved on: the source tip it matched then is
+// remembered, and if that commit is still on the source (an ancestor of, or
+// equal to, the current tip; one compare), the head is an earlier reviewed
+// state of the source. Without this the flag a race put on the head would
+// outlive every later matching head, since only a person removes it. A
+// removed rule, a retarget, an unprotected source, a changed head or a
+// remembered tip no longer on the source (a rewrite) still flags.
+func (c *Client) sentinelPromotionExemption(ctx context.Context, displayRepo, owner, repo, key string, pr *gh.PullRequest, findings []sentinel.Finding, opts SentinelSweepOptions) ([]sentinel.Finding, bool) {
+	if opts.PromotionsForRepo == nil {
+		c.sentinelHeads.forgetPromotion(key)
+		return findings, false
+	}
+	if _, ok := PromotionRuleFor(opts.PromotionsForRepo(owner+"/"+repo), owner, repo, pr); !ok {
+		c.sentinelHeads.forgetPromotion(key)
+		return findings, false
+	}
+	kept, dropped := sentinel.WithoutPromotionExempt(findings)
+	if len(dropped) == 0 {
+		return findings, false
+	}
+	current, _, err := c.client.PullRequests.Get(WithRESTCaller(ctx, "hive:promotion_check"), owner, repo, pr.GetNumber())
+	if err != nil || current == nil || current.GetHead().GetSHA() != pr.GetHead().GetSHA() {
+		if c.logger != nil {
+			c.logger.Info("sentinel: promotion head moved or unreadable after its files were listed; findings stand", "repo", displayRepo, "pr", pr.GetNumber(), "head", pr.GetHead().GetSHA(), "error", err)
+		}
+		return findings, false
+	}
+	rule, ok := PromotionRuleFor(opts.PromotionsForRepo(owner+"/"+repo), owner, repo, current)
+	if !ok {
+		c.sentinelHeads.forgetPromotion(key)
+		return findings, false
+	}
+	check, err := VerifyPromotion(ctx, c.client, owner, repo, current, rule)
+	if !check.Matched && c.sentinelPromotionStillOnSource(ctx, owner, repo, key, rule, check) {
+		if c.logger != nil {
+			c.logger.Info("sentinel: the source moved on from the tip this head matched, which is still on the source; keeping the exemption", "repo", displayRepo, "pr", pr.GetNumber(), "head", check.HeadSHA, "source", rule.Source, "source_sha", check.SourceSHA, "reason", check.Reason)
+		}
+		c.RecordPromotionDecision(owner+"/"+repo, pr.GetNumber(), "sentinel-exempt-earlier-source", check)
+		return kept, true
+	}
+	if !check.Matched {
+		c.sentinelHeads.forgetPromotion(key)
+		if c.logger != nil {
+			c.logger.Info("sentinel: promotion check did not match; findings stand", "repo", displayRepo, "pr", pr.GetNumber(), "head", check.HeadSHA, "source", rule.Source, "source_sha", check.SourceSHA, "tree", check.TreeSHA, "head_tree", check.HeadTreeSHA, "reason", check.Reason, "error", err)
+		}
+		return findings, false
+	}
+	c.sentinelHeads.rememberPromotion(key, sentinelPromotionMark{head: check.HeadSHA, source: rule.Source, sourceSHA: check.SourceSHA})
+	exempt := sentinel.Rules(dropped)
+	remains := sentinel.Rules(kept)
+	if c.logger != nil {
+		c.logger.Info("sentinel: "+check.Summary(), "repo", displayRepo, "pr", pr.GetNumber(), "author", SafeGetLogin(pr.GetUser()), "head", check.HeadSHA, "source", rule.Source, "source_sha", check.SourceSHA, "tree", check.TreeSHA, "exempt_rules", strings.Join(exempt, ","), "remaining_rules", strings.Join(remains, ","))
+	}
+	c.RecordPromotionDecision(owner+"/"+repo, pr.GetNumber(), "sentinel-exempt", check)
+	return kept, true
+}
+
+// sentinelPromotionStillOnSource reports whether a head the exemption
+// already applied to failed this check only because a branch moved: the
+// same head, the same source, a check that read the protected source and
+// found a different tree or shape (not an unprotected source or a read
+// error), and either the source tip it matched then still an ancestor of,
+// or equal to, the current tip, or an unmoved source with a head that still
+// carries its tree (the target moved under a commit-tree head).
+func (c *Client) sentinelPromotionStillOnSource(ctx context.Context, owner, repo, key string, rule config.PromotionRule, check PromotionCheck) bool {
+	mark, ok := c.sentinelHeads.promotion(key)
+	if !ok || mark.head != check.HeadSHA || mark.source != rule.Source || check.SourceSHA == "" || check.Protection == "" {
+		return false
+	}
+	switch check.Reason {
+	case PromotionReasonTreeMismatch, PromotionReasonNotOnSource, PromotionReasonHeadShape:
+	default:
+		return false
+	}
+	if mark.sourceSHA == check.SourceSHA {
+		// The source has not moved. A commit-tree head that still carries
+		// the source tree fails only because the target moved under it (a
+		// hotfix landed while the promotion was open): its content is still
+		// exactly the reviewed source.
+		return check.Reason == PromotionReasonHeadShape && check.HeadTreeSHA != "" && check.HeadTreeSHA == check.TreeSHA
+	}
+	cmp, _, err := c.client.Repositories.CompareCommits(WithRESTCaller(ctx, "hive:promotion_check"), owner, repo, mark.sourceSHA, check.SourceSHA, &gh.ListOptions{PerPage: 1})
+	if err != nil {
+		return false
+	}
+	status := strings.ToLower(strings.TrimSpace(cmp.GetStatus()))
+	return cmp.GetBehindBy() == 0 && (status == "ahead" || status == "identical")
 }
 
 // sentinelWritebackItem is the gate's view of a PR read from GitHub.
@@ -913,6 +1203,9 @@ func listPRFilesWithPatch(ctx context.Context, client *gh.Client, owner, repo st
 				Additions: f.GetAdditions(),
 				Deletions: f.GetDeletions(),
 				Patch:     f.GetPatch(),
+				// The old path of a rename, so the path-keyed rules see a
+				// protected file renamed away (GHSA-g7f3-mc7r-ffvm).
+				PreviousPath: f.GetPreviousFilename(),
 			})
 		}
 		if resp == nil || resp.NextPage == 0 {
@@ -1005,4 +1298,26 @@ func SentinelComment(decision SentinelDecision, head, author string, findings []
 		fmt.Fprintf(&b, "\nHive did not add the `%s` label because this author is trusted. The finding remains recorded for audit and the dashboard Security tab; set `%s.trusted_authors_block: true` to require the blocking label for trusted authors too.\n", decision.Label, SentinelConfigKey)
 	}
 	return b.String()
+}
+
+// resyncSentinelLabelDescription moves a repo's sentinel label off the
+// pre-fix default description, which was over GitHub's 100-character cap and
+// made Prow label_sync abort. EnsureIssueLabel only creates, so without this
+// every repo that already carries the label would keep the long text. Only
+// the exact legacy default is rewritten; a description a maintainer chose is
+// left alone. Best effort: a failure never blocks the alert.
+func (c *Client) resyncSentinelLabelDescription(ctx context.Context, owner, repo, label, want string) {
+	want = clampLabelDescription(want)
+	if want == "" || want == clampLabelDescription(config.LegacySentinelLabelDescription) {
+		return
+	}
+	cur, _, err := c.client.Issues.GetLabel(ctx, owner, repo, label)
+	if err != nil || cur == nil || cur.GetDescription() != config.LegacySentinelLabelDescription {
+		return
+	}
+	_, _, _ = c.client.Issues.EditLabel(ctx, owner, repo, label, &gh.Label{
+		Name:        gh.Ptr(label),
+		Color:       cur.Color,
+		Description: gh.Ptr(want),
+	})
 }

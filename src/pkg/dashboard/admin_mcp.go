@@ -107,6 +107,12 @@ func (p dashboardAdminMCPProvider) Read(_ context.Context, tool string, args map
 			p.server.RecordStdioBuild(build, time.Now().UTC())
 		}
 	}
+	if path, matched, err := adminmcp.ACMMReadPath(tool, args); matched {
+		if err != nil {
+			return nil, err
+		}
+		return p.getVerified(tool, path, p.ownerVerified)
+	}
 	if tool == adminmcp.ToolReviewQueue {
 		return adminmcp.ReadReviewQueue(func(path string) (any, error) { return p.get(tool, path) }, args)
 	}
@@ -121,6 +127,13 @@ func (p dashboardAdminMCPProvider) Read(_ context.Context, tool string, args map
 	}
 	if adminmcp.DiagTool(tool) {
 		return p.readDiag(tool, args)
+	}
+	if tool == adminmcp.ContributorModelExceptionStateRead || tool == adminmcp.ContributorModelExceptionRunsRead {
+		path, err := adminmcp.ContributorModelExceptionReadPath(tool, args)
+		if err != nil {
+			return nil, err
+		}
+		return p.getVerified(tool, path, p.ownerVerified)
 	}
 	if tool == adminmcp.ToolContributorQueue || tool == adminmcp.ContributorQueueStateRead {
 		// The Operations card's own GET, as the caller: its controls view
@@ -162,6 +175,15 @@ func (p dashboardAdminMCPProvider) Read(_ context.Context, tool string, args map
 		}
 		return adminmcp.CapResult(data, adminmcp.LimitFromArgs(args)), nil
 	}
+	if tool == adminmcp.ToolMergedPRsRead {
+		// The Activity monitor's Merged list endpoint, as the caller. The
+		// arguments are checked first; the endpoint filters and pages.
+		path, err := adminmcp.MergedPRsReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		return p.get(tool, path)
+	}
 	if tool == adminmcp.ToolGitHubAPIUsage {
 		// The GitHub API card's own endpoint, as the caller, with the
 		// per-caller view. It makes one free GET /rate_limit and no other
@@ -171,6 +193,13 @@ func (p dashboardAdminMCPProvider) Read(_ context.Context, tool string, args map
 			return nil, err
 		}
 		return adminmcp.GitHubAPIUsageResult(data, args)
+	}
+	if tool == adminmcp.EffectiveModelsImpactRead {
+		path, err := adminmcp.EffectiveModelsImpactReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		return p.getVerified(tool, path, p.ownerVerified)
 	}
 	if adminmcp.ModelEffectivenessTool(tool) {
 		// The endpoint the dashboard reads, as the caller. window or days is
@@ -184,6 +213,30 @@ func (p dashboardAdminMCPProvider) Read(_ context.Context, tool string, args map
 			return nil, err
 		}
 		return adminmcp.ModelEffectivenessResult(tool, data, args)
+	}
+	if tool == adminmcp.ToolAuditLog {
+		// GET /api/audit as the caller (read-write role); with filters the
+		// endpoint searches every retained audit file and filters before
+		// its own cap (audit_query.go), then the tool's limit applies.
+		path, err := adminmcp.AuditLogReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		data, err := p.get(tool, path)
+		if err != nil {
+			return nil, err
+		}
+		return adminmcp.CapResult(data, adminmcp.LimitFromArgs(args)), nil
+	}
+	if tool == adminmcp.ToolItemHistoryRead {
+		// GET /api/audit/item as the caller: one item's audit rows, ledger
+		// entry and Activity monitor row. Not a list to page; the text cap
+		// still bounds the answer.
+		path, err := adminmcp.ItemHistoryReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		return p.get(tool, path)
 	}
 	if tool == adminmcp.ToolStageTrackerRead {
 		data, err := p.get(tool, adminmcp.StageTrackerReadPath())
@@ -199,25 +252,65 @@ func (p dashboardAdminMCPProvider) Read(_ context.Context, tool string, args map
 		}
 		return p.get(tool, path)
 	}
+	if tool == adminmcp.ToolClaimsList {
+		// One issue's claim with owner, repo and number; the list without.
+		path, err := adminmcp.ClaimsListReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		data, err := p.get(tool, path)
+		if err != nil {
+			return nil, err
+		}
+		return adminmcp.CapResult(data, adminmcp.LimitFromArgs(args)), nil
+	}
+	if tool == adminmcp.ToolSkinsList {
+		// The public catalogue, as the caller: built-in and installed skins
+		// with the default look and the viewer-choice policy.
+		path, err := adminmcp.SkinsListReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		data, err := p.get(tool, path)
+		if err != nil {
+			return nil, err
+		}
+		return adminmcp.SkinsListReadResult(data, args)
+	}
+	if tool == adminmcp.ToolSkinsGet {
+		// The full document: no spoke endpoint serves one, so this reads the
+		// built-ins and the local library directly. Stdio cannot serve it.
+		return p.readSkinsGet(args)
+	}
+	if tool == adminmcp.ToolSkinsValidate {
+		// Pure validation with no hive state; shared with the stdio binary.
+		return adminmcp.SkinsValidateDocument(args)
+	}
 	if tool == adminmcp.ToolSettingsRead {
 		// An unknown section or a missing agent is refused with its reason.
-		path, err := adminmcp.SettingsReadPath(args)
+		// A section may span several Settings blocks (PR notifications): each
+		// endpoint is read as the caller and a block this caller's role cannot
+		// read is omitted with a note, as the dashboard shows only the blocks
+		// the role may see.
+		reqs, err := adminmcp.SettingsReadRequests(args)
 		if err != nil {
 			return nil, err
 		}
-		// Most Settings endpoints answer a verified owner only, as they do
-		// for the Settings page. The marker is copied onto the inner request
-		// only when this hive verified the outer one (as readDiag does), so a
-		// role claimed in a header still reads only what that role may.
-		data, err := p.getVerified(tool, path, p.ownerVerified)
-		if err != nil {
-			return nil, err
-		}
-		// A Settings view is not a list to page: settings_read has no limit
-		// argument, so the row cap would cut a hive's 21st agent out of its
-		// governor settings with no way to ask for it. The text cap still
-		// bounds the answer.
-		return data, nil
+		return adminmcp.ReadSettingsSection(reqs, func(path string) (any, error) {
+			// Most Settings endpoints answer a verified owner only, as they do
+			// for the Settings page. The marker is copied onto the inner
+			// request only when this hive verified the outer one (as readDiag
+			// does), so a role claimed in a header still reads only what that
+			// role may.
+			data, status, err := p.getVerifiedStatus(tool, path, p.ownerVerified)
+			if err != nil {
+				if status == http.StatusForbidden {
+					return nil, adminmcp.SettingsPartForbidden(err)
+				}
+				return nil, err
+			}
+			return data, nil
+		})
 	}
 	path, ok := adminMCPReadPath(tool, args)
 	if !ok {
@@ -258,8 +351,16 @@ func (p dashboardAdminMCPProvider) get(tool, path string) (any, error) {
 // getVerified is get with the verified-owner marker set on the inner request
 // when ownerVerified is true; callers pass p.ownerVerified, never a constant.
 func (p dashboardAdminMCPProvider) getVerified(tool, path string, ownerVerified bool) (any, error) {
+	data, _, err := p.getVerifiedStatus(tool, path, ownerVerified)
+	return data, err
+}
+
+// getVerifiedStatus is getVerified with the endpoint's HTTP status, so a
+// caller that spans several endpoints (settings_read) can tell a role refusal
+// (403) from a failure.
+func (p dashboardAdminMCPProvider) getVerifiedStatus(tool, path string, ownerVerified bool) (any, int, error) {
 	if err := adminmcp.CheckRequestPath(path); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -277,11 +378,12 @@ func (p dashboardAdminMCPProvider) getVerified(tool, path string, ownerVerified 
 		// Same wording as the standalone client's APIError so both transports
 		// give the caller the hive's reason; toolErr scrubs the text outbound.
 		if reason := adminMCPRefusalReason(rec.Body.Bytes()); reason != "" {
-			return nil, fmt.Errorf("Hive API returned HTTP %d: %s", rec.Code, reason)
+			return nil, rec.Code, fmt.Errorf("Hive API returned HTTP %d: %s", rec.Code, reason)
 		}
-		return nil, fmt.Errorf("Hive API returned HTTP %d", rec.Code)
+		return nil, rec.Code, fmt.Errorf("Hive API returned HTTP %d", rec.Code)
 	}
-	return decodeAdminMCPJSON(rec.Body.Bytes())
+	data, err := decodeAdminMCPJSON(rec.Body.Bytes())
+	return data, rec.Code, err
 }
 
 func adminMCPRefusalReason(body []byte) string {
@@ -328,7 +430,7 @@ func decodeAdminMCPJSON(data []byte) (any, error) {
 	return out, nil
 }
 
-func (p dashboardAdminMCPProvider) ExecuteWrite(_ context.Context, req adminmcp.WriteRequest) (any, error) {
+func (p dashboardAdminMCPProvider) ExecuteWrite(ctx context.Context, req adminmcp.WriteRequest) (any, error) {
 	if p.server == nil {
 		return nil, fmt.Errorf("%w: dashboard server unavailable", adminmcp.ErrForbidden)
 	}
@@ -345,8 +447,14 @@ func (p dashboardAdminMCPProvider) ExecuteWrite(_ context.Context, req adminmcp.
 		body = bytes.NewReader(data)
 	}
 	httpReq := httptest.NewRequest(req.Method, req.Path, body)
+	if req.Path == adminmcp.ACMMIssuesPath {
+		httpReq = httpReq.WithContext(ctx)
+	}
 	if req.Body != nil {
 		httpReq.Header.Set("Content-Type", "application/json")
+	}
+	if req.IfMatch != "" {
+		httpReq.Header.Set("If-Match", req.IfMatch)
 	}
 	p.adminMCPWriteRequest(httpReq).ServeHTTP(rec, httpReq)
 	status := rec.statusCode()
@@ -460,7 +568,7 @@ func (r *discardingWriteRecorder) bytesWritten() int { return r.bytes }
 // Settings → Channels tab next to the admin_mcp.writes_enabled switch.
 const (
 	adminMCPEndpointPath  = "/api/admin/mcp"
-	adminMCPWritesEnvName = "HIVE_ADMIN_MCP_ENABLE_WRITES"
+	adminMCPWritesEnvName = "HIVE_ADMIN_MCP_ENABLE_WRITES" // #nosec G101 -- env var name of an on/off switch, not a secret
 )
 
 // Where the HTTP endpoint's writes setting comes from, as reported in the

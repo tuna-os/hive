@@ -59,11 +59,12 @@ var conformanceSecrets = map[string]string{
 // leakyEvent spreads the secrets across every operator-visible field, so a
 // scrub that covers only the body (or only the title) still fails. The title
 // carries a non-ASCII rune so the ntfy Title header is sent RFC 2047-encoded,
-// the form a leaked secret would actually take on that wire.
+// the form a leaked secret would actually take on that wire. Not a dash: the
+// outbound dash filter (#19103) would turn it into ASCII first.
 func leakyEvent() Event {
 	return Event{
 		Severity: SeverityPage,
-		Title:    "requires_human — " + conformanceSecrets["github-token"],
+		Title:    "requires_human: café " + conformanceSecrets["github-token"],
 		Body:     "reason: token " + conformanceSecrets["jwt"] + "\nkey " + conformanceSecrets["aws-key"] + "\n" + conformanceSecrets["hive-canary"],
 		Link:     "https://github.com/hivecommons/hive/pull/1?t=" + conformanceSecrets["github-token"],
 	}
@@ -255,9 +256,9 @@ func headerValue(wire, name string) string {
 // Each one is a route to hive state that carries its own guard requirement:
 // reaching it from this surface is how a bypass would be built.
 var stateReachingImports = map[string]string{
-	"github.com/hivecommons/hive/crux/agent":    "kicking/pausing an agent requires the mode ladder and the Converse capability",
+	"github.com/hivecommons/crux/agent":    "kicking/pausing an agent requires the mode ladder and the Converse capability",
 	"github.com/hivecommons/hive/pkg/dashboard": "dashboard actions require the role floor",
-	"github.com/hivecommons/hive/crux/proxy":    "tool calls require the proxy mode ladder/capability check",
+	"github.com/hivecommons/crux/proxy":    "tool calls require the proxy mode ladder/capability check",
 	"github.com/hivecommons/hive/pkg/effects":   "mutations require an effects claim",
 	"github.com/hivecommons/hive/pkg/github":    "writing to GitHub requires Converse and the mode ladder",
 	"github.com/hivecommons/hive/pkg/scheduler": "scheduling agent work requires the mode ladder",

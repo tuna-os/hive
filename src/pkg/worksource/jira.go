@@ -11,8 +11,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/hivecommons/hive/pkg/prosefilter"
 )
 
 const (
@@ -57,6 +60,9 @@ type JiraConfig struct {
 	JQL string
 	// Repo is the GitHub repo (owner/name) agents clone for these issues.
 	Repo string
+	// RepoRules route an issue to another repo by component or label. The
+	// first matching rule wins; Repo is the fallback.
+	RepoRules []JiraRepoRule
 	// PriorityField is the Jira field name for priority (default: "priority").
 	PriorityField string
 	// HoldLabels are Jira label values that gate an issue (like GitHub "hold").
@@ -75,7 +81,7 @@ const jiraMaxResults = jiraSearchPageSize
 // jiraSearchFields lists the issue fields the search response parser reads. The
 // Jira Cloud enhanced search endpoint returns only the fields explicitly
 // requested, so this list must cover everything toIssue consumes.
-var jiraSearchFields = []string{"summary", "status", "priority", "assignee", "reporter", "labels", "created", "updated"}
+var jiraSearchFields = []string{"summary", "status", "priority", "assignee", "reporter", "labels", "components", "created", "updated"}
 
 // jiraSource is the Jira WorkSource adapter.
 type jiraSource struct {
@@ -235,6 +241,7 @@ type jiraFields struct {
 	Assignee    *jiraUser       `json:"assignee"`
 	Reporter    *jiraUser       `json:"reporter"`
 	Labels      []string        `json:"labels"`
+	Components  []jiraNamed     `json:"components"`
 	Created     jiraTimestamp   `json:"created"`
 	Updated     jiraTimestamp   `json:"updated"`
 }
@@ -332,11 +339,13 @@ func (s *jiraSource) ListIssues(ctx context.Context) ([]Issue, error) {
 	var out []Issue
 	startAt := 0
 	pageToken := ""
+	matched := 0
 	for {
 		page, err := s.searchPage(ctx, startAt, pageToken)
 		if err != nil {
 			return nil, err
 		}
+		matched += len(page.Issues)
 		for _, it := range page.Issues {
 			if s.hasHoldLabel(it.Fields.Labels) {
 				continue
@@ -360,7 +369,23 @@ func (s *jiraSource) ListIssues(ctx context.Context) ([]Issue, error) {
 		}
 		pageToken = page.NextPageToken
 	}
+	if matched == 0 && !s.isDataCenter() {
+		if err := s.verifyCloudCredentials(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
+}
+
+// verifyCloudCredentials tells an empty backlog apart from rejected
+// credentials. Jira Cloud's enhanced search answers an unauthenticated or
+// bad-token request with HTTP 200 and no issues, so an empty search alone
+// would silently look like "nothing to do"; /myself returns 401 instead.
+func (s *jiraSource) verifyCloudCredentials(ctx context.Context) error {
+	if err := s.doJSON(ctx, http.MethodGet, s.restURL("myself"), nil, http.StatusOK, nil); err != nil {
+		return fmt.Errorf("worksource/jira: credentials rejected by Jira (GET /myself %w); the search returns an empty result for unauthenticated requests, so check email and api_token", err)
+	}
+	return nil
 }
 
 func (s *jiraSource) searchPage(ctx context.Context, startAt int, pageToken string) (*jiraSearchResponse, error) {
@@ -396,7 +421,7 @@ func (s *jiraSource) searchPage(ctx context.Context, startAt int, pageToken stri
 
 func (s *jiraSource) fetchIssue(ctx context.Context, key string) (*jiraIssue, error) {
 	q := url.Values{}
-	q.Set("fields", "summary,description,status,priority,assignee,reporter,labels,created,updated")
+	q.Set("fields", "summary,description,status,priority,assignee,reporter,labels,components,created,updated")
 	var issue jiraIssue
 	if err := s.doJSON(ctx, http.MethodGet, s.restURL("issue/"+url.PathEscape(key))+"?"+q.Encode(), nil, http.StatusOK, &issue); err != nil {
 		return nil, fmt.Errorf("worksource/jira: fetch issue %s: %w", key, err)
@@ -535,6 +560,9 @@ func jiraADFDocument(text string) map[string]any {
 	}
 }
 
+// jiraProseKeys are the Jira payload fields people read.
+var jiraProseKeys = prosefilter.Keys{"summary": prosefilter.Title, "description": prosefilter.Prose, "body": prosefilter.Prose, "text": prosefilter.Prose}
+
 func (s *jiraSource) doJSON(ctx context.Context, method, reqURL string, payload any, wantStatus int, out any) error {
 	if s.tlsErr != nil {
 		return s.tlsErr
@@ -546,6 +574,12 @@ func (s *jiraSource) doJSON(ctx context.Context, method, reqURL string, payload 
 			return fmt.Errorf("encode request: %w", err)
 		}
 		body = &buf
+	}
+	if buf, ok := body.(*bytes.Buffer); ok {
+		// Issue summaries, descriptions and comments, plain or ADF text
+		// nodes (#19103).
+		clean, _ := prosefilter.SanitizeJSON(buf.Bytes(), jiraProseKeys)
+		body = bytes.NewReader(clean)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
 	if err != nil {
@@ -600,7 +634,7 @@ func (s *jiraSource) authorize(req *http.Request) {
 func (s *jiraSource) toIssue(it jiraIssue) Issue {
 	iss := Issue{
 		SourceType: "jira",
-		Repo:       s.cfg.Repo,
+		Repo:       s.repoFor(it.Fields),
 		ExternalID: it.Key,
 		Number:     0,
 		Title:      it.Fields.Summary,
@@ -625,6 +659,41 @@ func (s *jiraSource) toIssue(it jiraIssue) Issue {
 		iss.Assignees = []string{assignee}
 	}
 	return iss
+}
+
+// JiraRepoRule routes Jira issues with Component and/or Label to Repo.
+// Matching ignores case. An empty field matches every issue.
+type JiraRepoRule struct {
+	Component string
+	Label     string
+	Repo      string
+}
+
+func (r JiraRepoRule) matches(f jiraFields) bool {
+	if r.Component == "" && r.Label == "" {
+		return false
+	}
+	if r.Component != "" && !slices.ContainsFunc(f.Components, func(c jiraNamed) bool {
+		return strings.EqualFold(strings.TrimSpace(c.Name), r.Component)
+	}) {
+		return false
+	}
+	if r.Label != "" && !slices.ContainsFunc(f.Labels, func(l string) bool {
+		return strings.EqualFold(strings.TrimSpace(l), r.Label)
+	}) {
+		return false
+	}
+	return true
+}
+
+// repoFor returns the repo of the first rule the issue matches, else cfg.Repo.
+func (s *jiraSource) repoFor(f jiraFields) string {
+	for _, r := range s.cfg.RepoRules {
+		if r.Repo != "" && r.matches(f) {
+			return r.Repo
+		}
+	}
+	return s.cfg.Repo
 }
 
 func jiraDescriptionText(raw json.RawMessage) string {

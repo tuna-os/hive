@@ -80,8 +80,10 @@ type WallModelStats struct {
 	// ended as they did, from data the run log already holds. Scenarios uses
 	// deriveScenario's closed vocabulary — the same keys as run-stats'
 	// backends[].scenarios — and sums to Runs. FailureKinds splits the runs
-	// behind FailureRate (outcome "failed" only) and sums to that count;
-	// abandonments stay out of it exactly as they stay out of FailureRate.
+	// of outcome "failed"; FailureRate is its task and unspecified runs over
+	// Runs less its environment runs, since an environment failure is the contributor's runtime or AI
+	// account refusing the run, not the model failing (#21751). Abandonments
+	// stay out of both.
 	Abandoned    int                   `json:"abandoned"`
 	Scenarios    map[string]int        `json:"scenarios"`
 	FailureKinds WallModelFailureKinds `json:"failure_kinds"`
@@ -91,6 +93,12 @@ type WallModelStats struct {
 	// RawModels lists the raw spellings folded into this row, each with its
 	// own run count. Set only when the caller asks for group=canonical.
 	RawModels []WallRawModelRuns `json:"raw_models,omitempty"`
+	// Per-role token usage columns (#22331 family: #22334): how many of the
+	// row's runs reported usage and the median per-run tokens split by
+	// executor, prewalk and advisor. The per-merged-PR splits live on the
+	// effective-models rows, which join PR outcomes; this rollup is runs
+	// only, so those columns stay nil here.
+	effectiveModelUsageColumns
 
 	// verifiedRuns and failedRuns are the counts behind the two rates, kept
 	// so group=canonical can recompute the rates exactly.
@@ -131,6 +139,29 @@ func (m *WallModelStats) addRunCause(rec TaskRunRecord) {
 			m.FailureKinds.Unspecified++
 		}
 	}
+}
+
+// modelFailureRate is failed over the runs the model got to work on:
+// environment failures leave the denominator as well as the numerator, so
+// account refusals neither raise nor dilute the rate (#21751).
+func modelFailureRate(failed, runs, environment int) float64 {
+	if runs <= environment {
+		return 0
+	}
+	return float64(failed) / float64(runs-environment)
+}
+
+// taskRunEnvironmentFailure reports whether rec is a failed run its
+// contributor's own runtime refused, classified as addRunCause does.
+func taskRunEnvironmentFailure(rec TaskRunRecord) bool {
+	if rec.Outcome != outcomeFailed {
+		return false
+	}
+	sc := rec.Scenario
+	if sc == "" {
+		sc = deriveScenario(rec.Outcome, rec.CompletionSignal, rec.FailureKind, rec.AbandonCause)
+	}
+	return sc == scenarioEnvFailure
 }
 
 type wallContext struct {
@@ -623,37 +654,74 @@ func (s *Server) broadcastWallPost(post ContributeWallPost, hidden bool) {
 }
 
 func (s *Server) readWallModelStats(days int) (map[string]WallModelStats, error) {
-	path := taskRunLogPath
-	if s != nil && s.contributeHub != nil {
-		path = s.contributeHub.taskRunLogPath()
-	} else if s != nil {
-		path = filepath.Join(s.contributorsDirOrDefault(), taskRunLogFileName)
-	}
 	if days < 0 || days > 365 {
 		days = 0
 	}
-	return readTaskRunModelStats(path, time.Duration(days)*24*time.Hour)
+	return readTaskRunModelStats(s.statsTaskRunLogPath(), time.Duration(days)*24*time.Hour)
+}
+
+// statsTaskRunLogPath is the contributor task-run log the run statistics
+// read: the hub's log when a hub is wired, else the contributors dir.
+func (s *Server) statsTaskRunLogPath() string {
+	if s != nil && s.contributeHub != nil {
+		return s.contributeHub.taskRunLogPath()
+	}
+	if s != nil {
+		return filepath.Join(s.contributorsDirOrDefault(), taskRunLogFileName)
+	}
+	return taskRunLogPath
 }
 
 func readTaskRunModelStats(path string, window time.Duration) (map[string]WallModelStats, error) {
+	return readTaskRunStatsBy(path, taskRunWindowCutoff(window), taskRunModelKey)
+}
+
+// taskRunWindowCutoff is the RFC3339 UTC start of a trailing window, or ""
+// (keep everything) when window <= 0.
+func taskRunWindowCutoff(window time.Duration) string {
+	if window <= 0 {
+		return ""
+	}
+	return time.Now().UTC().Add(-window).Format(time.RFC3339)
+}
+
+// taskRunModelKey groups runs by model name alone, case-insensitively: the
+// model-only rollup GET /api/contribute/run-stats/models reports as models.
+// It mixes every run configuration of a model (solo, prewalk, advisor, both);
+// taskRunConfigKey is the per-configuration grouping (#21933).
+func taskRunModelKey(rec TaskRunRecord) (key, name string) {
+	model := strings.TrimSpace(rec.Model)
+	return strings.ToLower(model), model
+}
+
+// readTaskRunStatsBy aggregates the task-run log into one WallModelStats
+// row per key: runs, verified-PR share, failure rate and the run-cause split.
+// key returns a row's key and the name its first record gives the row; an
+// empty key skips the record. A record older than cutoff (an RFC3339 UTC
+// time; "" keeps all) is skipped, as is a line that does not parse or names
+// no model. A missing log is no rows.
+func readTaskRunStatsBy(path, cutoff string, key func(TaskRunRecord) (string, string)) (map[string]WallModelStats, error) {
+	recs, err := readTaskRunRecordsSince(path, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	return aggregateWallStatsBy(recs, key), nil
+}
+
+// readTaskRunRecordsSince returns the live log's records at or after cutoff
+// (an RFC3339 UTC time; "" keeps all), in file order. A line that does not
+// parse is skipped; a missing log is no records.
+func readTaskRunRecordsSince(path, cutoff string) ([]TaskRunRecord, error) {
 	taskRunMu.Lock()
 	data, err := os.ReadFile(path)
 	taskRunMu.Unlock()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return map[string]WallModelStats{}, nil
+			return nil, nil
 		}
 		return nil, err
 	}
-	cutoff := ""
-	if window > 0 {
-		cutoff = time.Now().UTC().Add(-window).Format(time.RFC3339)
-	}
-	type agg struct {
-		WallModelStats
-		verified, failed int
-	}
-	by := map[string]*agg{}
+	var out []TaskRunRecord
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -665,22 +733,48 @@ func readTaskRunModelStats(path string, window time.Duration) (map[string]WallMo
 		if cutoff != "" && rec.TS < cutoff {
 			continue
 		}
-		model := strings.TrimSpace(rec.Model)
-		if model == "" {
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+// aggregateWallStatsBy is readTaskRunStatsBy over records already read. A
+// record that names no model is skipped, so every grouping of the same
+// records (model-only, run configuration) covers the same runs.
+func aggregateWallStatsBy(recs []TaskRunRecord, key func(TaskRunRecord) (string, string)) map[string]WallModelStats {
+	type agg struct {
+		WallModelStats
+		verified, failed int
+		usage            runUsageAccum
+	}
+	by := map[string]*agg{}
+	for _, rec := range recs {
+		if strings.TrimSpace(rec.Model) == "" {
 			continue
 		}
-		key := strings.ToLower(model)
-		a := by[key]
+		if rec.Outcome == outcomeBlocked {
+			// GitHub refused the relay's push: not the model's run, as in
+			// readTaskRunStats (hivecommons/hive#24966).
+			continue
+		}
+		k, name := key(rec)
+		if k == "" {
+			continue
+		}
+		a := by[k]
 		if a == nil {
-			a = &agg{WallModelStats: WallModelStats{Model: model}}
-			by[key] = a
+			a = &agg{WallModelStats: WallModelStats{Model: name}}
+			by[k] = a
 		}
 		a.Runs++
 		a.addRunCause(rec)
+		// Per-role token usage (#22331 family): same counting scope as the
+		// run counts themselves, so usage_known_runs never exceeds Runs.
+		a.usage.add(rec)
 		if rec.PRVerified {
 			a.verified++
 		}
-		if rec.Outcome == outcomeFailed {
+		if rec.Outcome == outcomeFailed && !taskRunEnvironmentFailure(rec) {
 			a.failed++
 		}
 	}
@@ -688,13 +782,14 @@ func readTaskRunModelStats(path string, window time.Duration) (map[string]WallMo
 	for k, a := range by {
 		if a.Runs > 0 {
 			a.VerifiedPRShare = float64(a.verified) / float64(a.Runs)
-			a.FailureRate = float64(a.failed) / float64(a.Runs)
 		}
+		a.FailureRate = modelFailureRate(a.failed, a.Runs, a.FailureKinds.Environment)
 		a.CanonicalModel = modelfamily.Canonical(a.Model)
 		a.verifiedRuns, a.failedRuns = a.verified, a.failed
+		a.setUsage(a.usage, a.Runs, 0)
 		out[k] = a.WallModelStats
 	}
-	return out, nil
+	return out
 }
 
 func wallStatsList(m map[string]WallModelStats) []WallModelStats {
@@ -713,14 +808,19 @@ func (s *Server) handleContributeRunStatsByModel(w http.ResponseWriter, r *http.
 			days = n
 		}
 	}
-	stats, err := s.readWallModelStats(days)
+	recs, err := readTaskRunRecordsSince(s.statsTaskRunLogPath(), taskRunWindowCutoff(time.Duration(days)*24*time.Hour))
 	if err != nil {
 		http.Error(w, "task-run log unreadable", http.StatusInternalServerError)
 		return
 	}
-	models := wallStatsList(stats)
+	models := wallStatsList(aggregateWallStatsBy(recs, taskRunModelKey))
 	if runStatsGroupCanonical(r) {
 		models = groupWallModelStatsByCanonical(models)
 	}
-	jsonResponse(w, map[string]any{"window_days": days, "models": models})
+	jsonResponse(w, map[string]any{
+		"window_days":    days,
+		"models":         models,
+		"model_rollup":   runStatsModelRollup,
+		"configurations": aggregateWallConfigStats(recs),
+	})
 }

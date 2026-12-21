@@ -2,7 +2,9 @@ package hub
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -88,21 +90,33 @@ func saaSUserFilePaths(username string) []string {
 
 // readSaaSUserFile reads a user's JSON, trying the canonical filename then the
 // legacy fallback (see saaSUserFilePaths). Returns the first file that reads.
+// When none reads, the error is the first one that is not fs.ErrNotExist, so a
+// legacy record that exists but cannot be read (EACCES, EIO, EISDIR) is not
+// reported as missing just because the canonical path, tried first, is absent
+// (hivecommons/hive#25018). Only when every candidate is missing is the error
+// fs.ErrNotExist.
 func readSaaSUserFile(username string) ([]byte, error) {
-	var firstErr error
+	var notExistErr, otherErr error
 	for _, p := range saaSUserFilePaths(username) {
 		data, err := os.ReadFile(p)
 		if err == nil {
 			return data, nil
 		}
-		if firstErr == nil {
-			firstErr = err
+		if errors.Is(err, fs.ErrNotExist) {
+			if notExistErr == nil {
+				notExistErr = err
+			}
+		} else if otherErr == nil {
+			otherErr = err
 		}
 	}
-	if firstErr == nil {
-		firstErr = os.ErrNotExist
+	if otherErr != nil {
+		return nil, otherErr
 	}
-	return nil, firstErr
+	if notExistErr == nil {
+		notExistErr = os.ErrNotExist
+	}
+	return nil, notExistErr
 }
 
 // saveSaaSUserPath returns the file path a user record is written to. A GitHub
@@ -128,19 +142,32 @@ func saveSaaSUserPath(u *SaaSUser) (string, error) {
 	return filepath.Join(saasUsersDir, stem+".json"), nil
 }
 
-func loadSaaSUser(username string) *SaaSUser {
+// loadSaaSUserErr is loadSaaSUser with its failure surfaced: the error says
+// why the record could not be read or parsed. Callers building a complete
+// roster (scanSaaSUserStore) use it to tell an unreadable record from
+// a removed one, instead of silently dropping it (hivecommons/hive#25018).
+func loadSaaSUserErr(username string) (*SaaSUser, error) {
 	if strings.Contains(username, "..") || strings.Contains(username, "/") || strings.Contains(username, "\\") {
-		return nil
+		return nil, fmt.Errorf("invalid username %q", username)
 	}
 	// Dual-read: try the canonical filename ("google.1078.json") then the legacy
 	// "<login>.json". No file is rewritten — existing users resolve via legacy.
 	data, err := readSaaSUserFile(username)
 	if err != nil {
-		return nil
+		return nil, err
 	}
+	return parseSaaSUserRecord(data)
+}
+
+// parseSaaSUserRecord decodes a user record's JSON and applies the read-time
+// normalisation every load does (nil Hives map, LoginCount floor, expired-grant
+// prune, CRM overlay). Shared by loadSaaSUserErr, which finds the file by
+// identity, and scanSaaSUserStore, which reads the exact file the
+// directory listing named.
+func parseSaaSUserRecord(data []byte) (*SaaSUser, error) {
 	var u SaaSUser
-	if json.Unmarshal(data, &u) != nil {
-		return nil
+	if err := json.Unmarshal(data, &u); err != nil {
+		return nil, err
 	}
 	if u.Hives == nil {
 		u.Hives = make(map[string]string)
@@ -161,16 +188,59 @@ func loadSaaSUser(username string) *SaaSUser {
 	// wall clock. Read-time only, never written here; sweepExpiredAccess
 	// (access_expiry.go) persists the prune and stamps the timeline event.
 	pruneExpiredHiveGrants(&u, time.Now())
-	return &u
+	// HIVE_HUB_CUSTOMER_STORE=colony: the CRM fields read from the colony
+	// store, field by field, falling back to this JSON (customer_store.go).
+	crmOverlayUser(&u)
+	return &u, nil
+}
+
+// loadSaaSUser loads one user record, dropping the reason it could not be
+// read. Callers that need to tell an unreadable record from a missing one use
+// loadSaaSUserErr (see scanSaaSUserStore).
+func loadSaaSUser(username string) *SaaSUser {
+	u, _ := loadSaaSUserErr(username)
+	return u
 }
 
 func saveSaaSUser(u *SaaSUser) error {
 	if strings.Contains(u.GitHubUsername, "..") || strings.Contains(u.GitHubUsername, "/") || strings.Contains(u.GitHubUsername, "\\") {
 		return fmt.Errorf("invalid username for save: %q", u.GitHubUsername)
 	}
+	// A sign-up whose identity colony erased earlier gets a new colony
+	// person, recorded in the JSON written below (#20117). Only a new
+	// account: a save of a copy loaded before a delete must never put the
+	// erased record into a new person.
+	if u.crmNewSignup {
+		crmAssignFreshPersonID(u)
+	}
+	// HIVE_HUB_CUSTOMER_STORE=colony-only: colony first, then the JSON
+	// without the CRM fields (customer_store_only.go).
+	if st, ok := crmColonyOnly(); ok {
+		return crmOnlySaveUser(st, u, writeSaaSUserFile)
+	}
+	if u.CRMInColony && crmFieldsOf(u) != (crmFields{}) {
+		// A record stripped in colony-only, saved while colony-only is not
+		// running (a fallback): its CRM fields are in colony.db, which this
+		// write cannot reach, so a change to them is refused rather than
+		// written where colony-only would later read over it.
+		return errCRMHeldInColony
+	}
+	if err := writeSaaSUserFile(u); err != nil {
+		return err
+	}
+	// Shadow and colony modes dual-write the CRM fields to the colony store.
+	// The JSON written above stays the rollback copy (customer_store.go).
+	crmMirrorUser(u)
+	return nil
+}
+
+// writeSaaSUserFile writes u's JSON record atomically.
+func writeSaaSUserFile(u *SaaSUser) error {
 	// Best-effort: a failed mkdir surfaces via the WriteFile error below.
 	_ = os.MkdirAll(saasUsersDir, 0o755)
-	data, err := json.MarshalIndent(u, "", "  ")
+	// With the top-repo cache under its old keys while colony does not hold
+	// it (top_repo_colony.go).
+	data, err := marshalSaaSUserFile(u)
 	if err != nil {
 		return err
 	}
@@ -178,11 +248,38 @@ func saveSaaSUser(u *SaaSUser) error {
 	if err != nil {
 		return err
 	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+	// Unique temp file per save: a shared "<path>.tmp" let concurrent writers
+	// rename each other's file out from under them (#19346).
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, path)
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 func ensureSaaSUser(username string) *SaaSUser {
@@ -205,6 +302,7 @@ func ensureSaaSUser(username string) *SaaSUser {
 		LastLogin:      now,
 		Hives:          map[string]string{},
 		SaaSQuota:      quota,
+		crmNewSignup:   true,
 	}
 	if err := saveSaaSUser(u); err != nil {
 		slog.Warn("ensureSaaSUser: create failed", "user", username, "error", err)
@@ -237,6 +335,80 @@ func listAllSaaSUsers() []SaaSUser {
 		}
 	}
 	return users
+}
+
+// saasUserScan is one pass over the user store: the readable records, whether
+// the scan was complete, and — when it was not — what could not be read, so
+// the bounded hold's admin alert can name the exact files
+// (hivecommons/hive#25035).
+type saasUserScan struct {
+	Users    []SaaSUser
+	Complete bool
+	// Failures names each record that could not be read or parsed.
+	Failures []accessScanFailure
+	// DirError is non-empty when the user-store directory itself could not be
+	// read; there are no per-record failures then.
+	DirError string
+}
+
+// scanSaaSUserStore enumerates the user store exactly like
+// listAllSaaSUsers, and also reports whether the scan was complete. complete
+// is false when the directory cannot be read, or when a .json record cannot
+// be read or parsed — each such record is logged at WARN with its key and the
+// error, so a record that stays unreadable is visible in the hub log instead
+// of silently shortening every hive's access list (hivecommons/hive#25018),
+// and collected into scan.Failures so the bounded hold
+// (hivecommons/hive#25035) can name it in the admin alert. One case is not a
+// failure: a record that is gone (fs.ErrNotExist), because the user was
+// deleted between the directory read and the file read — that is a removal,
+// not an unreadable record.
+func scanSaaSUserStore() saasUserScan {
+	// Best-effort: a failed mkdir surfaces via the ReadDir error below.
+	_ = os.MkdirAll(saasUsersDir, 0o755)
+	entries, err := os.ReadDir(saasUsersDir)
+	if err != nil {
+		slog.Warn("saas user store unreadable; access lists held", "dir", saasUsersDir, "error", err)
+		return saasUserScan{DirError: err.Error()}
+	}
+	users := make([]SaaSUser, 0, len(entries))
+	complete := true
+	var failures []accessScanFailure
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		stem := strings.TrimSuffix(e.Name(), ".json")
+		// A canonical filename ("google.1078", "github.foo") decodes to its wire
+		// id; a legacy filename ("foo") does not — log it as the bare login.
+		key := stem
+		if id, ok := decodeUserFilename(stem); ok {
+			key = id
+		}
+		// Read the exact file the listing named, not the identity's candidate
+		// paths: loading a legacy "carol.json" by identity tries the canonical
+		// "github.carol.json" first, and that absent canonical file must not
+		// turn an unreadable legacy file into "missing". Here fs.ErrNotExist
+		// can only mean this very file is gone.
+		data, err := os.ReadFile(filepath.Join(saasUsersDir, e.Name()))
+		var u *SaaSUser
+		if err == nil {
+			u, err = parseSaaSUserRecord(data)
+		}
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				// The user was deleted between the directory read and this
+				// read: a removal, not an unreadable record.
+				continue
+			}
+			slog.Warn("saas user record unreadable; access-list delivery held (bounded)",
+				"record", key, "file", e.Name(), "error", err)
+			failures = append(failures, accessScanFailure{File: e.Name(), Key: key, Error: err.Error()})
+			complete = false
+			continue
+		}
+		users = append(users, *u)
+	}
+	return saasUserScan{Users: users, Complete: complete, Failures: failures}
 }
 
 func (s *HubServer) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
@@ -311,14 +483,22 @@ func (s *HubServer) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	type adminUserView struct {
 		SaaSUser
-		StatusTier        string `json:"status_tier"`
-		Affiliation       string `json:"affiliation"`
-		AffiliationSource string `json:"affiliation_source,omitempty"`
-		ProfileBio        string `json:"profile_bio,omitempty"`
-		ProfileLocation   string `json:"profile_location,omitempty"`
-		PublicActivity    string `json:"public_activity,omitempty"`
-		TopRepo           string `json:"top_repo"`
-		TopRepoURL        string `json:"top_repo_url,omitempty"`
+		StatusTier            string `json:"status_tier"`
+		Affiliation           string `json:"affiliation"`
+		AffiliationSource     string `json:"affiliation_source,omitempty"`
+		AffiliationConfidence string `json:"affiliation_confidence,omitempty"`
+		CNCFContributions     int    `json:"cncf_contributions,omitempty"`
+		LFXContributions      int    `json:"lfx_contributions,omitempty"`
+		LFXRole               string `json:"lfx_role,omitempty"`
+		LFXOrgMembership      string `json:"lfx_org_membership,omitempty"`
+		ProfileBio            string `json:"profile_bio,omitempty"`
+		ProfileLocation       string `json:"profile_location,omitempty"`
+		PublicActivity        string `json:"public_activity,omitempty"`
+		// The top-repo cache, read from colony (#20118), under the keys the
+		// SaaSUser record carried before.
+		TopRepo          string `json:"top_repo"`
+		TopRepoURL       string `json:"top_repo_url,omitempty"`
+		TopRepoUpdatedAt string `json:"top_repo_updated_at,omitempty"`
 		// Provider is always populated (derived via userProvider) so the Users
 		// table's auth-method badge never has to parse — a legacy github-only
 		// record resolves to "github". This shadows SaaSUser.Provider's
@@ -332,16 +512,22 @@ func (s *HubServer) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 		name := users[i].GitHubUsername
 		topRepo := userTopRepoAssociation(&users[i], nil)
 		views = append(views, adminUserView{
-			SaaSUser:          users[i],
-			StatusTier:        userStatusTier(&users[i], live[name], engaged[name], now),
-			Affiliation:       topRepo.Affiliation,
-			AffiliationSource: topRepo.AffiliationSource,
-			ProfileBio:        topRepo.ProfileBio,
-			ProfileLocation:   topRepo.ProfileLocation,
-			PublicActivity:    topRepo.PublicActivity,
-			TopRepo:           topRepo.TopRepo,
-			TopRepoURL:        topRepo.TopRepoURL,
-			Provider:          userProvider(&users[i]),
+			SaaSUser:              users[i],
+			StatusTier:            userStatusTier(&users[i], live[name], engaged[name], now),
+			Affiliation:           topRepo.Affiliation,
+			AffiliationSource:     topRepo.AffiliationSource,
+			AffiliationConfidence: topRepo.AffiliationConfidence,
+			CNCFContributions:     topRepo.CNCFContributions,
+			LFXContributions:      topRepo.LFXContributions,
+			LFXRole:               topRepo.LFXRole,
+			LFXOrgMembership:      topRepo.LFXOrgMembership,
+			ProfileBio:            topRepo.ProfileBio,
+			ProfileLocation:       topRepo.ProfileLocation,
+			PublicActivity:        topRepo.PublicActivity,
+			TopRepo:               topRepo.TopRepo,
+			TopRepoURL:            topRepo.TopRepoURL,
+			TopRepoUpdatedAt:      topRepo.TopRepoUpdatedAt,
+			Provider:              userProvider(&users[i]),
 		})
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -500,11 +686,6 @@ func (s *HubServer) handleImpersonationStatus(w http.ResponseWriter, r *http.Req
 // Registered behind requireAdmin; this handler does no auth of its own.
 func (s *HubServer) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	username := r.PathValue("username")
-	u := loadSaaSUser(username)
-	if u == nil {
-		writeJSONError(w, http.StatusNotFound, "user not found")
-		return
-	}
 	// Free-text fields land on a PVC, so bound the body before decoding it.
 	r.Body = http.MaxBytesReader(w, r.Body, maxUpdateUserBodyBytes)
 	var body struct {
@@ -529,6 +710,13 @@ func (s *HubServer) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusForbidden, "root hub admins can only be changed by root hub admins")
 		return
 	}
+	customerProfileMu.Lock()
+	defer customerProfileMu.Unlock()
+	u := loadSaaSUser(username)
+	if u == nil {
+		writeJSONError(w, http.StatusNotFound, "user not found")
+		return
+	}
 	// Whether the country branch below actually APPLIED, which is not the same
 	// as the key being present: a stronger user-chosen value declines the edit.
 	// Tracked so the audit line records what changed rather than what was asked.
@@ -541,8 +729,10 @@ func (s *HubServer) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request
 	}
 	// Trim before capping so trailing whitespace does not eat the budget, and
 	// so clearing a field to spaces stores "" (and drops out via omitempty).
-	if body.FullName != nil {
+	nameEdited := body.FullName != nil && mayOverwriteProfileSource(u.FullNameSource, countrySourceAdmin)
+	if nameEdited {
 		u.FullName = truncateRunes(strings.TrimSpace(*body.FullName), maxContactNameLen)
+		u.FullNameSource = countrySourceAdmin
 	}
 	if body.SlackID != nil {
 		u.SlackID = truncateRunes(strings.TrimSpace(*body.SlackID), maxContactSlackIDLen)
@@ -550,8 +740,10 @@ func (s *HubServer) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request
 	if body.Notes != nil {
 		u.Notes = truncateRunes(strings.TrimSpace(*body.Notes), maxContactNotesLen)
 	}
-	if body.Company != nil {
+	companyEdited := body.Company != nil && mayOverwriteProfileSource(u.CompanySource, countrySourceAdmin)
+	if companyEdited {
 		u.Company = truncateRunes(strings.TrimSpace(*body.Company), maxContactCompanyLen)
+		u.CompanySource = countrySourceAdmin
 	}
 	if body.Country != nil {
 		raw := strings.TrimSpace(*body.Country)
@@ -611,7 +803,7 @@ func (s *HubServer) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request
 	// Logged only when the write actually applied, so the line never claims a
 	// change that mayOverwriteCountry declined.
 	attrs := []any{"target", username, "quota", u.SaaSQuota, "blocked", u.Blocked,
-		"contactEdited", body.FullName != nil || body.SlackID != nil || body.Notes != nil || body.Company != nil}
+		"contactEdited", nameEdited || body.SlackID != nil || body.Notes != nil || companyEdited}
 	if countryEdited {
 		attrs = append(attrs, "countryAssigned", u.Country, "countrySource", u.CountrySource)
 	}
@@ -635,6 +827,10 @@ func (s *HubServer) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, "invalid username")
 		return
 	}
+	customerConsentMu.Lock()
+	defer customerConsentMu.Unlock()
+	customerProfileMu.Lock()
+	defer customerProfileMu.Unlock()
 	u := loadSaaSUser(username)
 	if u == nil {
 		writeJSONError(w, http.StatusNotFound, "user not found")
@@ -651,11 +847,51 @@ func (s *HubServer) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request
 			len(ownedHives), strings.Join(ownedHives, ", ")))
 		return
 	}
-	path := filepath.Join(saasUsersDir, username+".json")
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		s.logger.Warn("admin delete user: remove failed", "target", username, "error", err)
-		writeJSONError(w, http.StatusInternalServerError, "failed to delete user record")
+	// A colony.db the hub could not open may hold this person's only CRM
+	// and consent copy: the delete waits for the store, never leaves it.
+	if crmStoreUnavailable() {
+		s.logger.Warn("admin delete user: customer store not open; delete refused", "target", username)
+		writeJSONError(w, http.StatusServiceUnavailable, "customer store unavailable; retry once the hub has opened it")
 		return
+	}
+	// Remove consents first. If storage fails, leave the user in place so a
+	// subsequent deletion can retry; never report deletion with consents left.
+	consentPath, err := customerConsentPath(u)
+	if err == nil {
+		err = removeCustomerConsents(consentPath)
+	}
+	if err == nil {
+		// Ask AI help consent (#19180) lives in its own per-person file.
+		err = removeAskConsent(u)
+	}
+	if err != nil {
+		s.logger.Warn("admin delete user: consent removal failed", "target", username, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to delete user's consent records")
+		return
+	}
+	// Erase the person from the colony store too, in every mode, before the
+	// JSON goes, so a failure leaves the account in place for a retry.
+	if err := crmForgetUser(u); err == nil {
+		// The kept colony-only copies go too (#19972).
+		err = scrubHubMigrated(u)
+		if err != nil {
+			s.logger.Warn("admin delete user: migrated copy removal failed", "target", username, "error", crmErrClass(err))
+			writeJSONError(w, http.StatusInternalServerError, "failed to erase user's customer record")
+			return
+		}
+	} else {
+		s.logger.Warn("admin delete user: customer store erase failed", "target", username, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to erase user's customer record")
+		return
+	}
+	// Delete both canonical and legacy representations; otherwise a leftover
+	// fallback would become the live account as soon as the first file is gone.
+	for _, path := range saaSUserFilePaths(username) {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			s.logger.Warn("admin delete user: remove failed", "target", username, "error", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to delete user record")
+			return
+		}
 	}
 	s.logger.Info("audit: admin deleted user", "target", username, "by", s.getAuthUser(r))
 	w.Header().Set("Content-Type", "application/json")

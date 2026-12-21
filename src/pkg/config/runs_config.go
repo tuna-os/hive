@@ -8,6 +8,16 @@ import (
 	"time"
 )
 
+// Runs engine names: the values runs.engine accepts and the registry names
+// the engine packages register under (pkg/spektacular, pkg/openspec,
+// pkg/speckit). DefaultRunsEngine is the spektacular one so every existing
+// deployment keeps its engine without config.
+const (
+	RunsEngineSpektacular = "spektacular"
+	RunsEngineOpenSpec    = "openspec"
+	RunsEngineSpecKit     = "speckit"
+)
+
 // Long-running run defaults (hivecommons/hive#8303). Every value here is a
 // documented default that the `runs:` block can override; the feature itself
 // is OFF until runs.spektacular.enabled is set.
@@ -23,7 +33,7 @@ const (
 	// DefaultRunsMaxWorktrees caps live per-stage git worktrees on one hive.
 	DefaultRunsMaxWorktrees = 8
 	// DefaultRunsEngine is the planning engine used when runs.engine is unset.
-	DefaultRunsEngine = "spektacular"
+	DefaultRunsEngine = RunsEngineSpektacular
 	// DefaultSpektacularBinary is the executable the runner shells out to when
 	// runs.spektacular.binary is unset; it is resolved through PATH.
 	DefaultSpektacularBinary = "spektacular"
@@ -40,6 +50,19 @@ const (
 	// DefaultSpektacularHubExecutorMaxConcurrent bounds simultaneous hub-authored
 	// Spektacular stages.
 	DefaultSpektacularHubExecutorMaxConcurrent = 1
+
+	// DefaultOpenSpecBinary is the executable the OpenSpec engine shells out
+	// to when runs.openspec.binary is unset; it is resolved through PATH.
+	DefaultOpenSpecBinary = "openspec"
+	// DefaultOpenSpecPollS is how often, in seconds, the OpenSpec engine's
+	// stage observer polls one active stage lease.
+	DefaultOpenSpecPollS = 30
+	// DefaultSpecKitBinary is the executable the Spec Kit engine shells out
+	// to when runs.speckit.binary is unset; it is resolved through PATH.
+	DefaultSpecKitBinary = "specify"
+	// DefaultSpecKitPollS is how often, in seconds, the Spec Kit engine's
+	// stage observer polls one active stage lease.
+	DefaultSpecKitPollS = 30
 
 	// DefaultRunsWaitTimeoutSeconds is how long a run checkpoint may wait for
 	// owner approval before escalation. It also floors how far a held plan
@@ -91,6 +114,12 @@ type RunsConfig struct {
 	// Spektacular configures the stage runner that polls Spektacular's status
 	// verb and advances the lease on final.
 	Spektacular SpektacularConfig `yaml:"spektacular,omitempty" json:"spektacular,omitempty"`
+	// OpenSpec configures the optional OpenSpec planning engine
+	// (runs.engine: openspec). Its block is read only when it is selected.
+	OpenSpec OpenSpecConfig `yaml:"openspec,omitempty" json:"openspec,omitempty"`
+	// SpecKit configures the optional Spec Kit planning engine
+	// (runs.engine: speckit). Its block is read only when it is selected.
+	SpecKit SpecKitConfig `yaml:"speckit,omitempty" json:"speckit,omitempty"`
 	// External holds the external-execution engine bindings: the report-only
 	// Flue binding pilot and the OMP workbench host (#8361). Default off.
 	External ExternalRunsConfig `yaml:"external,omitempty" json:"external,omitempty"`
@@ -324,12 +353,148 @@ type SpektacularConfig struct {
 
 // SpektacularHubExecutorConfig configures the hub-resident Spektacular executor.
 type SpektacularHubExecutorConfig struct {
-	Enabled        *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	Backend        string `yaml:"backend,omitempty" json:"backend,omitempty"`
-	Model          string `yaml:"model,omitempty" json:"model,omitempty"`
-	TimeoutSeconds int    `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
-	Identity       string `yaml:"identity,omitempty" json:"identity,omitempty"`
-	MaxConcurrent  int    `yaml:"max_concurrent,omitempty" json:"max_concurrent,omitempty"`
+	Enabled *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Backend string `yaml:"backend,omitempty" json:"backend,omitempty"`
+	Model   string `yaml:"model,omitempty" json:"model,omitempty"`
+	// ReasoningEffort is the model reasoning effort the hub executor's
+	// stage runs launch with, validated against the same catalog the
+	// agents use (hivecommons/hive#23861). Empty leaves the model's own
+	// default.
+	ReasoningEffort string `yaml:"reasoning_effort,omitempty" json:"reasoning_effort,omitempty"`
+	TimeoutSeconds  int    `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
+	Identity        string `yaml:"identity,omitempty" json:"identity,omitempty"`
+	MaxConcurrent   int    `yaml:"max_concurrent,omitempty" json:"max_concurrent,omitempty"`
+}
+
+// NormalizedReasoningEffort returns the trimmed, lower-cased
+// reasoning_effort.
+func (h SpektacularHubExecutorConfig) NormalizedReasoningEffort() string {
+	return strings.ToLower(strings.TrimSpace(h.ReasoningEffort))
+}
+
+// validateConfiguredReasoningEffort checks a configured reasoning effort
+// against the same catalog the agents use, without a live backend catalog:
+// a backend with a closed vocabulary must name one of its levels, a
+// model-scoped backend (omp, copilot, litellm and the inference/gateway
+// backends behind the OpenAI path) must name a level on
+// ReasoningEffortLadder, and a backend with no effort control at all is
+// rejected. An empty backend (resolved to a default at boot) and an empty
+// effort are accepted. The dashboard re-checks model-scoped levels against
+// the live catalog at save time (Server.validateAgentReasoningEffort).
+func validateConfiguredReasoningEffort(backend, effort string) error {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort == "" {
+		return nil
+	}
+	backend = strings.ToLower(strings.TrimSpace(backend))
+	switch {
+	case backend == "":
+		if ReasoningEffortRank(effort) < 0 {
+			return fmt.Errorf("invalid reasoning effort %q (accepted: %s)", effort, strings.Join(ReasoningEffortLadder, ", "))
+		}
+		return nil
+	case ReasoningEffortsByBackend[backend] != nil:
+		return ValidateReasoningEffort(backend, effort)
+	case backend == AdvisorOMPBackend:
+		for _, v := range OMPThinkingLevels {
+			if v == effort {
+				return nil
+			}
+		}
+		return fmt.Errorf("invalid reasoning effort %q for backend %s (accepted: %s)", effort, backend, strings.Join(OMPThinkingLevels, ", "))
+	case backend == CopilotBackend || HasModelReasoningEffort(backend) || backend == MeetingsOpenAIBackendVLLM || backend == MeetingsOpenAIBackendLLMD:
+		if ReasoningEffortRank(effort) < 0 {
+			return fmt.Errorf("invalid reasoning effort %q (accepted: %s)", effort, strings.Join(ReasoningEffortLadder, ", "))
+		}
+		return nil
+	default:
+		return fmt.Errorf("backend %s has no reasoning-effort control", backend)
+	}
+}
+
+// OpenSpecConfig is the opt-in for the OpenSpec planning engine
+// (Fission-AI/OpenSpec, selected with runs.engine: openspec). It mirrors the
+// Spektacular block's essentials; the hub executor and the interview mode are
+// Spektacular-specific authoring paths with no OpenSpec analogue.
+type OpenSpecConfig struct {
+	// Enabled turns the engine's stage observer on. Default false: with it
+	// off, selecting openspec installs no stage runner.
+	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Binary is the openspec executable path. Empty means
+	// DefaultOpenSpecBinary resolved through PATH.
+	Binary string `yaml:"binary,omitempty" json:"binary,omitempty"`
+	// PollIntervalS is the seconds between status calls per active stage.
+	// Zero or negative means DefaultOpenSpecPollS.
+	PollIntervalS int `yaml:"poll_interval_s,omitempty" json:"poll_interval_s,omitempty"`
+}
+
+// SpecKitConfig is the opt-in for the Spec Kit planning engine
+// (github/spec-kit, selected with runs.engine: speckit). It mirrors the
+// Spektacular block's essentials; the hub executor and the interview mode are
+// Spektacular-specific authoring paths with no Spec Kit analogue.
+type SpecKitConfig struct {
+	// Enabled turns the engine's stage observer on. Default false: with it
+	// off, selecting speckit installs no stage runner.
+	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Binary is the specify executable path. Empty means
+	// DefaultSpecKitBinary resolved through PATH.
+	Binary string `yaml:"binary,omitempty" json:"binary,omitempty"`
+	// PollIntervalS is the seconds between status calls per active stage.
+	// Zero or negative means DefaultSpecKitPollS.
+	PollIntervalS int `yaml:"poll_interval_s,omitempty" json:"poll_interval_s,omitempty"`
+}
+
+// BinaryOrDefault returns the configured executable or the default name.
+func (o OpenSpecConfig) BinaryOrDefault() string {
+	if b := strings.TrimSpace(o.Binary); b != "" {
+		return b
+	}
+	return DefaultOpenSpecBinary
+}
+
+// PollInterval returns the configured poll cadence or the default.
+func (o OpenSpecConfig) PollInterval() time.Duration {
+	if o.PollIntervalS <= 0 {
+		return time.Duration(DefaultOpenSpecPollS) * time.Second
+	}
+	return time.Duration(o.PollIntervalS) * time.Second
+}
+
+// BinaryOrDefault returns the configured executable or the default name.
+func (k SpecKitConfig) BinaryOrDefault() string {
+	if b := strings.TrimSpace(k.Binary); b != "" {
+		return b
+	}
+	return DefaultSpecKitBinary
+}
+
+// PollInterval returns the configured poll cadence or the default.
+func (k SpecKitConfig) PollInterval() time.Duration {
+	if k.PollIntervalS <= 0 {
+		return time.Duration(DefaultSpecKitPollS) * time.Second
+	}
+	return time.Duration(k.PollIntervalS) * time.Second
+}
+
+// PlanningEngineEnabled reports whether the block of the engine runs.engine
+// selects is enabled. Engine blocks are independent: selecting openspec does
+// not turn on the Spektacular poll loop, and an unset engine keeps answering
+// runs.spektacular.enabled exactly as before.
+func (r RunsConfig) PlanningEngineEnabled() bool {
+	switch r.EngineOrDefault() {
+	case RunsEngineOpenSpec:
+		return r.OpenSpec.Enabled
+	case RunsEngineSpecKit:
+		return r.SpecKit.Enabled
+	default:
+		return r.Spektacular.Enabled
+	}
+}
+
+// PlanningEngineSetting names the runs.<engine> block the selected engine
+// reads, for error messages that must say which enabled switch is off.
+func (r RunsConfig) PlanningEngineSetting() string {
+	return "runs." + r.EngineOrDefault() + ".enabled"
 }
 
 // RegisteredRunsEngines reports the planning engine names that are registered.
@@ -426,14 +591,18 @@ func (s SpektacularConfig) HubExecutorEnabled() bool {
 }
 
 // Validate rejects interview values other than empty, "auto" or "human" so a
-// typo is reported instead of silently selecting human.
+// typo is reported instead of silently selecting human, and checks the hub
+// executor's reasoning effort against its backend's catalog.
 func (s SpektacularConfig) Validate() error {
 	switch strings.TrimSpace(strings.ToLower(s.Interview)) {
 	case "", "auto", "human":
-		return nil
 	default:
 		return fmt.Errorf("runs.spektacular.interview: invalid value %q (must be auto or human)", s.Interview)
 	}
+	if err := validateConfiguredReasoningEffort(s.HubExecutor.Backend, s.HubExecutor.ReasoningEffort); err != nil {
+		return fmt.Errorf("runs.spektacular.hub_executor.reasoning_effort: %w", err)
+	}
+	return nil
 }
 
 func (s SpektacularConfig) InterviewMode() string {

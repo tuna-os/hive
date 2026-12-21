@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/cruxtest"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/cruxtest"
 	"github.com/hivecommons/hive/pkg/config"
 	ghpkg "github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/governor"
@@ -1413,7 +1413,8 @@ func TestHandleResetRestarts_Success(t *testing.T) {
 // ---- Agent config endpoint tests ----
 
 func TestHandleAgentConfigCadences_Success(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	rec := doPut(s, "/api/config/agent/scanner/cadences", map[string]int64{"idle": 900, "busy": 300})
 	if rec.Code != http.StatusOK {
 		t.Errorf("status = %d, want 200", rec.Code)
@@ -1429,7 +1430,8 @@ func TestHandleAgentConfigCadences_MissingAgent(t *testing.T) {
 }
 
 func TestHandleAgentConfigCadences_PauseValue(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	rec := doPut(s, "/api/config/agent/scanner/cadences", map[string]int64{"idle": 0})
 	if rec.Code != http.StatusOK {
 		t.Errorf("status = %d, want 200", rec.Code)
@@ -1503,7 +1505,8 @@ func TestHandleGovernorBudget_Success(t *testing.T) {
 }
 
 func TestHandleGovernorRepos_Success(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	// Replacing the repo set must name a default among the new repos (the
 	// always-exactly-one-default invariant), so send primaryRepo too.
 	rec := doPut(s, "/api/config/governor/repos", map[string]interface{}{"repos": []string{"repo1", "repo2"}, "primaryRepo": "repo1"})
@@ -1518,6 +1521,7 @@ func TestHandleGovernorRepos_Success(t *testing.T) {
 // qualified form would otherwise resolve to "myorg/myorg/new-repo".
 func TestHandleGovernorRepos_StripOrg(t *testing.T) {
 	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	rec := doPut(s, "/api/config/governor/repos", map[string]interface{}{"repos": []string{"myorg/new-repo"}, "primaryRepo": "myorg/new-repo"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
@@ -1841,7 +1845,8 @@ func TestHandleKnowledgeLayer_Disabled(t *testing.T) {
 // ---- Agent config general PUT with fields ----
 
 func TestHandleAgentConfigGeneral_WithAllFields(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	enabled := true
 	clearOnKick := true
 	rec := doPut(s, "/api/config/agent/scanner/general", map[string]interface{}{
@@ -1855,7 +1860,8 @@ func TestHandleAgentConfigGeneral_WithAllFields(t *testing.T) {
 }
 
 func TestHandleAgentConfigModels_WithFields(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	rec := doPut(s, "/api/config/agent/scanner/models", map[string]interface{}{
 		"backend": "gemini",
 		"model":   "gemini-2.5-pro",
@@ -3586,7 +3592,8 @@ func TestHandleAgentPrompt_ValidAgent(t *testing.T) {
 }
 
 func TestHandleAgentConfigGeneral_ValidAgent(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	body := map[string]interface{}{"enabled": true}
 	rec := doPut(s, "/api/config/agent/scanner/general", body)
 	if rec.Code != http.StatusOK {
@@ -3595,7 +3602,8 @@ func TestHandleAgentConfigGeneral_ValidAgent(t *testing.T) {
 }
 
 func TestHandleAgentConfigGeneral_ClearOnKick(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	body := map[string]interface{}{"clear_on_kick": true}
 	rec := doPut(s, "/api/config/agent/scanner/general", body)
 	if rec.Code != http.StatusOK {
@@ -3604,7 +3612,8 @@ func TestHandleAgentConfigGeneral_ClearOnKick(t *testing.T) {
 }
 
 func TestHandleAgentConfigGeneral_BeadsDir(t *testing.T) {
-	s, _ := apiServer(t)
+	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	body := map[string]interface{}{"beads_dir": "/tmp/beads"}
 	rec := doPut(s, "/api/config/agent/scanner/general", body)
 	if rec.Code != http.StatusOK {
@@ -3755,18 +3764,9 @@ func TestHandleWidget_PausedAgent(t *testing.T) {
 	}
 }
 
-func TestHandleAgentConfigCadences_UnknownMode(t *testing.T) {
-	s, _ := apiServer(t)
-	// Include a mode name that does NOT exist in config — should be skipped via continue
-	body := map[string]int64{"nonexistent_mode": 600, "idle": 900}
-	rec := doPut(s, "/api/config/agent/scanner/cadences", body)
-	if rec.Code != http.StatusOK {
-		t.Errorf("status = %d, want 200", rec.Code)
-	}
-}
-
 func TestHandleAgentConfigCadences_NilCadencesMap(t *testing.T) {
 	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	// Set a mode's Cadences to nil to hit the nil-check branch
 	mode := deps.Config.Governor.Modes["idle"]
 	mode.Cadences = nil

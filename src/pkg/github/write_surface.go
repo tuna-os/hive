@@ -5,8 +5,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hivecommons/hive/crux/logscrub"
+	"github.com/hivecommons/crux/logscrub"
 	"github.com/hivecommons/hive/pkg/advisory"
+	"github.com/hivecommons/hive/pkg/prosefilter"
 )
 
 // The audited write surface (hivecommons/hive#9587, phase 1).
@@ -45,6 +46,9 @@ const (
 	// WriteOpRequestReview asks users and/or teams to review an existing PR
 	// (issue-request watcher, kind "request_review").
 	WriteOpRequestReview = "request_review"
+	// WriteOpEditPR replaces the title and/or body of a PR one of this hive's
+	// accounts opened (issue-request watcher, kind "edit_pr", #19399).
+	WriteOpEditPR = "edit_pr"
 	// WriteOpReview submits a PR review, replies in a review thread, or
 	// records a verdict (review-request watcher).
 	WriteOpReview = "review"
@@ -69,6 +73,7 @@ func WriteOps() []string {
 		WriteOpCloseIssue,
 		WriteOpLabel,
 		WriteOpRequestReview,
+		WriteOpEditPR,
 		WriteOpReview,
 		WriteOpResolveThread,
 		WriteOpMergePR,
@@ -140,12 +145,14 @@ func (c *Client) SetMentionNeutralizeFunc(fn func(agent string) bool) {
 	c.neutralizeMentions = fn
 }
 
-// relayBody returns the body a relay posts for agent: unchanged, or with every
-// GitHub @mention rewritten by advisory.NeutralizeMentions when the agent's
-// lane is listed under write_surface.neutralize_mentions. The relays call it
+// relayBody returns the body a relay posts for agent: with command-shaped
+// lines escaped (NeutralizeSlashCommands, always), and with every GitHub
+// @mention rewritten by advisory.NeutralizeMentions when the agent's lane is
+// listed under write_surface.neutralize_mentions. The relays call it
 // on the agent-supplied text only, before the attribution trailer is
 // appended, so hive-generated additions are never rewritten.
 func (c *Client) relayBody(agent, body string) string {
+	body = NeutralizeSlashCommands(prosefilter.StripAgentAttribution(prosefilter.Sanitize(body)))
 	if c == nil || body == "" || strings.TrimSpace(agent) == "" {
 		return body
 	}
@@ -192,6 +199,81 @@ func (c *Client) refuseWrite(agent, op, repo string, target int) (string, bool) 
 func DirectWriteRefusedAuditRecord(agent, kind, method, path, repo string) AuditRecord {
 	return writeAuditRecord(AuditActionAgentWriteRefused, InvocationMeta{Agent: agent},
 		WriteTarget{Repo: repo}, "via", "proxy", "kind", kind, "method", method, "path", path, "outcome", "refused")
+}
+
+// AgentBranchPushedAuditRecord builds the agent_branch_pushed entry a push
+// relay records once it has published branch at sha to repo. The GitHub push
+// watcher and the forge push relay (hivecommons/hive#19960) both record it, so
+// a forge push is audited the same way as a GitHub one.
+func AgentBranchPushedAuditRecord(agent, repo, branch, sha string, forceWithLease bool) AuditRecord {
+	return writeAuditRecord(AuditActionAgentBranchPushed, InvocationMeta{Agent: agent},
+		WriteTarget{Repo: repo},
+		"branch", branch,
+		"sha", sha,
+		"force_with_lease", strconv.FormatBool(forceWithLease))
+}
+
+// The audit entries the forge request relay records for the request kinds it
+// serves on a forge-only hive (hivecommons/hive#22074). They go through the
+// same builder as the GitHub relays' entries, so a forge write is audited
+// exactly as the GitHub write it stands in for, and the verdict relay's
+// authorship lookup (auditAuthorAgentForPR) can find the agent_pr_created
+// entry of a pull request opened through the forge relay.
+
+// AgentPRCreatedAuditRecord builds the agent_pr_created entry the forge
+// request relay records for a pull request it opened (hivecommons/hive#22074),
+// with the agent attribution the review author rule reads.
+func AgentPRCreatedAuditRecord(agent, repo string, number int, url string, alreadyExisted bool) AuditRecord {
+	return writeAuditRecord(AuditActionAgentPRCreated, InvocationMeta{Agent: agent},
+		WriteTarget{Repo: repo, Number: number},
+		"url", url,
+		"reused", strconv.FormatBool(alreadyExisted))
+}
+
+// IssueClaimedAuditRecord builds the agent_issue_claimed entry the forge
+// request relay records for a claim it applied (hivecommons/hive#22074).
+func IssueClaimedAuditRecord(agent, repo string, number int) AuditRecord {
+	return writeAuditRecord(AuditActionIssueClaimed, InvocationMeta{Agent: agent},
+		WriteTarget{Repo: repo, Number: number})
+}
+
+// IssueClosedAuditRecord builds the agent_issue_closed (or pr_closed) entry
+// the forge request relay records for a close it performed
+// (hivecommons/hive#22074). wasPR tells the two apart, as the GitHub issue
+// relay does.
+func IssueClosedAuditRecord(agent, repo string, number int, wasPR bool) AuditRecord {
+	if wasPR {
+		return writeAuditRecord(AuditActionPRClosed, InvocationMeta{Agent: agent},
+			WriteTarget{Repo: repo, Number: number}, "path", PRAuditPathRelay)
+	}
+	return writeAuditRecord(AuditActionIssueClosed, InvocationMeta{Agent: agent},
+		WriteTarget{Repo: repo, Number: number})
+}
+
+// AgentPREditedAuditRecord builds the agent_pr_edited entry the forge request
+// relay records for an edit_pr it applied (hivecommons/hive#22074).
+func AgentPREditedAuditRecord(agent, repo string, number int, edited []string, bodySHA string) AuditRecord {
+	extra := []string{"edited", strings.Join(edited, " ")}
+	if bodySHA != "" {
+		extra = append(extra, "body_sha256", bodySHA)
+	}
+	return writeAuditRecord(AuditActionAgentPREdited, InvocationMeta{Agent: agent},
+		WriteTarget{Repo: repo, Number: number}, extra...)
+}
+
+// AgentPRReviewedAuditRecord builds the agent_pr_reviewed entry the forge
+// request relay records for a review it posted (hivecommons/hive#22074).
+func AgentPRReviewedAuditRecord(agent, repo string, number int, state string) AuditRecord {
+	return writeAuditRecord(AuditActionPRReviewed, InvocationMeta{Agent: agent},
+		WriteTarget{Repo: repo, Number: number}, "state", state)
+}
+
+// PRMergedByRelayAuditRecord builds the pr_merged entry the forge request
+// relay records for a merge it landed (hivecommons/hive#22074).
+func PRMergedByRelayAuditRecord(agent, repo string, number int, method, sha string) AuditRecord {
+	return writeAuditRecord(AuditActionPRMerged, InvocationMeta{Agent: agent},
+		WriteTarget{Repo: repo, Number: number},
+		"method", method, "sha", sha, "path", PRAuditPathRelay)
 }
 
 // WriteTarget names what one hive-mediated GitHub write touched. Write sites
@@ -317,4 +399,15 @@ func auditRecordFor(action string, m InvocationMeta, extra ...string) AuditRecor
 		}
 	}
 	return rec
+}
+
+// ReviewLabelGateRefusedAuditRecord builds the review_label_gate_refused
+// entry a relay records when review.require_labels refuses a review
+// (hivecommons/hive#22074), with the event and the configured label list the
+// GitHub review watcher's entry carries.
+func ReviewLabelGateRefusedAuditRecord(agent, repo string, number int, event string, requireLabels []string) AuditRecord {
+	return writeAuditRecord(AuditActionReviewLabelGateRefused, InvocationMeta{Agent: agent},
+		WriteTarget{Repo: repo, Number: number},
+		"event", event,
+		"require_labels", strings.Join(requireLabels, ","))
 }

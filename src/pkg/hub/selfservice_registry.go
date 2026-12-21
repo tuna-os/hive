@@ -37,6 +37,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	spokesig "github.com/hivecommons/hive/pkg/spoke"
 )
 
 // selfServiceStorePath is the DEFAULT on-disk self-service registry. A var so
@@ -77,6 +79,41 @@ var (
 	errSelfServiceStale = errors.New("self-service hive changed since it was read")
 )
 
+// PendingOwnerAction tracks an owner-queued management action for a self-service
+// hive. It is stored in the self-service registry and delivered at most once
+// via the heartbeat response.
+type PendingOwnerAction struct {
+	ID           string                        `json:"id"`
+	Kind         OwnerActionKind               `json:"kind"`
+	Args         map[string]string             `json:"args,omitempty"`
+	RequestedBy  string                        `json:"requested_by"`
+	RequestedAt  string                        `json:"requested_at"`
+	Acknowledged bool                          `json:"acknowledged"`
+	Approval     *spokesig.OwnerActionApproval `json:"approval,omitempty"`
+	// Result and CompletedAt are the spoke's report from its next heartbeat.
+	Result      string `json:"result,omitempty"`
+	CompletedAt string `json:"completed_at,omitempty"`
+}
+
+// OwnerActionRequest is the request body for queuing an owner action.
+type OwnerActionRequest struct {
+	ID       string                        `json:"id,omitempty"`
+	Kind     OwnerActionKind               `json:"kind"`
+	Args     map[string]string             `json:"args,omitempty"`
+	Approval *spokesig.OwnerActionApproval `json:"approval,omitempty"`
+}
+
+// OwnerActionKind is the type of management action an owner can queue.
+type OwnerActionKind string
+
+const (
+	OwnerActionUpgrade            OwnerActionKind = "upgrade"
+	OwnerActionSwitchChannel      OwnerActionKind = "switch_channel"
+	OwnerActionRestart            OwnerActionKind = "restart"
+	OwnerActionBreaker            OwnerActionKind = "breaker"
+	OwnerActionResetAgentRestarts OwnerActionKind = "reset_agent_restarts"
+)
+
 // SelfServiceHive is one owner-registered hive. Only hashes of its keys are
 // ever stored; the raw key exists in memory for the duration of the register
 // or rotate call that minted it.
@@ -87,6 +124,13 @@ type SelfServiceHive struct {
 	// Repos the owner proved admin permission on at OwnershipCheckedAt.
 	Repos        []string `json:"repos,omitempty"`
 	DashboardURL string   `json:"dashboard_url,omitempty"`
+	// IsPublic is the owner's public-directory choice (#23411). Nil on
+	// records written before the field existed: no hub-side choice yet, so
+	// the spoke's self-report stands at ingest. Registrations always store
+	// a resolved value (public unless the owner registers private), and
+	// the visibility toggle updates it; when set, it is authoritative over
+	// the spoke's report, mirroring the SaaS store overlay.
+	IsPublic *bool `json:"is_public,omitempty"`
 	// KeyHash is the SHA-256 (hex) of the current heartbeat key.
 	KeyHash string `json:"key_hash"`
 	// PrevKeyHash is the hash of the key before the last rotation; it keeps
@@ -103,6 +147,9 @@ type SelfServiceHive struct {
 	// removes. Records from before the field have no entries; their repos
 	// were all proven at OwnershipCheckedAt.
 	RepoProofs map[string]time.Time `json:"repo_proofs,omitempty"`
+	// PendingProof is the spoke's requested but unproven repos. Only Repos
+	// grants registry visibility; pending entries are kept for owner review.
+	PendingProof []string `json:"pending_proof,omitempty"`
 	// LastAcceptedHeartbeatAt is the last heartbeat that passed the bearer
 	// check. Zero until the first one; the expiry sweep (selfservice_expiry.go)
 	// counts the window from here, or from CreatedAt while it is zero.
@@ -113,6 +160,9 @@ type SelfServiceHive struct {
 	// written before the field existed load as 0, which is still a valid
 	// revision.
 	Revision int64 `json:"revision,omitempty"`
+	// PendingOwnerActions tracks management actions queued by the owner.
+	// Keyed by action ID. Delivered at most once via heartbeat response.
+	PendingOwnerActions map[string]*PendingOwnerAction `json:"pending_owner_actions,omitempty"`
 }
 
 // selfServiceProofTimes returns the per-repo proof map for repos: repos in
@@ -335,7 +385,9 @@ func (st *selfServiceStore) registerCapped(h SelfServiceHive, maxPerOwner int) (
 }
 
 // rotate mints a new key for id and returns it ONCE. The previous key keeps
-// authenticating until selfServiceKeyRotationOverlap has passed.
+// authenticating until selfServiceKeyRotationOverlap has passed. The HTTP
+// routes use rotateWithPolicy (selfservice_key_grace.go) so the grace flag
+// applies; rotate and rotateIfMatch keep the fixed overlap.
 func (st *selfServiceStore) rotate(id string) (string, error) {
 	return st.rotateIfMatch(id, "")
 }
@@ -343,32 +395,8 @@ func (st *selfServiceStore) rotate(id string) (string, error) {
 // rotateIfMatch is rotate guarded by an ETag precondition (see update for
 // the ifMatch rules); a mismatch returns errSelfServiceStale.
 func (st *selfServiceStore) rotateIfMatch(id, ifMatch string) (string, error) {
-	if st == nil {
-		return "", errSelfServiceNilStore
-	}
-	raw, hash, err := mintSelfServiceKey()
-	if err != nil {
-		return "", err
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	h, ok := st.hives[id]
-	if !ok {
-		return "", errSelfServiceNotFound
-	}
-	if !selfServiceETagMatches(*h, ifMatch) {
-		return "", errSelfServiceStale
-	}
-	before := *h
-	h.PrevKeyHash = h.KeyHash
-	h.PrevKeyExpiresAt = st.clock().UTC().Add(selfServiceKeyRotationOverlap)
-	h.KeyHash = hash
-	h.Revision++
-	if err := st.saveLocked(); err != nil {
-		*h = before
-		return "", err
-	}
-	return raw, nil
+	raw, _, err := st.rotateWithPolicy(id, ifMatch, selfServiceKeyRotationPolicy{window: selfServiceKeyRotationOverlap})
+	return raw, err
 }
 
 // update applies mutate to the record for id when ifMatch is empty, "*", or
@@ -393,6 +421,7 @@ func (st *selfServiceStore) update(id, ifMatch string, mutate func(*SelfServiceH
 	before := *h
 	next := *h
 	next.Repos = append([]string(nil), h.Repos...)
+	next.PendingProof = append([]string(nil), h.PendingProof...)
 	next.RepoProofs = make(map[string]time.Time, len(h.RepoProofs))
 	for k, v := range h.RepoProofs {
 		next.RepoProofs[k] = v
@@ -456,7 +485,12 @@ func (st *selfServiceStore) verify(id, presented string) bool {
 	if !ok {
 		return false
 	}
-	hash := hashSelfServiceKey(presented)
+	return st.matchesKey(*h, hashSelfServiceKey(presented))
+}
+
+// matchesKey applies the heartbeat key policy to a record already loaded
+// under the store lock. Mutations must check the credential under that lock.
+func (st *selfServiceStore) matchesKey(h SelfServiceHive, hash string) bool {
 	if h.KeyHash != "" && secureCompareHub(hash, h.KeyHash) {
 		return true
 	}

@@ -28,6 +28,11 @@ const (
 	// reasonIssueOpenPRPartial is 040 under a PR that references the issue
 	// without closing it (ClaimFact.Partial); ReasonIsPartialCover reads it.
 	reasonIssueOpenPRPartial = "open PR addresses part of it (references it without a closing keyword)"
+	// reasonIssueRemainderCovered is 040 for an issue whose workable
+	// remainder is empty: every item it tracks is delivered by an open or
+	// merged PR, so the issue waits on its items rather than offering work
+	// (hivecommons/hive#22571).
+	reasonIssueRemainderCovered = "every listed item is covered by an open or merged PR"
 	// reasonIssueDecidedHumanWork prefixes the reason of an issue whose
 	// direction a person already gave and whose remainder is held for a
 	// person (hivecommons/hive#16579).
@@ -36,6 +41,9 @@ const (
 	// proposal / design issue (018); the triggering label follows
 	// (hivecommons/hive#17150).
 	reasonIssueOpenForDiscussion = "open for discussion: "
+	// reasonIssueOperationalAlert is 010 for an infrastructure alert the
+	// operations-family lanes file: operational work, never a 045 park.
+	reasonIssueOperationalAlert = "operations alert worked in the operations lane"
 )
 
 // ReasonIsPartialCover reports whether a 040 reason describes a PR that
@@ -43,6 +51,27 @@ const (
 // "addresses part of" rather than "covers".
 func ReasonIsPartialCover(reason string) bool {
 	return strings.HasPrefix(strings.TrimSpace(reason), "open PR addresses part of it")
+}
+
+// ReasonCoveringPR reads the pull request number the issue's cover reason
+// names — "open PR #15090 covers it (PR at 060-reviewed)" or the partial
+// spelling "open PR #15090 addresses part of it (…)" — or 0 when the reason
+// names no covering PR. A row riding a covering PR uses it to report that PR
+// as its blocker instead of a second human gate.
+func ReasonCoveringPR(reason string) int {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(reason), "open PR #")
+	if !ok {
+		return 0
+	}
+	digits, _, ok := strings.Cut(rest, " ")
+	if !ok {
+		return 0
+	}
+	n, err := strconv.Atoi(digits)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 // ReasonDiscussionLabel reads the discussion signal an 018
@@ -196,6 +225,12 @@ func issueStage(f Facts) (stage stagelabels.Stage, covered bool, reason string) 
 	if is.BlockedReason != "" {
 		return stagelabels.None, false, is.BlockedReason
 	}
+	// An operations-family infrastructure alert is operational work at 010,
+	// never a park: a needs-human / needs-decision label added to it later
+	// must not open the decision inbox (see IssueFacts.OperationalAlert).
+	if is.OperationalAlert && (is.Bucket == BucketActionable || is.Bucket == BucketReporterTriage) {
+		return stagelabels.Actionable, false, reasonIssueOperationalAlert
+	}
 	if f.Park.NeedsHuman {
 		// A structured blocker names what would actually unblock the issue
 		// (a permission the App lacks, a CLA): it is parked on a person for
@@ -250,6 +285,18 @@ func issueStage(f Facts) (stage stagelabels.Stage, covered bool, reason string) 
 	prStarted := claim != nil && claim.PRStarted
 	switch is.Bucket {
 	case BucketActionable, BucketReporterTriage:
+		// An issue whose workable remainder is empty rests at 040, the
+		// same stage an open cover gives it, instead of falling back to
+		// 010 between covering PRs (hivecommons/hive#22571): the merged
+		// Refs claim of a fully picked-up tracker released the issue to
+		// the actionable set, the next open reference covered it again,
+		// and the label flapped while nothing was left to claim. 040
+		// outranks the 015 the reporter-trust bucket would derive for the
+		// same reason a covering PR does: it is a tracking state, not a
+		// gate.
+		if is.RemainderCovered {
+			return stagelabels.CoveredByPR, false, reasonIssueRemainderCovered
+		}
 		stage, reason := unclaimedIssueStage(is, reasonIssueActionable)
 		return stage, false, reason
 	case BucketClaimed:
@@ -313,10 +360,11 @@ func unclaimedIssueStage(is *IssueFacts, reason string) (stagelabels.Stage, stri
 }
 
 // actionableIssueStage is 010-actionable or, for an untriaged issue, 015.
-// Who filed the issue is deliberately not consulted — hive-, agent- and
-// trusted-human-filed issues are 010 (owner decision, hivecommons/hive#13287
-// follow-up); the enumeration's IssueFacts.TriageAwaiting names why the
-// reporter-trust gate holds it when it does.
+// The deriver reads only the enumeration's IssueFacts.TriageAwaiting, which
+// names why the issue awaits a person's first look when it does; issues
+// the hive's own accounts file and issues from trusted reporters are 010
+// even when a triage bot labelled them (owner decision, hivecommons/hive#13298): pkg/github
+// resolves TriageAwaiting with IssueFacts.AuthorTrusted.
 func actionableIssueStage(is *IssueFacts, reason string) (stagelabels.Stage, string) {
 	if is.TriageAwaiting != "" {
 		return stagelabels.TriageNeeded, "triage needed: " + is.TriageAwaiting

@@ -250,9 +250,7 @@ func runStageGoldenWithFacts(in stageGoldenInput) (stageGoldenWant, Facts) {
 	obs.AuthorKind = authorkind.Kind(in.AuthorKind)
 	pass := &PRPassFacts{AuthorKind: obs.AuthorKind}
 	facts.PR.Pass = pass
-	if verdict.Stage == stagelabels.NeedsAuthor || verdict.Stage == stagelabels.ReturnedToContributor {
-		verdict.Stage = FixingStage(obs)
-	}
+	verdict = SplitByAuthorKind(verdict, obs, pass)
 	obs.LaneReason = obs.Reason
 	if verdict.Reason != "" {
 		obs.Reason = verdict.Reason
@@ -831,7 +829,7 @@ func generateStageGoldens() map[string][]stageGoldenCase {
 		},
 		{
 			Name: "regression/15202-human-author-decision-requested-green-is-071-with-question",
-			Note: "hivecommons/hive#15202: the same verdict on a green head routes the reviewer's question to the author (071), not to the decision queue (085).",
+			Note: "hivecommons/hive#15202, #20750: the same verdict on a green head is the maintainer's decision (085); it no longer parks on the author at 071.",
 			Input: stageGoldenInput{Observations: single(stageLaneContributor, contributorLaneReasonNoVerdict, stageGoldenDetail{Verdict: humanDecisionRequested, Role: "trusted"}), AuthorKind: string(authorkind.Human),
 				Route: &stageGoldenRoute{Checks: green, Verdict: humanDecisionRequested}},
 		},
@@ -847,9 +845,19 @@ func generateStageGoldens() map[string][]stageGoldenCase {
 				Prev: &stageGoldenRecord{Stage: "070-fixing", Reason: stagelabels.LaneReasonChangesRequested, ActivityHead: goldenHead}},
 		},
 		{
-			Name:  "regression/12538-red-optional-check-never-merge-queue",
-			Note:  "hivecommons/hive#12538 (#12457): a red non-required check on the head is the repair stage, never 100.",
-			Input: stageGoldenInput{Observations: single(stageLaneSelf, contributorLaneReasonSoaking+"(remaining=10m)", stageGoldenDetail{RedChecks: []string{"docs-link-check"}, RedChecksHead: goldenHead}), AuthorKind: string(authorkind.Hive)},
+			Name:  "regression/24214-contributor-optional-red-check-soaks",
+			Note:  "hivecommons/hive#24214: an admitted contributor head stays in soak when only a non-required check fails.",
+			Input: stageGoldenInput{Observations: single(stageLaneContributor, contributorLaneReasonSoaking+"(remaining=10m)", stageGoldenDetail{RedChecks: []string{"docs-link-check"}, RedChecksHead: goldenHead}), AuthorKind: string(authorkind.Clanker)},
+		},
+		{
+			Name:  "regression/23223-hive-pr-optional-red-check-is-review-pending",
+			Note:  "hivecommons/hive#23223 (Danathar/akmods#394): the hive's own PR red only on a check outside the required set waits on its review, not 070.",
+			Input: stageGoldenInput{Observations: single(stageLaneSelf, contributorLaneReasonNoVerdict, stageGoldenDetail{RedChecks: []string{"mutation"}, RedChecksHead: goldenHead}), AuthorKind: string(authorkind.Hive)},
+		},
+		{
+			Name:  "regression/23223-hive-pr-optional-red-check-soaks",
+			Note:  "hivecommons/hive#23223: the lane merges the hive's own PR past a red non-required check, so its soak is 095, not 070.",
+			Input: stageGoldenInput{Observations: single(stageLaneSelf, contributorLaneReasonSoaking+"(remaining=10m)", stageGoldenDetail{RedChecks: []string{"mutation"}, RedChecksHead: goldenHead}), AuthorKind: string(authorkind.Hive)},
 		},
 		{
 			Name:  "regression/13020-soaking-is-095-not-merge-queue",
@@ -1124,7 +1132,7 @@ func decisionCause(reason string) string {
 			if kind == prstage.LinkedIssueReasonHoldPrefix {
 				return "issue " + ref + ", which this PR closes, is on hold (`" + label + "`); remove `" + label + "` from " + ref + " to release this PR"
 			}
-			return "issue " + ref + ", which this PR closes, is parked for a decision (`" + label + "`); once it is decided, remove `" + label + "` from " + ref + " to release this PR"
+			return "issue " + ref + ", which this PR works on, is parked for a decision (`" + label + "`); once it is decided, remove `" + label + "` from " + ref + " to release this PR"
 		}
 	case reason == "":
 		return ""

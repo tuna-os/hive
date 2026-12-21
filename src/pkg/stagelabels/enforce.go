@@ -48,6 +48,13 @@ type Outcome struct {
 	// dashboard.
 	Suppressed       bool
 	SuppressedReason string
+	// Debounced is set when the stage engine held a PR's stage-label move
+	// because the desired stage has not been stable for
+	// governor.labels.stage.debounce (hivecommons/hive#22942). The stage
+	// label was not changed; the stage record already carries the new
+	// stage. Non-stage labels (role, author kind, stalled, DCO, merge
+	// method, model labels) were still written.
+	Debounced bool
 }
 
 // Changed reports whether any label was written.
@@ -115,6 +122,13 @@ func EnforceStageAdding(ctx context.Context, l Labeler, k Item, owner, repo stri
 	for _, lab := range fresh {
 		if lab == StalledLabel {
 			want.Stalled = true
+		}
+		// A model-owned spelling of the same stage (#19611) is the bound
+		// model's label, not a stale one: a hook that only knows the stage
+		// keeps it rather than swapping in the built-in slug the model's
+		// writer would swap straight back.
+		if s, ok := StageOfLabel(lab); ok && s == stage && stage != None && want.StageLabel == "" {
+			want.StageLabel = strings.TrimSpace(lab)
 		}
 	}
 	add, remove := Plan(fresh, want)

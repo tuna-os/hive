@@ -1,6 +1,6 @@
 # Hive Project Governance
 
-Hive is a CNCF Sandbox project in the Hive Commons organization. The historical KubeStellar governance file now points here and to the Hive Commons organization governance records.
+Hive is the flagship project of Hive Commons, which is a CNCF Sandbox project ([cncf/sandbox#516](https://github.com/cncf/sandbox/issues/516)). The historical KubeStellar governance file now points here and to the Hive Commons organization governance records.
 
 ## Maintainers and authority
 
@@ -26,6 +26,8 @@ A maintainer's role does not shield their hive's work from the hive's stand-in r
 2. Discussion happens in public on the issue or PR whenever possible.
 3. Maintainers seek consensus. For routine changes, no objection after review is treated as approval.
 4. Controversial or cross-project decisions may be escalated to the Hive Commons maintainer committee.
+
+Larger design changes are proposed as `📝 RFC:` issues labelled `proposal`; [RFC and proposal process](src/docs/rfc-process.md) describes how they are filed, what accepted means, and how they are tracked and closed. It follows this decision process and adds no separate authority.
 
 ## Contributor ladder
 

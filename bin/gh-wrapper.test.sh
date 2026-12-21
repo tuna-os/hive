@@ -526,6 +526,8 @@ _run_test_staff_gate 1 "$ENUM_DENY" "-" "pr list --state merged --search=x (bloc
   pr list --repo test/repo --state merged --search=x
 HIVE_BASELINE_CHECK=1 _run_test_staff_gate 0 "-" "$ENUM_DENY" "pr list --state open statusCheckRollup with HIVE_BASELINE_CHECK=1 (allowed: baseline helper's sibling lookup)" \
   pr list --repo test/repo --state open --limit 100 --json number,headRefOid,isCrossRepository,statusCheckRollup
+HIVE_BASELINE_CHECK=1 _run_test_staff_gate 0 "-" "$ENUM_DENY" "pr list with baseRefName and HIVE_BASELINE_CHECK=1 (allowed: siblings are filtered by base, #20654)" \
+  pr list --repo test/repo --state open --limit 100 --json number,headRefOid,isCrossRepository,baseRefName,statusCheckRollup
 HIVE_BASELINE_CHECK=1 _run_test_staff_gate 0 "-" "$ENUM_DENY" "pr list -R before the subcommand, equals/short forms with HIVE_BASELINE_CHECK=1 (allowed: same projection)" \
   -R test/repo pr list --state=open -L50 --json=number,statusCheckRollup
 HIVE_BASELINE_CHECK=1 _run_test_staff_gate 1 "$ENUM_DENY" "-" "pr list --state open --search with HIVE_BASELINE_CHECK=1 (blocked)" \
@@ -656,6 +658,15 @@ _run_test_contributor_gate 1 "$AUTH_GATE" "-" \
 # match did not open gh auth for them.
 _run_test 1 "non-contributor gh auth token is blocked by the surface allowlist" \
   auth token
+
+# hivecommons/hive#20040: the default policies tell agents they cannot re-run
+# CI and route a re-run to a maintainer or the [shared-ci] sweep. That text is
+# only true while the wrapper refuses both re-run commands; whoever adds a
+# re-run route must update the policies too.
+_run_test_staff_gate 1 "reason=surface_allowlist" "-" "gh run rerun --failed is refused by the surface allowlist" \
+  run rerun 1 --failed
+_run_test_staff_gate 1 "reason=surface_allowlist" "-" "gh workflow run is refused by the surface allowlist" \
+  workflow run ci.yml
 
 echo ""
 echo "=== Marker trust boundary regression tests ==="
@@ -923,18 +934,40 @@ _capture_run "$PLAIN_BODY_FILE" pr create --repo test/repo --base release --titl
 _expect_injected_body "pr create -F - to a non-default base keeps the body" \
   pr create 'Fix the widget on the release branch.'
 
-_capture_run /dev/null pr create --repo test/repo --title 'Fix' --body 'Refs #7 — partial: the docs part remains open.'
-body=""
-if inv="$(_capture_invocation pr create)" && body="$(_capture_body "$inv")" && [[ "$body" == *'Refs #7 — partial'* && "$body" != *'Closes #7'* ]]; then
-  echo "PASS: pr create with 'Refs #7 — partial … remains open' gets no Closes line"
-  PASSED=$((PASSED + 1))
-else
-  _body_fail "pr create with a partial Refs line gets no Closes line" "body: ${body:-<none>}"
-fi
+# #24605: recognize explicit partial wording on the task's own reference line.
+for partial_body in \
+  'Refs #7 — partial: the docs part remains open.' \
+  'Refs #7 (partial)' \
+  'Refs #7 — first slice: `relay status` and `relay stop`. Still open on the issue: `relay start` (porting the container launch recipe out of the Justfile), and `drain` / `pause` / `resume` / `hand-back`, which need a control channel the relay owns in its instance directory. Listing the verbs in `hivectl capabilities` depends on #24536.' \
+  'Refs #7. Still to do: advertise `github.sign_in_stdin` in `hivectl capabilities`. v6 does not have that command yet; open PR #24548 adds it.' \
+  'Refs #7. Still open on the issue: listing `hive.result` in `hivectl capabilities`. The command comes in open PR #24548, and `hivectl.Features()` there is the one list to extend. The `relay` verbs come in #24545, which can wrap them with the same `reportsResult` helper.' \
+  'Refs #7 — first slice: relay status and relay stop.' \
+  'Refs #7 — first part: relay status.' \
+  'Refs #7 — first step: relay status.' \
+  'Refs #7. Still to come: relay start.' \
+  'Refs #7. To do next: relay start.' \
+  'Refs #7. The rest of the relay commands will ship separately.'
+do
+  _capture_run /dev/null pr create --repo test/repo --title 'Fix' --body "$partial_body"
+  body=""
+  if inv="$(_capture_invocation pr create)" && body="$(_capture_body "$inv")" && [[ "$body" == *"$partial_body"* && "$body" != *'Closes #7'* ]]; then
+    echo "PASS: pr create keeps the issue open for '$partial_body'"
+    PASSED=$((PASSED + 1))
+  else
+    _body_fail "pr create keeps the issue open for '$partial_body'" "body: ${body:-<none>}"
+  fi
+done
 
-_capture_run /dev/null pr create --repo test/repo --title 'Fix' --body 'Refs #7 (reporter confirmation required).'
-_expect_injected_body "pr create with a bare Refs #7 still gets Closes #7 (#10826)" \
-  pr create 'Refs #7 (reporter confirmation required).' 'Closes #7'
+for complete_body in \
+  'Refs #7' \
+  'Refs #7 (reporter confirmation required).' \
+  'Refs #7. The relay still reports its status.' \
+  $'Refs #7\nRefs #70. Still to do: update the separate dashboard.'
+do
+  _capture_run /dev/null pr create --repo test/repo --title 'Fix' --body "$complete_body"
+  _expect_injected_body "pr create still closes the task issue for '$complete_body' (#10826)" \
+    pr create "$complete_body" 'Closes #7'
+done
 
 # No task file, so the autoclose step adds no Closes line and the create
 # really has no body flag.
@@ -1018,6 +1051,65 @@ elif grep -qF 'hive/hosted-test-12539' <<<"$_origin_all_args"; then
 else
   echo "PASS: no gh call writes or creates the retired hive/<id> label"
   PASSED=$((PASSED + 1))
+fi
+
+# Both formats retain the origin marker as the final line.
+_origin_inv="$(_capture_invocation pr comment)"
+_origin_body="$(_capture_body "$_origin_inv")"
+if [[ "$_origin_body" == *'🐝 **Hive Agent**:'* ]]; then
+  echo "PASS: identity footer defaults to the emoji form"
+  PASSED=$((PASSED + 1))
+else
+  _body_fail "identity footer defaults to the emoji form" "body: $_origin_body"
+fi
+
+HIVE_PLAIN_TEXT_AGENT_FOOTER=true _origin_run /dev/null pr comment 42 --repo test/repo -b 'Plain footer check.'
+_plain_inv="$(_capture_invocation pr comment)"
+_plain_body="$(_capture_body "$_plain_inv")"
+if [[ "$_plain_body" == *'**Hive Agent**:'* && "$_plain_body" != *'🐝'* && "${_plain_body##*$'\n'}" == '<!-- hive:origin hive=hosted-test-12539 at='*' -->' ]]; then
+  echo "PASS: plain identity footer has no emoji and ends with the origin marker"
+  PASSED=$((PASSED + 1))
+else
+  _body_fail "plain identity footer has no emoji and ends with the origin marker" "body: $_plain_body"
+fi
+
+# A long-lived contributor session reads the latest assignment, not its
+# inherited environment. One-shot children must ignore that shared file.
+_footer_file="${WORK_DIR}/contributor-footer"
+printf 'true\n' > "$_footer_file"
+HIVE_AGENT_SESSION=footer-test HIVE_CONTRIBUTOR_FOOTER_FILE="$_footer_file" HIVE_PLAIN_TEXT_AGENT_FOOTER=false _origin_run /dev/null pr comment 42 --repo test/repo -b 'Interactive plain.'
+_footer_body="$(_capture_body "$(_capture_invocation pr comment)")"
+if [[ "$_footer_body" == *'**Hive Agent**:'* && "$_footer_body" != *'🐝'* ]]; then
+  echo "PASS: interactive contributor reads the current plain footer setting"
+  PASSED=$((PASSED + 1))
+else
+  _body_fail "interactive contributor reads the current plain footer setting" "body: $_footer_body"
+fi
+printf 'false\n' > "$_footer_file"
+HIVE_AGENT_SESSION=footer-test HIVE_CONTRIBUTOR_FOOTER_FILE="$_footer_file" HIVE_PLAIN_TEXT_AGENT_FOOTER=true _origin_run /dev/null pr comment 42 --repo test/repo -b 'Interactive emoji.'
+_footer_body="$(_capture_body "$(_capture_invocation pr comment)")"
+if [[ "$_footer_body" == *'🐝 **Hive Agent**:'* ]]; then
+  echo "PASS: interactive contributor observes the next assignment"
+  PASSED=$((PASSED + 1))
+else
+  _body_fail "interactive contributor observes the next assignment" "body: $_footer_body"
+fi
+HIVE_AGENT_SESSION=footer-test HIVE_CONTRIBUTOR_FOOTER_FILE="$_footer_file" HIVE_CONTRIBUTOR_FOOTER_MODE=environment HIVE_PLAIN_TEXT_AGENT_FOOTER=true _origin_run /dev/null pr comment 42 --repo test/repo -b 'Parallel plain.'
+_footer_body="$(_capture_body "$(_capture_invocation pr comment)")"
+if [[ "$_footer_body" == *'**Hive Agent**:'* && "$_footer_body" != *'🐝'* ]]; then
+  echo "PASS: parallel contributor uses its own footer setting"
+  PASSED=$((PASSED + 1))
+else
+  _body_fail "parallel contributor uses its own footer setting" "body: $_footer_body"
+fi
+rm -f "$_footer_file"
+HIVE_AGENT_SESSION=footer-test HIVE_CONTRIBUTOR_FOOTER_FILE="$_footer_file" HIVE_PLAIN_TEXT_AGENT_FOOTER=true _origin_run /dev/null pr comment 42 --repo test/repo -b 'No assignment.'
+_footer_body="$(_capture_body "$(_capture_invocation pr comment)")"
+if [[ "$_footer_body" == *'🐝 **Hive Agent**:'* ]]; then
+  echo "PASS: missing session setting defaults to emoji"
+  PASSED=$((PASSED + 1))
+else
+  _body_fail "missing session setting defaults to emoji" "body: $_footer_body"
 fi
 
 _capture_run /dev/null pr create --repo test/repo --title 'a fix' -F "$BODY_FILE"
@@ -1108,7 +1200,7 @@ printf '%s\n' 'Verified: the Dockerfile wrappers are gone.' '' 'The remaining re
 _capture_run /dev/null issue comment 42 --repo test/repo -F "$BLOCKER_BODY_FILE"
 if inv="$(_capture_invocation issue comment)" && body="$(_capture_body "$inv")"; then
   desc="issue comment -F <needs-human: App lacks workflows permission>: gets <!-- hive:blocker kind=capability:workflows-permission --> before the footer"
-  if [[ "$body" == *$'needs a human.\n<!-- hive:blocker kind=capability:workflows-permission -->\n\n---\n'* ]]; then
+  if [[ "$body" == *'<!-- hive:blocker kind=capability:workflows-permission -->'* && "$body" == *'rejection alone does not establish'* && "$body" == *'trusted-tier agent'* && "$body" == *'App settings'* ]]; then
     echo "PASS: $desc"; PASSED=$((PASSED + 1))
   else
     _body_fail "$desc" "marker missing or misplaced" "body: ${body}"
@@ -1247,6 +1339,15 @@ cat >"${RELAY_BIN}/hive-open-issue" <<'STUB'
 # Record each relay invocation as one line of shell-quoted argv, so the
 # assertions can compare the exact request shape the wrapper built.
 python3 -c 'import shlex, sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' "$@" >>"$HIVE_OPEN_ISSUE_LOG"
+# `--body-file -` reads the body from stdin, as the real shim does; record
+# what arrived so a test can check the wrapper passed stdin through.
+_prev=""
+for _a in "$@"; do
+  if [[ "$_prev" == "--body-file" && "$_a" == "-" ]]; then
+    cat >"${HIVE_OPEN_ISSUE_LOG}.stdin"
+  fi
+  _prev="$_a"
+done
 if [[ -n "${HIVE_OPEN_ISSUE_FAIL:-}" ]]; then
   exit "$HIVE_OPEN_ISSUE_FAIL"
 fi
@@ -1375,6 +1476,54 @@ _expect_fell_through "pr edit by branch name falls through to gh" pr
 # relay redirects.
 _relay_run contributor issue edit 42 --repo test/repo --add-label bug
 _expect_fell_through "contributor issue edit --add-label is NOT relayed" issue
+
+# Title/body edits (#19399): relayed through edit-pr only for a lane under
+# write_surface.enforce, whose direct write is refused anyway. An unenforced
+# lane keeps the direct path, because the relay edits only hive-authored PRs
+# and a description touch-up on a contributor's PR must keep working.
+rm -f "$WRITE_SURFACE_FILE"
+_relay_run agent pr edit 7 --repo test/repo --body Updated
+_expect_fell_through "unenforced pr edit --body keeps the direct path" pr
+
+printf '{"version":1,"lanes":["%s"]}\n' "$RELAY_AGENT" >"$WRITE_SURFACE_FILE"
+_relay_run agent pr edit 7 --repo test/repo --title Refreshed --body Updated
+_expect_relayed "enforced pr edit --title/--body relays through hive-open-issue edit-pr" pr \
+  'edit-pr --repo test/repo 7 --title Refreshed --body Updated'
+
+_relay_run agent pr edit 7 --repo test/repo -F /work/body.md --add-label docs
+_expect_relayed "enforced pr edit --body-file with a label issues both relay requests" pr \
+  'label --repo test/repo 7 --label docs' \
+  'edit-pr --repo test/repo 7 --body-file /work/body.md'
+
+_relay_run agent pr edit 7 --repo test/repo --body=Updated
+_expect_relayed "enforced pr edit --body=VALUE relays the body" pr \
+  'edit-pr --repo test/repo 7 --body Updated'
+
+# `-F -` (body on stdin): relayed as `--body-file -`, and the shim, which
+# reads stdin for `-`, receives the body the caller piped in.
+rm -f "${RELAY_LOG}.stdin"
+printf 'Body from stdin\n' | _relay_run agent pr edit 7 --repo test/repo -F -
+_expect_relayed "enforced pr edit -F - relays --body-file - to edit-pr" pr \
+  'edit-pr --repo test/repo 7 --body-file -'
+if [[ "$(cat "${RELAY_LOG}.stdin" 2>/dev/null)" == "Body from stdin" ]]; then
+  echo "PASS: enforced pr edit -F - passes the piped body through to edit-pr"
+  PASSED=$((PASSED + 1))
+else
+  _relay_fail "enforced pr edit -F - passes the piped body through to edit-pr" \
+    "shim stdin: $(cat "${RELAY_LOG}.stdin" 2>/dev/null || echo '<none>')"
+fi
+rm -f "${RELAY_LOG}.stdin"
+
+# `issue edit --title` has no relay: an enforced lane is refused, not relayed.
+_relay_run agent issue edit 42 --repo test/repo --title Renamed
+if [[ ! -s "$RELAY_LOG" && "$RELAY_RC" != "0" ]]; then
+  echo "PASS: enforced issue edit --title is refused, never relayed as edit-pr"
+  PASSED=$((PASSED + 1))
+else
+  _relay_fail "enforced issue edit --title is refused, never relayed as edit-pr" \
+    "rc=${RELAY_RC} relay log: $(cat "$RELAY_LOG" 2>/dev/null)"
+fi
+rm -f "$WRITE_SURFACE_FILE"
 
 # A refused relay request (reserved label, allowlist) must surface as a
 # non-zero exit, not read as success.
@@ -1643,6 +1792,38 @@ _expect_edit_body "a PR the hive did not open: body left as written" 'New descri
 
 _attr_run 'test-bot[bot]' "$ATTR_NO_TRAILER_BODY" /dev/null -- pr edit "$ATTR_PR" --repo test/repo --body 'New description: 16 failures.'
 _expect_edit_body "own PR whose current body has no line: nothing is invented" 'New description: 16 failures.'
+
+# GHE token handoff: gh reads GH_TOKEN only for github.com and authenticates
+# any other GH_HOST from GH_ENTERPRISE_TOKEN, so the wrapper must export the
+# scoped token under both names. Agents are non-interactive, so it must also
+# set GH_PROMPT_DISABLED. A mock that prints what it inherited proves both
+# reach the real gh.
+ENV_MOCK="${WORK_DIR}/mock-gh-env"
+cat >"$ENV_MOCK" <<'MOCK'
+#!/usr/bin/env bash
+printf 'ent=%s prompt=%s\n' "${GH_ENTERPRISE_TOKEN:-}" "${GH_PROMPT_DISABLED:-}"
+MOCK
+chmod +x "$ENV_MOCK"
+GHE_CACHE="${WORK_DIR}/scoped-token-ghe"
+printf '%s' "scoped-ghe-token" >"$GHE_CACHE"
+GHE_RC=0
+GHE_OUTPUT="$(env -u GH_ENTERPRISE_TOKEN -u GH_PROMPT_DISABLED \
+  HIVE_GH_WRAPPER_REAL_GH="$ENV_MOCK" \
+  HIVE_AGENT_TOKEN_CACHE="$GHE_CACHE" \
+  HIVE_AGENT="scanner" \
+  HIVE_AGENT_DISPLAY_NAME="scanner" \
+  HIVE_AGENT_ID="scanner" \
+  GH_HOST="ghe.example.test" \
+  GH_TOKEN="ambient-token" \
+  bash "$TEST_WRAPPER" pr view 1 --repo test/repo 2>&1)" || GHE_RC=$?
+if [[ "$GHE_RC" = 0 && "$GHE_OUTPUT" == *"ent=scoped-ghe-token prompt=1"* ]]; then
+  echo "PASS: scoped token is exported as GH_ENTERPRISE_TOKEN and prompts are disabled"
+  PASSED=$((PASSED + 1))
+else
+  echo "FAIL: scoped token is exported as GH_ENTERPRISE_TOKEN and prompts are disabled"
+  echo "  rc=$GHE_RC output: $GHE_OUTPUT"
+  FAILED=$((FAILED + 1))
+fi
 
 echo ""
 echo "Results: ${PASSED} passed, ${FAILED} failed"

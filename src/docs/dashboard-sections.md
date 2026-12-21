@@ -2,6 +2,8 @@
 
 This page explains every section of the Hive dashboard in plain words. It is written for someone running Hive for the first time.
 
+To find where a section or a setting is on screen, see the [Dashboard UI map](dashboard-ui-map.md).
+
 Every section title on the dashboard has a small **?** mark next to it. Rest the pointer on it, or move to it with the Tab key, to see one sentence about the section. Click it, tap it, or press Enter on it to open this page at that section's entry.
 
 Each entry answers the same questions in the same order:
@@ -100,11 +102,13 @@ Whether Hive thinks you could safely let it do more on its own, and what still h
 
 Full entry: [Ready to level up?](dashboard-sections/overview-and-metrics.md#ready-to-level-up).
 
-## Lifecycle Timeline
+<a id="lifecycle-timeline"></a>
+
+## PR timeline
 
 A timeline of recent pull requests, from when they were opened to when they were merged or got stuck.
 
-Full entry: [Lifecycle Timeline](dashboard-sections/overview-and-metrics.md#lifecycle-timeline).
+In the Pull requests group of the left menu, after Review. Earlier versions called it Lifecycle Timeline. Full entry: [PR timeline](dashboard-sections/overview-and-metrics.md#lifecycle-timeline).
 
 ## Throughput
 
@@ -142,11 +146,11 @@ Actions Hive wants to take that are waiting for you to approve or reject them.
 
 Full entry: [Approvals](dashboard-sections/workflow-and-agents.md#approvals).
 
-## Audit Log
+## Audit log
 
 A searchable record of everything Hive has done, newest first. The collapsed “sensitive” badge opens a 24h sensitive-only view, matching the server-side risk count.
 
-Full entry: [Audit Log](dashboard-sections/workflow-and-agents.md#audit-log).
+In the Troubleshooting group of the left menu, after Diagnostics. Full entry: [Audit log](dashboard-sections/workflow-and-agents.md#audit-log).
 
 ## Review
 
@@ -195,25 +199,25 @@ Full entry: [Search](dashboard-sections/workflow-and-agents.md#search).
 
 Voice recordings and dictations waiting for you to file them as an RFC or keep as knowledge.
 
-The top of the section shows the address to send things to, `hive@<dashboard host>`, with a Copy button; every item can be deleted with **🗑 Delete**, or several at once from **Hive (n) ▾ → Delete…**. Under the source chips, a quieter row lists input methods: **Works today** (dictation, gaze typing and switch access, through **＋ Add → Quick note**) and **Neural input (coming soon)**; those chips only explain and connect nothing ([Input methods and the Inbox](inbox-input-methods.md)). Full entry: [Inbox](dashboard-sections/workflow-and-agents.md#inbox).
+The top of the section shows the address to send things to, `hive@<dashboard host>`, with a Copy button; every item can be deleted with **🗑 Delete**, or several at once from **Hive (n) ▾ → Delete…**. Only the owner, mergers and read-write users see the Inbox at all. The list is a three-pane mail client: your folders on the left (drag an item onto one to file it, or use its **Move to folder** action), the message list with date groups in the middle (newest first, sortable, searchable), and a reading pane for the opened item on the right, with flags, archive and trash, and Apple Mail's keyboard shortcuts (? shows them). Under the source chips, a quieter row lists input methods: **Works today** (dictation, gaze typing and switch access, through **＋ Add → Quick note**) and **Neural input (coming soon)**; those chips only explain and connect nothing ([Input methods and the Inbox](inbox-input-methods.md)). Full entry: [Inbox](dashboard-sections/workflow-and-agents.md#inbox).
 
 ## Calendar
 
 Meetings hive will join, about a minute before each starts: add one, approve or decline requests, or skip and cancel.
 
-Right after Inbox in the left menu. Each row shows the title, organizer, start and end in your time zone, platform, next occurrence, source (email invite, added here, or Discord) and status. The top of the section shows the address to add to a calendar invite, `hive@<dashboard host>`, with a Copy button. The owner approves or declines meetings read-write users add, and can skip one occurrence or cancel; a live meeting links to its panel and an ended one to its notes. The menu badge counts meetings hive is in plus those awaiting approval, and while hive is in a meeting the top bar shows an indicator ("Betty is in a meeting") that opens the live panel, or this section when there are several. Full entry: [Calendar](meetings.md#calendar). Below it, **Drafts from meetings** lists the issues, RFCs, Spek sessions and knowledge notes people asked Betty for in a meeting; the owner or a read-write user edits, approves or rejects each one, and nothing is created before approval ([Asking Betty to do things](meetings.md#asking-betty-to-do-things)).
+Right after Inbox in the left menu. The header's **⚡ Powered by Quorum** badge opens [Quorum](https://github.com/hivecommons/quorum), the Hive Commons project hive's meeting participant is built on, in a new tab. Each row shows the title, organizer, start and end in your time zone, platform, next occurrence, source (email invite, added here, or Discord) and status. The top of the section shows the address to add to a calendar invite, `hive@<dashboard host>`, with a Copy button. The owner approves or declines meetings read-write users add, and can skip one occurrence or cancel; a live meeting links to its panel and an ended one to its notes. The menu badge counts meetings hive is in plus those awaiting approval, and while hive is in a meeting the top bar shows an indicator ("Betty is in a meeting") that opens the live panel, or this section when there are several. Full entry: [Calendar](meetings.md#calendar). Below it, **Drafts from meetings** lists the issues, RFCs, Spek sessions and knowledge notes people asked Betty for in a meeting; the owner or a read-write user edits, approves or rejects each one, and nothing is created before approval ([Asking Betty to do things](meetings.md#asking-betty-to-do-things)).
 
 ## Meetings
 
 Meetings hive joins to take notes: send it to one, follow the live transcript, notes and research, or make it leave.
 
-Owner only. The top of the section shows the address to add to a calendar invite, `hive@<dashboard host>`, with a Copy button, above the form that takes a link. Approve research past the per-meeting cap and answer Discord join requests here; settings are under Settings, Meetings, and the persona under Settings, Meeting attendee. Full entry: [Meetings](meetings.md).
+Owner only. The header's **⚡ Powered by Quorum** badge opens [Quorum](https://github.com/hivecommons/quorum), the Hive Commons project the meeting participant and its live panel are built on, in a new tab; the Settings tabs Meetings and Meeting attendee carry the same badge. The top of the section shows the address to add to a calendar invite, `hive@<dashboard host>`, with a Copy button, above the form that takes a link. Approve research past the per-meeting cap and answer Discord join requests here; settings are under Settings, Meetings, and the persona under Settings, Meeting attendee. Full entry: [Meetings](meetings.md).
 
 ## Customers
 
 The people you build for: who each one is, what they are trying to get done, and how it is going for them.
 
-In the Collaborate group of the left menu, after Meetings. Everyone who signs in has their own profile, shown first as **Me**. The hive owner and read-write users also see every other customer and a collapsed **Suggested** list; a read-only user sees only their own profile.
+In the Collaborate group of the left menu, after Meetings. The header's **⚡ Powered by Colony** badge opens [Colony](https://github.com/hivecommons/colony), the Hive Commons project that stores the customer records, in a new tab; the hub's **Profile sharing** page carries the same credit. Everyone who signs in has their own profile, shown first as **Me**. The hive owner and read-write users also see every other customer and a collapsed **Suggested** list; a read-only user sees only their own profile.
 
 - **Customers** are dashboard users and people added by hand with **Add customer**. Each row shows the name, the tags that are on, the satisfaction level, how many goals are confirmed and how many suggestions wait for review.
 - **Suggested** are people hive has seen in issues, pull requests, meetings and mail who are not customers. Hive keeps only a key, counts and a few references for them. **Accept** makes one a customer; **Dismiss** removes the suggestion for good and keeps no readable trace.
@@ -229,7 +233,7 @@ Opening a profile shows:
 - **Merge** (owner and read-write): fold another customer into this profile when they are the same person. Identities, tags, goals and activity come across, and **Undo merge** gives them back exactly. Two dashboard users cannot be merged. **Split off** on an identity moves it, and the activity it produced, to a new customer.
 - **Export** and **Forget** (owner only): **Export this person** shows everything held about them in a viewer you can copy from. **Forget**: deletes the person, their identities and their activity links, and stops hive rebuilding the profile.
 
-Nothing in this section leaves the hive. Turn it off with **Settings › Features › Customers** (`customers.enabled`), which takes effect when the hive restarts. API: [customers](api-reference/customers.md). Design: [customers](design/customers.md).
+Nothing in this section leaves the hive, and nothing is read from the hub, unless the owner turns on **Settings › Features › Import details people shared on the hub** (`customers.hub_import.enabled`, default off). Then the hive sends the hub salted hashes of its confirmed customers' GitHub logins, a person who opted in on the hub's **Profile sharing** page for this hive can have the real name they entered there fill their profile, and a grant holder's country and organization, which the hub treats as public, fill it without a per-person opt-in. Each value is shown labeled "from hub: ...", saying where it came from. A value set by hand here is never overwritten, and a withdrawal on the hub clears the imported real name at the next sync (a public country or organization the hub stops sending expires after 72 hours). See [Customers hub import](telemetry.md#customers-hub-import). Turn the section off with **Settings › Features › Customers** (`customers.enabled`), which takes effect when the hive restarts. API: [customers](api-reference/customers.md). Design: [customers](design/customers.md).
 
 ## Contributors
 
@@ -249,13 +253,17 @@ The raw text output of each worker, for following what it is doing line by line.
 
 Full entry: [Agent Logs](dashboard-sections/workflow-and-agents.md#agent-logs).
 
-## Agents
+<a id="agents"></a>
 
-Each worker Hive runs, what it is doing now, and buttons to pause, restart or configure it.
+## Control panel
+
+One card per worker with its status and buttons to pause, restart or configure it.
+
+First entry in the Agents group of the left menu (earlier versions called it Agents and listed it under Admin). Below it sit Activity and the collapsible **All agents (n)** list, one row per agent with **＋ Add agent** and **＋ Group**; collapsing that list keeps Control panel and Activity visible.
 
 The pause/resume control is owner-only but never absent: below the owner role, or while the role is still being checked, it renders disabled with the tooltip "Needs the owner role" or "Checking your access...". Cards and the detail panel repaint when the role settles. A paused sandboxed agent offers plain `resume` (no session to start). The cadence table shows a single `paused` chip (with its reason on hover) beside the agent name; the mode columns show plain `paused` text.
 
-Full entry: [Agents](dashboard-sections/workflow-and-agents.md#agents).
+Full entry: [Control panel](dashboard-sections/workflow-and-agents.md#agents).
 
 ## Hive activity monitor
 
@@ -267,11 +275,13 @@ Full entry: [Hive activity monitor](dashboard-sections/activity-monitor.md#hive-
 
 The monitor's decision feature has its own entry: [Let hive decide](dashboard-sections/activity-monitor.md#let-hive-decide).
 
-## Agent activity
+<a id="agent-activity"></a>
+
+## Activity
 
 One line per worker showing what it is doing now, how long since it last acted, and which issues it has reserved.
 
-Full entry: [Agent activity](dashboard-sections/activity-monitor.md#agent-activity).
+In the Agents group of the left menu, after Control panel (earlier versions called it Agent activity). Full entry: [Activity](dashboard-sections/activity-monitor.md#agent-activity).
 
 ## FAQ
 

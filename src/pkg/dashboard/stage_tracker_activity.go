@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/evidence"
 	"github.com/hivecommons/hive/pkg/github"
@@ -44,6 +44,12 @@ type StageTrackerActivity struct {
 	// (running, queued, or not reported), so the chevron can name the last
 	// one or two the head waits on (hivecommons/hive#16630).
 	ChecksPending []string `json:"checks_pending,omitempty"`
+	// ChecksSkipped names the counted checks whose result is skipped or
+	// neutral (a job skipped by its own `if:` condition). They are finished
+	// and count in ChecksPassed, never in ChecksPending: the merge gate does
+	// not block on them (github.CheckConclusionNonBlocking), so the strip
+	// never shows one as running or stuck.
+	ChecksSkipped []string `json:"checks_skipped,omitempty"`
 	// ChecksStuck names the pending checks that have been queued or in
 	// progress longer than trackerCheckStuckAfter: they are not running in
 	// any useful sense and will not finish on their own
@@ -153,6 +159,9 @@ func stageTrackerCIActivity(pr github.PullRequest, now time.Time) *StageTrackerA
 	// Required checks with no run on the head while commit statuses were
 	// not read: unknown rather than missing, with the no-run caption.
 	noRunUnread := map[string]bool{}
+	// Required checks that finished skipped or neutral: passed for the
+	// tally, as the merge gate treats them.
+	skippedNames := map[string]bool{}
 	for _, observation := range observations {
 		name := observation.name
 		check := github.PRActivityCheck{}
@@ -182,19 +191,23 @@ func stageTrackerCIActivity(pr github.PullRequest, now time.Time) *StageTrackerA
 			state = "running"
 			running = true
 		case check.State == "completed":
-			switch check.Conclusion {
-			case "success":
+			switch {
+			case check.Conclusion == "success":
 				state = "passing"
-			case "neutral", "skipped":
-				state = "skipped"
-			case "failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale":
+			case github.CheckConclusionNonBlocking(check.Conclusion):
+				// The merge gate lets a skipped or neutral required check
+				// through, as branch protection does: it is a pass here
+				// too, never a pending or stuck check.
+				state = "passing"
+				skippedNames[name] = true
+			case github.CheckConclusionIsRed(check.Conclusion):
 				state = "failing"
 			}
 		}
 		if state == "missing" || (state == "queued" && len(observation.checks) == 1 && check.Kind == "commit_status") {
 			presubmitWaiting[name] = true
 		}
-		if state != "passing" && state != "failing" && state != "skipped" {
+		if state != "passing" && state != "failing" {
 			settled[name] = false
 		}
 		// Check runs only: a pending commit status carries when it was
@@ -203,7 +216,7 @@ func stageTrackerCIActivity(pr github.PullRequest, now time.Time) *StageTrackerA
 			pendingSince[name] = *check.Since
 		}
 		// A red required check leads, then missing/unknown, then running/queued.
-		rank := map[string]int{"passing": 0, "queued": 1, "running": 2, "skipped": 3, "unknown": 4, "missing": 5, "failing": 6}
+		rank := map[string]int{"passing": 0, "queued": 1, "running": 2, "unknown": 4, "missing": 5, "failing": 6}
 		if previous, seen := perName[name]; !seen || rank[state] >= rank[previous] {
 			perName[name] = state
 		}
@@ -249,13 +262,15 @@ func stageTrackerCIActivity(pr github.PullRequest, now time.Time) *StageTrackerA
 		switch perName[name] {
 		case "passing":
 			out.ChecksPassed++
+			if skippedNames[name] {
+				out.ChecksSkipped = append(out.ChecksSkipped, name)
+			}
 		case "failing":
 			out.ChecksFailed++
 			out.ChecksFailing = append(out.ChecksFailing, name)
 		case "missing":
 			unreported = append(unreported, name)
 			out.ChecksPending = append(out.ChecksPending, name)
-		case "skipped":
 		default:
 			out.ChecksPending = append(out.ChecksPending, name)
 		}
@@ -271,12 +286,20 @@ func stageTrackerCIActivity(pr github.PullRequest, now time.Time) *StageTrackerA
 			out.Since = since
 		}
 	}
+	startup := stageTrackerApplyStartupFailures(out, a, unreported, noRunUnread)
 	check := stageTrackerCheckName(out.Blocker)
 	switch out.State {
 	case "passing":
 		out.Caption = "CI green · all " + plural(total, "required check") + " passed"
 		out.Detail = "Every check that branch protection requires has reported success for the PR's current commit."
+		if len(out.ChecksSkipped) > 0 {
+			out.Detail = "Every check that branch protection requires has finished on the PR's current commit. " + stageTrackerSkippedChecksSentence(out.ChecksSkipped)
+		}
 	case "failing":
+		if len(startup) > 0 {
+			stageTrackerStartupFailureWords(out, startup)
+			break
+		}
 		out.Caption = "CI failing · " + check + " red"
 		out.Detail = "Required check " + check + " finished without success (failed, timed out, was cancelled, or needs action) on the PR's current commit. A fix or a re-run has to turn it green before CI can pass."
 	case "running":
@@ -321,21 +344,18 @@ func stageTrackerCIActivity(pr github.PullRequest, now time.Time) *StageTrackerA
 			break
 		}
 		out.Caption = "CI waiting · required check " + check + " hasn't reported for this head yet"
-		out.Detail = "Branch protection requires a check named " + check + ", but no check run or commit status with that name exists for the PR's current commit. Usually the workflow that produces it has not been triggered; a push, re-run, or label can start it."
+		out.Detail = "Branch protection requires a check named " + check + ", but no check run or commit status with that name exists for the PR's current commit. Usually the workflow that produces it has not been triggered, and a push, re-run, or label can start it; if the workflow ran and skipped the job that produces it (as some workflows do for a fork pull request), none of those will, and the PR waits on a person."
 	case "unknown":
 		if statusesMissing {
 			out.Caption = "CI unknown · commit statuses not observed for this head"
 			out.Detail = "A required check is reported as a commit status rather than a check run, and hive has not yet fetched commit statuses for the PR's current commit."
 		} else if noRunUnread[out.Blocker] {
 			out.Caption = "CI waiting · required check " + check + " hasn't reported for this head yet"
-			out.Detail = "Branch protection requires a check named " + check + ", but no check run with that name exists for the PR's current commit, and hive has not yet read its commit statuses. Usually the workflow that produces it has not been triggered; a push, re-run, or label can start it."
+			out.Detail = "Branch protection requires a check named " + check + ", but no check run with that name exists for the PR's current commit, and hive has not yet read its commit statuses. Usually the workflow that produces it has not been triggered, and a push, re-run, or label can start it; if the workflow ran and skipped the job that produces it (as some workflows do for a fork pull request), none of those will, and the PR waits on a person."
 		} else {
 			out.Caption = "CI unknown · " + check + " reported but with no conclusion"
 			out.Detail = "Required check " + check + " exists for the PR's current commit but hive cannot read a clear result from it (several runs share the name, or the run ended with no conclusion)."
 		}
-	case "skipped":
-		out.Caption = "CI skipped · check " + check + " skipped"
-		out.Detail = "Required check " + check + " finished as skipped or neutral on the PR's current commit, which branch protection does not count as a pass."
 	}
 	// Running is active, full stop: the chevron has one fill. The poll's
 	// age rides ObservedAt for the tooltip, never a dimmer state
@@ -436,6 +456,7 @@ func pluralVerb(n int, one, many string) string {
 func stageTrackerCountHeadChecks(out *StageTrackerActivity, a *github.PRCIActivity, now time.Time) {
 	type tally struct {
 		passing, failing bool
+		skipped          bool
 		run              bool
 		since            time.Time
 	}
@@ -455,12 +476,16 @@ func stageTrackerCountHeadChecks(out *StageTrackerActivity, a *github.PRCIActivi
 		if check.Since != nil {
 			at = *check.Since
 		}
-		red := check.State == "completed" && (check.Conclusion == "failure" || check.Conclusion == "timed_out" || check.Conclusion == "cancelled" || check.Conclusion == "action_required" || check.Conclusion == "startup_failure" || check.Conclusion == "stale")
-		if red {
+		completed := check.State == "completed"
+		if completed && github.CheckConclusionIsRed(check.Conclusion) {
 			t.failing = true
 		}
 		if !at.Before(t.since) {
-			t.since, t.passing = at, check.State == "completed" && check.Conclusion == "success"
+			// A latest run that finished skipped or neutral is done, not
+			// pending: the merge gate does not block on it, so it counts
+			// as passed and can never be called stuck.
+			t.skipped = completed && github.CheckConclusionNonBlocking(check.Conclusion)
+			t.since, t.passing = at, completed && (check.Conclusion == "success" || t.skipped)
 			t.run = check.Kind != "commit_status"
 		}
 	}
@@ -474,6 +499,9 @@ func stageTrackerCountHeadChecks(out *StageTrackerActivity, a *github.PRCIActivi
 			out.ChecksFailing = append(out.ChecksFailing, name)
 		case t.passing:
 			out.ChecksPassed++
+			if t.skipped {
+				out.ChecksSkipped = append(out.ChecksSkipped, name)
+			}
 		default:
 			out.ChecksPending = append(out.ChecksPending, name)
 			if t.run && !t.since.IsZero() {
@@ -511,6 +539,9 @@ func stageTrackerCountHeadChecks(out *StageTrackerActivity, a *github.PRCIActivi
 	default:
 		out.Caption = fmt.Sprintf("CI unknown · all %s passed · required set unknown", observed)
 		out.Detail = fmt.Sprintf("Every check run observed on the PR's current commit succeeded, but %s, so it cannot call CI green.", unknownSet)
+	}
+	if len(out.ChecksSkipped) > 0 {
+		out.Detail += " " + stageTrackerSkippedChecksSentence(out.ChecksSkipped)
 	}
 }
 
@@ -553,6 +584,17 @@ func stageTrackerPendingChecksWord(pending []string) string {
 	return plural(len(pending), "check") + " pending"
 }
 
+// stageTrackerSkippedChecksSentence names the checks that finished as
+// skipped or neutral, once, for the Detail: they count as passed because
+// the merge gate does not block on them.
+func stageTrackerSkippedChecksSentence(names []string) string {
+	quoted := make([]string, 0, len(names))
+	for _, name := range names {
+		quoted = append(quoted, stageTrackerCheckName(name))
+	}
+	return fmt.Sprintf("%s finished as skipped or neutral (its workflow's own condition left it out); the merge gate does not block on that, so it counts as passed.", strings.Join(quoted, ", "))
+}
+
 // stageTrackerUnreportedChecksSentence names the required checks with no
 // run on the head, once, for the Detail of a running or queued head.
 func stageTrackerUnreportedChecksSentence(names []string) string {
@@ -568,7 +610,7 @@ func stageTrackerUnreportedChecksSentence(names []string) string {
 // both on (planReviewDispatchWith's answeredOnly rule). Without a config
 // the tracker keeps assuming it does.
 func stageTrackerReviewDispatched(cfg *config.Config) bool {
-	return cfg == nil || (cfg.Review.RequireApproval && cfg.Review.FanOut)
+	return cfg == nil || cfg.Review.ReviewDispatchEnabled()
 }
 
 // stageTrackerExpectedPerspectives is the swarm's perspective set for this
@@ -630,11 +672,18 @@ func stageTrackerCountPerspectives(out *StageTrackerActivity, pr github.PullRequ
 			out.PerspectivesDone++
 		}
 	}
-	// A swarm that is requested or queued has not started this round: no
-	// perspective of it is done, whatever an earlier round left behind.
-	// "Review 5/5 · swarm requested" contradicts itself (hivecommons/hive#16540).
+	// A head that is queued has not started this round, but what an earlier
+	// round recorded for THIS head is not zero: a wait record on a head whose
+	// perspectives were partly delivered (a scoped delta carry, or reports
+	// that landed before the wait) rendered "0/5 · queued", which claimed
+	// nothing had been done when most of the set had. Show what was recorded.
+	// The one count that must not stand while a reviewer is queued is the
+	// whole set: "Review 5/5 · swarm requested" contradicts itself
+	// (hivecommons/hive#16540), so that case keeps the deliberate reset.
 	if out.State == "unassigned" {
-		out.PerspectivesDone = 0
+		if out.PerspectivesDone >= out.PerspectivesTotal {
+			out.PerspectivesDone = 0
+		}
 		if out.PerspectivesTotal == 0 {
 			out.PerspectivesTotal = len(expected)
 		}
@@ -662,9 +711,11 @@ func stageTrackerReviewPendingState(out *StageTrackerActivity, stage int, stageS
 	if !reviewerLane && !bundleSeen {
 		return
 	}
-	if !bundleSeen {
-		out.PerspectivesDone = 0
-	}
+	// No zeroing here: stageTrackerCountPerspectives counts done only for
+	// this head's verified bundle or aggregate, so a head with no evidence
+	// is already 0. Forcing it to 0 with no bundle erased perspectives an
+	// aggregate had recorded (a scoped delta carry publishes no bundle) and
+	// rendered "0/5" for a head whose set was partly answered.
 	total := out.PerspectivesTotal
 	done := out.PerspectivesDone
 	if total > 0 && done >= total && bundleSeen {
@@ -721,6 +772,9 @@ func stageTrackerCarriedReview(out *StageTrackerActivity, agg review.Aggregate) 
 	case review.VerdictRequiresHuman:
 		out.State, out.Caption = "human_decision", "Review findings · carried from "+from+" · needs owner sign-off"
 		out.Blocker = agg.DecisionQuestion
+		if strings.TrimSpace(out.Blocker) == "" && review.FixCycleCapReached(agg) {
+			out.Blocker = stageTrackerFixerExhaustedSummary(&agg)
+		}
 	default:
 		return
 	}
@@ -764,10 +818,23 @@ func trackerLatestBundleVerdicts(bundle *evidence.Bundle) []evidence.Verdict {
 	return out
 }
 
+// trackerBundleApproves reports whether the verified bundle establishes the
+// aggregate's approve. A perspective the aggregate records as carried from the
+// previous head by a scoped delta carry (Delta.CarriedPerspectives) needs no
+// verdict for THIS head: the delta provably touched nothing it judges, and the
+// carried record is what stands in for a report. Without this the row read
+// "aggregate approves · evidence not verified" for a head the hive had
+// deliberately settled that way.
 func trackerBundleApproves(bundle *evidence.Bundle, agg *review.Aggregate) bool {
 	latest := trackerLatestBundleVerdicts(bundle)
-	if len(latest) == 0 || len(agg.Perspectives) == 0 {
+	if len(agg.Perspectives) == 0 {
 		return false
+	}
+	carried := map[string]bool{}
+	if agg.Delta != nil {
+		for _, p := range agg.Delta.CarriedPerspectives {
+			carried[string(p)] = true
+		}
 	}
 	perspectives := map[string]bool{}
 	for _, verdict := range latest {
@@ -777,11 +844,17 @@ func trackerBundleApproves(bundle *evidence.Bundle, agg *review.Aggregate) bool 
 		perspectives[verdict.Perspective] = true
 	}
 	for perspective, verdict := range agg.Perspectives {
-		if verdict != review.Verdict("approve") || !perspectives[string(perspective)] {
+		if verdict != review.Verdict("approve") {
+			return false
+		}
+		if carried[string(perspective)] {
+			continue
+		}
+		if !perspectives[string(perspective)] {
 			return false
 		}
 	}
-	return true
+	return len(perspectives) > 0 || len(carried) > 0
 }
 
 // The normal worker map has one seat per PR. Tracks instead inspect each agent,
@@ -882,6 +955,9 @@ func stageTrackerReviewActivity(pr github.PullRequest, bundle *evidence.Bundle, 
 					out.Caption = "Waiting on a human approver · reviewer verified, needs sign-off"
 				}
 				out.Blocker = agg.DecisionQuestion
+				if strings.TrimSpace(out.Blocker) == "" && review.FixCycleCapReached(*agg) {
+					out.Blocker = stageTrackerFixerExhaustedSummary(agg)
+				}
 			}
 		}
 		if out.State == "unknown" && (agg == nil || string(agg.Verdict) != "approve") {
@@ -1107,4 +1183,68 @@ func trackerAggregateSignOffOnly(agg review.Aggregate) bool {
 		}
 	}
 	return true
+}
+
+// stageTrackerApplyStartupFailures turns a CI track that waits on required
+// checks with no run at all into a failing one when a workflow run on the
+// head ended startup_failure (hivecommons/hive#22916). Such a run creates no
+// check runs, so its required check is absent for good: "hasn't reported
+// yet" would hold the PR, and the decision on it, until CI finished — which
+// it never will without a fix to the workflow file. The unreported names
+// move from pending to failing. Runs held behind the approve-workflows gate
+// keep the waiting state: a person's click, not a fix, moves those. It
+// returns the startup failures it applied, nil when it changed nothing.
+func stageTrackerApplyStartupFailures(out *StageTrackerActivity, a *github.PRCIActivity, unreported []string, noRunUnread map[string]bool) []github.PRWorkflowStartupFailure {
+	if len(a.WorkflowStartupFailures) == 0 {
+		return nil
+	}
+	switch {
+	case out.State == "missing" && (a.WorkflowApproval == nil || a.WorkflowApproval.Pending <= 0):
+	case out.State == "unknown" && noRunUnread[out.Blocker]:
+	default:
+		return nil
+	}
+	absent := append([]string(nil), unreported...)
+	for _, name := range a.Required {
+		if noRunUnread[name] && !slices.Contains(absent, name) {
+			absent = append(absent, name)
+		}
+	}
+	if len(absent) == 0 {
+		return nil
+	}
+	out.ChecksPending = slices.DeleteFunc(out.ChecksPending, func(name string) bool { return slices.Contains(absent, name) })
+	out.ChecksFailing = append(out.ChecksFailing, absent...)
+	out.ChecksFailed += len(absent)
+	lead := a.WorkflowStartupFailures[0]
+	out.State, out.Blocker = "failing", absent[0]
+	if lead.URL != "" {
+		out.URL = lead.URL
+	}
+	if lead.At != nil {
+		out.Since = lead.At
+	}
+	return a.WorkflowStartupFailures
+}
+
+// stageTrackerStartupFailureWords writes the caption and detail of a CI
+// track failing because a workflow on the head failed to start.
+func stageTrackerStartupFailureWords(out *StageTrackerActivity, failures []github.PRWorkflowStartupFailure) {
+	names := make([]string, 0, len(failures))
+	for _, f := range failures {
+		name := strings.TrimSpace(f.Name)
+		if name == "" {
+			name = strings.TrimSpace(f.Path)
+		}
+		if name == "" {
+			name = "(unnamed workflow)"
+		}
+		if f.Path != "" && f.Path != name {
+			name += " (" + f.Path + ")"
+		}
+		names = append(names, name)
+	}
+	out.Caption = "CI failing · " + plural(len(failures), "workflow") + " failed to start (invalid workflow file)"
+	out.Detail = fmt.Sprintf("GitHub refused to start %s on the PR's current commit (startup_failure: the workflow file, or a workflow it calls, is not valid), so no check runs were created and required %s %s will never report on this head. Fix the workflow file and push; the run's page on GitHub shows the error.",
+		strings.Join(names, ", "), pluralVerb(len(out.ChecksFailing), "check", "checks"), strings.Join(out.ChecksFailing, ", "))
 }

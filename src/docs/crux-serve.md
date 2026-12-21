@@ -135,6 +135,7 @@ it or are the CLI routes above under another method.
 | Credentials | `POST /v1/agents/{name}/login-code` ⚑ | `SubmitLoginCode` | |
 | | `GET`/`PUT /v1/credentials/copilot` ⚑ | `CopilotToken`, `CopilotTokenSource`, `SetCopilotToken`, `ActivateCopilotToken` | |
 | | `GET /v1/credentials/claude`, `POST /v1/credentials/claude/reload` ⚑ | `ClaudeCredentialCandidatePaths`, `ReloadClaudeToken` | |
+| | `GET /v1/credentials/omp/homes` | `OmpAgentHomes` | `{"homes":[…]}`: the HOME of every omp agent, sorted by agent name; omp keeps its sign-ins under that HOME |
 | Resumer | `GET /v1/agents/{name}/session` ⚑ | `ResumeHandle`, `SessionID`, `SessionMissing` | |
 | | `POST /v1/agents/{name}/session/kick` ⚑ | `SendResumeKick` | `409 resume_busy`, `410 resume_session_gone`, `422 resume_unsupported` map back to the `crux.ErrResume*` sentinels |
 | Supervisor | `GET /v1/agents/{name}/supervision` ⚑ | `GovernorMayStart`, `AgentCredentialRefreshable`, `AgentHasValidCredential`, `AgentCapabilities`, `EffectiveBackend`, `InvocationMetadata`, `RestartTelemetry`, `StartFailureState`, `ProviderErrorBackoffRemaining`, `CrashOOMSuspected`, `AgentAuthAvailable` | one read |
@@ -215,6 +216,7 @@ entry. The remaining setters, all on the same callback endpoint:
 | `SetAppAuth` | `POST /v1/tokens` with `{agent, tier}` and no repos (installation-wide, what `AppAuth.ScopedToken(tier)` mints in-process); `hivecap.AppTokenWriter` writes the token in place (`O_TRUNC`, `0600`) to the agent's existing cache file and nowhere else, never logging it. `HIVE_PROXY_INJECT_GH_AUTH` is refused in sidecar mode (`ErrProxyInjectionUnsupported`) rather than writing the real token | cache file untouched; the agent keeps its last token or runs read-only |
 | `SetAgentMint` | `POST /v1/tokens/mint` (`agent_mint`); a hive with mint disabled answers `404 not_configured`, which the writer maps to the in-process "mint off" contract (`""`, no error) | no mint token |
 | `SetBobAPIKeyResolver`, `SetBobKeySourceResolver` | `GET /v1/bob/credential` (`bob`); cached 1 min runtime-side, a failed refresh serves the stale value for at most 2 min | empty key and source |
+| `SetKnowledgeAdviser` | `POST /v1/knowledge/advise` (`knowledge_advise`), served only while the hive's `knowledge.sidecar_advise` is on (default off); the runtime installs `hivecap.KnowledgeAdviser` only once the policy snapshot's `knowledge_advise` flag says so, and fetches each agent's delivery policy with a `policy_only` call (cached 30 s). The request is `{agent, kick_at, scope}` (the scope's pane tail already redacted); the answer is advice lines plus the policy. The hive checks the agent belongs to this runtime and `kick_at` is its current kick (403), allows one call in flight per agent and two evaluations per scope per kick (429), rejects a pane tail over `pane_lines` (400) and a body over 64 KiB (413). No model setting or credential crosses to the runtime | no advice, one warning per kick |
 | `SetSpanStarter` | — in-process-only: a span is a Go value wrapping a call in one address space. The sidecar's manager starts spans on the OpenTelemetry global tracer (a no-op without an exporter in the runtime's process); trajectory events do not depend on it | n/a |
 
 The proxy seams are carried the same way: `hivecap.Set.{Accounting,
@@ -223,6 +225,13 @@ and `POST /v1/scan/canary`, so a proxy built on them refuses writes while
 hive is away and resumes on the next successful call. No setter is served
 from a `runtime:` config key: every value is already resolved hive-side
 from the live config, so a reload reaches the runtime on its next poll.
+
+`GET /v1/inference/activity` (`inference_activity`) returns, per agent,
+the time of its last translator-authenticated inference request. The
+runtime polls it every 5 s and stall detection counts that time as
+activity, so an agent whose model is still working upstream is not
+restarted as busy with no activity. A failed read, or a hive without the
+capability, keeps the last known value.
 
 ### Supervision and failure semantics (#14138 stage 4)
 

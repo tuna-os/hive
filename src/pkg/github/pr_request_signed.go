@@ -15,6 +15,7 @@ import (
 	"time"
 
 	gh "github.com/google/go-github/v72/github"
+	"github.com/hivecommons/hive/pkg/prosefilter"
 )
 
 // signedCommitResult reports what reauthorBranchSigned did.
@@ -285,8 +286,10 @@ func (c *Client) collectSignedFileChanges(ctx context.Context, owner, repo, head
 func signedCommitMessage(commits []*gh.RepositoryCommit) (headline, body string) {
 	var parts []string
 	for i, rc := range commits {
-		msg := strings.TrimSpace(rc.GetCommit().GetMessage())
-		msg = signedTrailersBracketFree(msg)
+		// AI tool attribution never reaches the signed commit
+		// (hivecommons/hive#20620), the same as the squash body.
+		msg, _ := prosefilter.StripAIAttribution(rc.GetCommit().GetMessage())
+		msg = signedTrailersBracketFree(strings.TrimSpace(msg))
 		if msg == "" {
 			continue
 		}
@@ -424,6 +427,7 @@ func (c *Client) createCommitOnBranch(ctx context.Context, nameWithOwner, branch
 	const mutation = `mutation($input: CreateCommitOnBranchInput!) {
   createCommitOnBranch(input: $input) { commit { oid } }
 }`
+	headline, body = prosefilter.SanitizeTitle(headline), prosefilter.Sanitize(body)
 	message := map[string]string{"headline": headline}
 	if body != "" {
 		message["body"] = body

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/evidence"
 	"github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/review"
@@ -23,7 +23,11 @@ func TestStageTrackerActivityRequiredCI(t *testing.T) {
 		{"queued retry", "queued", "", "queued", true},
 		{"failure", "completed", "failure", "failing", true},
 		{"success", "completed", "success", "passing", true},
-		{"conditional skip", "completed", "skipped", "skipped", true},
+		// The merge gate does not block on a skipped required check, so
+		// neither does the CI track (hivecommons/benchmarks deploy job).
+		{"conditional skip", "completed", "skipped", "passing", true},
+		{"neutral", "completed", "neutral", "passing", true},
+		{"cancelled", "completed", "cancelled", "failing", true},
 		// A queued neighbour keeps an ambiguous-required ring in motion
 		// (hivecommons/hive#16631).
 		{"unknown required set", "completed", "failure", "running", false},
@@ -416,7 +420,7 @@ func TestStageTrackerActivityCICaptionsReadInPlainLanguage(t *testing.T) {
 		{"running counts", ci(done("build"), chk("lint", "in_progress", ""), chk("test", "in_progress", "")), "running", `CI running · 'lint', 'test' pending`, "1 of the 3 required checks"},
 		{"queued", ci(done("build"), done("lint"), chk("test", "queued", "")), "queued", `CI queued · 'test' waiting for a runner`, "not started"},
 		{"failing", ci(done("build"), chk("lint", "completed", "failure"), done("test")), "failing", `CI failing · 'lint' red`, `'lint' finished without success`},
-		{"skipped", ci(done("build"), done("lint"), chk("test", "completed", "skipped")), "skipped", `CI skipped · check 'test' skipped`, "does not count as a pass"},
+		{"skipped", ci(done("build"), done("lint"), chk("test", "completed", "skipped")), "passing", "CI green · all 3 required checks passed", "'test' finished as skipped or neutral"},
 		{"ambiguous", ci(done("build"), done("lint"), done("test"), chk("test", "completed", "failure")), "unknown", `CI unknown · 'test' reported but with no conclusion`, "several runs share the name"},
 		{"green", ci(done("build"), done("lint"), done("test")), "passing", "CI green · all 3 required checks passed", "reported success"},
 	}
@@ -555,6 +559,18 @@ func TestStageTrackerActivityReviewPerspectiveCounts(t *testing.T) {
 	waiting := review.DispatchState{GeneratedAt: now, Waits: []review.ReviewWaitRecord{{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, Reason: "no-free-reviewer", FirstAt: now.Add(-8 * time.Minute), LastAt: now}}}
 	if got := count(bundle, full, waiting); got.State != "unassigned" || got.PerspectivesDone != 0 || got.PerspectivesTotal != len(expected) {
 		t.Fatalf("queued swarm counts = %d/%d (%s), want 0/%d unassigned", got.PerspectivesDone, got.PerspectivesTotal, got.State, len(expected))
+	}
+	// A queued head with PART of its set recorded is not 0/5: the row says
+	// what was recorded and the rest is what is queued (the counter lied when
+	// it forced every queued head to zero).
+	partial := &review.Aggregate{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, Verdict: "incomplete",
+		Perspectives: map[review.Perspective]review.Verdict{
+			review.PerspectiveCorrectness: "approve",
+			review.PerspectiveSecurity:    "approve",
+			review.PerspectiveStyle:       "approve",
+		}}
+	if got := count(nil, partial, waiting); got.State != "unassigned" || got.PerspectivesDone != 3 || got.PerspectivesTotal != len(expected) {
+		t.Fatalf("queued partial counts = %d/%d (%s), want 3/%d queued", got.PerspectivesDone, got.PerspectivesTotal, got.State, len(expected))
 	}
 	// Evidence for another head counts nothing for this one.
 	agg.HeadSHA, bundle.HeadSHA = "old-head", "old-head"

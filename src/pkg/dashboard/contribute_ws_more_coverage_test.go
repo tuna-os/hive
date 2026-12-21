@@ -50,14 +50,14 @@ func TestCovK2_AddActivityAndRecent(t *testing.T) {
 	hub, _ := covK2Hub(t)
 
 	// A normal activity entry.
-	hub.addActivity("alice", "task_complete", "scanner", "claude", "sonnet", "", "repo#1")
+	hub.addActivity("alice", "task_complete", "scanner", "claude", "sonnet", "", "", "repo#1")
 
 	// joined/left dedup: a second identical joined within the debounce window is dropped.
-	hub.addActivity("bob", "joined", "reviewer", "copilot", "gpt", "", "")
-	hub.addActivity("bob", "joined", "reviewer", "copilot", "gpt", "", "")
+	hub.addActivity("bob", "joined", "reviewer", "copilot", "gpt", "", "", "")
+	hub.addActivity("bob", "joined", "reviewer", "copilot", "gpt", "", "", "")
 
 	// A left action for the same user still records.
-	hub.addActivity("bob", "left", "reviewer", "copilot", "gpt", "", "")
+	hub.addActivity("bob", "left", "reviewer", "copilot", "gpt", "", "", "")
 
 	recent := hub.RecentActivity()
 	if len(recent) == 0 {
@@ -75,7 +75,7 @@ func TestCovK2_AddActivityCap(t *testing.T) {
 	hub, _ := covK2Hub(t)
 	// Push beyond the cap; the ring buffer keeps only the tail.
 	for i := 0; i < maxActivityEntries+10; i++ {
-		hub.addActivity("u", "task_complete", "scanner", "claude", "sonnet", "", "t")
+		hub.addActivity("u", "task_complete", "scanner", "claude", "sonnet", "", "", "t")
 	}
 	if got := len(hub.RecentActivity()); got != maxActivityEntries {
 		t.Fatalf("expected activity capped at %d, got %d", maxActivityEntries, got)
@@ -259,6 +259,9 @@ func TestCovK2_SelectTask(t *testing.T) {
 	// The sole candidate is now in cooldown → empty candidate set → no_matching_work (#2546).
 	if msg := hub.selectTask(conn); msg == nil || msg.Reason != taskUnavailableNoMatchingWork {
 		t.Fatalf("expected task_unavailable/%s (cooldown) but got %+v", taskUnavailableNoMatchingWork, msg)
+	} else if msg.Filtered["cooldown"] != 1 {
+		// #19052: work existed but was dropped, so the wire names the filter.
+		t.Fatalf("expected filtered cooldown=1, got %v", msg.Filtered)
 	}
 }
 

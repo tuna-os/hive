@@ -50,11 +50,14 @@ func TestContributorLaneReviewerConfigured(t *testing.T) {
 		Agents: map[string]config.AgentConfig{
 			"coder":    {Enabled: true, Role: "implementer"},
 			"disabled": {Enabled: false, Role: "reviewer"},
-			"paused":   {Enabled: true, Paused: true, Role: "reviewer"},
 		},
 	}}
 	if contributorLaneReviewerConfigured(cfg) {
-		t.Fatal("disabled/paused reviewers must not count")
+		t.Fatal("disabled reviewers must not count")
+	}
+	cfg.Agents["paused"] = config.AgentConfig{Enabled: true, Paused: true, Role: "reviewer"}
+	if !contributorLaneReviewerConfigured(cfg) {
+		t.Fatal("a paused reviewer is still configured")
 	}
 	cfg.Agents["critic"] = config.AgentConfig{Enabled: true, Role: "reviewer"}
 	if !contributorLaneReviewerConfigured(cfg) {
@@ -67,6 +70,45 @@ func TestContributorLaneReviewerConfigured(t *testing.T) {
 	cfg.Review.ReviewerAgents = []string{"nobody"}
 	if contributorLaneReviewerConfigured(cfg) {
 		t.Fatal("explicit reviewer_agents list excludes every agent")
+	}
+}
+
+func TestContributorLaneVerdictFuncPausedReviewers(t *testing.T) {
+	orig := review.ReviewVerdictsPath
+	review.ReviewVerdictsPath = filepath.Join(t.TempDir(), "verdicts", review.ReviewVerdictsFile)
+	t.Cleanup(func() { review.ReviewVerdictsPath = orig })
+	cfg := &config.Config{AgentRuntimeConfig: config.AgentRuntimeConfig{Agents: map[string]config.AgentConfig{
+		"reviewer": {Enabled: true, Role: "reviewer", Paused: true},
+	}}}
+	cfg.Review.RequireApproval = true
+	gate := contributorLaneVerdictFunc(cfg, nil)
+	if v := gate("acme/widget", 7, "sha7"); !v.Configured || !v.ReviewPaused || v.Approved || v.ReviewOff {
+		t.Fatalf("paused reviewer without a verdict must wait, not become unconfigured: %+v", v)
+	}
+	artifact := review.Artifact{Items: []review.Aggregate{
+		{Repo: "acme/widget", Number: 7, HeadSHA: "sha7", Verdict: review.VerdictApprove, MergeEligible: true},
+		{Repo: "acme/widget", Number: 8, HeadSHA: "sha8", Verdict: review.VerdictChangesRequested},
+	}}
+	if err := review.WriteArtifact(review.ReviewVerdictsPath, artifact); err != nil {
+		t.Fatal(err)
+	}
+	if v := gate("acme/widget", 7, "sha7"); !v.Approved {
+		t.Fatalf("pause must not erase a recorded approval: %+v", v)
+	}
+	if v := gate("acme/widget", 8, "sha8"); v.Approved || v.Verdict != string(review.VerdictChangesRequested) {
+		t.Fatalf("pause must not erase a recorded change request: %+v", v)
+	}
+	cfg.Agents["other"] = config.AgentConfig{Enabled: true, Role: "reviewer"}
+	if v := gate("acme/widget", 7, "newhead"); v.ReviewPaused || v.Approved {
+		t.Fatalf("an available reviewer can review the new head: %+v", v)
+	}
+	cfg.Review.ReviewerAgents = []string{"reviewer"}
+	if v := gate("acme/widget", 7, "newhead"); !v.ReviewPaused || v.Approved {
+		t.Fatalf("an excluded reviewer cannot clear the pause: %+v", v)
+	}
+	cfg.Agents["reviewer"] = config.AgentConfig{Enabled: true, Role: "reviewer"}
+	if v := gate("acme/widget", 7, "newhead"); v.ReviewPaused || !v.Configured || v.Approved {
+		t.Fatalf("resume must clear the pause without approving an unreviewed head: %+v", v)
 	}
 }
 
@@ -132,7 +174,9 @@ func TestContributorLaneVerdictFuncReviewSwarmOff(t *testing.T) {
 		wantOff                 bool
 	}{
 		{"fan_out alone", false, true, true},
-		{"require_approval alone", true, false, true},
+		// require_approval implies fan_out (hivecommons/hive#22933), so this
+		// is no longer review-off and a verdict is on its way.
+		{"require_approval alone", true, false, false},
 		{"both on", true, true, false},
 	} {
 		cfg.Review.RequireApproval, cfg.Review.FanOut = tc.requireApproval, tc.fanOut
@@ -191,6 +235,85 @@ func TestContributorLaneVerdictFromArtifactPrefersNewestHeadAggregate(t *testing
 	}
 }
 
+// ReviewAskedAt is when the reviews behind an approving verdict for the head
+// were asked for, the time the merge lanes compare with a PR author's reply
+// in one of the hive's own review threads. It is the earliest dispatch, not
+// when a report arrived or a collect merged the verdict: a review takes
+// minutes, and a reply written while it ran would then look older than a
+// review that never saw it. It is known only when every perspective the
+// verdict holds has a report with a dispatch time for the head: with one
+// missing, the earliest known time could be later than the true earliest.
+// A verdict re-stamped from an earlier head with no session holds no report
+// and has none, and neither has an advisory review or a verdict that is not
+// an approve.
+func TestContributorLaneVerdictFromArtifactReviewAskedAt(t *testing.T) {
+	asked := time.Date(2026, 11, 27, 17, 3, 0, 0, time.UTC)
+	received := asked.Add(6 * time.Minute)
+	collected := received.Add(4 * time.Minute)
+	// receipt is a report asked for at at and received six minutes later;
+	// a zero at is a report with no dispatch of its own.
+	receipt := func(p review.Perspective, at time.Time) review.ReportReceipt {
+		r := review.ReportReceipt{Perspective: p, Agent: "reviewer", ReceivedAt: received}
+		if !at.IsZero() {
+			r.DispatchedAt, r.ReceivedAt = at, at.Add(6*time.Minute)
+		}
+		return r
+	}
+	both := map[review.Perspective]review.Verdict{review.PerspectiveCorrectness: review.VerdictApprove, review.PerspectiveSecurity: review.VerdictApprove}
+	approve := func(mut func(*review.Aggregate)) review.Aggregate {
+		agg := review.Aggregate{Repo: "acme/widget", Number: 7, HeadSHA: "sha7", Verdict: review.VerdictApprove, MergeEligible: true,
+			Perspectives: map[review.Perspective]review.Verdict{review.PerspectiveCorrectness: review.VerdictApprove},
+			RecordedAt:   collected.Add(18 * time.Hour), FirstRecordedAt: collected,
+			ReportReceipts: []review.ReportReceipt{receipt(review.PerspectiveCorrectness, asked)}}
+		if mut != nil {
+			mut(&agg)
+		}
+		return agg
+	}
+	for _, tc := range []struct {
+		name string
+		agg  review.Aggregate
+		want time.Time
+	}{
+		{"reviewed head: when the review was asked for, not when it arrived", approve(nil), asked},
+		{"two perspectives: the earliest dispatch", approve(func(a *review.Aggregate) {
+			a.Perspectives = both
+			a.ReportReceipts = []review.ReportReceipt{receipt(review.PerspectiveSecurity, asked.Add(3*time.Minute)), receipt(review.PerspectiveCorrectness, asked)}
+		}), asked},
+		{"two perspectives, one report with no dispatch of its own", approve(func(a *review.Aggregate) {
+			a.Perspectives = both
+			a.ReportReceipts = []review.ReportReceipt{receipt(review.PerspectiveSecurity, time.Time{}), receipt(review.PerspectiveCorrectness, asked)}
+		}), time.Time{}},
+		{"two perspectives, one with no report", approve(func(a *review.Aggregate) { a.Perspectives = both }), time.Time{}},
+		{"no perspective recorded", approve(func(a *review.Aggregate) { a.Perspectives = nil }), time.Time{}},
+		{"delta session", approve(func(a *review.Aggregate) {
+			a.Delta = &review.DeltaReviewInfo{PreviousHead: "sha6", ChangedLines: 12}
+		}), asked},
+		{"re-stamped with no session", approve(func(a *review.Aggregate) {
+			a.Delta = &review.DeltaReviewInfo{PreviousHead: "sha6", Trivial: true, BaseSync: true}
+			a.ReportReceipts = nil
+		}), time.Time{}},
+		{"an advisory report: received, never dispatched", approve(func(a *review.Aggregate) {
+			a.ReportReceipts = append(a.ReportReceipts, receipt(review.PerspectiveCorrectness, time.Time{}))
+		}), time.Time{}},
+		{"approve that is not merge-eligible", approve(func(a *review.Aggregate) { a.MergeEligible = false }), time.Time{}},
+		{"changes requested", approve(func(a *review.Aggregate) { a.Verdict, a.MergeEligible = review.VerdictChangesRequested, false }), time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			artifact := review.Artifact{Items: []review.Aggregate{tc.agg}}
+			got := contributorLaneVerdictFromArtifact(artifact, "acme/widget", 7, "sha7", artifact.HasAggregateApproval("acme/widget", 7, "sha7"))
+			if !got.ReviewAskedAt.Equal(tc.want) {
+				t.Fatalf("ReviewAskedAt = %s, want %s (verdict %+v)", got.ReviewAskedAt, tc.want, got)
+			}
+		})
+	}
+	// An approve the caller could not confirm carries no time either.
+	artifact := review.Artifact{Items: []review.Aggregate{approve(nil)}}
+	if got := contributorLaneVerdictFromArtifact(artifact, "acme/widget", 7, "sha7", false); got.Approved || !got.ReviewAskedAt.IsZero() {
+		t.Fatalf("unconfirmed approve: Approved=%v ReviewAskedAt=%s, want neither", got.Approved, got.ReviewAskedAt)
+	}
+}
+
 // hivecommons/hive#13205: the reviewer wrote head_sha "98489e7" and the
 // aggregate was keyed by it, so the lane's full-head lookup found nothing
 // and logged contributor-lane:no-verdict every cycle although the swarm had
@@ -239,5 +362,58 @@ func TestContributorLaneVerdictArtifactLogging(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "review-verdicts.json unavailable") {
 		t.Fatalf("malformed artifact not logged: %s", logs.String())
+	}
+}
+
+// The un-park sweep admits `/hive decision` on a PR whatever its stage
+// label while the newest verdict recorded for it asks a person to decide:
+// it reads the verdict the stage engine and the Decide card read.
+func TestPRDecisionAskedFunc(t *testing.T) {
+	orig := review.ReviewVerdictsPath
+	review.ReviewVerdictsPath = filepath.Join(t.TempDir(), "verdicts", review.ReviewVerdictsFile)
+	defer func() { review.ReviewVerdictsPath = orig }()
+
+	if prDecisionAskedFunc(&config.Config{}, nil) != nil {
+		t.Fatal("no reviewer configured: nothing is ever asked, want nil")
+	}
+	cfg := &config.Config{AgentRuntimeConfig: config.AgentRuntimeConfig{Agents: map[string]config.AgentConfig{"critic": {Enabled: true, Role: "reviewer"}}}}
+	if _, _, ok := prDecisionAskedFunc(cfg, nil)("acme/widget", 7); ok {
+		t.Fatal("missing artifact must ask nothing")
+	}
+	t0 := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
+	artifact := review.Artifact{Items: []review.Aggregate{
+		// #7: approved, then a new head whose verdict asks a decision.
+		{Repo: "acme/widget", Number: 7, HeadSHA: "sha7a", Verdict: review.VerdictApprove, MergeEligible: true, RecordedAt: t0},
+		{Repo: "acme/widget", Number: 7, HeadSHA: "sha7b", Verdict: review.VerdictRequiresHuman, DecisionRequested: true, DecisionQuestion: "keep the old flag?", DecisionFinding: "risk-class question", RecordedAt: t0.Add(time.Hour)},
+		// #8: the question was asked on an older head; the newest approves.
+		{Repo: "acme/widget", Number: 8, HeadSHA: "sha8a", Verdict: review.VerdictRequiresHuman, RequiresHuman: true, RecordedAt: t0},
+		{Repo: "acme/widget", Number: 8, HeadSHA: "sha8b", Verdict: review.VerdictApprove, MergeEligible: true, RecordedAt: t0.Add(time.Hour)},
+		// #9: changes requested asks the author, not a person.
+		{Repo: "acme/widget", Number: 9, HeadSHA: "sha9", Verdict: review.VerdictChangesRequested, RecordedAt: t0},
+		// #10: a requires_human hold the Decide card renders.
+		{Repo: "acme/widget", Number: 10, HeadSHA: "sha10", Verdict: review.VerdictRequiresHuman, RequiresHuman: true, RecordedAt: t0},
+	}}
+	if err := review.WriteArtifact(review.ReviewVerdictsPath, artifact); err != nil {
+		t.Fatal(err)
+	}
+	asked := prDecisionAskedFunc(cfg, nil)
+	for _, tc := range []struct {
+		number   int
+		wantHead string
+		wantAt   time.Time
+	}{
+		{7, "sha7b", t0.Add(time.Hour)},
+		{8, "", time.Time{}},
+		{9, "", time.Time{}},
+		{10, "sha10", t0},
+		{11, "", time.Time{}},
+	} {
+		head, at, ok := asked("acme/widget", tc.number)
+		if ok != (tc.wantHead != "") || head != tc.wantHead || !at.Equal(tc.wantAt) {
+			t.Fatalf("#%d: asked = %q at %v, %v; want %q at %v", tc.number, head, at, ok, tc.wantHead, tc.wantAt)
+		}
+	}
+	if _, _, ok := asked("acme/other", 7); ok {
+		t.Fatal("another repository's PR must not match")
 	}
 }

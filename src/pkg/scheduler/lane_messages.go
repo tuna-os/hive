@@ -9,6 +9,7 @@ import (
 
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
+	"github.com/hivecommons/hive/pkg/stagelabels"
 )
 
 func (s *Scheduler) buildScannerMessage(issues []github.Issue, actionable *github.ActionableResult, elideOpt ...bool) string {
@@ -18,6 +19,7 @@ func (s *Scheduler) buildScannerMessage(issues []github.Issue, actionable *githu
 	b.WriteString("[agent:scanner]\n")
 	b.WriteString("YOUR WORK LIST (pre-filtered — hold/ADOPTERS/drafts excluded, classified):\n")
 	b.WriteString(s.issueFilterNotice())
+	b.WriteString(s.ciPressureClaimNotice("scanner"))
 
 	scannerIssues := issues
 
@@ -57,6 +59,9 @@ func (s *Scheduler) buildScannerMessage(issues []github.Issue, actionable *githu
 				tier, issue.ModelRec,
 				strings.Join(issue.Labels, ","),
 				title, tracker))
+			if decisionLine, _ := s.unparkDecisionKickLine(issue); decisionLine != "" {
+				b.WriteString(decisionLine)
+			}
 			b.WriteString(spekPublishedContext(issue))
 			shown++
 		}
@@ -85,7 +90,7 @@ func (s *Scheduler) buildScannerMessage(issues []github.Issue, actionable *githu
 			if runes := []rune(title); len(runes) > maxPRTitleRunes {
 				title = string(runes[:maxPRTitleRunes])
 			}
-			annotation, _ := s.enforceTextFrom(prKickAnnotation(pr, "scanner"), prSource(pr))
+			annotation, _ := s.enforceTextFrom(prKickAnnotation(pr, "scanner")+dependencyBotAnnotation(pr, s.cfg.Project.Org), prSource(pr))
 			b.WriteString(fmt.Sprintf("  %s#%d by @%s%s %s %s\n", pr.Repo, pr.Number, pr.Author, forkAnnotation(pr), annotation, title))
 		}
 	}
@@ -153,7 +158,7 @@ func (s *Scheduler) buildSupervisorMessage(actionable *github.ActionableResult) 
 	b.WriteString("⛔ NEVER launch background fix agents — that is scanner's job.\n\n")
 
 	b.WriteString("YOUR RESPONSIBILITIES:\n")
-	b.WriteString("  1. Check all agent tmux panes — are they working or stuck at a prompt?\n")
+	b.WriteString("  1. Check agent health from beads and recent activity — are they working or stuck?\n")
 	b.WriteString("  2. Check if agents are idle when they should be working (queue > 0 but agent idle)\n")
 	b.WriteString("  3. Report agent health: running/stuck/crashed/idle/rate-limited\n")
 	b.WriteString("  4. Flag stale agents that haven't produced output in > 1 cadence cycle\n")
@@ -224,6 +229,9 @@ func (s *Scheduler) buildCIFailingList() string {
 // The agent name is no longer a parameter: nothing in this block is per-agent
 // any more, which is the point — there is no per-agent path for the agent to
 // read, because the hive applies the per-agent token on its behalf.
+// The "Session notes" bullet (#20678) sits between the PR-opening bullet and
+// the gh CLI bullet on purpose: ghAuthInstructionsFor cuts that span for an
+// agent that cannot push, and commit guidance means nothing to it.
 func (s *Scheduler) ghAuthInstructions() string {
 	return `## Project Authentication
 
@@ -241,10 +249,17 @@ func (s *Scheduler) ghAuthInstructions() string {
     hive-open-pr --repo <org>/<repo> --head <your-branch> --title "<title>" \
       --body "<body citing the issue>" --issues <N>
   --body-file <path> is accepted in place of --body, exactly as gh accepts it.
-  Title convention (the repo's required "PR Type" check reads the first
-  character): ✨ feature, 🐛 fix, 📖 docs/proposal, ⚠️ breaking, 🌱 chore/other.
-  A docs PR is "📖 docs: …" and a proposal is "📖 proposal: …"; the hive corrects
-  an emoji that contradicts the type ("📝 proposal:" → "📖 proposal:") when it opens the PR.
+  PR title rule (stated here once; your policy's PR steps defer to it): title
+  the PR the way the TARGET repository titles PRs. Read its CONTRIBUTING,
+  AGENTS.md and recent merged PR titles first; if it states no convention, use
+  a Conventional Commits header such as "fix: …". The hive never adds an
+  emoji. When a title starts with an emoji followed by a known type, it
+  replaces a wrong emoji with the one for that type ("📝 proposal:" →
+  "📖 proposal:"), and it moves a leading [<lane>] to the end of a Conventional
+  Commits title. A repository that uses the emoji convention (hivecommons/hive
+  does; its required "PR Type" check reads the first character) wants ✨ feature,
+  🐛 fix, 📖 docs/proposal, ⚠️ breaking, 🌱 chore/other there: a docs PR is
+  "📖 docs: …" and a proposal is "📖 proposal: …".
   Pass --issues <N> naming the issue this PR is for whenever the work started
   from an issue: the hive verifies the body actually references that issue and
   refuses the request otherwise, and it always refuses an empty body.
@@ -260,6 +275,8 @@ func (s *Scheduler) ghAuthInstructions() string {
   or raw 'gh pr create' — those author the PR as the Copilot login user. 'gh pr create'
   is auto-redirected to hive-open-pr, but prefer calling hive-open-pr directly.
   (Push your branch first; hive-open-pr requests the PR, the hive opens it within ~10s.)
+- Session notes: ` + stagelabels.SessionNotesRule + `
+  ` + stagelabels.SessionNotesRebaseRule + `
 - git push / git fetch: run them normally. A credential helper supplies the
   App-scoped push token automatically. Do NOT export GH_TOKEN for git and do
   NOT use HIVE_GITHUB_TOKEN (it is read-only; overriding breaks pushes).
@@ -284,6 +301,7 @@ func (s *Scheduler) buildGenericMessage(agentName string, issues []github.Issue,
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("[agent:%s]\n", agentName))
 	b.WriteString(s.issueFilterNotice())
+	b.WriteString(s.ciPressureClaimNotice(agentName))
 
 	agentIssues := filterByLane(issues, baseName)
 	if len(agentIssues) > 0 {
@@ -297,6 +315,9 @@ func (s *Scheduler) buildGenericMessage(agentName string, issues []github.Issue,
 			b.WriteString(issuePriorityNote)
 			for _, issue := range agentIssues {
 				b.WriteString(fmt.Sprintf("  %s %s %s\n", issueDisplayRef(issue), issuePriorityMarker(issue), issue.Title))
+				if decisionLine, _ := s.unparkDecisionKickLine(issue); decisionLine != "" {
+					b.WriteString(decisionLine)
+				}
 			}
 		}
 	}
@@ -344,6 +365,9 @@ func (s *Scheduler) buildQualityMessage(issues []github.Issue, actionable *githu
 					issueDisplayRef(issue), issuePriorityMarker(issue),
 					strings.Join(issue.Labels, ","),
 					title))
+				if decisionLine, _ := s.unparkDecisionKickLine(issue); decisionLine != "" {
+					b.WriteString(decisionLine)
+				}
 				shown++
 			}
 		}
@@ -411,6 +435,9 @@ func (s *Scheduler) buildArchitectMessage(issues []github.Issue, actionable *git
 					issueDisplayRef(issue), issuePriorityMarker(issue),
 					strings.Join(issue.Labels, ","),
 					title))
+				if decisionLine, _ := s.unparkDecisionKickLine(issue); decisionLine != "" {
+					b.WriteString(decisionLine)
+				}
 				shown++
 			}
 		}
@@ -679,6 +706,7 @@ func (s *Scheduler) buildCIFailingListForAgent(agent string, keep func(repo stri
 	for _, pr := range payload.Items {
 		if pr.Held {
 			held++
+			s.logHeldFixSkip("ci-repair", pr.Repo, pr.Number, pr.HeadSHA)
 			continue
 		}
 		if pr.DeferredIncident > 0 {
@@ -713,7 +741,7 @@ func (s *Scheduler) buildCIFailingListForAgent(agent string, keep func(repo stri
 	// GitHub's default "allow edits by maintainers" never becomes a push
 	// instruction, and the CI-Repair step 4 "push a fixup commit to the PR
 	// branch" is never aimed at a branch that only exists in someone's fork.
-	var pushable, forks []ciFailingRow
+	var pushable, forks, depBots []ciFailingRow
 	var busy []busyRedPR
 	busyCheck := s.busyBranchChecker(agent)
 	for _, pr := range payload.Items {
@@ -721,6 +749,10 @@ func (s *Scheduler) buildCIFailingListForAgent(agent string, keep func(repo stri
 			forks = append(forks, pr)
 		} else if pr.ReachableAction == "comment-only" {
 			forks = append(forks, pr)
+		} else if dependencyBotBranchRow(pr.HeadRef, pr.Author, pr.AppAuthored, pr.Adopted) {
+			// Pushable, but the branch is a dependency bot's: it rebases
+			// the branch itself (dependency_bot_branch.go).
+			depBots = append(depBots, pr)
 		} else if why := busyCheck(busyBranchRow{Repo: pr.Repo, Number: pr.Number, Issues: pr.Issues, AppAuthored: pr.AppAuthored, Adopted: pr.Adopted, HeadPushedAt: pr.HeadPushedAt, Own: ownRepairRow(pr.Agent, agent, pr.TrustedAuthor, pr.ReroutedFrom)}); why != "" {
 			// hivecommons/hive#18488: pushable, but someone else is on
 			// the branch right now.
@@ -752,6 +784,11 @@ func (s *Scheduler) buildCIFailingListForAgent(agent string, keep func(repo stri
 				head += ":" + pr.HeadRef
 			}
 			origin = fmt.Sprintf(" [adopted fork: %s — push to the contributor's branch, never to a same-named base branch]", head)
+		} else if pr.Adopted && github.DependencyBotBranch(pr.HeadRef, pr.Author) {
+			// The policy's one exception to leaving a dependency bot's
+			// branch alone: an adoption or an operator's rebase-then-merge
+			// made this rebase the hive's (dependency_bot_branch.go).
+			origin = " [ADOPTED dependency-bot branch: the hive owns this repair, push as listed]"
 		}
 		b.WriteString(fmt.Sprintf("  #%d %s by @%s (sha:%s)%s%s — %s\n", pr.Number, pr.Repo, pr.Author, pr.HeadSHA, origin, heldMarker(pr.Held), pr.Title))
 		if pr.FromFork {
@@ -774,6 +811,21 @@ func (s *Scheduler) buildCIFailingListForAgent(agent string, keep func(repo stri
 				checks = " — failing: " + strings.Join(pr.FailingChecks, ", ")
 			}
 			b.WriteString(fmt.Sprintf("  #%d %s [busy: %s — suggest, do not push] — %s%s\n", pr.Number, pr.Repo, pr.Why, pr.Title, checks))
+		}
+	}
+	if len(depBots) > 0 {
+		b.WriteString(fmt.Sprintf("DEPENDENCY-BOT BRANCHES (%d - a dependency bot owns these branches; comment only, do not push or merge the base in):\n", len(depBots)))
+		b.WriteString("  " + dependencyBotBranchInstruction + "\n")
+		for i, pr := range depBots {
+			if i >= limit {
+				b.WriteString(prListOverflowLine(len(depBots)-i, limit))
+				break
+			}
+			checks := ""
+			if len(pr.FailingChecks) > 0 {
+				checks = " - failing: " + strings.Join(pr.FailingChecks, ", ")
+			}
+			b.WriteString(fmt.Sprintf("  #%d %s (sha:%s) [dependency bot: %s - comment only, do not push] - %s%s\n", pr.Number, pr.Repo, pr.HeadSHA, dependencyBotOwner(pr.HeadRef, pr.Author), pr.Title, checks))
 		}
 	}
 	if len(deferred) > 0 {

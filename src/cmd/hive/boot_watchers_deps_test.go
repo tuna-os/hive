@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/crux/cruxtest"
+	"github.com/hivecommons/crux/cruxtest"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/governor"
@@ -70,6 +70,12 @@ func newBootWatchersBoot(t *testing.T, f *bootWatchersFake, cfg *config.Config) 
 	logger := slog.New(slog.NewTextHandler(&f.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	// bootWatchersWith registers process-wide save observers bound to this
+	// boot; later tests' saves must not reach it.
+	t.Cleanup(func() {
+		config.SetSaveObserver(nil)
+		config.SetAfterSaveObserver(nil)
+	})
 	refreshes := 0
 	b := &boot{
 		ctx:              ctx,
@@ -239,6 +245,36 @@ func TestBootWatchersWith_ReloadWithChangedIdentityRebuildsAuth(t *testing.T) {
 	f.onReload(&same)
 	if f.tokenRefreshes != 1 {
 		t.Fatal("unchanged identity triggered another rebuild")
+	}
+}
+
+func TestBootWatchersWith_ReloadWithRotatedTokenRebuildsPATClient(t *testing.T) {
+	f := newBootWatchersFake()
+	cfg := bootWatchersConfig()
+	cfg.GitHub.Token = "old-token"
+	b, _ := newBootWatchersBoot(t, f, cfg)
+	b.bootWatchersWith(f.deps)
+
+	newCfg := *cfg
+	newCfg.Agents = map[string]config.AgentConfig{}
+	newCfg.GitHub.Token = "new-token"
+	f.onReload(&newCfg)
+
+	if b.ghClient == nil {
+		t.Fatalf("PAT client not rebuilt after github.token changed:\n%s", f.log.String())
+	}
+	if f.tokenRefreshes != 1 {
+		t.Fatalf("token refreshes = %d after rotation, want 1", f.tokenRefreshes)
+	}
+	if strings.Contains(f.log.String(), "new-token") {
+		t.Fatal("token value leaked into the log")
+	}
+
+	// The same token on the next reload must not rebuild again.
+	same := newCfg
+	f.onReload(&same)
+	if f.tokenRefreshes != 1 {
+		t.Fatal("unchanged token triggered another rebuild")
 	}
 }
 

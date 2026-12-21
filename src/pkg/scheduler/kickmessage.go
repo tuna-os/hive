@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -53,31 +54,6 @@ func (s *Scheduler) upstreamPortDiffURL(issue github.Issue) string {
 		return ""
 	}
 	return upstreamwatch.MarkerDiffURL(ref)
-}
-
-// isUpstreamPortIssue reports whether issue carries a configured
-// upstream-port label.
-func (s *Scheduler) isUpstreamPortIssue(issue github.Issue) bool {
-	if s == nil || s.cfg == nil || len(s.cfg.UpstreamWatch.Repos) == 0 {
-		return false
-	}
-	return hasAnyIssueLabel(issue.Labels, s.upstreamPortLabels())
-}
-
-// upstreamPortLabels is the set of labels the upstream watch files issues
-// with across the configured repos (per-repo `label`, defaulting to
-// upstream/port). A label is matched against this whole set rather than the
-// issue's own repo entry because a kick list can span repos.
-func (s *Scheduler) upstreamPortLabels() []string {
-	labels := make([]string, 0, len(s.cfg.UpstreamWatch.Repos))
-	for _, rc := range s.cfg.UpstreamWatch.Repos {
-		label := strings.TrimSpace(rc.Label)
-		if label == "" {
-			label = config.DefaultUpstreamWatchLabel
-		}
-		labels = append(labels, label)
-	}
-	return labels
 }
 
 // spekPublishedContext is the Spek hand-off block for an issue carrying the
@@ -140,39 +116,159 @@ func (s *Scheduler) issueFilterNotice() string {
 	return b.String()
 }
 
-func (s *Scheduler) formatIssueListWithPolicy(issues []github.Issue) (string, bool) {
-	return s.formatIssueListWithPolicyForAgent(issues, false)
+// breakdownContext marks a parent whose earlier breakdown still has open
+// children (hivecommons/hive#21062), so an agent works those children
+// instead of splitting the parent a second time. The issue relay refuses a
+// repeat breakdown either way; this line saves the session the attempt.
+func breakdownContext(issue github.Issue) string {
+	c := issue.Children
+	if c == nil || c.Open() == 0 {
+		return ""
+	}
+	return fmt.Sprintf("    ↳ already broken down: %d of %d sub-issues still open; work those sub-issues, do not split this issue again\n", c.Open(), c.Total)
 }
 
-func (s *Scheduler) formatIssueListWithPolicyForAgent(issues []github.Issue, refsOnly bool) (string, bool) {
-	notice := s.issueFilterNotice()
+// unparkDecisionKickLine renders a standing accepted un-park decision under an
+// issue row in a kick (hivecommons/hive#23238). The decision text passes the
+// same ioscan gate as the issue title because an option summary can originate
+// from the issue body.
+func (s *Scheduler) unparkDecisionKickLine(issue github.Issue) (string, bool) {
+	if strings.TrimSpace(issue.UnparkDecision) == "" {
+		return "", false
+	}
+	decisionText, verdict := s.enforceTextFrom(issue.UnparkDecision, issueSource(issue))
+	failClosed := s.ioscanFailClosed() && verdict.HasCriticalInjection()
+	line := github.UnparkDecisionInstruction(decisionText)
+	if line == "" {
+		return "", failClosed
+	}
+	return fmt.Sprintf("    ↳ %s\n", line), failClosed
+}
+
+func (s *Scheduler) formatIssueListWithPolicy(issues []github.Issue) (string, bool) {
+	return s.formatIssueListForAgent("", issues, false)
+}
+
+// formatIssueListForAgent renders a lane's offered issues. agentName scopes
+// the dispatch-time work bundling (#22364): a filing/decomposition kick to
+// the scanner lane keeps every issue as its own row, while every implementing
+// kick, the scanner lane included (#22685), groups same-file children of one
+// root into a single work package. An empty agentName (the legacy wrapper and
+// direct tests) bundles.
+func (s *Scheduler) formatIssueListForAgent(agentName string, issues []github.Issue, refsOnly bool) (string, bool) {
+	return s.formatIssueListLeased(agentName, issues, refsOnly, nil)
+}
+
+// scannerFilingKick reports whether this kick to the scanner lane is a
+// filing/decomposition dispatch rather than an implementation one
+// (hivecommons/hive#22685). The scanner lane's exemption from dispatch-time
+// bundling (#22364) is scoped to exactly these kicks: a scanner whose kick
+// mode cannot open PRs (kickWriteMode, the same mode the relays check) only
+// files and decomposes work, so it keeps every child as its own row. A
+// scanner whose mode can open PRs is dispatched to implement, so it is
+// handed the same work packages every implementing lane gets. A nil config
+// is the legacy stateless path and bundles, as it always has.
+func (s *Scheduler) scannerFilingKick(agentName string) bool {
+	if s == nil || s.cfg == nil {
+		return false
+	}
+	return s.cfg.BaseAgentName(agentName) == "scanner" && !s.kickWriteMode(agentName).CanCreatePRs()
+}
+
+// formatIssueListLeased is formatIssueListForAgent for a kick that renews
+// its lane's held work bundles (#22411): lease names the holder and the PR
+// view, and a nil lease is the stateless dispatch-time bundling.
+func (s *Scheduler) formatIssueListLeased(agentName string, issues []github.Issue, refsOnly bool, lease *bundleLease) (string, bool) {
+	notice := s.issueFilterNotice() + s.ciPressureClaimNotice(agentName)
 	if len(issues) == 0 {
 		return notice + "(none)", false
 	}
 	var b strings.Builder
 	b.WriteString(notice)
 	failClosed := false
+	// Dispatch-time consolidation (#22364): group same-file children of one
+	// root into ONE work package before anything else partitions the list, so
+	// a child blocked only by a bundle sibling is sequenced inside the
+	// package instead of being deferred behind it.
+	offered := issues
+	var bundles []WorkBundle
+	if !s.scannerFilingKick(agentName) {
+		offered, bundles = s.bundleWorkPackagesLeased(issues, lease)
+	}
 	// #9839: an issue with an open GitHub "blocked by" dependency is not
 	// ready work. It is kept out of the list an agent picks from, and named
 	// once at the end with its blockers so the deferral is visible and a
 	// reader can check it; when the blocker closes it is simply back.
-	ready, blocked := partitionBlockedIssues(issues)
-	if len(ready) == 0 && len(blocked) > 0 {
+	ready, blocked := partitionBlockedIssues(offered)
+	// Active stacking (#22846): under governor.stacked_prs.mode dependent or
+	// family, a blocked issue whose blocker is in an open hive PR is offered
+	// now, as the next layer of that PR's native stack.
+	var stackPlans map[string]stackLayerPlan
+	// Family mode (#22848): the ungrouped siblings of one root are offered
+	// one at a time as consecutive layers of one native stack; the others
+	// wait for the layer below them.
+	var familyWaiting []familyWait
+	if lease != nil {
+		var familyPlans map[string]stackLayerPlan
+		ready, blocked, familyPlans, familyWaiting = s.planFamilyStacks(ready, blocked, lease.prs, lease.holder, lease.now)
+		ready, blocked, stackPlans = s.promoteStackableBlocked(ready, blocked, lease.prs)
+		// A family plan comes first: the sibling's place in its family's
+		// stack decides its base.
+		for k, plan := range familyPlans {
+			if stackPlans == nil {
+				stackPlans = map[string]stackLayerPlan{}
+			}
+			stackPlans[k] = plan
+		}
+		// While main is red, a family's bottom layer opens on the fix-main
+		// PR (#22889); its upper layers stack on the family as before.
+		s.baseFamilyBottomsOnFixMain(ready, stackPlans, lease)
+		// While main is red (#22889), new work in that repository stacks on
+		// the open hive fix-main PR instead of the red default branch.
+		stackPlans = s.planRedMainStacks(ready, stackPlans, lease)
+	}
+	if len(ready) == 0 && (len(blocked) > 0 || len(familyWaiting) > 0) && len(bundles) == 0 {
 		b.WriteString("(none ready)\n")
 	}
-	shown := fairShareByRepo(ready, s.issueCap(), func(issue github.Issue) string { return issue.Repo })
+	// A bundle is one offer anchored on its root, so it takes one cap slot
+	// and sits at the root's position in the priority order.
+	// Correlated work goes first (#22416): a work package outranks the
+	// unrelated singles, so the cap keeps it and the agent takes it first.
+	entries := bundlesFirst(bundleEntries(ready, bundles))
+	shown := fairShareByRepo(entries, s.issueCap(), func(e workEntry) string { return e.entryIssue().Repo })
+	s.recordFamilyLayers(shown, stackPlans, lease)
 	if refsOnly {
-		for _, issue := range shown {
+		for _, e := range shown {
+			issue := e.entryIssue()
 			_, verdict := s.enforceIssueTextVerdict(issue.Title)
 			failClosed = failClosed || (s.ioscanFailClosed() && verdict.HasCriticalInjection())
 			_, labelsFailClosed := s.enforceLabelsWithPolicy(issue.Labels, issueSource(issue))
 			failClosed = failClosed || labelsFailClosed
+			if e.bundle != nil {
+				b.WriteString(fmt.Sprintf("  %s (+bundle %s)\n", issueDisplayRef(issue), bundleChildRefs(*e.bundle)))
+				b.WriteString(bundleDeltaLines(*e.bundle))
+				continue
+			}
+			if plan, ok := stackPlans[issueKey(issue)]; ok {
+				b.WriteString(plan.refsLine(issueDisplayRef(issue)))
+				continue
+			}
 			b.WriteString(fmt.Sprintf("  %s\n", issueDisplayRef(issue)))
 		}
 		return b.String(), failClosed
 	}
 	b.WriteString(issuePriorityNote)
-	for _, issue := range shown {
+	if hasBundleEntry(shown) {
+		b.WriteString(bundlePriorityNote)
+	}
+	for _, e := range shown {
+		if e.bundle != nil {
+			rendered, bundleFailClosed := s.renderWorkBundle(*e.bundle)
+			failClosed = failClosed || bundleFailClosed
+			b.WriteString(rendered)
+			continue
+		}
+		issue := e.issue
 		// The issue title AND labels are untrusted external text about to be
 		// injected into an agent kick, and labels additionally drive classification
 		// routing (pkg/classify). Gate both through ioscan (F11): a blocked
@@ -191,13 +287,22 @@ func (s *Scheduler) formatIssueListWithPolicyForAgent(issues []github.Issue, ref
 		b.WriteString(fmt.Sprintf("  %dm %s %s [%s] %s\n",
 			issue.AgeMinutes, issueDisplayRef(issue), issuePriorityMarker(issue),
 			strings.Join(labels, ","), title))
+		if decisionLine, decisionFailClosed := s.unparkDecisionKickLine(issue); decisionLine != "" || decisionFailClosed {
+			failClosed = failClosed || decisionFailClosed
+			b.WriteString(decisionLine)
+		}
+		if plan, ok := stackPlans[issueKey(issue)]; ok {
+			b.WriteString(plan.kickLine())
+		}
 		if diff := s.upstreamPortDiffURL(issue); diff != "" {
 			b.WriteString(fmt.Sprintf("    ↳ upstream patch: %s — read it first, then port the change to this fork by hand; do not cherry-pick across repos\n", diff))
 		}
+		b.WriteString(s.upstreamPresenceContext(issue))
 		if s.isUpstreamPortIssue(issue) {
 			b.WriteString(fmt.Sprintf("    ↳ if you merge the upstream branch into this fork instead, title the PR `chore: sync upstream <range>` and label it `%s` so hive lands it as a merge commit, not a squash\n", github.UpstreamSyncLabel))
 		}
 		b.WriteString(spekPublishedContext(issue))
+		b.WriteString(breakdownContext(issue))
 		if hasIssueLabel(issue.Labels, stagelabels.LabelReauthored) {
 			// The hive closed its own earlier PR for this issue after its
 			// fixer gave up; the fresh PR is this kick's to open.
@@ -224,14 +329,16 @@ func (s *Scheduler) formatIssueListWithPolicyForAgent(issues []github.Issue, ref
 				b.WriteString(fmt.Sprintf(" (%s)", issue.ClaimContext.PRURL))
 			}
 			if hasIssueLabel(issue.Labels, github.VerifiedOpenLabel) {
-				b.WriteString(fmt.Sprintf("; already verified (%s): remaining work is confirmed — do NOT re-verify, implement the rest", github.VerifiedOpenLabel))
+				b.WriteString(fmt.Sprintf("; already verified (%s): remaining work is confirmed — do NOT re-verify, implement the rest (no repeat of the initial verification); when nothing remains, end your note with `%s` (hive closes it, or parks it for a person to close); if the issue is filed in another repository, close it yourself with `hive-open-issue close --repo <owner/repo> <n>` once the verifying PR is merged and the change is on that repository's default branch (for a synced copy, its `.hive-sync` names the source and sha), and post one summary — never repeat \"closing left to a maintainer\"", github.VerifiedOpenLabel, github.VerificationMarker(github.VerificationVerdictComplete, issue.ClaimContext.PRNumber)))
 			} else {
-				b.WriteString(fmt.Sprintf("; verify once: close the issue if resolved, otherwise add only the label `%s` (hive removes %s itself; do not remove any `hive/` label), report the verification only after the label request's result says ok, and implement the remainder (hive then stops asking); context: %s", github.VerifiedOpenLabel, github.LikelyDoneLabel, reason))
+				b.WriteString(fmt.Sprintf("; verify once: close the issue if resolved, otherwise add only the label `%s` (hive removes %s itself; do not remove any `hive/` label), report the verification only after the label request's result says ok, and implement the remainder (hive then stops asking); end the verification note with `%s` when nothing is left (hive closes it, or parks it for a person to close) or `%s` when work remains; for an issue filed in another repository, close it yourself with `hive-open-issue close --repo <owner/repo> <n>` once the PR is merged and the change is on that repo's default branch (a synced copy names its source and sha in `.hive-sync`) and post one summary instead of leaving it to a maintainer; context: %s",
+					github.VerifiedOpenLabel, github.LikelyDoneLabel, github.VerificationMarker(github.VerificationVerdictComplete, issue.ClaimContext.PRNumber), github.VerificationMarker(github.VerificationVerdictPartial, issue.ClaimContext.PRNumber), reason))
 			}
 			b.WriteString("\n")
 		}
 	}
 	b.WriteString(formatBlockedIssuesNote(blocked))
+	b.WriteString(formatFamilyWaitNote(familyWaiting))
 	b.WriteString(s.formatFoldedTrackersNote(issues))
 	return b.String(), failClosed
 }
@@ -311,22 +418,31 @@ func (s *Scheduler) buildAgentListAndRoles() (list, roles string) {
 type KickMessage struct {
 	Agent string
 	Repo  string
-	// Forge is the forge kind ("github", "gitlab", "gitea") the kick's repo
+	// Forge is the forge kind ("github", "gitlab", "gitea", "forgejo") the kick's repo
 	// lives on: Repo's repo_policies[].forge override, else project.forge
 	// (hivecommons/hive#14112). A kick with no Repo carries project.forge.
 	Forge     string
 	Message   string
 	IssueRefs []string
+	// HeadSHA is the pull-request head the kick is about, when the plan knew
+	// one (review and fix kicks). Empty for issue-scoped and housekeeping
+	// kicks. The governor's no-progress ledger keys on it so a new head is
+	// never mistaken for the same stuck input (hivecommons/hive#22337).
+	HeadSHA string
+
+	supervisorFaults map[string]struct{}
 }
 
 func (s *Scheduler) BuildKickMessages(actionable *github.ActionableResult, agentsDue []string) []KickMessage {
-	messages, _ := s.BuildKickMessagesWithSkips(actionable, agentsDue)
+	messages, _ := s.BuildKickMessagesWithSkips(actionable, agentsDue, nil)
 	return messages
 }
 
 // BuildKickMessagesWithSkips also explains due targets that produced no kick,
 // so the governor does not log an intentionally idle lane as a delivery attempt.
-func (s *Scheduler) BuildKickMessagesWithSkips(actionable *github.ActionableResult, agentsDue []string) ([]KickMessage, []string) {
+// loadSupervisorFaults is called at most once, and only for due supervisors.
+// It returns a fresh set of fault identities (nil if the snapshot is unavailable).
+func (s *Scheduler) BuildKickMessagesWithSkips(actionable *github.ActionableResult, agentsDue []string, loadSupervisorFaults func() map[string]struct{}) ([]KickMessage, []string) {
 	s.resetClassifierBudget()
 	sweepCtx, cancelSweep := classify.SweepContext(context.Background())
 	classifiedIssues := classify.ClassifyAll(sweepCtx, actionable.Issues.Items)
@@ -338,13 +454,27 @@ func (s *Scheduler) BuildKickMessagesWithSkips(actionable *github.ActionableResu
 
 	var messages []KickMessage
 	var skipped []string
+	var supervisorFaults map[string]struct{}
 	for _, targetKey := range agentsDue {
 		agentName, repo := config.SplitCadenceTargetKey(targetKey)
+		var faults map[string]struct{}
+		if (loadSupervisorFaults != nil || supervisorFaults != nil) && s.agentRole(agentName) == "supervisor" {
+			if loadSupervisorFaults != nil {
+				supervisorFaults = loadSupervisorFaults()
+				loadSupervisorFaults = nil
+			}
+			faults = supervisorFaults
+			if faults != nil && s.supervisorLaneIdle(targetKey, faults) {
+				skipped = append(skipped, targetKey+" (supervisor fault set unchanged)")
+				continue
+			}
+		}
 		targetActionable := actionableForRepo(actionable, repo)
 		targetIssues := classifiedIssues
 		if repo != "" {
 			targetIssues = filterIssuesByRepo(classifiedIssues, repo)
 		}
+		targetIssues = s.deferIssuesForCIPressure(agentName, targetKey, targetIssues)
 		elideStuffed := s.dropStuffedContext(agentName)
 		msg, idleReason := s.buildAgentMessageFor(agentName, repo, s.kickIncludesRepos(agentName), targetIssues, targetActionable, elideStuffed)
 		if idleReason != "" {
@@ -378,7 +508,9 @@ func (s *Scheduler) BuildKickMessagesWithSkips(actionable *github.ActionableResu
 				Repo:      repo,
 				Forge:     s.cfg.ForgeKindForRepo(repo),
 				Message:   msg,
-				IssueRefs: issueRefsForAgent(agentName, s.kickIssueRefs(targetIssues), s.issueCap()),
+				IssueRefs: issueRefsForAgent(agentName, s.kickIssueRefsFor(agentName, s.withoutBundleHeld(agentName, targetIssues, targetActionable), kickPRView(targetActionable)), s.issueCap()),
+
+				supervisorFaults: faults,
 			})
 		}
 	}
@@ -391,7 +523,7 @@ func (s *Scheduler) BuildKickMessagesWithSkips(actionable *github.ActionableResu
 // thing however the review is dispatched. The third result is true when the
 // configured fallback was used; a "skip" fallback returns an empty model.
 func (s *Scheduler) selectReviewModel(agentCfg config.AgentConfig, pr github.PullRequest) (string, string, bool) {
-	sel := config.SelectReviewModel(agentCfg.ReviewModels, pr.HiveModel, agentCfg.Backend, agentCfg.Model)
+	sel := config.SelectReviewModelForRun(agentCfg.ReviewModels, pr.HiveModel, pr.HiveOrchestratorPlanner, pr.HiveOrchestratorExecutor, agentCfg.Backend, agentCfg.Model)
 	if sel.Skip {
 		return "", "", true
 	}
@@ -567,8 +699,14 @@ func (s *Scheduler) buildAgentMessageFor(agentName, repo string, includeRepos bo
 	// L5/L6 packs ship the lane as a separate template-less "adjudicator"
 	// agent (hivecommons/hive#9477). A kick_template on a reviewer-role
 	// agent shadows the lane.
-	if s.agentRole(agentName) == RoleReviewer {
+	if strings.EqualFold(strings.TrimSpace(s.agentRole(agentName)), RoleReviewer) {
 		return s.buildReviewerLaneMessage(agentName, actionable)
+	}
+	// The hive-doctor role is routed the same way (hivecommons/hive#24939): a
+	// contributor-run doctor, or an operator-added agent carrying the role,
+	// reaches the doctor contract regardless of its name.
+	if s.routesToHiveDoctor(agentName) {
+		return s.buildHiveDoctorMessage(agentName), ""
 	}
 	switch baseName {
 	case "scanner":
@@ -601,6 +739,20 @@ func (s *Scheduler) buildAgentMessageFor(agentName, repo string, includeRepos bo
 // work lists substituted in) and a contributor's role guidance
 // (BuildAgentGuidance), so both read the same templates in the same order.
 func (s *Scheduler) resolveTemplatedKick(agentName string, render func(template string) (string, bool)) (message string, ok bool) {
+	return s.resolveTemplatedKickWalk(agentName, render, false)
+}
+
+// resolveTemplatedKickWalk is resolveTemplatedKick, or with probe set the
+// same chain walked only to ask which template an agent resolves to
+// (IssueWritingAgents): nothing is logged, a prompt_source is read from the
+// resolver's cache only and never fetched (with no cached body it counts as
+// a miss, as an unreachable source does at kick time), and the dangling
+// kick_template fallback is not described.
+func (s *Scheduler) resolveTemplatedKickWalk(agentName string, render func(template string) (string, bool), probe bool) (message string, ok bool) {
+	logger := s.logger
+	if probe {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	baseName := s.cfg.BaseAgentName(agentName)
 	// 0. GitHub-sourced prompt: if the agent declares a prompt_source, resolve it
 	//    live at kick time (with allowlist gating + graceful fallback). A miss
@@ -614,8 +766,14 @@ func (s *Scheduler) resolveTemplatedKick(agentName string, render func(template 
 				Path:  agentCfg.PromptSource.Path,
 				Ref:   agentCfg.PromptSource.Ref,
 			}
-			if res := resolver.Resolve(context.Background(), src); res.Ok && res.Body != "" {
-				s.logger.Info("using GitHub-sourced kick prompt", "agent", agentName, "source", res.Source)
+			var res promptsrc.Result
+			if probe {
+				res = resolver.ResolveCached(src)
+			} else {
+				res = resolver.Resolve(context.Background(), src)
+			}
+			if res.Ok && res.Body != "" {
+				logger.Info("using GitHub-sourced kick prompt", "agent", agentName, "source", res.Source)
 				return renderTemplatedKick(agentName, res.Body, render), true
 			}
 		}
@@ -625,17 +783,19 @@ func (s *Scheduler) resolveTemplatedKick(agentName string, render func(template 
 	if agentCfg, ok := s.cfg.Agents[baseName]; ok && agentCfg.KickTemplate != "" {
 		template, source, tried := s.resolveNamedTemplate(agentCfg.KickTemplate)
 		if template != "" {
-			s.logger.Info("using config kick_template", "agent", agentName, "template", agentCfg.KickTemplate, "source", source)
+			logger.Info("using config kick_template", "agent", agentName, "template", agentCfg.KickTemplate, "source", source)
 			return renderTemplatedKick(agentName, template, render), true
 		}
 		// The configured template does not exist anywhere. Say so — with the
 		// same weight the success path gets — naming what the kick falls back
 		// to. Silence here is what let a dangling kick_template look like a
 		// working one for the life of a spoke (hivecommons/hive#7390).
-		s.logger.Warn("config kick_template not found; falling back",
-			"agent", agentName, "template", agentCfg.KickTemplate,
-			"fallback", s.describeTemplateFallback(baseName),
-			"paths_tried", strings.Join(tried, ", "))
+		if !probe {
+			logger.Warn("config kick_template not found; falling back",
+				"agent", agentName, "template", agentCfg.KickTemplate,
+				"fallback", s.describeTemplateFallback(baseName),
+				"paths_tried", strings.Join(tried, ", "))
+		}
 	}
 
 	// 2. ACMM pack default: if acmm_level is set, use the pack's template for this agent
@@ -644,7 +804,7 @@ func (s *Scheduler) resolveTemplatedKick(agentName string, render func(template 
 			for _, pa := range pack.Agents {
 				if pa.Name == baseName && pa.KickTemplate != "" {
 					if template := s.loadNamedTemplate(pa.KickTemplate); template != "" {
-						s.logger.Info("using ACMM pack template", "agent", agentName, "level", *s.cfg.ACMMLevel, "template", pa.KickTemplate)
+						logger.Info("using ACMM pack template", "agent", agentName, "level", *s.cfg.ACMMLevel, "template", pa.KickTemplate)
 						return renderTemplatedKick(agentName, template, render), true
 					}
 				}
@@ -654,7 +814,7 @@ func (s *Scheduler) resolveTemplatedKick(agentName string, render func(template 
 
 	// 3. Convention: look for <agent>.md template file
 	if template := s.loadPromptTemplate(baseName); template != "" {
-		s.logger.Info("using prompt template for kick", "agent", agentName)
+		logger.Info("using prompt template for kick", "agent", agentName)
 		return renderTemplatedKick(agentName, template, render), true
 	}
 	return "", false
@@ -672,11 +832,34 @@ func renderTemplatedKick(agentName, template string, render func(string) (string
 
 const governorWorkSourceRule = "The PRs/issues for this kick are listed in this prompt by the governor. Do not run `gh pr list`, `gh issue list`, or `gh search` to discover work. Use `gh pr view <n>` on supplied PR numbers and `gh issue view <n> --comments` only on supplied GitHub issue numbers, so you read each issue with its comments. For merged PR history only, `gh pr list --state merged` (no `--search` or `-S`) may be used only when the wrapper permits it for your tier; this does not authorize open-work discovery. If refused, do not retry or bypass the restriction. Prefer the compact form `hive-gh pr view <n>` / `hive-gh pr checks <n>` / `hive-gh issue view <n>` (fixed --json projection that keeps labels, author, head SHA, merge state, review decision and check conclusions; issue comments still come from `gh issue view <n> --comments`); add `--full` only when you need the complete record."
 
-func addGovernorWorkSourceRule(message string) string {
-	if message == "" || strings.Contains(message, governorWorkSourceRule) {
+// plainDashRule is the house writing rule every agent kick carries: the
+// owner does not accept em-dashes in anything hive or its agents write, nor
+// AI tool attribution on commits and PRs (hivecommons/hive#20620). The
+// outbound relays also rewrite both (pkg/prosefilter), but telling the agent
+// keeps them out of files, commits and local notes the relays never see, and
+// covers backends (Copilot, Codex) whose CLI settings hive does not seed.
+const plainDashRule = "Never use em-dashes (or en-dashes as dashes) in anything you write; use a hyphen or rewrite the sentence. Never credit an AI tool on a commit or PR: no Co-authored-by trailer naming Claude, Copilot, Codex or any other AI, and no \"Generated with\" line; keep your Signed-off-by."
+
+// addPlainDashRule splices plainDashRule in under the kick header once.
+func addPlainDashRule(message string) string {
+	if message == "" || strings.Contains(message, plainDashRule) {
 		return message
 	}
-	return insertAfterKickHeader(message, governorWorkSourceRule)
+	return insertAfterKickHeader(message, plainDashRule)
+}
+
+func addGovernorWorkSourceRule(message string) string {
+	return addGovernorWorkSourceRuleText(message, governorWorkSourceRule)
+}
+
+// addGovernorWorkSourceRuleText splices the given work-source rule variant in
+// under the kick header once. The seam is unconditional (#12134); only its
+// text depends on the agent (kick_mode_text.go).
+func addGovernorWorkSourceRuleText(message, rule string) string {
+	if message == "" || strings.Contains(message, rule) {
+		return message
+	}
+	return insertAfterKickHeader(message, rule)
 }
 
 // inProgressClaimRule tells the agent to mark the issue it is about to
@@ -690,15 +873,29 @@ const inProgressClaimRule = "Before you start implementing a fix for an issue fr
 // addInProgressClaimRule appends inProgressClaimRule to a kick that lists at
 // least one issue and does not already carry it.
 func addInProgressClaimRule(message string, issues []github.Issue) string {
-	if message == "" || len(issues) == 0 || strings.Contains(message, "hive-open-issue claim --repo") {
+	return addInProgressClaimRuleText(message, issues, inProgressClaimRule)
+}
+
+// addInProgressClaimRuleText appends the given claim-seam variant to a kick
+// that lists at least one issue. A template that already carries its own claim
+// instruction keeps it and gets no second one.
+func addInProgressClaimRuleText(message string, issues []github.Issue, rule string) string {
+	if message == "" || len(issues) == 0 || strings.Contains(message, rule) || strings.Contains(message, "hive-open-issue claim --repo") {
 		return message
 	}
-	return strings.TrimRight(message, "\n") + "\n\n" + inProgressClaimRule + "\n"
+	return strings.TrimRight(message, "\n") + "\n\n" + rule + "\n"
 }
 
 const concreteKickClosingInstruction = "Begin now: pick the authorized repo you covered least recently and do your role's work there this session, filing issues/PRs through the hive relays as documented above. Do not ask for clarification — no human is attached to this session; if something is ambiguous, make the conservative choice and note it in your output."
 
 func addConcreteKickClosingInstruction(message string) string {
+	return addConcreteKickClosingInstructionText(message, concreteKickClosingInstruction)
+}
+
+// addConcreteKickClosingInstructionText ends the kick with the given closing
+// variant. Every variant starts "Begin now:" and carries the no-human line, so
+// a template that already ends with its own closing keeps it.
+func addConcreteKickClosingInstructionText(message, closing string) string {
 	trimmed := strings.TrimSpace(message)
 	if trimmed == "" {
 		return message
@@ -707,14 +904,14 @@ func addConcreteKickClosingInstruction(message string) string {
 		strings.Contains(trimmed, "Begin now:") {
 		return message
 	}
-	return trimmed + "\n\n" + concreteKickClosingInstruction
+	return trimmed + "\n\n" + closing
 }
 
 func (s *Scheduler) reposSection() string {
 	var b strings.Builder
 	host := s.cfg.GitHub.ResolvedBaseURL()
 	b.WriteString(fmt.Sprintf("## Project Repositories\n\nYour role covers these repositories, all on **%s** (this hive is single-host):\n", host))
-	for _, repo := range s.cfg.Project.Repos {
+	for _, repo := range s.cfg.Project.ActiveRepos() {
 		full := repo
 		if s.cfg.Project.Org != "" && !strings.Contains(repo, "/") {
 			full = s.cfg.Project.Org + "/" + repo
@@ -792,10 +989,27 @@ func (s *Scheduler) addTaskMCPPointer(agentName, message string, elideStuffed bo
 	return section + message
 }
 
-const issuePriorityNote = "Issue priority: human-filed and priority-labelled issues are listed first; work them before hive-filed.\n"
+const issuePriorityNote = "Issue priority: end-user customer issues are listed first, then human-filed and priority-labelled issues; work them before hive-filed.\n"
 
 func issuePriorityMarker(issue github.Issue) string {
+	if issue.EndUser {
+		// "[end-user]": a person the hive classifies as an end user
+		// (customers `end-user` tag) filed it. It leads the list whatever
+		// its labels; a priority label it also carries still names its
+		// scale, so the order is auditable from the kick line alone.
+		if label := github.ActionableIssuePriorityLabel(issue); label != "" {
+			return "[end-user, " + label + ", " + github.ActionableIssuePriority(issue) + "]"
+		}
+		return "[end-user]"
+	}
 	if issue.AuthorIsHuman {
+		if label := github.ActionableIssuePriorityLabel(issue); label != "" {
+			// "[human, priority/critical-urgent, urgent]": the label that
+			// ranked it inside tier 0 (#21461) and the priority it resolves
+			// to via governor.labels.priority (#22215), so the order and the
+			// bead priority are auditable from the kick line alone.
+			return "[human, " + label + ", " + github.ActionableIssuePriority(issue) + "]"
+		}
 		return "[human]"
 	}
 	if issue.HumanAcknowledged {
@@ -848,7 +1062,7 @@ func (s *Scheduler) formatPRListWithPolicyForAgent(actionable *github.Actionable
 			if skip {
 				continue
 			}
-			annotationText = prKickAnnotation(pr, agentName) + reviewedAnnotation(verdicts, links, pr, s.cfg.Project.Org) + annotationText + busyBranchAnnotation(pr, s.cfg.BaseAgentName(agentName), busyCheck)
+			annotationText = prKickAnnotation(pr, agentName) + s.reviewMark(verdicts, links, pr) + annotationText + busyBranchAnnotation(pr, s.cfg.BaseAgentName(agentName), busyCheck) + dependencyBotAnnotation(pr, s.cfg.Project.Org)
 			annotation, annotationVerdict := s.enforceIssueTextVerdict(annotationText)
 			failClosed = failClosed || (s.ioscanFailClosed() && annotationVerdict.HasCriticalInjection())
 			b.WriteString(fmt.Sprintf("  %s#%d%s %s\n", pr.Repo, pr.Number, forkAnnotation(pr), annotation))
@@ -877,7 +1091,7 @@ func (s *Scheduler) formatPRListWithPolicyForAgent(actionable *github.Actionable
 		if skip {
 			continue
 		}
-		annotationText = prKickAnnotation(pr, agentName) + reviewedAnnotation(verdicts, links, pr, s.cfg.Project.Org) + annotationText + busyBranchAnnotation(pr, s.cfg.BaseAgentName(agentName), busyCheck)
+		annotationText = prKickAnnotation(pr, agentName) + s.reviewMark(verdicts, links, pr) + annotationText + busyBranchAnnotation(pr, s.cfg.BaseAgentName(agentName), busyCheck) + dependencyBotAnnotation(pr, s.cfg.Project.Org)
 		annotation, annotationVerdict := s.enforceTextFrom(annotationText, src)
 		failClosed = failClosed || (s.ioscanFailClosed() && annotationVerdict.HasCriticalInjection())
 		b.WriteString(fmt.Sprintf("  %s#%d by @%s%s %s %s\n", pr.Repo, pr.Number, author, forkAnnotation(pr), annotation, title))
@@ -1028,6 +1242,14 @@ func (s *Scheduler) buildReposSectionFor(agentName string) string {
 			b.WriteString("ℹ️ " + instr + " (clone the primary to $HOME/workspace/" + full + " so the registered paths resolve.)\n")
 		}
 	}
+	// Per-repo open-PRs mode (repo_policies[].open_prs). The relays refuse
+	// what the mode forbids; saying so here saves the agent the work of a
+	// branch that can never become a PR.
+	b.WriteString(repoOpenPRsKickNotes(s.cfg, org, active))
+	// Per-repo path ignore list (#21574): tell the agent which paths in the
+	// repos it serves are out of scope, so it neither spends tokens on them
+	// nor files findings or PRs about them.
+	b.WriteString(repoIgnorePathsKickNotes(s.cfg, org, active))
 	// Multi-repo projects: the agent workdir is never a checkout of anything
 	// but the PRIMARY repo, and the shipped templates' examples say --repo
 	// "$HIVE_REPO" (primary). Without an explicit rotation instruction agents lock onto

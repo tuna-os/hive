@@ -122,10 +122,10 @@ func TestAgentActivitySectionWiring(t *testing.T) {
 	for _, want := range []string{
 		`id="agent-activity-section" data-dashboard-section="agent-activity-section"`,
 		`data-action="toggleSection" data-arg0="agent-activity-section"`,
-		`aria-label="Move Agent activity section"`,
+		`aria-label="Move Activity section"`,
 		`data-section="agent-activity-section" data-action="ocNavigate"`,
-		`'agent-activity-section': { title: '📡 Agent activity', summary: '0 working / 0 total' },`,
-		`'agent-activity-section': { heading: 'Agent activity', help: `,
+		`'agent-activity-section': { title: '📡 Activity', summary: '0 working / 0 total' },`,
+		`'agent-activity-section': { heading: 'Activity', help: `,
 		`'agents-section', 'agent-activity-section', 'faq-section'`,
 		`'agents-section','agent-activity-section','faq-section'`,
 	} {
@@ -149,6 +149,35 @@ func TestAgentActivitySectionWiring(t *testing.T) {
 	} {
 		if !strings.Contains(render, want) {
 			t.Errorf("renderAgentActivity is missing %q", want)
+		}
+	}
+}
+
+// On a phone the Activity table must not squeeze the Now column: the table
+// grows wider than the screen (the scroll box scrolls sideways) and the Now
+// text wraps between words.
+func TestAgentActivityNowColumnReadableOnPhones(t *testing.T) {
+	html := indexHTML(t)
+	marker := ".agent-activity-table td.aa-now"
+	idx := strings.Index(html, marker)
+	if idx < 0 {
+		t.Fatalf("index.html has no %q rule", marker)
+	}
+	start := strings.LastIndex(html[:idx], "@media (max-width: 768px) {")
+	if start < 0 {
+		t.Fatal("the td.aa-now rule is not inside a (max-width: 768px) media block")
+	}
+	block := html[start:]
+	if end := strings.Index(block[1:], "@media"); end >= 0 {
+		block = block[:end+1]
+	}
+	for _, want := range []string{
+		".agent-activity-table { width: max-content; min-width: 100%; }",
+		".agent-activity-table td.aa-now { min-width: 16rem; }",
+		".agent-activity-table td.aa-now .agent-now { word-break: normal; overflow-wrap: anywhere; }",
+	} {
+		if !strings.Contains(block, want) {
+			t.Errorf("phone media block is missing %q", want)
 		}
 	}
 }

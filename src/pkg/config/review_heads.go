@@ -63,8 +63,9 @@ func reviewHeadAgentNames(baseAgents map[string]AgentConfig) (map[string]string,
 // base (so it shares the base's cadence, prompt and scope, and is stripped on
 // save) and ReviewHead with its head key. Settings that only make sense for
 // the base's own backend (launch command, reasoning effort) are dropped when
-// the head runs a different backend, and the head carries no review_models
-// pool or review_heads of its own: the head IS the model.
+// the head runs a different backend; model-specific window settings are dropped
+// when the head runs a different model. The head carries no review_models pool
+// or review_heads of its own: the head IS the model.
 func expandReviewHeads(base string, agent AgentConfig) []AgentConfig {
 	var out []AgentConfig
 	for _, h := range agent.ReviewHeads {
@@ -78,6 +79,10 @@ func expandReviewHeads(base string, agent AgentConfig) []AgentConfig {
 			if !strings.EqualFold(strings.TrimSpace(h.Backend), strings.TrimSpace(agent.Backend)) {
 				derived.LaunchCmd = ""
 				derived.ReasoningEffort = ""
+			}
+			if strings.TrimSpace(h.Model) != strings.TrimSpace(agent.Model) {
+				derived.MaxContextTokens = 0
+				derived.AutoCompactWindowTokens = 0
 			}
 			derived.Backend = strings.TrimSpace(h.Backend)
 			derived.Model = strings.TrimSpace(h.Model)
@@ -103,7 +108,8 @@ const reviewRoleToken = "review"
 // reviewerAdmitted reports whether the dispatcher would hand review kicks to
 // the enabled agent name under this config's review.reviewer_agents: a
 // listed name, a replica or review head of a listed base, or — with no list
-// — an agent whose name, role, aliases or keywords carry the review token.
+// — an agent whose role is reviewer, or (legacy) whose name, aliases or
+// keywords carry the review token.
 // It mirrors review.ReviewCapable so config-time checks on review_heads see
 // the same reviewer set the planner does.
 func (c *Config) reviewerAdmitted(name string, ac AgentConfig) bool {
@@ -115,6 +121,16 @@ func (c *Config) reviewerAdmitted(name string, ac AgentConfig) bool {
 			}
 		}
 		return listed[name] || (ac.ReplicaOf != "" && listed[ac.ReplicaOf])
+	}
+	// The role is decisive. A configured role that is not the agent's own
+	// name is the only thing consulted: a review role is a reviewer, any
+	// other role is not, and a name, alias or keyword cannot change that.
+	// The token scan below runs only for a pack agent whose role is unset or
+	// equals its own name (config defaults a role-less agent's role to its
+	// name), which is the legacy name convention.
+	role := NormalizeRole(ac.Role)
+	if role != "" && role != NormalizeRole(name) {
+		return strings.Contains(role, reviewRoleToken)
 	}
 	fields := append([]string{name, ac.Role}, ac.Aliases...)
 	fields = append(fields, ac.LaneKeywords...)
@@ -132,16 +148,37 @@ func (c *Config) reviewerAdmitted(name string, ac AgentConfig) bool {
 // and kick-driven (the same filter as review.reviewCapableAgents), sorted.
 func (c *Config) dispatchedReviewerBases() []string {
 	var bases []string
-	for name, ac := range c.EnabledAgents() {
-		if ac.ReplicaOf != "" || ac.Paused || ac.OnDemand || !ac.UsesGovernorKick() {
-			continue
-		}
+	for name, ac := range c.KickedBaseAgents() {
 		if c.reviewerAdmitted(name, ac) {
 			bases = append(bases, name)
 		}
 	}
 	sort.Strings(bases)
 	return bases
+}
+
+// KickedBaseAgents returns the enabled agents the hive drives on its own:
+// not a replica, not paused or on-demand, and kick-driven. Nil-safe.
+func (c *Config) KickedBaseAgents() map[string]AgentConfig {
+	out := map[string]AgentConfig{}
+	if c == nil {
+		return out
+	}
+	for name, ac := range c.EnabledAgents() {
+		if ac.ReplicaOf != "" || ac.Paused || ac.OnDemand || !ac.UsesGovernorKick() {
+			continue
+		}
+		out[name] = ac
+	}
+	return out
+}
+
+// HasDispatchedReviewer reports whether any enabled agent receives review
+// kicks, by the same filter as dispatchedReviewerBases. The ACMM "hive
+// recommends" check reads it to tell whether the hive's own review-fix loop
+// covers a repository (hivecommons/hive#21515). Nil-safe.
+func (c *Config) HasDispatchedReviewer() bool {
+	return c != nil && len(c.dispatchedReviewerBases()) > 0
 }
 
 // ExpectedReviewHeads lists every head key the swarm dispatches each

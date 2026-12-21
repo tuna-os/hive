@@ -22,10 +22,9 @@ package stagelabels
 //     and only trust/tier/role stops it. The maintainer's /lgtm /approve is
 //     the whole remaining job.
 //
-// A sentinel alert and a hold-class label are gates, not stages
-// (hivecommons/hive#17327): the stage stays the head's real progress and
-// the gate rides it as a pill (Route.Gates). The lanes refuse the merge on
-// the label itself, so a gated head at 090 is "held", never "queued".
+// Sentinel alerts and hold-class labels ride the progress stage as gates
+// (Route.Gates). A hold additionally prevents 090: once the head would be
+// ready, it parks at 085 until a maintainer removes the label.
 //
 // RouteHuman is a pure function of Evidence so every rule is testable.
 
@@ -57,6 +56,10 @@ const (
 	VerdictRequiresHuman
 )
 
+// ReviewersPausedReason does not infer a pause's cause from configuration:
+// only live login-detector provenance can establish an expired sign-in.
+const ReviewersPausedReason = "the reviewer agents are paused; review resumes after an operator resumes them or, if Claude sign-in expired, signs the hive back in"
+
 // DCOState is what the DCO context said about the head.
 type DCOState int
 
@@ -76,6 +79,9 @@ type CheckSummary struct {
 	Total, Green, Pending int
 	// Red names every failing gating check, in a stable order.
 	Red []string
+	// Failed names the check runs in Red that completed failure or
+	// timed_out (hgithub.CommitChecksSummary.Failed).
+	Failed []string
 	// Missing names the required checks with nothing reported on the head.
 	// They are not green: GitHub refuses the merge until they report, and a
 	// PR whose workflows never triggered waits on them for good
@@ -105,12 +111,30 @@ const (
 type Evidence struct {
 	// Head is the current head SHA (rendered short in comments).
 	Head string
+	// ApprovedAsIsBy is the trusted merger whose approval answered the
+	// review's changes request on Head after the author's written reply
+	// (an author-replied park): Verdict reads approved, and the summary
+	// says the review asked for changes and who approved it as is.
+	ApprovedAsIsBy string
 	// HeadFresh is true when nothing has reported on the head yet: it was
-	// just pushed, so the hive withholds an opinion.
+	// just pushed, or its runs wait for approval. Without a verdict for the
+	// head the hive withholds an opinion (050); with one it is the
+	// reviewer's answer, and an approved head waits at 060 for its checks.
 	HeadFresh bool
-	Verdict   VerdictState
-	Checks    CheckSummary
-	DCO       DCOState
+	// DecisionParked is true when the PR wears both `needs-human` and the
+	// 085 needs-decision stage label: an agent or a person parked it for a
+	// person's decision. The park stands until a person removes
+	// `needs-human` or answers; a pending reviewer verdict does not turn it
+	// back into 050 (hivecommons/hive#23096).
+	DecisionParked bool
+	// WorkflowRunsHeld means GitHub is waiting for a maintainer to approve
+	// workflow runs on this head. The missing CI or reviewer verdict cannot
+	// turn that decision into a review wait.
+	WorkflowRunsHeld bool
+	Verdict          VerdictState
+	ReviewPaused     bool
+	Checks           CheckSummary
+	DCO              DCOState
 	// Sentinel is true when the sentinel alert label is on the PR.
 	Sentinel bool
 	// Conflict is true when the head does not merge cleanly (lane reason,
@@ -137,6 +161,34 @@ type Evidence struct {
 	// CauseReason is the lane's reason string, rendered when Cause is a
 	// decision the comment has to name.
 	CauseReason string
+	// MergeRefused is true when Cause is a refused merge or enqueue of Head,
+	// at the lane's merge step, for something a person has to do: GitHub
+	// wants an approving review, does not allow the merge method, or wants
+	// the review conversations resolved, or the hive did not enqueue because
+	// the merge queue's method would squash a mixed-authorship PR's signed
+	// commits (CauseReason names the rule). A lane reaches its merge step
+	// only after its own CI gate passed on Head, in the pass that reports
+	// the refusal (a remembered refusal included), and that gate stops on
+	// every red check it holds a merge for (the required ones, once the
+	// base's required set is known). A check in Checks.Red is then one the
+	// lane does not gate on: it merges past it once the person's part is
+	// done. Such a check stays in Summary, so the person asked to act sees
+	// it, and is never the author's fixing reason. A fork guard among them
+	// keeps its own 085 ask (a maintainer must run it), which the person
+	// approving the merge can answer. A conflict, a missing DCO sign-off or
+	// a change request still sends the head to its author.
+	//
+	// The gate is only as exact as the required set it read. Where the hive
+	// could not read the base's required checks, or gated on the configured
+	// auto_merge.required_checks list in their place, a check GitHub
+	// requires may still be red past the gate, and GitHub's refusal may then
+	// be named review-required: on the merge-queue path any UNPROCESSABLE
+	// refusal while reviewDecision reads REVIEW_REQUIRED or
+	// CHANGES_REQUESTED is, and on the direct path the review wording can
+	// match a 405 that names a failing check too. The red check stays in
+	// Summary, and GitHub keeps refusing the merge for it after the
+	// person's step.
+	MergeRefused bool
 	// DecisionQuestion is the maintainer-facing question from the reviewer
 	// verdict/comment, when the swarm explicitly deferred a product call.
 	DecisionQuestion string
@@ -234,6 +286,16 @@ type Evidence struct {
 	// called ready (060 / 090) when nothing else sent it back. A decision
 	// still owed is asked first (hivecommons/hive#14607).
 	HeadDirty bool
+	// TrustedAuthorMerges is true when the trusted-author lane admitted
+	// this head's author and its review gate does not enforce
+	// (governor.review_gate.mode is shadow or off): a requires_human
+	// verdict does not stop that lane, so it merges the head once the
+	// checks are green. The 085 comment then says so, and names
+	// TrustedAuthorHoldLabel (the first auto_merge.trusted_authors
+	// exclude label; "hold" when empty) as what stops the merge, instead
+	// of saying the lane will not merge it (hivecommons/hive#19421).
+	TrustedAuthorMerges    bool
+	TrustedAuthorHoldLabel string
 }
 
 // Hard-stop tokens for a hive-authored superseding PR: the only reasons
@@ -300,16 +362,14 @@ func HumanApprovedReason(reason string) (base, approver string) {
 }
 
 // HoldLabels are the modifier labels that gate a human hand-off: the hive
-// never merges while one is set, and the route carries it as a pill on the
-// head's real stage (hivecommons/hive#17327). `do-not-merge/*` (prow's
-// family) matches by prefix.
+// never merges while one is set. They ride earlier stages as pills and prevent
+// a ready head from reaching 090. `do-not-merge/*` matches by prefix.
 // `needs-decision` is retired (hivecommons/hive#12683; nothing writes it)
 // and stays here only so a PR still carrying it keeps its decision routing
 // until the label is gone.
-// `ready-for-review` and `decision-needed` are the hive's own gate labels
-// (hivecommons/hive#18468; github.DefaultReadyForReviewLabel and
-// github.DefaultDecisionNeededLabel): the hive applies them instead of
-// `hold`, and they gate the hand-off the same way.
+// `ready-for-review` is the hive's human-merge hand-off gate; unlike a
+// hold, it does not mean a decision is owed before a human can review.
+// `decision-needed` is the hive's decision gate (hivecommons/hive#18468).
 var HoldLabels = []string{"hold", "do-not-merge", "needs-decision", "ready-for-review", "decision-needed"}
 
 // Holds filters labels down to the decision-class modifiers, lower-cased.
@@ -397,6 +457,12 @@ type Route struct {
 	// changes_requested verdict: what the review asked for, for the
 	// author's nudge. Empty on every other route.
 	ReviewAsks []string
+	// TrustedAuthorMerges is set on a requires_human 085 that the
+	// trusted-author lane merges anyway (Evidence.TrustedAuthorMerges, with nothing else
+	// listed that stops it): the comment or the author's note says the PR
+	// will still merge and that the TrustedAuthorHoldLabel label stops it.
+	TrustedAuthorMerges    bool
+	TrustedAuthorHoldLabel string
 }
 
 // Lane-vocabulary reasons RouteHuman emits for the fixing stages.
@@ -412,13 +478,21 @@ const (
 	// mergeConflictReason is the route reason for a conflicting head; the
 	// contributor nudge matches its "merge conflict" prefix.
 	mergeConflictReason = "merge conflict with the base branch"
-	// LaneReasonReviewerQuestion is the 071 reason when the reviewer's
-	// requires_human verdict lands on a PR a person pushed themselves
-	// (hivecommons/hive#15202): the human the reviewer wants is the author,
-	// so the question goes to them — not to a decision queue, and never to
-	// adoption.
+	// LaneReasonReviewerQuestion was the 071 reason when the reviewer's
+	// requires_human verdict landed on a PR a person pushed themselves
+	// (hivecommons/hive#15202). That verdict now routes to the maintainer's
+	// decision (085) whoever pushed the PR (hivecommons/hive#20750), so no
+	// route emits it; it stays so records stored with it still read.
 	LaneReasonReviewerQuestion = "reviewer-verdict:requires_human"
 	laneReasonCheckFailing     = "check-failing:"
+	// LaneReasonForkGuardPrefix is the 085 reason, with the checks after
+	// it comma-separated, when the decision the route asks for is a fork
+	// guard's (prstage.StageReasonForkGuard aliases this constant; prstage
+	// imports this package). RouteHuman records it whatever lane reason
+	// handed the PR over, so a lane that stopped at a gate before its CI
+	// step records the guard too (projectbluefin/utah-packages#1258).
+	LaneReasonForkGuardPrefix    = "fork-guard:"
+	LaneReasonFiledForHelpPrefix = "filed-for-help:"
 	// LaneReasonSupersededByMerge is the ledger reason when the hive closes
 	// its own PR because a merged PR superseded it (the issue it was for is
 	// closed, or the merged PR declares it) instead of parking it at 085 on
@@ -453,6 +527,30 @@ const (
 	// it and the bot rewrites it, so the finding goes to a maintainer
 	// instead of back to the "author" (071).
 	LaneReasonBotAuthorFinding = "bot-author:finding"
+	// LaneReasonAuthorRepliedAfterNudge is the 085 reason for a contributor
+	// PR sent back for the review's requested changes whose automatic
+	// adoption came due while its author had replied on the PR after the
+	// nudge (a comment, a review or a review-thread comment), with no new
+	// commit: the author answered the review in writing, and adoption
+	// cannot be undone, so a maintainer decides (merge as is, give
+	// direction, or adopt it now) instead of the hive taking the PR over.
+	// AuthorRepliedReason adds LaneReasonAuthorRepliedPersonChangesSuffix
+	// when a person's change request also stood on the head.
+	LaneReasonAuthorRepliedAfterNudge = "author-replied-after-nudge"
+	// LaneReasonAuthorRepliedPersonChangesSuffix marks the author-replied
+	// park of a head a person also requested changes on: an approval does
+	// not clear that review, so merging as is is not on offer.
+	LaneReasonAuthorRepliedPersonChangesSuffix = ":person-changes-requested"
+	// LaneReasonBotAuthorOptionalRedPrefix opens the 085 reason for a PR
+	// another bot opened and regenerates (a dependency bump, a workflow's
+	// promotion PR) that a lane handed to a person to merge, whose only
+	// blocker is a failed check the base branch does not require
+	// ("bot-author:optional-red:e2e"); the suffix is the first such check.
+	// The merge-request relay refuses a PR with any failed check and the
+	// hive does not push to that bot's branch, so a person decides instead of
+	// the PR sitting at 070/071 with nobody fixing it
+	// (BotAuthorOptionalRedRoute).
+	LaneReasonBotAuthorOptionalRedPrefix = "bot-author:optional-red:"
 	// LaneReasonReauthoringPrefix opens the 070 reason for a hive-authored
 	// PR whose fixer gave up and which the hive is re-authoring itself
 	// ("re-authoring:16265"): the suffix is the issue a fresh PR is being
@@ -510,6 +608,37 @@ func ParseFixerExhausted(reason string) (attempts int, ok bool) {
 // specific cause; EntryCause leaves it out of the dedup digest.
 const decisionConsequenceReason = "the automerge lane will not merge this unattended"
 
+// trustedAuthorMergesReason replaces decisionConsequenceReason on a
+// requires_human 085 the trusted-author lane merges anyway
+// (Evidence.TrustedAuthorMerges): that lane holds on the verdict only when
+// its review gate enforces.
+const trustedAuthorMergesReason = "the trusted-author lane will merge this head once its checks are green, even with the reviewer's question open: its review gate does not enforce (`governor.review_gate.mode` is not `enforce`)"
+
+// TrustedAuthorHoldLabelOr is label, or "hold" when it is empty: the label
+// that keeps the trusted-author lane from merging a PR.
+func TrustedAuthorHoldLabelOr(label string) string {
+	if label = strings.TrimSpace(label); label != "" {
+		return label
+	}
+	return "hold"
+}
+
+// WithTrustedAuthorMerges marks r, a requires_human 085 route built without
+// Evidence (the same-head re-park), as one the trusted-author lane merges
+// anyway: it gets the bullet and wording RouteHuman gives such a head. A
+// route with an approver, a manual-merge rule or a hold-class label is
+// returned as it is; the caller rules out a sentinel alert and `blocked`.
+func WithTrustedAuthorMerges(r Route, holdLabel string) Route {
+	if r.Stage != NeedsDecision || r.Verdict != VerdictRequiresHuman || strings.TrimSpace(r.HumanApprover) != "" || r.ManualMerge || len(r.Holds) > 0 || r.Sentinel || len(r.Gates) > 0 {
+		return r
+	}
+	if !slices.Contains(r.Reasons, trustedAuthorMergesReason) {
+		r.Reasons = append(slices.Clone(r.Reasons), trustedAuthorMergesReason)
+	}
+	r.TrustedAuthorMerges, r.TrustedAuthorHoldLabel = true, TrustedAuthorHoldLabelOr(holdLabel)
+	return r
+}
+
 // RequiresHumanReasons are the 085 reasons for a reviewer `requires_human`
 // verdict on head: the verdict itself, the finding behind it, and the
 // reviewer's question (else its human-facing summaries).
@@ -537,6 +666,10 @@ func RequiresHumanReasons(head, finding, question string, summaries []string) []
 // reached it with none: the note always names a cause, never an empty list
 // (projectbluefin/fsdk-containers#553).
 const DecisionReasonUnnamed = "the reviewer asked for a human decision"
+
+// DecisionParkedReason is the 085 reason for a PR parked for a person's
+// decision (Evidence.DecisionParked) that names no other cause.
+const DecisionParkedReason = "a person was asked to decide on this PR (`needs-human` with `stage/085-needs-decision`); it waits for their answer"
 
 // RouteHuman decides which stage a lane's "a human must act" resolves to.
 func RouteHuman(e Evidence) Route {
@@ -568,9 +701,9 @@ func GateReasons(e Evidence) []string {
 
 // withGates rides the sentinel / hold gates on the progress route: they
 // are appended to Reasons so the entry comment and the decision popover
-// still say why the hive will not merge, recorded in Gates so the
-// dashboard can draw the held pill, and never change the Stage. A hive
-// superseding PR's own hard stop already names them in its 085 route.
+// still say why the hive will not merge, and recorded in Gates so the
+// dashboard can draw the held pill. A hive superseding PR's own hard stop
+// already names them in its 085 route.
 func withGates(e Evidence, r Route) Route {
 	if e.HiveSuperseder && strings.TrimSpace(e.HiveSupersederHardStop) != "" {
 		return r
@@ -601,6 +734,9 @@ func withGates(e Evidence, r Route) Route {
 func routeProgress(e Evidence) Route {
 	fixing := FixingStageFor(e.SelfAuthored, e.AuthorKind)
 	summary := summarize(e)
+	if strings.HasPrefix(e.LaneReason, LaneReasonFiledForHelpPrefix) {
+		return Route{Stage: NeedsDecision, LaneReason: e.LaneReason, Reasons: []string{e.CauseReason}, Head: e.Head, Summary: summary}
+	}
 	var fix []string
 	var laneReason string
 	note := func(reason, lane string) {
@@ -643,7 +779,12 @@ func routeProgress(e Evidence) Route {
 	if e.Verdict == VerdictChangesRequested {
 		note("verdict changes_requested @"+ShortSHA(e.Head), LaneReasonChangesRequested)
 	}
-	if e.Checks.Known && len(e.Checks.Red) > 0 {
+	// A red check sends the head back to its author, unless the lane has
+	// already merged past it: the merge was refused for a person's step
+	// (MergeRefused), and the route must agree with the lane. A fork guard
+	// still gets its own 085 ask below: the maintainer approving the merge
+	// is the person who can run it.
+	if e.Checks.Known && len(e.Checks.Red) > 0 && !e.MergeRefused {
 		var red []string
 		for _, name := range e.Checks.Red {
 			if !slices.Contains(e.ForkGuard, name) {
@@ -668,32 +809,37 @@ func routeProgress(e Evidence) Route {
 		return r
 	}
 	// A person's own PR with a requires_human verdict and nothing else
-	// outstanding: the reviewer's question is the author's to answer. It
-	// routes to 071 Needs author with the question, like a change request
-	// (hivecommons/hive#15202). A hold, sentinel or lane rule still makes it
-	// a decision below; a hive-authored or clanker PR has no human author
-	// to ask, so it keeps the 085 route.
-	if HumanAuthorOwesAnswer(e) {
-		reasons := []string{"the reviewer asked the author a question @" + ShortSHA(e.Head)}
-		if q := strings.TrimSpace(e.DecisionQuestion); q != "" {
-			reasons = append(reasons, "reviewer question: "+q)
-		} else {
-			for _, summary := range e.HumanSummaries {
-				if s := strings.TrimSpace(summary); s != "" {
-					reasons = append(reasons, "reviewer summary: "+s)
-				}
-			}
+	// outstanding is the maintainer's decision (085), the same as anyone
+	// else's: whoever pushed the PR, the reviewer deferred to a maintainer,
+	// and parking it on the author at 071 left it waiting on someone who
+	// cannot settle it (hivecommons/hive#20750). The 085 route below carries
+	// the trusted-author lane's note when that lane merges it anyway.
+	//
+	// A fresh head waits for its verdict, unless the reviewer has already
+	// answered for this very head. requires_human owes the person a decision
+	// now, not after CI reports (hivecommons/hive#13115). An approve verdict
+	// is the reviewer's answer too: the head is reviewed, and the wait below
+	// names the checks that have not reported, so it is 060, never 090 (the
+	// rule #12531 set for a fresh head). Read as 050 "no reviewer verdict",
+	// an approved head whose runs wait for a maintainer's "Approve and run"
+	// sat at 050 on every good check read and flipped to 060 whenever the
+	// read failed ("checks could not be read"), on the same head.
+	//
+	// A decision park (DecisionParked) is not waiting on the reviewer: a
+	// person was asked, so it stays at 085 below whatever the verdict.
+	if !e.DecisionParked && !e.WorkflowRunsHeld && len(e.ForkGuard) == 0 && (e.Verdict == VerdictPending || (e.HeadFresh && e.Verdict != VerdictRequiresHuman && e.Verdict != VerdictApproved)) {
+		reason := "no reviewer verdict for this head yet"
+		if e.ReviewPaused {
+			reason = ReviewersPausedReason
 		}
-		return Route{Stage: fixing, Reasons: reasons, LaneReason: LaneReasonReviewerQuestion, Summary: summary, Head: e.Head, Verdict: e.Verdict}
-	}
-	// A fresh head waits for its verdict — unless the reviewer has already
-	// answered requires_human for this very head, in which case the person
-	// is owed a decision now, not after CI reports (hivecommons/hive#13115).
-	if len(e.ForkGuard) == 0 && (e.Verdict == VerdictPending || (e.HeadFresh && e.Verdict != VerdictRequiresHuman)) {
-		return Route{Stage: ReviewPending, Reasons: []string{"no reviewer verdict for this head yet"}, Summary: summary}
+		return Route{Stage: ReviewPending, Reasons: []string{reason}, Summary: summary}
 	}
 	var decide []string
+	// decideReason names the fork guard as the 085 reason, unless the
+	// reviewer's own question is owed too (that verdict keeps its reason).
+	var decideReason string
 	if len(e.ForkGuard) > 0 {
+		decideReason = LaneReasonForkGuardPrefix + strings.Join(e.ForkGuard, ",")
 		subject, verb, it, runs, whose := "check", "refuses", "it", "the check runs", "The check's"
 		if len(e.ForkGuard) > 1 {
 			subject, verb, it, runs, whose = "checks", "refuse", "them", "the checks run", "Each check's"
@@ -722,22 +868,38 @@ func routeProgress(e Evidence) Route {
 			break
 		}
 		decide = append(decide, RequiresHumanReasons(e.Head, e.DecisionFinding, e.DecisionQuestion, e.HumanSummaries)...)
+		decideReason = ""
 	}
-	// A sentinel alert or a hold-class label is a gate, not a stage
-	// (hivecommons/hive#17327): withGates rides it on whatever stage the
-	// head's progress earns, and the lanes refuse the merge on the label.
+	// Sentinel and hold gates ride the progress stage; a hold prevents a
+	// fully ready head from reaching 090 below.
 	manualMergeApproved := e.Cause == CauseDecision && e.ManualMergeRule && approver != "" && strings.TrimSpace(e.CauseReason) != "" && len(decide) == 0
 	// The approval on this head released the workflow-path fence: it is no
 	// longer a reason, and no "will not merge unattended" stands in for it.
 	fenceReleased := e.CauseAwaitsApproval && !e.ManualMergeRule && approver != ""
+	// The trusted-author lane merges an open requires_human head when its
+	// review gate does not enforce. With nothing else here that stops it (a
+	// dirty or conflicting head does: the lane cannot merge it as it stands),
+	// the comment says so whichever lane observed the PR, instead of
+	// promising it will not merge (hivecommons/hive#19421).
+	trustedMerges := e.TrustedAuthorMerges && e.Verdict == VerdictRequiresHuman && approver == "" && len(e.ForkGuard) == 0 && !e.ManualMerge &&
+		!e.HeadDirty && !e.Conflict && strings.TrimSpace(e.CauseReason) == "" && len(GateReasons(e)) == 0
 	if e.Cause == CauseDecision && strings.TrimSpace(e.CauseReason) != "" && !manualMergeApproved && !fenceReleased {
 		decide = append(decide, e.CauseReason)
+	} else if trustedMerges {
+		decide = append(decide, trustedAuthorMergesReason)
 	} else if e.Cause == CauseDecision && len(e.ForkGuard) == 0 && !manualMergeApproved && !fenceReleased {
 		decide = append(decide, decisionConsequenceReason)
 	}
+	if e.DecisionParked && !slices.Contains(decide, DecisionParkedReason) {
+		decide = append([]string{DecisionParkedReason}, decide...)
+	}
 	if len(decide) > 0 {
-		return Route{Stage: NeedsDecision, Reasons: decide, Summary: summary, Head: e.Head, SelfAuthored: e.SelfAuthored, Verdict: e.Verdict,
+		route := Route{Stage: NeedsDecision, Reasons: decide, LaneReason: decideReason, Summary: summary, Head: e.Head, SelfAuthored: e.SelfAuthored, Verdict: e.Verdict,
 			Holds: append([]string(nil), e.Holds...), Sentinel: e.Sentinel, ManualMerge: e.ManualMerge, ApprovalReleasesFence: e.ManualMerge && e.ApprovalReleasesFence, ApprovalReleasesPathHold: e.ManualMerge && e.ApprovalReleasesPathHold, HumanApprover: approver, Hold: e.Hold}
+		if trustedMerges {
+			route.TrustedAuthorMerges, route.TrustedAuthorHoldLabel = true, TrustedAuthorHoldLabelOr(e.TrustedAuthorHoldLabel)
+		}
+		return route
 	}
 	if e.HeadDirty {
 		// GitHub reports this very head `dirty`: it cannot merge, by the
@@ -751,6 +913,10 @@ func routeProgress(e Evidence) Route {
 		wait = append(wait, "checks could not be read")
 	case e.Checks.Pending > 0:
 		wait = append(wait, fmt.Sprintf("%d check(s) still running", e.Checks.Pending))
+	case e.HeadFresh && e.Verdict == VerdictApproved:
+		// An approved head nothing has reported on: without this wait a
+		// repository whose required set is unknown would read it as 090.
+		wait = append(wait, "no check has reported on this head yet")
 	}
 	if e.Checks.Known && len(e.Checks.Missing) > 0 {
 		wait = append(wait, "required check(s) `"+strings.Join(e.Checks.Missing, "`, `")+"` not reported on this head (a PR opened with GITHUB_TOKEN triggers no workflow): GitHub will not merge it until they run")
@@ -763,6 +929,18 @@ func routeProgress(e Evidence) Route {
 	}
 	if len(wait) > 0 {
 		return Route{Stage: Reviewed, Reasons: wait, Summary: summary, HumanApprover: approver}
+	}
+	for _, hold := range e.Holds {
+		if strings.EqualFold(hold, "ready-for-review") {
+			continue
+		}
+		// A real hold must be resolved before the human merge hand-off.
+		var reasons []string
+		if manualMergeApproved {
+			reasons = append(reasons, e.CauseReason)
+		}
+		return Route{Stage: NeedsDecision, Reasons: reasons, Summary: summary, Head: e.Head, SelfAuthored: e.SelfAuthored, Verdict: e.Verdict,
+			Holds: append([]string(nil), e.Holds...), Sentinel: e.Sentinel, HumanApprover: approver, Hold: e.Hold}
 	}
 	if manualMergeApproved {
 		// A manual-merge lane rule the trusted merger has ruled on: the
@@ -803,6 +981,13 @@ func decisionQuestionPlaceholderMention(q string) bool {
 	return decisionQuestionPlaceholderMentionRE.MatchString(q)
 }
 
+// DecisionQuestionPlaceholderMention is decisionQuestionPlaceholderMention
+// for other packages: the dashboard reads a placeholder-only question as
+// naming nobody, by the same rule.
+func DecisionQuestionPlaceholderMention(q string) bool {
+	return decisionQuestionPlaceholderMention(q)
+}
+
 // ShortSHA is the 7-char head rendering used in comments.
 func ShortSHA(sha string) string {
 	sha = strings.TrimSpace(sha)
@@ -814,19 +999,22 @@ func ShortSHA(sha string) string {
 
 func summarize(e Evidence) string {
 	var parts []string
-	switch e.Verdict {
-	case VerdictApproved:
+	asIs := strings.TrimPrefix(strings.TrimSpace(e.ApprovedAsIsBy), "@")
+	switch {
+	case e.Verdict == VerdictApproved && asIs != "":
+		parts = append(parts, "the review asked for changes @"+ShortSHA(e.Head)+"; approved as is by @"+asIs+" after the author's reply")
+	case e.Verdict == VerdictApproved:
 		parts = append(parts, "verdict approved @"+ShortSHA(e.Head))
-	case VerdictChangesRequested:
+	case e.Verdict == VerdictChangesRequested:
 		parts = append(parts, "verdict changes_requested @"+ShortSHA(e.Head))
-	case VerdictUnavailable:
+	case e.Verdict == VerdictUnavailable:
 		parts = append(parts, "no reviewer configured")
-	case VerdictRequiresHuman:
+	case e.Verdict == VerdictRequiresHuman:
 		parts = append(parts, "verdict requires_human @"+ShortSHA(e.Head))
 	default:
 		parts = append(parts, "verdict pending @"+ShortSHA(e.Head))
 	}
-	if approver := strings.TrimSpace(e.HumanApprover); approver != "" {
+	if approver := strings.TrimSpace(e.HumanApprover); approver != "" && !strings.EqualFold(strings.TrimPrefix(approver, "@"), asIs) {
 		parts = append(parts, "approved by @"+approver)
 	}
 	if requester := strings.TrimPrefix(strings.TrimSpace(e.HumanChangeRequester), "@"); requester != "" {
@@ -913,6 +1101,27 @@ func EntryCommentMarker(stage Stage) string {
 // earlier wording knows it changed (hivecommons/hive#16433).
 func EntryCommentUpdated(body string, at time.Time) string {
 	return strings.TrimRight(body, "\n") + "\n\n<sub>Updated " + at.UTC().Format("2006-01-02 15:04 UTC") + ".</sub>"
+}
+
+// DecisionSupersededMarker follows DecisionCommentMarker on an 085 entry
+// comment rewritten by SupersededDecisionComment.
+const DecisionSupersededMarker = "<!-- hive:stage-needs-decision-superseded -->"
+
+// SupersededDecisionComment is what the 085 entry comment is rewritten to
+// once the PR has left 085 for next: the question it asked is no longer
+// pending, and a reader of the thread must not take it for the PR's state.
+// It keeps DecisionCommentMarker, so a return to 085 rewrites this comment
+// again instead of posting a second one, and it drops the "Needs a
+// decision" text. An edit notifies nobody.
+func SupersededDecisionComment(next Stage, at time.Time) string {
+	var b strings.Builder
+	b.WriteString(DecisionCommentMarker + "\n" + DecisionSupersededMarker + "\n")
+	b.WriteString("**Superseded:** this PR has left `" + NeedsDecision.Label() + "`")
+	if label := next.Label(); label != "" {
+		b.WriteString(" and is now at `" + label + "`")
+	}
+	b.WriteString(", so the decision this comment asked for is no longer pending. The PR's stage label and the hive status comment show where it stands now.")
+	return EntryCommentUpdated(b.String(), at)
 }
 
 // ReadyComment renders the 090 entry comment:
@@ -1041,6 +1250,8 @@ func DecisionComment(r Route) string {
 	b.WriteString(DecisionCommentMarker)
 	if r.ManualMerge && !r.approvalReleases() {
 		b.WriteString("\nNeeds a manual merge decision")
+	} else if r.TrustedAuthorMerges {
+		b.WriteString("\nNeeds a decision, but the hive will still merge this PR")
 	} else {
 		b.WriteString("\nNeeds a decision, not a merge")
 	}
@@ -1091,7 +1302,9 @@ func DecisionComment(r Route) string {
 // route is reached only when it cannot (no issue, or the issue was
 // already re-authored once: reauthoredFrom names that earlier PR) and
 // lists the answers left: give direction, hand it to a person, or close
-// it as not planned. Re-authoring is never offered as a human choice.
+// it as not planned. Re-authoring is never offered as a human choice. A
+// contributor's PR the hive adopted in place takes the same route, never
+// re-authored, since the PR is not the hive's.
 func FixerExhaustedRoute(head string, attempts int, summary string, reauthoredFrom int) Route {
 	reasons := []string{"the hive's fixer gave up after " + strconv.Itoa(attempts) + " attempts on `" + ShortSHA(head) + "`; no fix job is running"}
 	if summary = strings.TrimSpace(summary); summary != "" {
@@ -1108,10 +1321,34 @@ func FixerExhaustedRoute(head string, attempts int, summary string, reauthoredFr
 		ActionsHeading: "Your options:",
 		Actions: []string{
 			"**Give direction** — reply `/hive decision <what to change>` (or *Give direction* in the tracker); the hive's fixer gets one more run with your note.",
-			"**Hand it to a person** — push to the branch yourself or say who takes it; the hive steps back while a human owns it.",
-			"**Close as not planned** — close the PR (or *Close as not planned* under Decide… in the tracker) when the change is no longer wanted.",
+			fixerExhaustedHandOverAction,
+			fixerExhaustedCloseAction,
 		},
 	}
+}
+
+// The fixer-exhausted answers both routes share.
+const (
+	fixerExhaustedHandOverAction = "**Hand it to a person** — push to the branch yourself or say who takes it; the hive steps back while a human owns it."
+	fixerExhaustedCloseAction    = "**Close as not planned** — close the PR (or *Close as not planned* under Decide… in the tracker) when the change is no longer wanted."
+)
+
+// FixerExhaustedContributorRoute is FixerExhaustedRoute for a contributor's
+// PR the hive adopted in place. It is never re-authored (the PR is not the
+// hive's), and no fixer run is promised: at the cap the dispatcher refuses
+// every further fix, a person's direction included. The fix cycle cap makes
+// the head's verdict requires_human, so approving the head leads: it is
+// named whether or not the verdict has flipped when this comment is written,
+// since the comment is posted once per head.
+func FixerExhaustedContributorRoute(head string, attempts int, summary string) Route {
+	r := FixerExhaustedRoute(head, attempts, summary, 0)
+	r.SelfAuthored = false
+	r.Actions = []string{
+		"**Approve to merge as is**: a trusted merger's GitHub **Approve** review of `" + ShortSHA(head) + "`, or a `/hive approve` or `/hive decision approve` reply, releases the review hold (the fix cycle cap made the verdict `requires_human`); the PR then follows the merge path once CI and the other gates pass. Nothing more is fixed.",
+		fixerExhaustedHandOverAction,
+		fixerExhaustedCloseAction,
+	}
+	return r
 }
 
 // BotAuthorFindingRoute is the 085 route for a PR another bot opened when
@@ -1144,6 +1381,107 @@ func BotAuthorFindingRoute(head, bot, base, summary string) Route {
 	}
 }
 
+// AuthorRepliedReason is the 085 reason for a head the author's reply
+// parked (LaneReasonAuthorRepliedAfterNudge), with
+// LaneReasonAuthorRepliedPersonChangesSuffix when a person's change request
+// stood on the head.
+func AuthorRepliedReason(personChanges bool) string {
+	if personChanges {
+		return LaneReasonAuthorRepliedAfterNudge + LaneReasonAuthorRepliedPersonChangesSuffix
+	}
+	return LaneReasonAuthorRepliedAfterNudge
+}
+
+// ParseAuthorReplied reports whether reason is an AuthorRepliedReason (any
+// case), and whether it carries the person's change request.
+func ParseAuthorReplied(reason string) (personChanges, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case LaneReasonAuthorRepliedAfterNudge:
+		return false, true
+	case LaneReasonAuthorRepliedAfterNudge + LaneReasonAuthorRepliedPersonChangesSuffix:
+		return true, true
+	}
+	return false, false
+}
+
+// AuthorRepliedRoute is the 085 hand-off for a head the author's reply
+// parked: the entry comment says the author answered the review in writing
+// instead of pushing, so the hive did not take the PR over, and names the
+// answers a maintainer has. changesBy is the person whose change request
+// stands on the head ("" when none): merging as is is then not offered.
+func AuthorRepliedRoute(head, author, changesBy string) Route {
+	who := "The PR's author"
+	if author = strings.TrimSpace(author); author != "" {
+		who = "The PR's author (`" + author + "`)"
+	}
+	reasons := []string{who + " replied on the PR after the hive sent it back for the review's requested changes, without pushing a new commit (`" + ShortSHA(head) + "`), so the hive did not take it over; a maintainer decides"}
+	merge := "**Merge it as is**: approve this head (Approve on the dashboard, a `/hive decision approve` reply, or a GitHub **Approve** review) when the author's reply settles the review. For this head the approval answers the review's requested changes, and the hive merges it once CI and the other merge gates pass."
+	if changesBy = strings.TrimSpace(changesBy); changesBy != "" {
+		merge = "**Merge it as is**: not on offer while `" + changesBy + "`'s change request stands on this head; an approval does not clear it. They re-review, or a maintainer dismisses the review first."
+	}
+	return Route{
+		Stage:          NeedsDecision,
+		Reasons:        reasons,
+		Head:           head,
+		ActionsHeading: "Your options:",
+		Actions: []string{
+			merge,
+			"**Give direction**: leave a GitHub **changes requested** review on this head saying what should change. If the author's hive is still offline, the hive takes the PR over on its next pass.",
+			"**Adopt now**: let the hive take the PR over now, from the dashboard.",
+		},
+	}
+}
+
+// BotAuthorOptionalRedReason is the 085 reason for a bot's PR whose only
+// red checks are not required (LaneReasonBotAuthorOptionalRedPrefix), named
+// by the first of them; "" when checks names none.
+func BotAuthorOptionalRedReason(checks []string) string {
+	for _, c := range checks {
+		if c = strings.TrimSpace(c); c != "" {
+			return LaneReasonBotAuthorOptionalRedPrefix + c
+		}
+	}
+	return ""
+}
+
+// ParseBotAuthorOptionalRed returns the check a
+// LaneReasonBotAuthorOptionalRedPrefix reason names, and whether reason is
+// one.
+func ParseBotAuthorOptionalRed(reason string) (string, bool) {
+	check, ok := strings.CutPrefix(strings.TrimSpace(reason), LaneReasonBotAuthorOptionalRedPrefix)
+	check = strings.TrimSpace(check)
+	return check, ok && check != ""
+}
+
+// BotAuthorOptionalRedRoute is the 085 route for a PR another bot opened
+// that only a person merges, parked with reason (a
+// LaneReasonBotAuthorOptionalRedPrefix reason) because the only red checks
+// on head failed and are ones the base branch does not require. bot is the
+// PR's author login. The merge-request relay refuses a PR with any failed
+// check, the hive does not push to the bot's branch, and nothing the hive
+// does to the branch changes what the check reports about the bump, so the
+// comment hands the PR to a person with the check named, once per head.
+// The route is built from the reason alone, so a pass that keeps the park
+// while the checks re-run writes the same comment and never edits it.
+func BotAuthorOptionalRedRoute(head, bot, reason string) Route {
+	bot = strings.TrimSpace(bot)
+	what := "a check the base branch does not require failed"
+	if check, ok := ParseBotAuthorOptionalRed(reason); ok {
+		what = "the non-required check `" + check + "` failed"
+	}
+	return Route{
+		Stage:          NeedsDecision,
+		Reasons:        []string{what + " on head " + ShortSHA(head) + ", and only checks the base branch does not require are red: this PR needs a person to merge it, the merge-request relay refuses a PR with any failed check, and the hive does not push to a branch that " + bot + " opened and regenerates"},
+		Head:           head,
+		ActionsHeading: "Your options:",
+		Actions: []string{
+			"**Merge it by hand**: when the failure is acceptable for this update, merge the PR yourself.",
+			"**Re-run or fix the check**: re-run it when the failure looks flaky, or fix the cause on the base branch so " + bot + "'s next run brings it in.",
+			"**Close or hold it**: close the PR, or put a hold on it, when this update should not land yet.",
+		},
+	}
+}
+
 // DecisionActions names what clears an 085 park, per lane
 // (hivecommons/hive#13041, hivecommons/hive#13087). Empty when the route
 // is not 085 or nothing here applies, so the comment stays as it was.
@@ -1162,6 +1500,9 @@ func BotAuthorFindingRoute(head, bot, base, summary string) Route {
 //   - `requires_human` on any other PR: a trusted merger's approving review
 //     on the head, or their `/hive approve` reply posted after the verdict,
 //     releases it; the hive does not push to a PR it did not open.
+//   - `requires_human` on a PR the trusted-author lane merges anyway
+//     (TrustedAuthorMerges): answer the question; the hold label is what
+//     stops the merge meanwhile.
 //   - A `hold`-class label or sentinel alert names the label a person must
 //     clear; `/hive approve` does not remove labels.
 func DecisionActions(r Route) string {
@@ -1182,13 +1523,13 @@ func DecisionActions(r Route) string {
 		steps = append(steps, "nothing more to approve: @"+approver+" approved this head ("+head+"); resolve the other reasons listed above")
 	} else if r.ManualMerge && r.ApprovalReleasesPathHold {
 		// auto_merge.human_merge_owner_approval: an explicit approval of the
-		// head releases the hive's human-merge-path hold; `/hive approve`
+		// head releases the hive's human-merge-path label; `/hive approve`
 		// counts here, unlike for the workflow-path fence.
 		settles := ""
 		if r.Verdict == VerdictRequiresHuman {
 			settles = " (a GitHub **Approve** review or `/hive decision approve` also settles the reviewer's `requires_human` verdict)"
 		}
-		steps = append(steps, "a trusted merger approves this head ("+head+") with a GitHub **Approve** review, a `/hive decision approve` reply (typed here or from the dashboard) or a `/hive approve` reply; that releases the hive's hold for this repository's human-merge paths"+settles+", and the hive merges the PR once the other gates clear. A new push needs a new approval, except the hive's own update from the base branch")
+		steps = append(steps, "a trusted merger approves this head ("+head+") with a GitHub **Approve** review, a `/hive decision approve` reply (typed here or from the dashboard) or a `/hive approve` reply; that releases the hive's `needs-owner-merge` label for this repository's human-merge paths"+settles+", and the hive merges the PR once the other gates clear. A new push needs a new approval, except the hive's own update from the base branch")
 	} else if r.ManualMerge {
 		// Only `/hive decision approve` (typed or from the dashboard) and
 		// an Approve review release the fence; `/hive approve` never does
@@ -1200,6 +1541,11 @@ func DecisionActions(r Route) string {
 			settles = " and settles the reviewer's `requires_human` verdict"
 		}
 		steps = append(steps, "a trusted merger approves this head ("+head+") with a GitHub **Approve** review (or a `/hive decision approve` reply, typed here or from the dashboard), which releases the CI workflow-file fence"+settles+", and the hive merges the PR once the other gates clear; approval on an earlier head carries over only the hive's own merge of the base branch (diff unchanged), and a `/hive approve` reply does not release the fence")
+	} else if r.Verdict == VerdictRequiresHuman && r.TrustedAuthorMerges {
+		// The trusted-author lane does not hold on the verdict here, so an
+		// approval releases nothing: the answer decides the question, and
+		// only the hold label stops the merge (hivecommons/hive#19421).
+		steps = append(steps, "answer the reviewer's question on this PR (a reply, or a maintainer's decision). The hive does not wait for the answer: to stop the merge until it is answered, add the `"+TrustedAuthorHoldLabelOr(r.TrustedAuthorHoldLabel)+"` label")
 	} else if r.Verdict == VerdictRequiresHuman {
 		if r.SelfAuthored {
 			steps = append(steps, "approve this head ("+head+") to merge as-is — a GitHub **Approve** review, or a `/hive approve` reply posted after the verdict — or leave a *changes requested* review (or reply `/hive decision <what to change>`) and the hive will push the fix")
@@ -1268,12 +1614,13 @@ func selfImposedHoldStep(h *HoldProvenance) string {
 	return "The hive set `hold` itself for " + reason + ". Resolve that, then remove the `hold` label; `/hive approve` does not remove it"
 }
 
-// HumanAuthorOwesAnswer reports whether a requires_human verdict on a PR a
-// person pushed themselves routes to the author (071) rather than to a
-// decision (085): the author is human and not this hive, no trusted merger
-// has approved the head, and nothing else — a fork guard, a human-only
-// lane rule — asks a maintainer for a decision. A sentinel alert or a hold
-// label is a gate riding the route, not a decision (hivecommons/hive#17327).
+// HumanAuthorOwesAnswer reports whether a requires_human verdict is on a PR
+// a person pushed themselves with nothing else owed: the author is human
+// and not this hive, no trusted merger has approved the head, and nothing
+// else (a fork guard, a human-only lane rule) asks a maintainer for a
+// decision. It used to route that verdict to the author (071); RouteHuman
+// no longer consults it, and the verdict is the maintainer's decision (085)
+// whoever pushed the PR (hivecommons/hive#20750).
 func HumanAuthorOwesAnswer(e Evidence) bool {
 	if e.SelfAuthored || e.AuthorKind != authorkind.Human || e.Verdict != VerdictRequiresHuman {
 		return false

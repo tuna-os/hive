@@ -119,6 +119,12 @@ Apply it first, or the ReplicaSet cannot create a pod.
 The deployment runs a single replica. A startup probe and the readiness probe use `/api/health`,
 and the liveness probe uses `/api/livez`. Resource defaults: 500m CPU / 512Mi memory (requests), 2 CPU / 2Gi memory (limits).
 
+For a hive that runs sandboxed kicks as Kubernetes Jobs, pin the hive image by digest
+(`ghcr.io/hivecommons/hive@sha256:<digest>`) instead of a moving tag such as `:stable`, `:candidate` or `:latest`.
+Kick pods pull the running hive image by digest with `IfNotPresent`, so every digest change is a cold pull of the
+whole image on every sandbox node; pre-pull each new digest before you upgrade. See
+[Pin the hive image by digest and pre-pull it on every upgrade](sandbox-isolation.md#pin-the-hive-image-by-digest-and-pre-pull-it-on-every-upgrade).
+
 #### 6. Set up Ingress with TLS
 
 ```yaml
@@ -156,6 +162,25 @@ Long timeouts are needed for SSE streaming connections to the dashboard.
 The `nginx.ingress.kubernetes.io/*` annotations only work with ingress-nginx. Other controllers,
 including F5's NGINX Ingress Controller, ignore them, so set the same body size and timeouts with
 that controller's own options.
+
+**Behavior-based IP blockers.** One dashboard page load requests more than 50 distinct `/api` paths
+within a few seconds, and the dashboard then polls many of them. Rules that count distinct paths or
+requests per client, such as the CrowdSec `crowdsecurity/http-crawl-non_statics` scenario (capacity
+40), can read this as a crawler and ban a signed-in user while the page loads. Some reads also answer
+404 or 503 by design when a feature is off, so rules that count error responses see them too. If you
+run a behavior-based blocker (CrowdSec, fail2ban, a WAF with rate rules) in front of the dashboard,
+exempt the dashboard host or its `/api/` reads from those rules. For CrowdSec reading the Traefik
+access log, a parser whitelist does this; replace the example host with your own:
+
+```yaml
+name: local/hive-dashboard-whitelist
+description: Skip events for the Hive dashboard
+filter: "evt.Meta.service == 'http' && evt.Meta.log_type == 'http_access-log'"
+whitelist:
+  reason: Hive dashboard page loads
+  expression:
+    - evt.Meta.target_fqdn == 'hive.example.com'
+```
 
 #### Quick apply (all manifests)
 

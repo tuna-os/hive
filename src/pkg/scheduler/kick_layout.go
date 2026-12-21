@@ -37,6 +37,9 @@ import (
 //	15. guide flow line                      dynamic (guide only)
 //	16. in-flight note                       dynamic (session claims)
 //	16a. maintainer notes                    dynamic (dashboard notes on listed items)
+//	16b. merge policy                        dynamic (effective auto_merge policy + audit-log change history for
+//	                                         the kick's repos; only when a history lookup is installed)
+//	16c. recent timed-out runs               dynamic (agent's own timeout postmortem)
 //	17. question answer contract             dynamic (scanner only)
 //	18. in-progress claim rule               static, present whenever the kick lists issues
 //	19. closing instruction                  static, always last
@@ -90,7 +93,8 @@ func (s *Scheduler) assembleKick(a kickAssembly, message string) string {
 	// is written in reading order and applied in reverse to keep it readable.
 	staticSeams := []func(string) string{
 		func(m string) string { return s.addHouseStyle(a.agent, m) },
-		addGovernorWorkSourceRule,
+		func(m string) string { return addGovernorWorkSourceRuleText(m, s.governorWorkSourceRuleFor(a.agent)) },
+		addPlainDashRule,
 		func(m string) string { return s.addIndependentReviewSection(a.agent, m) },
 		func(m string) string { return s.addWorkflowPushCeiling(a.agent, m) },
 		func(m string) string { return s.addFormalQualityCapability(a.agent, m) },
@@ -106,7 +110,7 @@ func (s *Scheduler) assembleKick(a kickAssembly, message string) string {
 	if a.repo != "" {
 		message = appendKickSection(message, "REPO-SCOPED CADENCE TARGET: "+a.repo+s.repoForgeNote(a.repo))
 	}
-	if a.includeRepos {
+	if a.includeRepos && !s.isNoGitHubAgent(a.agent) {
 		// Built per agent, not once for the fleet: a repo-scoped agent must be
 		// told its own AUTHORIZED REPOS, or the one section every agent sees
 		// would name repos it cannot write to (#6204).
@@ -126,10 +130,16 @@ func (s *Scheduler) assembleKick(a kickAssembly, message string) string {
 	message = s.addInflightNote(message, a.issues)
 	message = s.addMaintainerNotes(message, a.issues)
 	message = s.addCustomerContext(message, a.issues)
+	message = s.addMergePolicy(message, a.repo, a.issues, a.actionable)
+	// Not scoped to a.repo (#21436): a sandbox run records the hive's primary
+	// repo as org/repo whatever the kick targeted, while a.repo is the cadence
+	// target as configured (often a short name), so a repo filter would drop
+	// every timeout from a repo-scoped kick.
+	message = s.addTimeoutPostmortem(a.agent, "", message)
 	message = s.addQuestionAnswerContract(a.agent, message, a.issues)
-	message = addInProgressClaimRule(message, a.issues)
+	message = addInProgressClaimRuleText(message, a.issues, s.inProgressClaimRuleFor(a.agent))
 	if a.idleReason == "" {
-		message = addConcreteKickClosingInstruction(message)
+		message = addConcreteKickClosingInstructionText(message, s.concreteKickClosingInstructionFor(a.agent))
 	}
 	return message
 }

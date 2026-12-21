@@ -256,6 +256,11 @@ func (s *holdGuardServer) handler(t *testing.T) http.Handler {
 			s.labels = append(s.labels, names...)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && issueReadbackPath.MatchString(r.URL.Path):
+			// A 5xx label write is settled by reading the issue's labels back
+			// (hivecommons/hive#22817): answer with the labels that landed.
+			readback, _ := json.Marshal(map[string]any{"number": 1, "labels": labelObjects(s.labels)})
+			_, _ = w.Write(readback)
 		default:
 			t.Errorf("unexpected GitHub API call: %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -1058,7 +1063,7 @@ func TestWriteMergeEligibleExcludesHoldDriftPRs(t *testing.T) {
 		{Repo: "acme/widgets", Number: 9, Title: "clean", Author: "agent", CIStatus: "success", Mergeable: github.MergeableYes},
 	}}}
 	drift := map[string]bool{"acme/widgets/7": true, "acme/widgets/8": true}
-	writeMergeEligible(actionable, github.HoldResult{}, "acme", nil, false, nil, false, nil, drift, nil, discardLogger())
+	writeMergeEligible(t.Context(), actionable, github.HoldResult{}, "acme", nil, false, nil, false, nil, drift, nil, discardLogger())
 
 	var eligible struct {
 		MergeEligible []struct {
@@ -1274,5 +1279,59 @@ func TestEnforceHoldGuardOperatorApprovalMustCoverCurrentHeadByTrustedMerger(t *
 				t.Fatalf("labels=%v, want re-hold", fake.labels)
 			}
 		})
+	}
+}
+
+func TestEnforceHoldGuardDashboardRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name, head, actor string
+		accepted          bool
+	}{
+		{name: "trusted release of current head", head: "m1", actor: "clubanderson", accepted: true},
+		{name: "release of old head", head: "c1", actor: "clubanderson"},
+		{name: "release by untrusted actor", head: "m1", actor: "visitor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestHoldGuardStore(t)
+			swapHoldGuardHumanChangeRequests(t)
+			store.Snapshot("acme/widgets", 7, "c1", []holdguard.Commit{{SHA: "c1", Author: "quality"}})
+			store.RecordRelease("acme/widgets", 7, tc.head, tc.actor)
+			fake := &holdGuardServer{commits: map[int][]map[string]any{
+				7: {ghCommit("c1", "quality", "change"), ghCommit("m1", "quality", "Merge origin/main")},
+			}, timeline: map[int][]map[string]any{
+				7: gateLiftTimeline("ready-for-review", "hive[bot]", "Bot", "2026-11-27T00:32:00Z"),
+			}}
+			client := newHoldGuardClient(t, fake)
+			client.SetAppBotLogin("hive[bot]")
+			cfg := escalationTestConfig()
+			cfg.Dashboard.AuthorizedUsers = []string{"clubanderson:owner", "visitor:read-write"}
+			got := enforceHoldGuard(context.Background(), cfg, client, client,
+				actionableWith(github.PullRequest{Repo: "widgets", Number: 7, Author: "quality", HeadSHA: "m1"}), discardLogger())
+			if got["widgets/7"] == tc.accepted {
+				t.Fatalf("re-review gated=%v, accepted=%v", got["widgets/7"], tc.accepted)
+			}
+			_, exists := store.Recorded("acme/widgets", 7)
+			if exists == tc.accepted {
+				t.Fatalf("snapshot exists=%v, accepted=%v", exists, tc.accepted)
+			}
+		})
+	}
+}
+
+// hivecommons/hive#19709: on a mixed hive a forge PR gets no GitHub client, so
+// the operator-approval lookup must still honour a head-keyed approval on the
+// exact current head, but never carry one over a "base refresh" read from a
+// same-named GitHub repo.
+func TestHoldGuardOperatorApprovalWithoutGitHubClientIsExactHeadOnly(t *testing.T) {
+	decisions := swapHoldGuardHumanChangeRequests(t)
+	recordHoldGuardDecision(t, decisions, "p1", "clubanderson", review.HumanChangeRequestKindApprove)
+	cfg := escalationTestConfig()
+	cfg.Dashboard.AuthorizedUsers = []string{"clubanderson:owner"}
+
+	if login, ok := holdGuardOperatorApproval(context.Background(), cfg, nil, "acme/widgets", 7, "p1"); !ok || login != "clubanderson" {
+		t.Fatalf("exact-head approval with no GitHub client = (%q, %v), want (clubanderson, true)", login, ok)
+	}
+	if login, ok := holdGuardOperatorApproval(context.Background(), cfg, nil, "acme/widgets", 7, "m1"); ok {
+		t.Fatalf("approval on p1 must not cover m1 without a GitHub base-refresh check, got %q", login)
 	}
 }

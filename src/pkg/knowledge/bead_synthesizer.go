@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -525,7 +526,9 @@ func (s *BeadSynthesizer) ingestFact(ctx context.Context, fact ExtractedFact) er
 	}
 
 	err := s.knowledgeAPI.CreateFact(ctx, req)
-	if err != nil && strings.Contains(err.Error(), "no configured endpoint") {
+	// CreateFact refuses the reserved automation channel, which is this
+	// synthesizer's own target; write it directly like the no-endpoint case.
+	if err != nil && (strings.Contains(err.Error(), "no configured endpoint") || errors.Is(err, ErrReservedChannel)) {
 		return s.writeFactToVault(fact)
 	}
 	return err
@@ -557,6 +560,16 @@ func (s *BeadSynthesizer) writeFactToVault(fact ExtractedFact) error {
 	}
 	fmt.Fprintf(&buf, "source: %s\n", sanitizeFrontmatterValue(fact.SourcePR))
 	fmt.Fprintf(&buf, "synthesized: %s\n", time.Now().UTC().Format(time.RFC3339))
+	// Every synthesized entry carries a verifiable provenance timestamp
+	// (#23961): the source PR's date when it is known, else the synthesis
+	// time. It feeds the same freshness signal the confidence scoring and the
+	// primer's aging gate read, so an entry ages from when it was proven,
+	// not from when this feature shipped.
+	verifiedAt := fact.SourceDate
+	if verifiedAt.IsZero() {
+		verifiedAt = time.Now().UTC()
+	}
+	fmt.Fprintf(&buf, "verified_at: %s\n", verifiedAt.Format(time.RFC3339))
 	buf.WriteString("---\n\n")
 	buf.WriteString(fact.Body)
 

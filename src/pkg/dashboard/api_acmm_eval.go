@@ -2,13 +2,11 @@ package dashboard
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	pathpkg "path"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +14,9 @@ import (
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/dashboard/collect"
 	"github.com/hivecommons/hive/pkg/github"
-	"github.com/hivecommons/hive/pkg/worksource"
+	"github.com/hivecommons/hive/pkg/knowledge"
+	"github.com/hivecommons/hive/pkg/review"
+	"github.com/hivecommons/hive/pkg/reviewrules"
 )
 
 const acmmEvalTTL = time.Hour
@@ -25,7 +25,77 @@ const (
 	acmmGitHubActionsAIID        = "acmm:github-actions-ai"
 	acmmHiveAgentLoopProvider    = "Hive agent loop"
 	acmmHiveAgentLoopLookbackDay = 30
+
+	acmmReviewApplyID             = "acmm:copilot-review-apply"
+	acmmHiveReviewFixLoopProvider = "Hive review-fix loop"
+
+	acmmCrossSessionKnowledgeID    = "acmm:cross-session-knowledge"
+	acmmHiveKnowledgeStoreProvider = "Hive knowledge store"
+
+	acmmSessionSummaryID    = "acmm:session-summary"
+	acmmSessionContinuityID = "acmm:session-continuity"
+	acmmCorrectionCaptureID = "acmm:correction-capture"
 )
+
+// acmmPerPRNotesExampleBranch is the branch name the per-PR notes example
+// path uses. It must stay a literal name: a <branch-name> placeholder trips
+// the issue-template guard in CreateIssue (#22269).
+const acmmPerPRNotesExampleBranch = "fix-login-timeout"
+
+// acmmPerPRNotesHowToFix is the how-to-fix text of the session and
+// correction criteria (hivecommons/hive#20678). Notes appended to one shared
+// file make every concurrent PR conflict on it, so the gap issue asks for one
+// file per PR, and the criteria accept that layout. example is a per-PR path
+// that satisfies the criterion the issue is for.
+func acmmPerPRNotesHowToFix(example string) string {
+	return "Create one of the paths listed above. Keep notes that belong to one PR or session in a file of their own, " +
+		"for example `" + example + "`, rather than appending an entry per PR to one shared file: " +
+		"every PR open at the same time edits that file, so each merge sends the others into a conflict. " +
+		"A shared file can still hold a short, curated summary that is edited deliberately. " +
+		"Per-PR files accumulate, so prune them as the repository sees fit. " +
+		"The ACMM evaluation checks for existence only and does not read the content."
+}
+
+// acmmLoadReviewArtifact reads Hive's recorded review verdicts. It is a
+// variable so tests can hand the evaluator a fixture instead of the hive's
+// real /data/review-verdicts.json.
+var acmmLoadReviewArtifact = func() (review.Artifact, error) {
+	return review.LoadArtifact("")
+}
+
+// acmmGitSourceFacts lists the facts of every ready knowledge git source. A
+// git source is a repository's Markdown, so its facts reached the store
+// through a merged commit rather than straight from an agent. It is a
+// variable so tests can hand the evaluator facts without cloning a repository.
+var acmmGitSourceFacts = func(api *knowledge.KnowledgeAPI) []knowledge.Fact {
+	if api == nil {
+		return nil
+	}
+	var facts []knowledge.Fact
+	seen := make(map[string]bool)
+	for _, info := range api.GitSources() {
+		if !info.Ready || seen[info.Name] {
+			continue
+		}
+		seen[info.Name] = true
+		facts = append(facts, api.GitSourceFacts(info.Name, "")...)
+	}
+	return facts
+}
+
+// acmmReviewRuleFacts lists the entries of the review-rules channel the
+// review-feedback sweep writes reviewer-stated rules into (#19046), or nil
+// when that channel is not connected.
+func acmmReviewRuleFacts(api *knowledge.KnowledgeAPI) []knowledge.Fact {
+	if api == nil {
+		return nil
+	}
+	store := api.GetVaultStore(reviewrules.VaultDir())
+	if store == nil {
+		return nil
+	}
+	return store.ListPages("")
+}
 
 // acmmRefreshDebounce is the floor under `?refresh=1` (#5877): an operator-
 // forced re-evaluation still returns the cached result when the cache is
@@ -154,6 +224,22 @@ type CriterionResult struct {
 	// counts toward the level; the dashboard labels it "file only, not
 	// verified".
 	FileOnly bool `json:"file_only,omitempty"`
+	// Unscored mirrors ACMMCriterion.Unscored: the row is listed as a
+	// practice, can still be filed as a gap issue, and counts toward no
+	// level total, CriteriaTotal or CriteriaPassed (#20125).
+	Unscored bool `json:"unscored,omitempty"`
+	// HiveUse and HiveUseNote mirror ACMMCriterion.HiveUse (#21514):
+	// whether the hive reads the criterion's files ("used"), another tool
+	// does ("other_tool"), or they are for people ("informational"), and
+	// where. They are information only and change no score.
+	HiveUse     ACMMHiveUse `json:"hive_use"`
+	HiveUseNote string      `json:"hive_use_note,omitempty"`
+	// Recommend, RecommendKind and RecommendReason are the advisory "hive
+	// recommends" verdict for a failing row (#21515, acmm_recommend.go).
+	// Empty on passed rows; they change no score and no selection.
+	Recommend       ACMMRecommendation `json:"recommend,omitempty"`
+	RecommendKind   ACMMRecommendKind  `json:"recommend_kind,omitempty"`
+	RecommendReason string             `json:"recommend_reason,omitempty"`
 }
 
 // ACMMIssueRequest is the payload for creating an ACMM gap issue.
@@ -168,6 +254,15 @@ type ACMMIssueRequest struct {
 }
 
 func (s *Server) handleACMMEvaluation(w http.ResponseWriter, r *http.Request) {
+	eval := s.acmmEvaluation(r.URL.Query().Get("refresh") == "1")
+	if r.URL.Query().Get("view") == "criteria" {
+		s.respondACMMCriteria(w, eval, r.URL.Query().Get("repo"))
+		return
+	}
+	jsonResponse(w, eval)
+}
+
+func (s *Server) acmmEvaluation(refresh bool) ACMMEvaluation {
 	opsLevel := s.detectCurrentLevel()
 	opsName := acmmLevelNames[opsLevel]
 	if opsName == "" {
@@ -180,7 +275,7 @@ func (s *Server) handleACMMEvaluation(w http.ResponseWriter, r *http.Request) {
 	// the request is served from cache when the entry is younger than the
 	// debounce window, so a forced refresh is rate-limited server-side.
 	ttl := acmmEvalTTL
-	if r.URL.Query().Get("refresh") == "1" {
+	if refresh {
 		ttl = acmmRefreshDebounce
 	}
 
@@ -195,8 +290,7 @@ func (s *Server) handleACMMEvaluation(w http.ResponseWriter, r *http.Request) {
 		result.OperationalName = opsName
 		result.OverallLevel = minInt(result.CodebaseLevel, opsLevel)
 		s.stampACMMIssueTracker(&result)
-		jsonResponse(w, result)
-		return
+		return result
 	}
 
 	s.acmmEvalMu.Lock()
@@ -208,8 +302,7 @@ func (s *Server) handleACMMEvaluation(w http.ResponseWriter, r *http.Request) {
 		result.OperationalName = opsName
 		result.OverallLevel = minInt(result.CodebaseLevel, opsLevel)
 		s.stampACMMIssueTracker(&result)
-		jsonResponse(w, result)
-		return
+		return result
 	}
 
 	// The evaluation is an optional dashboard read worth ~10-40 GitHub calls
@@ -230,8 +323,7 @@ func (s *Server) handleACMMEvaluation(w http.ResponseWriter, r *http.Request) {
 		result.OperationalName = opsName
 		result.OverallLevel = minInt(result.CodebaseLevel, opsLevel)
 		s.stampACMMIssueTracker(&result)
-		jsonResponse(w, result)
-		return
+		return result
 	}
 
 	eval := s.evaluateAllRepos()
@@ -243,7 +335,7 @@ func (s *Server) handleACMMEvaluation(w http.ResponseWriter, r *http.Request) {
 	s.acmmEvalCachedAt = time.Now()
 
 	s.stampACMMIssueTracker(&eval)
-	jsonResponse(w, eval)
+	return eval
 }
 
 // acmmAPIBudgetMode reads the hive's GitHub API budget mode; a var so tests
@@ -277,135 +369,6 @@ func (s *Server) stampACMMIssueTracker(eval *ACMMEvaluation) {
 	eval.IssueTracker = s.acmmIssueDestination(s.deps.Config.Governor.ACMM.EffectiveIssueTracker())
 }
 
-// handleACMMCreateIssue files an issue for a failed ACMM criterion — on
-// GitHub (the default) or, when governor.acmm.issue_tracker is work_source
-// and the backlog is Linear, on the Linear team mapped to the repo. The
-// request's `tracker` field overrides the config for one click.
-func (s *Server) handleACMMCreateIssue(w http.ResponseWriter, r *http.Request) {
-	if !requireOwnerRole(w, r) {
-		return
-	}
-
-	var req ACMMIssueRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
-		return
-	}
-
-	if req.Repo == "" || req.CriterionID == "" {
-		http.Error(w, "repo and criterion_id are required", http.StatusBadRequest)
-		return
-	}
-
-	var criterion *ACMMCriterion
-	for i := range universalCriteria {
-		if universalCriteria[i].ID == req.CriterionID {
-			criterion = &universalCriteria[i]
-			break
-		}
-	}
-	if criterion == nil {
-		http.Error(w, "unknown criterion", http.StatusBadRequest)
-		return
-	}
-
-	if s.deps == nil || s.deps.Config == nil {
-		http.Error(w, "config not loaded", http.StatusInternalServerError)
-		return
-	}
-	// Per-click override beats the configured default; an unknown value is
-	// the caller's mistake, not a reason to fall back to GitHub.
-	tracker, err := s.deps.Config.Governor.ACMM.ResolveACMMIssueTracker(req.Tracker)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	owner := s.deps.Config.Project.Org
-	if owner == "" {
-		http.Error(w, "org not configured", http.StatusInternalServerError)
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), acmmEvalTimeout)
-	defer cancel()
-
-	title, body := acmmIssueContent(criterion)
-	// A personal-account repo cannot turn on GitHub's merge queue, so its
-	// merge-queue ticket explains the serialized merge lane instead. Only this
-	// criterion pays for the owner lookup; organization repos keep today's
-	// ticket, as does any repo whose owner type cannot be read.
-	personalMergeQueue := criterion.ID == acmmMergeQueueID && s.acmmRepoOwnedByUser(ctx, owner, req.Repo)
-	if personalMergeQueue {
-		title, body = acmmMergeQueuePersonalIssueContent(criterion, req.Repo)
-	}
-
-	// Invocation-attribution trail: this issue is created by the hive on an
-	// operator's dashboard action — stamp the (config-gated) visible trailer
-	// and, after creation, record the (unconditional) audit entry: the same
-	// two layers the PR-request watcher applies (see pkg/github/attribution.go).
-	meta := github.InvocationMeta{Agent: github.AttributionAgentDashboard}
-	if s.deps.Config.Governor.AttributionTrailerEnabled() {
-		body = github.AppendTrailer(body, meta)
-	}
-
-	if s.acmmIssueDestination(tracker) == acmmIssueDestinationLinear {
-		s.createACMMLinearIssue(ctx, w, r, req.Repo, title, body, meta)
-		return
-	}
-
-	if s.deps.GHClient == nil {
-		http.Error(w, "GitHub client not available", http.StatusInternalServerError)
-		return
-	}
-	ghClient := s.deps.GHClient.GoGitHub()
-	if ghClient == nil {
-		http.Error(w, "GitHub client not initialized", http.StatusInternalServerError)
-		return
-	}
-
-	_, _, labelErr := ghClient.Issues.CreateLabel(ctx, owner, req.Repo, &gh.Label{
-		Name:        gh.Ptr(acmmIssueLabelName),
-		Description: gh.Ptr(acmmIssueLabelDesc),
-		Color:       gh.Ptr(acmmIssueLabelColor),
-	})
-	labelExists := labelErr == nil || strings.Contains(labelErr.Error(), "already_exists")
-
-	var labels []string
-	if labelExists {
-		labels = acmmIssueLabels(personalMergeQueue)
-	}
-
-	// The consolidating create reuses an open issue with the same subject or
-	// file set instead of filing a duplicate gap issue (#11578).
-	issue, err := s.deps.GHClient.CreateIssue(ctx, github.CreateIssueRequest{
-		Repo: owner + "/" + req.Repo, Title: title, Body: body, Labels: labels,
-		Origin: config.OriginSourceDashboard, ConsolidateOpen: true,
-	})
-	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to create issue: %v", err), http.StatusInternalServerError)
-		return
-	}
-	// Unconditional audit entry — written even with the trailer toggled off.
-	s.auditFromRequest(r, github.AuditActionHiveIssueCreated,
-		meta.AuditDetail(
-			"repo", owner+"/"+req.Repo,
-			"number", strconv.Itoa(issue.Number),
-			"url", issue.URL,
-			"tracker", acmmIssueDestinationGitHub,
-			"flow", "acmm-eval"), "")
-
-	jsonResponse(w, map[string]interface{}{
-		"tracker":      acmmIssueDestinationGitHub,
-		"issue_number": issue.Number,
-		"issue_url":    issue.URL,
-		"labels":       labels,
-	})
-}
-
-// Where an ACMM gap issue actually lands, after resolving
-// config.ACMMIssueTrackerWorkSource against the hive's work source. These
-// are the values of the `tracker` field in the /api/acmm/issue response and
-// of ACMMEvaluation.IssueTracker.
 const (
 	acmmIssueDestinationGitHub = "github"
 	acmmIssueDestinationLinear = "linear"
@@ -423,73 +386,19 @@ func (s *Server) acmmIssueDestination(tracker string) string {
 	return acmmIssueDestinationGitHub
 }
 
-// acmmLinearSource builds a Linear adapter from the hive's work_source
-// config for the issueCreate write. It is constructed per request — the
-// config can be edited live from the dashboard and the adapter is a thin
-// HTTP wrapper, so there is nothing worth caching.
-func (s *Server) acmmLinearSource() (*worksource.LinearSource, error) {
-	lc := s.deps.Config.Governor.WorkSource.Linear
-	if strings.TrimSpace(lc.APIKey) == "" {
-		return nil, fmt.Errorf("work_source.linear.api_key not configured")
-	}
-	if len(lc.Teams) == 0 {
-		return nil, fmt.Errorf("work_source.linear.teams is empty")
-	}
-	teams := make([]worksource.LinearTeamConfig, len(lc.Teams))
-	for i, t := range lc.Teams {
-		teams[i] = worksource.LinearTeamConfig{Key: t.Key, Repo: t.Repo}
-	}
-	return worksource.NewLinearSource(worksource.LinearConfig{
-		APIKey:  lc.APIKey,
-		Teams:   teams,
-		BaseURL: s.acmmLinearBaseURL,
-		Logger:  s.logger,
-	}, nil), nil
-}
-
-// createACMMLinearIssue files the gap issue on the Linear team mapped to
-// repo (see LinearSource.TeamForRepo) and writes the same audit entry the
-// GitHub path does, with tracker=linear so the trail says where it went.
-func (s *Server) createACMMLinearIssue(ctx context.Context, w http.ResponseWriter, r *http.Request, repo, title, body string, meta github.InvocationMeta) {
-	src, err := s.acmmLinearSource()
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Linear issue tracker not available: %v", err), http.StatusInternalServerError)
-		return
-	}
-	team, ok := src.TeamForRepo(repo)
-	if !ok {
-		http.Error(w, "Linear issue tracker not available: no teams configured", http.StatusInternalServerError)
-		return
-	}
-	issue, err := src.CreateIssue(ctx, team.Key, title, body)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to create issue: %v", err), http.StatusInternalServerError)
-		return
-	}
-	s.auditFromRequest(r, github.AuditActionHiveIssueCreated,
-		meta.AuditDetail(
-			"repo", s.deps.Config.Project.Org+"/"+repo,
-			"number", strconv.Itoa(issue.Number),
-			"identifier", issue.Identifier,
-			"url", issue.URL,
-			"tracker", acmmIssueDestinationLinear,
-			"team", team.Key,
-			"flow", "acmm-eval"), "")
-
-	jsonResponse(w, map[string]interface{}{
-		"tracker":      acmmIssueDestinationLinear,
-		"issue_number": issue.Number,
-		"identifier":   issue.Identifier,
-		"issue_url":    issue.URL,
-		"team":         team.Key,
-	})
-}
-
 // acmmIssueContent renders the title and Markdown body of a gap issue for
 // criterion. It is tracker-agnostic: GitHub and Linear receive byte-identical
 // text (before the attribution trailer), so an operator switching trackers
 // sees the same issue either way.
 func acmmIssueContent(criterion *ACMMCriterion) (title, body string) {
+	return acmmIssueContentFor(criterion, nil, "")
+}
+
+// acmmIssueContentFor is acmmIssueContent for one repository of the hive
+// described by cfg: its hive-use line and "How to fix" say whether this hive
+// reads what the issue asks for in that repository (#22276). A nil cfg gives
+// the catalogue's static text.
+func acmmIssueContentFor(criterion *ACMMCriterion, cfg *config.Config, fullRepo string) (title, body string) {
 	levelName := acmmLevelNames[criterion.Level]
 	if levelName == "" {
 		levelName = "Unknown"
@@ -497,36 +406,100 @@ func acmmIssueContent(criterion *ACMMCriterion) (title, body string) {
 
 	title = fmt.Sprintf("[ACMM L%d] Add %s", criterion.Level, criterion.Name)
 
-	var patternsStr strings.Builder
-	for _, p := range criterion.Patterns {
-		patternsStr.WriteString(fmt.Sprintf("- `%s`\n", p))
+	advance := fmt.Sprintf("Adding any one of these will satisfy this criterion and help the repository "+
+		"advance to ACMM Level %d (%s).", criterion.Level, levelName)
+	if !criterion.Scored() {
+		advance = "This criterion is listed as a recommended practice and is not scored: " +
+			"adding one of these does not change the repository's ACMM level, and a repository " +
+			"without them can still pass every level."
 	}
 
-	body = fmt.Sprintf("## ACMM Gap: %s\n\n"+
+	howToFix := acmmIssueHowToFix(criterion)
+	if criterion.ID == acmmCrossSessionKnowledgeID && !acmmKnowledgeIndexed(cfg, fullRepo) {
+		howToFix = "This hive will not read this repository's `docs/knowledge/`: it indexes that folder with no " +
+			"configuration only in its primary repository, and only while `knowledge.git_sources` is empty. " +
+			"For the hive to read it, an operator must add this repository as a `knowledge.git_sources` entry. " +
+			"Without that, the folder is notes for people and other tools only.\n\n" + howToFix
+	}
+	hiveUse, hiveUseNote := criterion.HiveUseFor(cfg, fullRepo)
+
+	// The summary, recommended file, "Do not change" list and check step
+	// give the contributor agent that picks the issue up something to
+	// choose by and a way to verify its change (#22275).
+	body = fmt.Sprintf("%s\n\n"+
+		"## ACMM Gap: %s\n\n"+
 		"**Level:** L%d %s\n"+
 		"**Category:** %s\n"+
-		"**Criterion ID:** `%s`\n\n"+
+		"**Criterion ID:** `%s`\n"+
+		"%s\n\n"+
 		"### What's needed\n\n"+
-		"This repository is missing one of the following files or directories:\n\n"+
-		"%s\n"+
-		"Adding any one of these will satisfy this criterion and help the repository "+
-		"advance to ACMM Level %d (%s).\n\n"+
+		"%s\n\n"+
 		"### Why it matters\n\n"+
 		"%s\n\n"+
 		"### How to fix\n\n"+
-		"Create one of the files listed above. The ACMM evaluation checks for file existence — "+
-		"the content can follow your project's conventions.\n\n"+
+		"%s%s\n\n"+
+		"### Do not change\n\n"+
+		"%s\n\n"+
+		"### Check\n\n"+
+		"%s\n\n"+
 		"---\n"+
 		"*Opened by Hive ACMM Evaluation*",
+		acmmIssueSummaryLine(criterion),
 		criterion.Name,
 		criterion.Level, levelName,
 		criterion.Category,
 		criterion.ID,
-		patternsStr.String(),
-		criterion.Level, levelName,
+		acmmHiveUseLine(hiveUse, hiveUseNote),
+		acmmIssueWhatsNeeded(criterion, advance),
 		acmmCriterionWhyItMatters(criterion.Level, criterion.Category),
+		howToFix,
+		acmmIssueHiveReadsNote(hiveUse),
+		acmmIssueDoNotChange(criterion),
+		acmmIssueCheckStep(criterion),
 	)
 	return title, body
+}
+
+// acmmCriterionHowToFix is the "How to fix" paragraph of a gap issue. Most
+// criteria ask for one of the listed files. The review-apply criterion
+// matches workflow file names only, and the workflow it asks for takes
+// reviewer text as model input with a token that can push, so its issue
+// names the alternatives instead of telling an agent to add that workflow.
+// The cross-session-knowledge criterion credits several paths, but Hive's
+// knowledge store reads only some of them with no configuration, so its
+// issue names the path Hive indexes at boot (#20128).
+func acmmCriterionHowToFix(criterion *ACMMCriterion) string {
+	if criterion.ID == acmmCrossSessionKnowledgeID {
+		return "Create `docs/knowledge/` and add at least one fact. When `knowledge.git_sources` is unset, " +
+			"Hive adds the primary repository's `docs/knowledge/` (or `src/docs/knowledge/`) as a git " +
+			"knowledge source at boot and indexes it with no further configuration. " +
+			"Each fact is a Markdown file (`.md` or `.markdown`) with YAML front matter; Hive's indexer reads " +
+			"no other file type, so `knowledge.jsonl` passes this criterion but gives Hive's agents no facts. " +
+			"`.knowledge/` and `docs/reflections/` are indexed only after you add them as a knowledge git source. " +
+			"The ACMM evaluation checks for existence only and does not read the content."
+	}
+	if criterion.ID == acmmReviewApplyID {
+		return "The ACMM evaluation matches these workflow file names only and does not read their content. " +
+			"A workflow that applies review feedback takes reviewer text as model input and needs a token " +
+			"that can push to the repository, so it adds a second trust boundary. " +
+			"Two alternatives satisfy this criterion without one: Hive's review-fix loop passes it when Hive " +
+			"has requested changes on a PR and then reviewed a new head of that PR within the last " +
+			fmt.Sprintf("%d days", acmmHiveAgentLoopLookbackDay) +
+			", and a `.acmm.yml` waiver at the repository root can declare that the work happens elsewhere " +
+			"(see Hive's `acmm-waivers.md` documentation; a waiver marks the row but does not advance a level)."
+	}
+	// The example file name is a concrete branch name, not a <branch-name>
+	// placeholder: CreateIssue refuses a body that still carries an
+	// angle-bracket template placeholder, so a placeholder here made these
+	// gap issues impossible to file (#22269).
+	switch criterion.ID {
+	case acmmSessionSummaryID, acmmSessionContinuityID:
+		return acmmPerPRNotesHowToFix(".claude/sessions/" + acmmPerPRNotesExampleBranch + ".md")
+	case acmmCorrectionCaptureID:
+		return acmmPerPRNotesHowToFix(".claude/memory/corrections/" + acmmPerPRNotesExampleBranch + ".md")
+	}
+	return "Create one of the files listed above. The ACMM evaluation checks for file existence — " +
+		"the content can follow your project's conventions."
 }
 
 func acmmCriterionWhyItMatters(level int, category string) string {
@@ -612,6 +585,10 @@ func (s *Server) evaluateAllRepos() ACMMEvaluation {
 		activitySnap, activityReady = s.deps.Activity.Snapshot()
 	}
 	now := time.Now()
+	reviewArtifact, reviewErr := acmmLoadReviewArtifact()
+	reviewReady := reviewErr == nil
+	knowledgeCredited, knowledgeReason := hiveKnowledgeStoreCredit(s.knowledgePrimerStatus(),
+		acmmGitSourceFacts(s.deps.Knowledge), acmmReviewRuleFacts(s.deps.Knowledge))
 
 	for _, repo := range repos {
 		ctx, cancel := context.WithTimeout(context.Background(), acmmPerRepoTimeout)
@@ -629,7 +606,9 @@ func (s *Server) evaluateAllRepos() ACMMEvaluation {
 				Patterns: c.Patterns,
 				Passed:   passed,
 				Repo:     repo,
+				Unscored: c.Unscored,
 			}
+			res.HiveUse, res.HiveUseNote = c.HiveUseFor(s.deps.Config, owner+"/"+repo)
 			// A waiver is only consulted when detection failed, so a repo
 			// that later adds the real file stops depending on it silently
 			// and the declaration becomes a no-op rather than a lie.
@@ -652,6 +631,32 @@ func (s *Server) evaluateAllRepos() ACMMEvaluation {
 					res.SatisfiedReason = reason
 				}
 			}
+			// Hive's own review-fix loop is verified evidence held by Hive,
+			// so unlike a waiver it counts as detected. It is consulted only
+			// when no file was found, and it replaces a waiver because it is
+			// the stronger claim.
+			if !passed && c.ID == acmmReviewApplyID && reviewReady {
+				if ok, reason := hiveReviewFixLoopCredit(reviewArtifact, owner+"/"+repo, now); ok {
+					res.Passed = true
+					res.Waived = false
+					res.WaiverSatisfiedBy = ""
+					res.WaiverReason = ""
+					res.SatisfiedBy = acmmHiveReviewFixLoopProvider
+					res.SatisfiedReason = reason
+				}
+			}
+			// Hive's own knowledge store is the same kind of verified evidence
+			// for cross-session knowledge (#20128): kicks are primed from it,
+			// and it holds reviewed facts. It is hive-wide, so it credits every
+			// repository alike.
+			if !passed && c.ID == acmmCrossSessionKnowledgeID && knowledgeCredited {
+				res.Passed = true
+				res.Waived = false
+				res.WaiverSatisfiedBy = ""
+				res.WaiverReason = ""
+				res.SatisfiedBy = acmmHiveKnowledgeStoreProvider
+				res.SatisfiedReason = knowledgeReason
+			}
 			results = append(results, res)
 			if res.Passed {
 				aggPassed[c.ID] = true
@@ -670,7 +675,12 @@ func (s *Server) evaluateAllRepos() ACMMEvaluation {
 				}
 			}
 		}
+		facts := acmmRecommendFactsFor(s.deps.Config, owner+"/"+repo, dirCache)
+		if acmmNeedsBranchRules(results, facts) {
+			s.addACMMBranchRules(ctx, owner, repo, &facts)
+		}
 		cancel()
+		annotateACMMRecommendations(results, facts)
 
 		scored := s.scoreResults(results)
 		repoEvals = append(repoEvals, RepoEvaluation{
@@ -696,7 +706,9 @@ func (s *Server) evaluateAllRepos() ACMMEvaluation {
 			Category: c.Category,
 			Patterns: c.Patterns,
 			Passed:   aggPassed[c.ID],
+			Unscored: c.Unscored,
 		}
+		row.HiveUse, row.HiveUseNote = acmmAggregateHiveUse(c, s.deps.Config, owner, repos)
 		// Mark the aggregate waived only when no repo detected the real
 		// thing. One repo holding the file makes the fleet-wide claim true
 		// on its own, and a waiver elsewhere should not dilute that.
@@ -717,9 +729,25 @@ func (s *Server) evaluateAllRepos() ACMMEvaluation {
 		aggResults = append(aggResults, row)
 	}
 
+	annotateACMMAggregateRecommendations(aggResults, repoEvals)
 	eval := s.scoreResults(aggResults)
 	eval.RepoResults = repoEvals
 	return eval
+}
+
+// acmmAggregateHiveUse is the fleet-wide hive-use marker: "used" when the
+// hive reads the criterion's files in any evaluated repository, otherwise
+// the first repository's marker (#22276).
+func acmmAggregateHiveUse(c ACMMCriterion, cfg *config.Config, owner string, repos []string) (ACMMHiveUse, string) {
+	if len(repos) == 0 {
+		return c.HiveUse()
+	}
+	for _, repo := range repos {
+		if use, note := c.HiveUseFor(cfg, owner+"/"+repo); use == ACMMHiveUseUsed {
+			return use, note
+		}
+	}
+	return c.HiveUseFor(cfg, owner+"/"+repos[0])
 }
 
 // prefetchDirectories fetches directory listings for parent dirs that
@@ -787,6 +815,86 @@ func (s *Server) checkCriterion(ctx context.Context, owner, repo string, c ACMMC
 			return true
 		}
 	}
+	if c.AnyDepth {
+		return s.nestedPatternExists(ctx, owner, repo, c.Patterns, dirCache)
+	}
+	return false
+}
+
+// acmmTreeCacheKey is the dirCache slot holding the recursive repo tree. It
+// cannot collide with a directory path because it contains a NUL byte.
+const acmmTreeCacheKey = "\x00tree"
+
+// acmmNestedMaxDepth caps how many path segments below the repo root a
+// nested directory match may sit.
+const acmmNestedMaxDepth = 6
+
+// acmmNestedExcludedDirs are never searched for nested matches: vendored or
+// generated trees would otherwise satisfy criteria for repos that have none.
+var acmmNestedExcludedDirs = map[string]bool{
+	"node_modules": true, "vendor": true, "third_party": true, ".git": true,
+}
+
+// nestedPatternExists reports whether any directory pattern (for example
+// "tests/") exists below the repo root, using one recursive tree listing
+// shared across criteria. File patterns and globs are skipped: config files
+// such as codecov.yml are only read from fixed locations, and workflow globs
+// only match the root .github/workflows directory. When the tree is
+// truncated or cannot be fetched the answer is false (root-only behavior).
+func (s *Server) nestedPatternExists(ctx context.Context, owner, repo string, patterns []string, dirCache map[string]map[string]bool) bool {
+	paths, ok := dirCache[acmmTreeCacheKey]
+	if !ok {
+		paths = map[string]bool{}
+		cacheable := false
+		if ghClient := s.deps.GHClient.GoGitHub(); ghClient != nil {
+			ref := "HEAD"
+			if r, _, err := ghClient.Repositories.Get(ctx, owner, repo); err == nil && r.GetDefaultBranch() != "" {
+				ref = r.GetDefaultBranch()
+			}
+			tree, _, err := ghClient.Git.GetTree(github.WithRESTCaller(ctx, "hive:acmm_tree"), owner, repo, ref, true)
+			if err == nil {
+				cacheable = true
+				if !tree.GetTruncated() {
+					for _, e := range tree.Entries {
+						paths[e.GetPath()] = true
+					}
+				}
+			}
+		}
+		// Cache only definitive results so a transient error is retried.
+		if dirCache != nil && cacheable {
+			dirCache[acmmTreeCacheKey] = paths
+		}
+	}
+	for _, pattern := range patterns {
+		if !strings.HasSuffix(pattern, "/") || strings.ContainsAny(pattern, "*?[") {
+			continue
+		}
+		clean := strings.TrimSuffix(pattern, "/")
+		for p := range paths {
+			if nestedDirMatch(p, clean) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// nestedDirMatch reports whether path p contains directory name dir as a
+// segment below the root, outside excluded trees and within the depth cap.
+func nestedDirMatch(p, dir string) bool {
+	segs := strings.Split(p, "/")
+	if len(segs) > acmmNestedMaxDepth {
+		segs = segs[:acmmNestedMaxDepth]
+	}
+	for i, seg := range segs {
+		if acmmNestedExcludedDirs[seg] {
+			return false
+		}
+		if seg == dir && i > 0 {
+			return true
+		}
+	}
 	return false
 }
 
@@ -805,6 +913,117 @@ func hiveAgentLoopCredit(snap collect.ActivitySnapshot, ready bool, fullRepo str
 		return true, fmt.Sprintf("managed repo with Hive agent activity in the last %d days", acmmHiveAgentLoopLookbackDay)
 	}
 	return false, ""
+}
+
+// hiveKnowledgeStoreCredit reports whether Hive's own knowledge store
+// satisfies acmm:cross-session-knowledge: the kick primer is registered, so
+// agent sessions are primed from the store, and the store holds at least one
+// approved fact that a person reviewed. Only two origins count: git-source
+// facts, which reached the repository through a merged commit, and reviewer
+// rules from the review-rules channel. Bead-synth facts and every other
+// vault are left out, because the bead synthesizer writes approved facts with
+// no human review.
+func hiveKnowledgeStoreCredit(primer KnowledgePrimerStatus, gitFacts, ruleFacts []knowledge.Fact) (bool, string) {
+	if !primer.Registered {
+		return false, ""
+	}
+	git := 0
+	for _, f := range gitFacts {
+		if f.EffectiveState() == knowledge.StateApproved {
+			git++
+		}
+	}
+	rules := 0
+	for _, f := range ruleFacts {
+		if f.Type == knowledge.PinnedFactType && f.EffectiveState() == knowledge.StateApproved {
+			rules++
+		}
+	}
+	if git+rules == 0 {
+		return false, ""
+	}
+	return true, fmt.Sprintf("Hive primes agent kicks from its knowledge store, which holds %d approved git-source fact(s) and %d approved reviewer rule(s); bead-synth facts are not counted, and the store is hive-wide rather than per repository", git, rules)
+}
+
+// hiveReviewFixLoopCredit reports whether Hive's recorded review verdicts
+// show its review-fix loop at work in fullRepo: for one PR, an aggregate that
+// asked for changes (changes_requested or reject) at head A, and an aggregate
+// at a different head B whose earliest report arrived after the latest report
+// for head A and within the lookback window. That is, Hive asked for changes,
+// the PR got a new head, and Hive reviewed that head. Only PRs Hive itself
+// wrote count: on a contributor PR a person may have pushed the fix, which is
+// no evidence that an agent applied review feedback.
+func hiveReviewFixLoopCredit(art review.Artifact, fullRepo string, now time.Time) (bool, string) {
+	if fullRepo == "" {
+		return false, ""
+	}
+	cutoff := now.Add(-time.Duration(acmmHiveAgentLoopLookbackDay) * 24 * time.Hour)
+	byPR := make(map[int][]review.Aggregate)
+	for _, agg := range art.Items {
+		if agg.Number <= 0 || agg.HeadSHA == "" || !strings.EqualFold(agg.Repo, fullRepo) {
+			continue
+		}
+		byPR[agg.Number] = append(byPR[agg.Number], agg)
+	}
+	numbers := make([]int, 0, len(byPR))
+	for n := range byPR {
+		numbers = append(numbers, n)
+	}
+	sort.Ints(numbers)
+	for _, n := range numbers {
+		aggs := byPR[n]
+		if !reviewFixLoopHiveAuthored(aggs) {
+			continue
+		}
+		for _, a := range aggs {
+			if a.Verdict != review.VerdictChangesRequested && a.Verdict != review.VerdictReject {
+				continue
+			}
+			latestA, ok := reviewReceiptBound(a.ReportReceipts, true)
+			if !ok {
+				continue
+			}
+			for _, b := range aggs {
+				if review.SameHeadSHA(b.HeadSHA, a.HeadSHA) {
+					continue
+				}
+				earliestB, ok := reviewReceiptBound(b.ReportReceipts, false)
+				if !ok || !earliestB.After(latestA) || earliestB.Before(cutoff) {
+					continue
+				}
+				return true, fmt.Sprintf("Hive requested changes on PR #%d and reviewed a new head within the last %d days", n, acmmHiveAgentLoopLookbackDay)
+			}
+		}
+	}
+	return false, ""
+}
+
+// reviewFixLoopHiveAuthored reports whether any recorded aggregate for the PR
+// knows it to be Hive-authored.
+func reviewFixLoopHiveAuthored(aggs []review.Aggregate) bool {
+	for _, a := range aggs {
+		if a.HiveAuthoredKnown && a.HiveAuthored {
+			return true
+		}
+	}
+	return false
+}
+
+// reviewReceiptBound returns the latest (latest=true) or earliest arrival
+// time among receipts, ignoring zero times. ok is false when none is set.
+func reviewReceiptBound(receipts []review.ReportReceipt, latest bool) (time.Time, bool) {
+	var bound time.Time
+	found := false
+	for _, r := range receipts {
+		if r.ReceivedAt.IsZero() {
+			continue
+		}
+		if !found || (latest && r.ReceivedAt.After(bound)) || (!latest && r.ReceivedAt.Before(bound)) {
+			bound = r.ReceivedAt
+			found = true
+		}
+	}
+	return bound, found
 }
 
 func newestHiveActivity(repo collect.RepoActivity) time.Time {
@@ -934,6 +1153,8 @@ func acmmKnownMissing(dirCache map[string]map[string]bool, dir string) bool {
 }
 
 // scoreResults calculates per-level scores and the overall codebase level.
+// Unscored results stay in CriteriaResults for the panel but are left out of
+// every total, so they neither raise nor lower a level (#20125).
 func (s *Server) scoreResults(results []CriterionResult) ACMMEvaluation {
 	type levelBucket struct {
 		total    int
@@ -942,8 +1163,12 @@ func (s *Server) scoreResults(results []CriterionResult) ACMMEvaluation {
 	}
 	buckets := make(map[int]*levelBucket)
 
-	totalPassed := 0
+	totalPassed, totalScored := 0, 0
 	for _, r := range results {
+		if r.Unscored {
+			continue
+		}
+		totalScored++
 		b, ok := buckets[r.Level]
 		if !ok {
 			b = &levelBucket{}
@@ -1021,7 +1246,7 @@ func (s *Server) scoreResults(results []CriterionResult) ACMMEvaluation {
 	return ACMMEvaluation{
 		CodebaseLevel:     codebaseLevel,
 		CodebaseLevelName: codeLevelName,
-		CriteriaTotal:     len(results),
+		CriteriaTotal:     totalScored,
 		CriteriaPassed:    totalPassed,
 		LastEvaluatedAt:   time.Now().UTC().Format(time.RFC3339),
 		Levels:            levelScores,

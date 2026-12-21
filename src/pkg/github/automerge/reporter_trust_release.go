@@ -26,21 +26,29 @@ const reporterTrustReleaseMarker = "<!-- hive:reporter-trust-release -->"
 // cleared it. The second result is the gate's notice when one was read.
 // nil, nil when nothing about the hold could be read.
 func (c *Engine) holdProvenance(ctx context.Context, owner, repo string, number int, holdLabel string) (*stagelabels.HoldProvenance, *hgithub.ReporterTrustHoldNotice, error) {
-	prov, notice, err := c.readHoldProvenance(ctx, owner, repo, number, holdLabel)
-	if prov != nil && !strings.EqualFold(holdLabel, hgithub.LegacyHiveHoldLabel) {
-		prov.Label = holdLabel
-	}
+	prov, notice, _, err := c.holdProvenanceWithComments(ctx, owner, repo, number, holdLabel)
 	return prov, notice, err
 }
 
-func (c *Engine) readHoldProvenance(ctx context.Context, owner, repo string, number int, holdLabel string) (*stagelabels.HoldProvenance, *hgithub.ReporterTrustHoldNotice, error) {
+// holdProvenanceWithComments is holdProvenance that also returns the PR's
+// complete comment list it read (nil when it could not), so the stage pass's
+// human-merge-path lifts do not list the comments a second time.
+func (c *Engine) holdProvenanceWithComments(ctx context.Context, owner, repo string, number int, holdLabel string) (*stagelabels.HoldProvenance, *hgithub.ReporterTrustHoldNotice, []*gh.IssueComment, error) {
+	prov, notice, comments, err := c.readHoldProvenance(ctx, owner, repo, number, holdLabel)
+	if prov != nil && !strings.EqualFold(holdLabel, hgithub.LegacyHiveHoldLabel) {
+		prov.Label = holdLabel
+	}
+	return prov, notice, comments, err
+}
+
+func (c *Engine) readHoldProvenance(ctx context.Context, owner, repo string, number int, holdLabel string) (*stagelabels.HoldProvenance, *hgithub.ReporterTrustHoldNotice, []*gh.IssueComment, error) {
 	if c == nil || c.gh == nil || c.transport == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	appBot := strings.TrimSpace(c.transport.AppBotLogin())
 	comments, err := c.listAllIssueComments(ctx, owner, repo, number)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var notice *hgithub.ReporterTrustHoldNotice
 	if n, ok := hgithub.ReporterTrustNoticeFromComments(comments, appBot); ok {
@@ -48,44 +56,58 @@ func (c *Engine) readHoldProvenance(ctx context.Context, owner, repo string, num
 	}
 	latest, err := c.latestLabelEvent(ctx, owner, repo, number, holdLabel)
 	if err != nil {
-		return nil, notice, err
+		return nil, notice, comments, err
 	}
 	if latest != nil && latest.GetEvent() == "unlabeled" {
 		// The current label, if any, postdates what the events show; say
 		// nothing rather than attribute it to a stale actor.
-		return nil, notice, nil
+		return nil, notice, comments, nil
 	}
 	if latest == nil {
 		if notice == nil {
-			return nil, nil, nil
+			return nil, nil, comments, nil
 		}
 		prov := notice.Finding.HoldProvenance(notice.PostedAt)
-		return prov, notice, nil
+		return prov, notice, comments, nil
 	}
 	actor := strings.ToLower(strings.TrimSpace(hgithub.SafeGetLogin(latest.GetActor())))
 	since := latest.GetCreatedAt().Time
 	if actor == "" || !strings.EqualFold(actor, appBot) {
-		return &stagelabels.HoldProvenance{By: actor, Source: stagelabels.HoldSourceLabel, Since: since}, notice, nil
+		return &stagelabels.HoldProvenance{By: actor, Source: stagelabels.HoldSourceLabel, Since: since}, notice, comments, nil
 	}
 	// The hive set it. The reporter-trust notice explains it when it is the
 	// hive's reason on record (posted around the label, never before an
 	// intervening unlabel — latestLabelEvent already ruled that out).
 	if notice != nil && !notice.PostedAt.Before(since.Add(-reporterTrustNoticeSlack)) {
-		return notice.Finding.HoldProvenance(since), notice, nil
+		return notice.Finding.HoldProvenance(since), notice, comments, nil
 	}
-	// The human-merge-path refusal posts its notice once per PR and re-adds
-	// the label on later heads, so its notice explains the hold whenever the
-	// App wrote it (projectbluefin/utah#1097: told "the lane merges on its
-	// next pass" while the notice said a person must merge it).
-	if humanMergePathNoticed(comments, appBot) {
+	// The human-merge-path rule now applies hgithub.HumanMergePathLabel,
+	// never `hold` (humanMergePathLabelProvenance). A `hold` the App wrote
+	// beside the notice from when the rule applied `hold` is that rule's
+	// until the boot migration swaps it, and reads as a person's merge
+	// (projectbluefin/utah#1097: told "the lane merges on its next pass"
+	// while the notice said a person must merge it). A newer notice explains
+	// no hold.
+	if strings.EqualFold(holdLabel, hgithub.LegacyHumanMergePathHoldLabel) && legacyHumanMergePathNoticed(comments, appBot) {
 		return &stagelabels.HoldProvenance{By: stagelabels.HoldByHive, Source: stagelabels.HoldSourceHumanMergePath,
-			Reason: "it changes " + stagelabels.HumanMergePathReason, Since: since}, notice, nil
+			Reason: "it changes " + stagelabels.HumanMergePathReason, Since: since}, notice, comments, nil
 	}
-	return &stagelabels.HoldProvenance{By: stagelabels.HoldByHive, Source: stagelabels.HoldSourceLabel, Since: since}, notice, nil
+	return &stagelabels.HoldProvenance{By: stagelabels.HoldByHive, Source: stagelabels.HoldSourceLabel, Since: since}, notice, comments, nil
+}
+
+// legacyHumanMergePathNoticed reports whether the App posted the
+// human-merge-path notice from when the rule applied `hold`.
+func legacyHumanMergePathNoticed(comments []*gh.IssueComment, appBot string) bool {
+	for _, cm := range comments {
+		if cm != nil && strings.EqualFold(hgithub.SafeGetLogin(cm.GetUser()), appBot) && hgithub.IsLegacyHumanMergePathHoldNotice(cm.GetBody()) {
+			return true
+		}
+	}
+	return false
 }
 
 // humanMergePathNoticed reports whether the App posted the human-merge-path
-// hold notice on the thread.
+// notice on the thread.
 func humanMergePathNoticed(comments []*gh.IssueComment, appBot string) bool {
 	for _, cm := range comments {
 		if cm != nil && strings.EqualFold(hgithub.SafeGetLogin(cm.GetUser()), appBot) && strings.Contains(cm.GetBody(), hgithub.HumanMergePathMarker) {
@@ -93,6 +115,38 @@ func humanMergePathNoticed(comments []*gh.IssueComment, appBot string) bool {
 		}
 	}
 	return false
+}
+
+// humanMergePathLabelProvenance reports whether the human-merge-path rule
+// put hgithub.HumanMergePathLabel on PR number: the App posted the rule's
+// notice on the thread and the newest labeled or unlabeled event for the
+// label is the App's application. The rule posts its notice once per PR and
+// re-adds the label on later heads, so the notice explains every App
+// application. A label a person added (or re-added) last is theirs: false.
+// It also returns the PR's complete comment list it read, for the lifts.
+func (c *Engine) humanMergePathLabelProvenance(ctx context.Context, owner, repo string, number int) (bool, []*gh.IssueComment, error) {
+	if c == nil || c.gh == nil || c.transport == nil {
+		return false, nil, nil
+	}
+	appBot := strings.TrimSpace(c.transport.AppBotLogin())
+	if appBot == "" {
+		return false, nil, nil
+	}
+	comments, err := c.listAllIssueComments(ctx, owner, repo, number)
+	if err != nil {
+		return false, nil, err
+	}
+	if !humanMergePathNoticed(comments, appBot) {
+		return false, comments, nil
+	}
+	latest, err := c.latestLabelEvent(ctx, owner, repo, number, hgithub.HumanMergePathLabel)
+	if err != nil {
+		return false, comments, err
+	}
+	if latest == nil || latest.GetEvent() != "labeled" {
+		return false, comments, nil
+	}
+	return strings.EqualFold(strings.TrimSpace(hgithub.SafeGetLogin(latest.GetActor())), appBot), comments, nil
 }
 
 // reporterTrustNoticeSlack is how far before the `hold` label event the

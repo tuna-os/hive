@@ -36,8 +36,16 @@ clone, fetch, and push against the configured GitHub host):
 | `agent` | both | Agent name - `HIVE_AGENT` (gh) / `AGENT` (git); `"unknown"` when unset. |
 | `uid` | both | Numeric UID of the writing process (`id -u`). |
 | `op` | both | `"gh"` or `"git-credential"`. |
-| `cmd` | `op:"gh"` only | The full command line, `"gh "` + all arguments verbatim. |
+| `cmd` | `op:"gh"` only | The full command line, `"gh "` + all arguments verbatim, cut to fit the size bound below. |
+| `cmd_bytes` | `op:"gh"`, truncated `cmd` only | The original byte length of `cmd` before it was cut. |
 | `host` | `op:"git-credential"` only | The host git asked a credential for; `"unknown"` when git sent none. |
+
+Each event is size bounded (#23387). The wrapper cuts a `cmd` longer than
+6144 bytes, and the hive ingester reads spool files up to 64 KiB and cuts
+`cmd` again so every log line fits 8 KiB (`tokenAccessMaxEventBytes`). A cut
+`cmd` keeps the command and its leading arguments and ends in
+` ...[truncated]`, with `cmd_bytes` holding the original length. Only a spool
+file over 64 KiB, or an event still over 8 KiB without its `cmd`, is dropped.
 
 `cmd` is recorded **verbatim and unredacted** - it includes `--title`,
 `--body`, repo names, and anything else the agent passed on the command line.
@@ -104,6 +112,35 @@ the relay's secret patterns become `[redacted]`), the real exit status is
 recorded, and nothing leaves the machine. They are written by a `gh`/`git`
 `PATH` shim that the relay prepends only to the environment of the CLI it
 launches.
+
+## Hash chain
+
+Since [#19439](https://github.com/hivecommons/hive/issues/19439) the hive
+seals every row it ingests with the same hash chain as
+[`/data/audit.jsonl`](audit-log.md#hash-chain): each row gains `seq`,
+`prev_hash` and `row_hash` (SHA-256 over the row's RFC 8785 canonical JSON,
+`row_hash` removed). Rows are written in that canonical form, so key order
+in the file is sorted. Chain fields an agent puts in its own event are
+overwritten; an agent cannot choose its place in the chain.
+
+- Rows from before the upgrade carry no chain fields and are reported as
+  legacy rows. The first row the hive ingests afterwards starts the chain
+  (`seq` 1, no `prev_hash`) and is its genesis checkpoint.
+- The hive reads the head from the file once per process and then keeps it in
+  memory. If the file is rewritten while the hive runs, the next row still
+  links to the head the hive remembers, so the rewrite shows up as a break.
+- The log is lost when the container is recreated (see below); the chain then
+  starts again at `seq` 1 on the new file.
+
+Verify it with:
+
+```sh
+hive audit-verify --token-access [--json]
+```
+
+Exit status: 0 intact, 1 problems found, 2 the log could not be read. Unlike
+the audit log, the hub holds no copy of this chain's head yet, so a cut-off
+tail or a fully rebuilt chain is not visible to the verifier.
 
 ## What it does NOT capture
 

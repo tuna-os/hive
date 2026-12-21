@@ -37,10 +37,34 @@ func authorizedUsersForHiveID(hiveID string) []string {
 // entry with no known human name is simply absent, and the spoke's own
 // rendering falls back to the raw key exactly as it does today for a key with
 // no map entry at all.
+//
+// An INCOMPLETE user-store scan also returns nil, nil — but only for a
+// bounded number of consecutive scans: a list short one login reads as that
+// login's revocation on the spoke, and one short list was enough for a hive
+// to adopt an owner's PR (hivecommons/hive#25018). Sending nothing leaves
+// every spoke with the list it already has while the hub retries. The hold is
+// bounded (hivecommons/hive#25035) because an unbounded one froze real
+// revocations behind any single unreadable record: once the hold has lasted
+// HIVE_HUB_ACCESS_HOLD_FOR (default 30m; time, not scans, because every hive's
+// heartbeat scans) the list built from the readable records IS delivered, an
+// admin alert names the unreadable files (see access_list_hold.go), and the
+// spoke's 30-minute owner grace covers the shorter list on its side. An
+// unreadable user-store DIRECTORY never ends the hold: no record was read, so
+// that list would revoke every member. The alert and the hold clear on the
+// next complete scan.
 func authorizedUsersAndNamesForHiveID(hiveID string) ([]string, map[string]string) {
 	h := loadSaaSHive(hiveID)
 	if h == nil {
 		return nil, nil
+	}
+	scan := scanSaaSUserStore()
+	if !scan.Complete {
+		if !hubAccessListHold.noteIncomplete(scan, accessHoldNow()) {
+			return nil, nil
+		}
+		// Hold expired: fall through and deliver the readable records' list.
+	} else {
+		hubAccessListHold.noteComplete()
 	}
 	out := make([]string, 0, 4)
 	names := make(map[string]string, 4)
@@ -55,7 +79,7 @@ func authorizedUsersAndNamesForHiveID(hiveID string) ([]string, map[string]strin
 		seen[strings.ToLower(h.Owner)] = true
 		addName(h.Owner, loadSaaSUser(h.Owner))
 	}
-	for _, u := range listAllSaaSUsers() {
+	for _, u := range scan.Users {
 		role, ok := u.Hives[hiveID]
 		if !ok || u.GitHubUsername == "" {
 			continue
@@ -109,6 +133,13 @@ type HiveAccessEntry struct {
 	// for a non-GitHub user; empty for a GitHub user, who keeps the derived
 	// github.com/<login>.png the UI already builds from Username.
 	AvatarURL string `json:"avatar_url,omitempty"`
+	// Country is the member's optional ISO 3166-1 alpha-2 country, copied from
+	// the stored user record so the Beginner hive row can draw the flag beside
+	// each face (the same glyph the viewer already sees for themselves in the
+	// navbar). It rides the same gate as FullName/SlackID: identity metadata a
+	// co-owner of the hive may see. omitempty - no country means no flag, never
+	// a placeholder.
+	Country string `json:"country,omitempty"`
 	// Engagement stats copied from the user's record so a co-member's My-Hives
 	// avatar hover can show the same logins / time-in-hive the admin Users card
 	// shows. Like Notes these are stats ABOUT a person, so they ride ONLY for a
@@ -180,6 +211,7 @@ func accessForHive(hiveID string, users []SaaSUser, includeAdminOnly bool) []Hiv
 				DisplayLabel: label,
 				Provider:     grantableUserProvider(&uu),
 				AvatarURL:    u.AvatarURL,
+				Country:      u.Country,
 				// Coarse last-active rides for every viewer of the row (see the
 				// field doc) — only the granular stats below stay admin-only.
 				LastActive: latestUserActivity(&u),
@@ -205,8 +237,9 @@ func accessForHive(hiveID string, users []SaaSUser, includeAdminOnly bool) []Hiv
 	return access
 }
 
-// userIsHiveOwner reports whether username may administer hive h: the registry
-// creator, any user holding the granted owner role on that hive, or the hub admin.
+// userIsHiveOwner reports whether username may administer hive h: h's Owner
+// (empty for a self-registered spoke, see accessHive), any user holding the
+// granted owner role on that hive, or the hub admin.
 func userIsHiveOwner(username string, h *SaaSHive) bool {
 	if username == "" || h == nil {
 		return false
@@ -248,10 +281,70 @@ func (s *HubServer) userOwnsHive(username, hiveID string) bool {
 	return false
 }
 
+// accessHive returns the record the access handlers authorize against: the
+// SaaS meta record of a hosted hive, else a record carrying only the ID of the
+// registry entry of a self-registered spoke. The handlers never save it, so a
+// grant on a self-registered spoke writes no meta.json. Nil when neither place
+// has it.
+//
+// The self-registered record has an EMPTY Owner on purpose (#19653): the
+// registry Owner comes from the spoke's own first heartbeat, which the hub
+// cannot verify, so it must not confer grant, revoke or approve rights. Only
+// the hub admin and users holding a stored owner grant manage such a hive.
+func (s *HubServer) accessHive(hiveID string) *SaaSHive {
+	if h := loadSaaSHive(hiveID); h != nil {
+		return h
+	}
+	for _, h := range s.registryAccessHives() {
+		if h.ID == hiveID {
+			return &h
+		}
+	}
+	return nil
+}
+
+func (s *HubServer) registryAccessHives() []SaaSHive {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	hives := make([]SaaSHive, 0, len(s.registry.Hives))
+	for _, e := range s.registry.Hives {
+		// No Owner: see accessHive.
+		hives = append(hives, SaaSHive{ID: e.ID})
+	}
+	return hives
+}
+
+// hubAccessRole is the role the Manage Access endpoints honor for username on
+// hiveID: owner for the hub admin, for a hive whose owner grant My Hives is
+// repairing, and for the owner on a hosted hive's SaaS record (sh); otherwise
+// the stored grant. A self-registered spoke's heartbeat owner gets no role
+// from that alone (#19653).
+func hubAccessRole(username string, stored map[string]string, hiveID string, isAdmin bool, sh *SaaSHive, repaired map[string]bool) string {
+	if isAdmin || repaired[hiveID] {
+		return roleOwner
+	}
+	if sh != nil && canonicalEqual(sh.Owner, username) {
+		return roleOwner
+	}
+	return stored[hiveID]
+}
+
+// appendOwnerRepair queues a stored owner grant for hiveID, the My Hives
+// repair for a canonical owner whose stored role is missing or demoted. It
+// only queues hives with a SaaS record: on a self-registered spoke the
+// registry owner comes from the spoke's heartbeat, and persisting it as a
+// grant would hand that owner the access rights accessHive withholds (#19653).
+func appendOwnerRepair(repairs []string, hiveID string, saasByID map[string]*SaaSHive) []string {
+	if saasByID[hiveID] == nil {
+		return repairs
+	}
+	return append(repairs, hiveID)
+}
+
 func (s *HubServer) handleAccessList(w http.ResponseWriter, r *http.Request) {
 	hiveID := r.PathValue("id")
 	username := s.getAuthUser(r)
-	h := loadSaaSHive(hiveID)
+	h := s.accessHive(hiveID)
 	if h == nil {
 		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
 		return
@@ -280,7 +373,7 @@ func (s *HubServer) handleGrantableUsers(w http.ResponseWriter, r *http.Request)
 	// bar as being able to open Manage Access at all. Admin always qualifies.
 	owns := isHubAdmin(username)
 	if !owns {
-		for _, h := range listSaaSHives() {
+		for _, h := range append(listSaaSHives(), s.registryAccessHives()...) {
 			h := h
 			if userIsHiveOwner(username, &h) {
 				owns = true
@@ -408,7 +501,7 @@ func grantableUserLabel(u *SaaSUser) string {
 func (s *HubServer) handleAccessAdd(w http.ResponseWriter, r *http.Request) {
 	hiveID := r.PathValue("id")
 	username := s.getAuthUser(r)
-	h := loadSaaSHive(hiveID)
+	h := s.accessHive(hiveID)
 	if h == nil {
 		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
 		return
@@ -528,7 +621,7 @@ func (s *HubServer) handleAccessRemove(w http.ResponseWriter, r *http.Request) {
 	hiveID := r.PathValue("id")
 	targetUsername := r.PathValue("username")
 	username := s.getAuthUser(r)
-	h := loadSaaSHive(hiveID)
+	h := s.accessHive(hiveID)
 	if h == nil {
 		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
 		return
@@ -653,7 +746,7 @@ func (s *HubServer) handleRequestAccess(w http.ResponseWriter, r *http.Request) 
 	hiveID := r.PathValue("id")
 	username := s.getAuthUser(r)
 
-	h := loadSaaSHive(hiveID)
+	h := s.accessHive(hiveID)
 	if h == nil {
 		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
 		return
@@ -715,7 +808,7 @@ func (s *HubServer) handleGetRequests(w http.ResponseWriter, r *http.Request) {
 	hiveID := r.PathValue("id")
 	username := s.getAuthUser(r)
 
-	h := loadSaaSHive(hiveID)
+	h := s.accessHive(hiveID)
 	if h == nil {
 		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
 		return
@@ -763,7 +856,7 @@ func (s *HubServer) handleApproveRequest(w http.ResponseWriter, r *http.Request)
 	targetUsername := r.PathValue("username")
 	approver := s.getAuthUser(r)
 
-	h := loadSaaSHive(hiveID)
+	h := s.accessHive(hiveID)
 	if h == nil {
 		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
 		return
@@ -827,7 +920,7 @@ func (s *HubServer) handleDenyRequest(w http.ResponseWriter, r *http.Request) {
 	targetUsername := r.PathValue("username")
 	denier := s.getAuthUser(r)
 
-	h := loadSaaSHive(hiveID)
+	h := s.accessHive(hiveID)
 	if h == nil {
 		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
 		return
@@ -864,7 +957,7 @@ func (s *HubServer) handleApproveAccess(w http.ResponseWriter, r *http.Request) 
 	targetUsername := r.PathValue("username")
 	approver := s.getAuthUser(r)
 
-	h := loadSaaSHive(hiveID)
+	h := s.accessHive(hiveID)
 	if h == nil {
 		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
 		return
@@ -919,7 +1012,7 @@ func (s *HubServer) handleDenyAccess(w http.ResponseWriter, r *http.Request) {
 	targetUsername := r.PathValue("username")
 	denier := s.getAuthUser(r)
 
-	h := loadSaaSHive(hiveID)
+	h := s.accessHive(hiveID)
 	if h == nil {
 		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
 		return

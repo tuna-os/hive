@@ -442,7 +442,7 @@
     function modelSelectOptionsHtml(backend, current, opts) {
       const models = opts || modelsForBackend(backend) || [];
       let html = `<option value="">${esc(modelDefaultOptionLabel(backend))}</option>`;
-      const renderOpt = m => `<option value="${esc(m.value)}"${_modelsEqual(current, m.value) ? ' selected' : ''}>${esc(fullModelLabel(m))}${esc(modelOptionPriceSuffix(backend, m.value))}</option>`;
+      const renderOpt = m => `<option value="${esc(m.value)}"${modelIdMatchesStored(backend, m.value, current) ? ' selected' : ''}>${esc(fullModelLabel(m))}${esc(modelOptionPriceSuffix(backend, m.value))}</option>`;
       // Large gateway catalogs (OpenRouter) are grouped by provider prefix.
       if (typeof shouldGroupModelOptions === 'function' && shouldGroupModelOptions(models.map(m => m.value))) {
         const byValue = {};
@@ -451,8 +451,12 @@
       } else {
         html += models.map(renderOpt).join('');
       }
-      if (current && !models.some(m => _modelsEqual(current, m.value))) {
-        const note = modelDisallowedByGateway(backend, current) ? ' (current — not allowed by gateway)' : ' (current)';
+      if (current && !models.some(m => modelIdMatchesStored(backend, m.value, current))) {
+        // A Claude id stored in the other CLI's naming convention is shown as
+        // stored and flagged with the id to pick, never silently matched.
+        const validSpelling = invalidModelSpellingFor(backend, models, current);
+        const note = validSpelling ? ` (current, ⚠ not valid for ${backend}; pick ${validSpelling})`
+          : modelDisallowedByGateway(backend, current) ? ' (current — not allowed by gateway)' : ' (current)';
         html += `<option value="${esc(current)}" selected>${esc(current)}${note}</option>`;
       }
       return html;
@@ -848,6 +852,14 @@
           renderConfigTab('Work Source');
           return;
         }
+        // governor.labels.priority (#22215): the staged table must be valid
+        // before anything is saved; the server re-validates either way.
+        const lpError = dirty.labels ? govLabelPriorityErrors() : null;
+        if (lpError) {
+          showToast(lpError, 'error');
+          renderConfigTab('Labels');
+          return;
+        }
       }
 
       if (_configState.isCreate) {
@@ -867,7 +879,8 @@
         const agent = {
           backend: generalData.cliPinValue || 'copilot',
           model: generalData.model || '',
-          enabled: true,
+          enabled: generalData.enabled !== false,
+          on_demand: generalData.onDemand,
           display_name: generalData.displayName || '',
           description: generalData.description || '',
           emoji: generalData.emoji || '',
@@ -891,10 +904,12 @@
         };
         if (generalData.bobSessionLabel) agent.bob = { session_label: generalData.bobSessionLabel };
         // Create mode has a Prompt Template tab but no agent to PUT to yet, so
-        // the edited template rides along in the create payload's kick_template.
+        // the edited template rides along in the create payload's
+        // prompt_template; the server writes it to <name>.md and points
+        // kick_template (a bare file name, never the text) at it (#20205).
         capturePromptTemplate();
         if (_configState.promptTemplateDirty && _configState.promptTemplateValue) {
-          agent.kick_template = _configState.promptTemplateValue;
+          agent.prompt_template = _configState.promptTemplateValue;
         }
         if (generalData.sandboxEnabled !== undefined) agent.sandbox = { enabled: generalData.sandboxEnabled };
         const ps = collectPromptSource();
@@ -1102,6 +1117,17 @@
               body: JSON.stringify(values)
             });
             if (!rvRes.ok) throw new Error(await saveErrorMessage(rvRes));
+          } else if (_configState.type === 'governor' && section === 'scanner') {
+            // scanner is a TOP-LEVEL config block, not under governor — its
+            // autoscale sub-object saves through its own /api/config/scanner
+            // endpoint (hivecommons/hive#21296).
+            const scRes = await fetch('/api/config/scanner', {
+              method: 'PUT',
+              headers: _inceptionAuthHeaders(),
+              body: JSON.stringify(values)
+            });
+            if (!scRes.ok) throw new Error(await saveErrorMessage(scRes));
+            _configState.data.scanner = await scRes.json().catch(() => _configState.data.scanner);
           } else if (_configState.type === 'governor' && section === 'dashboard') {
             const dashRes = await fetch('/api/config/dashboard', {
               method: 'PUT',
@@ -1127,7 +1153,12 @@
             if (!clsRes.ok) throw new Error(await saveErrorMessage(clsRes));
             _configState.data.classifier = await clsRes.json().catch(() => _configState.data.classifier);
           } else {
-            const res = await fetch(`${base}/${section}`, {
+            // Attribution for a save opened from a chat proposal card (#19978).
+            // The server records via=chat only after checking the id against
+            // its stored proposal.
+            const chatProposal = _configState.chatProposal;
+            const viaChat = chatProposal && chatProposal.section === section ? '?via=chat&proposal=' + encodeURIComponent(chatProposal.id) : '';
+            const res = await fetch(`${base}/${section}${viaChat}`, {
               method: 'PUT',
               headers: _inceptionAuthHeaders(),
               body: JSON.stringify(values)

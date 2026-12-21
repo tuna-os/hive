@@ -429,6 +429,31 @@ window; `0` disables the floor. The governor log line
 `advisory digest comment written` marks the cycles that really reached GitHub
 (`posted advisory digest` is logged for every healthy cycle, skipped or not).
 
+### Build and instructions footer
+
+Every digest ends with a compact footer identifying what produced it, so a
+reader filing a problem about a report can say which Hive release and which
+instructions shaped it (#21202):
+
+```
+🐝 Hive `5.2.3` (commit `abc1234`) · role `governor` · instructions `scanner-automerge.md, reviewer-queue.md` (sha256 `1a2b3c4d5e6f`) · ACMM L2
+```
+
+- **Hive version and commit** come from the same build stamp that `hive
+  --version`, the hub heartbeat and the dashboard report — no separate
+  environment variable. An unstamped or dev build renders `unknown` or its
+  `0.0.0-dev` fallback explicitly rather than dropping the field.
+- **role** names the flow that rendered the comment. The advisory digest is
+  produced by `governor`, which aggregates findings from every agent.
+- **instructions** names the kick templates of the hive's enabled agents, with
+  a stable hash over the agent→template pairs, plus the ACMM level in effect.
+  Disabled agents do not contribute. Template names are public file names; the
+  footer never carries hostnames, cluster names, agent names or user names,
+  because the digest is posted on a public issue.
+
+The footer is part of the digest body, which is replaced wholesale on every
+write, so regeneration never accumulates duplicate footers.
+
 ## Where the digest is posted
 
 `governor.advisory.target` — default `github`. Chooses which tracker hosts the
@@ -438,6 +463,12 @@ digest comment. Also editable from **Governor Config → Advisory**.
   comment on the advisory issue of the primary repo, exactly as described at
   the top of this page. Leaving the key out means this; nothing about the
   GitHub path changes when the key is absent.
+  When the primary repo is on a non-GitHub forge (`project.forge` or its
+  `repo_policies[].forge` is `forgejo`, `gitea` or `gitlab`), there is no
+  GitHub issue to post to: the digest is still built and shown on the
+  dashboard, but no comment is written and no post error is recorded, so the
+  hub does not flag the hive as a stale advisory (#20226). Set
+  `target: linear` to publish it elsewhere.
 - `linear`: the digest is maintained as **one comment on a designated Linear
   issue**, named by `governor.advisory.linear_issue` (an identifier such as
   `ONB-123`). The comment body is identical to what the GitHub comment would

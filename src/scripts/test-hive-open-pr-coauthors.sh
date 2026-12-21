@@ -28,6 +28,10 @@ if [ "${1:-}" = "api" ]; then
   case "${2:-}" in
     */issues/*)
       n="${2##*/}"
+      if [ "${3:-}" = "--jq" ] && [ "$n" = "200" ]; then
+        echo '["hive/workflows-lane"]'
+        exit 0
+      fi
       f="${STUB_FIXTURES}/${n}.tsv"
       if [ ! -f "$f" ]; then
         echo "gh: Not Found (HTTP 404)" >&2
@@ -118,6 +122,38 @@ if [ "$rc" -eq 2 ] && printf '%s\n' "$err" | grep -q 'usage error'; then
   pass "issue-coauthor usage errors stay hard failures"
 else
   bad "usage-error handling wrong (rc=${rc})"
+  printf '%s\n' "$err" | sed 's/^/      | /'
+fi
+
+# Closing-keyword gate (tuna-os/hive#393, option A from tuna-os/.github#423).
+run_open_pr 'Fixes #300 (needs-human: workflow half)'
+if [ "$rc" -eq 1 ] && printf '%s\n' "$err" | grep -q 'needs-human' && printf '%s\n' "$err" | grep -q 'Part of #N'; then
+  pass "closing keyword on a needs-human line is refused"
+else
+  bad "needs-human closing keyword not refused (rc=${rc})"
+  printf '%s\n' "$err" | sed 's/^/      | /'
+fi
+
+HIVE_OPEN_PR_CHANGED_FILES='src/app.go' run_open_pr 'Closes #200'
+if [ "$rc" -eq 1 ] && printf '%s\n' "$err" | grep -q 'hive/workflows-lane'; then
+  pass "closing keyword for a workflows-lane issue without a workflow change is refused"
+else
+  bad "workflows-lane closing keyword not refused (rc=${rc})"
+  printf '%s\n' "$err" | sed 's/^/      | /'
+fi
+
+HIVE_OPEN_PR_CHANGED_FILES='.github/workflows/ci.yml' run_open_pr 'Closes #200'
+if [ "$rc" -ne 1 ]; then
+  pass "workflows-lane closing keyword passes when the PR changes a workflow file"
+else
+  bad "workflows-lane closing keyword refused despite a workflow change"
+fi
+
+HIVE_OPEN_PR_CHANGED_FILES='src/app.go' run_open_pr $'Part of #200\nRefs #300 needs-human'
+if [ "$rc" -eq 0 ]; then
+  pass "Part of / Refs pass the gate"
+else
+  bad "Part of / Refs refused (rc=${rc})"
   printf '%s\n' "$err" | sed 's/^/      | /'
 fi
 

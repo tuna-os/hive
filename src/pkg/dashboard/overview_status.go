@@ -18,7 +18,8 @@ type OverviewBands struct {
 
 // Each row type embeds the item's *CriticalPath (critical_path.go): set on
 // your-turn rows only, so waits_on, unblocks, may_conflict_with and action
-// appear on exactly those rows.
+// appear on exactly those rows. overviewCardRowFields are the row's place on
+// the Overview card (overview_card.go).
 type overviewStatusIssue struct {
 	github.Issue
 	IssueBandInfo
@@ -26,6 +27,7 @@ type overviewStatusIssue struct {
 	ChartSlice   string     `json:"chart_slice,omitempty"`
 	OverviewTerm string     `json:"overview_term,omitempty"`
 	*CriticalPath
+	overviewCardRowFields
 }
 type overviewStatusHold struct {
 	github.HoldItem
@@ -34,6 +36,7 @@ type overviewStatusHold struct {
 	ChartSlice   string     `json:"chart_slice,omitempty"`
 	OverviewTerm string     `json:"overview_term,omitempty"`
 	*CriticalPath
+	overviewCardRowFields
 }
 type overviewStatusPR struct {
 	FrontendPR
@@ -42,6 +45,7 @@ type overviewStatusPR struct {
 	ChartSlice   string     `json:"chart_slice,omitempty"`
 	OverviewTerm string     `json:"overview_term,omitempty"`
 	*CriticalPath
+	overviewCardRowFields
 }
 
 // overviewStatusNonActionable is a non-actionable issue row with its
@@ -61,6 +65,15 @@ type overviewStatusNonActionable struct {
 	ChartSlice   string                 `json:"chart_slice,omitempty"`
 	OverviewTerm string                 `json:"overview_term,omitempty"`
 	*CriticalPath
+	overviewCardRowFields
+}
+
+// overviewStatusNonActionablePR is a sidelined draft PR row with its place
+// on the Overview card. Every reader of NonActionablePrs decodes it
+// (repoWorkPR, repoWorkPRRow); it is wrapped last on the response copy.
+type overviewStatusNonActionablePR struct {
+	github.RepoWorkPR
+	overviewCardRowFields
 }
 
 // parkedIssueLinkedPRs lists the open and held pull requests of repo whose
@@ -126,6 +139,15 @@ func (s *Server) statusWithOverviewBands(status *StatusPayload, now time.Time) *
 	}
 	selfAuthorizationHoldActive := s.selfAuthorizationHoldActiveForRepo
 	autoMergeLabel := s.autoMergeLabel()
+	// The Overview card reads the raw rows and the leaf caches only: no
+	// store call and no file read under statusMu (overview_card_stash.go).
+	cardIn := s.overviewCardInputs(now)
+	cardIn.autoMergeLabel = autoMergeLabel
+	card := overviewCardClassify(status, cardIn)
+	cardFields := func(kind, rowRepo, repoName string, number int) overviewCardRowFields {
+		band, _ := card.band(kind, cardRepoFull(rowRepo, repoName), number)
+		return band.rowFields()
+	}
 	out := *status
 	out.OverviewBands = &OverviewBands{Issues: IssueBandSpecs(cfg), PRs: PRBandSpecs(cfg)}
 	slices := OverviewSliceSpecs(cfg)
@@ -137,6 +159,11 @@ func (s *Server) statusWithOverviewBands(status *StatusPayload, now time.Time) *
 	if s.deps != nil && s.deps.ReviewerAutoscaleStatus != nil {
 		if st := s.deps.ReviewerAutoscaleStatus(); st.Enabled {
 			out.ReviewerAutoscale = &st
+		}
+	}
+	if s.deps != nil && s.deps.ScannerAutoscaleStatus != nil {
+		if st := s.deps.ScannerAutoscaleStatus(); st.Enabled {
+			out.ScannerAutoscale = &st
 		}
 	}
 	out.Repos = append([]FrontendRepo(nil), status.Repos...)
@@ -174,13 +201,14 @@ func (s *Server) statusWithOverviewBands(status *StatusPayload, now time.Time) *
 			term := overviewIssueTerm(ownership, held)
 			countSlice(slices.Issues, slice)
 			path := criticalPathFor(paths, ownershipKindIssue, issue.Number)
+			fields := cardFields(ownershipKindIssue, issue.Repo, repoName, issue.Number)
 			switch v := raw.(type) {
 			case github.HoldItem:
-				result = append(result, overviewStatusHold{v, info, ownership, slice, term, path})
+				result = append(result, overviewStatusHold{v, info, ownership, slice, term, path, fields})
 			case *github.HoldItem:
-				result = append(result, overviewStatusHold{*v, info, ownership, slice, term, path})
+				result = append(result, overviewStatusHold{*v, info, ownership, slice, term, path, fields})
 			default:
-				result = append(result, overviewStatusIssue{issue, info, ownership, slice, term, path})
+				result = append(result, overviewStatusIssue{issue, info, ownership, slice, term, path, fields})
 			}
 		}
 		return result
@@ -197,7 +225,8 @@ func (s *Server) statusWithOverviewBands(status *StatusPayload, now time.Time) *
 				continue
 			}
 			ownership := ownershipFor(repo.Ownership, ownershipKindIssue, item.Number)
-			row := overviewStatusNonActionable{RepoWorkIssue: item, Ownership: ownership, ChartSlice: overviewNonActionableChartSlice(ownership), OverviewTerm: overviewNonActionableTerm(ownership), CriticalPath: criticalPathFor(repo.CriticalPath, ownershipKindIssue, item.Number)}
+			row := overviewStatusNonActionable{RepoWorkIssue: item, Ownership: ownership, ChartSlice: overviewNonActionableChartSlice(ownership), OverviewTerm: overviewNonActionableTerm(ownership), CriticalPath: criticalPathFor(repo.CriticalPath, ownershipKindIssue, item.Number),
+				overviewCardRowFields: cardFields(ownershipKindIssue, item.Repo, repoName, item.Number)}
 			if nonActionableIssueBand(item) != "" {
 				info := nonActionableIssueInfo(item, repoName, cfg, now, selfAuthorizationHoldActive)
 				row.IssueBandInfo = &info
@@ -211,7 +240,7 @@ func (s *Server) statusWithOverviewBands(status *StatusPayload, now time.Time) *
 		}
 		return result
 	}
-	prs := func(items []any, held bool, decisions map[string]Ownership, paths map[string]CriticalPath) []any {
+	prs := func(items []any, held bool, repoName string, decisions map[string]Ownership, paths map[string]CriticalPath) []any {
 		if items == nil {
 			return nil
 		}
@@ -228,7 +257,7 @@ func (s *Server) statusWithOverviewBands(status *StatusPayload, now time.Time) *
 			slice := overviewPRChartSlice(entry.pr, entry.verdict, ownership, autoMergeLabel)
 			term := overviewPRTerm(ownership, held || len(holdLabels(entry.pr.Labels, status.HiveID)) > 0, entry.pr, entry.verdict, autoMergeLabel)
 			countSlice(slices.PRs, slice)
-			result = append(result, overviewStatusPR{entry.wire, info, ownership, slice, term, criticalPathFor(paths, ownershipKindPR, entry.pr.Number)})
+			result = append(result, overviewStatusPR{entry.wire, info, ownership, slice, term, criticalPathFor(paths, ownershipKindPR, entry.pr.Number), cardFields(ownershipKindPR, entry.pr.Repo, repoName, entry.pr.Number)})
 		}
 		return result
 	}
@@ -238,8 +267,8 @@ func (s *Server) statusWithOverviewBands(status *StatusPayload, now time.Time) *
 		repo.ActionableIssues = issues(repo.ActionableIssues, false, repoName, repo.Ownership, repo.CriticalPath)
 		repo.HeldIssues = issues(repo.HeldIssues, true, repoName, repo.Ownership, repo.CriticalPath)
 		repo.NonActionableIssues = nonActionable(repo.NonActionableIssues, *repo, repoName)
-		repo.OpenPrs = prs(repo.OpenPrs, false, repo.Ownership, repo.CriticalPath)
-		repo.HeldPrs = prs(repo.HeldPrs, true, repo.Ownership, repo.CriticalPath)
+		repo.OpenPrs = prs(repo.OpenPrs, false, repoName, repo.Ownership, repo.CriticalPath)
+		repo.HeldPrs = prs(repo.HeldPrs, true, repoName, repo.Ownership, repo.CriticalPath)
 		// Drafts are sidelined, not listed with the PRs above; count them in
 		// their band so the Draft band is not always 0.
 		for _, entry := range frontendRepoDraftPRs(*repo) {
@@ -261,7 +290,34 @@ func (s *Server) statusWithOverviewBands(status *StatusPayload, now time.Time) *
 	out.OpenItems = openItemsSummary(&out)
 	out.LabelPresets = labelPresets(fullCfg, status.HiveID)
 	s.attachSLA(&out, now)
+	out.OverviewCard = card.card
+	// Last, after every reader of the copy: the sidelined drafts carry their
+	// card fields in a wrapper the NonActionablePrs decoders read.
+	for i := range out.Repos {
+		repo := &out.Repos[i]
+		repo.NonActionablePrs = overviewCardWrapDraftPRs(repo.NonActionablePrs, overviewRepoName(*repo), card)
+	}
 	return &out
+}
+
+// overviewCardWrapDraftPRs copies a repo's sidelined PR rows with each
+// draft wrapped in overviewStatusNonActionablePR; other rows are kept as
+// they are.
+func overviewCardWrapDraftPRs(items []any, repoName string, card overviewCardResult) []any {
+	if items == nil {
+		return nil
+	}
+	result := make([]any, 0, len(items))
+	for _, raw := range items {
+		w, ok := repoWorkPR(raw)
+		if !ok || !w.Draft {
+			result = append(result, raw)
+			continue
+		}
+		band, _ := card.band(ownershipKindPR, cardRepoFull(w.Repo, repoName), w.Number)
+		result = append(result, overviewStatusNonActionablePR{RepoWorkPR: w, overviewCardRowFields: band.rowFields()})
+	}
+	return result
 }
 
 func overviewTotals(status *StatusPayload) FrontendOverviewTotals {
@@ -305,6 +361,7 @@ func overviewTotals(status *StatusPayload) FrontendOverviewTotals {
 			addOverviewBreakdown(totals.PRs.Breakdown, "hold", pb.Hold)
 			addOverviewBreakdown(totals.PRs.Breakdown, "draft", pb.Draft)
 			addOverviewBreakdown(totals.PRs.Breakdown, "filtered", pb.Filtered)
+			addOverviewBreakdown(totals.PRs.Breakdown, "carried", pb.Carried)
 			addOverviewBreakdown(totals.PRs.Breakdown, "other", pb.Other)
 			continue
 		}
@@ -393,7 +450,7 @@ func overviewActionableEquations(totals FrontendOverviewTotals, part overviewPar
 
 const (
 	overviewYourTurnRule = "Items Hive is stuck on a person for: no agent lane will move them without a human action. Includes held, parked, outside and agent-filed items."
-	overviewWaitingRule  = "Items gated on someone other than you: a hold a person or the dashboard pause placed, a Hive pull request within the adjudicator's wait, a pending reporter confirmation, an issue an open PR covers, or a blocked issue with an open GitHub blocked-by link."
+	overviewWaitingRule  = "Items gated on someone other than you: a hold a person or the dashboard pause placed, a Hive pull request within the adjudicator's wait, a pending reporter confirmation, an issue an open PR covers, a blocked issue with an open GitHub blocked-by link, or a stalled Hive pull request whose red waits on a shared-CI incident or external CI."
 )
 
 // overviewActionableKindEquation lists the terms that subtract from the open
@@ -641,6 +698,7 @@ func overviewPartitionDetails(totals FrontendOverviewTotals, issueOutside, prOut
 	prRows := []FrontendActionableBreakdownTerm{
 		overviewBreakdownTerm("exempt-pr-labels", "exempt PR labels", totals.PRs.Breakdown["filtered"], "PR matches governor.labels.exempt or a permanent exempt label such as do-not-merge.", "governor.labels.exempt", overviewValue(meta.ExemptLabels), "Open Settings → Labels to edit exempt labels, or edit hive.yaml governor.labels.exempt.", "Labels", "/docs/dashboard-sections.md#overview"),
 		overviewBreakdownTerm("draft-prs", "draft PRs", totals.PRs.Breakdown["draft"], "Draft pull requests stay outside Actionable now until marked ready for review.", "GitHub draft PR state", "draft=true", "Use GitHub's Ready for review button when the PR should count.", "", "/docs/dashboard-sections.md#overview"),
+		overviewBreakdownTerm("carried-prs", "carried PRs", totals.PRs.Breakdown["carried"], "PR is carried by an open stack PR, which is where its CI runs and gets fixed.", "stack PR body", "Carries: #N / Stack: #N line in an open PR", "Remove the PR from the stack PR's Carries line, or close the stack PR, to make it actionable again.", "", "/docs/dashboard-sections.md#overview"),
 		overviewBreakdownTerm("hold-adjacent-other-prs", "hold-adjacent/other PRs", totals.PRs.Breakdown["other"], "Open PR did not enter an explicit scanner bucket; this is the safety remainder.", "enumeration fallback", "unclassified open PR remainder", "Check labels, draft state, and scanner rules; if this persists, add a dedicated classifier.", "", "/docs/dashboard-sections.md#overview"),
 	}
 	prRows = overviewExactOutsideRows(prRows, prOutside, "hold-adjacent-other-prs")

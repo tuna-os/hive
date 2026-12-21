@@ -15,11 +15,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/agentsmd"
-	"github.com/hivecommons/hive/crux/paneclass"
-	"github.com/hivecommons/hive/crux/skillreg"
-	"github.com/hivecommons/hive/crux/watchdog"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/agentsmd"
+	"github.com/hivecommons/crux/paneclass"
+	"github.com/hivecommons/crux/skillreg"
+	"github.com/hivecommons/crux/watchdog"
+	"github.com/hivecommons/hive/pkg/autobalance"
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/forgestate"
@@ -30,6 +31,7 @@ import (
 	"github.com/hivecommons/hive/pkg/planning"
 	"github.com/hivecommons/hive/pkg/resolve"
 	"github.com/hivecommons/hive/pkg/review"
+	"github.com/hivecommons/hive/pkg/stagelabels"
 	"github.com/hivecommons/hive/pkg/tokens"
 	"github.com/hivecommons/hive/pkg/upstreamwatch"
 )
@@ -334,7 +336,17 @@ type AgentStatusPayload struct {
 	Timestamp        string                    `json:"timestamp"`
 	Agents           []FrontendAgent           `json:"agents"`
 	ConfiguredAgents []FrontendConfiguredAgent `json:"configuredAgents"`
-	GovMode          string                    `json:"govMode"`
+	// ClankerAgents lists the hive agents currently being run by a Clanker,
+	// keyed by connection so the hive's own agent of the same role is never
+	// relabelled. Server-derived; the broadcast paths stamp it.
+	ClankerAgents []FrontendClankerAgent `json:"clankerAgents,omitempty"`
+	// Doctors lists the Clanker-run hive doctors currently connected. It is
+	// server-derived from admitted connections (see ContributeWSHub.ClankerDoctors)
+	// and is deliberately NOT filled by BuildAgentOnlyStatus, which has no hub:
+	// the broadcast paths stamp it. Each entry names the USER running the
+	// Clanker, not a synthetic agent name.
+	Doctors []FrontendDoctor `json:"doctors,omitempty"`
+	GovMode string           `json:"govMode"`
 	// HiddenAgents is diagnostic-only (#6581): runtime entries the manager
 	// reports that were left out of Agents, and why. See HiddenAgentInfo.
 	HiddenAgents []HiddenAgentInfo `json:"hiddenAgents,omitempty"`
@@ -363,6 +375,8 @@ type statusOptions struct {
 	hub                  *ContributeWSHub
 	mergeVerdicts        map[string]github.MergeVerdict
 	mergeLaneTakesAuthor func(repo, author string) bool
+	// trustedBotReviewAdvisory: see ownershipEnv.trustedBotReviewAdvisory.
+	trustedBotReviewAdvisory func(repo, author string) bool
 }
 
 // StatusOption adjusts BuildFrontendStatus.
@@ -386,11 +400,37 @@ func WithMergeLaneTakesAuthor(takes func(repo, author string) bool) StatusOption
 	return func(o *statusOptions) { o.mergeLaneTakesAuthor = takes }
 }
 
+// WithTrustedBotReviewAdvisory lets the your-turn decision ask whether the
+// merge sweeps treat the review verdict as advisory for a PR's author
+// (automerge.Engine.TrustedBotReviewAdvisory).
+func WithTrustedBotReviewAdvisory(advisory func(repo, author string) bool) StatusOption {
+	return func(o *statusOptions) { o.trustedBotReviewAdvisory = advisory }
+}
+
+// stageStore is the store BuildFrontendStatus stamps suppressed stages from:
+// the hub's server's (Server.stageStoreOrShared), not the hub's own injected
+// store, so the build and the publish (UpdateStatusIfFresh) stamp from one
+// store. Without a hub it is the process-wide stagelabels.Shared().
+func (o statusOptions) stageStore() *stagelabels.Store {
+	var s *Server
+	if o.hub != nil {
+		s = o.hub.server
+	}
+	return s.stageStoreOrShared()
+}
+
 // ownershipEnvAdjust hands the options the your-turn decision reads to its
 // environment.
 func (o statusOptions) ownershipEnvAdjust(env *ownershipEnv) {
 	env.mergeLaneTakesAuthor = o.mergeLaneTakesAuthor
+	env.trustedBotReviewAdvisory = o.trustedBotReviewAdvisory
 	env.supersededPR = o.supersededPR
+	if o.hub != nil && o.hub.server != nil {
+		server := o.hub.server
+		env.stuckDelegatedDecision = func(repo string, number int) (string, bool) {
+			return checkStuckDelegatedDecision(server, repo, number)
+		}
+	}
 }
 
 func BuildFrontendStatus(
@@ -434,7 +474,13 @@ func BuildFrontendStatus(
 	repos := buildReposWithForge(cfg, actionable, govState, forge)
 	generatedAt := time.Now().UTC()
 	attachRepoMergeVerdicts(repos, options.mergeVerdicts)
-	applyOwnershipDecisions(cfg, repos, agentStatuses, strings.ToLower(string(govState.Mode)), generatedAt, options.hub, options.ownershipEnvAdjust)
+	// Before the your-turn decision: it reads the stage the write-back gate
+	// kept off GitHub (frontendPullRequest), as the card and bands do.
+	attachSuppressedStages(repos, options.stageStore())
+	// The agents busy on an item, from the same agent rows the Overview card
+	// and the Activity monitor read, so the three agree on who is working it.
+	ownershipWorkers := func(env *ownershipEnv) { env.workers = stageTrackerWorkersFromStatus(&StatusPayload{Agents: agents}) }
+	applyOwnershipDecisions(cfg, repos, agentStatuses, strings.ToLower(string(govState.Mode)), generatedAt, options.hub, options.ownershipEnvAdjust, ownershipWorkers)
 	yourTurn := computeCriticalPath(repos)
 	payload := &StatusPayload{
 		YourTurn:              yourTurn,
@@ -475,6 +521,7 @@ func BuildFrontendStatus(
 		Platform:              buildPlatform(cfg),
 		Security:              buildSecurity(cfg),
 		ReleaseLineLag:        buildReleaseLineLag(),
+		RequestWatcher:        buildRequestWatcher(ghClient),
 		Providers:             buildProviderStatus(agents, cfg),
 	}
 	payload.ListedAt = statusListedAt(actionable)
@@ -826,6 +873,8 @@ func buildPlatform(cfg *config.Config) *FrontendPlatform {
 	case config.ForgeGitea:
 		// Gitea has no public default, so any configured URL is meaningful.
 		p.Forge.InstanceURL = cfg.Gitea.InstanceURL()
+	case config.ForgeForgejo:
+		p.Forge.InstanceURL = cfg.Forgejo.InstanceURL()
 	}
 
 	// --- Mint --- (never expose key material — enabled/issuer/keyPresent only)
@@ -843,24 +892,30 @@ func buildPlatform(cfg *config.Config) *FrontendPlatform {
 }
 
 // buildSkills probes the conventional skills directory and reports the registry
-// state. The registry is not wired into the runtime yet, so this is best-effort
-// and honest-empty: when the directory does not exist it reports available=false
-// / loaded=0 ("not configured") rather than fabricating a count. When the dir is
-// present, skillreg.Load tolerates unreadable/malformed files and returns the
-// number of skills successfully loaded.
+// state. This is best-effort and honest-empty: when the directory does not exist
+// it reports available=false / loaded=0 ("not configured") rather than
+// fabricating a count. When the dir is present, ListFiles describes every "*.md"
+// without failing on one bad file, so Loaded and Skipped come from one read and
+// the Settings badge can say how many files the loader will refuse.
 func buildSkills() FrontendSkills {
 	dir := skillsConventionalDir
 	info, err := os.Stat(dir)
 	if err != nil || !info.IsDir() {
 		return FrontendSkills{Available: false, Loaded: 0}
 	}
-	// Load tolerates a missing/unreadable dir and bad files; a returned error is
-	// only for a truly unexpected condition, so treat any error as "unavailable".
-	loaded, lErr := skillreg.NewRegistry().Load(dir, nil)
+	entries, lErr := skillreg.ListFiles(dir)
 	if lErr != nil {
 		return FrontendSkills{Available: false, Loaded: 0, Dir: dir}
 	}
-	return FrontendSkills{Available: true, Loaded: loaded, Dir: dir}
+	loaded, skipped := 0, 0
+	for _, e := range entries {
+		if e.Loaded {
+			loaded++
+		} else {
+			skipped++
+		}
+	}
+	return FrontendSkills{Available: true, Loaded: loaded, Skipped: skipped, Dir: dir}
 }
 
 // restartsLast24h counts the agent's restarts inside the rolling 24h window
@@ -1105,6 +1160,10 @@ func buildAgentsWithHidden(statuses map[string]*crux.Process, cfg *config.Config
 			cadenceValue = lookupCadenceValue(name, cfg)
 		}
 		cadence := cadenceDisplay(cadenceValue)
+		modeCadence := cfg.CadenceValueForMode(name, currentMode)
+		offByCadence := cfg.OffByCadence(name, currentMode, proc.Config.OnDemand || onDemandSet[name])
+		continuousNow := proc.Config.ContinuousInMode(currentMode, modeCadence) ||
+			(!offByCadence && govState.Boost.Selects(name, proc.Config, time.Now()))
 		nextKick := ""
 		nextKickAt := ""
 		if next, ok := computeNextKickTimeFromCadence(proc.LastKick, cadenceValue); ok {
@@ -1113,7 +1172,7 @@ func buildAgentsWithHidden(statuses map[string]*crux.Process, cfg *config.Config
 		}
 		nextKickIn := computeNextKickETA(proc.LastKick, cadenceValue)
 		continuousState := govState.Continuous[name]
-		if agentCfg, ok := cfg.Agents[name]; ok && agentCfg.ContinuousInMode(currentMode, cadenceValue) && !continuousState.NextKick.IsZero() {
+		if continuousNow && !continuousState.NextKick.IsZero() {
 			nextKick = formatHumanTime(continuousState.NextKick)
 			nextKickAt = continuousState.NextKick.UTC().Format(time.RFC3339)
 			if d := time.Until(continuousState.NextKick); d > 0 {
@@ -1139,8 +1198,6 @@ func buildAgentsWithHidden(statuses map[string]*crux.Process, cfg *config.Config
 		// which is why it checks the resolved cadence directly rather than
 		// negating ExpectedActive. config.OffByCadence is also the watchdog's
 		// not-producing gate (#11910), so the card and the banner agree.
-		modeCadence := cfg.CadenceValueForMode(name, currentMode)
-		offByCadence := cfg.OffByCadence(name, currentMode, proc.Config.OnDemand || onDemandSet[name])
 
 		// noCadence: NO governor mode names this agent in its cadence map and it
 		// has never been kicked, so nothing will ever schedule it — the silent
@@ -1190,6 +1247,13 @@ func buildAgentsWithHidden(statuses map[string]*crux.Process, cfg *config.Config
 		}
 
 		agentCfg := proc.Config
+		// Provenance for the getting-started gate: prefer the live effective
+		// config so an owner's pick is visible before the agent restarts, and
+		// fall back to the launch-time snapshot the process carries.
+		modelOwner, backendOwner := agentCfg.ModelOwner, agentCfg.BackendOwner
+		if current, ok := cfg.Agents[name]; ok {
+			modelOwner, backendOwner = current.ModelOwner, current.BackendOwner
+		}
 		var sandboxRun *FrontendSandboxRun
 		if agentCfg.SandboxEnabled(cfg.AgentSandbox) {
 			sr := sandboxRunHealth(proc, cadenceValue, agentCfg.OnDemand || onDemandSet[name], time.Now())
@@ -1201,7 +1265,6 @@ func buildAgentsWithHidden(statuses map[string]*crux.Process, cfg *config.Config
 			}
 		}
 		continuousModes := cfg.ContinuousModes(name)
-		continuousNow := agentCfg.ContinuousInMode(currentMode, modeCadence)
 		continuousBlocked := continuousState.Blocked
 		if !continuousNow && len(continuousModes) > 0 {
 			continuousBlocked = "not_in_mode"
@@ -1216,6 +1279,7 @@ func buildAgentsWithHidden(statuses map[string]*crux.Process, cfg *config.Config
 			Emoji:           agentCfg.Emoji,
 			Color:           agentCfg.Color,
 			BeadRole:        agentCfg.GetBeadRole(),
+			Effect:          string(agentQueueEffect(cfg, name)),
 			Managed:         agentCfg.Managed,
 			Enabled:         agentEnabled,
 			ReplicaBase:     agentCfg.ReplicaOf,
@@ -1242,6 +1306,8 @@ func buildAgentsWithHidden(statuses map[string]*crux.Process, cfg *config.Config
 			NoCadence:       noCadence,
 			CLI:             cli,
 			Model:           model,
+			ModelOwner:      modelOwner,
+			BackendOwner:    backendOwner,
 			ReasoningEffort: agentCfg.ReasoningEffort,
 			Cadence:         cadence,
 			PinnedCli:       pinnedCli,
@@ -1474,6 +1540,18 @@ func buildAgentsWithHidden(statuses map[string]*crux.Process, cfg *config.Config
 	return agents, hidden
 }
 
+// agentQueueEffect is the queue effect an /api/status agent entry reports:
+// the configured category (the agent's own queue_effect, its base agent's, or
+// the built-in default for its name or role; see config.AgentQueueEffect),
+// else the auto-balancer's classification of the name, so one value feeds the
+// badges, Drain mode and the balancer (hivecommons/hive#22459, #22460).
+func agentQueueEffect(cfg *config.Config, name string) autobalance.Effect {
+	if e := cfg.AgentQueueEffect(name); e != "" {
+		return autobalance.Effect(e)
+	}
+	return autobalance.EffectOf(name)
+}
+
 func buildMissingRuntimeAgent(name string, agentCfg config.AgentConfig, cfg *config.Config, currentMode string, onDemandSet map[string]bool) FrontendAgent {
 	agentID := agentCfg.ID
 	if agentID == "" {
@@ -1528,6 +1606,7 @@ func buildMissingRuntimeAgent(name string, agentCfg config.AgentConfig, cfg *con
 		Emoji:           agentCfg.Emoji,
 		Color:           agentCfg.Color,
 		BeadRole:        agentCfg.GetBeadRole(),
+		Effect:          string(agentQueueEffect(cfg, name)),
 		Managed:         agentCfg.Managed,
 		ReplicaBase:     agentCfg.ReplicaOf,
 		ReplicaIndex:    agentCfg.ReplicaIndex,
@@ -1543,6 +1622,8 @@ func buildMissingRuntimeAgent(name string, agentCfg config.AgentConfig, cfg *con
 		NoCadence:       noCadence,
 		CLI:             cli,
 		Model:           model,
+		ModelOwner:      agentCfg.ModelOwner,
+		BackendOwner:    agentCfg.BackendOwner,
 		ReasoningEffort: agentCfg.ReasoningEffort,
 		Cadence:         cadenceDisplay(cadenceValue),
 		Continuous:      agentCfg.ContinuousInMode(currentMode, cadenceValue),
@@ -2207,9 +2288,18 @@ func buildLaneQueueDepths(cfg *config.Config, actionable *github.ActionableResul
 		return nil
 	}
 	depths := make(map[string]int, len(cfg.Agents))
+	// Reviewer lanes work on PULL REQUESTS, not issues: counting issue.Lane
+	// left every reviewer depth at 0 while green PRs waited for review
+	// (hivecommons/hive#<issue>). The review-pending stage is the queue the
+	// planner and the merge gate both key on, so it is the honest depth.
+	reviewBacklog := reviewPendingPRs(actionable)
 	for lane := range cfg.Agents {
 		if lane == "scanner" {
 			depths[lane] = len(actionable.Issues.Items)
+			continue
+		}
+		if reviewerLane(cfg, lane) {
+			depths[lane] = reviewBacklog
 			continue
 		}
 		count := 0
@@ -2221,6 +2311,38 @@ func buildLaneQueueDepths(cfg *config.Config, actionable *github.ActionableResul
 		depths[lane] = count
 	}
 	return depths
+}
+
+// reviewerLane reports whether lane is one of the configured review agents
+// (review.reviewer_agents), plus the historical "reviewer" name so a hive that
+// leaves the list empty still reports its one reviewer lane.
+func reviewerLane(cfg *config.Config, lane string) bool {
+	if lane == "reviewer" {
+		return true
+	}
+	for _, r := range cfg.Review.ReviewerAgents {
+		if r == lane {
+			return true
+		}
+	}
+	return false
+}
+
+// reviewPendingPRs counts open PRs wearing the review-pending stage label, the
+// work a reviewer lane owes. It is the PR analogue of the issue-lane count
+// buildLaneQueueDepths uses for every other lane.
+func reviewPendingPRs(actionable *github.ActionableResult) int {
+	want := stagelabels.ReviewPending.Label()
+	count := 0
+	for _, pr := range actionable.PRs.Items {
+		for _, label := range pr.Labels {
+			if label == want {
+				count++
+				break
+			}
+		}
+	}
+	return count
 }
 
 func cloneStringSlice(in []string) []string {
@@ -2517,7 +2639,7 @@ func earliestRFC3339(a, b string) string {
 func repoForge(cfg *config.Config, repo string) (kind, url string) {
 	kind = cfg.ForgeKindForRepo(repo)
 	switch kind {
-	case config.ForgeGitLab, config.ForgeGitea:
+	case config.ForgeGitLab, config.ForgeGitea, config.ForgeForgejo:
 		url = cfg.ForgeURLForRepo(repo)
 	}
 	return kind, strings.TrimRight(url, "/")
@@ -2660,23 +2782,29 @@ func buildReposWithForge(cfg *config.Config, actionable *github.ActionableResult
 		forgeKind, forgeURL := repoForge(cfg, repoName)
 
 		r := FrontendRepo{
-			Name:                repoName,
-			Full:                full,
-			Issues:              issueCount,
-			PRs:                 prCount,
-			WorkBreakdown:       workBreakdown,
-			Mode:                repoMode(govState, repoName, full),
-			ActionableIssues:    issuesByRepo[repoName],
-			OpenPrs:             prsByRepo[repoName],
-			HeldIssues:          heldIssuesByRepo[repoName],
-			HeldPrs:             heldPrsByRepo[repoName],
-			NonActionableIssues: nonActionableIssuesByRepo[repoName],
-			NonActionablePrs:    nonActionablePrsByRepo[repoName],
-			AutoMerge:           cfg.RepoAutoMergeEnabled(repoName),
-			MergeStrategy:       cfg.RepoMergeStrategy(repoName),
-			RequireCurrentBase:  cfg.AutoMerge.RequireCurrentBaseFor(full),
-			Forge:               forgeKind,
-			ForgeURL:            forgeURL,
+			Name:                 repoName,
+			Full:                 full,
+			Issues:               issueCount,
+			PRs:                  prCount,
+			WorkBreakdown:        workBreakdown,
+			Mode:                 repoMode(govState, repoName, full),
+			Inactive:             cfg.Project.IsRepoInactive(repoName),
+			ActionableIssues:     issuesByRepo[repoName],
+			OpenPrs:              prsByRepo[repoName],
+			HeldIssues:           heldIssuesByRepo[repoName],
+			HeldPrs:              heldPrsByRepo[repoName],
+			NonActionableIssues:  nonActionableIssuesByRepo[repoName],
+			NonActionablePrs:     nonActionablePrsByRepo[repoName],
+			AutoMerge:            cfg.RepoAutoMergeEnabled(repoName),
+			MergeStrategy:        cfg.RepoMergeStrategy(repoName),
+			RequireCurrentBase:   cfg.AutoMerge.RequireCurrentBaseFor(full),
+			Forge:                forgeKind,
+			ForgeURL:             forgeURL,
+			OpenPRsMode:          string(cfg.RepoOpenPRsSetting(repoName)),
+			OpenPRsModeEffective: string(cfg.RepoOpenPRsMode(repoName)),
+		}
+		if cp, ok := github.CIPressureFor(repoName); ok {
+			r.CIPressure = &cp
 		}
 		// Deliberately iterating cfg.Project.Repos above, not ActiveRepos: a
 		// paused repo keeps its card and its counts. Dropping it here would
@@ -2717,7 +2845,7 @@ func buildReposWithForge(cfg *config.Config, actionable *github.ActionableResult
 		if st, ok := agentsmd.StatusFor(full); ok {
 			r.AgentsMd = &st
 		}
-		if actionable != nil && !r.Paused && !countsPresent {
+		if !r.Paused && !countsPresent {
 			r.CountsIncomplete = true
 		}
 		r.ownershipDataMissing = actionable == nil
@@ -2914,6 +3042,15 @@ func copyHealthMap(m map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+// buildRequestWatcher reads the issue-request watcher's fold counter; nil
+// without a GitHub client, where no watcher runs.
+func buildRequestWatcher(ghClient *github.Client) *FrontendRequestWatcher {
+	if ghClient == nil {
+		return nil
+	}
+	return &FrontendRequestWatcher{Consolidated: ghClient.IssueFoldCount()}
 }
 
 func buildHealth(ghClient *github.Client, ctx context.Context) map[string]any {
@@ -3310,6 +3447,12 @@ func buildGHRateLimits(ghClient *github.Client, ctx context.Context, cfg *config
 				})
 			}
 			result["top_consumers"] = top
+			// The burn projection (#23151): null with projection_reason while
+			// there is too little call history to measure a rate.
+			result["projection"] = limits.Projection
+			if limits.ProjectionReason != "" {
+				result["projection_reason"] = limits.ProjectionReason
+			}
 		}
 	}
 	// Per-agent proxy caps and calls in the current hour (github_api_cap_view.go).
@@ -3675,6 +3818,9 @@ func apiBudgetMap(snapshot github.APIBudgetSnapshot) map[string]any {
 	}
 	if !snapshot.Since.IsZero() {
 		out["since"] = snapshot.Since.Format(time.RFC3339)
+	}
+	if len(snapshot.Recent) > 0 {
+		out["recent"] = snapshot.Recent
 	}
 	return out
 }

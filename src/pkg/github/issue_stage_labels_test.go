@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -80,6 +81,13 @@ type issueStageServer struct {
 	// default); timelineGets counts the reads.
 	timelines    map[int][]map[string]any
 	timelineGets int
+	timelineFail bool
+	// pullRequests marks numbers GET /issues/N reports as pull requests,
+	// with their merged_at ("" = not merged), for the verified-close sweep.
+	pullRequests map[int]string
+	// bodyEdits counts PATCH /issues/N requests that set a body (the
+	// edited body lands in bodies).
+	bodyEdits int
 }
 
 func newIssueStageServer(t *testing.T) *issueStageServer {
@@ -160,6 +168,11 @@ func newIssueStageServer(t *testing.T) *issueStageServer {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(rest, "pulls/") && !strings.Contains(strings.TrimPrefix(rest, "pulls/"), "/"):
+			// The claim-ledger backfill's liveness read of a covering PR:
+			// every PR this fake knows is open and unmerged.
+			pr, _ := strconv.Atoi(strings.TrimPrefix(rest, "pulls/"))
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": pr, "state": "open", "merged": false})
 		case r.Method == http.MethodPatch && strings.HasPrefix(rest, "pulls/"):
 			pr, _ := strconv.Atoi(strings.TrimPrefix(rest, "pulls/"))
 			var body struct {
@@ -219,11 +232,23 @@ func newIssueStageServer(t *testing.T) *issueStageServer {
 			if _, done := s.closed[n]; done {
 				state = "closed"
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"number": n, "labels": labels, "state": state, "body": s.bodies[n], "user": map[string]any{"login": "hive[bot]", "type": "Bot"}})
+			resp := map[string]any{"number": n, "labels": labels, "state": state, "body": s.bodies[n], "user": map[string]any{"login": "hive[bot]", "type": "Bot"}}
+			if mergedAt, ok := s.pullRequests[n]; ok {
+				link := map[string]any{"url": "https://api.example/pulls"}
+				if mergedAt != "" {
+					link["merged_at"] = mergedAt
+				}
+				resp["pull_request"] = link
+			}
+			_ = json.NewEncoder(w).Encode(resp)
 		case r.Method == http.MethodGet && strings.HasSuffix(rest, "/timeline"):
 			var n int
 			_, _ = sscanIssue(rest, &n)
 			s.timelineGets++
+			if s.timelineFail {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			out := s.timelines[n]
 			if out == nil {
 				out = []map[string]any{}
@@ -250,10 +275,15 @@ func newIssueStageServer(t *testing.T) *issueStageServer {
 			var n int
 			_, _ = sscanIssue(rest, &n)
 			var body struct {
-				State       string `json:"state"`
-				StateReason string `json:"state_reason"`
+				State       string  `json:"state"`
+				StateReason string  `json:"state_reason"`
+				Body        *string `json:"body"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Body != nil {
+				s.bodies[n] = *body.Body
+				s.bodyEdits++
+			}
 			if body.State == "closed" && s.closeFails[n] {
 				w.WriteHeader(http.StatusBadGateway)
 				return
@@ -392,6 +422,12 @@ func TestIssueDiscussionSignal(t *testing.T) {
 		{"rfc word without marker", nil, "RFC process cleanup", ""},
 		{"rfc mid-title", nil, "Implement the [RFC] runtime", ""},
 		{"empty title", nil, "", ""},
+		// hivecommons/hive#19573: approved-direction is a recorded owner
+		// decision, so the issue is past discussion.
+		{"approved-direction outranks proposal", []string{"proposal", HumanAckLabel}, "", ""},
+		{"approved-direction outranks rfc title", []string{"Epic", HumanAckLabel}, "📝 RFC: LLM-ranked knowledge advisor", ""},
+		{"approved-direction is case-insensitive", []string{"Proposal", "Approved-Direction"}, "[RFC] v6", ""},
+		{"rfc title without approval still signals", []string{"Epic"}, "📝 RFC: LLM-ranked knowledge advisor", rfcTitleDiscussionReason},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -430,6 +466,38 @@ func TestIssueStageFor_DiscussionSignals(t *testing.T) {
 	}
 }
 
+// TestIssueStageFor_ApprovedRFCLeavesDiscussion pins hivecommons/hive#19573:
+// an RFC / proposal without approval stays 018, one carrying
+// approved-direction does not, an approved epic with open children keeps
+// the decomposed-parent stage (010, waiting on children), and an approved
+// parent whose children are all closed derives the plain 010 with no
+// waiting suffix.
+func TestIssueStageFor_ApprovedRFCLeavesDiscussion(t *testing.T) {
+	const rfcTitle = "📝 RFC: LLM-ranked knowledge advisor"
+	cases := []struct {
+		name       string
+		in         IssueStageInput
+		want       stagelabels.Stage
+		wantReason string
+	}{
+		{"rfc title + proposal, no approval", IssueStageInput{Labels: []string{"Epic", "proposal"}, Title: rfcTitle}, stagelabels.OpenForDiscussion, "open for discussion: proposal"},
+		{"rfc title only, no approval", IssueStageInput{Labels: []string{"Epic"}, Title: rfcTitle}, stagelabels.OpenForDiscussion, "open for discussion: rfc title"},
+		{"rfc title + proposal + approved-direction", IssueStageInput{Labels: []string{"Epic", "proposal", HumanAckLabel}, Title: rfcTitle}, stagelabels.Actionable, "actionable"},
+		{"approved epic with open children", IssueStageInput{Labels: []string{"Epic", "proposal", HumanAckLabel}, Title: rfcTitle, Children: &IssueChildren{Total: 5, Completed: 3}}, stagelabels.Actionable, "actionable; waiting on 2 open child issue(s)"},
+		{"unapproved epic with open children stays 018", IssueStageInput{Labels: []string{"Epic", "proposal"}, Title: rfcTitle, Children: &IssueChildren{Total: 5, Completed: 3}}, stagelabels.OpenForDiscussion, "open for discussion: proposal; waiting on 2 open child issue(s)"},
+		{"approved parent, every child closed", IssueStageInput{Labels: []string{"Epic", "proposal", HumanAckLabel}, Title: rfcTitle, Children: &IssueChildren{Total: 5, Completed: 5}}, stagelabels.Actionable, "actionable"},
+		{"approved rfc with a human claim is still 020", IssueStageInput{Labels: []string{"proposal", HumanAckLabel}, Title: rfcTitle, Bucket: workBucketClaimed, ClaimKind: "human", ClaimedBy: "alice"}, stagelabels.Claimed, "live issue claim"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stage, covered, reason := IssueStageFor(tc.in, nil)
+			if stage != tc.want || covered || reason != tc.wantReason {
+				t.Fatalf("got stage=%v covered=%v reason=%q; want stage=%v reason=%q", stage, covered, reason, tc.want, tc.wantReason)
+			}
+		})
+	}
+}
+
 func TestIssueStageFor(t *testing.T) {
 	prStage := func(repo string, number int) stagelabels.Stage {
 		if repo == "acme/widgets" && number == 99 {
@@ -444,6 +512,17 @@ func TestIssueStageFor(t *testing.T) {
 		covered bool
 	}{
 		{"actionable", IssueStageInput{}, stagelabels.Actionable, false},
+		// Actionable issue with a live human claim (no bucket set, as in enumeration)
+		{"actionable with live human claim", IssueStageInput{ClaimedBy: "alice", ClaimKind: "human"}, stagelabels.Claimed, false},
+		{"actionable with live contributor claim", IssueStageInput{ClaimedBy: "bob", ClaimKind: "contributor"}, stagelabels.Claimed, false},
+		{"actionable with live agent claim", IssueStageInput{ClaimedBy: "scanner", ClaimKind: string(claims.KindAgent)}, stagelabels.Claimed, false},
+		{"actionable with live agent claim and PR started", IssueStageInput{ClaimedBy: "scanner", ClaimKind: string(claims.KindAgent), PRStarted: true}, stagelabels.PRInProgress, false},
+		// A live claim outranks a discussion label: claimed, not open-for-discussion
+		{"actionable with human claim and discussion label", IssueStageInput{ClaimedBy: "alice", ClaimKind: "human", Labels: []string{"proposal"}}, stagelabels.Claimed, false},
+		{"actionable with human claim and RFC title", IssueStageInput{ClaimedBy: "alice", ClaimKind: "human", Title: "[RFC] something"}, stagelabels.Claimed, false},
+		// Unclaimed actionable issue with discussion label still derives 018
+		{"actionable with discussion label unclaimed", IssueStageInput{Labels: []string{"proposal"}}, stagelabels.OpenForDiscussion, false},
+		{"actionable with RFC title unclaimed", IssueStageInput{Title: "[RFC] something"}, stagelabels.OpenForDiscussion, false},
 		{"live human claim", IssueStageInput{Bucket: workBucketClaimed, ClaimKind: "human"}, stagelabels.Claimed, false},
 		{"live contributor claim", IssueStageInput{Bucket: workBucketClaimed, ClaimKind: "contributor"}, stagelabels.Claimed, false},
 		// hivecommons/hive#13069: an agent claim is 020 until it carries PR
@@ -514,10 +593,11 @@ func TestIssueStageFor(t *testing.T) {
 
 // TestIssueStageFor_TriageNeeded pins the 015 rule (hivecommons/hive#13268):
 // an actionable issue is 015-triage-needed when it carries needs-triage (or
-// sits in the reporter_triage bucket), or when the hive / an agent filed it
-// and no maintainer label (triage/accepted, hive/verified-open,
-// approved-direction) is on it. Human-filed issues stay 010, and 015 never
-// outranks a claim, a covering PR or a park.
+// sits in the reporter_triage bucket); who filed it never derives 015 on its
+// own, and 015 never outranks a claim, a covering PR or a park. Every input
+// here leaves AuthorTrusted false (an untrusted or unknown author), so
+// needs-triage still holds it; since hivecommons/hive#13298 a trusted
+// author's needs-triage derives 010 (TestIssueStageFor_NeedsTriageByAuthorTrust).
 func TestIssueStageFor_TriageNeeded(t *testing.T) {
 	const (
 		accepted = "triage/accepted"
@@ -587,6 +667,21 @@ func TestIssueStageInputs_CarriesAuthorKind(t *testing.T) {
 	}
 	if len(got) != 3 || got[0] != authorkind.Human || got[1] != authorkind.Hive || got[2] != authorkind.Unknown {
 		t.Fatalf("author kinds = %v", got)
+	}
+}
+
+// A Jira or Linear item rides the actionable list with Number 0. It has no
+// GitHub issue, so it gets no stage row: before, every such item became one
+// "repo#0" row whose label write failed with a 404.
+func TestIssueStageInputs_SkipsItemsWithoutGitHubNumber(t *testing.T) {
+	res := &ActionableResult{}
+	res.Issues.Items = []Issue{
+		{Repo: "o/r", Number: 0, SourceType: "jira", ExternalID: "CEH-1"},
+		{Repo: "o/r", Number: 7},
+	}
+	got := IssueStageInputs(res)
+	if len(got) != 1 || got[0].Number != 7 {
+		t.Fatalf("stage inputs = %+v, want only o/r#7", got)
 	}
 }
 
@@ -1000,6 +1095,54 @@ func TestSyncIssueStageLabels_PRLinkRateLimitPausesSweepWithOneLine(t *testing.T
 	if n := strings.Count(out, "PR issue-link safeguard paused"); n != 1 {
 		t.Fatalf("summary lines = %d, want 1:\n%s", n, out)
 	}
+	if !strings.Contains(out, "reason=\"GitHub search rate limit\"") {
+		t.Fatalf("rate-limit reason missing from summary:\n%s", out)
+	}
+}
+
+func TestSyncIssueStageLabels_PRLinkDNSFailureRetriesNextSweep(t *testing.T) {
+	fake := newIssueStageServer(t)
+	c := issueStageTestClient(t, fake.srv, true)
+	c.SetAppBotLogin("hive[bot]")
+	httpClient := c.client.Client()
+	original := httpClient.Transport
+	failDNS := true
+	attempts := 0
+	httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/graphql" && failDNS {
+			attempts++
+			return nil, &net.DNSError{Err: "server misbehaving", Name: "api.github.com", IsTemporary: true}
+		}
+		return original.RoundTrip(req)
+	})
+	baseURL := c.client.BaseURL
+	c.client = gh.NewClient(httpClient)
+	c.client.BaseURL = baseURL
+	store := stagelabels.NewStore("", stageNow)
+	result := &ActionableResult{}
+	for n, pr := range map[int]int{4: 41, 5: 42, 6: 43} {
+		appendRepoWorkIssueDetail(result, Issue{Repo: "acme/widgets", Number: n, Labels: []string{stagelabels.CoveredByPR.Label()}, ClaimContext: &IssueClaimContext{PRNumber: pr, PRURL: "https://x/pr/" + strconv.Itoa(pr)}}, workBucketClaimedByPR, "open PR")
+	}
+	fake.seed(result)
+	ResetRateLimitPacingForTest()
+	t.Cleanup(ResetRateLimitPacingForTest)
+	resetRESTAccountingForTest(t, stageNow())
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	SyncIssueStageLabels(context.Background(), c, result, store, stageNow(), logger)
+	if attempts != 1 {
+		t.Fatalf("DNS lookup attempts = %d, want 1", attempts)
+	}
+	if strings.Contains(buf.String(), "safeguard failed") ||
+		!strings.Contains(buf.String(), "reason=\"DNS lookup failure\"") ||
+		!strings.Contains(buf.String(), "skipped_pairs=2") {
+		t.Fatalf("unexpected DNS failure log: %s", buf.String())
+	}
+	failDNS = false
+	res := SyncIssueStageLabels(context.Background(), c, result, store, stageNow(), logger)
+	if res.PRBodiesEdited != 3 {
+		t.Fatalf("PRBodiesEdited after DNS recovery = %d, want 3", res.PRBodiesEdited)
+	}
 }
 
 func TestSyncIssueStageLabels_CommentsForPartialPRLinkLimitation(t *testing.T) {
@@ -1062,6 +1205,9 @@ func TestSyncIssueStageLabels_MergedFullFixPRClosesIssue(t *testing.T) {
 		name          string
 		priorComments []string
 		closeFails    bool
+		// alreadyClosed makes GitHub report the issue closed before the
+		// sweep closes it (its own closing keyword won the race).
+		alreadyClosed bool
 		wantClosed    int
 		wantComments  int
 		wantBodies    int
@@ -1069,6 +1215,9 @@ func TestSyncIssueStageLabels_MergedFullFixPRClosesIssue(t *testing.T) {
 		{name: "first pass comments once and closes", wantClosed: 1, wantComments: 1, wantBodies: 1},
 		{name: "close failure keeps the single comment", closeFails: true, wantClosed: 0, wantComments: 1, wantBodies: 1},
 		{name: "retry after a failed close does not comment again", priorComments: []string{marker + "\nFixed by #67 (merged)."}, wantClosed: 1, wantComments: 0, wantBodies: 1},
+		// hivecommons/hive#19369: an issue GitHub already closed is the close
+		// this lane wanted, not a failure to retry and warn about every pass.
+		{name: "issue already closed upstream counts as closed", priorComments: []string{marker + "\nFixed by #67 (merged)."}, alreadyClosed: true, wantClosed: 1, wantComments: 0, wantBodies: 1},
 		{name: "another PR's marker does not suppress the note", priorComments: []string{"<!-- hive:closed-by-merged-pr pr=12 -->\nFixed by #12 (merged)."}, wantClosed: 1, wantComments: 1, wantBodies: 2},
 	}
 	for _, tt := range tests {
@@ -1076,6 +1225,9 @@ func TestSyncIssueStageLabels_MergedFullFixPRClosesIssue(t *testing.T) {
 			fake := newIssueStageServer(t)
 			fake.commentBodies[64] = append([]string(nil), tt.priorComments...)
 			fake.closeFails[64] = tt.closeFails
+			if tt.alreadyClosed {
+				fake.closed[64] = IssueStateReasonCompleted
+			}
 			c := issueStageTestClient(t, fake.srv, true)
 			store := stagelabels.NewStore("", stageNow)
 			result := &ActionableResult{}
@@ -1103,6 +1255,52 @@ func TestSyncIssueStageLabels_MergedFullFixPRClosesIssue(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// hivecommons/hive#24062: a close the freshness guard deferred because the
+// repo's share of the snapshot is last-good data after a GitHub refusal is
+// the guard working as designed, not a failure to warn and retry-warn about
+// every pass; the stale repo is already logged at WARN once where it is
+// produced. This must log at DEBUG like the sibling ErrItemNotOpen case
+// (hivecommons/hive#19369), or a repo that stays stale for several passes
+// files an unclassified_error_repeated fleet self-report for the deferral
+// itself.
+func TestSyncIssueStageLabels_MergedFullFixPRCloseDeferredOnStaleSnapshot(t *testing.T) {
+	const marker = "<!-- hive:closed-by-merged-pr pr=67 -->"
+	const warnMsg = "issue stage labels: merged full-fix PR issue close failed"
+	const deferMsg = "issue stage labels: merged full-fix PR issue close deferred (stale snapshot)"
+	fake := newIssueStageServer(t)
+	c := issueStageTestClient(t, fake.srv, true)
+	store := stagelabels.NewStore("", stageNow)
+	result := &ActionableResult{StaleRepos: []string{"acme/widgets"}}
+	result.Issues = IssueResultFromItems([]Issue{{Repo: "acme/widgets", Number: 64, Labels: []string{stagelabels.CoveredByPR.Label()}, ClaimContext: &IssueClaimContext{PRNumber: 67, PRURL: "https://x/pr/67", Closing: true, MergedPR: true}}})
+	fake.seed(result)
+	ResetRateLimitPacingForTest()
+	resetRESTAccountingForTest(t, stageNow())
+	resetParentReopenCacheForTest(t)
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	res := SyncIssueStageLabels(context.Background(), c, result, store, stageNow(), logger)
+	if res.MergedPRIssuesClosed != 0 {
+		t.Fatalf("result = %+v, want no close while the repo's snapshot is stale", res)
+	}
+	fake.mu.Lock()
+	closed, comments := fake.closed[64], append([]string(nil), fake.commentBodies[64]...)
+	fake.mu.Unlock()
+	if closed != "" {
+		t.Fatalf("issue closed = %q, want it left open while deferred", closed)
+	}
+	if len(comments) != 1 || !strings.HasPrefix(comments[0], marker) {
+		t.Fatalf("comment bodies = %q, want the one closing note posted before the deferred close", comments)
+	}
+	out := buf.String()
+	if strings.Contains(out, warnMsg) {
+		t.Fatalf("log still carries the generic WARN for a deferred close:\n%s", out)
+	}
+	if !strings.Contains(out, deferMsg) {
+		t.Fatalf("log missing the stale-snapshot DEBUG line:\n%s", out)
 	}
 }
 
@@ -1461,6 +1659,16 @@ func TestNoteArchivedWrite(t *testing.T) {
 	}
 	if c.noteArchivedWrite("acme/widgets", &gh.ErrorResponse{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: "Repository was archived so is read-only."}) {
 		t.Fatal("non-403 treated as archived")
+	}
+	req, err := http.NewRequest(http.MethodDelete, "https://api.github.com/repos/acme/archived/issues/7/labels/bug", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.noteArchivedWrite("acme/archived", &gh.ErrorResponse{
+		Response: &http.Response{StatusCode: http.StatusForbidden, Request: req},
+		Message:  "Resource not accessible by integration",
+	}) {
+		t.Fatal("archive in the request path is not evidence of an archived repository")
 	}
 	if c.stageArchived.has("acme/widgets") {
 		t.Fatal("repo memoised without an archived refusal")
@@ -1853,6 +2061,117 @@ func TestSyncIssueStageLabels_HeldParentFallIsProgressNotRegression(t *testing.T
 		defer fake.mu.Unlock()
 		if len(fake.commentBodies[64]) != 1 || !strings.HasPrefix(fake.commentBodies[64][0], stagelabels.RegressionCommentMarker) {
 			t.Fatalf("comments = %q, want the one stage-regression note", fake.commentBodies[64])
+		}
+	})
+}
+
+// TestIsRFCTitleSkipsFilerTag pins hivecommons/hive#23558: CreateIssue
+// prefixes the filer tag, so an RFC published from the dashboard is titled
+// "[dashboard] RFC: ..." and must still stage 018 by its title.
+func TestIsRFCTitleSkipsFilerTag(t *testing.T) {
+	cases := []struct {
+		title string
+		want  bool
+	}{
+		{"[dashboard] RFC: x", true},
+		{"[dashboard] [RFC] sidebar group reorder", true},
+		{"[Dashboard] 📝 RFC: sidebar group reorder", true},
+		{"[RFC] v6 agent runtime", true},
+		{"RFC: v6 agent runtime", true},
+		{"[dashboard] Reorder the sidebar groups", false},
+		{"[dashboard] Fix the RFC: parser", false},
+		{"[dashboard]RFC: no space after the tag", false},
+		{"[two words] RFC: not a filer tag", false},
+	}
+	for _, tc := range cases {
+		if got := isRFCTitle(tc.title); got != tc.want {
+			t.Errorf("isRFCTitle(%q) = %v; want %v", tc.title, got, tc.want)
+		}
+	}
+}
+
+// tuna-os/hive#183: a reopen after the claiming PR merged overrides the
+// claim. The sweep must not close the issue again, with or without a marker
+// comment from the earlier close.
+func TestSyncIssueStageLabels_MergedPRCloseSkipsIssueReopenedAfterMerge(t *testing.T) {
+	merged := stageNow().Add(-48 * time.Hour)
+	claim := func() *IssueClaimContext {
+		return &IssueClaimContext{PRNumber: 67, PRURL: "https://x/pr/67", Closing: true, MergedPR: true, MergedAt: merged}
+	}
+	event := func(name string, at time.Time, actor string) map[string]any {
+		return map[string]any{"event": name, "created_at": at.Format(time.RFC3339), "actor": map[string]any{"login": actor, "type": "User"}}
+	}
+	run := func(t *testing.T, events []map[string]any, comments []string) (*issueStageServer, IssueStageResult) {
+		t.Helper()
+		fake := newIssueStageServer(t)
+		c := issueStageTestClient(t, fake.srv, true)
+		store := stagelabels.NewStore("", stageNow)
+		fake.mu.Lock()
+		fake.timelines = map[int][]map[string]any{64: events}
+		fake.commentBodies[64] = comments
+		fake.mu.Unlock()
+		result := &ActionableResult{}
+		result.Issues = IssueResultFromItems([]Issue{{Repo: "acme/widgets", Number: 64, Labels: []string{stagelabels.CoveredByPR.Label()}, ClaimContext: claim()}})
+		return fake, syncSeeded(t, fake, c, result, store, stageNow())
+	}
+
+	t.Run("reopened after merge: not closed, not commented", func(t *testing.T) {
+		fake, res := run(t, []map[string]any{
+			event("closed", merged.Add(5*time.Second), "someone"),
+			event("reopened", merged.Add(3*time.Hour), "maintainer"),
+		}, nil)
+		if res.MergedPRIssuesClosed != 0 || res.Comments != 0 {
+			t.Fatalf("result = %+v, want no close and no comment", res)
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if _, closed := fake.closed[64]; closed {
+			t.Fatalf("issue reopened after the merge was closed again (%q)", fake.closed[64])
+		}
+	})
+
+	t.Run("reopened after merge with the marker already posted: still not closed", func(t *testing.T) {
+		fake, res := run(t, []map[string]any{event("reopened", merged.Add(3*time.Hour), "maintainer")},
+			[]string{mergedPRClosedStageMarkerFor(67) + "\nFixed by #67 (merged)."})
+		if res.MergedPRIssuesClosed != 0 {
+			t.Fatalf("result = %+v, want no close", res)
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if _, closed := fake.closed[64]; closed {
+			t.Fatalf("issue was closed again despite the reopen (%q)", fake.closed[64])
+		}
+	})
+
+	t.Run("reopen before the merge does not block the close", func(t *testing.T) {
+		fake, res := run(t, []map[string]any{event("reopened", merged.Add(-time.Hour), "maintainer")}, nil)
+		if res.MergedPRIssuesClosed != 1 {
+			t.Fatalf("result = %+v, want the merged-PR close", res)
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if fake.closed[64] != IssueStateReasonCompleted {
+			t.Fatalf("closed = %v, want #64 completed", fake.closed)
+		}
+	})
+
+	t.Run("timeline read fails: close held", func(t *testing.T) {
+		fake := newIssueStageServer(t)
+		c := issueStageTestClient(t, fake.srv, true)
+		store := stagelabels.NewStore("", stageNow)
+		fake.mu.Lock()
+		fake.timelineFail = true
+		fake.mu.Unlock()
+		result := &ActionableResult{}
+		result.Issues = IssueResultFromItems([]Issue{{Repo: "acme/widgets", Number: 64, Labels: []string{stagelabels.CoveredByPR.Label()}, ClaimContext: claim()}})
+		res := syncSeeded(t, fake, c, result, store, stageNow())
+		if res.MergedPRIssuesClosed != 0 || res.Comments != 0 {
+			t.Fatalf("result = %+v, want no close and no comment", res)
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if _, closed := fake.closed[64]; closed {
+			t.Fatalf("issue closed despite unreadable timeline (%q)", fake.closed[64])
 		}
 	})
 }

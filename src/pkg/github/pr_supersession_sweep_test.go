@@ -1,9 +1,11 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hivecommons/hive/pkg/review"
 	"github.com/hivecommons/hive/pkg/stageengine/stageenginetest"
 	"github.com/hivecommons/hive/pkg/stagelabels"
 )
@@ -24,6 +27,8 @@ type supersessionPRFixture struct {
 	Merged bool
 	SHA    string
 	Files  []string
+	// HeadRef is the head branch name ("" = "topic/supersession").
+	HeadRef string
 	// Fields below drive the contributor auto-close path (#11418).
 	Labels        []string
 	Additions     int
@@ -84,6 +89,17 @@ type supersessionIssueFixture struct {
 	StateReason     string
 	GraphQLCloserPR int
 	ClosingCommit   string
+	// Status, when non-zero, is the HTTP status GET issue answers (404 for
+	// an issue that does not exist).
+	Status int
+	// Reopened lists reopened events on the issue's timeline, each followed
+	// by a close from a non-PR actor (a CI-alert workflow, #23267).
+	Reopened []supersessionReopenFixture
+}
+
+type supersessionReopenFixture struct {
+	At    time.Time
+	Actor string
 }
 
 type supersessionObservations struct {
@@ -176,6 +192,10 @@ func supersessionSweepServer(t *testing.T, org, repo string, prs []supersessionP
 			if baseSHA == "" {
 				baseSHA = "basesha000000000"
 			}
+			headRef := pr.HeadRef
+			if headRef == "" {
+				headRef = "topic/supersession"
+			}
 			entry := map[string]any{
 				"number":   pr.Number,
 				"title":    pr.Title,
@@ -183,7 +203,7 @@ func supersessionSweepServer(t *testing.T, org, repo string, prs []supersessionP
 				"state":    "open",
 				"user":     map[string]any{"login": pr.Author, "type": "Bot"},
 				"html_url": fmt.Sprintf("https://github.com/%s/%s/pull/%d", org, repo, pr.Number),
-				"head":     map[string]any{"sha": headSHA, "ref": "topic/supersession"},
+				"head":     map[string]any{"sha": headSHA, "ref": headRef},
 				"base":     map[string]any{"sha": baseSHA, "ref": baseRef},
 			}
 			if !pr.CreatedAt.IsZero() {
@@ -237,7 +257,23 @@ func supersessionSweepServer(t *testing.T, org, repo string, prs []supersessionP
 		n, _ := strconv.Atoi(parts[0])
 		if len(parts) == 1 && r.Method == "GET" {
 			pr := prByNumber[n]
-			_ = json.NewEncoder(w).Encode(map[string]any{"number": n, "state": "open", "additions": pr.Additions, "deletions": 0})
+			wire := map[string]any{"number": n, "state": "open", "additions": pr.Additions, "deletions": 0}
+			// The merged-supersession detector parses the fetched PR's title
+			// and body for its issue claims and reads the closer's merge
+			// fields (hivecommons/hive#24338), so both are served here; the
+			// sweep's own tests read none of these fields, and state stays
+			// "open" for every fixture.
+			wire["title"] = pr.Title
+			wire["body"] = pr.Body
+			wire["user"] = map[string]any{"login": pr.Author, "type": "Bot"}
+			wire["html_url"] = fmt.Sprintf("https://github.com/%s/%s/pull/%d", org, repo, n)
+			if pr.Merged {
+				wire["merged"] = true
+				wire["merged_at"] = "2026-10-10T11:40:00Z"
+				wire["merge_commit_sha"] = pr.SHA
+				wire["html_url"] = fmt.Sprintf("https://github.com/%s/%s/pull/%d", org, repo, n)
+			}
+			_ = json.NewEncoder(w).Encode(wire)
 			return
 		}
 		if len(parts) == 1 && r.Method == "PATCH" {
@@ -304,6 +340,11 @@ func supersessionSweepServer(t *testing.T, org, repo string, prs []supersessionP
 		switch {
 		case len(parts) == 1 && r.Method == "GET":
 			issue := issueByNumber[n]
+			if issue.Status != 0 {
+				w.WriteHeader(issue.Status)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": http.StatusText(issue.Status)})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"number": n, "state": issue.State, "state_reason": issue.StateReason})
 		case len(parts) == 1 && r.Method == "PATCH":
 			obs.mu.Lock()
@@ -360,6 +401,12 @@ func supersessionSweepServer(t *testing.T, org, repo string, prs []supersessionP
 			wire := []map[string]any{}
 			if issue.ClosingCommit != "" {
 				wire = append(wire, map[string]any{"event": "closed", "commit_id": issue.ClosingCommit, "created_at": now})
+			}
+			for _, ro := range issue.Reopened {
+				actor := map[string]any{"login": ro.Actor, "type": "Bot"}
+				wire = append(wire,
+					map[string]any{"event": "reopened", "actor": actor, "created_at": ro.At.Format(time.RFC3339)},
+					map[string]any{"event": "closed", "actor": actor, "created_at": ro.At.Add(time.Hour).Format(time.RFC3339)})
 			}
 			for i, ev := range prByNumber[n].LabelEvents {
 				wire = append(wire, map[string]any{"id": i + 1, "event": ev.Event, "label": map[string]any{"name": ev.Label}, "actor": map[string]any{"login": ev.Actor}, "created_at": now})
@@ -437,6 +484,83 @@ func TestSweepSupersededOpenPRs_ClosedByPullRequestReferenceClosesOwnAtL6(t *tes
 	}
 	if body := obs.comments[10][0]; !strings.Contains(body, "#1") || !strings.Contains(body, "/pull/20") {
 		t.Fatalf("comment %q does not link issue and closer PR", body)
+	}
+}
+
+// A claim on an issue GitHub answers 404 or 410 for skips that PR and the
+// sweep carries on: before, the error ended the pass, so every later PR and
+// repo went unswept (projectbluefin/testsuite#1262, claimed testsuite#1688).
+func TestSweepSupersededOpenPRs_MissingClaimedIssueSkipsPRAndContinues(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusGone} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			org, repo := "hivecommons", "hive"
+			server, obs := supersessionSweepServer(t, org, repo,
+				[]supersessionPRFixture{
+					{Number: 30, Title: "names a missing issue", Body: "Fixes #1688", Author: "hive-app[bot]", Files: []string{"pkg/b.go"}},
+					{Number: 10, Title: "fix thing", Body: "Refs #1", Author: "hive-app[bot]", Files: []string{"pkg/a.go"}},
+					{Number: 20, Title: "landed", Body: "Fixes #1", Author: "hive-app[bot]", Merged: true, Files: []string{"pkg/a.go"}},
+				},
+				[]supersessionIssueFixture{
+					{Number: 1688, Status: status},
+					{Number: 1, State: "closed", GraphQLCloserPR: 20},
+				},
+			)
+			defer server.Close()
+
+			c := newTestClient(t, server, org, []string{repo})
+			c.SetAppBotLogin("hive-app[bot]")
+			res, err := c.SweepSupersededOpenPRs(context.Background(), SupersessionSweepOptions{ACMMLevelForRepo: func(string) int { return acmmLevelAutonomous }})
+			if err != nil {
+				t.Fatalf("SweepSupersededOpenPRs: %v, want the missing issue skipped", err)
+			}
+			if res.Seen != 2 || res.Skipped != 1 {
+				t.Fatalf("seen=%d skipped=%d, want 2 seen and #30 skipped", res.Seen, res.Skipped)
+			}
+			if len(res.Closed) != 1 || len(obs.closed) != 1 || obs.closed[0] != 10 {
+				t.Fatalf("closed result=%v wire=%v, want PR #10 (after #30) still swept and closed", res.Closed, obs.closed)
+			}
+			if len(obs.comments[30]) != 0 || len(obs.labels[30]) != 0 {
+				t.Fatalf("PR #30 got comments=%v labels=%v, want it left alone", obs.comments[30], obs.labels[30])
+			}
+		})
+	}
+}
+
+// A hive-authored superseded PR behind its base on a repository whose base
+// refresh belongs to the automerge preparation front is deferred, not failed:
+// the sweep skips it and still reaches the PRs listed after it
+// (hivecommons/hive#24640, where #24508 blocked every pass).
+func TestSweepSupersededOpenPRs_DeferredBaseRefreshSkipsPRAndContinues(t *testing.T) {
+	org, repo := "hivecommons", "hive"
+	server, obs := supersessionSweepServer(t, org, repo,
+		[]supersessionPRFixture{
+			{Number: 30, Title: "behind its base", Body: "Closes #5", Author: "hive-app[bot]", Files: []string{"pkg/b.go", "pkg/c.go"}, HeadSHA: resolveHead, BaseRef: "v6", BaseSHA: resolveBase, BehindBy: 2},
+			{Number: 40, Title: "landed first", Body: "Closes #5", Author: "hive-app[bot]", Merged: true, Files: []string{"pkg/b.go"}},
+			{Number: 10, Title: "fix thing", Body: "Refs #1", Author: "hive-app[bot]", Files: []string{"pkg/a.go"}},
+			{Number: 20, Title: "landed", Body: "Fixes #1", Author: "hive-app[bot]", Merged: true, Files: []string{"pkg/a.go"}},
+		},
+		[]supersessionIssueFixture{
+			{Number: 5, State: "closed", GraphQLCloserPR: 40},
+			{Number: 1, State: "closed", GraphQLCloserPR: 20},
+		},
+	)
+	defer server.Close()
+
+	c := newTestClient(t, server, org, []string{repo})
+	c.SetAppBotLogin("hive-app[bot]")
+	c.SetScheduledBaseRefresh(func(string) bool { return true })
+	res, err := c.SweepSupersededOpenPRs(context.Background(), SupersessionSweepOptions{ACMMLevelForRepo: func(string) int { return acmmLevelAutonomous }})
+	if err != nil {
+		t.Fatalf("SweepSupersededOpenPRs: %v, want the deferred refresh skipped", err)
+	}
+	if res.Seen != 2 || res.Skipped != 1 {
+		t.Fatalf("seen=%d skipped=%d, want 2 seen and #30 skipped", res.Seen, res.Skipped)
+	}
+	if len(res.Closed) != 1 || len(obs.closed) != 1 || obs.closed[0] != 10 {
+		t.Fatalf("closed result=%v wire=%v, want PR #10 (after #30) still swept and closed", res.Closed, obs.closed)
+	}
+	if obs.updated[30] != "" || len(obs.comments[30]) != 0 || len(obs.labels[30]) != 0 {
+		t.Fatalf("PR #30 got update=%q comments=%v labels=%v, want it left for the preparation front", obs.updated[30], obs.comments[30], obs.labels[30])
 	}
 }
 
@@ -848,6 +972,76 @@ func TestSweepSupersededOpenPRs_KeptOpenDetection(t *testing.T) {
 	}
 }
 
+// TestSweepSupersededOpenPRs_ApprovedDecisionKeepsOpen is hivecommons/hive#22165:
+// a trusted merger's `/hive decision approve` on a supersession-pending PR's
+// current head told the maintainer the PR "follows the merge path on the
+// next pass", but with no HumanChangeRequests wired in the sweep never saw
+// the approval, so the park never lifted and the sweep kept re-escalating
+// (and, with auto-close on, would eventually have closed the PR the
+// maintainer just approved). A recorded approval for the live head must be
+// honoured exactly like the hive/keep-open label.
+func TestSweepSupersededOpenPRs_ApprovedDecisionKeepsOpen(t *testing.T) {
+	const approvedHeadSHA = "head12sha0000000"
+	for _, enabled := range []bool{false, true} {
+		store := review.NewHumanChangeRequests("")
+		if err := store.Record(review.HumanChangeRequest{
+			Repo:    autoCloseOrg + "/" + autoCloseRepo,
+			Number:  12,
+			HeadSHA: approvedHeadSHA,
+			Source:  review.HumanChangeRequestSourceDecision,
+			Actor:   "maintainer",
+			Kind:    review.HumanChangeRequestKindApprove,
+		}); err != nil {
+			t.Fatalf("record approval: %v", err)
+		}
+		var events []SupersessionSweepEvent
+		res, _ := runAutoCloseSweep(t, supersessionPRFixture{Labels: []string{"size/S"}}, SupersessionSweepOptions{
+			CloseContributorPRs: enabled,
+			HumanChangeRequests: store,
+			Audit:               func(e SupersessionSweepEvent) { events = append(events, e) },
+		})
+		if len(res.Closed) != 0 || len(events) < 2 || events[0].Action != "detected-contributor" || events[1].Action != "kept-open" {
+			t.Fatalf("auto-close=%t: result=%+v events=%+v", enabled, res, events)
+		}
+	}
+}
+
+// TestSweepSupersededOpenPRs_ApprovedDecisionReleasesStalePark covers the
+// park half of hivecommons/hive#22165: a PR already escalated to
+// needs-human by an earlier pass must have that park lifted once a trusted
+// merger's approval lands for the live head, the same as removing the park
+// label by hand (hivecommons/hive#14155's release path).
+func TestSweepSupersededOpenPRs_ApprovedDecisionReleasesStalePark(t *testing.T) {
+	const approvedHeadSHA = "head12sha0000000"
+	closer := supersessionCloser{Repo: autoCloseOrg + "/" + autoCloseRepo, Number: 22, URL: fmt.Sprintf("https://github.com/%s/%s/pull/22", autoCloseOrg, autoCloseRepo)}
+	event := SupersessionSweepEvent{Repo: autoCloseRepo, Number: 12, Author: "contributor", IssueRepo: autoCloseRepo, Issue: 3, CloserPR: 22}
+	escalation := renderSupersessionComment(event, closer, supersessionDecisionNotice(autoCloseOrg, closer, ""))
+	store := review.NewHumanChangeRequests("")
+	if err := store.Record(review.HumanChangeRequest{
+		Repo:    autoCloseOrg + "/" + autoCloseRepo,
+		Number:  12,
+		HeadSHA: approvedHeadSHA,
+		Source:  review.HumanChangeRequestSourceDecision,
+		Actor:   "maintainer",
+		Kind:    review.HumanChangeRequestKindApprove,
+	}); err != nil {
+		t.Fatalf("record approval: %v", err)
+	}
+
+	res, obs := runAutoCloseSweep(t, supersessionPRFixture{
+		Labels:      []string{"size/S", issueNeedsHumanLabel},
+		LabelEvents: []supersessionLabelEventFixture{{Event: "labeled", Label: issueNeedsHumanLabel, Actor: "hive-app[bot]"}},
+		Comments:    []supersessionCommentFixture{{ID: 900, Body: escalation, Author: "hive-app[bot]", Bot: true, CreatedAt: time.Now().Add(-time.Hour)}},
+	}, SupersessionSweepOptions{HumanChangeRequests: store})
+	removed := obs.removedLabels[12]
+	if len(removed) != 1 || removed[0] != issueNeedsHumanLabel {
+		t.Fatalf("approval should release the stale needs-human park: removed=%v result=%+v", removed, res)
+	}
+	if len(res.Resolved) != 1 || res.Resolved[0].Action != SupersessionActionReleased {
+		t.Fatalf("result = %+v, want one %q", res, SupersessionActionReleased)
+	}
+}
+
 func TestSupersessionDecisionNotice(t *testing.T) {
 	closer := supersessionCloser{Repo: "o/r", Number: 334}
 	cases := []struct {
@@ -858,7 +1052,7 @@ func TestSupersessionDecisionNotice(t *testing.T) {
 		{"duplicate", "owner", "", []string{"**Decision needed (@owner):**", "duplicate #334", "**close as superseded**", "file names, not contents"}, []string{"did not close it automatically"}},
 		{"duplicate with keep reason", "owner", "the author replied", []string{"**Decision needed (@owner):**", "**close as superseded**", "did not close it automatically: the author replied."}, nil},
 		{"extra files", "owner", supersessionReasonExtraFiles, []string{"**Decision needed (@owner):**", supersessionReasonExtraFiles, "**keep open**"}, []string{"close as superseded**"}},
-		{"kept open", "owner", supersessionReasonKeptOpen, []string{"An operator chose to keep this PR open", SupersessionKeepOpenLabel, "#334"}, []string{"Decision needed", "Recommended", "@owner"}},
+		{"kept open", "owner", supersessionReasonKeptOpen, []string{"An operator chose to keep this PR open", SupersessionKeepOpenLabel, "/hive decision approve", "close superseded by #334", "#334"}, []string{"Decision needed", "Recommended", "@owner"}},
 		{"no operator", "", "", []string{"**Decision needed (maintainers):**"}, []string{"@"}},
 	}
 	for _, tc := range cases {
@@ -988,6 +1182,81 @@ func TestSweepSupersededOpenPRs_ReleasesOwnParkWhenCauseIsGone(t *testing.T) {
 			}
 			if len(obs.closed) != 0 || len(obs.comments[12])+len(obs.edits) > 1 {
 				t.Fatalf("sweep wrote too much: closed=%v comments=%v edits=%v", obs.closed, obs.comments[12], obs.edits)
+			}
+		})
+	}
+}
+
+// hivecommons/hive#19808: a PR claiming an issue that 404s (a typo or a
+// cross-repo reference) is a normal skip: it must not abort the sweep or log
+// at WARN on every tick.
+func TestSweepSupersededOpenPRs_MissingClaimedIssueIsQuietSkip(t *testing.T) {
+	org, repo := "hivecommons", "hive"
+	server, _ := supersessionSweepServer(t, org, repo,
+		[]supersessionPRFixture{{Number: 20, Title: "fix", Body: "Fixes #9999", Author: "hive-app[bot]", Files: []string{"pkg/a.go"}}},
+		nil,
+	)
+	defer server.Close()
+
+	c, _ := newSupersessionTestClient(t, server, org, repo)
+	var buf bytes.Buffer
+	c.logger = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	res, err := c.SweepSupersededOpenPRs(context.Background(), SupersessionSweepOptions{})
+	if err != nil {
+		t.Fatalf("a missing claimed issue must not fail the sweep: %v", err)
+	}
+	if res.Skipped != 1 || len(res.Closed) != 0 || len(res.Commented) != 0 {
+		t.Fatalf("result=%+v, want one quiet skip", res)
+	}
+	if strings.Contains(buf.String(), "level=WARN") || strings.Contains(buf.String(), "level=ERROR") {
+		t.Fatalf("missing claimed issue logged above debug: %s", buf.String())
+	}
+}
+
+// hivecommons/hive#23267: a CI-alert workflow reopens one issue for each new
+// failure and closes it when the check is green again. The issue's
+// closedByPullRequestsReferences still lists the PR that fixed an earlier
+// failure, so an open PR fixing the new failure read as "superseded by" that
+// old closer. A closer that merged before the issue's latest reopen is not
+// the closer; one that merged after a reopen still is.
+func TestSweepSupersededOpenPRs_CloserMergedBeforeReopenDoesNotSupersede(t *testing.T) {
+	org, repo := "hivecommons", "hive"
+	merged := time.Date(2026, 10, 10, 11, 40, 0, 0, time.UTC) // the GraphQL closer's mergedAt
+	for _, tc := range []struct {
+		name       string
+		reopenedAt time.Time
+		wantClosed bool
+	}{
+		{name: "reopened after the closer merged", reopenedAt: merged.Add(30 * 24 * time.Hour), wantClosed: false},
+		{name: "reopened before the closer merged", reopenedAt: merged.Add(-30 * 24 * time.Hour), wantClosed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, obs := supersessionSweepServer(t, org, repo,
+				[]supersessionPRFixture{
+					{Number: 10, Title: "fix the new failure", Body: "Fixes #1", Author: "hive-app[bot]", Files: []string{"pkg/a.go"}},
+					{Number: 20, Title: "fixed the old failure", Body: "Fixes #1", Author: "hive-app[bot]", Merged: true, Files: []string{"pkg/a.go"}},
+				},
+				[]supersessionIssueFixture{{Number: 1, State: "closed", GraphQLCloserPR: 20,
+					Reopened: []supersessionReopenFixture{{At: tc.reopenedAt, Actor: "github-actions[bot]"}}}},
+			)
+			defer server.Close()
+
+			c, rec := newSupersessionTestClient(t, server, org, repo)
+			res, err := c.SweepSupersededOpenPRs(context.Background(), SupersessionSweepOptions{ACMMLevelForRepo: func(string) int { return acmmLevelAutonomous }})
+			if err != nil {
+				t.Fatalf("SweepSupersededOpenPRs: %v", err)
+			}
+			if !tc.wantClosed {
+				if len(res.Closed) != 0 || len(res.Commented) != 0 || len(obs.closed) != 0 || len(obs.comments[10]) != 0 || len(obs.labels[10]) != 0 {
+					t.Fatalf("PR #10 treated as superseded by #20 that merged before the reopen: result=%+v closed=%v comments=%v labels=%v", res, obs.closed, obs.comments[10], obs.labels[10])
+				}
+				if got := parkedPRs(rec); len(got) != 0 {
+					t.Fatalf("Parked facts = %v, want none", got)
+				}
+				return
+			}
+			if len(res.Closed)+len(res.Commented) == 0 || (len(res.Closed) > 0 && res.Closed[0].CloserPR != 20) {
+				t.Fatalf("a closer that merged after the reopen must still supersede: result=%+v", res)
 			}
 		})
 	}

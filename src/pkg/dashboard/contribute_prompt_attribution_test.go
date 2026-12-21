@@ -20,10 +20,10 @@ func TestAttributionPromptInstruction_FullMeta(t *testing.T) {
 		Effort:  "high",
 	}
 	got := attributionPromptInstruction(meta)
-	if !strings.Contains(got, "At the bottom of your PR body — and of any issue comment you leave — include exactly this line:") {
+	if !strings.Contains(got, "At the bottom of your PR body, and of any issue comment you leave, include exactly this line:") {
 		t.Fatalf("instruction missing the directive sentence: %q", got)
 	}
-	want := "— hive: agent=quality backend=claude model=claude-opus-4 effort=high"
+	want := "-- hive: agent=quality backend=claude model=claude-opus-4 effort=high"
 	if !strings.Contains(got, want) {
 		t.Fatalf("instruction missing the literal trailer %q: %q", want, got)
 	}
@@ -91,10 +91,34 @@ func TestSelectTask_PromptCarriesAttributionInstruction(t *testing.T) {
 	if msg == nil || msg.Type != "task_assign" {
 		t.Fatalf("expected task_assign, got %+v", msg)
 	}
-	if !strings.Contains(msg.Prompt, "At the bottom of your PR body — and of any issue comment you leave — include exactly this line:") {
+	if !strings.Contains(msg.Prompt, "At the bottom of your PR body, and of any issue comment you leave, include exactly this line:") {
 		t.Fatalf("assignment prompt missing footer directive: %q", msg.Prompt)
 	}
-	if !strings.Contains(msg.Prompt, "— hive: backend=claude model=claude-opus-4 effort=high") {
+	if !strings.Contains(msg.Prompt, "-- hive: backend=claude model=claude-opus-4 effort=high") {
 		t.Fatalf("assignment prompt missing real model/effort trailer: %q", msg.Prompt)
+	}
+}
+
+// #23915: a Copilot Fusion relay's reported tier signs the trailer the agent
+// is told to use; a relay that reports none signs it as an explicit unknown so
+// an unread tier never looks like a standard run.
+func TestAttributionPromptInstruction_FusionTier(t *testing.T) {
+	c := &ContributorConnection{role: "w", cliBackend: "copilot", model: "auto", reasoningEffort: "default", fusionTier: "high"}
+	got := attributionPromptInstruction(promptInvocationMeta(c))
+	if !strings.Contains(got, "model=auto(cli) fusion_tier=high effort=default") {
+		t.Fatalf("instruction missing fusion tier: %q", got)
+	}
+	c.fusionTier = ""
+	if got := attributionPromptInstruction(promptInvocationMeta(c)); !strings.Contains(got, "fusion_tier=unknown") {
+		t.Fatalf("unread tier must render explicit unknown: %q", got)
+	}
+}
+
+// A concrete Copilot model is not Fusion and keeps its plain trailer.
+func TestAttributionPromptInstruction_NonFusionCopilot(t *testing.T) {
+	c := &ContributorConnection{role: "w", cliBackend: "copilot", model: "gpt-5", reasoningEffort: "high"}
+	got := attributionPromptInstruction(promptInvocationMeta(c))
+	if !strings.Contains(got, "model=gpt-5 effort=high") || strings.Contains(got, "fusion_tier") {
+		t.Fatalf("non-Fusion trailer changed: %q", got)
 	}
 }

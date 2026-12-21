@@ -2,6 +2,7 @@ package spektacular
 
 import (
 	"context"
+	"strings"
 
 	"github.com/hivecommons/hive/pkg/planengine"
 	"github.com/hivecommons/hive/pkg/worksource"
@@ -11,12 +12,14 @@ import (
 // (pkg/planengine) stamps them on every receipt it builds for this engine.
 const (
 	// ContractRevision names the status contract the receipt was produced under.
-	ContractRevision = "spektacular-status/v1"
+	// v2 is the top-level `spektacular status <name> --format json` report
+	// (hivecommons/hive#20838); v1 was the removed per-kind status verb.
+	ContractRevision = "spektacular-status/v2"
 	// EngineName identifies Spektacular as the producing engine on the receipt.
 	EngineName = "spektacular"
-	// engineVersion is the CLI version the runner assumes; the status verb does
-	// not report one, so it names the Spektacular PR that shipped the contract.
-	engineVersion = "spektacular-pr-45"
+	// engineVersion is the CLI version the runner is built against; the status
+	// report does not carry one, so it is the pinned release.
+	engineVersion = PinnedVersion
 )
 
 // Engine answers the stage observer's questions about Spektacular documents
@@ -45,18 +48,28 @@ func (e *Engine) ContractRevision() string { return ContractRevision }
 // EngineVersion is the receipt's Engine.Version.
 func (e *Engine) EngineVersion() string { return engineVersion }
 
+// ProvenanceQuery is the command that reproduces the status a receipt was
+// built from: `spektacular status <artifact> --format json`, the one status
+// verb the pinned release has (the per-kind `<kind> status` was removed in
+// 0.25.0). The report covers a spec and its plan, so kind does not appear.
+func (e *Engine) ProvenanceQuery(_, artifact string) string {
+	return strings.Join([]string{EngineName, verbStatus, artifact, flagFormat, formatJSON}, " ")
+}
+
 // Probe reports presence and version for the dashboard status card.
 func (e *Engine) Probe(ctx context.Context) (planengine.ProbeResult, error) {
 	result, err := Probe(ctx, e.binary)
 	return planengine.ProbeResult(result), err
 }
 
-// Status runs `spektacular <kind> status <artifact>` in dir.
+// Status runs `spektacular status <artifact> --format json` in dir and
+// returns the spec, or its plan, of that name.
 func (e *Engine) Status(ctx context.Context, dir, kind, artifact string) (ArtifactStatus, error) {
 	return e.runner.statusInDir(ctx, dir, kind, artifact)
 }
 
-// ExportPlan exports a final plan, including the on-disk fallbacks.
+// ExportPlan reads a final plan's tasks from the status report, falling back
+// to the plan document for a plan without task structure.
 func (e *Engine) ExportPlan(ctx context.Context, dir, artifact string) (Plan, error) {
 	return e.runner.exportPlanWithFallbackInDir(ctx, dir, artifact)
 }
@@ -82,7 +95,8 @@ func (e *Engine) ArtifactName(runKey string) string {
 }
 
 var (
-	_ planengine.Engine          = (*Engine)(nil)
-	_ planengine.ArtifactNamer   = (*Engine)(nil)
-	_ planengine.VersionedEngine = (*Engine)(nil)
+	_ planengine.Engine           = (*Engine)(nil)
+	_ planengine.ArtifactNamer    = (*Engine)(nil)
+	_ planengine.VersionedEngine  = (*Engine)(nil)
+	_ planengine.ProvenanceEngine = (*Engine)(nil)
 )

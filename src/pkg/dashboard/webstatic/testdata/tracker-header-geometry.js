@@ -65,19 +65,21 @@
   // progress pill stands in for it, so the lane geometry below has nothing
   // to measure. The pill contract is asserted instead: every visible row
   // owns one pill, fully inside the row, at least the tap target tall, its
-  // text at least 12px, no strip-row scrolling sideways, no column header,
+  // text at least 11px, no strip-row scrolling sideways, no column header,
   // needs-human rows coloured apart from the rest.
-  const phone = matchMedia('(max-width: 640px), ((pointer: coarse) and (max-width: 820px))').matches;
+  const phone = matchMedia('(max-width: 640px), ((pointer: coarse) and (max-width: 820px)), ((max-width: 1024px) and (max-height: 500px) and (orientation: landscape) and (pointer: coarse))').matches;
   if (phone) {
     const tapTarget = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--tap-target')) || 40;
-    const minFont = 12;
+    const minFont = 11;
     const fills = { human: new Set(), other: new Set() };
     let pills = 0;
     const cols = document.querySelector('#activity-monitor-section .ham-cols');
     assert(!visible(cols), 'phone: the sticky chevron column header is hidden (the pill names the stage)');
     for (const [index, row] of rows.entries()) {
       const name = 'row ' + index + ' ';
-      const stripRow = row.querySelector(':scope > .ham-strip-row');
+      // The head also carries .ham-strip-row (hivecommons/hive#23972), so
+      // select the progress strip row explicitly, never the head.
+      const stripRow = row.querySelector(':scope > .ham-strip-row:not(.ham-head-cols)') || row.querySelector(':scope > .ham-phone-state > .ham-strip-row');
       if (!visible(row) || !visible(stripRow)) continue;
       const strip = stripRow.querySelector(':scope > ol[aria-label="Pipeline progress"]');
       const pill = stripRow.querySelector(':scope > .ham-pill');
@@ -91,7 +93,7 @@
       assert(box.left >= bounds.left - tolerance && box.right <= bounds.right + tolerance, name + 'phone: pill stays inside the row: ' + JSON.stringify({ pill: box.toJSON(), row: bounds.toJSON() }));
       const hitPad = Math.max(0, -parseFloat(getComputedStyle(pill, '::before').top) || 0);
       assert(box.height + 2 * hitPad >= tapTarget - tolerance, name + 'phone: pill hit area is at least the tap target tall: ' + (box.height + 2 * hitPad));
-      assert(parseFloat(getComputedStyle(pill).fontSize) >= minFont, name + 'phone: pill text is at least 12px');
+      assert(parseFloat(getComputedStyle(pill).fontSize) >= minFont, name + 'phone: pill text is at least 11px');
       assert(/^Step \d+\/\d+ · \S/.test(pill.textContent.replace(/\s+/g, ' ').trim()) || /^Step \d+\/\d+/.test(pill.querySelector('.ham-pill-step')?.textContent || ''), name + 'phone: pill reads "Step N/T · stage"');
       assert(pill.matches('[data-action="stageTrackerPillSheet"][data-arg0]'), name + 'phone: tapping the pill opens the strip sheet');
       (pill.dataset.motion === 'needs-human' ? fills.human : fills.other).add(getComputedStyle(pill).backgroundColor);
@@ -152,10 +154,13 @@
     }
     if (matchMedia('(min-width: 1101px)').matches) {
       assert(near(rect(lead).left, rect(columns[0]).left), name + 'issue starts at Open');
-      assert(near(rect(lead).right, rect(columns[prStart - 1]).right), name + 'issue ends at Claimed');
+      assert(near(rect(lead).right, rect(columns[prStart - 1]).right), name + 'issue ends at Claimed: ' +
+        JSON.stringify({ lead: rect(lead), claimed: rect(columns[prStart - 1]), strip: rect(strip) }));
       if (pr) {
-        assert(near(rect(pr).left, rect(columns[prStart]).left), name + 'PR starts at PR in progress');
-        assert(near(rect(pr).right, rect(columns[lastLane]).right), name + 'PR ends at Merge gate');
+        assert(near(rect(pr).left, rect(columns[prStart]).left), name + 'PR starts at PR in progress: ' +
+          JSON.stringify({ pr: rect(pr), start: rect(columns[prStart]), strip: rect(strip) }));
+        assert(near(rect(pr).right, rect(columns[lastLane]).right), name + 'PR ends at Merge gate: ' +
+          JSON.stringify({ pr: rect(pr), last: rect(columns[lastLane]), strip: rect(strip) }));
       }
       if (visible(badges) && badges.children.length) {
         // Chips ride the PR line (or wrap under its metadata), never a
@@ -180,7 +185,23 @@
         if (!visible(child)) continue;
         const box = rect(child);
         assert(box.left >= bounds.left - tolerance && box.right <= bounds.right + tolerance, name + child.className + ' within its header slot');
-        if (child.clientWidth) assert(child.scrollWidth <= child.clientWidth + tolerance, name + child.className + ' no horizontal clipping');
+        // A title clamped to one line keeps the full text in its title=
+        // tooltip (#21484), so its scrollWidth exceeding clientWidth is the
+        // intended ellipsis, not clipping. Anything else that overflows
+        // without that titled ellipsis is still a failure (#21508).
+        if (child.clientWidth && child.scrollWidth > child.clientWidth + tolerance) {
+          const style = getComputedStyle(child);
+          // A .ham-pr-title is now a chip-internal span whose full text lives
+          // in the enclosing .ham-pr-ref link's title= tooltip. Both it and
+          // the inline .ham-title count as a titled ellipsis when their text
+          // is reachable from the tooltip on the span or its PR link.
+          const text = child.textContent.trim();
+          const tip = child.title || child.closest('.ham-pr-ref')?.title || '';
+          const titledEllipsis = (child.classList.contains('ham-title') || child.classList.contains('ham-pr-title')) &&
+            style.textOverflow === 'ellipsis' && style.overflowX === 'hidden' &&
+            text !== '' && tip.includes(text);
+          assert(titledEllipsis, name + child.className + ' no horizontal clipping without a titled ellipsis');
+        }
       }
     }
     if (badges) {

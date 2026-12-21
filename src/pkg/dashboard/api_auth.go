@@ -82,7 +82,16 @@ func (s *Server) handleGHUserAuthStatus(w http.ResponseWriter, r *http.Request) 
 	jsonResponse(w, map[string]interface{}{"logged_in": true, "username": user.Login, "avatar_url": user.AvatarURL})
 }
 
+// errGitHubSignInOff is the refusal /api/gh-user-auth/start and /poll give
+// when dashboard.github_sign_in is false (#19618). It names the setting so a
+// `hivectl login` user learns why the device flow is gone.
+const errGitHubSignInOff = "GitHub sign-in is turned off on this hive (dashboard.github_sign_in: false); sign in through the hub instead"
+
 func (s *Server) handleGHUserAuthStart(w http.ResponseWriter, r *http.Request) {
+	if !s.githubSignInEnabled() {
+		jsonError(w, errGitHubSignInOff, http.StatusForbidden)
+		return
+	}
 	// Always resolves to a github.com client ID (configured or the public
 	// default) — login is github.com even on GHE hives, so this never fails for
 	// a blank oauth_client_id and never uses a GHE client.
@@ -135,6 +144,12 @@ func newDeviceFlowID() (string, error) {
 }
 
 func (s *Server) handleGHUserAuthPoll(w http.ResponseWriter, r *http.Request) {
+	// The off switch is checked on poll too, so a flow started before the
+	// setting changed can never mint a session after it.
+	if !s.githubSignInEnabled() {
+		jsonError(w, errGitHubSignInOff, http.StatusForbidden)
+		return
+	}
 	// Read the caller's flow binding BEFORE taking the lock — decodeBody does
 	// network I/O and must not serialize behind another poll's GitHub call.
 	var pollReq struct {
@@ -309,8 +324,8 @@ func (s *Server) handleSSO(w http.ResponseWriter, r *http.Request) {
 		// login, the hub sees a valid session and hands off to /sso again.
 		//
 		// 401, not 503: the hive is up and the user simply has to sign in
-		// another way. A hosted spoke's Ingress (custom-http-errors "502,503")
-		// replaces any upstream 503 with the "Hive is restarting" error page,
+		// another way. A hosted spoke's page Ingress (custom-http-errors
+		// "502,503,504") replaces any upstream 503 with the "Hive is starting" error page,
 		// so a 503 here hid this explanation and the sign-in link behind what
 		// looked like a crashed application (#16652).
 		writeSSOError(w, r, http.StatusUnauthorized, ssoErrNoSecret,
@@ -332,7 +347,8 @@ func (s *Server) handleSSO(w http.ResponseWriter, r *http.Request) {
 		hiveID = s.deps.Config.HiveID
 	}
 
-	username, tokenRole, _, err := spoke.VerifySSOTokenAcrossKeys(pubKeys, token, hiveID, time.Now())
+	ssoID, _, err := spoke.VerifySSOIdentityAcrossKeys(pubKeys, token, hiveID, time.Now())
+	username, tokenRole := ssoID.Username, ssoID.Role
 	if err != nil {
 		if s.deps != nil && s.deps.Logger != nil {
 			s.deps.Logger.Warn("sso handoff rejected", "error", err.Error())
@@ -374,7 +390,10 @@ func (s *Server) handleSSO(w http.ResponseWriter, r *http.Request) {
 	// redirected to "/", and set NO cookie at all — so "/" rejected the request
 	// and the browser bounced forever. The session store is the authority on
 	// identity here and does not depend on a shared token existing.
-	sid := s.createUserSession(username, role)
+	// A GitHub login the person proved on the hub (#19992) rides on the
+	// session for contributor features only; the role above is unaffected.
+	githubLogin := s.sessionGitHubLink(username, ssoID.GitHubLink)
+	sid := s.createUserSessionWithGitHubLogin(username, role, githubLogin, ssoID.GitHubLink.LinkedAt)
 	if sid == "" {
 		writeSSOError(w, r, http.StatusInternalServerError, ssoErrSessionFailed,
 			"The hive could not create a login session for you.",
@@ -388,6 +407,10 @@ func (s *Server) handleSSO(w http.ResponseWriter, r *http.Request) {
 	// hive with an expiry. No-op on non-hosted hives.
 	s.setTerminalAssertionCookie(w, r, username, role)
 	s.audit.Log(username, "login", auditDetail("method", "hub sso handoff", "role", role), "")
+	if githubLogin != "" {
+		s.audit.Log(username, auditGitHubLinkSession, auditDetail("github", githubLogin,
+			"linked_at", ssoID.GitHubLink.LinkedAt.UTC().Format(time.RFC3339)), "")
+	}
 	if s.deps != nil && s.deps.Logger != nil {
 		s.deps.Logger.Info("user authenticated via hub SSO handoff", "username", username, "role", role)
 	}
@@ -530,7 +553,16 @@ func (s *Server) handleGHUserAuthSession(w http.ResponseWriter, r *http.Request)
 	// completed. The per-user session cookie was already set by the poll
 	// handler; we never mint a session here (doing so from a shared secret or a
 	// disk token file would grant any caller a valid session).
-	http.Redirect(w, r, "/", http.StatusFound)
+	//
+	// A deployment return path takes the person back to the deep link they
+	// opened before signing in (#21120, an advisory digest's CSV export).
+	// Only a same-origin path is honored, so this cannot become an open
+	// redirect; everything else lands on the dashboard root as before.
+	target := "/"
+	if next := r.URL.Query().Get("next"); isSafeLocalNext(next) {
+		target = next
+	}
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
 func (s *Server) handleGHRateLimits(w http.ResponseWriter, r *http.Request) {
@@ -577,7 +609,14 @@ func (s *Server) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 	// configured=true made the SPA prompt hosted operators for a token they
 	// were never given (and don't need; their hub login already authorizes).
 	if s.directRouteAuthzEnabled() || s.hubProxied() {
-		jsonError(w, "not available on this hive", http.StatusNotFound)
+		// Still never configured=true here (see above), but answer 200
+		// configured:false rather than 404: the SPA reads this endpoint on
+		// every load to decide whether to prompt for a token, and the
+		// expected-on-every-hosted-hive 404 was logged by the browser as a
+		// console error on each load. configured:false and the old 404 carry
+		// the same meaning for both SPA readers ("hosted hive, no token
+		// needed").
+		okResponse(w, map[string]string{"configured": "false"})
 		return
 	}
 	// SECURITY: never return the token VALUE. On a self-hosted (non-direct-route)

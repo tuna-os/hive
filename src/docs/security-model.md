@@ -70,10 +70,12 @@ are enabled on a given hive.
 | `ioscan` scanning and canaries (default on) | prompt injection, secret leakage | `src/pkg/ioscan` | `ioscanEnabled`, `ioscanFailMode` in `GET /api/config/governor` |
 | Trajectory review (default on) | goal drift | `src/crux/trajectory` | `governor.trajectory.enabled` |
 | Policy proxy and repo allowlist | credential theft, out-of-scope writes | `src/crux/proxy/rules.go` | `403` with `X-Hive-Proxy-Blocked` |
+| Authorization decision seam, shadow mode (opt-in, enforces nothing) | undetected drift between a gate and its declared policy | `src/crux/authz`, `HIVE_AUTHZ_SHADOW` | `authz shadow` log lines; no behaviour change either way |
 | Forced egress through the proxy (iptables) | proxy bypass | `src/deploy/entrypoint.sh` | boot log; no `HIVE_PROXY_ADVISORY_OK` |
 | Tiered GitHub tokens per agent mode | blast radius of a leaked token | `src/crux/agentmode`, `src/crux/agent/manager_tokens.go` | token tier on the agent card |
 | Proxy-side credential injection (opt-in) | token theft | `HIVE_PROXY_INJECT_GH_AUTH` | `security.credentialInjection` in governor config |
-| Sandbox Job GitHub read relay (opt-in) | anonymous 60/hr API cap; token in the Job | `agent_sandbox.job.github_read_proxy` | `sandbox GitHub read relay enabled` boot line |
+| Sandbox Job GitHub read relay (on by default where configured) | anonymous 60/hr API cap; token in the Job | `agent_sandbox.job.github_read_proxy` | `sandbox GitHub read relay enabled` boot line |
+| Sandbox Job inference listener (opt-in) | gateway key in the Job | `agent_sandbox.job.inference_proxy` | `sandbox inference listener enabled` boot line |
 | Inference-key placeholder swap | provider key theft | `src/pkg/apiproxy` | agent env shows `sk-hive-<agent>` |
 | `gh` wrapper with per-agent restrictions | denied commands | `bin/gh-wrapper.sh` | `gh` resolves to `/usr/local/bin/gh` |
 | `hive-open-pr` / `hive-merge` relays | forged authorship, stale-commit merges | `bin/hive-merge.sh`, `bin/hive-open-pr.sh` | `POST /pulls` returns 403 for agents |
@@ -93,6 +95,44 @@ are enabled on a given hive.
 | Log scrubbing | secrets in logs | `src/crux/logscrub` | redacted patterns in logs |
 | Supply-chain guards | supply chain | `.github/workflows/*.yml`, `src/Dockerfile` | PR checks |
 | DCO on every commit | unattributed code | `src/scripts/check-dco-trailers.sh` | DCO check on PR |
+
+### GraphQL repository scope
+
+The GitHub MITM proxy applies the **same per-agent repository scope predicate**
+to attributable GraphQL mutations as to REST writes, independently of autonomy
+mode. GraphQL queries are not scope-restricted: duplicate detection, linking,
+search and cross-repository lookups continue to work. The selected operation
+(`operationName`, when present), its arguments and variable defaults determine
+which mutation inputs are inspected; comment bodies and unused variables are
+not repository evidence.
+
+Mutation targets can name a repository directly (including
+`repositoryNameWithOwner` or `repository(owner:, name:)` arguments), or use a
+repository/issue/PR/comment node ID. The proxy learns ID-to-repository mappings
+from successful GitHub GraphQL responses (identity or gzip), following repository
+selections and their arguments, aliases and fragments. The bounded in-memory
+cache is isolated by agent, shared across that agent's connections and lost
+on proxy restart; it holds at most 8,192 entries and resets when full. Responses
+larger than 4 MiB on the wire or after decompression, and unsupported encodings,
+are relayed normally but do not seed the cache. Requests alone
+cannot seed it. Scope changes take effect on the next write, without invalidating
+the ID cache. Every resolved target is checked, including batched mutations.
+An out-of-scope target returns REST's `403`, `X-Hive-Proxy-Blocked: true`,
+`X-Hive-Proxy-Reason: agent_repo_scope` and standard denial body/violation audit.
+The internal control-plane caller retains its exemption.
+
+**Unresolved mutation targets remain fail-open for repository scope only.**
+This preserves ID-only `gh api graphql` calls, cold-cache/restarted sessions,
+and document/response shapes the proxy cannot attribute. Normal `gh` lookup →
+create/comment/edit/close/merge sequences are covered by document fixtures and
+proxy integration tests; the preceding reads populate the cache even when the
+repository is outside the agent's scope. Fail-closed is intentionally not chosen:
+there is no guarantee every legitimate ID-only write has a preceding observable
+lookup. Existing mode, write-surface and auto-merge gates still apply to unresolved
+writes. Consequently this best-effort attribution is **not a complete security
+boundary against an agent deliberately using previously unseen IDs**; token
+repository permissions remain necessary to bound that case. This change does
+not extend repository pause or the hive-wide REST allowlist to GraphQL.
 
 ## 3. Agent runtime isolation
 
@@ -193,15 +233,41 @@ compression ratio) and an XML decoder that refuses DTDs and unknown entities
 (no XXE). Links dropped onto the Inbox are
 fetched by the hive under an SSRF guard: http/https only, no credentials in
 the URL, the hive's own DNS lookup with the connection pinned to the checked
-address (any private, loopback, link-local, CGNAT, multicast, ULA or metadata
-answer refuses the link), every redirect re-checked (at most 3), the body
-size- and time-capped, and the environment proxy never used.
+address (any answer in a refused range, listed below, refuses the link), every
+redirect re-checked (at most 3), the body size- and time-capped, and the
+environment proxy never used.
+
+The same address classifier, `pkg/netguard`, is the single source of truth for
+every server-side fetch of a URL a user or remote party supplies: the dashboard
+and hub `isPrivateURL` guards and the Inbox link fetcher. An address is judged
+by what it is, not how it is written. Decimal, octal, hex and short IPv4
+spellings are parsed by value, and IPv4-mapped, NAT64 (`64:ff9b::/96`) and 6to4
+(`2002::/16`) addresses are judged by the IPv4 address they carry. A host made
+only of dot-separated numbers that is not a valid IPv4 literal, such as
+`1.2.3.4.5`, is refused before any DNS lookup. A name that resolves to even one
+refused address is refused, and a missing or failing resolver fails closed. The
+refused ranges are:
+
+| Family | Ranges |
+|---|---|
+| IPv4 | `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (carrier-grade NAT, which includes the `100.100.100.200` metadata address), `127.0.0.0/8`, `169.254.0.0/16` (link-local, cloud metadata), `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4` (multicast), `240.0.0.0/4` (reserved, includes broadcast) |
+| IPv6 | `::/128`, `::1/128`, `100::/64` (discard-only), `2001::/32` (Teredo), `2001:db8::/32` (documentation), `fc00::/7` (unique local), `fe80::/10` (link-local), `fec0::/10` (site-local), `ff00::/8` (multicast) |
+
+Names ending in `localhost` are refused as well. There is no opt-in to allow
+`100.64.0.0/10`: no registered hive or hub URL uses that range. The
+authoritative list is the switch and the `specialPurposePrefixes` table in
+`src/pkg/netguard/netguard.go`.
 
 ### Customers: people the hive has seen
 
 The Customers section keeps one profile per person. It lives in two files on the
 hive's own volume and nothing in it leaves the hive. It is not sent to the hub,
-written to GitHub or put in a heartbeat. The design is in
+written to GitHub or put in a heartbeat. The one exception is the opt-in
+Customers hub import (`customers.hub_import.enabled`, default off): it sends the
+hub only salted hashes of confirmed customers' GitHub logins, and receives the real name only
+if a person consented to share it with this hive, plus a grant holder's labeled
+public country and organization
+([telemetry](telemetry.md#customers-hub-import)). The design is in
 [customers](design/customers.md).
 
 Some of these people never signed up. They are issue authors, meeting guests and
@@ -222,7 +288,7 @@ that gives the named person's profile the matching GitHub activity.
 
 One part of this section is a request your browser makes, not the hive. The list
 shows a GitHub picture for each person with a confirmed GitHub login. Your
-browser asks `github.com/<login>.png` over https for the people on screen. It does
+browser asks `avatars.githubusercontent.com/<login>` over https for the people on screen. It does
 this late, only for rows you can see, and it sends no referrer. GitHub learns
 your IP address and which logins were asked for. So it can tell you have those
 GitHub users in your customer list. It learns nothing else about them. The hive
@@ -296,6 +362,18 @@ models need. After a deploy that changes any of this, rotate the broker
 token together with the dashboard token, the hub secret and the mirror
 heartbeat key.
 
+**GitHub webhook secret.** The HMAC secret a self-hosted hive uses to
+verify `X-Hub-Signature-256` on GitHub deliveries is per hive, never
+fleet-shared. The hive generates it itself (Settings, Generate secret) and
+stores it only at `/data/github-webhook-secret.key` (0600) on its own data
+volume; no hive reads another hive's file, and no `hive.yaml` field carries
+the value (configuration only names env vars, and a `github.webhook_secret`
+key is ignored). `GITHUB_WEBHOOK_SECRET` overrides the file and must not be
+shared across hives: one leaked value would let an attacker sign deliveries
+for every hive that uses it. Tests in `src/pkg/github/webhook_secret_test.go`
+pin both properties
+([#22449](https://github.com/hivecommons/hive/issues/22449)).
+
 **Secrets at rest.** The secret values a spoke stores on its data volume
 (the owner-only key files under `/data/secrets`, the Copilot device-flow
 token, and the `github.token` value in the persisted runtime config) are
@@ -328,7 +406,10 @@ token per agent matching its mode: advisory agents get read-only tokens,
 measured agents can write issues, hold-gated and full agents can write code.
 The repo allowlist is enforced at the proxy and repeated in every task
 prompt. Below L6, no agent token can merge. Agent policy requires DCO
-sign-off; pair it with a DCO check on your repos for a hard gate.
+sign-off; pair it with a DCO check on your repos for a hard gate. With
+proxy-side credential injection on, the proxy also checks lane sign-offs on
+in-pod pushes as a best-effort guard; see
+[env-vars.md](env-vars.md#proxy-credential-injection).
 
 **The `gh` wrapper and relays.** `/usr/local/bin/gh` is a wrapper that
 applies per-agent restriction rules and injects the agent's token; agents
@@ -380,11 +461,177 @@ on the same evidence as a literal IP. Set
 destination is intended; it lifts the guard for all three legs at once, and the
 proxy warns at boot when it is set.
 
+**Tunnel egress audit (observation only).** Every uninspected egress connection
+the proxy opens is recorded in the hash-chained audit log
+([#21080](https://github.com/hivecommons/hive/issues/21080)): one row per
+tunnelled CONNECT and per plain-HTTP forward, with the calling agent, the host
+and port the agent named, the address the proxy actually dialled, payload bytes
+up and down, start and end times, and whether the destination was allowed or
+refused. No URL path or query string, header, body or credential is recorded.
+The audit is always on; there is no flag to enable it. It is strictly
+observation: it never refuses, delays or changes a connection, and a failed or
+slow audit write is logged locally and otherwise ignored. The audit itself adds
+no policy: without the opt-in operator policy below, the destination guard
+above is the only thing on these paths that can refuse traffic. See
+[audit-log.md](audit-log.md#tunnel-egress-rows).
+
+**Operator egress policy for uninspected tunnels (opt-in).** An operator can
+restrict where those uninspected legs may go with allow and deny patterns in
+`hive.yaml` ([#21081](https://github.com/hivecommons/hive/issues/21081)):
+
+```yaml
+network:
+  tunnel_egress:
+    allow: [".pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
+    deny: ["203.0.113.0/24"]
+```
+
+It is off by default: with no `tunnel_egress` block (or both lists empty) the
+proxy runs exactly the code it runs without the feature, so a default install
+refuses nothing it allows today. Patterns use the
+[`upstream_proxy.hosts` grammar](network-requirements.md#egress-through-a-corporate-forward-proxy):
+exact host, `*.domain` (subdomains only), `.domain` (domain and subdomains), IP
+literal, CIDR, or `*`. Each list matches when either the host the agent named
+or the address it resolved to matches a pattern. `deny` is checked first and
+always wins; a non-empty `allow` then refuses every destination it does not
+match. The check runs in the dialer after name resolution, so the address
+judged is the address the proxy is about to connect to, and a refused
+destination is never connected to. It applies to the CONNECT passthrough, the
+transparent-TLS passthrough (the path redirected `:443` traffic takes) and
+plain-HTTP forwards, for every caller, after the destination guard above; it
+does not apply to inspected hosts (the GitHub API, intercepted inference and
+Linear hosts). With an `allow` list, list every other host your agents need to
+reach through a tunnel, such as package registries and any model endpoint the
+proxy does not intercept. When the upstream leg is chained through
+`network.upstream_proxy`, the corporate proxy resolves the name, so only the
+host the agent named is matched there.
+
+A refused CONNECT or plain-HTTP request is answered `403` with a body naming
+the destination and the reason (the matching `deny` pattern, or "not on the
+allowlist"); a refused transparent passthrough is closed, since no HTTP
+exchange exists to answer on. Every refusal is logged at WARN, counted as a
+violation against the caller, and written as a `refused` tunnel egress audit
+row whose `policy` key names the list (`denylist` or `not_allowlisted`). A
+malformed pattern fails config validation, so a config carrying one is
+rejected rather than run with part of the policy. The policy is read at boot.
+
+**HTTP relay header boundary.** Plain HTTP, inspected agent HTTP, and the
+sandbox read relay remove `Proxy-Authorization`, `X-Forwarded-*`,
+`X-Hive-*`, standard hop-by-hop fields, and fields nominated by `Connection`
+from forwarded requests. The parsed response path removes hop-by-hop fields
+in the other direction. These paths regenerate HTTP framing without
+forwarding trailers. The inspected agent relay and sandbox read relay apply
+the filter before adding their own upstream credentials.
+
+**Server-side fetches of user- or spoke-chosen URLs.** The dashboard's agent
+import and workflow spec fetches, the hub's hive config proxy and webhook
+relay to a spoke's self-reported dashboard URL, and knowledge document imports
+check the URL before fetching and then dial through a pinned transport
+(`netguard.PinnedDialer`): the name is resolved once per connection, every
+answer must pass the same classifier, and the connection goes to an address
+that was checked, never to the name. A name that rebinds between the check and
+the dial is refused, and because the check runs per connection it covers
+every redirect hop as well. Two limits are deliberate. When an
+`HTTP(S)_PROXY` applies, the connection is to the operator's proxy and the
+proxy resolves the target, the same limit as the agent proxy's chained
+upstream leg, so the pre-fetch check and the redirect policy are the controls
+there. Operator-configured gateway endpoints and the fixed-host `/api/style`
+fetch are not pinned: a gateway may legitimately sit on a private address, and
+redirects off either are still checked.
+
+The hub's contribute proxies, lite-enrollment repo access checks and mail
+relay to a spoke's dashboard, and the dashboard's GitHub token check, dial
+through the same pinned transport. The
+token check refuses every barred class for public `api.github.com`; for a
+configured API URL, which is intentionally chosen and may be private, it still
+pins every dial but refuses only link-local (cloud metadata), multicast and
+unspecified answers, and it refuses any cross-host redirect so that allowance
+never reaches another host. Git knowledge sources run `git` as a subprocess, so
+they pin through git instead: each clone, `ls-remote` and pull resolves the
+host once, refuses the fetch when any answer is barred or the lookup fails or
+comes back empty, and passes the checked addresses to git as
+`-c http.curloptResolve=host:port:addr`, so git connects to them and never
+looks the name up itself (git 2.37 or later; redirects are already refused with
+`http.followRedirects=false`). `HIVE_ALLOW_PRIVATE_GIT_SOURCE=true` allows a
+private or loopback Git server; link-local, multicast and unspecified answers
+stay refused even then.
+
+**Proxy decisions fail closed.** The egress audit
+([#18986](https://github.com/hivecommons/hive/issues/18986), item 5) walked
+every branch of the proxy's per-request decision path that can fail and
+checked what each does. The rule is that a check the proxy cannot evaluate
+refuses the request. Each branch below has a test that injects the failure.
+
+| Failure | Outcome |
+|---|---|
+| Body read error or body over the scan limit, canary scan | Refused, `403`. |
+| Body read error or body over the limit, Linear | Refused, `403`. |
+| Body read error, GitHub GraphQL | The connection is closed and nothing is forwarded. |
+| GraphQL or Linear document that does not parse | Refused by the mutation classifier. |
+| REST method and path with no matching rule | Refused at every mode. |
+| Repo pause, agent repo scope, auto-merge or `write_surface.enforce` predicate panics or hangs | That gate refuses, `403` naming the failed check ([#18994](https://github.com/hivecommons/hive/issues/18994)). |
+| Review-thread ownership seams (which agent opened a PR, the hive's own logins) panic or hang | Refused, `403` naming the failed check ([#19224](https://github.com/hivecommons/hive/issues/19224)). |
+| GitHub lookup behind the reference-repo and review-thread gates errors, panics or hangs | Refused, naming the lookup failure. |
+| Canary scanner panics or hangs | Refused, also in advisory canary mode ([#19224](https://github.com/hivecommons/hive/issues/19224)). |
+| No review-thread guard installed | Every guarded reply and delete is refused. |
+| Caller cannot be identified (`/proc/net/tcp` read fails) | Treated as advisory: writes refused, reads allowed. |
+| Plain-HTTP or uninspected tunnel address that cannot be parsed | Refused at dial time. |
+
+The panic and timeout cases share one guard. A panic is recovered and a hang
+is cut off at a deadline (two seconds for a config predicate, ten for a
+canary scan, fifteen for a GitHub lookup), and either answer is that gate's
+deny. Before the guard, a panic in any of these took down the whole proxy and
+with it every agent's egress, and a hang held the request open with no
+answer.
+
+Accepted risks, written down rather than fixed:
+
+- **Unidentified reads are allowed.** An agent the proxy cannot attribute is
+  given advisory mode, which allows GitHub reads. Denying them would break
+  every agent on a host where `/proc/net/tcp` cannot be read, and reads carry
+  the agent's own scoped token. Writes from such a caller are refused and
+  logged as a UID attribution failure.
+- **Budget, credential and audit seams are not guarded.** The GitHub budget
+  cap and reserve floor are rate limits: they fall back to config values, and
+  a wrong answer costs quota, not a policy bypass. The agent token source,
+  the Linear credential and the reference-repo token supply credentials; a
+  missing one makes GitHub refuse the request. The refused-write audit, the
+  canary leak handler and the review-reply handoff run after the decision
+  is made and cannot turn a deny into an allow.
+- **A timed-out check keeps running.** Go cannot cancel a goroutine, so a
+  hung predicate finishes in the background after the request is refused.
+  It holds no lock the request path needs.
+- **The canary scan is off when not configured.** With `ioscan` or canaries
+  disabled, no scan runs and nothing is refused on its account. That is the
+  operator's choice, not a failure of the check.
+
 **Hub-to-spoke channel.** Heartbeats carry a per-hive bearer key derived from
 the hub master secret and are compared in constant time. The payload is
 telemetry only: health, version, agent and governor summaries and 24-hour
 token counts. No credential leaves a spoke in a heartbeat. The hub delivers
 configuration, including App credentials for hosted spokes, in the response.
+
+**Authorization decision point (shadow mode).** Several gates decide whether
+a write may happen. They sit in different places, and the
+[design record](design/authorization-decision-point.md) proposes one shared
+point for them. The first slice is a measurement, and it is off by default.
+Set `HIVE_AUTHZ_SHADOW=true` to turn it on.
+
+With it on, a small checker re-derives one existing decision. That decision is
+the push broker's check for an empty push or a protected path. The checker
+runs after the broker has already decided. Hive compares the two answers and
+keeps one short event for each check. It logs any difference.
+
+The shadow enforces nothing. The broker stays the only authority, so a push
+goes through or is refused exactly as before. Nothing acts on the checker's
+answer. An event holds names, counts and codes. It never holds a request
+body, a diff, a file, a list of paths or a credential. Free text in an event is
+scrubbed and cut to a fixed length.
+
+The seam is meant to fail closed once it enforces, and that rule is already
+written down and tested. An error or crash in the checker counts as a deny. A
+request with a missing required field also counts as a deny. In this phase
+those are only log lines, not refusals.
 
 ## 6. Code admission
 
@@ -459,7 +706,14 @@ sensitive paths, owner self-nomination, permission escalation in workflows,
 secret exposure, CI gate weakening, test removal, security policy edits, and
 remote code execution patterns. A match applies `sentinel-alert`, posts one
 comment and writes an audit entry. The label blocks Hive approval and every
-automerge lane until a maintainer removes it.
+automerge lane until a maintainer removes it, or until a later head matches
+no rule. Findings are head-scoped: every new head is evaluated again, and
+when the current head is clean Hive removes the label only if Hive itself
+added it for an earlier head's finding (its own alert comment names that
+head, and the newest label event is Hive's own, made no later than that
+comment). A label a person added stays. The earlier finding is kept in the
+audit log (`sentinel-alert-cleared` records the removal), `/api/sentinel`
+and that head's review evidence bundle.
 Whether that label and comment reach GitHub is decided by the **write-back
 containment gate** (`pkg/writeback`): on a PR Hive did not open, sentinel
 writes need ACMM L5 plus the review opt-in label (L6 without it), the repo
@@ -475,6 +729,32 @@ ratchet test fails on any new direct GitHub write outside the package.
 compares each agent's assigned intent with the last 120 lines of its rendered
 terminal transcript and pauses the agent on divergence. It fails open if the
 reviewer is unavailable.
+
+**Session taint (observe only, off by default).** `session_taint.enabled`
+turns on a recorder that remembers which coarse labels an agent session has
+accrued (today: a canary hit sets `secret`) and, when that session later asks
+the issue, comment, PR or review relay to write, records which rule would have
+held the write. It writes a log line and an audit entry (`session_taint_label`,
+`session_taint_would_act`) and keeps bounded in-memory counters; it never
+blocks, holds, restricts or alters a request or an action, and it stores
+labels, counts and ids only, never a credential or any content. A restart
+starts every session clean. It is a measurement step toward the design in
+[design/session-taint.md](design/session-taint.md); no enforcement exists, so
+it adds no protection yet and must not be read as a control. Reads Hive cannot
+see (local files, shell output, direct provider traffic) produce no label.
+
+**Wire usage ledger (observe only, off by default, ADR-0027 phase P1).**
+An operator can set `tokens.wire_ledger.enabled` to turn on a usage ledger.
+The proxy then appends one row per inference request it carries. The file is
+`<metrics dir>/wire-usage/ledger.jsonl`. A **ledger** is an append-only list of
+rows. Wire usage rows are **metadata-only and observation-only**. A row holds
+the agent, backend, provider, model, token counts, start and end time, outcome,
+attempt count and a request id. It never holds a prompt, a completion, a
+header, a URL or a credential. The ledger only observes. It cannot allow or
+deny a request. A cancelled request still writes one row, marked error. A
+failed write never changes the response. The collector does not read this file
+yet, so usage totals do not change. Shell access to the data directory can
+therefore show per-request metadata, but not message content.
 
 **Audit trails.** The dashboard audit log records every dashboard and API
 mutation, merge decision, sentinel finding and watchdog action to
@@ -516,8 +796,24 @@ only; there is no symmetric fallback, and a missing key fails closed. Every
 spoke uses keys derived per hive from the hub master secret. The master
 secret supports two generations, current and previous, with a seven-day
 verify-only window; rotation is triggered by an admin endpoint and spokes
-converge through a 15-minute reconcile sweep. Setting a fresh master secret
-directly strands every spoke.
+converge through a 15-minute reconcile sweep. The sweep patches each spoke's
+Deployment with kubectl, so it reaches only hub-provisioned spokes on clusters
+the hub can reach, and the endpoint refuses to rotate unless the last sweep
+considered at least one hive and reached every hive it considered. From the
+moment of rotation the hub signs session cookies with the current
+generation. It signs SSO handoffs and heartbeat responses with the current
+generation too, with one exception while the previous generation's window
+is open. A spoke the sweep last saw on the previous generation gets the
+previous one. So does a spoke the sweep has not read since a hub restart,
+if it was provisioned before the rotation. During the
+window the hub verifies both generations, and swept spokes accept both
+through the `_PREV` public keys. When the window ends the previous generation is retired. Swept spokes
+keep working because they already hold the current keys, and session cookies
+from before the rotation have expired by then (their lifetime equals the
+window). A spoke that holds hand-copied derived keys
+gets nothing from a rotation; see
+[hub-deployment.md](hub-deployment.md#master-rotation-and-spokes-that-hold-only-derived-keys).
+Setting a fresh master secret directly strands every spoke.
 
 **Webhooks and terminals.** GitHub webhooks are verified with HMAC-SHA256
 against `X-Hub-Signature-256`. Terminal access uses short-lived signed
@@ -623,8 +919,10 @@ importance:
   are kept for a retry. The periodic sweep removes the worktrees of sessions
   whose record is gone. It does not run while the sessions store has failed
   to load, or while an unreadable copy is set aside for recovery, so an
-  empty-looking store can't remove every worktree. Pushing from a session
-  uses the person's own login; the hive's token never enters a session.
+  empty-looking store can't remove every worktree. Pushing from inside a
+  session uses the person's own login; the hive's token never enters a
+  session (the opt-in publish action below can push the session's own
+  branch hive-side).
 - **Environment.** Built from an allowlist: no dashboard token, terminal, hub,
   heartbeat, ttyd or attach-key secret and no GitHub token reaches it.
 - **Logins are read-only copies, not links.** A fixed allowlist of bare login
@@ -677,58 +975,61 @@ importance:
   session in with an account of their own, and that login becomes the hive's
   when it is newer. The audit entry is the record of it, and a dashboard
   sign-in puts the hive back on the operator's account.
-  The other vendors' files are still plain copies, refresh token included
-  where the vendor stores one. Gemini's Google refresh token and the Copilot
-  CLI token do not rotate. Codex's ChatGPT login (`.codex/auth.json`) and an
-  OpenCode OAuth entry (`opencode/auth.json`) do, so a session that refreshes
-  its copy holds the only valid login; for these two the hive **adopts** that
-  login back into the shared file the agents link to
-  ([#18740](https://github.com/hivecommons/hive/issues/18740)). Codex: the
-  session's file was written after the shared one, holds a ChatGPT login
-  with a different refresh token and records a later `last_refresh`, and the
-  shared file itself holds a ChatGPT login (an API-key login does not rotate
-  and is never replaced). OpenCode, per provider entry: both entries are
-  `oauth`, the session's has a different refresh token and a later
-  `expires`, and the session's file was written after the shared one; only
-  those entries are replaced, every other entry of the shared file is kept,
-  and a provider the shared file does not hold is not added. Only those
-  fields and modification times decide; token values are never logged. The
-  replaced file is kept as `auth.json.stale-<UTC time>`, the new one keeps the
-  old one's mode (and owner, where the hive may set it), and
-  `user_session_login_adopted` names the session, trigger, vendor and file.
-  It runs when the Claude check runs, deletion included: a newer login that
-  cannot be adopted keeps the session. Unlike Claude, a session still holds a
-  copy that can refresh, on purpose. Both CLIs keep the refresh token as a
-  field their login file schema requires (from their source, not yet
-  confirmed on a live install) (Codex: `tokens.refresh_token`; OpenCode:
-  `refresh` of an `oauth` entry), so a copy with that field removed is read
-  as a corrupt or logged-out login, and one with a placeholder fails at its
-  first refresh: either would sign the person out of the session, which is
-  worse than the window it closes, and hive has no way to route a CLI's
-  refresh through the shared file. The adoption above is therefore the
-  safety net and the shared file stays the single owner: an adoption only
-  ever writes the shared file, never the session's copy, and the hive never
-  replaces a shared file that changed after it was compared, so a session
-  refresh and an agent refresh of the same token within one poll cannot
-  leave two diverged logins for long; the shared file converges on the newer
-  one at the next poll. If that file is ever needed again, the stale file the
-  adoption kept (`auth.json.stale-<UTC time>`, next to the shared login, same
-  mode) holds the login it replaced.
+  Codex's ChatGPT login (`.codex/auth.json`) and an OpenCode OAuth entry
+  (`opencode/auth.json`) rotate too, and follow the same three rules
+  ([#18740](https://github.com/hivecommons/hive/issues/18740)). A session
+  gets them **without a refresh token**: the key stays (Codex:
+  `tokens.refresh_token`; OpenCode: `refresh` of an `oauth` entry), because
+  both CLIs require it in their login file, but its value is empty. Both CLIs
+  accept an empty value (from their sources, Codex 0.170.0 and OpenCode v1;
+  the live check below confirms it on a real install): the CLI keeps using
+  the access token, and a refresh it attempts fails without rotating
+  anything. Every other field is copied as it is. So the shared file, which
+  each agent links to, is the only refreshable holder of the grant, and only
+  the agents' CLIs refresh it; a session refresh and an agent refresh can no
+  longer race. The hive replaces a session's copy, atomically and as the
+  session's uid, when the shared file was written after it. A session
+  therefore depends on an agent or a sign-in refreshing that login before
+  its access token expires. As a safety net, a complete login that is in a
+  session home anyway (a full copy from an earlier release, refreshed there,
+  or a person signing in inside the session) is **adopted** into the shared
+  file when it is strictly newer. Codex: the session's file was written
+  after the shared one, holds a ChatGPT login with a different refresh token
+  and records a later `last_refresh`, and the shared file itself holds a
+  ChatGPT login (an API-key login does not rotate and is never replaced).
+  OpenCode, per provider entry: both entries are `oauth`, the session's has a
+  different refresh token and a later `expires`, and the session's file was
+  written after the shared one; only those entries are replaced, every other
+  entry of the shared file is kept, and a provider the shared file does not
+  hold is not added. Only those fields and modification times decide; token
+  values are never logged. The replaced file is kept as
+  `auth.json.stale-<UTC time>`, the new one keeps the old one's mode (and
+  owner, where the hive may set it), `user_session_login_adopted` names the
+  session, trigger, vendor and file, and the session is put back on a
+  refresh-less copy. A full copy that carries the shared file's own refresh
+  token is put on a refresh-less copy too; a refresh token the shared file
+  does not hold that is not newer is the session's own login and is left
+  alone. It runs when the Claude check runs, deletion included: a newer login
+  that cannot be adopted keeps the session. The hive never replaces a shared
+  file that changed after it was compared, so an agent refresh that lands
+  during a check is never overwritten. Gemini's Google refresh token and the
+  Copilot CLI token do not rotate and are still plain copies.
   Manual check, needs a person and a real install (not run in CI, so the
   assumed file formats stay unconfirmed until it is done,
   [#18740](https://github.com/hivecommons/hive/issues/18740)): on a hive with
   a signed-in Codex and OpenCode, (1) start a session, confirm
   `.codex/auth.json` and `opencode/auth.json` in its home match the shared
-  files' shape (compare key names only, never print values); (2) in the
-  session force a refresh (Codex: `codex login status` after setting an
-  older `last_refresh`; OpenCode: wait past `expires`) and confirm the next
-  poll writes the shared file, leaves an `auth.json.stale-*` beside it and
-  audits `user_session_login_adopted` with vendor `codex` or `opencode`;
+  files' shape (compare key names only, never print values); (2) confirm
+  the refresh keys in the session's copies are present and empty, that the
+  CLI in the session still works, and that once its access token expires
+  (Codex: a request past the token's expiry; OpenCode: past `expires`) its
+  refresh attempt fails without changing the shared file and without an
+  `auth.json.stale-*` or a `user_session_login_adopted` entry;
   (3) confirm an agent of that vendor is still logged in; (4) remove the
   session and confirm the shared login still works; (5) grep the hive log
   for the access and refresh token values: there must be none. Attach a
-  redacted real file, with token values replaced, as the test fixture. For all of these vendors a resume
-  no longer overwrites a file the session's CLI rewrote after the shared one
+  redacted real file, with token values replaced, as the test fixture. For Gemini and Copilot a resume no
+  longer overwrites a file the session's CLI rewrote after the shared one
   was written.
 - **Terminal access is bound.** ttyd listens on loopback without a secret a
   session uid could not read (its `-c` credential is visible in `/proc`), so
@@ -778,6 +1079,31 @@ importance:
   `session_autostart`. `dashboard.sessions.autostart: false` or
   `HIVE_SESSIONS_AUTOSTART=false` turns it off. See
   [Startup auto-answer](api-reference/sessions.md#startup-auto-answer).
+- **Publishing stays hive-side.** With `dashboard.sessions.publish: true`
+  (off by default; an owner sets it in Settings → Dashboard or with the
+  admin MCP `sessions.publish`; `HIVE_SESSIONS_PUBLISH` overrides it), the session's creator can ask
+  the hive to file the session's RFC issue and child issues
+  (`POST /api/sessions/{id}/publish`). The hive writes them with its own
+  GitHub credential in the dashboard process; no credential is ever placed
+  in the session, so the rule that no session holds a hive credential still
+  holds. The issues go only to the session record's own workspace
+  repository (a request naming another one is refused), only for the
+  session's creator (not a hive owner acting on someone else's session, not
+  another user of a shared session), never without a signed-in identity,
+  never cross-site, with a bounded body and at most 20 children. Each issue
+  names the person who asked in a `hive:dashboard-actor kind=publish` note,
+  hidden `<!--` markers in the session's text are escaped, and every publish
+  is audited as `session_publish`. With `"push": true` the hive also pushes
+  the session's own `hive-session/<id>` branch to that repository with one
+  fixed, non-force refspec. The session's uid only writes a bundle of that
+  branch to a pipe; the hive fetches it into a fresh private repository of
+  its own and mints the token only after that, keeping it in a `0600` file
+  in a `0700` hive directory for a one-shot credential helper, never in
+  argv, the environment, the clone's config or remotes, or anywhere a session
+  uid can read. No authenticated git ever runs in the session-writable clone
+  or worktree, so a planted hook, config entry, URL rewrite, credential
+  helper or symlink cannot capture the token or redirect the push. See
+  [Publishing from a session](api-reference/sessions.md#publishing-from-a-session).
 - **Resume ids** never start with `-` and a resume command may carry only the
   vendor binary, a fixed set of resume words and a flag-free id, so a planted
   transcript name cannot add `--dangerously-skip-permissions`.
@@ -801,8 +1127,11 @@ found in a session home was adopted into the shared login; session id,
 trigger, the preserved file's path and, for Codex and OpenCode, the vendor and
 file, never token material), `session_created`, `session_started` (the
 outcome of the background start), `session_autostart` (how the startup auto-answer ended and which
-screens it answered), `session_closed`, `session_renamed`, `session_input` and
+screens it answered), `session_closed`, `session_renamed`, `session_archived` (an archive or unarchive of a
+finished session; detail `archived=true` or `archived=false`), `session_input` and
 `session_upload` record the user and session id (never input text).
+`session_publish` records the user, session id, repository, the branch and
+commit pushed, the issues filed and the outcome (or the refused repository).
 `session_input` is written when a queued Send is actually typed into the pane,
 as the user who queued it, so attribution follows the sender, not the moment
 of delivery. `session_keyboard` records every keyboard hand-over (`from`,
@@ -872,6 +1201,19 @@ until code-owner review is required in branch protection.
 ## 11. What Hive does not do yet
 
 * **Rootless containers cannot enforce the egress gate.**
+* **Nothing remembers what a session has read.** Pattern scanning checks each
+  outgoing message on its own, so a reworded copy of something an agent read
+  earlier passes. Session taint is designed for this
+  ([design/session-taint.md](design/session-taint.md)); only its observe-only
+  recorder exists, and it does not block anything.
+* **`ioscan` does not scan tool output.** Web fetches, MCP results and files
+  in cloned repositories reach the agent unscanned
+  ([ioscan.md](ioscan.md#scan-coverage)).
+* **MCP tool definitions are not pinned.** A server that changes a tool's
+  description is not held for review.
+* **A paraphrased injection can pass.** Text that avoids every rule and
+  fools the classifier reaches the agent. Containment is the control for it
+  ([prompt-injection-trentina-comparison.md](prompt-injection-trentina-comparison.md)).
 * **The proxy inspects GitHub API traffic only.** Other destinations are
   tunnelled. Use Kubernetes NetworkPolicies for full egress control.
 * **The L5 `hold` label is applied by agent policy.** The hard guarantee at

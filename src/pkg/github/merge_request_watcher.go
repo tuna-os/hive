@@ -80,7 +80,12 @@ type MergeResponse struct {
 	// consecutive waits turn into a failed attempt.
 	CIWaits int    `json:"ci_waits,omitempty"`
 	Error   string `json:"error,omitempty"`
-	At      string `json:"at"`
+	// Queued marks an OK result for a PR that GitHub reports is already in
+	// its merge queue: the queue merges it, so the request is satisfied but
+	// nothing has merged yet and SHA is empty. Note says so in words.
+	Queued bool   `json:"queued,omitempty"`
+	Note   string `json:"note,omitempty"`
+	At     string `json:"at"`
 }
 
 // MergeRequestAuthorizer decides whether a merge request may proceed. Like
@@ -220,6 +225,28 @@ func (c *Client) SetForgeMergeSelector(fn ForgeMergeSelector) {
 	c.forgeMergeSelector = fn
 }
 
+// SetNativeQueueOptedIn installs the auto_merge.native_merge_queue opt-in
+// check (owner/repo and the PR's base branch, so a Bases allow-list that
+// leaves the base out keeps the banner). On an opted-in base the auto-merge
+// lanes enqueue the PR through GitHub's merge queue themselves, so the
+// relay's merge-queue-required refusal there is expected and raises no
+// operator banner. Call it before
+// StartMergeRequestWatcher; nil raises the banner on every repo.
+func (c *Client) SetNativeQueueOptedIn(fn func(repo, base string) bool) {
+	if c == nil {
+		return
+	}
+	c.nativeQueueOptedIn = fn
+}
+
+func (c *Client) repoNativeQueueOptedIn(repo, base string) bool {
+	if c == nil || c.nativeQueueOptedIn == nil || base == "" {
+		return false
+	}
+	owner, name := c.splitRepo(repo)
+	return c.nativeQueueOptedIn(owner+"/"+name, base)
+}
+
 func (c *Client) forgeMergeFor(repo string) ForgeMergeFunc {
 	if c == nil || c.forgeMergeSelector == nil {
 		return nil
@@ -300,6 +327,20 @@ func isMergeQueueRequiredMergeBlocker(errMsg string) bool {
 	return strings.Contains(strings.ToLower(errMsg), "must be made through the merge queue")
 }
 
+// mergeRequestAlreadyQueuedNote is the result note for a request whose PR is
+// already in GitHub's merge queue.
+const mergeRequestAlreadyQueuedNote = "already queued: the pull request is in GitHub's merge queue, which merges it when the queue's checks pass; no direct merge was made"
+
+// isAlreadyInMergeQueue reports the 405 GitHub returns for a direct REST
+// merge of a PR that already has a merge queue entry ("Pull Request is in
+// the merge queue."). The merge is already on its way, so the request is
+// satisfied, not failed. Unlike isMergeQueueRequiredMergeBlocker (the
+// ruleset refusal, "Changes must be made through the merge queue"), nobody
+// has to enqueue anything.
+func isAlreadyInMergeQueue(errMsg string) bool {
+	return strings.Contains(strings.ToLower(errMsg), "pull request is in the merge queue")
+}
+
 func isConflictMergeBlocker(errMsg string) bool {
 	m := strings.ToLower(errMsg)
 	return strings.Contains(m, "merge conflict") ||
@@ -368,6 +409,7 @@ func (c *Client) StartMergeRequestWatcher(ctx context.Context, authz MergeReques
 }
 
 func (c *Client) processMergeRequests(ctx context.Context, nowFn func() time.Time) {
+	SweepSettledRequestFiles(c.logger, mergeRequestDir(), SettledRequestTTL, nowFn())
 	entries, err := os.ReadDir(mergeRequestDir())
 	if err != nil {
 		return
@@ -498,8 +540,9 @@ func (c *Client) handleOneMergeRequest(ctx context.Context, path string, nowFn f
 	// Human-merge paths (#11039): a PR touching a path listed in
 	// auto_merge.human_merge_paths for its repo requires a person, whatever
 	// agent asks, unless auto_merge.human_merge_pin_only is proven (#16265).
-	// A match is terminal (the request is refused, the PR gets `hold` and one
-	// marker comment); an unknown changed-file list on
+	// A match is terminal (the request is refused, the PR gets the
+	// needs-owner-merge label, not a hold, and one marker comment); an
+	// unknown changed-file list on
 	// a configured repo fails closed through the bounded retry path. Checked
 	// before the optional branch-update so a refused PR receives no push.
 	if refusal, err := c.mergeRequestHumanMergePathRefusal(ctx, req); err != nil {
@@ -535,6 +578,24 @@ func (c *Client) handleOneMergeRequest(ctx context.Context, path string, nowFn f
 		return
 	}
 	defer releaseDestination()
+
+	// A PR stacked on a person's PR head (#20635): merging it writes the
+	// lane's commits onto the person's branch, which a squash merge of their
+	// PR then ships under their name. A lane asked for this merge, so it is
+	// refused whoever opened the stacked PR. Checked before the optional
+	// branch-update so a refused PR receives no push. A failed lookup goes
+	// through the bounded retry path, never merges.
+	if reason, err := c.StackedOnPersonPRRefusal(ctx, owner, repoName, destination, false); err != nil {
+		c.recordMergeFailure(path, req, attempts, err.Error(), nowFn)
+		return
+	} else if reason != "" {
+		c.recordWriteAudit(AuditActionMergeRequestRefused, InvocationMeta{Agent: req.Agent},
+			WriteTarget{Repo: req.Repo, Number: req.Number},
+			"sha", req.ExpectSHA,
+			"reason", reason)
+		c.denyMergeRequest(path, req, reason, nowFn)
+		return
+	}
 
 	// Lane policy: the contributor-lane gates the sweep enforces — tier,
 	// soak, min_head_age, review verdict — apply to a relayed merge too
@@ -575,6 +636,15 @@ func (c *Client) handleOneMergeRequest(ctx context.Context, path string, nowFn f
 		if DependencyBotBranch(headRef, author) {
 			c.logger.Info("merge-request watcher: update-branch skipped; the branch belongs to a dependency bot (continuing to merge attempt)",
 				slog.String("repo", req.Repo), slog.Int("number", req.Number), slog.String("head_ref", headRef), slog.String("author", author))
+		} else if d := c.ShouldSkipBaseSync(ctx, BaseSyncCandidate{
+			Repo: req.Repo, Base: destination.GetBase().GetRef(), Number: req.Number,
+			MergeState: destination.GetMergeableState(),
+		}); d.Skip {
+			// Queue-gated base (auto_merge.queue_aware_base_sync=enforce): the
+			// merge queue re-tests on the current base, so a BEHIND-but-clean
+			// PR needs no base sync (and the push would only restart its CI).
+			c.logger.Info("merge-request watcher: update-branch skipped; "+d.Reason,
+				slog.String("repo", req.Repo), slog.Int("number", req.Number))
 		} else if err := c.UpdateBranch(ctx, req.Repo, req.Number); err != nil {
 			c.logger.Info("merge-request watcher: update-branch failed (continuing to merge attempt)",
 				slog.String("repo", req.Repo), slog.Int("number", req.Number), slog.String("error", err.Error()))
@@ -614,13 +684,31 @@ func (c *Client) handleOneMergeRequest(ctx context.Context, path string, nowFn f
 			})
 			return
 		}
-		c.recordMergeFailure(path, req, attempts, fmt.Sprintf("%s (still pending after %d polls over %s)", why, waits, now.Sub(since).Round(time.Second)), nowFn)
+		reason := fmt.Sprintf("%s (still pending after %d polls over %s)", why, waits, now.Sub(since).Round(time.Second))
+		if attempts >= mergeRequestMaxAttempts {
+			c.quarantineMergeRequest(ctx, path, req, attempts, verdict, reason, nowFn)
+			return
+		}
+		c.recordMergeFailure(path, req, attempts, reason, nowFn)
 		return
 	case mergeCINeverCreated:
 		// Terminal on the first verdict: no retry or wait can create the
 		// check, and no code push from the fix loop can either, so the
 		// request is quarantined now without the re-engage hook.
-		c.quarantineMergeRequest(path, req, attempts, why, nowFn)
+		c.quarantineMergeRequest(ctx, path, req, attempts, verdict, why, nowFn)
+		return
+	case mergeCIUnverified:
+		// No CI evidence at all on the head. Early attempts retry, since a
+		// workflow run can appear a moment after a push; the final one
+		// quarantines through the classified path. A repo without CI (and
+		// without the auto_merge.no_ci_ok opt-in) is target configuration,
+		// not a hive defect, so it must not end in the generic WARN that
+		// fleet self-reporting files as unclassified_error_repeated (#22684).
+		if attempts >= mergeRequestMaxAttempts {
+			c.quarantineMergeRequest(ctx, path, req, attempts, verdict, why, nowFn)
+			return
+		}
+		c.recordMergeFailure(path, req, attempts, why, nowFn)
 		return
 	default:
 		c.recordMergeFailure(path, req, attempts, why, nowFn)
@@ -634,8 +722,12 @@ func (c *Client) handleOneMergeRequest(ctx context.Context, path string, nowFn f
 
 	res, err := c.MergePR(ctx, req.Repo, req.Number, req.Method, req.ExpectSHA)
 	if err != nil {
+		if isAlreadyInMergeQueue(err.Error()) {
+			c.settleAlreadyQueuedMergeRequest(path, req, attempts, err.Error(), nowFn)
+			return
+		}
 		if isMergeQueueRequiredMergeBlocker(err.Error()) {
-			c.quarantineMergeQueueRequired(path, req, attempts, err.Error(), nowFn)
+			c.quarantineMergeQueueRequired(path, req, destination.GetBase().GetRef(), attempts, err.Error(), nowFn)
 			return
 		}
 		c.recordMergeFailure(path, req, attempts, err.Error(), nowFn)
@@ -746,17 +838,28 @@ func (c *Client) recordMergeFailure(path string, req MergeRequest, attempts int,
 		slog.Int("attempts", attempts), slog.String("error", errMsg))
 }
 
-// quarantineMergeRequest sets a request aside on its first terminal verdict
-// (mergeCINeverCreated): nothing a retry, a wait or a pushed fix can change.
-// It records the exhaustion against the PR+SHA so re-requests for the same
-// head are refused, and deliberately does NOT call the re-engage hook.
-func (c *Client) quarantineMergeRequest(path string, req MergeRequest, attempts int, reason string, nowFn func() time.Time) {
+// quarantineMergeRequest sets aside a request when the CI gate is terminal:
+// a required check was never created or pending CI exhausted the retry budget.
+// It records exhaustion against the PR+SHA without calling the fix loop.
+func (c *Client) quarantineMergeRequest(ctx context.Context, path string, req MergeRequest, attempts int, verdict mergeCIVerdict, reason string, nowFn func() time.Time) {
 	now := nowFn()
 	c.writeMergeResult(path, MergeResponse{Number: req.Number, Attempts: attempts, OK: false, Error: reason, At: now.UTC().Format(time.RFC3339)})
 	c.putMergeRequestState(req.Repo, req.Number, mergeRequestPRState{SHA: req.ExpectSHA, Attempts: attempts, Exhausted: true, Reason: reason, At: now})
 	c.raiseMergeFailureAlert(req.Repo, req.Number, reason, req.ExpectSHA, req.Method)
 	_ = os.Rename(path, path+".exhausted")
-	c.logger.Warn("merge-request watcher: merge cannot proceed on this head, quarantined without retry",
+	level, message := slog.LevelWarn, "merge-request watcher: merge cannot proceed on this head, quarantined without retry"
+	if verdict == mergeCIPending {
+		// CI can be slow without a hive defect. Keep the reason visible
+		// without feeding this expected outcome to fleet self-reporting.
+		level, message = slog.LevelInfo, "merge-request watcher: CI wait budget exhausted; request quarantined"
+	}
+	if verdict == mergeCIUnverified {
+		// The head has no CI evidence at all and the repo has not opted into
+		// auto_merge.no_ci_ok. The operator alert raised above carries the
+		// remedy; this expected outcome stays out of fleet self-reporting.
+		level, message = slog.LevelInfo, "merge-request watcher: no CI evidence on head after retries; request quarantined"
+	}
+	c.logger.LogAttrs(ctx, level, message,
 		slog.String("repo", req.Repo), slog.Int("number", req.Number),
 		slog.String("sha", req.ExpectSHA), slog.String("reason", reason))
 }
@@ -767,19 +870,41 @@ func (c *Client) quarantineMergeRequest(path string, req MergeRequest, attempts 
 // re-request for the same head is refused quietly and the classified message
 // is logged once per head. It logs at INFO: the blocker is the target repo's
 // configuration, not a hive defect, and a WARN per head would surface as an
-// unclassified_error_repeated selfreport. It still raises the operator alert
-// (merge-queue-required) so the dashboard tells the operator to enqueue or
-// reconfigure.
-func (c *Client) quarantineMergeQueueRequired(path string, req MergeRequest, attempts int, errMsg string, nowFn func() time.Time) {
+// unclassified_error_repeated selfreport. On a repo (and base) opted into
+// auto_merge.native_merge_queue the lanes enqueue the PR, so nobody has to
+// act and no alert is raised; elsewhere it raises the operator alert
+// (merge-queue-required) so the dashboard tells the operator to opt in,
+// enqueue or merge by hand.
+func (c *Client) quarantineMergeQueueRequired(path string, req MergeRequest, base string, attempts int, errMsg string, nowFn func() time.Time) {
 	now := nowFn()
 	reason := mergeQueueRequiredReason + ": " + errMsg
 	c.writeMergeResult(path, MergeResponse{Number: req.Number, Attempts: attempts, OK: false, Error: reason, At: now.UTC().Format(time.RFC3339)})
 	c.putMergeRequestState(req.Repo, req.Number, mergeRequestPRState{SHA: req.ExpectSHA, Attempts: attempts, Exhausted: true, Reason: reason, At: now})
-	c.raiseMergeFailureAlert(req.Repo, req.Number, reason, req.ExpectSHA, req.Method)
+	optedIn := c.repoNativeQueueOptedIn(req.Repo, base)
+	if !optedIn {
+		c.raiseMergeFailureAlert(req.Repo, req.Number, reason, req.ExpectSHA, req.Method)
+	}
 	_ = os.Rename(path, path+".exhausted")
 	c.logger.Info("merge-request watcher: "+mergeQueueRequiredReason,
 		slog.String("repo", req.Repo), slog.Int("number", req.Number),
 		slog.String("sha", req.ExpectSHA), slog.Int("attempts", attempts),
+		slog.String("base", base), slog.Bool("native_queue_opted_in", optedIn),
+		slog.String("error", errMsg))
+}
+
+// settleAlreadyQueuedMergeRequest closes out a request whose PR GitHub
+// reports is already in its merge queue. The queue merges it, so this is the
+// success path without the merge: an OK result with Queued set, the request
+// file and the per-PR state removed as after a merge, no attempt counted, no
+// operator alert, one INFO line. If the PR later leaves the queue unmerged,
+// a new request for it starts fresh.
+func (c *Client) settleAlreadyQueuedMergeRequest(path string, req MergeRequest, attempts int, errMsg string, nowFn func() time.Time) {
+	c.writeMergeResult(path, MergeResponse{OK: true, Queued: true, Number: req.Number, Attempts: attempts - 1, Note: mergeRequestAlreadyQueuedNote, At: nowFn().UTC().Format(time.RFC3339)})
+	_ = os.Remove(path)
+	c.clearMergeRequestState(req.Repo, req.Number)
+	c.logger.Info("merge-request watcher: PR is already in the merge queue, request satisfied without a direct merge",
+		slog.String("repo", req.Repo), slog.Int("number", req.Number),
+		slog.String("sha", req.ExpectSHA), slog.String("agent", req.Agent),
 		slog.String("error", errMsg))
 }
 

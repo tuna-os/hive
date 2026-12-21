@@ -34,21 +34,60 @@ func labelSkippedAdmissionDecision(label string) contributorAdmissionDecision {
 	}
 }
 
-func (h *ContributeWSHub) contributeSkipLabel(labels []string) (string, bool) {
-	if h != nil && h.server != nil && h.server.deps != nil && h.server.deps.Config != nil {
-		return h.server.deps.Config.Hub.MatchContributeSkipLabel(labels)
-	}
-	return (config.HubConfig{}).MatchContributeSkipLabel(labels)
+// contributeSkipSubject is what the contribute skip-label decision reads
+// about one issue: its labels and whether its author is trusted
+// (github.Issue.AuthorTrusted, false when unknown). A trusted author's issue
+// is not skipped for the reporter-trust awaiting label alone
+// (config.HubConfig.MatchContributeSkipLabelFor, hivecommons/hive#13298).
+//
+// Every path that applies the skip labels to a contributor candidate builds
+// one and decides with contributeSkipLabelFor: candidate admission (the
+// Ready and Operations queues and selection) and the convergence kick from
+// the enumerated candidate (contributorAdmissionCandidate.skipSubject), the
+// live assignment gate and the held-task reconcile from the live read
+// (liveSkipSubject). The trust travels with the labels, so no path can apply
+// the trusted exemption while another drops it (hivecommons/hive#20885).
+type contributeSkipSubject struct {
+	labels        []string
+	authorTrusted bool
 }
 
-func (s *Server) contributeSkipLabel(labels []string) (string, bool) {
+// skipSubject is the candidate's skip-label input, as enumerated.
+func (c contributorAdmissionCandidate) skipSubject() contributeSkipSubject {
+	return contributeSkipSubject{labels: c.labels, authorTrusted: c.authorTrusted}
+}
+
+// liveSkipSubject is the skip-label input from a live issue read: the labels
+// and the author trust the forge reports now, derived as the enumeration
+// derives them.
+func liveSkipSubject(res ghpkg.IssueAssignGate) contributeSkipSubject {
+	return contributeSkipSubject{labels: res.Labels, authorTrusted: res.AuthorTrusted}
+}
+
+// contributeSkipLabelFor is the one contribute skip-label decision: the
+// first label of subject that matches hub's skip set, passing over the
+// reporter-trust awaiting label for a trusted author.
+func contributeSkipLabelFor(hub config.HubConfig, subject contributeSkipSubject) (string, bool) {
+	return hub.MatchContributeSkipLabelFor(subject.labels, subject.authorTrusted)
+}
+
+// contributeSkipLabel is contributeSkipLabelFor with the hub's live config.
+func (h *ContributeWSHub) contributeSkipLabel(subject contributeSkipSubject) (string, bool) {
+	if h != nil && h.server != nil && h.server.deps != nil && h.server.deps.Config != nil {
+		return contributeSkipLabelFor(h.server.deps.Config.Hub, subject)
+	}
+	return contributeSkipLabelFor(config.HubConfig{}, subject)
+}
+
+// contributeSkipLabel is contributeSkipLabelFor with the server's live config.
+func (s *Server) contributeSkipLabel(subject contributeSkipSubject) (string, bool) {
 	if s != nil && s.deps != nil && s.deps.Config != nil {
-		return s.deps.Config.Hub.MatchContributeSkipLabel(labels)
+		return contributeSkipLabelFor(s.deps.Config.Hub, subject)
 	}
 	if s != nil && s.contributeHub != nil {
-		return s.contributeHub.contributeSkipLabel(labels)
+		return s.contributeHub.contributeSkipLabel(subject)
 	}
-	return (config.HubConfig{}).MatchContributeSkipLabel(labels)
+	return contributeSkipLabelFor(config.HubConfig{}, subject)
 }
 
 type contributorAdmissionCandidate struct {
@@ -65,7 +104,9 @@ type contributorAdmissionCandidate struct {
 	// A zero ref means the caller predates source-aware identity; isGitHubBacked
 	// falls back to the number so such a caller behaves exactly as before.
 	ref worksource.Ref
-	// dependsOn is populated by non-GitHub work-source adapters. It is kept on
+	// dependsOn carries source-native dependency edges: non-GitHub work-source
+	// adapters populate it, and so do GitHub "blocked by" links (#9839,
+	// gated for GitHub-backed work since #22618). It is kept on
 	// the candidate rather than inserted into the durable bead ledger: the
 	// external source remains authoritative and every sweep re-evaluates its
 	// current edge snapshot through the same convergence evaluator.
@@ -76,6 +117,52 @@ type contributorAdmissionCandidate struct {
 	// whenever claims are disabled, so the gate below never fires then.
 	issueClaim ghpkg.IssueClaimMark
 	claimed    bool
+	// createdAt is the issue's creation time from the enumerated envelope;
+	// zero when unknown. The owner-grace hold (Dependencies.ContributorHold)
+	// uses it to skip the forge read for an old issue.
+	createdAt time.Time
+	// authorTrusted is the enumerated envelope's author_trusted
+	// (github.Issue.AuthorTrusted): filed by one of the hive's own
+	// accounts, or by an author the reporter-trust predicate trusts. Only the skip-label gate reads
+	// it, to pass over the reporter-trust awaiting label a triage bot put
+	// on a trusted author's issue. False when absent (unknown author).
+	authorTrusted bool
+	// author, authorIsHuman and authorAssociation describe the reporter as
+	// the enumerator saw them, for the cached reporter-trust triage check.
+	// An empty association (older enumerator) skips that check; the live
+	// gate in selectTask still applies it.
+	author            string
+	authorIsHuman     bool
+	authorAssociation string
+	// closesOnNextRun, authorCommentedAt and waitForRunDecidedAt are the
+	// enumerated envelope's closes_on_next_run, author_commented_at and
+	// wait_for_run_decided_at (github.Issue), for the self-closing workflow
+	// wait (hivecommons/hive#21670, hivecommons/hive#22381).
+	closesOnNextRun     bool
+	authorCommentedAt   time.Time
+	waitForRunDecidedAt time.Time
+}
+
+// closesOnNextRunFromIssueMap reads the self-closing workflow fields the
+// enumerator puts on an issue envelope.
+func closesOnNextRunFromIssueMap(issue map[string]any) (marked bool, authorCommentedAt, waitForRunDecidedAt time.Time) {
+	marked, _ = issue["closes_on_next_run"].(bool)
+	if raw, ok := issue["author_commented_at"].(string); ok {
+		authorCommentedAt, _ = time.Parse(time.RFC3339, raw)
+	}
+	if raw, ok := issue["wait_for_run_decided_at"].(string); ok {
+		waitForRunDecidedAt, _ = time.Parse(time.RFC3339, raw)
+	}
+	return marked, authorCommentedAt, waitForRunDecidedAt
+}
+
+// reporterFieldsFromIssueMap reads the reporter fields the enumerator puts
+// on an issue envelope.
+func reporterFieldsFromIssueMap(issue map[string]any) (author string, human bool, association string) {
+	author, _ = issue["author"].(string)
+	human, _ = issue["author_is_human"].(bool)
+	association, _ = issue["author_association"].(string)
+	return author, human, strings.TrimSpace(association)
 }
 
 // isGitHubBacked reports whether this candidate may be handed to the two
@@ -113,6 +200,10 @@ type contributorAdmissionDecision struct {
 	// issueClaim carries the live claim behind an issue_claim refusal
 	// (#8380): who holds it and until when. Zero for every other reason.
 	issueClaim ghpkg.IssueClaimMark
+	// detail is the human-readable refusal behind owner_grace (the forge's own
+	// "owner grace: filed by ... N ago" sentence) and covering_pr_stalled
+	// ("Open PR #N stalled Nd — …").
+	detail string
 	// convergence carries the dependency judgment behind a dependency-based
 	// refusal (#3845): which record was observed, at which generation, and
 	// which dependency IDs blocked. Zero-valued when admission never reached
@@ -146,6 +237,25 @@ const (
 	// withheld under a reason that asks for exactly that, instead of reading
 	// as "an open pull request already claims this issue" forever.
 	contributorAdmissionReasonMergedClaimStale = "merged_claim_stale"
+	// contributorAdmissionReasonMergedPRClaim: the claim ledger holds a claim
+	// from a MERGED pull request (a merged fix the scan found, or a verified
+	// no_work_needed verdict citing one) that is not yet SettledStale. The
+	// issue is withheld exactly as it was under open_pr_claim, which this
+	// window used to report: only the words change, because the pull request
+	// is merged, not open. A settled claim becomes merged_claim_stale once it
+	// is SettledClaimStaleAfter old; an unsettled merged claim (an external
+	// author's) keeps this reason until the ledger drops it.
+	contributorAdmissionReasonMergedPRClaim = "merged_pr_claim"
+	// contributorAdmissionReasonClosesOnNextRun: a bot or App account opened
+	// the issue with the closes-on-next-run marker, a merged pull request
+	// claims it, and its author has not commented since the merge
+	// (hivecommons/hive#21670), or a maintainer decided to leave it for its
+	// workflow's next run with `/hive wait-for-run` and no maintainer has
+	// commented since (hivecommons/hive#22381, checked before any claim).
+	// The repository's workflow closes it after its next passing run, so it
+	// waits on that run: neither an agent's work nor the owner's to close.
+	// Checked before merged_pr_claim, merged_claim_stale and the churn guard.
+	contributorAdmissionReasonClosesOnNextRun = "closes_on_next_run"
 	// contributorAdmissionReasonIssueChurn: the issue has already consumed
 	// enough pull requests (merged, closed, or both) that what remains is a
 	// maintainer's judgment call rather than dispatchable work (#7995).
@@ -163,7 +273,59 @@ const (
 	// not be resolved, so satisfaction cannot be asserted and the candidate is
 	// not mutably dispatched.
 	contributorAdmissionReasonDependencyUnknown = "dependency_unknown"
+	// contributorAdmissionReasonOwnerGrace: an owner, maintainer or this hive
+	// filed the issue inside the contributor grace window and no person has
+	// opened it to outside help yet (hivecommons/hive#18898).
+	contributorAdmissionReasonOwnerGrace = "owner_grace"
+	// contributorAdmissionReasonCoveringPRStalled: an open pull request by
+	// another author covers this issue and its stage record carries the
+	// abandoned flag (governor.labels.stage.abandon_after): it has sat at
+	// 071 or at an adoption-stalled 085 with no outside activity past the
+	// threshold. The issue stays locked exactly as under open_pr_claim /
+	// open_pr_linked — an open external PR is a claim the owner decides
+	// about (hivecommons/hive#9691, #17292), so the hive neither releases
+	// it nor re-implements it — but the reason says what the lock is
+	// waiting on: a person closing the PR or taking it over.
+	contributorAdmissionReasonCoveringPRStalled = "covering_pr_stalled"
+	// contributorAdmissionReasonHeld: the issue's labels, as the cached
+	// snapshot has them after a webhook patch, carry a hold (the hold family
+	// or a configured hold label). A held issue is never offered.
+	contributorAdmissionReasonHeld = "issue_held"
+	// contributorAdmissionReasonAwaitingTriage: reporter trust is on, the
+	// reporter is not trusted, and the issue carries none of the configured
+	// triage labels (hivecommons/hive#9665).
+	contributorAdmissionReasonAwaitingTriage = "awaiting_triage"
 )
+
+// cachedLabelsHeld reports whether the snapshot's labels carry a hold, using
+// the GitHub client's hold set (the hold family plus the configured hold
+// labels) — the predicate enumeration uses. Without a client the generic
+// hold family still applies.
+func (h *ContributeWSHub) cachedLabelsHeld(labels []string) bool {
+	var gh *ghpkg.Client
+	if h != nil && h.server != nil && h.server.deps != nil {
+		gh = h.server.deps.GHClient
+	}
+	return gh.IsHeldLabels(labels)
+}
+
+// cachedAwaitingTriage applies the reporter-trust triage gate to the
+// snapshot's labels and reporter, with the configured trusted associations,
+// trusted logins and triage labels. Unknown reporter data admits: the live
+// gate reads the forge before anything is assigned.
+func (h *ContributeWSHub) cachedAwaitingTriage(candidate contributorAdmissionCandidate) bool {
+	if h == nil || h.server == nil || h.server.deps == nil || h.server.deps.Config == nil {
+		return false
+	}
+	if !candidate.authorIsHuman || candidate.authorAssociation == "" {
+		return false
+	}
+	filter := h.server.deps.Config.Project.IssueFilter
+	if !filter.ReporterTrustEnabled() {
+		return false
+	}
+	return !filter.AdmitsReporter(candidate.labels, candidate.author, candidate.authorAssociation)
+}
 
 // evaluateContributorNeutralAdmission applies repository-global admission
 // decisions shared by ReadyQueue and selectTask. Contributor-specific policy,
@@ -190,11 +352,21 @@ func (h *ContributeWSHub) evaluateContributorNeutralAdmission(sweep *contributor
 			return contributorAdmissionDecision{reason: "integration_orchestration: " + d.Reason}
 		}
 	}
-	if label, ok := h.contributeSkipLabel(candidate.labels); ok {
+	if label, ok := h.contributeSkipLabel(candidate.skipSubject()); ok {
 		if strings.EqualFold(strings.TrimSpace(label), blockedWorkflowLabel) {
 			return blockedWorkflowAdmissionDecision(label)
 		}
 		return labelSkippedAdmissionDecision(label)
+	}
+	// A hold or a missing triage label on the cached labels (webhook-patched
+	// within seconds of the change) keeps the issue out of the Ready queue
+	// and out of selection. The enumerator never lists such an issue; this
+	// covers the window before the next enumeration drops it.
+	if h.cachedLabelsHeld(candidate.labels) {
+		return contributorAdmissionDecision{reason: contributorAdmissionReasonHeld}
+	}
+	if candidate.isGitHubBacked() && h.cachedAwaitingTriage(candidate) {
+		return contributorAdmissionDecision{reason: contributorAdmissionReasonAwaitingTriage}
 	}
 
 	// isGitHubBacked remains the hard boundary around BOTH legacy observers: the
@@ -205,15 +377,41 @@ func (h *ContributeWSHub) evaluateContributorNeutralAdmission(sweep *contributor
 		return admissionDecisionFromConvergence(convergence.Evaluate(observeExternalDependencies(candidate)))
 	}
 
+	// A maintainer decided to leave a self-closing workflow issue for its
+	// workflow's next run (#22381): it waits on that run with or without a
+	// claim, until a maintainer comments again.
+	if ghpkg.ClosesOnNextRunWaitDecided(candidate.closesOnNextRun, candidate.waitForRunDecidedAt) {
+		return contributorAdmissionDecision{reason: contributorAdmissionReasonClosesOnNextRun}
+	}
 	claim, claimed := h.issueClaimedByOpenPR(candidate.repoFull, candidate.repoName, candidate.number)
+	// A self-closing workflow issue (#21670): while its merged fix waits on
+	// the workflow's next run it is nobody's work here; once its author
+	// comments after the merge (the run failed again) the merged claim no
+	// longer stands for it, and it is plain work again.
+	if claimed && candidate.closesOnNextRun && claim.MergedPR {
+		if ghpkg.ClosesOnNextRunWaits(true, candidate.authorCommentedAt, claim) {
+			return contributorAdmissionDecision{reason: contributorAdmissionReasonClosesOnNextRun, claim: claim}
+		}
+		claimed = false
+	}
 	if claimed {
 		reason := contributorAdmissionReasonOpenPRClaim
+		var detail string
 		if claim.SettledStale(time.Now()) {
 			reason = contributorAdmissionReasonMergedClaimStale
+		} else if !claim.MergedPR {
+			if d, ok := h.coveringPRStalledDetail(candidate.repoFull, claim.PRRepo, claim.PRNumber, time.Now()); ok {
+				reason, detail = contributorAdmissionReasonCoveringPRStalled, d
+			}
+		} else {
+			// Withheld exactly as before; only the reason stops calling a
+			// merged pull request open.
+			reason = contributorAdmissionReasonMergedPRClaim
 		}
 		return contributorAdmissionDecision{
 			reason: reason,
 			claim:  claim,
+			detail: detail,
 		}
 	}
 
@@ -224,6 +422,12 @@ func (h *ContributeWSHub) evaluateContributorNeutralAdmission(sweep *contributor
 		reason := contributorAdmissionReasonOpenPRLinked
 		if link.RateLimited() {
 			reason = contributorAdmissionReasonOpenPRGuardRateLimited
+		} else if d, stalled := h.coveringPRStalledDetail(candidate.repoFull, link.PRRepo, link.PRNumber, time.Now()); stalled {
+			return contributorAdmissionDecision{
+				reason: contributorAdmissionReasonCoveringPRStalled,
+				openPR: link,
+				detail: d,
+			}
 		}
 		return contributorAdmissionDecision{
 			reason: reason,
@@ -239,6 +443,16 @@ func (h *ContributeWSHub) evaluateContributorNeutralAdmission(sweep *contributor
 		return contributorAdmissionDecision{
 			reason:     contributorAdmissionReasonIssueClaim,
 			issueClaim: candidate.issueClaim,
+		}
+	}
+
+	// Owner grace (#18898): an issue an owner, maintainer or this hive filed
+	// moments ago is the owner's to claim first. Checked after the claim gates
+	// (a PR or claim already on it says more) and before churn.
+	if reason := h.contributorHold(candidate); reason != "" {
+		return contributorAdmissionDecision{
+			reason: contributorAdmissionReasonOwnerGrace,
+			detail: reason,
 		}
 	}
 
@@ -262,7 +476,11 @@ func (h *ContributeWSHub) evaluateContributorNeutralAdmission(sweep *contributor
 	if sweep == nil {
 		sweep = h.newAdmissionSweep()
 	}
-	return admissionDecisionFromConvergence(convergence.Evaluate(h.observeCandidateDependencies(sweep, candidate)))
+	// GitHub native "blocked by" edges (#22618) ride on the candidate, not in
+	// the bead ledger, so a candidate with no bead record must still wait on
+	// them in the ready queue and in the live assignment gate alike.
+	obs := withGitHubNativeDependencies(h.observeCandidateDependencies(sweep, candidate), candidate)
+	return admissionDecisionFromConvergence(convergence.Evaluate(obs))
 }
 
 func admissionDecisionFromConvergence(decision convergence.Decision) contributorAdmissionDecision {
@@ -360,6 +578,22 @@ func (h *ContributeWSHub) openPRLinkingIssue(candidate contributorAdmissionCandi
 		}
 	}
 	return ghpkg.OpenPRLink{}, false
+}
+
+// contributorHold asks the Dependencies.ContributorHold hook whether the
+// forge says the contributor lane must hold this candidate off. Repo
+// spellings are tried as in issueClaimedByOpenPR. No hook wired reports "".
+func (h *ContributeWSHub) contributorHold(candidate contributorAdmissionCandidate) string {
+	if h == nil || h.server == nil || h.server.deps == nil || h.server.deps.ContributorHold == nil {
+		return ""
+	}
+	if reason := h.server.deps.ContributorHold(candidate.repoFull, candidate.number, candidate.createdAt); reason != "" {
+		return reason
+	}
+	if candidate.repoName != "" && candidate.repoName != candidate.repoFull {
+		return h.server.deps.ContributorHold(candidate.repoName, candidate.number, candidate.createdAt)
+	}
+	return ""
 }
 
 // churnTriagedMarker is the label a maintainer applies to say "I have looked

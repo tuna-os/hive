@@ -74,10 +74,10 @@ func stageTrackerBlockerFromEntry(e blocker.Entry) *StageTrackerBlocker {
 // Blocker popover words (plain, no jargon).
 const (
 	decisionAskedByBlocker          = "the hive (it cannot do this itself)"
-	decisionWhyBlockerCapability    = "No decision grants the App the permission; grant it and re-check instead"
+	decisionWhyBlockerCapability    = "A decision alone cannot resolve the reported permission problem; check the App grant and token tier"
 	decisionWhyBlockerHumanOnly     = "Only a person can do this step"
 	decisionWhyBlockerReasked       = "Hive already decided once and the item was parked again for the same reason; deciding again would repeat the loop"
-	decisionWhyPatchNoIdentity      = "Hive has no human-authorised identity that may push workflow files; grant the App the permission or apply the change by hand"
+	decisionWhyPatchNoIdentity      = "Hive has no human-authorised identity that may push workflow files; check the App grant and token tier or apply the change by hand"
 	decisionWhyPatchNotCapability   = "Nothing to prepare: this step is a person's to take"
 	decisionWhyRecheckNotCapability = "No App permission is involved"
 	decisionWhyNoAppSettings        = "The App settings page is not known for this installation"
@@ -89,7 +89,7 @@ const (
 func blockerActionLabel(action string, perm string) string {
 	switch action {
 	case blocker.ActionAppSettings:
-		return "Grant the App `" + perm + ": write`"
+		return "Check `" + perm + ": write` in App settings"
 	case blocker.ActionRecheck:
 		return "Re-check permissions"
 	case blocker.ActionPatch:
@@ -223,7 +223,7 @@ func blockerQuestionTail(b *StageTrackerBlocker, ctx blockerOptionsContext) stri
 		return "Options: (a) grant the App `workflows: write` and re-check permissions · (b) hive prepares the patch for a person to push, where it can · (c) mark partially-addressed and close · (d) keep waiting."
 	}
 	if b.Capability {
-		return "Options: (a) grant the App `" + b.Permission + ": write` — hive re-tries on its own once it sees the permission, or press Re-check permissions · (b) hive prepares the patch for a person to push, where it can · (c) mark partially-addressed and close · (d) keep waiting."
+		return "Options: (a) check the App's `" + b.Permission + ": write` grant in App settings and re-check permissions · (b) hive prepares the patch for a person to push, where it can · (c) mark partially-addressed and close · (d) keep waiting."
 	}
 	return "Options: (a) a person takes the step on GitHub and removes `needs-human` · (b) mark partially-addressed and close · (c) keep waiting."
 }
@@ -322,12 +322,14 @@ type blockerRecheckResponse struct {
 }
 
 // installationPermissionProbe asks the App installation for its granted
-// permissions; tests swap it.
+// permissions, reusing an answer younger than ghpkg.InstallationInfoTTL
+// (#22866); a caller that must see a change at once calls
+// auth.ForgetInstallation first. Tests swap it.
 var installationPermissionProbe = func(ctx context.Context, auth *ghpkg.AppAuth) (*ghpkg.InstallationInfo, error) {
 	if auth == nil {
 		return nil, errors.New("GitHub App auth not configured")
 	}
-	return auth.VerifyInstallation(ctx)
+	return auth.CachedInstallation(ctx, ghpkg.InstallationInfoTTL)
 }
 
 // handleRepoItemBlockerRecheck probes the installation's permissions.
@@ -366,6 +368,8 @@ func (s *Server) handleRepoItemBlockerRecheck(w http.ResponseWriter, r *http.Req
 	if s.deps != nil {
 		auth = s.deps.GHAppAuth
 	}
+	// The operator asked for a recheck after granting: read GitHub now.
+	auth.ForgetInstallation()
 	info, err := installationPermissionProbe(ctx, auth)
 	if err != nil {
 		jsonError(w, "could not read the App installation's permissions: "+err.Error(), http.StatusBadGateway)
@@ -395,7 +399,7 @@ func (s *Server) handleRepoItemBlockerRecheck(w http.ResponseWriter, r *http.Req
 		return
 	}
 	resp.Result = blockerNoEffectResult(target, *b, false, s.blockerOptionsContext())
-	resp.Result.Outcome = fmt.Sprintf("Still missing: the App installation has no `%s: write` (granted: %s).", b.Permission, nonEmpty(info.Permissions[b.Permission], "none"))
+	resp.Result.Outcome = fmt.Sprintf("The App lacks `%s: write` (granted: %s); grant it in the GitHub App permissions and approve the installation update.", b.Permission, nonEmpty(info.Permissions[b.Permission], "none"))
 	s.audit.LogRecord(user, auditRepoItemBlockerRecheck, auditDetail("repo", repoFull, "number", strconv.Itoa(number), "permission", b.Permission, "granted", "false"), "", repoFull, number)
 	jsonResponse(w, resp)
 }

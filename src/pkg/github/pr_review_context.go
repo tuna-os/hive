@@ -7,7 +7,7 @@ import (
 
 	gh "github.com/google/go-github/v72/github"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 )
 
 // The PR snapshot a sandboxed reviewer reads instead of `gh pr view` and
@@ -103,12 +103,20 @@ func (c *Client) prReviewFiles(ctx context.Context, owner, name string, number i
 			if len(files) >= prReviewContextMaxFiles {
 				return files, true, nil
 			}
+			// An out-of-scope file (#21574) is marked, never dropped
+			// (#22244): the reviewer must see every file a mixed PR
+			// changes, because ignored files ship when the PR merges and
+			// the ignore list is editable at the pause tier. Lanes still
+			// skip working on these paths; the flag tells the reviewer
+			// which files the lanes will not have covered.
+			ignored := c.RepoPathIgnored(owner+"/"+name, f.GetFilename())
 			files = append(files, crux.PRChangedFile{
 				Path:         f.GetFilename(),
 				PreviousPath: f.GetPreviousFilename(),
 				Status:       f.GetStatus(),
 				Additions:    f.GetAdditions(),
 				Deletions:    f.GetDeletions(),
+				PathIgnored:  ignored,
 			})
 		}
 		if resp == nil || resp.NextPage == 0 {

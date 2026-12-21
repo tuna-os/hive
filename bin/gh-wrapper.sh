@@ -78,6 +78,32 @@ _deny() {
   exit 1
 }
 
+# _body_is_file_reference <body>: succeeds when a comment body is nothing but
+# one `@token` that names a file rather than a person (hivecommons/hive#20789).
+#
+# `gh api -f body=@reply.md` posts the literal string "@reply.md": only `-F`
+# reads the file. An agent that wrote its reply to a file and passed the name
+# with `-f` (or to `--body`) posted the filename as the whole comment, and the
+# reviewer saw a filename instead of an answer. A lone `@username` is a real
+# mention and stays allowed; a token with `.` or `/`, or one that names a
+# regular file in the working directory or /tmp, is a file reference. Only
+# regular files count: clones live at /tmp/<repo>, so a directory named like a
+# login must not turn a real `@login` mention into a refusal. Mirrors
+# crux/issueshape.FileReferenceBody, which adds the same check where a comment
+# is posted without this wrapper (the issue-request relay and the proxy).
+BODY_FILE_REFERENCE_MSG='body looks like a file reference; `-f` posts it literally, use `-F` or `--body-file`.'
+_body_is_file_reference() {
+  local b="$1" tok
+  b="${b#"${b%%[![:space:]]*}"}"
+  b="${b%"${b##*[![:space:]]}"}"
+  [[ "$b" == @?* ]] || return 1
+  [[ "$b" =~ [[:space:]] ]] && return 1
+  tok="${b#@}"
+  [[ "$tok" == *[./]* ]] && return 0
+  [[ -f "$tok" || -f "/tmp/$tok" ]] && return 0
+  return 1
+}
+
 # Guard: if the real gh binary is not installed, tell the agent to use MCP instead.
 if [[ ! -x "$REAL_GH" ]]; then
   _deny gh_unavailable "gh CLI is not available in this environment; use the GitHub MCP server (get_pull_request, get_issue, get_file_contents, search_code) and do NOT install, symlink or download a gh binary."
@@ -118,7 +144,17 @@ event = {
     "op": op,
 }
 if op == "gh":
-    event["cmd"] = "gh " + shlex.join(args)
+    # Bound the event (#23387): a long --body made the file exceed the
+    # ingester's cap and the whole event was dropped. Keep the command and
+    # its leading arguments, mark the cut, and record the original length.
+    # The ingester re-enforces the line cap; this keeps the file well under it.
+    cmd = ("gh " + shlex.join(args)).encode("utf-8", "surrogateescape")
+    cmd_max = 6144
+    if len(cmd) > cmd_max:
+        event["cmd_bytes"] = len(cmd)
+        event["cmd"] = cmd[:cmd_max].decode("utf-8", "ignore") + " ...[truncated]"
+    else:
+        event["cmd"] = cmd.decode("utf-8", "surrogateescape")
 else:
     raise SystemExit(f"unsupported token-access op: {op}")
 with open(path, "w", encoding="utf-8") as f:
@@ -157,6 +193,53 @@ if ! _contributor_mode; then
     # mangled a multiline command) hung until the tool timeout and read as a
     # network failure. Fail loud and instant instead.
     export GH_PROMPT_DISABLED=1
+  elif [[ -n "${HIVE_SESSION_ID:-}" ]]; then
+    # A dashboard user session (crux/agent/usersession_home.go sets
+    # HIVE_SESSION_ID) holds no hive credential by design: its environment is
+    # an allowlist that refuses every GH_/GITHUB_ name, and no token cache is
+    # delivered to it. The person at the terminal files with their OWN login
+    # (`gh auth login`, stored in the session HOME), as the session guidance
+    # and src/docs/inception.md say. Denying here told them to report a token
+    # fault that does not exist and made that documented path impossible
+    # (#23443). Run the real gh unchanged: no hive token is injected on this
+    # path, and the agent gates below are for hive agents, not a person's own
+    # identity. Grants nothing an agent lacks: the variable only matters when
+    # no scoped token was delivered (the branch above wins otherwise), and
+    # without one the caller could equally run the real gh binary directly.
+    exec "$REAL_GH" "$@"
+  elif [[ -n "${HIVE_NO_GITHUB_FORGE:-}" ]]; then
+    # Every repo of this hive is on another forge (#20222), so no GitHub token
+    # is ever minted and there is nothing for the operator to repair. Say so,
+    # and name the tools that do work. The variable only picks this wording:
+    # the call is denied either way, exactly as in the branch below.
+    # On Forgejo, hive-gh answers its reads through the hive's read relay
+    # (bin/hive-gh.sh, #20233/#20279) before gh is ever called, so this text
+    # appears for a direct gh call, a verb the relay does not serve, or a
+    # relay that did not answer. Only gh is unable to reach the repo.
+    # The hint follows the agent's mode the way the kick text does
+    # (src/pkg/scheduler/kick_mode_text.go): a NO_GITHUB agent is told it
+    # has no forge access, and only a push-capable mode (ISSUES_AND_PRS and
+    # up, agentmode.CanPush) is told to push. The mode is read the same way
+    # as the mode gates below: the mode file first, else HIVE_AGENT_MODE.
+    _forge="${HIVE_NO_GITHUB_FORGE}"
+    _nogh_mode_file="/tmp/.hive-mode-${HIVE_AGENT:-${HIVE_AGENT_ID:-unknown}}"
+    if [[ -f "$_nogh_mode_file" && -r "$_nogh_mode_file" ]]; then
+      _nogh_mode="$(cat "$_nogh_mode_file" 2>/dev/null || true)"
+    else
+      _nogh_mode="${HIVE_AGENT_MODE:-}"
+    fi
+    _push=""
+    case "$_nogh_mode" in
+      ISSUES_AND_PRS|ISSUES_PRS_MERGE) _push=", and push with 'hive-push-branch'" ;;
+    esac
+    _hint="Work from this kick's prompt and the hive's relays as the prompt describes"
+    if [[ "$_forge" == "forgejo" ]]; then
+      _hint="Read one pull request or issue with 'hive-gh pr view <N> --repo <owner/repo>', 'hive-gh issue view <N> --repo <owner/repo>' or 'hive-gh pr checks <N> --repo <owner/repo>' (reviews, comments and run logs with 'hive-gh pr reviews', 'hive-gh pr comments', 'hive-gh issue comments' or 'hive-gh run view <run-id> --log'); for a checkout run 'hive-clone --repo <owner/repo> [--pr <N>]' (update with --fetch)${_push}. If hive-gh just said the hive's read relay did not answer, report that relay outage to the operator"
+    fi
+    if [[ "$_nogh_mode" == "NO_GITHUB" ]]; then
+      _hint="You have no forge access on this hive: do not run gh, hive-gh, hive-clone or hive-push-branch; work from the bead store and this kick's prompt"
+    fi
+    _deny no_github_repo "this hive has no GitHub repository (forge: ${_forge}), so gh cannot reach its repos and no GitHub token exists to repair; do not report a token fault. ${_hint}."
   else
     _deny token_cache_unavailable "per-agent scoped GitHub token not available, unreadable, or empty (${HIVE_AGENT_TOKEN_CACHE:-HIVE_AGENT_TOKEN_CACHE unset}); not falling back to the shared App token (audit H3) — report to the operator: on per-UID deployments repair token delivery, on native/shared-UID GitHub Enterprise set GH_HOST (e.g. github.ibm.com) before launch; see src/docs/troubleshooting.md#hive_agent_token_cache-unset-no-read-credential-available."
   fi
@@ -530,7 +613,7 @@ _write_surface_refuse_direct() {
 }
 
 # The relays, for a refusal that is not tied to one operation.
-WRITE_SURFACE_RELAYS="hive-open-pr (open a PR), hive-open-issue (issue, comment, claim, label, close, request-review), hive-review, hive-merge, hive-push-branch (push a branch)"
+WRITE_SURFACE_RELAYS="hive-open-pr (open a PR), hive-open-issue (issue, comment, claim, label, close, request-review, edit-pr), hive-review, hive-merge, hive-push-branch (push a branch)"
 
 # ── Helpers: author validation for the list gate ──
 
@@ -602,7 +685,7 @@ _pr_list_merged_only() {
 # forgotten flag cannot widen: the sole flags accepted are --repo/-R, --state/-s
 # (must resolve to open), --limit/-L (at most 100, what the helper sends) and
 # --json whose every field is one of number, headRefOid, isCrossRepository,
-# statusCheckRollup. Any other flag or positional (--label, --search, --author,
+# baseRefName, statusCheckRollup. Any other flag or positional (--label, --search, --author,
 # --base, -q, ...) refuses, since each would turn it into a general work queue.
 _pr_list_baseline_check() {
   [[ "${HIVE_BASELINE_CHECK:-}" = "1" ]] || return 1
@@ -640,7 +723,7 @@ _pr_list_baseline_check() {
   IFS=',' read -ra _fields <<<"$json"
   for f in "${_fields[@]}"; do
     case "$f" in
-      number|headRefOid|isCrossRepository|statusCheckRollup) ;;
+      number|headRefOid|isCrossRepository|baseRefName|statusCheckRollup) ;;
       *) return 1 ;;
     esac
   done
@@ -892,12 +975,19 @@ if closing.search(body):
 # (projectbluefin/testsuite#1057: "Refs #1023 — partial … remain open", then
 # the appended "Closes #1023"). A bare "Refs #N" still gets one (#10826).
 num = re.escape(str(issue))
+# Keep these phrases in sync with partialWorkPhrases in pkg/github/pr_issue_link.go.
+# Use horizontal whitespace so a note on the next line cannot qualify the ref.
+partial_work_phrases = (
+    r"still[ \t]+(?:open|to[ \t]+(?:do|come))|first[ \t]+(?:slice|part|step)"
+    r"|to[ \t]+do[ \t]+next|the[ \t]+rest[ \t]+of"
+)
 stays_open = re.compile(
     r"(?im)(?:#" + num + r"\b[^\n]*\b(?:remains?|stays?)\s+open"
     + r"|\b(?:leaves?|leaving|leave)\s+#" + num + r"\s+open"
     + r"|\b(?:does\s*n[o']t|do\s+not|not)\s+close\s+#" + num + r"\b"
     + r"|^[^\n]*\b(?:refs?|references?|part\s+of)\b[^\n]*#" + num
-    + r"\b[^\n]*\b(?:partial(?:ly)?|remains?|remaining|left\s+open|deferred|follow-?up|not\s+(?:yet\s+)?addressed))"
+    + r"\b[^\n]*\b(?:partial(?:ly)?|remains?|remaining|left\s+open|deferred|follow-?up|not\s+(?:yet\s+)?addressed|"
+    + r"(?:" + partial_work_phrases + r")\b))"
 )
 if stays_open.search(body):
     print(body, end="")
@@ -1237,6 +1327,26 @@ if [ "$subcmd" = "api" ]; then
     api_method="POST"
   fi
 
+  # `-f body=@file` / `--raw-field body=@file` posts the filename, not the
+  # file (hivecommons/hive#20789); `-F` is the flag that reads it.
+  _next_is_raw_field=false
+  for arg in "${args[@]}"; do
+    _raw_field=""
+    _have_raw_field=false
+    if $_next_is_raw_field; then
+      _raw_field="$arg"; _have_raw_field=true; _next_is_raw_field=false
+    else
+      case "$arg" in
+        -f|--raw-field)  _next_is_raw_field=true ;;
+        --raw-field=*)   _raw_field="${arg#--raw-field=}"; _have_raw_field=true ;;
+        -f?*)            _raw_field="${arg#-f}"; _have_raw_field=true ;;
+      esac
+    fi
+    if $_have_raw_field && [[ "$_raw_field" == body=* ]] && _body_is_file_reference "${_raw_field#body=}"; then
+      _deny body_file_reference "$BODY_FILE_REFERENCE_MSG"
+    fi
+  done
+
   # Any mutating gh api (POST/PATCH/PUT/DELETE) stays blocked for contributor
   # agents — the read/write split opens READS only, never writes. Non-contributor
   # hive agents keep their existing write paths (governed by mode/ACMM gates above).
@@ -1270,6 +1380,18 @@ AGENT_NAME="${HIVE_AGENT:-$AGENT_ID}"
 AGENT_DISPLAY_NAME="${HIVE_AGENT_DISPLAY_NAME:-$AGENT_NAME}"
 HIVE_INSTANCE_ID="${HIVE_ID:-}"
 HIVE_SHA="${HIVE_SHA:-$(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')}"
+# Interactive contributor CLIs survive task changes. Read the current
+# session's setting at invocation time, rather than inheriting a stale value.
+# Parallel/headless children carry their own immutable assignment setting.
+PLAIN_TEXT_AGENT_FOOTER="${HIVE_PLAIN_TEXT_AGENT_FOOTER:-false}"
+if [[ "${HIVE_CONTRIBUTOR_FOOTER_MODE:-}" != "environment" && "${HIVE_CONTRIBUTOR_MODE:-}" == "true" && -n "${HIVE_AGENT_SESSION:-}" ]]; then
+  _footer_file="${HIVE_CONTRIBUTOR_FOOTER_FILE:-/tmp/hive-contributor-footer-$(id -u)-$(printf %s "$HIVE_AGENT_SESSION" | sha256sum | cut -d ' ' -f1)}"
+  PLAIN_TEXT_AGENT_FOOTER=false
+  if [[ -r "$_footer_file" ]]; then
+    IFS= read -r PLAIN_TEXT_AGENT_FOOTER < "$_footer_file" || PLAIN_TEXT_AGENT_FOOTER=false
+  fi
+fi
+
 
 # Build identity footer for injection into issue/comment bodies.
 #
@@ -1279,7 +1401,9 @@ HIVE_SHA="${HIVE_SHA:-$(git rev-parse --short HEAD 2>/dev/null || echo 'unknown'
 # It stays last so pkg/github's attributionIdentityFooter regex keeps
 # matching the whole block.
 _identity_footer() {
-  local parts="---\n🐝 **Hive Agent**:"
+  local parts="---\n"
+  [[ "$PLAIN_TEXT_AGENT_FOOTER" != "true" ]] && parts="${parts}🐝 "
+  parts="${parts}**Hive Agent**:"
   [[ -n "$AGENT_DISPLAY_NAME" ]] && parts="${parts} \`${AGENT_DISPLAY_NAME}\`"
   [[ -n "$HIVE_INSTANCE_ID" ]] && parts="${parts} | **Instance:** \`${HIVE_INSTANCE_ID}\`"
   parts="${parts} | **SHA:** \`${HIVE_SHA}\`"
@@ -1409,8 +1533,10 @@ _guard_markdown_rules() {
 # _guard_agent_body refuses a body that would post nothing a reader can use:
 # empty once trimmed (the footer alone would land), or only an `@path` (gh does
 # not expand `@file` for --body, so the literal path is posted —
-# projectbluefin/testsuite#908 got "@/tmp/issue_comment_908.txt"). It runs on
-# the agent's own text, before the footer, so the footer cannot hide it.
+# projectbluefin/testsuite#908 got "@/tmp/issue_comment_908.txt"). A lone
+# `@login` mention is not a path and stays allowed (_body_is_file_reference,
+# #20789). It runs on the agent's own text, before the footer, so the footer
+# cannot hide it.
 # require_body=false (reviews) lets an empty body through: `gh pr review
 # --approve` needs none.
 _guard_agent_body() {
@@ -1421,7 +1547,7 @@ _guard_agent_body() {
     $require_body || return 0
     _deny empty_body "gh ${verb}: the body is empty, so only the hive footer would be posted. Write the text, or pass it with --body-file <path>."
   fi
-  if [[ "$trimmed" =~ ^@[^[:space:]]+$ ]]; then
+  if _body_is_file_reference "$trimmed"; then
     _deny body_file_reference "gh ${verb}: the body is only '${trimmed}'. gh posts that text literally; pass the file with --body-file ${trimmed#@} instead."
   fi
 }
@@ -1484,6 +1610,8 @@ _inject_identity() {
       fi
     fi
 
+    # Refuses an empty body and a body that is only `@reply.md`, which would
+    # post the filename (#20789).
     _guard_agent_body "$body_val" "$require_body" "$verb"
 
     # Normalized to the separated `--body` form. gh, hive-open-issue and
@@ -1501,6 +1629,11 @@ _inject_identity() {
     if blocker_kind="$(_blocker_kind "$body_val")"; then
       body_val="${body_val}
 <!-- hive:blocker kind=${blocker_kind} -->"
+    fi
+    if [[ "$blocker_kind" == "capability:workflows-permission" || "$body_val" == *"hive:blocker kind=capability:workflows-permission"* ]]; then
+      body_val="${body_val}
+
+The rejection alone does not establish whether the App lacks \`workflows: write\`. Check the App installation's permissions in App settings. If the reporting agent's token tier does not carry \`workflows\`, a trusted-tier agent can do this work when the App grants it."
     fi
     new_args+=("--body" "${body_val}
 
@@ -1738,7 +1871,8 @@ if [[ -n "$AGENT_NAME" ]]; then
     fi
   }
 
-  # _keep_pr_attribution keeps the `— hive: agent=… backend=… model=…` line on
+  # _keep_pr_attribution keeps the `-- hive: agent=… backend=… model=…` line (or
+  # its legacy em-dash spelling) on
   # a body edit of the hive's OWN PR. The PR-request watcher appends that line
   # when it opens the PR, and `gh pr edit --body` replaces the whole body, so
   # an agent that rewrote its description a few seconds later deleted it
@@ -1767,16 +1901,17 @@ if [[ -n "$AGENT_NAME" ]]; then
       esac
     done
     ((n == 1)) || return 0
-    # Only a line that starts with `— hive:` is a signature, as the repos'
-    # agent audit reads it; a new body that merely mentions the prefix in its
-    # text (a PR about that audit) still gets the PR's line back.
-    [[ $'\n'"$val" == *$'\n— hive:'* ]] && return 0
+    # Only a line that starts with `-- hive:` (or the legacy em-dash `hive:`
+    # prefix) is a signature, as the repos' agent audit reads it; a new body
+    # that merely mentions the prefix in its text (a PR about that audit)
+    # still gets the PR's line back.
+    [[ $'\n'"$val" == *$'\n-- hive:'* || $'\n'"$val" == *$'\n— hive:'* ]] && return 0
     _extract_item
     local view_args=(pr view)
     [[ -n "$item_num" ]] && view_args+=("$item_num")
     [[ -n "$item_repo" ]] && view_args+=(--repo "$item_repo")
     old="$("$REAL_GH" "${view_args[@]}" --json body --jq '.body' 2>/dev/null)" || return 0
-    trailer="$(printf '%s\n' "$old" | tr -d '\r' | sed -n 's/^[[:space:]]*\(— hive: [^[:space:]].*\)$/\1/p' | tail -n 1)"
+    trailer="$(printf '%s\n' "$old" | tr -d '\r' | sed -n -e 's/^[[:space:]]*\(-- hive: [^[:space:]].*\)$/\1/p' -e 's/^[[:space:]]*\(— hive: [^[:space:]].*\)$/\1/p' | tail -n 1)"
     trailer="${trailer%"${trailer##*[![:space:]]}"}"
     [[ -n "$trailer" ]] || return 0
     val="${val%"${val##*[![:space:]]}"}"
@@ -1860,8 +1995,9 @@ if [[ -n "$AGENT_NAME" ]]; then
       # refusal and redacted audit entry as every other relay write
       # (hivecommons/hive#9773). The relay shim prints the request path and
       # where the .result.json will appear, so the caller sees the outcome.
-      # An edit that mixes in anything the relays cannot express (--title,
-      # --body, --milestone, --remove-reviewer, assignees, projects, …) falls
+      # An edit that mixes in anything the relays cannot express (--title or
+      # --body outside an enforced lane's `pr edit`, --milestone,
+      # --remove-reviewer, assignees, projects, …) falls
       # through to the direct path UNCHANGED, as does an edit with no explicit
       # number/URL or no resolvable repo — routing must not reduce what an
       # ACMM L6 hive can do by default (same contract as hive-open-pr: this
@@ -1872,6 +2008,13 @@ if [[ -n "$AGENT_NAME" ]]; then
         _re_add=""; _re_remove=""; _re_reviewers=""
         _re_num=""; _re_repo=""; _re_other=false
         _re_expect=""; _re_pos=0
+        # Title/body edits (hivecommons/hive#19399) go to the `edit_pr` relay,
+        # which edits only PRs one of this hive's accounts opened. An
+        # unenforced lane keeps its direct path for them (a description
+        # touch-up on a contributor's PR, #12545, is a direct write the relay
+        # would refuse), so they are relayed only for a lane under
+        # write_surface.enforce, whose direct write is refused anyway.
+        _re_text=false; _re_title=""; _re_body=""; _re_body_file=""
         for a in "${args[@]}"; do
           if [ -n "$_re_expect" ]; then
             case "$_re_expect" in
@@ -1879,12 +2022,21 @@ if [[ -n "$AGENT_NAME" ]]; then
               remove)   _re_remove="${_re_remove:+${_re_remove},}$a" ;;
               reviewer) _re_reviewers="${_re_reviewers:+${_re_reviewers},}$a" ;;
               repo)     _re_repo="$a" ;;
+              title)    _re_title="$a" ;;
+              body)     _re_body="$a"; _re_body_file="" ;;
+              bodyfile) _re_body_file="$a"; _re_body="" ;;
               other)    : ;;
             esac
             _re_expect=""
             continue
           fi
           case "$a" in
+            --title|-t)        _re_text=true; _re_expect=title ;;
+            --title=*)         _re_text=true; _re_title="${a#*=}" ;;
+            --body|-b)         _re_text=true; _re_expect=body ;;
+            --body=*)          _re_text=true; _re_body="${a#*=}"; _re_body_file="" ;;
+            --body-file|-F)    _re_text=true; _re_expect=bodyfile ;;
+            --body-file=*)     _re_text=true; _re_body_file="${a#*=}"; _re_body="" ;;
             --add-label)       _re_expect=add ;;
             --add-label=*)     _re_add="${_re_add:+${_re_add},}${a#*=}" ;;
             --remove-label)    _re_expect=remove ;;
@@ -1916,8 +2068,17 @@ if [[ -n "$AGENT_NAME" ]]; then
         if [ "$subcmd" = "issue" ] && [ -n "$_re_reviewers" ]; then
           _re_other=true
         fi
+        # A title/body edit is relayed only on `pr edit`, only for an enforced
+        # lane, and only when it writes something (the relay cannot set an
+        # empty body); otherwise the whole edit takes the direct path.
+        if $_re_text; then
+          if [ "$subcmd" != "pr" ] || ! _write_surface_enforced || \
+             { [ -z "${_re_title//[[:space:]]/}" ] && [ -z "${_re_body//[[:space:]]/}" ] && [ -z "$_re_body_file" ]; }; then
+            _re_other=true
+          fi
+        fi
         if ! $_re_other && [ -n "$_re_num" ] && \
-           { [ -n "$_re_add" ] || [ -n "$_re_remove" ] || [ -n "$_re_reviewers" ]; }; then
+           { [ -n "$_re_add" ] || [ -n "$_re_remove" ] || [ -n "$_re_reviewers" ] || $_re_text; }; then
           if [ -z "$_re_repo" ]; then
             # gh infers the repo from the checkout; the relay request needs it
             # spelled out. Same inference, from the origin remote.
@@ -1946,6 +2107,16 @@ if [[ -n "$AGENT_NAME" ]]; then
             if [ -n "$_re_reviewers" ]; then
               hive-open-issue request-review --repo "$_re_repo" "$_re_num" --reviewer "$_re_reviewers" || _re_rc=$?
             fi
+            if $_re_text; then
+              _re_text_args=()
+              [ -n "${_re_title//[[:space:]]/}" ] && _re_text_args+=(--title "$_re_title")
+              if [ -n "$_re_body_file" ]; then
+                _re_text_args+=(--body-file "$_re_body_file")
+              elif [ -n "${_re_body//[[:space:]]/}" ]; then
+                _re_text_args+=(--body "$_re_body")
+              fi
+              hive-open-issue edit-pr --repo "$_re_repo" "$_re_num" "${_re_text_args[@]}" || _re_rc=$?
+            fi
             exit $_re_rc
           fi
         fi
@@ -1953,7 +2124,7 @@ if [[ -n "$AGENT_NAME" ]]; then
       # An edit the relays cannot express still reaches GitHub directly, which
       # is exactly what an enforced lane may not do (#9587). Express it as a
       # label / reviewer request the relays can perform, or leave it to a human.
-      _write_surface_refuse_direct "gh ${subcmd} edit" "hive-open-issue label (labels), hive-open-issue request-review (reviewers)"
+      _write_surface_refuse_direct "gh ${subcmd} edit" "hive-open-issue label (labels), hive-open-issue request-review (reviewers), hive-open-issue edit-pr (title/body of a hive-authored PR)"
       # Issues: every hive-touched issue carries the lane's routing label.
       # PRs: only the hive's OWN PRs do (#12545) — editing a contributor's PR
       # (review-fix on fix_human_prs, a description touch-up) must not re-route

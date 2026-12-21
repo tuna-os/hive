@@ -26,16 +26,12 @@ var (
 	holdGuardStore     *holdguard.Store
 )
 
-// holdGuardLedgerPath sits beside the fix-loop ledger on the PVC: same
-// lifetime, same operator expectations, same backup story.
-const holdGuardLedgerPath = "/data/metrics/hold-guard.json"
-
 // getHoldGuardStore lazily loads the hold-gate snapshot ledger (#5589) — a
 // sidecar to (never a tenant of) the escalation store, so the formally
 // verified escalation Entry lifecycle is untouched by this concern.
 func getHoldGuardStore() *holdguard.Store {
 	holdGuardStoreOnce.Do(func() {
-		holdGuardStore = holdguard.Load(holdGuardLedgerPath)
+		holdGuardStore = holdguard.DefaultStore()
 	})
 	return holdGuardStore
 }
@@ -128,11 +124,19 @@ func enforceHoldGuard(
 		selfAuthHoldEnabledForRepo = selfAuthHoldEnabledOverride[0]
 	}
 
+	// GitHub reads for one PR. On a mixed hive a PR on another forge gets
+	// none: a same-named GitHub repo's commits or timeline must never pin
+	// or accept its head (hivecommons/hive#19709). Without them the guard
+	// fails closed into the drift path, and its comment and label still go
+	// through the forge-aware writer.
+	ghReads := func(repo string) *github.Client { return githubClientForRepo(cfg, ghClient, repo) }
+
 	fetchCommits := func(repo string, number int) []holdguard.Commit {
-		if ghClient == nil {
+		client := ghReads(repo)
+		if client == nil {
 			return nil
 		}
-		got, err := ghClient.ListPRCommits(ctx, repo, number)
+		got, err := client.ListPRCommits(ctx, repo, number)
 		if err != nil {
 			// The head SHA alone still pins the tree; a missing commit list
 			// only degrades the drift comment's evidence, never the gate.
@@ -171,11 +175,77 @@ func enforceHoldGuard(
 		}
 	}
 
+	// A standing GitHub approval can resolve only the guard's own re-hold.
+	// Keep the ledger at the approved head so a later push still detects drift.
+	if ghClient != nil && writer != nil {
+		if remover, ok := writer.(interface {
+			RemoveLabel(context.Context, string, int, string) error
+		}); ok {
+			for _, pr := range actionable.PRs.Held {
+				if pr.HeadSHA == "" {
+					continue
+				}
+				hasLabel := false
+				for _, label := range pr.Labels {
+					if strings.EqualFold(label, github.DecisionNeededLabelName()) {
+						hasLabel = true
+						break
+					}
+				}
+				if !hasLabel {
+					continue
+				}
+				repo := fullRepoName(pr.Repo, org)
+				rec, ok := store.Recorded(repo, pr.Number)
+				if !ok || !rec.ApprovalReleasable() {
+					continue
+				}
+				if d := ghClient.WritebackAllowed(repo, ghClient.WritebackItemForPR(pr), writeback.KindHoldGateNotice, ""); !d.Allowed {
+					continue
+				}
+				approved, err := ghClient.HoldGuardApproved(ctx, pr.Repo, pr.Number, pr.HeadSHA, rec.ReHoldEventID, trustedMergerFunc(cfg))
+				if err != nil {
+					logger.Warn("hold guard: approval provenance unavailable", "repo", repo, "pr", pr.Number, "error", err)
+					continue
+				}
+				if !approved {
+					continue
+				}
+				current, err := ghClient.HoldGuardHeadStillHeld(ctx, pr.Repo, pr.Number, pr.HeadSHA)
+				if err != nil || !current {
+					if err != nil {
+						logger.Warn("hold guard: could not verify current head", "repo", repo, "pr", pr.Number, "error", err)
+					}
+					continue
+				}
+				if rec.ReHoldEventID > 0 {
+					eventID, labeled, own, err := ghClient.HoldGuardLabelEvent(ctx, pr.Repo, pr.Number)
+					if err != nil || !labeled || !own || eventID != rec.ReHoldEventID {
+						continue
+					}
+				}
+				if err := remover.RemoveLabel(ctx, pr.Repo, pr.Number, github.DecisionNeededLabelName()); err != nil { // writeback:gated
+					logger.Warn("hold guard: approved re-hold release failed", "repo", repo, "pr", pr.Number, "error", err)
+					continue
+				}
+				store.ReArm(repo, pr.Number, pr.HeadSHA, fetchCommits(pr.Repo, pr.Number))
+				logger.Info("hold guard: trusted approval released re-hold", "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA)
+			}
+		}
+	}
+
 	// (1.5) Keep already-tracked held PRs mergeable (#10437): "held" must gate
 	// the MERGE, not the branch. Runs after the snapshot step above so a PR
 	// held for the first time this tick is pinned before this ever touches
 	// its branch.
-	maintainHeldPRMergeability(ctx, ghClient, writer, store, org, actionable.PRs.Held, fetchCommits, heldPRConflictReturnsToAuthor(cfg), logger)
+	// A promotion branch is never updated (promotionBranchPR). Its branch
+	// updates are GitHub writes: only the GitHub share of the held list
+	// reaches it.
+	// CI pressure (#22650): enforce parks the refresh for the cycle on each
+	// repo whose queue is busy or worse: every update-branch is a new head
+	// and a full CI run. The snapshots and lift checks around it are
+	// unaffected; a parked repo's refresh resumes when its level drops.
+	maintainHeldPRMergeability(ctx, ghClient, writer, store, org, heldOutsideCIPressure(cfg, withoutPromotionBranches(cfg, githubPRView(cfg, actionable).PRs.Held), logger), fetchCommits, heldPRConflictReturnsToAuthor(cfg), logger)
 
 	// (2) Check every open PR that WAS hold-gated (has a snapshot) and no
 	// longer is (it enumerated as actionable): the hold lifted this window.
@@ -193,8 +263,9 @@ func enforceHoldGuard(
 				"repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA)
 			continue
 		}
-		if !selfAuthHoldEnabledForRepo(pr.Repo) && ghClient != nil {
-			selfAuthHold, err := ghClient.LiftedHoldWasSelfAuthorization(ctx, pr.Repo, pr.Number)
+		prReads := ghReads(pr.Repo)
+		if !selfAuthHoldEnabledForRepo(pr.Repo) && prReads != nil {
+			selfAuthHold, err := prReads.LiftedHoldWasSelfAuthorization(ctx, pr.Repo, pr.Number)
 			if err != nil {
 				logger.Warn("hold guard: could not check #5117 self-authorization hold provenance before config-disabled skip",
 					"repo", repo, "pr", pr.Number, "error", err)
@@ -205,19 +276,28 @@ func enforceHoldGuard(
 				continue
 			}
 		}
+		// A dashboard release is not a general approval: it only resolves
+		// this hold episode, and only for the head the operator selected.
+		if cfg != nil && pr.HeadSHA != "" && strings.EqualFold(rec.ReleasedHead, pr.HeadSHA) &&
+			trustedMergerFunc(cfg)(rec.ReleasedBy) {
+			store.Clear(repo, pr.Number)
+			logger.Info("hold guard: current head released by a trusted merger",
+				"repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "actor", rec.ReleasedBy)
+			continue
+		}
 		// A dashboard Approve (or `/hive decision approve`) is recorded
 		// against the exact head the person saw; the hive then removes the
 		// gate label on their behalf, so the timeline below shows a hive
 		// lift that can never cover the head. The head-keyed approval by a
 		// trusted merger is the review the guard asks for: accept it.
-		if login, ok := holdGuardOperatorApproval(ctx, cfg, ghClient, repo, pr.Number, pr.HeadSHA); ok {
+		if login, ok := holdGuardOperatorApproval(ctx, cfg, prReads, repo, pr.Number, pr.HeadSHA); ok {
 			store.Clear(repo, pr.Number)
 			logger.Info("hold guard: current head approved by a trusted merger through the hive's decision record; head accepted",
 				"repo", repo, "pr", pr.Number,
 				"recorded_head", rec.HeadSHA, "current_head", pr.HeadSHA, "approver", login)
 			continue
 		}
-		if ghClient != nil {
+		if prReads != nil {
 			// A trusted human who removed the gate label AFTER the current
 			// head arrived reviewed the head that is on the branch now; an
 			// earlier rebase during the hold is not drift to them (#13603).
@@ -227,7 +307,13 @@ func enforceHoldGuard(
 			// never commit dates or SHA-keyed check suites / statuses.
 			// Lookup failures and missing evidence fail closed into the
 			// drift path below.
-			lift, found, err := ghClient.LatestHoldGateLift(ctx, pr.Repo, pr.Number, pr.HeadSHA)
+			lift, found, err := prReads.LatestHoldGateLift(ctx, pr.Repo, pr.Number, pr.HeadSHA)
+			if err == nil && found {
+				// A dashboard release is written by the App; the note it
+				// leaves names the person, who counts only while a trusted
+				// merger (#20450).
+				lift = lift.WithTrustedDashboardActor(trustedMergerFunc(cfg))
+			}
 			if err != nil {
 				logger.Warn("hold guard: could not read gate-lift provenance; treating moved head as drift",
 					"repo", repo, "pr", pr.Number, "error", err)
@@ -285,6 +371,10 @@ func enforceHoldGuard(
 			}
 			store.MarkCommented(repo, pr.Number)
 		}
+		// Capture the transition surrounding our write. If the label was
+		// already present, or either history read fails, its ownership is
+		// ambiguous and no release provenance is recorded.
+		beforeEvent, alreadyLabeled, _, beforeErr := ghClient.HoldGuardLabelEvent(ctx, pr.Repo, pr.Number)
 		if err := writer.AddLabels(ctx, pr.Repo, pr.Number, []string{github.DecisionNeededLabelName()}); err != nil { // writeback:gated
 			// Commented but not re-held: the snapshot stays on the OLD head,
 			// so next tick re-detects the drift (comment deduped) and retries
@@ -298,13 +388,38 @@ func enforceHoldGuard(
 		if err := github.RecordHoldSource(github.HoldKindPR, repo, pr.Number, github.HoldSourceHoldguard); err != nil {
 			logger.Debug("hold guard: hold source not recorded", "repo", repo, "pr", pr.Number, "error", err)
 		}
+		var eventID int64
+		if beforeErr == nil && !alreadyLabeled {
+			afterEvent, labeled, own, err := ghClient.HoldGuardLabelEvent(ctx, pr.Repo, pr.Number)
+			if err == nil && labeled && own && afterEvent > beforeEvent {
+				eventID = afterEvent
+			}
+		}
 		store.ReArm(repo, pr.Number, pr.HeadSHA, current)
+		store.RecordReHoldEvent(repo, pr.Number, pr.HeadSHA, eventID)
 	}
 
 	// (3) Age out entries with no clearing event (PR merged or closed while
 	// held). See holdguard.Retention for why absence-pruning would be unsafe.
 	store.Prune(holdguard.Retention)
 	return reReview
+}
+
+// heldOutsideCIPressure is held without the PRs on repos where CI pressure
+// (#22650) parks the held-PR mergeability refresh this cycle.
+func heldOutsideCIPressure(cfg *config.Config, held []github.PullRequest, logger *slog.Logger) []github.PullRequest {
+	gate := newCIPressureGate(cfg, "held_pr_mergeability_refresh", logger)
+	org := ""
+	if cfg != nil {
+		org = cfg.Project.Org
+	}
+	var out []github.PullRequest
+	for _, pr := range held {
+		if !gate.parked(fullRepoName(pr.Repo, org)) {
+			out = append(out, pr)
+		}
+	}
+	return out
 }
 
 // maintainHeldPRMergeability closes the second half of #10437: a hold-gated
@@ -402,6 +517,22 @@ func maintainHeldPRMergeability(
 			logger.Debug("hold guard: held PR branch belongs to a dependency bot; leaving the base sync to the bot",
 				"repo", repo, "pr", pr.Number, "head_ref", pr.HeadRef, "author", pr.Author, "mergeable_state", state)
 			continue
+		}
+		// Queue-aware base sync (hivecommons/hive#22646): on a queue-gated
+		// base the merge queue re-tests on the current base, so the
+		// merge-from-base would only restart the PR's CI; enforce leaves the
+		// branch behind. Like the push relay's guard (#22648) the writer
+		// consults the verdict only in enforce, the only mode that refuses a
+		// base sync. A dirty PR is never skipped (its conflict still needs
+		// the notice paths below).
+		if ghClient.QueueAwareBaseSyncEnforced() {
+			if d := ghClient.ShouldSkipBaseSync(ctx, github.BaseSyncCandidate{
+				Repo: repo, Base: pr.BaseRef, Number: pr.Number, MergeState: state,
+			}); d.Skip {
+				logger.Debug("hold guard: held PR base refresh skipped; "+d.Reason,
+					"repo", repo, "pr", pr.Number, "mergeable_state", state)
+				continue
+			}
 		}
 		if state == "dirty" && conflictToAuthor != nil && conflictToAuthor(pr) {
 			logger.Debug("hold guard: held contributor PR conflicts with its base; the stage route returns it to its author",
@@ -668,6 +799,23 @@ func humanMergePinOnlyFor(cfg *config.Config, repo string) (config.PinOnlyExcept
 		return config.PinOnlyException{}, false
 	}
 	return cfg.AutoMerge.HumanMergePinOnlyFor(repo)
+}
+
+// decisionGateFor returns auto_merge.decision_gate as the automerge engine's
+// policy, read through cfg on every evaluation so a reload applies without a
+// restart. A nil cfg gets the safe default (on, the default paths, sentinel
+// on), never an open gate. repo is the owner/repo being evaluated; the policy
+// is hive-wide today.
+func decisionGateFor(cfg *config.Config, _ string) automerge.DecisionGatePolicy {
+	var gate config.DecisionGateConfig
+	if cfg != nil {
+		gate = cfg.AutoMerge.DecisionGate
+	}
+	return automerge.DecisionGatePolicy{
+		Enabled:  gate.IsEnabled(),
+		Paths:    gate.EffectivePaths(),
+		Sentinel: gate.SentinelNeedsDecision(),
+	}
 }
 
 // humanMergeRuleFor reads auto_merge.human_merge_title_prefixes /

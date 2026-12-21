@@ -33,6 +33,9 @@ func TestAppearanceThemeUITabWired(t *testing.T) {
 		"theme-bg-scope",
 		"Watermark on",
 		"theme-custom-css",
+		"theme-light-token-overrides",
+		"overrides.light_tokens = lightTokens",
+		"dashboard.theme_overrides.light_tokens.<key>",
 		"HONEYCOMB_WATERMARK",
 		"/api/themes?scope=dashboard",
 		"Contributor profile styles",
@@ -161,7 +164,7 @@ func TestAppearanceThemeHoverCannotResizeSettingsModal(t *testing.T) {
 	if start < 0 {
 		t.Fatal("missing .config-modal CSS block")
 	}
-	end := strings.Index(html[start:], "\n    } /* modal panel recipe */")
+	end := strings.Index(html[start:], "\n    }\n")
 	if end < 0 {
 		t.Fatal(".config-modal CSS block terminator changed")
 	}

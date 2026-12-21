@@ -128,10 +128,13 @@ The preview returns a `WritePreview` containing the operator-facing summary, wid
 Phase 6 adds `tools_repo_ops.go`, registering repository, spend, contributor and operations writes:
 
 - `repository.pause`, `repository.resume`, and `repository.item_hold` use the existing repository pause and hold endpoints and disclose that the target is exactly one repository or repository item.
+- `repository.auto_merge` (added later, in `tools_repo_auto_merge_ops.go`) sets one repository's `project.repo_policies[].auto_merge` through the repository card's endpoint, `POST /api/repos/auto-merge`. Its preview reads the switch from the `repo_auto_merge` block of the merge settings section and shows it before and after; switching on is disclosed as widening, and `write_confirm` refuses a preview the switch has moved since.
 - `budget.update`, `budget.reset`, and `budget.ignore` use the existing budget settings, reset, and budget-bypass endpoints. Budget reset and budget bypass previews explicitly disclose that they can widen agent activity by reopening or bypassing the budget gate.
 - `contributor.trust`, `contributor.agent_role`, `contributor.agent_role_grants`, `contributor.revoke`, `contributor.requeue`, and `contributor.delete` use the existing contributor administration endpoints and disclose whether they widen, narrow, or move contributor authority/work.
 - `backup.create` uses `POST /api/backup`, but the admin MCP result reports only metadata (content type, byte count and backup summary headers where available) and never exposes the encrypted archive bytes to the model.
 - `circuit_breaker.engage` and `circuit_breaker.release` use the existing fleet breaker endpoints; release discloses that it can resume multiple agents.
+- `repository.clanker_requested` (added later, in `tools_clanker_repo_ops.go`) sets or clears one repository's clanker-requested overrides through `PUT /api/config/governor/repos` (`repoClankerRequested`, the whole entry per repository, `null` clears). It merges the named field changes onto the values read at preview, resolves added logins through `POST /api/clanker-requested/accounts/resolve` (a lookup that writes nothing), fingerprints the repository's overrides with the hive-wide values for `ConfirmGuard`, and discloses widening when the effective action moves down `close`, `park`, `report`/`off`, a tier or account is added, or a removed override lets a looser hive-wide value apply.
+- `repository.clanker_requested_backlog` (added later, in `tools_clanker_backlog_ops.go`) wraps the backlog close. The preview lists the backlog through `POST /api/clanker-requested/backlog/preview`, which changes nothing; `ConfirmGuard` lists it again and refuses a changed list; the confirm posts the list's fingerprint to `POST /api/clanker-requested/backlog/confirm`, which refuses a changed list as well. Both POST lookups go through the caller's write transport, the only one that can POST.
 
 ## What it inherits for free, and what it does not
 
@@ -249,7 +252,7 @@ one, which is why the advisor is in scope.
 Redaction on the dashboard is **per-handler**, not response middleware:
 `redactTokensInLine`, `redactTokens` (applied to run titles), `redactPromptSecrets`,
 `redactLiteLLMKeyMaterial`, `redactSecret`. `pkg/logscrub` holds the canonical closed
-category set — `hive-canary`, `github-token`, `jwt`, `api-key`, `slack-webhook-url`,
+category set — `hive-canary`, `github-token`, `hive-mcp-lease` (a task MCP launch token), `jwt`, `api-key`, `slack-webhook-url`,
 `discord-webhook-url`, `slack-token`, `slack-app-token`, `aws-access-key`, `bearer-token`,
 `private-key`, `encrypted-private-key`, `pgp-private-key` — with `TokenPattern` exported as
 the single source of truth and reused by `pkg/ioscan`. The canonical list is defined in
@@ -402,8 +405,9 @@ whole board: `repo`, `kind`, `number` (the item itself), `q` (the monitor's sear
 number matches the item or a linked pull request or issue by number, other text matches
 titles, as `tracker-filter.js` does), `stage`, `needs_human`, `on_hold` and `waiting_on_you`.
 `view=summary` (the default) keeps the fields a row shows — stage, reason and caption, wait
-kind, decision question and options, linked items, blocker, hold, Sentinel state, merge gate,
-last operator action; `view=full` keeps every field, history and activity strips included.
+kind, decision question and options, linked items, blocker, hold, Sentinel state
+(`sentinel_alert`, `sentinel_notice`, `sentinel_reason`), merge gate, last operator action;
+`view=full` keeps every field, history and activity strips included.
 `recent=true` adds `recently_merged` and `recently_closed`, capped by `limit`. Pages are
 `limit` items from `offset`, with `next_offset` and `_admin_mcp.total` on a capped page. Before
 the board's first snapshot the endpoint answers `{"status":"initializing"}`, and the tool
@@ -544,8 +548,9 @@ start-up script, its process launch, PIDs, signal handling and exit codes are un
 | Let hive decide settings | `PUT /api/config/decisions/delegate` | `requireOwnerRole` on the read and the write; `repos` is a full replace, the op sends the merged map |
 | code scanning sweep settings | `PUT /api/config/code-scanning` | `requireOwnerRole` on the read and the write; `repos` is a full replace, the op sends the merged map; the candidate is checked with the `hive.yaml` load checks before anything changes |
 | repository pause / resume | `POST /api/repos/pause`, `/api/repos/resume` | `requireRepoPausePermission` → `canToggleRepoHold` |
+| repository auto-merge switch | `POST /api/repos/auto-merge` | on: `requireOwnerRole`; off: `requireRepoPausePermission`; the preview's read of `GET /api/config/auto-merge` (`repo_auto_merge`) is `requireOwnerRole`, so the op is owner only; refused for a repository not in `project.repos`, and switching on refused below L6 |
 | item hold | `POST /api/repos/{owner}/{repo}/items/{number}/hold` | `canToggleRepoHold` |
-| re-evaluate now | `POST /api/repos/rescan` | none beyond write access |
+| refresh from GitHub | `POST /api/repos/rescan` | none beyond write access |
 | accept triage | `POST /api/repos/{owner}/{repo}/items/{number}/accept-triage` | `canToggleRepoHold` |
 | mark needs-human | `POST /api/review/pipeline/{owner}/{repo}/{number}/send-to-human` | `requireMergerOrOwnerRole`; needs a user |
 | blocker re-check / hand-off / partial close | `POST /api/repos/{owner}/{repo}/items/{number}/blocker/{recheck,handoff,close-partial}` | `canToggleRepoHold`; needs a user |
@@ -629,7 +634,7 @@ Phase 5 registers the fleet-level write operations under that contract:
   raises per-kind floors, never lowers them; 0 restores the default).
 - `governor.general_settings` wraps `PUT /api/config/governor/general-advanced` (Settings →
   General: the eval interval, the loop pacing knobs, `governor.api_budget_pacing`, the default
-  explain mode and the attribution trailer). It sends only the fields that differ from the
+  explain mode, the attribution trailer and `issues.write_for_floor_tier`). It sends only the fields that differ from the
   settings it read, refuses a field the endpoint's body does not have (a test compares the two),
   and its confirm guard refuses when a setting the change names moved after the preview.
 - `governor.thresholds` and `governor.threshold_scaling` wrap
@@ -660,6 +665,17 @@ Phase 5 registers the fleet-level write operations under that contract:
   `ConfirmGuard` fingerprint, and a disclosure that names every bot, label, org-member trust or
   repository opt-in that lets more people release parked work. The endpoint leaves fields it
   is not sent alone, so the op sends only what changes.
+- `governor.stage_labels` wraps `PUT /api/config/governor/labels` for the stale contributor PR
+  settings (`governor.labels.stage.abandon_after`, `abandon_after_trusted`, `abandon_close_repos`), the first operation
+  for any `governor.labels.stage.*` key. Same pattern: `abandon_close_repos` is an
+  `{add, remove, clear}` list merged onto the value read at preview, a `ConfirmGuard`
+  fingerprint, and a disclosure that names every repository where the hive may now close
+  abandoned PRs. It also writes the person-PR takeover timer under
+  `governor.labels.stage.adoption` (`person_after`, `person_grace`, and the `person_repos` /
+  `person_human_repos` lists, merged the same way), disclosing every repository where the hive
+  may now take over a person's PR. The `debounce` argument sets `governor.labels.stage.debounce`
+  and previews how long a proposed stage must hold before an existing PR stage label moves.
+  It sends only the keys it changes.
 - `agent.cadences` and `writeback.kind_policy` wrap `PUT /api/config/agent/{name}/cadences` and
   `PUT /api/config/governor/features` (its `writebackKinds` field) for two settings that had no
   operation: one agent's per-mode cadences and the write-back gate's per-kind overrides. They use
@@ -685,11 +701,28 @@ Phase 5 registers the fleet-level write operations under that contract:
   op merges nothing itself. `human_merge_pin_only` is set one repository at a time the same way
   (the whole exception for that repository, or `null` to remove it); turning one on or giving
   it more paths, kinds or trusted authors is named as widening.
+- `github.settings` wraps `PUT /api/config/github` for the seven GitHub API budget numbers on
+  Settings → Forge App (`api_reserve`, `api_critical`, `agent_reserve_floor`, `pr_detail_ttl_s`,
+  `graphql_pr_batch_page_size`, `etag_cache_max_mb`, `etag_cache_max_entries`). Each of these
+  seven is a pointer in the endpoint's body and an absent one is left alone, so the op sends
+  only the named fields.
+  The preview reads `settings_read` section `github_apps` for the before/after, its
+  `ConfirmGuard` fingerprints the named fields so a stale preview is refused, and
+  `ConfirmResult` reads them back. Lowering `api_reserve`, `api_critical` or
+  `agent_reserve_floor` is disclosed as widening; raising an ETag cache bound states the extra
+  memory. `agent_reserve_floor`, `pr_detail_ttl_s`, `graphql_pr_batch_page_size` and the ETag
+  bounds apply live; `api_reserve` and `api_critical` are copied into the GitHub client when it
+  is built, so they apply when the save rebuilds the client (a GitHub App hive, `reinit: ok` in
+  the endpoint's answer) and otherwise at the next restart, and the preview says so. The
+  endpoint's own validation is not repeated. A test in `pkg/dashboard` compares the op's field
+  list with the handler's `githubAPISettings` by reflection and lists the fields the op leaves
+  out: `agent_github_api_hourly_cap` has its own op, while `graphql_pr_batch`,
+  `app_authored_prs` and `app_signed_commits` are not yet reachable from the admin MCP.
 - `review.settings` wraps `PUT /api/config/review`, the endpoint behind Settings → Review Gate.
   Unlike the endpoints above, every field of its body is a pointer, so a partial update is
   native: the op sends only the fields the caller names and never reads the section to send it
   back whole, which would overwrite a concurrent dashboard edit. Sub-objects (`severity`,
-  `backlog`, `reviewer_autoscale`, `contributor_prs`, `review_bots`) are changed field by field;
+  `backlog`, `reviewer_autoscale`, `contributor_prs`, `own_threads`, `review_bots`) are changed field by field;
   for `verdict_labels` and `recommendations`, which the endpoint replaces whole, the preview
   shows every key the change clears. The preview reads `settings_read` section `review` for the
   before/after, and its `ConfirmGuard` fingerprints the named fields, so a stale preview is
@@ -734,7 +767,7 @@ The Activity monitor's row actions are registered as the `repository.rescan` and
 `repository.item_*` operations, each sending the request the dashboard's button sends
 (`stageTrackerActionRequest` in `tracker-actions.js`):
 
-- `repository.rescan` ("Re-evaluate now"), `repository.item_accept_triage`,
+- `repository.rescan` ("Refresh from GitHub"), `repository.item_accept_triage`,
   `repository.item_needs_human` (a reason is required),
   `repository.item_blocker_recheck`, `repository.item_blocker_handoff` and
   `repository.item_blocker_close_partial`. Item hold is the existing
@@ -775,11 +808,14 @@ and nothing else. Neither applies `CapResult`. A refusal becomes the typed `ErrF
 | `agent_log_read` | `/api/diag/agents/{name}/log` | `/api/agents/{name}/log` | any authenticated role |
 | `agent_kicks_list` | `/api/diag/agents/{name}/kicks` | `/api/agents/{name}/kicks` | any authenticated role |
 | `agent_kick_read` | `/api/diag/agents/{name}/kicks/{id}` | `/api/agents/{name}/kicks/{id}` | any authenticated role |
+| `kick_outcomes_read` | `/api/diag/kick-outcomes` | `/api/kick-outcomes` | any authenticated role; detail for owner/read-write |
 | `run_log_read` | `/api/diag/runs/{key}/log` | `/api/runs/{key}/log` | `RoleRead`, in `handleRunLog` |
 | `run_detail_read` | `/api/diag/runs/{key}/detail` | `/api/runs/{key}/detail` | any authenticated role; pane tails only for `paneTailViewer` |
 | `health_deep_read` | `/api/diag/health` | `/api/health/deep` | public |
 | `prompt_history_read` | `/api/diag/prompt-history` | `/api/prompt-history` | `RoleReadWrite`, in `handlePromptHistory` |
 | `config_effective_read` | `/api/diag/config` | the merge `/api/config/provenance` computes | `requireOwnerRole` (owner plus the hive-set verified marker) |
+| `sessions_list` | `/api/diag/sessions` | `/api/sessions` | any authenticated role; a private session only for its creator and owners (`canViewSession`) |
+| `session_log_read` | `/api/diag/sessions/{id}/log` | `/api/sessions/{id}/log` | any authenticated role; `canViewSession`, so a hidden id is not found |
 
 - **Text shape.** Plain-text sources come back as `diag_text`: `text`, `content_type`,
   `truncated`, `bytes_total` (the full size), `bytes_returned`, `max_bytes` (default 64 KiB,
@@ -794,6 +830,20 @@ and nothing else. Neither applies `CapResult`. A refusal becomes the typed `ErrF
 - **Prompt history.** Each entry's agent, trigger and prompt are scrubbed. A prompt over 8 KiB
   keeps its first 8 KiB and is flagged `cut` with `full_bytes`. Entries are kept newest first
   while the result fits, with `entries_total` and `cut_entries` reported.
+- **Kick outcomes.** `kick_outcomes_read` (`api_diag_kick_outcomes.go`) adds the selections the
+  endpoint has no parameter for: `role` reads the same per-agent list for every configured agent
+  whose effective agent role matches (the configured role, or the agent name when unset), and
+  `outcome` / `since` filter the selection by derived kind and outcome time. `counts` is a count
+  per outcome kind for the selection, zero included, so an unproductive share is read without
+  paging. Each agent in a role read is fetched through the same wrapped endpoint as the caller,
+  so a read-only caller still gets only each agent's latest one-line summary; the role read does
+  not invent a wider role rule. The quoted text stays redacted and capped and the result carries
+  `untrusted_content`; no terminal log is read.
+- **Inception sessions.** `sessions_list` returns the wrapped list under `response`, with the
+  oldest sessions dropped first. `session_log_read` (`api_diag_sessions.go`) joins the
+  endpoint's lines into one text, so it takes the plain-text shape and bounds, and adds
+  `session` and `session_status`. Those two fields are set before the result is fitted, so
+  they count against the cap. Neither tool widens the endpoint's visibility rule.
 - **Configuration.** The effective configuration is the seed merged with the dashboard overlay
   by `config.MergeLayersYAML`, as provenance computes it. Every key of the effective
   configuration and of each raw layer is listed with `layer`: the tracked provenance layer,
@@ -827,10 +877,22 @@ change. The start-up script's process launch, PIDs, signals and exit codes are u
 
 - **Start records (`pkg/startrec`).** `cmd/hive` calls `startrec.Begin` right after it takes
   the singleton lock (`boot.beginStartRecord`). A duplicate process refused by the lock has
-  therefore written nothing. `Begin` reads the previous run's `start-current.json`. That run
-  is `clean` or `self-upgrade-failed` if it closed its record, `not-closed` if it did not, and
-  `unknown` if there is no record. `Begin` then appends one slog-shaped line to `starts.log`
-  (kept to the newest 200) and writes the new run's `start-current.json`. A heartbeat refreshes
+  therefore written nothing. Each start keeps its own record, `start-<id>.json`, so two
+  processes that share the directory during a rolling upgrade never overwrite each other's
+  record (#24215). `Begin` judges the newest other start whose run is still alive, or, with
+  none alive, the newest other start's record, so a short-lived start that died cannot hide the
+  run still serving (#24355). That run is `clean` or
+  `self-upgrade-failed` if it closed its record. It is `overlapping` if it did not close and its
+  `last_seen_alive` is within `StaleAfter` (two heartbeats plus 10 seconds) and it left no crash
+  trace. Otherwise it is `not-closed`, and `unknown` if there is no record. An `overlapping` run
+  is settled by the new start's heartbeat or close, which appends a second line once that run
+  closes or goes stale. Any other record that closed or went stale without a verdict (the start
+  that would have judged it died first) gets a line of its own after the new start's line.
+  `Begin` removes records of other runs that have closed or gone stale,
+  and the pre-#24215 shared `start-current.json` after reading it. `Begin` then appends one
+  slog-shaped line for itself, plus one per unjudged earlier run, to `starts.log` (kept to the
+  newest 200 lines) and writes the new run's
+  record. A heartbeat refreshes
   `last_seen_alive` and the memory reading every 30 seconds. The record is closed `clean` from
   the cleanup stack, pushed just after the lock. Because the stack runs last in, first out, the
   close runs after `runLoop` has persisted state and the later cleanups have run. The
@@ -901,6 +963,20 @@ explicitly not to.
   from who the caller is, not from the owner role, and there is no owner override. A
   credential carrying no personal identity gets 401. Every other contributor operation is an
   ordinary `requireOwnerRole` write and is in scope.
+- **`access.update`** (granting, changing or revoking a hive user's role). The admin MCP has
+  no operation that changes who may sign in to a hive, or with what role. On a hub-linked
+  hive that list is stored on the hub, whose Manage Access endpoints accept only a signed-in
+  hub user who owns the hive, not the hive itself; the hive holds a copy that the hub sends
+  by heartbeat, so change access on the hub's Manage Access screen (the settings_read
+  section authorized_users returns the link in manage_access_url). On a standalone hive the
+  list is the hive's own dashboard.authorized_users, which an owner changes under Access
+  allowlist in the dashboard settings. What would have to change: for a
+  hub-linked hive, a hub route that accepts an access change from the hive on behalf of an owner
+  the hive verified, or a hub-issued credential scoped to access changes on one hive; for a
+  standalone hive, a registered write operation for `dashboard.authorized_users`. Any of these
+  would cap grants at `merger` and leave owner grants, changes to the caller's own role and
+  removal of the last owner to those screens
+  ([#21660](https://github.com/hivecommons/hive/issues/21660)).
 - **Fan-out across hives.** Exactly one hive is active at a time by design, so an all-hives
   mode would contradict the surface rather than extend it.
 
@@ -912,7 +988,7 @@ explicitly not to.
   request, merged, now". Worth revisiting if a preview can be made to show the diff and the
   checks being merged.
 - **POST /api/repos/{owner}/{repo}/items/{number}/decision with merge-now or queue-merge.**
-  The Activity monitor's "Merge now as maintainer" and "Approve and let hive merge" answers are
+  The Activity monitor's "Merge PR…" and "Approve and let hive merge" answers are
   the queue-automerge exclusion in another form: one merges at once, the other queues the
   merge. repository.item_decision refuses both, and repository.item_delegate sends no_merge so
   a delegated approval never queues one either.

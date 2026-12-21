@@ -144,19 +144,29 @@ func (c *Engine) mergeThroughLane(ctx context.Context, gate hgithub.SerializedLa
 	if merged[passKey] {
 		return AutoMergeSweepEvent{}, "lane-branch-merged-this-pass", nil
 	}
+	if reason := c.knownUnresolvedThreads(fullRepo, event.Number, event.HeadSHA); reason != "" {
+		return AutoMergeSweepEvent{}, reason, nil
+	}
 	res, err := hgithub.RunSerializedLane(ctx, gate, hgithub.LaneMergeRequest{
-		Repo:      fullRepo,
-		Branch:    branch,
-		Number:    event.Number,
-		Path:      path,
-		Method:    method,
-		Authorize: authorize,
+		Repo:   fullRepo,
+		Branch: branch,
+		Number: event.Number,
+		Path:   path,
+		Method: method,
+		// The front may have waited in the lane since its path's gates
+		// ran: the final authorize re-reads the head's workflow runs
+		// (auto_merge.ci_awareness) for the exact head it merges.
+		Authorize: c.ciAwarenessAuthorize(owner, repo, authorize),
 	})
 	if err != nil {
 		return AutoMergeSweepEvent{}, res.Reason, err
 	}
 	switch {
 	case res.Merged():
+	case unresolvedConversationsMergeError(res.MergeError):
+		// GitHub refused the lane's merge because review conversations
+		// are unresolved; the front has already left the lane.
+		return AutoMergeSweepEvent{}, c.unresolvedThreadsRefusal(ctx, fullRepo, event.Number, event.HeadSHA), nil
 	case res.Outcome == hgithub.LaneOutcomeUpdated && path == hgithub.PRAuditPathSweep:
 		return AutoMergeSweepEvent{}, "updated-branch", nil
 	default:

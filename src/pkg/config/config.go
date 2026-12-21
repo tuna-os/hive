@@ -17,7 +17,33 @@ import (
 // staler snapshot (e.g. before a later pause committed to c.Agents), that
 // pause is silently lost. Pausing 7 agents in quick succession reliably left
 // only the last 1-2 on the PVC. Serializing every Save() closes the race.
-var saveMu sync.Mutex
+//
+// Releasing it after a successful write tells the after-save observer (see
+// SetAfterSaveObserver), so every saver that takes it is covered without
+// each one having to remember to.
+var saveMu saveLock
+
+// saveLock is saveMu's type: a mutex whose Unlock reports a config write
+// that succeeded while it was held.
+type saveLock struct {
+	mu sync.Mutex
+	// saved records a successful write since Lock; guarded by mu.
+	saved bool
+}
+
+func (l *saveLock) Lock() { l.mu.Lock() }
+
+// Unlock releases the lock, then runs the after-save observer if a write
+// succeeded while it was held. The observer runs with the lock free, so it
+// may read the config or save again.
+func (l *saveLock) Unlock() {
+	saved := l.saved
+	l.saved = false
+	l.mu.Unlock()
+	if saved {
+		notifyAfterSaveObserver()
+	}
+}
 
 // saveSeq counts the config file writes this process has started. A reload
 // that cannot be applied yet records it when it is parked; a different value
@@ -55,6 +81,30 @@ func notifySaveObserver() {
 	}
 }
 
+var afterSaveObserver func() // guarded by saveObserverMu
+
+// SetAfterSaveObserver registers a callback invoked after a config save has
+// written the config and released the save lock, on the saving goroutine.
+// Every saver serialized by the save lock reports here (Save and the
+// SetXAndSave helpers), so an in-process change that was persisted reaches
+// it whoever made it. A refused or failed save does not. The main process
+// uses this to republish the copy of the config its background sweeps run
+// on. Passing nil clears the observer.
+func SetAfterSaveObserver(fn func()) {
+	saveObserverMu.Lock()
+	defer saveObserverMu.Unlock()
+	afterSaveObserver = fn
+}
+
+func notifyAfterSaveObserver() {
+	saveObserverMu.Lock()
+	fn := afterSaveObserver
+	saveObserverMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 // dashboardAuthTokenFile is the mounted Secret key used by hosted spokes when
 // the token is not injected as an env var. Tests redirect it to a hermetic path.
 var dashboardAuthTokenFile = "/secrets/dashboard-token"
@@ -70,11 +120,15 @@ type Config struct {
 	GitHub             GitHubConfig        `yaml:"github"`
 	GitLab             GitLabConfig        `yaml:"gitlab,omitempty"`
 	Gitea              GiteaConfig         `yaml:"gitea,omitempty"`
+	Forgejo            ForgejoConfig       `yaml:"forgejo,omitempty"`
 	Notifications      NotificationsConfig `yaml:"notifications"`
 	Dashboard          DashboardConfig     `yaml:"dashboard"`
 	Data               DataConfig          `yaml:"data"`
-	Deployment         DeploymentConfig    `yaml:"deployment,omitempty" json:"deployment,omitempty"`
-	Knowledge          KnowledgeConfig     `yaml:"knowledge"`
+	// Tokens groups token-accounting knobs (ADR-0027). Every block is off by
+	// default; see TokensConfig.
+	Tokens     TokensConfig     `yaml:"tokens,omitempty" json:"tokens,omitempty"`
+	Deployment DeploymentConfig `yaml:"deployment,omitempty" json:"deployment,omitempty"`
+	Knowledge  KnowledgeConfig  `yaml:"knowledge"`
 	// Inbox routes voice-recorder items (Plaud, Wispr Flow) to spek RFCs or
 	// dibs from the dashboard Inbox.
 	Inbox InboxConfig `yaml:"inbox,omitempty" json:"inbox,omitempty"`
@@ -120,6 +174,9 @@ type Config struct {
 	// only via a corporate proxy) are chained through. Env overrides and
 	// HTTPS_PROXY fallback: see crux/upstreamproxy.Resolve.
 	Network NetworkConfig `yaml:"network,omitempty" json:"network,omitempty"`
+	// Rossoctl is the per-hive, default-off switch for the opt-in Rossoctl
+	// (moca) runtime backend. Read at boot; see rossoctl_config.go.
+	Rossoctl RossoctlConfig `yaml:"rossoctl,omitempty" json:"rossoctl,omitempty"`
 	// Triggers is an additive list of CEL-based declarative agent triggers.
 	// Default empty → existing label/governor triggering is unchanged.
 	Triggers []TriggerRule `yaml:"triggers,omitempty" json:"triggers,omitempty"`
@@ -144,6 +201,10 @@ type Config struct {
 	// escalation or codebase damage, from any author. Default on; see
 	// SentinelConfig.
 	Sentinel SentinelConfig `yaml:"sentinel,omitempty" json:"sentinel,omitempty"`
+
+	// SessionTaint is the observe-only session taint recorder (#18987). Off by
+	// default; see SessionTaintConfig.
+	SessionTaint SessionTaintConfig `yaml:"session_taint,omitempty" json:"session_taint,omitempty"`
 	// Security holds the hive-wide security knobs that are not one agent's
 	// or one sweep's; see SecurityConfig.
 	Security SecurityConfig `yaml:"security,omitempty" json:"security,omitempty"`
@@ -168,11 +229,16 @@ type Config struct {
 	Retro RetroConfig `yaml:"retro,omitempty" json:"retro,omitempty"`
 	// Meetings turns on hive as a live meeting participant through Quorum
 	// (hivecommons/hive#18284). Zero value: off, no Quorum process.
-	Meetings  MeetingsConfig  `yaml:"meetings,omitempty" json:"meetings,omitempty"`
-	Swarm     SwarmConfig     `yaml:"swarm,omitempty" json:"swarm,omitempty"`
-	Autonomy  AutonomyConfig  `yaml:"autonomy,omitempty" json:"autonomy,omitempty"`
-	Review    ReviewConfig    `yaml:"review,omitempty" json:"review,omitempty"`
-	AutoMerge AutoMergeConfig `yaml:"auto_merge,omitempty" json:"auto_merge,omitempty"`
+	Meetings MeetingsConfig `yaml:"meetings,omitempty" json:"meetings,omitempty"`
+	Swarm    SwarmConfig    `yaml:"swarm,omitempty" json:"swarm,omitempty"`
+	Autonomy AutonomyConfig `yaml:"autonomy,omitempty" json:"autonomy,omitempty"`
+	Review   ReviewConfig   `yaml:"review,omitempty" json:"review,omitempty"`
+	// ReviewFeedback holds the owner's preferences for capturing rules that
+	// reviewers state on the hive's own PRs (hivecommons/hive#19135). Nil:
+	// every preference falls back to its env var, then its default. Read and
+	// written through ReviewRulesSettingsSnapshot / SetReviewRulesSettings.
+	ReviewFeedback *ReviewFeedbackConfig `yaml:"review_feedback,omitempty" json:"review_feedback,omitempty"`
+	AutoMerge      AutoMergeConfig       `yaml:"auto_merge,omitempty" json:"auto_merge,omitempty"`
 	// Decisions tunes how decisions on needs-human items are recorded; its
 	// `delegate` block gates the activity monitor's "Let hive decide"
 	// action (default on).
@@ -187,6 +253,16 @@ type Config struct {
 	// Customers gates the Customers section and its people store (default
 	// on). Nothing it stores leaves the hive.
 	Customers CustomersConfig `yaml:"customers,omitempty" json:"customers,omitempty"`
+	// Ask is the optional Ask AI help panel (#19177): docs questions answered
+	// server side by Kapa.ai, directly or through the hub relay. Default on in
+	// hub mode for a hosted hive with a hub link and a hive id; default off and
+	// inert everywhere else. See src/docs/design/dashboard-ask-ai-help.md.
+	Ask AskConfig `yaml:"ask,omitempty" json:"ask,omitempty"`
+	// Intake is the inbound issue intake (#25186): an operator files a
+	// GitHub issue by typing an idea into a chat channel. Off by default;
+	// its Discord transport opens no connection unless enabled and fully
+	// configured. See src/docs/issue-intake.md.
+	Intake IntakeConfig `yaml:"intake,omitempty" json:"intake,omitempty"`
 	// DuplicateSweep gates the cross-PR duplicate suggestion pass
 	// (hivecommons/hive#7469 capability B). Default off → zero behaviour
 	// change and no GitHub traffic.
@@ -205,6 +281,12 @@ type Config struct {
 	// broke a required check on the default branch (tuna-os pilot,
 	// tuna-os/tunaOS#4072). Nil means off.
 	RevertSheriff *RevertSheriffConfig `yaml:"revert_sheriff,omitempty" json:"revert_sheriff,omitempty"`
+	// Consolidator configures the consolidator's inbound half: recognizing
+	// stack PRs a repository maintainer assembled to carry several open
+	// constituent PRs through the merge queue together
+	// (hivecommons/hive#22620). The outbound half (dispatch-time work
+	// bundling, scheduler/workbundle.go) needs no settings. Default on.
+	Consolidator ConsolidatorConfig `yaml:"consolidator,omitempty" json:"consolidator,omitempty"`
 	// SharedCIIssues files one `[shared-ci]` tracking issue when a check
 	// fails on several open PRs in a repository (or trips the red-main
 	// breaker) and no incident is open for it yet. Default on.
@@ -291,11 +373,34 @@ type Config struct {
 	RemovedAgents []string `yaml:"removed_agents,omitempty" json:"removed_agents,omitempty"`
 
 	SourcePath string `yaml:"-" json:"-"`
+	// disk is the content hash of each layer file this config was loaded
+	// from or last saved to; Save refuses to overwrite a file whose content
+	// changed since (hivecommons/hive#19561). See disk_state.go.
+	disk *diskLayers
+	// overlayCarry holds the dashboard overlay content this config could
+	// not load (unknown or unparseable blocks, or an unparseable file) so
+	// saving the overlay keeps it instead of erasing it
+	// (hivecommons/hive#19740). See overlay_carry.go.
+	overlayCarry *overlayCarryState
 	// LaunchCmdDegradations lists the base-config agents whose launch_cmd the
 	// loader dropped because it contradicted the agent's backend, so the
 	// dashboard can raise a banner for each. Runtime-only; see
 	// DegradeContradictingLaunchCmds.
 	LaunchCmdDegradations []LaunchCmdDegradation `yaml:"-" json:"-"`
+	// droppedReservedAgents records that dropReservedAgents removed an agent.
+	droppedReservedAgents bool
+	// AgentFilePauses maps each agent held paused by `paused: true` in its
+	// per-agent file (/data/agent-configs/<name>.yaml) to that file's path,
+	// so boot can tell the owner WHICH layer paused it instead of an opaque
+	// "persisted pause state" (hivecommons/hive#20628). Runtime-only; set by
+	// the per-agent file carry in LoadWithDashboardOverlay and cleared when a
+	// resume clears the file.
+	AgentFilePauses map[string]string `yaml:"-" json:"-"`
+	// ModelIDNormalizations lists the claude/copilot agents whose Claude
+	// model id the loader rewrote to their backend's naming convention, so
+	// the dashboard can warn for each. Runtime-only; see
+	// NormalizeModelIDConventions.
+	ModelIDNormalizations []ModelIDNormalization `yaml:"-" json:"-"`
 	// GateRegressions lists the safety gates a previous runtime overlay
 	// carried that this config lacks or weakens, as detected at boot
 	// (hivecommons/hive#16438). Runtime-only; served in /api/status as
@@ -312,6 +417,11 @@ type Config struct {
 	// honours the count only for this agent, so a lane that has just become
 	// the autoscaled one never inherits another lane's size.
 	ReviewerAutoscaleActiveAgent string `yaml:"-" json:"-"`
+	// ScannerAutoscaleActive is the scanner autoscaler's current target
+	// replica count for the scanner lane (hivecommons/hive#21236).
+	// Runtime-only, like ReviewerAutoscaleActive. Written via
+	// SetScannerAutoscaleActive.
+	ScannerAutoscaleActive int `yaml:"-" json:"-"`
 }
 
 // WorkflowConfig is the `workflow:` block (hivecommons/hive#17620).
@@ -325,12 +435,22 @@ type WorkflowConfig struct {
 	// workflow_label_removed. nil means true; false leaves every label in
 	// place and logs what would have gone.
 	LabelGC *bool `yaml:"label_gc,omitempty" json:"label_gc,omitempty"`
+	// StickyLabelRemoval keeps a bound model's whose-turn label off an item
+	// once a person removes it, until the item's workflow state changes or a
+	// new commit lands (hivecommons/hive#20979). The setting is a boolean
+	// with no mode: the override clears on whichever of those two happens
+	// first. nil means true; false makes the stage engine re-add a removed
+	// label on its next pass. Applied live.
+	StickyLabelRemoval *bool `yaml:"sticky_label_removal,omitempty" json:"sticky_label_removal,omitempty"`
 	// Marketplace configures the spoke's view of the hub workflow catalogue
 	// (hivecommons/hive#17620 phase 7).
 	Marketplace MarketplaceConfig `yaml:"marketplace,omitempty" json:"marketplace,omitempty"`
 	// Dispatch maps a bound model's agent profiles to hive agents
 	// (workflow_dispatch.go).
 	Dispatch WorkflowDispatchConfig `yaml:"dispatch,omitempty" json:"dispatch,omitzero"`
+	// Tasks configures executable task workflows (workflow_tasks.go,
+	// hivecommons/hive#20642). Off by default.
+	Tasks WorkflowTasksConfig `yaml:"tasks,omitempty" json:"tasks,omitzero"`
 }
 
 // LabelGCEnabled is the effective workflow.label_gc (default true).
@@ -338,30 +458,10 @@ func (c WorkflowConfig) LabelGCEnabled() bool {
 	return c.LabelGC == nil || *c.LabelGC
 }
 
-type DataConfig struct {
-	MetricsDir         string `yaml:"metrics_dir"`
-	LogsDir            string `yaml:"logs_dir"`
-	ClaudeSessionsDir  string `yaml:"claude_sessions_dir"`
-	CopilotSessionsDir string `yaml:"copilot_sessions_dir"`
-	BobSessionsDir     string `yaml:"bob_sessions_dir"`
-	AgentsDir          string `yaml:"agents_dir"`
-	// NousDir is the durable root for Nous (Experiment Lab) state:
-	// governor ledger and principles, baseline snapshots and the dashboard
-	// panel configuration (#11694). Default /data/nous; HIVE_NOUS_DATA_DIR
-	// overrides it at runtime.
-	NousDir string `yaml:"nous_dir,omitempty"`
-	// WorkflowsDir is the durable root for stored workflow models
-	// (hivecommons/hive#17620); models live under <dir>/workflows. Empty
-	// means the hive data dir (/data); HIVE_WORKFLOWS_DATA_DIR overrides.
-	WorkflowsDir string `yaml:"workflows_dir,omitempty"`
-
-	// SessionRetentionDays is how many days of CLI session-state directories to
-	// keep. Session directories are created per CLI invocation and were never
-	// deleted, so they grow without bound on the shared /data PVC.
-	//
-	// Pointer so an explicit 0 (disable pruning) is distinguishable from the
-	// key being absent (apply the default).
-	SessionRetentionDays *int `yaml:"session_retention_days,omitempty"`
+// StickyLabelRemovalEnabled is the effective workflow.sticky_label_removal
+// (default true).
+func (c WorkflowConfig) StickyLabelRemovalEnabled() bool {
+	return c.StickyLabelRemoval == nil || *c.StickyLabelRemoval
 }
 
 // BaseAgentName returns the declared/base agent name for name. For ordinary
@@ -410,13 +510,20 @@ func (c *Config) ExpandAgentReplicas() error {
 			delete(c.Agents, name)
 		}
 	}
-	autoscaled := ""
+	reviewerLane := ""
 	if c.Review.Reviewers.Autoscale.Enabled {
-		autoscaled = c.ReviewerAutoscaleAgent()
+		reviewerLane = c.ReviewerAutoscaleAgent()
+	}
+	scannerLane := ""
+	if c.Scanner.Autoscale.Enabled {
+		scannerLane = c.ScannerAutoscaleAgent()
 	}
 	effectiveReplicas := func(name string, agent AgentConfig) int {
-		if autoscaled != "" && name == autoscaled {
+		if reviewerLane != "" && name == reviewerLane {
 			return c.reviewerAutoscaleReplicaCount(name, agent.Replicas)
+		}
+		if scannerLane != "" && name == scannerLane {
+			return c.scannerAutoscaleReplicaCount(agent.Replicas)
 		}
 		return normalizeReplicaCount(agent.Replicas)
 	}

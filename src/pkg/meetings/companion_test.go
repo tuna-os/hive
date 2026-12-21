@@ -2,10 +2,12 @@ package meetings
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,10 +16,13 @@ import (
 // fakeCompanionQuorum adds the companion routes to fakeQuorum.
 type fakeCompanionQuorum struct {
 	*fakeQuorum
-	cmu      sync.Mutex
-	chunks   []string
-	audioErr error
-	lines    []CompanionLine
+	cmu          sync.Mutex
+	chunks       []string
+	audioErr     error
+	lines        []CompanionLine
+	tone         bool
+	speech       *CompanionSpeech
+	cancelSpeech *int64
 }
 
 func (f *fakeCompanionQuorum) CompanionAudio(_ context.Context, nativeID, channel string, seq int, pcm []byte) (CompanionChunk, error) {
@@ -30,18 +35,18 @@ func (f *fakeCompanionQuorum) CompanionAudio(_ context.Context, nativeID, channe
 	return CompanionChunk{Seq: seq}, nil
 }
 
-func (f *fakeCompanionQuorum) CompanionOutbox(_ context.Context, _ string, after int64) ([]CompanionLine, int64, error) {
+func (f *fakeCompanionQuorum) CompanionOutbox(_ context.Context, _ string, after int64) (CompanionPage, error) {
 	f.cmu.Lock()
 	defer f.cmu.Unlock()
-	var out []CompanionLine
-	next := after
+	out := CompanionPage{NextSeq: after, Tone: f.tone, Speech: f.speech, CancelSpeech: f.cancelSpeech}
+	f.tone, f.speech, f.cancelSpeech = false, nil, nil
 	for _, l := range f.lines {
 		if l.Seq > after {
-			out = append(out, l)
-			next = l.Seq
+			out.Lines = append(out.Lines, l)
+			out.NextSeq = l.Seq
 		}
 	}
-	return out, next, nil
+	return out, nil
 }
 
 func newCompanionFake() *fakeCompanionQuorum {
@@ -171,8 +176,18 @@ func TestCompanionAudioRepliesAndEnd(t *testing.T) {
 	if err != nil || len(r.Lines) != 1 || r.Lines[0].Text != "an answer" || r.NextSeq != 2 || r.State != StateLive {
 		t.Fatalf("replies = %+v, %v", r, err)
 	}
-	if r, err := m.CompanionReplies(ctx, mt.ID, "ana", false, 9); err != nil || r.Lines == nil || len(r.Lines) != 0 {
+	if r, err := m.CompanionReplies(ctx, mt.ID, "ana", false, 9); err != nil || r.Lines == nil || len(r.Lines) != 0 || r.Tone {
 		t.Fatalf("empty replies = %+v, %v", r, err)
+	}
+	// A listening tone Quorum holds for the window is passed through once.
+	q.cmu.Lock()
+	q.tone = true
+	q.cmu.Unlock()
+	if r, err := m.CompanionReplies(ctx, mt.ID, "ana", false, 2); err != nil || !r.Tone || len(r.Lines) != 0 {
+		t.Fatalf("replies with a tone = %+v, %v", r, err)
+	}
+	if r, err := m.CompanionReplies(ctx, mt.ID, "ana", false, 2); err != nil || r.Tone {
+		t.Fatalf("the tone is delivered once = %+v, %v", r, err)
 	}
 
 	ended, err := m.EndCompanion(ctx, mt.ID, "ana", false)
@@ -191,6 +206,89 @@ func TestCompanionAudioRepliesAndEnd(t *testing.T) {
 	}
 	if _, err := m.EndCompanion(ctx, "mtg-missing", "ana", false); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing = %v", err)
+	}
+}
+
+// TestCompanionRepliesRelaySpeechAndCancelSpeech checks that speech and
+// cancel_speech reach the companion window unchanged when Quorum sends them
+// and are absent when it does not, while lines, next_seq, tone and state are
+// untouched.
+func TestCompanionRepliesRelaySpeechAndCancelSpeech(t *testing.T) {
+	q := newCompanionFake()
+	m := newTestManager(t, q, time.Minute)
+	ctx := context.Background()
+	mt, err := m.StartCompanion(ctx, validStart())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.lines = []CompanionLine{{Seq: 1, Text: "an answer", At: "2026-12-06T12:00:00Z"}}
+	q.tone = true
+	want := CompanionSpeech{ID: 7, Text: "Hello there.", Audio: "UklGRiQAAABXQVZF", DurationMS: 1850}
+	wantCancel := int64(6)
+	q.speech, q.cancelSpeech = &want, &wantCancel
+
+	r, err := m.CompanionReplies(ctx, mt.ID, "ana", false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Speech == nil || *r.Speech != want {
+		t.Fatalf("speech = %+v, want %+v", r.Speech, want)
+	}
+	if r.CancelSpeech == nil || *r.CancelSpeech != wantCancel {
+		t.Fatalf("cancel_speech = %v, want %d", r.CancelSpeech, wantCancel)
+	}
+	if len(r.Lines) != 1 || r.Lines[0].Seq != 1 || r.Lines[0].Text != "an answer" || r.NextSeq != 1 || !r.Tone || r.State != StateLive {
+		t.Fatalf("existing fields changed: %+v", r)
+	}
+
+	// The window sees the same values, unchanged, in the JSON.
+	body, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"lines", "next_seq", "tone", "state", "speech", "cancel_speech"} {
+		if _, ok := raw[key]; !ok {
+			t.Fatalf("%s missing from %s", key, body)
+		}
+	}
+	var gotSpeech CompanionSpeech
+	if err := json.Unmarshal(raw["speech"], &gotSpeech); err != nil || gotSpeech != want {
+		t.Fatalf("speech JSON = %+v, %v; want %+v", gotSpeech, err, want)
+	}
+	var gotCancel int64
+	if err := json.Unmarshal(raw["cancel_speech"], &gotCancel); err != nil || gotCancel != wantCancel {
+		t.Fatalf("cancel_speech JSON = %d, %v; want %d", gotCancel, err, wantCancel)
+	}
+
+	// When Quorum sends neither, both are absent rather than null or zero.
+	r, err = m.CompanionReplies(ctx, mt.ID, "ana", false, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Speech != nil || r.CancelSpeech != nil {
+		t.Fatalf("fields invented: %+v", r)
+	}
+	body, err = json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = nil
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"speech", "cancel_speech"} {
+		if _, ok := raw[key]; ok {
+			t.Fatalf("%s should be absent from %s", key, body)
+		}
+	}
+	for _, key := range []string{"lines", "next_seq", "tone", "state"} {
+		if _, ok := raw[key]; !ok {
+			t.Fatalf("%s missing from %s", key, body)
+		}
 	}
 }
 
@@ -234,9 +332,11 @@ func TestClientCompanionRoutes(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 		case "garbled":
 			_, _ = io.WriteString(w, `not json`)
+		case "plain":
+			_, _ = io.WriteString(w, `{"lines":[],"next_seq":0,"tone":false}`)
 		default:
 			if r.URL.Path == "/companion/outbox" {
-				_, _ = io.WriteString(w, `{"lines":[{"seq":3,"text":"hi","at":"2026-11-16T12:00:00Z"}],"next_seq":3}`)
+				_, _ = io.WriteString(w, `{"lines":[{"seq":3,"text":"hi","at":"2026-11-16T12:00:00Z"}],"next_seq":3,"tone":true,"speech":{"id":4,"text":"Hi.","audio":"UklGRg==","duration_ms":900},"cancel_speech":3}`)
 				return
 			}
 			_, _ = io.WriteString(w, `{"seq":2,"duplicate":true}`)
@@ -253,9 +353,18 @@ func TestClientCompanionRoutes(t *testing.T) {
 	if gotAuth != "Bearer tok" || gotQuery != "channel=mic&meeting_id=m1&seq=2" || string(gotBody) != "\x01\x02" {
 		t.Fatalf("request: auth=%q query=%q body=%v", gotAuth, gotQuery, gotBody)
 	}
-	lines, next, err := c.CompanionOutbox(ctx, "m1", -5)
-	if err != nil || next != 3 || len(lines) != 1 || lines[0].Text != "hi" || gotQuery != "after=0&meeting_id=m1" {
-		t.Fatalf("outbox = %+v, %d, %v (query %q)", lines, next, err, gotQuery)
+	page, err := c.CompanionOutbox(ctx, "m1", -5)
+	if err != nil || page.NextSeq != 3 || len(page.Lines) != 1 || page.Lines[0].Text != "hi" || !page.Tone || gotQuery != "after=0&meeting_id=m1" {
+		t.Fatalf("outbox = %+v, %v (query %q)", page, err, gotQuery)
+	}
+	if page.Speech == nil || *page.Speech != (CompanionSpeech{ID: 4, Text: "Hi.", Audio: "UklGRg==", DurationMS: 900}) {
+		t.Fatalf("outbox speech = %+v", page.Speech)
+	}
+	if page.CancelSpeech == nil || *page.CancelSpeech != 3 {
+		t.Fatalf("outbox cancel_speech = %v", page.CancelSpeech)
+	}
+	if plain, err := c.CompanionOutbox(ctx, "plain", 0); err != nil || plain.Speech != nil || plain.CancelSpeech != nil {
+		t.Fatalf("outbox without speech = %+v, %v", plain, err)
 	}
 
 	var gap *ChunkGapError
@@ -265,7 +374,7 @@ func TestClientCompanionRoutes(t *testing.T) {
 	if _, err := c.CompanionAudio(ctx, "ended", CompanionChannelCall, 0, nil); !errors.Is(err, ErrNotLive) {
 		t.Fatalf("ended = %v", err)
 	}
-	if _, _, err := c.CompanionOutbox(ctx, "missing", 0); !errors.Is(err, ErrNotFound) {
+	if _, err := c.CompanionOutbox(ctx, "missing", 0); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing = %v", err)
 	}
 	if _, err := c.CompanionAudio(ctx, "bad", CompanionChannelCall, 0, nil); !IsCode(err, CodeInvalidArgument) {
@@ -277,7 +386,7 @@ func TestClientCompanionRoutes(t *testing.T) {
 	if _, err := c.CompanionAudio(ctx, "garbled", CompanionChannelCall, 0, nil); err == nil {
 		t.Fatal("garbled audio reply should fail")
 	}
-	if _, _, err := c.CompanionOutbox(ctx, "garbled", 0); err == nil {
+	if _, err := c.CompanionOutbox(ctx, "garbled", 0); err == nil {
 		t.Fatal("garbled outbox reply should fail")
 	}
 	srv.Close()
@@ -289,5 +398,118 @@ func TestClientCompanionRoutes(t *testing.T) {
 func TestIsCompanionChannel(t *testing.T) {
 	if !IsCompanionChannel("call") || !IsCompanionChannel("mic") || IsCompanionChannel("") {
 		t.Fatal("channel check")
+	}
+}
+
+func liveCompanion(t *testing.T, q *fakeCompanionQuorum, m *Manager, req CompanionStart) Meeting {
+	t.Helper()
+	mt, err := m.StartCompanion(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.stream("qc1") <- Event{Type: EventState, MeetingID: "qc1", State: StateLive}
+	return waitConsent(t, m, mt.ID)
+}
+
+func TestCompanionWithoutSpeechOptInNeverSpeaks(t *testing.T) {
+	q := newCompanionFake()
+	m := newTestManager(t, q, time.Minute)
+	mt := liveCompanion(t, q, m, validStart())
+	if mt.VoiceEnabled || mt.Companion.SpeechAllowed {
+		t.Fatalf("meeting = %+v, companion = %+v", mt, mt.Companion)
+	}
+	q.mu.Lock()
+	join := q.joins[0]
+	q.mu.Unlock()
+	if join.SpeechAllowed {
+		t.Fatalf("join args = %+v", join)
+	}
+	// Even with voice turned on by hand, say never reaches Quorum and
+	// answers platform_unavailable, which the reply path sends to chat.
+	if _, err := m.SetVoice(mt.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Say(context.Background(), mt.ID, "Hello."); !IsCode(err, CodePlatformUnavailable) {
+		t.Fatalf("say err = %v", err)
+	}
+	q.mu.Lock()
+	says := append([]string(nil), q.says...)
+	q.mu.Unlock()
+	if len(says) != 0 {
+		t.Fatalf("says = %v", says)
+	}
+}
+
+func TestCompanionSpeechOptInSaysTheDisclosureFirst(t *testing.T) {
+	q := newCompanionFake()
+	m := newTestManager(t, q, time.Minute)
+	req := validStart()
+	req.SpeechAllowed = true
+	mt := liveCompanion(t, q, m, req)
+	if !mt.VoiceEnabled || mt.VoiceCapable || !mt.Companion.SpeechAllowed {
+		t.Fatalf("meeting = %+v, companion = %+v", mt, mt.Companion)
+	}
+	q.mu.Lock()
+	join := q.joins[0]
+	q.mu.Unlock()
+	if !join.SpeechAllowed || join.Voice {
+		t.Fatalf("join args = %+v", join)
+	}
+	ctx := context.Background()
+
+	// A failed disclosure keeps the reply from being spoken.
+	q.mu.Lock()
+	q.sayErr = &ToolError{Tool: "say", Code: CodePlatformUnavailable, Message: "companion not connected"}
+	q.mu.Unlock()
+	if _, err := m.Say(ctx, mt.ID, "Hello."); !IsCode(err, CodePlatformUnavailable) {
+		t.Fatalf("say err = %v", err)
+	}
+	if got, _ := m.Get(mt.ID); got.Companion.DisclosedAt != nil {
+		t.Fatal("disclosure recorded although it was not spoken")
+	}
+	q.mu.Lock()
+	q.sayErr, q.says = nil, nil
+	q.mu.Unlock()
+
+	for _, line := range []string{"Hello.", "Again."} {
+		if _, err := m.Say(ctx, mt.ID, line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q.mu.Lock()
+	says := append([]string(nil), q.says...)
+	q.mu.Unlock()
+	want := []string{SpeechText(CompanionDisclosureText), "Hello.", "Again."}
+	if len(says) != len(want) {
+		t.Fatalf("says = %q, want %q", says, want)
+	}
+	for i := range want {
+		if says[i] != want[i] {
+			t.Fatalf("says = %q, want %q", says, want)
+		}
+	}
+	if got, _ := m.Get(mt.ID); got.Companion.DisclosedAt == nil {
+		t.Fatal("disclosure not recorded on the meeting")
+	}
+	tr, err := m.Transcript(mt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, ev := range tr {
+		if ev.Reply != nil && ev.Reply.Trigger == ReplyTriggerDisclosure && ev.Reply.Kind == ReplyKindVoice && ev.Text == CompanionDisclosureText {
+			found++
+		}
+	}
+	if found != 1 {
+		t.Fatalf("disclosure in transcript %d times: %+v", found, tr)
+	}
+}
+
+func TestJoinArgsSpeechAllowedIsAdditive(t *testing.T) {
+	off, _ := json.Marshal(JoinArgs{Platform: PlatformCompanion, DisplayName: "hive"})
+	on, _ := json.Marshal(JoinArgs{Platform: PlatformCompanion, DisplayName: "hive", SpeechAllowed: true})
+	if strings.Contains(string(off), "speech_allowed") || !strings.Contains(string(on), `"speech_allowed":true`) {
+		t.Fatalf("off = %s, on = %s", off, on)
 	}
 }

@@ -118,7 +118,7 @@ var cruxTmuxBaseline = map[string]int{
 }
 
 const (
-	cruxAgentImportPath = "github.com/hivecommons/hive/crux/agent"
+	cruxAgentImportPath = "github.com/hivecommons/crux/agent"
 	cruxTmuxLiteral     = "tmux"
 )
 
@@ -237,7 +237,7 @@ func measureCruxBoundary(t *testing.T) cruxMeasurement {
 	}
 	fset := token.NewFileSet()
 	for _, root := range cruxBoundaryRoots {
-		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		err := filepath.WalkDir(root, ratchetWalk(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -271,7 +271,7 @@ func measureCruxBoundary(t *testing.T) cruxMeasurement {
 				m.tmuxFiles[pkg] = append(m.tmuxFiles[pkg], filepath.ToSlash(rel))
 			}
 			return nil
-		})
+		}))
 		if err != nil {
 			t.Fatalf("walking %s: %v", root, err)
 		}
@@ -409,7 +409,7 @@ func TestCruxBoundaryDetectors(t *testing.T) {
 	}
 
 	aliased := parse(`package x
-import ag "github.com/hivecommons/hive/crux/agent"
+import ag "github.com/hivecommons/crux/agent"
 var _ = ag.Manager{}
 func f(a *ag.AgentProcess) { _ = a; _ = ag.StateRunning; _ = ag.Manager{} }
 `)
@@ -421,7 +421,7 @@ func f(a *ag.AgentProcess) { _ = a; _ = ag.StateRunning; _ = ag.Manager{} }
 	}
 
 	plain := parse(`package x
-import "github.com/hivecommons/hive/crux/agent"
+import "github.com/hivecommons/crux/agent"
 var _ = agent.Manager{}
 `)
 	if got := cruxAgentAlias(plain); got != "agent" {

@@ -311,7 +311,7 @@ func (s *Server) loadWorkflowSpecText(ctx context.Context, req workflowIngestSpe
 }
 
 // workflowSpecHTTP is the client for URL specs; a seam for tests.
-var workflowSpecHTTP = &http.Client{Timeout: workflowSpecURLTimeout, CheckRedirect: noRedirectToPrivate}
+var workflowSpecHTTP = &http.Client{Timeout: workflowSpecURLTimeout, CheckRedirect: noRedirectToPrivate, Transport: ssrfPinnedTransport}
 
 func fetchWorkflowSpecURL(ctx context.Context, rawURL string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -349,17 +349,12 @@ func (s *Server) finishWorkflowIngest(w http.ResponseWriter, r *http.Request, sa
 	if st == nil {
 		return
 	}
-	version, err := nextWorkflowVersion(st, m.Metadata.Name)
+	e, err := st.SaveNextVersion(m, requestUser(r), time.Now().UTC())
 	if err != nil {
 		workflowStoreError(w, err)
 		return
 	}
-	m.Spec.Meta.Version = version
-	e, err := st.Save(m, requestUser(r), time.Now().UTC())
-	if err != nil {
-		workflowStoreError(w, err)
-		return
-	}
+	m.Spec.Meta.Version = e.Version
 	s.auditFromRequest(r, "workflow_ingest", fmt.Sprintf("%s %s compiled=%v", e.Key(), detail, e.Compiled), "")
 	resp["entry"] = e
 	jsonStatusResponse(w, http.StatusCreated, resp)

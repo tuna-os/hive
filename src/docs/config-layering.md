@@ -2,6 +2,9 @@
 
 **Which layer sets this field, and where do I write to change it?**
 
+For deployment-specific paths and an editing workflow, start with
+[Editing `hive.yaml`](editing-hive-yaml.md).
+
 Until this document existed, that question was answerable only by reading a
 single line of pod boot logs. It cost real time: a GitHub Enterprise hive was
 repaired on the **fourth** attempt, after patching the hub's `meta.json`, then
@@ -49,7 +52,9 @@ Four documented exceptions where a lower layer affects the result:
 
 Everything else: the highest layer that sets the field wins.
 
-On a Kubernetes load that applies the dashboard overlay, the overlay's `agents.<name>` entry replaces the per-agent file's entry, except that a `paused: true` and a `sandbox:` block in `/data/agent-configs/<agent>.yaml` are carried forward over it (`/api/config/provenance` names that file as `agent-overlay`); an explicit overlay `converse` still wins. To unpause, use the dashboard, which writes both layers. The `review` and `agent_sandbox` blocks and every other top-level block are not per-agent and come from the dashboard overlay (`/data/hive.yaml.dashboard`) over the seed.
+On a Kubernetes load that applies the dashboard overlay, the overlay's `agents.<name>` entry replaces the per-agent file's entry, except that a `paused: true` and a `sandbox:` block in `/data/agent-configs/<agent>.yaml` are carried forward over it (`/api/config/provenance` names that file as `agent-overlay`); an explicit overlay `converse` still wins. To unpause, resume the agent from the dashboard: the resume sets `paused: false` in the per-agent file as well as in hive.yaml and the overlay, so the agent stays running after the next restart (#20628). Any resume clears it, including an automatic one (fleet breaker release, ACMM pack sweep), so to keep an agent paused by hand, pause it from the dashboard. Dashboard edits of an agent never write `paused` into its file; they keep the value the file already has. While the file holds the pause, the agent's pause details show the trigger `agent-config-file` and name the file. A replica is paused and resumed through its base agent's file. The `review` and `agent_sandbox` blocks and every other top-level block are not per-agent and come from the dashboard overlay (`/data/hive.yaml.dashboard`) over the seed.
+
+For the other top-level blocks (`ask`, `chat`, `customers`, `dashboard` and the rest, apart from the seed-owned `variables`, `github`, `hub`, `acmm_level` and `hive_id`), which file wins is decided by content, not by modification time. Every save writes a first line to the overlay, `# hive-overlay-base: sha256:<hash>`, which records the config file content written by the same save. On a load, if the config file still has that content, nobody has edited it since the save. The overlay's version of a block then wins, so a hand edit to the overlay is picked up, and a boot-time copy of the same config file does not count as an edit. If the config file content has changed, the config file wins and a block missing there counts as removed. The same applies when the overlay has no header line, for example one written by an older version. Leave the header line in place when you edit the overlay by hand ([#20066](https://github.com/hivecommons/hive/issues/20066)).
 
 ## The ConfigMap decides almost nothing, and nothing can write it
 
@@ -108,6 +113,25 @@ rational response to having one road, not duplicated effort.
 > **Caveat — agent deletion.** `MergeAgentOverrides` unions its three sources
 > and only ever *adds*, so a deleted agent reappears on the next config reload.
 > Tracked in #2361.
+
+### `config.env` keys
+
+`/etc/hive/config.env` (or a `config.env` next to the loaded `hive.yaml`) is a
+flat `KEY=VALUE` file. It is applied on top of whichever file the hive boots
+from, including `/data/hive.yaml.runtime`, so it is the cluster admin's way to
+pin these fields on a running Kubernetes hive. Only these keys are read:
+
+| Key | Field |
+|---|---|
+| `PROJECT_ORG` | `project.org` |
+| `PROJECT_NAME` | `project.name` |
+| `PROJECT_REPOS` | `project.repos` (space-separated) |
+| `PROJECT_AI_AUTHOR` | `project.ai_author` |
+| `PROJECT_PRIMARY_REPO` | `project.primary_repo` |
+| `PROJECT_OPEN_PRS` | `project.open_prs` (`true` / `1` / `yes`) |
+| `AGENTS_ENABLED` | enables the named agents (space-separated) |
+| `DASHBOARD_PORT` | `dashboard.port` |
+| `DASHBOARD_AUTH_TOKEN` / `HIVE_DASHBOARD_TOKEN` | `dashboard.auth_token` |
 
 ## `hive.yaml.runtime` — an input everywhere, seeded from the ConfigMap on Kubernetes
 

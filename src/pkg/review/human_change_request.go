@@ -79,13 +79,39 @@ type HumanChangeRequest struct {
 	// head is a merge of the base branch into CarriedFromHead that left the
 	// PR's diff untouched (hivecommons/hive#15649 → see CarryOverBaseRefresh).
 	CarriedFromHead string `json:"carried_from_head,omitempty"`
+	// CommentedAt is when the comment carrying a typed `/hive decision` was
+	// posted, for a record the un-park sweep made from it (RecordedAt is
+	// when the sweep recorded it, which can be much later). Zero for every
+	// other source and for records written before the field existed.
+	CommentedAt time.Time `json:"commented_at,omitzero"`
+	// Delegated marks a direction (or an approval) the hive's own delegate
+	// recorded for the person who clicked "Let hive decide", not one that
+	// person wrote.
+	// Actor is still that person. A trusted APPROVED review of Head
+	// submitted after RecordedAt supersedes it: the hive's own direction is
+	// never a maintainer's change request (hivecommons/hive#15063). Records
+	// written before the field existed read false.
+	Delegated bool `json:"delegated,omitempty"`
+	// SupersedesDirection marks an approval-kind record of a GitHub review
+	// that the stage pass recorded over a `/hive decision` direction on
+	// Head: a Delegated one, or one the reviewer gave themselves
+	// (hivecommons/hive#22855). The pass revalidates it against the live
+	// review whenever it reads it: once the review is dismissed the record
+	// is dropped and the direction stands again. The JSON key predates
+	// person-given directions and is kept so stored records still read.
+	SupersedesDirection bool `json:"supersedes_delegated,omitempty"`
 }
 
-// CarriesOverBaseRefresh reports whether the request may follow the PR onto
-// a head that is a pure base refresh of the one it was recorded on. Only a
-// person's own instruction travels — a `/hive decision`, a dashboard Approve
-// or a hand-applied stage label. A GitHub review names one commit and is
-// never moved to another.
+// CarriesOverBaseRefresh reports whether the decision carrier
+// (github.DecisionCarrier) may move the request onto a head that is a pure
+// base refresh of the one it was recorded on: a person's own instruction, a
+// `/hive decision`, a dashboard Approve or a hand-applied stage label. The
+// carrier never moves a GitHub review. A trusted maintainer's
+// CHANGES_REQUESTED review is carried separately, by the automerge lanes'
+// change-request read, over the hive's own base merge only (the App's
+// update-branch merge or an agent's merge of the base) and once per review
+// (automerge carriedTrustedHumanChangesRequested); that record names the
+// reviewed head in CarriedFromHead.
 func (r HumanChangeRequest) CarriesOverBaseRefresh() bool {
 	return r.Source != HumanChangeRequestSourceReview && strings.TrimSpace(r.Actor) != ""
 }
@@ -322,6 +348,41 @@ func (s *HumanChangeRequests) Newest(repo string, number int) (HumanChangeReques
 		}
 	}
 	return newest, found
+}
+
+// CarriedFor returns the newest request carried onto repo#number at head
+// over the hive's own base refresh (CarriedFromHead set), even when a
+// request recorded on head itself is newer and For returns that one. It is
+// how the self-merge review gate still finds an owner approval carried onto
+// a refreshed head after the owner re-approved that head directly
+// (hivecommons/hive#23370).
+func (s *HumanChangeRequests) CarriedFor(repo string, number int, head string) (HumanChangeRequest, bool) {
+	if s == nil {
+		return HumanChangeRequest{}, false
+	}
+	repo = strings.TrimSpace(repo)
+	head = strings.TrimSpace(head)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.load()
+	var newest HumanChangeRequest
+	found := false
+	for _, item := range s.items {
+		if item.Number != number || !strings.EqualFold(item.Repo, repo) || item.HeadSHA != head || strings.TrimSpace(item.CarriedFromHead) == "" {
+			continue
+		}
+		if !found || item.RecordedAt.After(newest.RecordedAt) {
+			newest = item
+			found = true
+		}
+	}
+	return newest, found
+}
+
+// HumanChangeRequestCarriedStore is the optional store capability that
+// reads the carried request on a head alongside a direct one.
+type HumanChangeRequestCarriedStore interface {
+	CarriedFor(repo string, number int, head string) (HumanChangeRequest, bool)
 }
 
 // HumanChangeRequestNewestStore is the optional store capability the

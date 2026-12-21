@@ -46,7 +46,7 @@ name: changelog-fragment-guard
 
 on:
   pull_request:
-    branches: [v4, v5, v6]
+    branches: [v5, v6, v7]
     # Default types plus labeled/unlabeled: adding or removing `no-changelog`
     # must re-evaluate the verdict without waiting for a push.
     types: [opened, reopened, synchronize, labeled, unlabeled]
@@ -58,12 +58,11 @@ permissions:
   # same-repo PR branches; pull-requests: write posts the sticky guidance
   # comment. Both are read-only on fork PRs and those steps are skipped there.
   # No PR code is executed in this workflow — only git, grep and echo run.
-  # actions: write lets the autofix dispatch pr-verifier.yml on the head it
-  # pushed with github.token, the one event shape that token may fire
-  # (#17036).
+  # No actions: write: the autofix no longer dispatches the retired PR verifier after
+  # a github.token push. The hive posts `verify PR contents` itself and its
+  # backstop sweep covers such heads (#19040).
   contents: write
   pull-requests: write
-  actions: write
 
 # Only a new push may cancel a running guard: the superseded run is on the
 # old head SHA, where nothing merges anyway. Label events must NOT cancel —
@@ -143,6 +142,13 @@ jobs:
           # The guard copies any src/changelog.d/ fragments it rejected here so
           # the autofix and comment steps below can act on them (#11919).
           MISPLACED_OUT: ${{ runner.temp }}/changelog-misplaced.txt
+          # Used only to name the exact fragment file a failing PR should add
+          # (#24596); the guard writes that path to SUGGESTED_OUT, and only
+          # when the failure is "no fragment and no no-changelog label".
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          SUGGESTED_OUT: ${{ runner.temp }}/changelog-suggested.txt
         run: |
           set -euo pipefail
           src/scripts/check-changelog-fragment.sh "$BASE_REF"
@@ -181,20 +187,19 @@ jobs:
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          SUGGESTED_FILE: ${{ runner.temp }}/changelog-suggested.txt
           PR_AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
           PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          # The autofix push uses TOPUP_PUSH_TOKEN when set: a push made with
-          # that PAT fires `pull_request` AND `pull_request_target` runs, so
-          # every check re-reports on the new head. With github.token the
-          # push lands and fires the `pull_request` runs, but NO
-          # `pull_request_target` run (observed on #16567's b9cd4bac: eleven
-          # pull_request runs with actor=github-actions[bot], no PR Verifier).
-          # Dependabot-triggered runs see no Actions secrets, so Dependabot PRs
-          # (#16567) always take the github.token path; the dispatch step
-          # after the push re-runs pr-verifier for them. Same optional-PAT
-          # convention as cli-pin-bump.yml / v5-topup.yml / notice-autofix.yml.
+          # The autofix push uses TOPUP_PUSH_TOKEN when set, so the new head
+          # fires the `pull_request` workflows under a real identity. With
+          # github.token (always the case for Dependabot PRs, whose runs see
+          # no Actions secrets, #16567) the push still fires them. The
+          # required `verify PR contents` is posted by the hive as a commit
+          # status, and its backstop sweep covers a head pushed with
+          # github.token (#19040). Same optional-PAT convention as
+          # cli-pin-bump.yml / v5-topup.yml / notice-autofix.yml.
           PUSH_TOKEN: ${{ secrets.TOPUP_PUSH_TOKEN != '' && secrets.TOPUP_PUSH_TOKEN || github.token }}
           MISPLACED_FILE: ${{ runner.temp }}/changelog-misplaced.txt
         run: |
@@ -211,9 +216,10 @@ jobs:
             exit 1
           fi
           # Only the "no fragment" failure is auto-fixable; a malformed
-          # fragment (wrong name / no bullet) is the author's to correct.
-          if [ -s fragments.txt ]; then
-            echo "PR already has a fragment that failed validation — not autofixing."
+          # fragment (wrong name / no bullet) is the author's to correct. The
+          # guard names the file to create only on the "no fragment" failure.
+          if [ ! -s "$SUGGESTED_FILE" ]; then
+            echo "The guard failed for a reason other than a missing fragment — not autofixing."
             exit 0
           fi
           # Sanitise the title: single line, printable ASCII/UTF-8 letters,
@@ -221,15 +227,8 @@ jobs:
           # any HTML-comment opener so the entry cannot smuggle a release marker.
           entry="$(printf '%s' "$PR_TITLE" | tr -d '\r\n' | tr -cd '[:print:]' | sed -E 's/^[^[:alnum:]]+//; s/<!--//g; s/-->//g; s/[[:space:]]+$//' | cut -c1-200)"
           [ -n "$entry" ] || entry="Change from PR #${PR_NUMBER}"
-          lower="$(printf '%s' "$PR_TITLE" | tr '[:upper:]' '[:lower:]')"
-          category=changed
-          case "$lower" in
-            *🐛*|fix*|bug*|*"fix("*|*"fix:"*)                 category=fixed ;;
-            *✨*|feat*|add*|*"feat("*|*"feat:"*)              category=added ;;
-            *🔒*|*security*|*"sec("*|*"sec:"*|*cve-*)         category=security ;;
-            *deprecat*)                                        category=deprecated ;;
-          esac
-          f="changelog.d/${category}-${PR_NUMBER}.md"
+          # The exact file the guard's failure message named (#24596).
+          f="$(cat "$SUGGESTED_FILE")"
           if [ -e "$f" ]; then
             echo "$f already exists on the branch — not overwriting."
             exit 0
@@ -259,9 +258,6 @@ jobs:
           Signed-off-by: ${PR_AUTHOR_LOGIN} <${author_email}>"
           # --force-with-lease against the SHA this run evaluated: never
           # clobber a push the author made while this job ran.
-          # When this push was made with github.token it fires no
-          # `pull_request_target` run, so pr-verifier (a required context)
-          # would stay "expected"; the step below re-triggers it (#17036).
           auth="$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0)"
           echo "::add-mask::${auth}"
           if git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" push --force-with-lease="refs/heads/${HEAD_REF}:${HEAD_SHA}" origin "HEAD:refs/heads/${HEAD_REF}"; then
@@ -269,38 +265,6 @@ jobs:
             echo "fragment=$f" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::could not push the generated fragment (branch moved or token lacks push); leaving guidance comment instead"
-          fi
-
-      # Deterministically re-run pr-verifier on the head just pushed (#17036).
-      # On #16567 the autofix push landed 47s after the last prow label and
-      # nothing relabelled the PR for three days, so pr-verifier's new
-      # labeled/unlabeled types alone had no producer. When the push used
-      # TOPUP_PUSH_TOKEN it already fired `pull_request_target` and nothing
-      # more is needed. When it used github.token, the only events that token
-      # may trigger are workflow_dispatch and repository_dispatch, so dispatch
-      # pr-verifier.yml on the PR branch: the run's check lands on the branch
-      # tip, which is the head just pushed. The autofix only pushes to
-      # same-repo branches, so this never dispatches a fork's workflow file.
-      - name: Dispatch pr-verifier on the autofix head (github.token push)
-        if: ${{ steps.autofix.outputs.pushed == 'true' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HAS_PUSH_TOKEN: ${{ secrets.TOPUP_PUSH_TOKEN != '' }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        run: |
-          set -euo pipefail
-          if [ "$HAS_PUSH_TOKEN" = "true" ]; then
-            echo "Pushed with TOPUP_PUSH_TOKEN — the push itself fired pull_request_target; nothing to dispatch."
-            exit 0
-          fi
-          if gh workflow run pr-verifier.yml --repo "$GITHUB_REPOSITORY" --ref "$HEAD_REF" -f "pr_number=${PR_NUMBER}"; then
-            echo "dispatched pr-verifier.yml on ${HEAD_REF} for #${PR_NUMBER}"
-          else
-            # Most likely the branch's pr-verifier.yml predates the
-            # workflow_dispatch trigger (HTTP 422): a rebase onto the base
-            # branch fixes it, and the rebase push fires everything anyway.
-            echo "::warning::could not dispatch pr-verifier.yml on ${HEAD_REF}; the required 'verify PR contents' context stays expected on the new head until a push, a non-github.token label flip, or a close/reopen (#17036). Rebasing onto the base branch resolves it."
           fi
 
       # Whatever the autofix did, tell the author once (one sticky comment,
@@ -314,6 +278,7 @@ jobs:
           AUTOFIX_PUSHED: ${{ steps.autofix.outputs.pushed }}
           AUTOFIX_FILE: ${{ steps.autofix.outputs.fragment }}
           MISPLACED_FILE: ${{ runner.temp }}/changelog-misplaced.txt
+          SUGGESTED_FILE: ${{ runner.temp }}/changelog-suggested.txt
         with:
           script: |
             const marker = '<!-- changelog-fragment-guard -->';
@@ -353,23 +318,27 @@ jobs:
               }
               return;
             }
+            // The guard names the exact file (#24596); it is absent only when
+            // the guard failed for another reason, e.g. a malformed fragment.
+            const suggested = fs.existsSync(process.env.SUGGESTED_FILE)
+              ? fs.readFileSync(process.env.SUGGESTED_FILE, 'utf8').trim() : '';
+            const file = suggested || 'changelog.d/<category>-' + number + '.md';
             const body = [
               marker,
               '### Changelog fragment needed',
               '',
-              'This PR changes code under `src/` but has no `changelog.d/` fragment and no `no-changelog` label, so the **changelog-fragment-guard** check fails.',
+              'This PR changes code under `src/` but has no valid `changelog.d/` fragment and no `no-changelog` label, so the **changelog-fragment-guard** check fails.',
               '',
               'Pick one:',
               '',
-              '**A. The change is user-visible** (feature, fix, new env var, behavior/security change) — add one file and push:',
+              '**A. The change is user-visible** (feature, fix, new env var, behavior/security change) — create `' + file + '` and push. Its content is one `- ` bullet of one or two sentences in the voice of `CHANGELOG.md`; the category prefix must be exactly one of `added` / `changed` / `deprecated` / `fixed` / `security`:',
               '',
               '```sh',
-              '# category: added | changed | deprecated | fixed | security',
-              "echo '- <one-line entry in the style of CHANGELOG.md>' > changelog.d/<category>-" + number + '.md',
-              'git add changelog.d && git commit -s -m "changelog: fragment for #' + number + '"',
+              "echo '- <one or two sentences: what changed for an operator, with the issue link>' > " + file,
+              'git add ' + file + ' && git commit -s -m "changelog: fragment for #' + number + '"',
               '```',
               '',
-              '**B. Not user-visible** (refactor, internal test plumbing, CI) — ask a maintainer to add the `no-changelog` label.',
+              '**B. Not user-visible** (refactor, internal test plumbing, CI) — the `no-changelog` label exempts it: `gh pr edit ' + number + ' --add-label no-changelog` (or ask a maintainer to add it).',
               '',
               'Do not edit `CHANGELOG.md` directly; the release compiler assembles it from fragments (see `changelog.d/README.md`, #5675). This comment is removed automatically once the check passes.',
             ].join('\n');

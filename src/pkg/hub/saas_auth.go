@@ -3,11 +3,14 @@ package hub
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -243,6 +246,10 @@ func (s *HubServer) verifySpokeUpgradeProof(hiveID, proof string) spokeProofVerd
 // Callers must have authenticated the beat's per-hive bearer first. An empty
 // or malformed value changes nothing: old spokes and token-less spokes report
 // nothing, and the hub must keep whatever record it already has.
+//
+// The hive-secrets Secret outranks the report whenever the hub can read it
+// (see detectDashboardTokenDrift): the record is the hub's cached copy of the
+// Secret, not of the spoke's config, so a stuck spoke cannot drag it stale.
 func (s *HubServer) adoptSpokeDashboardTokenHash(payload *HeartbeatPayload) {
 	reported := payload.DashboardTokenHash
 	if reported == "" || !isHexSHA256(reported) {
@@ -252,13 +259,83 @@ func (s *HubServer) adoptSpokeDashboardTokenHash(payload *HeartbeatPayload) {
 		return
 	}
 	h := loadSaaSHive(payload.HiveID)
-	if h == nil || h.DashboardTokenHash == reported {
+	if h == nil {
 		return
 	}
-	h.DashboardTokenHash = reported
+	// The hive-secrets Secret is the SINGLE SOURCE OF TRUTH. When the hub can
+	// read it, record ITS hash — never the beat's report alone — so a spoke
+	// still running a stale config token cannot overwrite a correct record
+	// with a stale one. That overwrite is exactly the second half of the
+	// "invalid proxy proof header" drift: a rotated Secret updates the record
+	// via the live read, then the next beat (whose hash comes from the stale
+	// hive.yaml token) put the old hash back. On a push-reported cluster the
+	// Secret is unreadable; there the authenticated beat remains the only
+	// source, as before.
+	drift := s.detectDashboardTokenDrift(payload.HiveID, reported)
+	if drift.Drifted() {
+		s.logger.Warn("dashboard token drift: spoke's reported token does not match its hive-secrets Secret — the spoke is running a stale config token; reload or upgrade it to converge",
+			"hive_id", payload.HiveID)
+	}
+	target := reported
+	if drift.SecretReadable {
+		target = drift.SecretHash
+	}
+	if h.DashboardTokenHash == target {
+		return
+	}
+	h.DashboardTokenHash = target
 	if err := saveSaaSHive(h); err != nil {
 		s.logger.Warn("failed to store heartbeat-reported dashboard token hash", "hive_id", payload.HiveID, "error", err)
 	}
+}
+
+// dashboardTokenDrift is the detection half of the dashboard-token reconcile:
+// it compares a spoke's heartbeat-reported hash (its EFFECTIVE config token)
+// against the hive-secrets Secret the hub reads. A hosted spoke resolves its
+// token from that Secret (src/pkg/config applyBootstrapEnv), so on a reachable
+// cluster a disagreement means the spoke is still running a stale static
+// dashboard.auth_token — the value that makes it reject the hub's proxy proof.
+// SecretReadable false (push-reported/unreachable cluster) means there is no
+// reference to compare against and the report is accepted as-is.
+type dashboardTokenDrift struct {
+	SecretReadable bool
+	SecretHash     string
+	ReportedHash   string
+}
+
+// Drifted reports whether a readable Secret and a reported hash disagree.
+// An empty ReportedHash is "spoke too old to report", never drift.
+func (d dashboardTokenDrift) Drifted() bool {
+	return d.SecretReadable && d.ReportedHash != "" && d.ReportedHash != d.SecretHash
+}
+
+// detectDashboardTokenDrift resolves the hive's live dashboard token and
+// compares it with the reported hash. The live read goes through
+// spokeProxyAuthToken (memoized, bounded), and only when the hive's cluster is
+// kubectl-reachable: a push-reported cluster has no readable Secret, and
+// attempting a kubectl there would burn a timeout per interval for nothing.
+func (s *HubServer) detectDashboardTokenDrift(hiveID, reported string) dashboardTokenDrift {
+	d := dashboardTokenDrift{ReportedHash: strings.ToLower(strings.TrimSpace(reported))}
+	clusterID := ""
+	s.mu.RLock()
+	for i := range s.registry.Hives {
+		if s.registry.Hives[i].ID == hiveID {
+			clusterID = s.registry.Hives[i].ClusterID
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if clusterID == "" {
+		return d
+	}
+	if c, ok := s.clusters[clusterID]; !ok || !c.KubectlReachable() {
+		return d
+	}
+	if secret := s.spokeProxyAuthToken(hiveID); secret != "" {
+		d.SecretReadable = true
+		d.SecretHash = HashDashboardToken(secret)
+	}
+	return d
 }
 
 // isHexSHA256 reports whether s is a well-formed lowercase-or-uppercase hex
@@ -410,6 +487,11 @@ func legacyHubCookieDomain() string {
 	return "." + strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(v), "."), ".")
 }
 
+// legacySessionCookieDomains lists the scopes whose stale hive_hub_user copy is
+// expired next to the live one. When HIVE_HUB_SESSION_COOKIE_DOMAIN narrows the
+// scope, the registrable-domain copy minted before the override is one of them:
+// it is a separate jar entry that would otherwise keep reaching every service on
+// that domain until it expired.
 func legacySessionCookieDomains(liveDomain string) []string {
 	var domains []string
 	if liveDomain != "" && liveDomain != defaultLegacyHubCookieDomain {
@@ -417,6 +499,9 @@ func legacySessionCookieDomains(liveDomain string) []string {
 	}
 	if legacy := legacyHubCookieDomain(); legacy != "" && legacy != liveDomain && legacy != defaultLegacyHubCookieDomain {
 		domains = append(domains, legacy)
+	}
+	if wide := "." + registrableSessionCookieDomain(hubCanonicalHost()); liveDomain != "" && wide != liveDomain && !slices.Contains(domains, wide) {
+		domains = append(domains, wide)
 	}
 	return domains
 }
@@ -436,14 +521,90 @@ func legacySessionCookieDomains(liveDomain string) []string {
 // host has to REDIRECT to the new one; dual-serving both cannot work (#5925).
 // Pinned by sibling_host_migration_test.go, explained in
 // src/docs/hivecommons-migration.md.
+//
+// HIVE_HUB_SESSION_COOKIE_DOMAIN narrows the scope for an operator whose
+// registrable domain also hosts services that must not receive the cookie. A
+// sibling outside the narrowed scope is signed out, exactly as one on another
+// registrable domain is.
 func sessionCookieParentDomain() string {
-	if parent, err := publicsuffix.EffectiveTLDPlusOne(hubCanonicalHost()); err == nil {
+	host := hubCanonicalHost()
+	raw := os.Getenv("HIVE_HUB_SESSION_COOKIE_DOMAIN")
+	domain, err := resolveSessionCookieParentDomain(raw, host)
+	if err != nil {
+		if _, logged := invalidSessionCookieDomainLogged.LoadOrStore(raw, true); !logged {
+			slog.Error("HIVE_HUB_SESSION_COOKIE_DOMAIN ignored; scoping the hub session cookie to the hub host",
+				"value", raw, "hub_host", host, "error", err)
+		}
+	} else if spoke := hubSpokeDomain(); strings.TrimSpace(raw) != "" && sessionCookieExcludesSpokes(domain, spoke) {
+		key := domain + "|" + spoke
+		if _, logged := spokeExclusionLogged.LoadOrStore(key, true); !logged {
+			slog.Warn("HIVE_HUB_SESSION_COOKIE_DOMAIN excludes the spoke domain; hosted spokes will not receive the hub session cookie",
+				"value", domain, "spoke_domain", spoke, "spoke_hosts", "<id>."+spoke,
+				"fix", "set HIVE_HUB_SESSION_COOKIE_DOMAIN to "+spoke+" or a parent of it, or set HIVE_HUB_SPOKE_DOMAIN under "+domain)
+		}
+	}
+	return domain
+}
+
+// spokeExclusionLogged keeps the spoke-exclusion warning to one log line per
+// (override, spoke domain) pair instead of one per request.
+var spokeExclusionLogged sync.Map
+
+// sessionCookieExcludesSpokes reports whether a cookie scoped to override
+// would not reach hosted spokes at <id>.spokeDomain. An empty override means
+// the default scope, which is never checked here. Case and surrounding dots
+// are ignored.
+func sessionCookieExcludesSpokes(override, spokeDomain string) bool {
+	trim := func(s string) string {
+		return strings.Trim(strings.ToLower(strings.TrimSpace(s)), ".")
+	}
+	override, spokeDomain = trim(override), trim(spokeDomain)
+	if override == "" || spokeDomain == "" {
+		return false
+	}
+	return spokeDomain != override && !strings.HasSuffix(spokeDomain, "."+override)
+}
+
+// invalidSessionCookieDomainLogged keeps an invalid override to one log line
+// per value instead of one per request.
+var invalidSessionCookieDomainLogged sync.Map
+
+// resolveSessionCookieParentDomain returns the session cookie scope for the hub
+// host. An empty or blank raw keeps the registrable-domain default. Any other
+// value must name host or a parent of it no wider than the registrable domain.
+// An invalid value returns host with an error: the cookie fails narrow, never
+// back to the wide default and never to the unchecked value.
+func resolveSessionCookieParentDomain(raw, host string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return registrableSessionCookieDomain(host), nil
+	}
+	v = strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(v), "."), ".")
+	registrable, err := publicsuffix.EffectiveTLDPlusOne(host)
+	switch {
+	case err != nil:
+		return host, fmt.Errorf("hub host %q has no registrable domain: %w", host, err)
+	case v != host && !strings.HasSuffix(host, "."+v):
+		return host, fmt.Errorf("%q does not cover the hub host", v)
+	case v != registrable && !strings.HasSuffix(v, "."+registrable):
+		return host, fmt.Errorf("%q is wider than the registrable domain %q", v, registrable)
+	}
+	if suffix, _ := publicsuffix.PublicSuffix(v); suffix == v {
+		return host, fmt.Errorf("%q is a public suffix", v)
+	}
+	return v, nil
+}
+
+// registrableSessionCookieDomain is the default scope: the registrable domain of
+// host, or its parent when it has none.
+func registrableSessionCookieDomain(host string) string {
+	if parent, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil {
 		return parent
 	}
-	if _, parent, ok := strings.Cut(hubCanonicalHost(), "."); ok {
+	if _, parent, ok := strings.Cut(host, "."); ok {
 		return parent
 	}
-	return hubCanonicalHost()
+	return host
 }
 
 // sessionCookieDomain returns the Domain attribute the hub session cookie
@@ -452,7 +613,8 @@ func sessionCookieParentDomain() string {
 //
 // Production (any host under the hub's own registrable domain, including the
 // hub itself) gets Domain=.<that domain> — .kubestellar.io by default, or
-// .hivecommons.dev once HIVE_HUB_PUBLIC_URL moves the hub there — so that BOTH
+// .hivecommons.dev once HIVE_HUB_PUBLIC_URL moves the hub there, or the
+// narrower scope HIVE_HUB_SESSION_COOKIE_DOMAIN names — so that BOTH
 // consumers of the cookie receive it:
 //   - every hosted spoke's Node proxy on <id>.hive.<domain>, which independently
 //     verifies it for the tenant dashboard and terminal (the original reason the
@@ -875,10 +1037,36 @@ var publicExactPaths = map[string]struct{}{
 	// A hosted spoke's robots.txt (Disallow: /, see dashboard.noIndex) must
 	// reach the spoke unauthenticated; behind the auth-signin redirect a
 	// crawler would only ever see the hub's /login instead.
-	"/robots.txt":          {},
-	ssoHandoffPath:         {},
-	"/tokens.css":          {},
-	spokeWidgetSummaryPath: {},
+	"/robots.txt": {},
+	// The operator branding stylesheet and the PWA manifest are subresources
+	// the browser fetches alongside (or before it can authenticate for) the
+	// page. Both are presentation-only public metadata on the spoke
+	// (dashboard.isPublicPath admits them, and the spoke's own guards read
+	// the branding file), so waving them past the gate opens nothing: behind
+	// it, the fetch became an auth-signin 302 to this hub's /login — a
+	// cross-origin URL the spoke's CSP (default-src 'self', no manifest-src)
+	// blocks, which silently broke both on every hosted hive.
+	"/branding/custom.css":  {},
+	"/manifest.webmanifest": {},
+	// A hosted spoke's forgejo.integration key list (#19996). Forgejo
+	// fetches both with no credential and follows no redirect. The spoke
+	// answers 404 unless forgejo.integration.serve_key_list is on, and then
+	// serves public keys only.
+	forgejoDiscoveryPath:           {},
+	forgejoKeyListPath:             {},
+	ssoHandoffPath:                 {},
+	"/tokens.css":                  {},
+	spokeWidgetSummaryPath:         {},
+	spokeWidgetSkinPath:            {},
+	spokeWidgetPanelActivity:       {},
+	spokeWidgetPanelCost:           {},
+	spokeWidgetPanelGovernor:       {},
+	spokeWidgetPanelContributors:   {},
+	spokeWidgetPanelCustomers:      {},
+	spokeWidgetPanelActivityDetail: {},
+	// The per-widget source endpoint an installed Übersicht widget polls to
+	// update itself. It is a prefix (/api/widget/source/<name>), so it lives
+	// in publicTreePaths below rather than this exact-path set.
 	// The desktop companion's settings route (#18596); see
 	// spokeCompanionMeetingsPath.
 	spokeCompanionInfoPath: {},
@@ -895,7 +1083,30 @@ var publicExactPaths = map[string]struct{}{
 	wire.SpokeReportPath: {},
 }
 
-var publicTreePaths = []string{"/api/contribute", "/api/leaderboard", "/contribute", "/leaderboard", "/snapshot", spokeCompanionMeetingsPath}
+// forgejoDiscoveryPath and forgejoKeyListPath are the spoke's served
+// forgejo.integration key list (dashboard forgejo_key_list.go); they are
+// "/" + forgejwt.DiscoveryPath and "/" + forgejwt.KeyListPath, which a test
+// pins.
+const (
+	forgejoDiscoveryPath = "/.well-known/openid-configuration"
+	forgejoKeyListPath   = "/jwks.json"
+)
+
+// taskWorkflowHooksPath is the spoke's task workflow run-trigger tree
+// (hivecommons/hive#20642). An external scheduler holds no hub session, so
+// the gated Ingress must let it through; the spoke does the real
+// authentication on this tree (a scoped, revocable run-trigger token,
+// dashboard api_task_workflows.go), answers 404 while task workflows or
+// tokens are off, and audits every use. The same class of exemption as
+// knowledgeExportPath.
+const taskWorkflowHooksPath = "/api/task-workflows/hooks"
+
+// taskWorkflowHookPathRe matches only the two hook routes under
+// taskWorkflowHooksPath (start a run, read a run), not the whole tree, so
+// no other route can be reached without a hub session through it.
+var taskWorkflowHookPathRe = regexp.MustCompile("^" + regexp.QuoteMeta(taskWorkflowHooksPath) + `/[a-z0-9][a-z0-9-]{0,62}/runs(/[A-Za-z0-9-]{1,64})?$`)
+
+var publicTreePaths = []string{"/api/contribute", "/api/leaderboard", "/contribute", "/leaderboard", "/snapshot", spokeCompanionMeetingsPath, spokeWidgetSourcePath}
 
 var publicStaticAssetPrefixes = []string{"/static/infra/", "/static/integrations/"}
 
@@ -926,6 +1137,11 @@ func isSaaSPublicPath(originalURI string) bool {
 		if path == p || strings.HasPrefix(path, p+"/") {
 			return true
 		}
+	}
+	// The hook routes match only as written: an escaped form (%2F) would
+	// decode to a hook path but route elsewhere on the spoke.
+	if u, err := url.Parse(originalURI); err == nil && u.RawPath == "" && taskWorkflowHookPathRe.MatchString(u.Path) {
+		return true
 	}
 	for _, p := range publicStaticAssetPrefixes {
 		if strings.HasPrefix(path, p) {
@@ -964,6 +1180,32 @@ const knowledgeExportPath = "/api/knowledge/export"
 // Authorization, so the hub never forwards it to GitHub); anything else is a
 // 401.
 const spokeWidgetSummaryPath = "/api/widget/summary"
+
+// spokeWidgetSkinPath and the focused widget panel paths are the newer
+// read-only widget surfaces (RFC #22969 S-51 and the focused Übersicht
+// widgets). Like the summary they authenticate with the owner-minted
+// X-Hive-Widget-Token, never a browser session, so the hub's auth_request
+// gate must wave them through; the spoke admits them only with a hub
+// session, the shared token, or the widget token. Without these entries a
+// hosted hive's widget got the same auth-signin 302 as the webhook relay
+// before #13231: the token never reached the spoke.
+const (
+	spokeWidgetSkinPath            = "/api/widget/skin"
+	spokeWidgetPanelActivity       = "/api/widget/activity"
+	spokeWidgetPanelCost           = "/api/widget/cost"
+	spokeWidgetPanelGovernor       = "/api/widget/governor"
+	spokeWidgetPanelContributors   = "/api/widget/contributors"
+	spokeWidgetPanelCustomers      = "/api/widget/customers"
+	spokeWidgetPanelActivityDetail = "/api/widget/activity-detail"
+	// spokeWidgetSourcePath is the per-widget source tree an installed
+	// Übersicht widget fetches its own latest file from (GET
+	// /api/widget/source/<name>). It is the one widget read surface with a
+	// path segment, so it is matched as a tree. The spoke admits it only with
+	// the owner-minted widget token and only for a name in the shipped
+	// allowlist (dashboard widgetReadPathAllowed), so the hub's wave-through
+	// does not open any other path or name.
+	spokeWidgetSourcePath = "/api/widget/source"
+)
 
 // spokeCompanionInfoPath and spokeCompanionMeetingsPath are the spoke's
 // desktop companion routes (#18596). The companion app has no browser
@@ -1059,11 +1301,24 @@ const publicPathGuestRole = "read"
 // while still picking up a re-provisioned token within a bounded window.
 const spokeProxyAuthCacheTTL = 5 * time.Minute
 
+// spokeProxyAuthStaleGrace is how long past its expiry a cached token is still
+// served when the refresh fails (kubectl slow, hung or pool-starved), so a
+// transient kubectl problem does not fail every signed-in request.
+const spokeProxyAuthStaleGrace = 30 * time.Minute
+
 // spokeProxyAuthEntry is a cached dashboard token with its expiry.
 type spokeProxyAuthEntry struct {
 	token   string
 	expires time.Time
+	// graceUntil is the last moment the token may still be served when
+	// refreshes keep failing. Zero means no grace (test fixtures).
+	graceUntil time.Time
 }
+
+// spokeProxyAuthRetryBackoff is how long a failed refresh is not retried while
+// the stale token is being served, so a hung kubectl costs one timeout per
+// window rather than one per request.
+const spokeProxyAuthRetryBackoff = 15 * time.Second
 
 // spokeProxyAuthToken returns the given hive's dashboard token — the shared
 // secret the spoke holds as its authToken (DASHBOARD_AUTH_TOKEN / the
@@ -1076,8 +1331,9 @@ func (s *HubServer) spokeProxyAuthToken(hiveID string) string {
 	now := time.Now()
 
 	s.spokeProxyAuthMu.Lock()
-	if entry, ok := s.spokeProxyAuthCache[hiveID]; ok && now.Before(entry.expires) {
-		tok := entry.token
+	stale, hadEntry := s.spokeProxyAuthCache[hiveID]
+	if hadEntry && now.Before(stale.expires) {
+		tok := stale.token
 		s.spokeProxyAuthMu.Unlock()
 		return tok
 	}
@@ -1100,11 +1356,23 @@ func (s *HubServer) spokeProxyAuthToken(hiveID string) string {
 
 	token := s.loadSpokeAuthToken(hive)
 	if token == "" {
+		// Refresh failed: keep serving the last good token for a bounded grace.
+		if hadEntry && stale.token != "" && now.Before(stale.graceUntil) {
+			s.logger.Warn("spoke auth token refresh failed; serving last good token", "hive", hiveID)
+			stale.expires = now.Add(spokeProxyAuthRetryBackoff)
+			s.spokeProxyAuthMu.Lock()
+			s.spokeProxyAuthCache[hiveID] = stale
+			s.spokeProxyAuthMu.Unlock()
+			return stale.token
+		}
 		return ""
 	}
 
 	s.spokeProxyAuthMu.Lock()
-	s.spokeProxyAuthCache[hiveID] = spokeProxyAuthEntry{token: token, expires: now.Add(spokeProxyAuthCacheTTL)}
+	s.spokeProxyAuthCache[hiveID] = spokeProxyAuthEntry{
+		token: token, expires: now.Add(spokeProxyAuthCacheTTL),
+		graceUntil: now.Add(spokeProxyAuthCacheTTL + spokeProxyAuthStaleGrace),
+	}
 	s.spokeProxyAuthMu.Unlock()
 
 	return token
@@ -1285,7 +1553,14 @@ func (s *HubServer) logSpokeProxyAuthUnresolved(hiveID, username string) {
 // gets no identity headers and no proof, so the spoke treats the request as
 // anonymous, exactly as before.
 func (s *HubServer) setPublicPathIdentity(w http.ResponseWriter, r *http.Request, hiveID string) {
-	username := s.getAuthUser(r)
+	// Identity comes from the hub session cookie only. nginx forwards the
+	// Authorization header of every auth_request subrequest, and a spoke's
+	// contributor registration token (sent as a Bearer on knowledgeExportPath)
+	// is not a GitHub token: validating it would send it to api.github.com/user
+	// and make every knowledge refresh a live GitHub round-trip (#23647).
+	probe := r.Clone(r.Context())
+	probe.Header.Del("Authorization")
+	username := s.getAuthUser(probe)
 	if username == "" {
 		return
 	}
@@ -1302,5 +1577,12 @@ func (s *HubServer) setPublicPathIdentity(w http.ResponseWriter, r *http.Request
 	w.Header().Set("X-Hive-Role", role)
 	if proxyAuth := s.spokeProxyAuthToken(hiveID); proxyAuth != "" {
 		w.Header().Set(proxyAuthHeader, proxyAuth)
+	} else {
+		// Same warning as the gated path (logSpokeProxyAuthUnresolved): a strict
+		// spoke strips identity that arrives without proof, so an unresolved
+		// token here sends the caller through as identity-without-proof and the
+		// visitor's sign-in silently does not stick (on /auth/return it used to
+		// loop hub<->spoke). Name the hive in the log so the operator can act.
+		s.logSpokeProxyAuthUnresolved(hiveID, username)
 	}
 }

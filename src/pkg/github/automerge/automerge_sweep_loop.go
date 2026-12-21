@@ -4,12 +4,34 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
 	gh "github.com/google/go-github/v72/github"
 	hgithub "github.com/hivecommons/hive/pkg/github"
 )
+
+// noteInaccessibleRepo logs a 404 repo skip at WARN once per streak and at
+// Info on later sweeps (#23312). A deleted repo, or one the App lost access
+// to, is a standing condition; a WARN every sweep tripped the selfreporter's
+// repeated-error class.
+func (c *Engine) noteInaccessibleRepo(msg, repo string, err error) {
+	if c.memory().markOnce(inaccessibleRepoKey(msg, repo), c.clock()) {
+		c.warn(msg, "repo", repo, "error", err)
+		return
+	}
+	c.info(msg, "repo", repo, "error", err)
+}
+
+// noteRepoAccessible re-arms the WARN once the repo answers again.
+func (c *Engine) noteRepoAccessible(msg, repo string) {
+	c.memory().forgetOnce(inaccessibleRepoKey(msg, repo))
+}
+
+func inaccessibleRepoKey(msg, repo string) string {
+	return "inaccessible-repo|" + msg + "|" + repo
+}
 
 // SweepQueuedAutoMerges consumes the configured Hive merger-queue label. It
 // only squashes open, labelled, non-draft PRs in managed repos after GitHub
@@ -54,8 +76,13 @@ func (c *Engine) SweepQueuedAutoMerges(ctx context.Context, opts AutoMergeSweepO
 		}
 		issues, err := c.listQueuedPullRequestIssues(ctx, owner, repoName, label)
 		if err != nil {
+			if isGitHubStatus(err, http.StatusNotFound) {
+				c.noteInaccessibleRepo("automerge sweep skipped inaccessible repo", repo, err)
+				continue
+			}
 			return result, err
 		}
+		c.noteRepoAccessible("automerge sweep skipped inaccessible repo", repo)
 		for _, issue := range issues {
 			if len(result.Merged) >= maxMerges {
 				break
@@ -186,7 +213,7 @@ func (c *Engine) SweepSelfAuthoredAutoMerges(ctx context.Context, opts AutoMerge
 		if !c.repoAutoMergeAllowed(repo) {
 			c.info("self-authored automerge sweep skipped repo", "repo", repo, "reason", "repo-auto-merge-disabled", "observe_only", c.stagePolicy().Enabled && c.repoObservedOnly(repo))
 			c.observeAutoMergeOffRepo(ctx, stageLaneSelf, repo, opts.Targets, func(ctx context.Context, oc *Engine, owner, repoName string, pr *gh.PullRequest) (string, error) {
-				if reason := oc.prefilterSelfAuthoredPR(pr); reason != "" {
+				if reason := oc.humanMergeRequiredUnlessHumanChangesRequested(ctx, owner, repoName, pr, oc.prefilterSelfAuthoredPRIn(owner, repoName, pr)); reason != "" {
 					return reason, nil
 				}
 				_, reason, err := oc.trySweepSelfAuthoredPR(mergeDecisionPriority(ctx), repo, owner, repoName, pr.GetNumber(), false)
@@ -196,8 +223,13 @@ func (c *Engine) SweepSelfAuthoredAutoMerges(ctx context.Context, opts AutoMerge
 		}
 		prs, skipReason, err := c.openPullRequests(ctx, owner, repoName, opts.Targets)
 		if err != nil {
+			if isGitHubStatus(err, http.StatusNotFound) {
+				c.noteInaccessibleRepo("self-authored automerge sweep skipped inaccessible repo", repo, err)
+				continue
+			}
 			return result, err
 		}
+		c.noteRepoAccessible("self-authored automerge sweep skipped inaccessible repo", repo)
 		if skipReason != "" {
 			c.info("self-authored automerge sweep skipped repo", "repo", repo, "reason", skipReason)
 			continue
@@ -207,7 +239,9 @@ func (c *Engine) SweepSelfAuthoredAutoMerges(ctx context.Context, opts AutoMerge
 		repoCandidates := 0
 		repoMergedBefore := len(result.Merged)
 		repoSkipReasons := make(map[string]int)
-		train := c.planMergeTrains(ctx, stageLaneSelf, repo, owner, repoName, prs, c.prefilterSelfAuthoredPR)
+		train := c.planMergeTrains(ctx, stageLaneSelf, repo, owner, repoName, prs, func(pr *gh.PullRequest) string {
+			return c.prefilterSelfAuthoredPRIn(owner, repoName, pr)
+		})
 		for _, pr := range prs {
 			if len(result.Merged) >= maxMerges {
 				break
@@ -318,7 +352,14 @@ func (c *Engine) SweepSelfAuthoredAutoMerges(ctx context.Context, opts AutoMerge
 				stage(reason, false, nil)
 				continue
 			}
-			if reason := c.prefilterSelfAuthoredPR(pr); reason != "" {
+			// A person's change request on a PR the human-merge rule stops
+			// still reaches the fixer (humanMergeRequiredUnlessHumanChangesRequested).
+			if reason := c.humanMergeRequiredUnlessHumanChangesRequested(ctx, owner, repoName, pr, c.prefilterSelfAuthoredPRIn(owner, repoName, pr)); reason != "" {
+				if reason == "not-app-authored" {
+					// A promotion this lane queued earlier that no longer
+					// matches leaves the native merge queue.
+					c.promotionWithdrawIfStale(ctx, stageLaneSelf, owner, repoName, pr)
+				}
 				c.rejectPrefilteredBeforeLane(ctx, repo, owner, repoName, number, pr, hgithub.PRAuditPathSweep, reason)
 				c.info("automerge skip", "repo", repo, "pr", number, "reason", reason, "tier", tier)
 				result.Skipped++
@@ -428,6 +469,9 @@ func (c *Engine) SweepTrustedAuthorAutoMerges(ctx context.Context, opts AutoMerg
 	policy := c.currentTrustedAuthorPolicy()
 	result := &AutoMergeSweepResult{}
 	if !policy.Enabled {
+		// The lane merges nothing now: what it said it would merge is void
+		// (hivecommons/hive#19421).
+		c.forgetStageTrustedAuthorMerges("")
 		return result, nil
 	}
 	maxMerges := opts.MaxMerges
@@ -441,15 +485,23 @@ func (c *Engine) SweepTrustedAuthorAutoMerges(ctx context.Context, opts AutoMerg
 			break
 		}
 		owner, repoName := c.transport.SplitRepo(displayRepo)
-		if !policy.repoAllowed(displayRepo) || !opts.Targets.selectsRepo(owner+"/"+repoName) {
+		if !policy.repoAllowed(displayRepo) {
+			c.forgetStageTrustedAuthorMerges(owner + "/" + repoName)
+			continue
+		}
+		if !opts.Targets.selectsRepo(owner + "/" + repoName) {
 			continue
 		}
 		if !c.repoAutoMergeAllowed(displayRepo) {
+			c.forgetStageTrustedAuthorMerges(owner + "/" + repoName)
 			c.info("trusted-author automerge sweep skipped repo", "repo", displayRepo, "reason", "repo-auto-merge-disabled", "observe_only", c.stagePolicy().Enabled && c.repoObservedOnly(displayRepo))
 			c.observeAutoMergeOffRepo(ctx, stageLaneTrusted, displayRepo, opts.Targets, func(ctx context.Context, oc *Engine, owner, repoName string, pr *gh.PullRequest) (string, error) {
 				login := hgithub.SafeGetLogin(pr.GetUser())
 				if opts.SelfAuthoredLaneActive && oc.isTrustedBotLaneAuthor(login) {
 					return trustedBotLaneSkipReason, nil
+				}
+				if opts.SelfAuthoredLaneActive && oc.promotionLaneOwns(ctx, owner, repoName, pr) {
+					return promotionLaneSkipReason, nil
 				}
 				if lane, _ := oc.sweepLaneForAuthor(login); lane == stageLaneSelf {
 					return trustedAuthorReasonAppAuthored, nil
@@ -474,6 +526,9 @@ func (c *Engine) SweepTrustedAuthorAutoMerges(ctx context.Context, opts AutoMerg
 			login := hgithub.SafeGetLogin(pr.GetUser())
 			if opts.SelfAuthoredLaneActive && c.isTrustedBotLaneAuthor(login) {
 				return trustedBotLaneSkipReason
+			}
+			if opts.SelfAuthoredLaneActive && c.promotionLaneOwns(ctx, owner, repoName, pr) {
+				return promotionLaneSkipReason
 			}
 			if lane, _ := c.sweepLaneForAuthor(login); lane == stageLaneSelf {
 				return trustedAuthorReasonAppAuthored
@@ -524,6 +579,15 @@ func (c *Engine) SweepTrustedAuthorAutoMerges(ctx context.Context, opts AutoMerg
 				stage(trustedBotLaneSkipReason, false, nil)
 				continue
 			}
+			if opts.SelfAuthoredLaneActive && c.promotionLaneOwns(ctx, owner, repoName, pr) {
+				// A branch-promotion pull request whose head tree is the
+				// source branch's: the self-authored sweep's promotion lane
+				// owns it (automerge_promotion_lane.go).
+				c.info("automerge skip", "repo", displayRepo, "pr", number, "reason", promotionLaneSkipReason, "tier", "trusted-author")
+				result.Skipped++
+				stage(promotionLaneSkipReason, false, nil)
+				continue
+			}
 			if lane, _ := c.sweepLaneForAuthor(hgithub.SafeGetLogin(pr.GetUser())); lane == stageLaneSelf {
 				// The self-authored lane owns the App's own PRs, so hand
 				// off under this tier's own reason rather than a
@@ -538,6 +602,9 @@ func (c *Engine) SweepTrustedAuthorAutoMerges(ctx context.Context, opts AutoMerg
 			if reason := c.prefilterTrustedAuthorPR(owner, repoName, pr, policy); reason != "" {
 				c.info("automerge skip", "repo", displayRepo, "pr", number, "reason", reason, "tier", "trusted-author")
 				result.Skipped++
+				// A hold or exclude label, or an author no longer trusted:
+				// this lane will not merge the head (hivecommons/hive#19421).
+				c.noteStageTrustedAuthorMerges(owner, repoName, number, "", "")
 				stage(reason, false, nil)
 				continue
 			}
@@ -693,19 +760,43 @@ func (c *Engine) StartSelfAuthoredAutoMergeSweep(ctx context.Context, maxMerges 
 		close(done)
 		return done
 	}
-	if !acmmAllowed && !c.currentTrustedAuthorPolicy().Enabled && !c.currentContributorLanePolicy().Enabled {
+	forkPolicy := c.currentForkPRAutomationPolicy()
+	if !acmmAllowed && !c.currentTrustedAuthorPolicy().Enabled && !c.currentContributorLanePolicy().Enabled &&
+		!forkPolicy.OKToTestEnabled {
 		level := "unset"
 		if acmmLevel != nil {
 			level = fmt.Sprintf("%d", *acmmLevel)
 		}
 		c.info("self-authored auto-merge sweep disabled: acmm_level below minimum (or auto_merge.self_authored is off)",
 			"acmm_level", level, "min_acmm_level", selfMergeMinACMMLevel)
-		close(done)
+		if c.reviewRequestChanges == nil {
+			close(done)
+			return done
+		}
+		// No lane runs, but review_event: request_changes is wired: a
+		// trusted approval must still lift the hive's change request on an
+		// opted-in repo (hivecommons/hive#20137). The setting is read per
+		// repo on every pass, so a repo that opts in later is covered
+		// without a restart; with none opted in a pass makes no API call.
+		interval := selfAuthoredSweepInterval(len(c.transport.Repositories()))
+		go func() {
+			defer close(done)
+			c.runChangeRequestClearLoop(lowPriority(ctx), interval)
+		}()
+		c.info("request-changes clear loop started without the automerge lanes (idle until a repo sets review_event: request_changes)", "interval", interval)
 		return done
+	}
+	// While this sweep runs with the self-authored lane, the promotion lane
+	// runs too, and the other lanes, the merge relay and integration
+	// execution may name it (promotionLaneOwns).
+	running := func() {}
+	if acmmAllowed {
+		running = c.markSelfAuthoredLaneRunning()
 	}
 	if c.openPRs != nil {
 		go func() {
 			defer close(done)
+			defer running()
 			c.runEventDrivenSweep(ctx, maxMerges, acmmAllowed)
 		}()
 		c.info("automerge lanes started event-driven on the forgestate cache",
@@ -719,6 +810,7 @@ func (c *Engine) StartSelfAuthoredAutoMergeSweep(ctx context.Context, maxMerges 
 	ctx = lowPriority(ctx)
 	go func() {
 		defer close(done)
+		defer running()
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		c.sweepClock.armFloorEvery(c.now(), interval)
@@ -784,6 +876,10 @@ func (c *Engine) sweepPass(ctx context.Context, maxMerges int, acmmAllowed bool,
 	c.sweepClock.begin(cause, targets, c.now())
 	defer func() { c.sweepClock.end(c.now()) }()
 	result := &AutoMergeSweepResult{}
+	// Before any lane reads review state, and whether or not any lane may
+	// merge here: a trusted approval lifts the App's own change request on
+	// repos that set review_event: request_changes (hivecommons/hive#20137).
+	c.clearTrustedApprovedChangeRequests(ctx, targets)
 	if acmmAllowed {
 		var err error
 		result, err = c.SweepSelfAuthoredAutoMerges(ctx, AutoMergeSweepOptions{MaxMerges: maxMerges, Targets: targets})
@@ -805,6 +901,11 @@ func (c *Engine) sweepPass(ctx context.Context, maxMerges int, acmmAllowed bool,
 		remaining = DefaultAutoMergeSweepMaxMerges
 	}
 	remaining -= len(result.Merged)
+	if !c.currentTrustedAuthorPolicy().Enabled {
+		// The lane is not run at all: what it said it would merge is void
+		// (hivecommons/hive#19421).
+		c.forgetStageTrustedAuthorMerges("")
+	}
 	if remaining > 0 && c.currentTrustedAuthorPolicy().Enabled {
 		trustedResult, trustedErr := c.SweepTrustedAuthorAutoMerges(ctx, AutoMergeSweepOptions{MaxMerges: remaining, SelfAuthoredLaneActive: acmmAllowed, Targets: targets})
 		if trustedErr != nil {
@@ -825,7 +926,7 @@ func (c *Engine) sweepPass(ctx context.Context, maxMerges int, acmmAllowed bool,
 	}
 	remaining -= len(result.Merged)
 	if remaining > 0 && c.currentContributorLanePolicy().Enabled {
-		laneResult, laneErr := c.SweepContributorLaneAutoMerges(ctx, AutoMergeSweepOptions{MaxMerges: remaining, Targets: targets})
+		laneResult, laneErr := c.SweepContributorLaneAutoMerges(ctx, AutoMergeSweepOptions{MaxMerges: remaining, SelfAuthoredLaneActive: acmmAllowed, Targets: targets})
 		if laneErr != nil {
 			// A client hand-over or shutdown cancels the whole sweep. Do not
 			// report that expected interruption as a failed contributor pass,
@@ -845,6 +946,26 @@ func (c *Engine) sweepPass(ctx context.Context, maxMerges int, acmmAllowed bool,
 		}
 	}
 	c.releaseGoneLaneFronts(ctx, targets)
+	// Prow merge-gate self-satisfaction (P0-1): after the lanes have recorded
+	// their holds and before the stage pass, label green, conflict-free,
+	// soaked hive-owned/trusted PRs `lgtm`+`approved` so Tide can merge them without
+	// an operator tab. It never merges. Gated on the same L6 authority that
+	// allows self-merge, so an L4/L5 hive cannot approve its way past its
+	// hold policy.
+	if acmmAllowed {
+		// The pass reports itself: one INFO line per enabled pass with
+		// seen/skipped/applied, the repos swept and the stage-050 knob state,
+		// so a pass that applied nothing is not silent
+		// (hivecommons/hive#24861).
+		if _, selfErr := c.SweepSelfSatisfyMergeGate(ctx, AutoMergeSweepOptions{Targets: targets}); selfErr != nil {
+			c.warn("self-satisfy merge gate failed", "error", selfErr, "cause", cause)
+		}
+	}
+	if forkResult, forkErr := c.SweepForkPRAutomation(ctx, targets); forkErr != nil {
+		c.warn("fork-pr automation sweep failed", "error", forkErr, "cause", cause)
+	} else if forkResult.OKToTest > 0 {
+		c.info("fork-pr automation swept", "seen", forkResult.Seen, "ok_to_test", forkResult.OKToTest, "skipped", forkResult.Skipped)
+	}
 	if stageResult, stageErr := c.ApplyStageLabels(ctx); stageErr != nil {
 		c.warn("stage labels reconcile failed", "error", stageErr, "items", stageResult.Items, "writes", stageResult.Writes)
 	} else if stageResult.Writes+stageResult.Comments > 0 {

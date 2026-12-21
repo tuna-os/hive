@@ -3,7 +3,8 @@ package main
 import (
 	"context"
 
-	"github.com/hivecommons/hive/crux/pushbroker"
+	"github.com/hivecommons/crux/agentmode"
+	"github.com/hivecommons/crux/pushbroker"
 	"github.com/hivecommons/hive/pkg/github"
 )
 
@@ -59,7 +60,7 @@ func (b *boot) currentGitHubClient() *github.Client {
 // broker takes a pushbroker.TokenScoper interface, so a nil *AppAuth must be
 // left as a nil interface here rather than stored as a typed nil the minter's
 // nil check would miss.
-func appMinter(auth *github.AppAuth, tier string) pushbroker.GitHubAppMinter {
+func appMinter(auth *github.AppAuth, tier agentmode.TokenTier) pushbroker.GitHubAppMinter {
 	m := pushbroker.GitHubAppMinter{Tier: tier}
 	if auth != nil {
 		m.Auth = auth
@@ -76,6 +77,12 @@ func (b *boot) adoptGitHubClient(newClient *github.Client, newAppAuth *github.Ap
 	}
 	b.ghClient = newClient
 	b.appAuth = newAppAuth
+	if rec := activeRepoReconciler.Load(); rec != nil {
+		rec.SetGHClient(newClient)
+		if b.ctx != nil {
+			go rec.ReconcileAll(b.ctx)
+		}
+	}
 	// Provider consumers (metrics and fleet-stats collectors, the scheduler's
 	// triage commenter) see the new client on their next read.
 	b.publishGitHubClient(newClient)

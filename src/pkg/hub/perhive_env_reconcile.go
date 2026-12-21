@@ -132,6 +132,10 @@ func desiredPerHiveEnv(hiveID string) map[string]string {
 		// Without it in this list a rotation would also never converge the
 		// invite key, leaving it derived from a generation the hub has retired.
 		EnvInviteKey: provisionInviteKey(hiveID),
+		// The customers hub import match key. Hub-hosted spokes never hold the
+		// master, so this is how they obtain it; reconciled so a rotation
+		// converges it to the current generation.
+		EnvCustomerMatchKey: provisionCustomerMatchKey(hiveID),
 		// HIVE_SESSION_KEY is deliberately ABSENT (audit #3234 N2 follow-up).
 		// RESIDUAL-2 made it per-hive as defence-in-depth, but every lane that
 		// ever verified against it — F1 (Go legacy cookie lane), N3 (terminal
@@ -188,6 +192,7 @@ func perHiveEnvNames() []string {
 		EnvHeartbeatKey,
 		EnvTerminalKey,
 		EnvInviteKey,
+		EnvCustomerMatchKey,
 		EnvSSOPublicKey,
 		envSessionPublicKey,
 	}
@@ -667,6 +672,10 @@ func (s *HubServer) PerHiveEnvSnapshot() PerHiveEnvStatus {
 	if s == nil {
 		return out
 	}
+	// Snapshot the generation set BEFORE taking perHiveEnvMu: rotation holds
+	// keyGenerationsMu while it reads perHiveEnvMu (fleetObservation), so
+	// taking them in the other order here could deadlock.
+	gs := s.currentGenerations()
 	s.perHiveEnvMu.RLock()
 	defer s.perHiveEnvMu.RUnlock()
 	out.ConsideredHives = s.perHiveEnvConsidered
@@ -678,7 +687,6 @@ func (s *HubServer) PerHiveEnvSnapshot() PerHiveEnvStatus {
 	// sweep that admitted nobody has observed nothing, and "nothing observed"
 	// is not "everything observed".
 	out.FleetFullyObserved = out.ConsideredHives > 0 && out.UnreachableHives == 0
-	gs := s.keyGenerations
 	now := time.Now()
 	current, hasCurrent := gs.currentGeneration()
 	if hasCurrent {
@@ -883,7 +891,7 @@ func (s *HubServer) reconcilePerHiveEnv() {
 		}
 		// Attribute this hive to a generation from the SAME read that produced
 		// the drift list, so the two can never describe different moments.
-		gen, _ := perHiveEnvGeneration(s.keyGenerations.acceptableGenerations(time.Now()), liveEnv, h.ID)
+		gen, _ := perHiveEnvGeneration(s.currentGenerations().acceptableGenerations(time.Now()), liveEnv, h.ID)
 		// Record the observation from THIS read regardless of whether we go on
 		// to patch — the readiness surface must reflect the whole fleet even
 		// while remediation is rate-limited.

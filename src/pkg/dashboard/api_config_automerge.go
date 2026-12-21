@@ -149,13 +149,17 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 			Enabled           *bool `json:"enabled"`
 			MaxRebaseAttempts *int  `json:"max_rebase_attempts"`
 		} `json:"merge_train"`
-		NativeMergeQueue     *nativeQueueSettingsPatch `json:"native_merge_queue"`
-		SelfAuthored         *bool                     `json:"self_authored"`
-		MaxMerges            *int                      `json:"max_merges"`
-		MinHeadAge           *string                   `json:"min_head_age"`
-		RequiredChecks       []string                  `json:"required_checks"`
-		AllowUnprotectedBase []string                  `json:"allow_unprotected_base"`
-		NoCIOK               []string                  `json:"no_ci_ok"`
+		NativeMergeQueue *nativeQueueSettingsPatch `json:"native_merge_queue"`
+		SelfAuthored     *bool                     `json:"self_authored"`
+		MaxMerges        *int                      `json:"max_merges"`
+		MinHeadAge       *string                   `json:"min_head_age"`
+		RequiredChecks   []string                  `json:"required_checks"`
+		// RepoRequiredChecks maps owner/repo to that repo's
+		// auto_merge.repos.<repo>.required_checks override: a non-empty list
+		// sets it, null removes it (the repo falls back to the global list).
+		RepoRequiredChecks   map[string]*[]string `json:"repo_required_checks"`
+		AllowUnprotectedBase []string             `json:"allow_unprotected_base"`
+		NoCIOK               []string             `json:"no_ci_ok"`
 		// TrustedBotAuthors is the FULL desired list; an empty (non-nil) list
 		// disables the trusted-bot lane, absent leaves it untouched.
 		TrustedBotAuthors []string `json:"trusted_bot_authors"`
@@ -175,6 +179,10 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 		// RequireCurrentBase: an empty (non-nil) list clears it, absent
 		// leaves it untouched.
 		HumanMergeOwnerApproval []string `json:"human_merge_owner_approval"`
+		// Promotions is the FULL desired auto_merge.promotions map, replaced
+		// whole like HumanMergePinOnly: an empty (non-nil) map clears it, a
+		// repository with no rules is dropped, absent leaves it untouched.
+		Promotions map[string][]config.PromotionRule `json:"promotions"`
 		// TrustedBotSkipReview is auto_merge.trusted_bot_skip_review: the
 		// review swarm's verdict is advisory on the trusted-bot lane.
 		TrustedBotSkipReview *bool `json:"trusted_bot_skip_review"`
@@ -184,6 +192,10 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 		// DependencyBotAdoptEnabled is auto_merge.dependency_bot_adopt.enabled;
 		// flat for the same reason.
 		DependencyBotAdoptEnabled *bool `json:"dependency_bot_adopt_enabled"`
+		// DependencyBotRedIssueEnabled is
+		// auto_merge.dependency_bot_red_issue.enabled; flat for the same
+		// reason.
+		DependencyBotRedIssueEnabled *bool `json:"dependency_bot_red_issue_enabled"`
 		// RequireCurrentBaseDefault is auto_merge.require_current_base_default,
 		// the Features toggle "Merge only on current base" (#15335). Per-repo
 		// overrides travel on PUT /api/config/governor/repos.
@@ -214,6 +226,10 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 			// keep their override; the hive-wide value is never changed here.
 			WorkflowFenceScopeRepos map[string]*string `json:"workflow_fence_scope_repos"`
 		} `json:"contributor_lane"`
+
+		// QueueAwareBaseSync is auto_merge.queue_aware_base_sync: off,
+		// shadow or enforce (hivecommons/hive#22645).
+		QueueAwareBaseSync *string `json:"queue_aware_base_sync"`
 	}
 	if err := decodeBody(r, &body); err != nil {
 		jsonError(w, "invalid body", http.StatusBadRequest)
@@ -229,6 +245,14 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	var queueAwareBaseSync string
+	if body.QueueAwareBaseSync != nil {
+		queueAwareBaseSync = strings.ToLower(strings.TrimSpace(*body.QueueAwareBaseSync))
+		if err := (config.AutoMergeConfig{QueueAwareBaseSync: queueAwareBaseSync}).ValidateQueueAwareBaseSync(); err != nil || queueAwareBaseSync == "" {
+			jsonError(w, "queue_aware_base_sync must be off, shadow or enforce", http.StatusBadRequest)
+			return
+		}
 	}
 	if body.MaxMerges != nil && *body.MaxMerges < 0 {
 		jsonError(w, "max_merges must be 0 (default) or greater", http.StatusBadRequest)
@@ -292,6 +316,20 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		humanMergePinOnly = policies
+	}
+	var promotions map[string][]config.PromotionRule
+	if body.Promotions != nil {
+		rules, msg := s.autoMergePromotions(body.Promotions)
+		if msg != "" {
+			jsonError(w, msg, http.StatusBadRequest)
+			return
+		}
+		promotions = rules
+	}
+	repoRequiredChecks, err := normalizeRepoRequiredChecks(s.deps.Config.AutoMerge.Repos, body.RepoRequiredChecks)
+	if err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	var trustedAuthorRepos []string
 	var trustedAuthorLabels []string
@@ -404,6 +442,9 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 	if body.NativeMergeQueue != nil {
 		cfg.AutoMerge.NativeMergeQueue = nativeQueue
 	}
+	if body.QueueAwareBaseSync != nil {
+		cfg.AutoMerge.QueueAwareBaseSync = queueAwareBaseSync
+	}
 	if body.SelfAuthored != nil {
 		v := *body.SelfAuthored
 		cfg.AutoMerge.SelfAuthored = &v
@@ -423,6 +464,9 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		cfg.AutoMerge.RequiredChecks = checks
+	}
+	if body.RepoRequiredChecks != nil {
+		cfg.AutoMerge.Repos = repoRequiredChecks
 	}
 	if body.AllowUnprotectedBase != nil {
 		cfg.AutoMerge.AllowUnprotectedBase = normalizeAutoMergeRepoList(body.AllowUnprotectedBase)
@@ -448,6 +492,9 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 	if body.HumanMergeOwnerApproval != nil {
 		cfg.AutoMerge.HumanMergeOwnerApproval = humanMergeOwnerApproval
 	}
+	if body.Promotions != nil {
+		cfg.AutoMerge.Promotions = promotions
+	}
 	if body.TrustedBotSkipReview != nil {
 		v := *body.TrustedBotSkipReview
 		cfg.AutoMerge.TrustedBotSkipReview = &v
@@ -458,6 +505,9 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.DependencyBotAdoptEnabled != nil {
 		cfg.AutoMerge.DependencyBotAdopt.Enabled = *body.DependencyBotAdoptEnabled
+	}
+	if body.DependencyBotRedIssueEnabled != nil {
+		cfg.AutoMerge.DependencyBotRedIssue.Enabled = *body.DependencyBotRedIssueEnabled
 	}
 	if body.RequireCurrentBaseDefault != nil {
 		v := *body.RequireCurrentBaseDefault
@@ -525,11 +575,12 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.saveConfig(); err != nil {
 		s.logger.Error("failed to persist config after auto-merge update", "error", err)
-		// A pin-only exception lets PRs past a human-merge hold, so one that
+		// A pin-only exception lets PRs past a human-merge path, so one that
 		// cannot be saved is not left running until the next restart drops it.
 		// A per-repository fence scope can let workflow edits past the fence,
-		// so it is rolled back the same way.
-		if body.NativeMergeQueue != nil || body.MergeTrain != nil || body.HumanMergePinOnly != nil || len(fenceScopeChanges) > 0 {
+		// so it is rolled back the same way, and so is a promotion rule, which
+		// lets the promotion lane merge pull requests with no person.
+		if body.NativeMergeQueue != nil || body.MergeTrain != nil || body.HumanMergePinOnly != nil || body.Promotions != nil || body.RepoRequiredChecks != nil || len(fenceScopeChanges) > 0 {
 			cfg.AutoMerge = previousAutoMerge
 			if len(fenceScopeChanges) > 0 {
 				cfg.Project.RepoPolicies = previousRepoPolicies
@@ -541,10 +592,22 @@ func (s *Server) handleAutoMergePut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	auditKV := []string{"section", "auto_merge"}
+	// Which merge-policy fields changed, per repo: the history agents see in
+	// the kick's MERGE POLICY section (merge_policy_history.go).
+	auditKV = append(auditKV, mergePolicyAuditKV(previousAutoMerge, cfg.AutoMerge)...)
 	if len(fenceScopeChanges) > 0 {
 		auditKV = append(auditKV, "workflow_fence_scope_repos", strings.Join(fenceScopeChanges, "; "))
 	}
-	s.auditFromRequest(r, "config_auto_merge", auditDetail(auditKV...), "")
+	if len(body.RepoRequiredChecks) > 0 {
+		repos := make([]string, 0, len(body.RepoRequiredChecks))
+		for repo := range body.RepoRequiredChecks {
+			repos = append(repos, strings.TrimSpace(repo))
+		}
+		sort.Strings(repos)
+		auditKV = append(auditKV, "repo_required_checks", strings.Join(repos, ","))
+	}
+	s.auditFromRequest(r, configAutoMergeAction, auditDetail(auditKV...), "")
+	s.invalidateMergePolicyHistory()
 	s.refreshAndPersist()
 	jsonResponse(w, s.autoMergeSectionResponseWithBots(cfg))
 }
@@ -562,6 +625,12 @@ func autoMergeSectionResponse(cfg *config.Config) map[string]interface{} {
 	checks := am.RequiredChecks
 	if checks == nil {
 		checks = []string{}
+	}
+	repoChecks := map[string][]string{}
+	for repo, rc := range am.Repos {
+		if rc.RequiredChecks != nil {
+			repoChecks[repo] = append([]string{}, rc.RequiredChecks...)
+		}
 	}
 	allowUnprotected := am.AllowUnprotectedBase
 	if allowUnprotected == nil {
@@ -593,6 +662,15 @@ func autoMergeSectionResponse(cfg *config.Config) map[string]interface{} {
 		policy.Kinds = emptyIfNilStrings(policy.Kinds)
 		policy.TrustedAuthors = emptyIfNilStrings(policy.TrustedAuthors)
 		humanMergePinOnly[repo] = policy
+	}
+	promotions := make(map[string][]config.PromotionRule, len(am.Promotions))
+	for repo, rules := range am.Promotions {
+		out := make([]config.PromotionRule, 0, len(rules))
+		for _, rule := range rules {
+			rule.Authors = emptyIfNilStrings(rule.Authors)
+			out = append(out, rule)
+		}
+		promotions[repo] = out
 	}
 	projectRepos := make([]string, 0, len(cfg.Project.Repos))
 	for _, repo := range cfg.Project.Repos {
@@ -629,28 +707,56 @@ func autoMergeSectionResponse(cfg *config.Config) map[string]interface{} {
 	for _, o := range fenceOverrides {
 		contributorLaneFenceScopeRepos = append(contributorLaneFenceScopeRepos, map[string]interface{}{"repo": o.Repo, "workflow_fence_scope": o.Scope})
 	}
+	// Each project repository's auto-merge switch
+	// (project.repo_policies[].auto_merge, set by the repo card through POST
+	// /api/repos/auto-merge), read from the live config so the admin MCP
+	// repository.auto_merge preview, stale check and read-back see a toggle
+	// as soon as it is saved. /api/status carries the same switch, but in a
+	// snapshot rebuilt after the write (#11020). enabled is the effective
+	// value (config.RepoAutoMergeEnabled: off for every repository below
+	// min_acmm_level); value is the stored override, absent when unset.
+	repoAutoMergeRepos := make([]map[string]interface{}, 0, len(cfg.Project.Repos))
+	for _, repo := range cfg.Project.Repos {
+		full := config.QualifyRepo(cfg.Project.Org, repo)
+		if full == "" {
+			continue
+		}
+		entry := map[string]interface{}{"repo": full, "enabled": cfg.RepoAutoMergeEnabled(repo)}
+		if rp, ok := cfg.RepoPolicyFor(repo); ok && rp.AutoMerge != nil {
+			entry["value"] = *rp.AutoMerge
+		}
+		repoAutoMergeRepos = append(repoAutoMergeRepos, entry)
+	}
 	return map[string]interface{}{
-		"self_authored":                selfAuthored,
-		"self_authored_set":            am.SelfAuthored != nil,
-		"max_merges":                   am.MaxMerges,
-		"min_head_age":                 am.EffectiveMinHeadAge().String(),
-		"required_checks":              checks,
-		"allow_unprotected_base":       allowUnprotected,
-		"no_ci_ok":                     noCIOK,
-		"squash_only":                  squashOnly,
-		"require_current_base":         requireCurrentBase,
-		"human_merge_paths":            humanMergePaths,
-		"human_merge_pin_only":         humanMergePinOnly,
-		"human_merge_owner_approval":   humanMergeOwnerApproval,
-		"pin_only_kinds":               config.PinOnlyKinds,
-		"project_repos":                projectRepos,
-		"trusted_bot_authors":          trustedBots,
-		"trusted_bot_authors_set":      am.TrustedBotAuthors != nil,
-		"trusted_bot_skip_review":      am.TrustedBotSkipsReview(),
-		"bot_takeover_enabled":         am.BotTakeover.IsEnabled(),
-		"dependency_bot_adopt_enabled": am.DependencyBotAdopt.IsEnabled(),
-		"require_current_base_default": am.CurrentBaseDefaultEnabled(),
-		"skip_current_base":            emptyIfNilStrings(am.SkipCurrentBase),
+		"repo_auto_merge": map[string]interface{}{
+			"acmm_level":     cfg.ACMMLevelOrZero(),
+			"min_acmm_level": config.SelfMergeMinACMMLevel,
+			"repos":          repoAutoMergeRepos,
+		},
+		"self_authored":                    selfAuthored,
+		"self_authored_set":                am.SelfAuthored != nil,
+		"max_merges":                       am.MaxMerges,
+		"min_head_age":                     am.EffectiveMinHeadAge().String(),
+		"required_checks":                  checks,
+		"repo_required_checks":             repoChecks,
+		"allow_unprotected_base":           allowUnprotected,
+		"no_ci_ok":                         noCIOK,
+		"squash_only":                      squashOnly,
+		"require_current_base":             requireCurrentBase,
+		"human_merge_paths":                humanMergePaths,
+		"human_merge_pin_only":             humanMergePinOnly,
+		"human_merge_owner_approval":       humanMergeOwnerApproval,
+		"promotions":                       promotions,
+		"pin_only_kinds":                   config.PinOnlyKinds,
+		"project_repos":                    projectRepos,
+		"trusted_bot_authors":              trustedBots,
+		"trusted_bot_authors_set":          am.TrustedBotAuthors != nil,
+		"trusted_bot_skip_review":          am.TrustedBotSkipsReview(),
+		"bot_takeover_enabled":             am.BotTakeover.IsEnabled(),
+		"dependency_bot_adopt_enabled":     am.DependencyBotAdopt.IsEnabled(),
+		"dependency_bot_red_issue_enabled": am.DependencyBotRedIssue.IsEnabled(),
+		"require_current_base_default":     am.CurrentBaseDefaultEnabled(),
+		"skip_current_base":                emptyIfNilStrings(am.SkipCurrentBase),
 		"merge_train": map[string]interface{}{
 			"enabled":             am.MergeTrain.IsEnabled(),
 			"max_rebase_attempts": am.MergeTrain.EffectiveMaxRebaseAttempts(),
@@ -662,6 +768,8 @@ func autoMergeSectionResponse(cfg *config.Config) map[string]interface{} {
 			"skip_current_base_gate": am.NativeMergeQueue.SkipCurrentBaseGate,
 			"probe_ttl":              am.NativeMergeQueue.EffectiveProbeTTL().String(),
 		},
+		"queue_aware_base_sync":       am.EffectiveQueueAwareBaseSync(),
+		"queue_aware_base_sync_modes": config.QueueAwareBaseSyncModes,
 		"trusted_authors": map[string]interface{}{
 			"enabled":                   ta.Enabled,
 			"repos":                     trustedAuthorRepos,
@@ -768,6 +876,64 @@ func updateNativeQueueSettings(current config.NativeMergeQueueAutoMergeConfig, p
 	return next, nil
 }
 
+// normalizeRepoRequiredChecks returns a copy of current with the per-repo
+// required-check patch applied. Keys match existing entries
+// case-insensitively so an edit never creates a duplicate; new keys must be
+// exact owner/repo names. An empty list is rejected because YAML omitempty
+// would drop it on save: null is the way to fall back to the global list.
+func normalizeRepoRequiredChecks(current map[string]config.AutoMergeRepoConfig, patch map[string]*[]string) (map[string]config.AutoMergeRepoConfig, error) {
+	if patch == nil {
+		return current, nil
+	}
+	next := make(map[string]config.AutoMergeRepoConfig, len(current)+len(patch))
+	for k, v := range current {
+		next[k] = v
+	}
+	existingKey := func(repo string) (string, bool) {
+		for k := range next {
+			if strings.EqualFold(strings.TrimSpace(k), repo) {
+				return k, true
+			}
+		}
+		return "", false
+	}
+	for repo, list := range patch {
+		repo = strings.TrimSpace(repo)
+		key, exists := existingKey(repo)
+		if list == nil {
+			if exists {
+				delete(next, key)
+			}
+			continue
+		}
+		if !exists {
+			if !nativeQueueRepoPattern.MatchString(repo) || strings.HasSuffix(repo, "/.") || strings.HasSuffix(repo, "/..") {
+				return nil, fmt.Errorf("repo_required_checks keys must be exact owner/repo names")
+			}
+			key = repo
+		}
+		checks := make([]string, 0, len(*list))
+		seen := map[string]bool{}
+		for _, c := range *list {
+			c = strings.TrimSpace(c)
+			if c != "" && !seen[c] {
+				seen[c] = true
+				checks = append(checks, c)
+			}
+		}
+		if len(checks) == 0 {
+			return nil, fmt.Errorf("repo_required_checks[%s] must list at least one check; send null to use the global list", repo)
+		}
+		entry := next[key]
+		entry.RequiredChecks = checks
+		next[key] = entry
+	}
+	if len(next) == 0 {
+		return nil, nil
+	}
+	return next, nil
+}
+
 func syncAutoMergePolicyToGitHubClient(cfg *config.Config, ghClient *ghpkg.Client) {
 	if cfg == nil || ghClient == nil {
 		return
@@ -789,6 +955,7 @@ func syncAutoMergePolicyToGitHubClient(cfg *config.Config, ghClient *ghpkg.Clien
 	}
 	ghClient.SetHumanMergePinOnly(pinOnly)
 	ghClient.SetAutoMergeMinHeadAge(cfg.AutoMerge.EffectiveMinHeadAge())
+	ghClient.SetQueueAwareBaseSync(cfg.AutoMerge.EffectiveQueueAwareBaseSync(), cfg.AutoMerge.NativeMergeQueue.EffectiveProbeTTL())
 }
 
 func normalizeAutoMergeRepoList(repos []string) []string {
@@ -902,13 +1069,61 @@ func (s *Server) autoMergeHumanMergePaths(paths map[string][]string) (map[string
 	return out, ""
 }
 
+// autoMergePromotions validates auto_merge.promotions sent by the dashboard
+// or admin MCP. Keys follow autoMergeWatchedRepo (stored as owner/repo,
+// named once); each rule is trimmed and its authors de-duplicated; a
+// repository with no rules is dropped; every remaining repository's rules
+// must pass config.ValidatePromotionRules, the rule hive.yaml loads under.
+// A non-empty msg is the 400 to return.
+func (s *Server) autoMergePromotions(in map[string][]config.PromotionRule) (map[string][]config.PromotionRule, string) {
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := map[string][]config.PromotionRule{}
+	seen := map[string]bool{}
+	for _, k := range keys {
+		full, msg := s.autoMergeWatchedRepo("promotions", strings.TrimSpace(k))
+		if msg != "" {
+			return nil, msg
+		}
+		if seen[strings.ToLower(full)] {
+			return nil, "promotions names " + full + " twice"
+		}
+		seen[strings.ToLower(full)] = true
+		if len(in[k]) == 0 {
+			continue
+		}
+		rules := make([]config.PromotionRule, 0, len(in[k]))
+		for _, rule := range in[k] {
+			for _, a := range rule.Authors {
+				if strings.TrimSpace(a) == "" {
+					return nil, "promotions: " + full + ": authors entries must be non-empty logins"
+				}
+			}
+			rule = rule.Normalized()
+			rule.Authors = autoMergeDedupeStrings(rule.Authors)
+			rules = append(rules, rule)
+		}
+		if err := config.ValidatePromotionRules(full, rules); err != nil {
+			return nil, err.Error()
+		}
+		out[full] = rules
+	}
+	if len(out) == 0 {
+		return nil, ""
+	}
+	return out, ""
+}
+
 // autoMergeHumanMergePinOnly validates auto_merge.human_merge_pin_only sent by
 // the dashboard or admin MCP. Keys follow autoMergeWatchedRepo; each list is
 // trimmed and de-duplicated; a disabled entry with nothing in it is dropped;
 // the result must pass config.ValidateHumanMergePinOnly, the rule hive.yaml
 // loads under. An enabled entry the write adds or changes also needs
 // human_merge_paths for its repository (pathsAfter), because the exception
-// only ever lifts a human-merge-path hold: without one it would never apply.
+// only ever lifts the human-merge-path refusal: without one it would never apply.
 // A non-empty msg is the 400 to return.
 func (s *Server) autoMergeHumanMergePinOnly(in, current map[string]config.PinOnlyException, pathsAfter map[string][]string) (map[string]config.PinOnlyException, string) {
 	keys := make([]string, 0, len(in))

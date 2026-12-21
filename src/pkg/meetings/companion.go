@@ -47,6 +47,13 @@ const (
 	companionNameMax = 100
 	// maxCompanionReplyBytes bounds one outbox response from Quorum.
 	maxCompanionReplyBytes = 1 << 20
+	// CompanionDisclosureText is said once, before Betty's first spoken
+	// line, in a companion meeting the person allowed her to speak in: her
+	// voice comes out of their own microphone, so the room is told it is
+	// an AI assistant speaking.
+	CompanionDisclosureText = "Quick note before I answer: you are hearing an AI assistant, speaking through this person's microphone."
+	// ReplyTriggerDisclosure is the trigger recorded for that line.
+	ReplyTriggerDisclosure = "disclosure"
 )
 
 // CompanionInfo is what hive records about a companion meeting's consent.
@@ -56,6 +63,13 @@ type CompanionInfo struct {
 	ConsentVersion string    `json:"consent_version"`
 	AttestedBy     string    `json:"attested_by"`
 	AttestedAt     time.Time `json:"attested_at"`
+	// SpeechAllowed is the person's opt-in, for this meeting only, to let
+	// Betty speak through their microphone (hivecommons/hive#20615). It is
+	// never kept as a default for later meetings.
+	SpeechAllowed bool `json:"speech_allowed,omitempty"`
+	// DisclosedAt is when the spoken AI disclosure was said; nil until
+	// her first spoken line.
+	DisclosedAt *time.Time `json:"disclosed_at,omitempty"`
 }
 
 // CompanionStart starts a companion meeting.
@@ -67,6 +81,10 @@ type CompanionStart struct {
 	// be true: the person confirmed the participants were told.
 	ConsentVersion string
 	Attested       bool
+	// SpeechAllowed lets Betty speak in this meeting through the person's
+	// microphone (off by default). The meeting voice setting and
+	// meetings.voice_on_address still decide whether a reply is spoken.
+	SpeechAllowed bool
 	// User is the hive user starting it (the meeting's InvitedBy).
 	User string
 }
@@ -84,12 +102,42 @@ type CompanionLine struct {
 	At   string `json:"at"`
 }
 
+// CompanionSpeech is the spoken line Quorum synthesized for the companion
+// window to play on the host's own computer (contract "Companion audio",
+// Spoken replies). Audio is the base64 WAV clip and DurationMS its length in
+// whole milliseconds. hive relays it unchanged; it never decodes or plays it.
+type CompanionSpeech struct {
+	ID         int64  `json:"id"`
+	Text       string `json:"text"`
+	Audio      string `json:"audio"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
 // CompanionReplies is what the companion window polls: Betty's lines after
 // a cursor and the meeting's state (so the window notices a "betty leave").
+// Tone asks the window to play the listening chime now (say.tone; Quorum
+// sets it once per tone and only while the window is polling). Speech is a
+// clip waiting to be played and CancelSpeech the id of one to stop now
+// (barge-in); both are passed through exactly as Quorum sent them and are
+// absent when it sent neither.
 type CompanionReplies struct {
-	Lines   []CompanionLine `json:"lines"`
-	NextSeq int64           `json:"next_seq"`
-	State   State           `json:"state"`
+	Lines        []CompanionLine  `json:"lines"`
+	NextSeq      int64            `json:"next_seq"`
+	State        State            `json:"state"`
+	Tone         bool             `json:"tone"`
+	Speech       *CompanionSpeech `json:"speech,omitempty"`
+	CancelSpeech *int64           `json:"cancel_speech,omitempty"`
+}
+
+// CompanionPage is Quorum's /companion/outbox answer: the lines after a
+// cursor, the next cursor, whether a listening tone is waiting, and the
+// spoken clip or cancellation waiting for the window, if any.
+type CompanionPage struct {
+	Lines        []CompanionLine  `json:"lines"`
+	NextSeq      int64            `json:"next_seq"`
+	Tone         bool             `json:"tone"`
+	Speech       *CompanionSpeech `json:"speech,omitempty"`
+	CancelSpeech *int64           `json:"cancel_speech,omitempty"`
 }
 
 // ChunkGapError is an out-of-order chunk; Expected is the seq to send next.
@@ -115,7 +163,7 @@ var (
 // Quorum fakes of other tests stay as they are.
 type CompanionQuorum interface {
 	CompanionAudio(ctx context.Context, nativeID, channel string, seq int, pcm []byte) (CompanionChunk, error)
-	CompanionOutbox(ctx context.Context, nativeID string, after int64) ([]CompanionLine, int64, error)
+	CompanionOutbox(ctx context.Context, nativeID string, after int64) (CompanionPage, error)
 }
 
 // IsCompanionChannel reports whether ch is a companion audio channel.
@@ -156,12 +204,62 @@ func (m *Manager) StartCompanion(ctx context.Context, req CompanionStart) (Meeti
 		host = user
 	}
 	now := m.opts.Now()
+	// Without the opt-in a companion meeting stays text-only. With it the
+	// meeting starts with voice on, like a join that asked for voice; it is
+	// not VoiceCapable, which describes a bot in the call and governs the
+	// consent notice, so the notice stays a chat line in the window.
 	mt := Meeting{
 		ID: newMeetingID(), Platform: PlatformCompanion, Title: title, InvitedBy: user, State: StateRequested,
-		Companion: &CompanionInfo{App: app, ConsentVersion: req.ConsentVersion, AttestedBy: user, AttestedAt: now},
+		VoiceEnabled: req.SpeechAllowed,
+		Companion: &CompanionInfo{App: app, ConsentVersion: req.ConsentVersion, AttestedBy: user, AttestedAt: now,
+			SpeechAllowed: req.SpeechAllowed},
 		CreatedAt: now, UpdatedAt: now,
 	}
-	return m.start(ctx, mt, JoinArgs{Platform: PlatformCompanion, DisplayName: m.opts.BotName, HostName: host})
+	return m.start(ctx, mt, JoinArgs{Platform: PlatformCompanion, DisplayName: m.opts.BotName, HostName: host,
+		SpeechAllowed: req.SpeechAllowed})
+}
+
+// companionSpeech reports whether a companion meeting allows speech; true
+// for every other platform.
+func companionSpeech(mt Meeting) bool {
+	return mt.Platform != PlatformCompanion || (mt.Companion != nil && mt.Companion.SpeechAllowed)
+}
+
+// errCompanionTextOnly is say on a companion meeting started without the
+// speech opt-in: answered as Quorum would, so the line goes to chat.
+var errCompanionTextOnly = &ToolError{Tool: "say", Code: CodePlatformUnavailable,
+	Message: "this companion meeting was started without speech"}
+
+// discloseSpeech says CompanionDisclosureText once, before the first spoken
+// line of a companion meeting with speech allowed, and records it in the
+// transcript. An error means the disclosure was not said, so the line that
+// asked for it must not be spoken either (it falls back to chat).
+func (m *Manager) discloseSpeech(ctx context.Context, mt Meeting) error {
+	if mt.Platform != PlatformCompanion {
+		return nil
+	}
+	m.discloseMu.Lock()
+	defer m.discloseMu.Unlock()
+	cur, err := m.opts.Store.Get(mt.ID)
+	if err != nil {
+		return err
+	}
+	if cur.Companion == nil || cur.Companion.DisclosedAt != nil {
+		return nil
+	}
+	start := time.Now()
+	if _, err := m.say(ctx, cur.NativeID, CompanionDisclosureText); err != nil {
+		m.log.Info("[meetings] companion: AI disclosure not spoken", "meeting", mt.ID, "error", err)
+		return err
+	}
+	m.RecordReply(mt.ID, CompanionDisclosureText, ReplyKindVoice, ReplyTriggerDisclosure, time.Time{}, time.Since(start), nil)
+	now := m.opts.Now()
+	_, err = m.update(mt.ID, nil, func(x *Meeting) {
+		if x.Companion != nil {
+			x.Companion.DisclosedAt = &now
+		}
+	})
+	return err
 }
 
 // companionMeeting loads a companion meeting user may use.
@@ -220,15 +318,28 @@ func (m *Manager) CompanionReplies(ctx context.Context, id, user string, asOwner
 	if err != nil {
 		return CompanionReplies{}, err
 	}
-	lines, next, err := cq.CompanionOutbox(ctx, mt.NativeID, after)
+	page, err := cq.CompanionOutbox(ctx, mt.NativeID, after)
 	if err != nil {
 		return CompanionReplies{}, err
 	}
-	if lines != nil {
-		out.Lines = lines
+	if page.Lines != nil {
+		out.Lines = page.Lines
 	}
-	out.NextSeq = next
+	out.NextSeq, out.Tone = page.NextSeq, page.Tone
+	// Speech and CancelSpeech go through unchanged; nil stays absent.
+	out.Speech, out.CancelSpeech = page.Speech, page.CancelSpeech
 	return out, nil
+}
+
+// CompanionTurn checks the companion's additive smart-turn hint
+// (hivecommons/hive#22308) against companion meeting id. The hint is
+// advisory: it is not stored and never ends a turn or changes the meeting.
+func (m *Manager) CompanionTurn(id, user string, asOwner bool, channel string, seq int, probability float64) error {
+	if !IsCompanionChannel(channel) || seq < 0 || !(probability >= 0 && probability <= 1) {
+		return fmt.Errorf("%w: channel must be call or mic, seq non-negative and probability from 0 to 1", ErrInvalidRequest)
+	}
+	_, err := m.companionMeeting(id, user, asOwner)
+	return err
 }
 
 // EndCompanion ends a companion meeting (the person stopped capturing).
@@ -305,25 +416,23 @@ func (c *Client) CompanionAudio(ctx context.Context, nativeID, channel string, s
 	return out, nil
 }
 
-// CompanionOutbox reads Quorum's /companion/outbox after a cursor.
-func (c *Client) CompanionOutbox(ctx context.Context, nativeID string, after int64) ([]CompanionLine, int64, error) {
+// CompanionOutbox reads Quorum's /companion/outbox after a cursor. An
+// older Quorum without the tone answers no "tone", which reads as false.
+func (c *Client) CompanionOutbox(ctx context.Context, nativeID string, after int64) (CompanionPage, error) {
 	q := url.Values{"meeting_id": {nativeID}, "after": {strconv.FormatInt(max(after, 0), 10)}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/companion/outbox?"+q.Encode(), nil)
 	if err != nil {
-		return nil, 0, err
+		return CompanionPage{}, err
 	}
 	body, err := c.companionDo(req, "companion/outbox")
 	if err != nil {
-		return nil, 0, err
+		return CompanionPage{}, err
 	}
-	var out struct {
-		Lines   []CompanionLine `json:"lines"`
-		NextSeq int64           `json:"next_seq"`
-	}
+	var out CompanionPage
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, 0, fmt.Errorf("quorum companion/outbox: %w", err)
+		return CompanionPage{}, fmt.Errorf("quorum companion/outbox: %w", err)
 	}
-	return out.Lines, out.NextSeq, nil
+	return out, nil
 }
 
 var _ CompanionQuorum = (*Client)(nil)

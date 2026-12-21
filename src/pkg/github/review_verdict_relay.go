@@ -18,6 +18,7 @@ import (
 
 	gh "github.com/google/go-github/v72/github"
 
+	"github.com/hivecommons/hive/pkg/outputschema"
 	"github.com/hivecommons/hive/pkg/review"
 )
 
@@ -111,19 +112,35 @@ func (c *Client) recordReviewVerdict(ctx context.Context, req ReviewRequest, dir
 			report.RedundantOf = redundantOf
 		}
 		report.PermissionsTighteningOnly = tightening
-		if reason, unread := review.UnreadableReviewReason(report); unread {
-			// A rate limit kept the reviewer from reading the PR: that is
-			// no verdict, not a requires_human. Nothing is recorded, so no
-			// person is asked and no security hold is claimed; the dispatch
-			// row stays open, expires after review.pending_ttl, and the
-			// planner asks again (projectbluefin/testsuite#1116).
+		if emptyRecordOnlyChangeRequest(req, report) {
+			// A change request with no findings and no comment gives the
+			// fixer nothing to fix: recorded, it spent every review-fix
+			// attempt on a placeholder (hivecommons/hive#23392). It is no
+			// verdict, like an unreadable review: the dispatch row stays
+			// open, expires after review.pending_ttl, and the planner asks
+			// this perspective again; review.max_redispatch bounds the
+			// re-asks, so a reviewer that keeps doing it reaches a person.
+			c.logger.Warn("review-request watcher: changes_requested with no findings and no comment not recorded as a verdict; the perspective is re-asked after the pending TTL",
+				slog.String("repo", req.Repo), slog.Int("number", req.Number),
+				slog.String("perspective", string(report.Perspective)),
+				slog.String("agent", req.Agent))
+			continue
+		}
+		reason, capStopped, setAside := c.reviewSetAsideReason(req, report, time.Now().UTC())
+		if setAside && !capStopped {
+			// A rate limit, or a gh refused for want of the agent's token,
+			// kept the reviewer from reading the PR: that is no verdict,
+			// not a requires_human. Nothing is recorded, so no person is
+			// asked and no security hold is claimed; the dispatch row stays
+			// open, expires after review.pending_ttl, and the planner asks
+			// again (projectbluefin/testsuite#1116).
 			c.logger.Info("review-request watcher: unreadable review not recorded as a verdict; the perspective is re-asked after the pending TTL",
 				slog.String("repo", req.Repo), slog.Int("number", req.Number),
 				slog.String("perspective", string(report.Perspective)),
 				slog.String("agent", req.Agent), slog.String("reason", reason))
 			continue
 		}
-		if reason, stopped := c.capStoppedReview(req, report, time.Now().UTC()); stopped {
+		if setAside {
 			// The proxy refused this agent's GitHub reads after the
 			// perspective was asked (its hourly cap or the reserve floor),
 			// so the requires_human is what a cut-short session says, in
@@ -149,6 +166,217 @@ func (c *Client) recordReviewVerdict(ctx context.Context, req ReviewRequest, dir
 		c.notifyReviewVerdict(req.Repo, req.Number)
 	}
 	return recorded
+}
+
+// emptyRecordOnlyChangeRequest reports whether report, carried by a
+// record_verdict request with no body, asks for changes without naming any
+// (review.EmptyChangeRequest). A posted review keeps its verdict: its
+// comment is in the PR conversation for the fixer to read.
+func emptyRecordOnlyChangeRequest(req ReviewRequest, report review.PerspectiveReport) bool {
+	return strings.EqualFold(strings.TrimSpace(req.Event), ReviewEventRecordVerdict) &&
+		strings.TrimSpace(req.Body) == "" && review.EmptyChangeRequest(report)
+}
+
+// reviewSetAsideReason reports whether the relay sets report aside as no
+// verdict: the reviewer could not read the PR (review.UnreadableReviewReason)
+// or the hive proxy cut its session short (capStoppedReview). capStopped
+// says which. recordReviewVerdict and the review-request watcher both ask
+// it, so a review the relay will not record is not posted either
+// (hivecommons/hive#22721).
+func (c *Client) reviewSetAsideReason(req ReviewRequest, report review.PerspectiveReport, now time.Time) (reason string, capStopped, ok bool) {
+	if reason, unread := review.UnreadableReviewReason(report); unread {
+		return reason, false, true
+	}
+	if reason, stopped := c.capStoppedReview(req, report, now); stopped {
+		return reason, true, true
+	}
+	return "", false, false
+}
+
+// unreadableReviewRequest reports whether every perspective req's verdict
+// report carries is one the relay sets aside as no verdict
+// (reviewSetAsideReason), with the body's markers applied the way
+// recordReviewVerdict applies them. Such a review must not reach the PR: it
+// says HUMAN DECISION NEEDED and @-mentions people about a head nobody read,
+// fills the head's per-head review slot, and stands after the re-asked
+// perspectives answer (hivecommons/hive#22721). A request with no report, or
+// with one perspective the relay would record, is not one.
+func (c *Client) unreadableReviewRequest(req ReviewRequest, now time.Time) ([]string, bool) {
+	raw := strings.TrimSpace(req.Report)
+	if raw == "" {
+		return nil, false
+	}
+	reports, err := review.ValidateReportsFor([]byte(raw), c.perspectives)
+	if err != nil || len(reports) == 0 {
+		return nil, false
+	}
+	decisionRequested, decisionQuestion := reviewDecisionRequestFromBody(req.Body)
+	decisionRiskHigh := reviewDecisionRiskHighFromBody(req.Body)
+	redundantOf := reviewRedundantOfNumber(req.Body)
+	if redundantOf == 0 && decisionRequested {
+		redundantOf = review.AlreadyLandedPR(0, decisionQuestion)
+	}
+	reasons := make([]string, 0, len(reports))
+	for _, report := range reports {
+		if decisionRequested {
+			report.DecisionRequested = true
+			report.DecisionQuestion = decisionQuestion
+			report.DecisionRiskHigh = decisionRiskHigh
+			report.Verdict = review.VerdictRequiresHuman
+		}
+		if redundantOf > 0 {
+			report.RedundantOf = redundantOf
+		}
+		reason, _, ok := c.reviewSetAsideReason(req, report, now)
+		if !ok {
+			return nil, false
+		}
+		reasons = append(reasons, string(report.Perspective)+": "+reason)
+	}
+	return reasons, true
+}
+
+// sameHeadStanding is one perspective of a review request whose verdict the
+// relay would refuse, with the stricter verdict that stands on the head.
+type sameHeadStanding struct {
+	Perspective review.Perspective
+	Verdict     review.Verdict
+}
+
+func (s sameHeadStanding) String() string { return fmt.Sprintf("%s: %s", s.Perspective, s.Verdict) }
+
+// sameHeadStricterVerdicts lists the perspectives of req's verdict the relay
+// would not record because a stricter verdict for the same head stands
+// (review.KeepsPriorReport), with that verdict. It records nothing. The
+// watcher calls it before it posts: a review whose verdict will be refused
+// must not land on GitHub as written, where an approve would sit over the
+// hive's own "needs a person" review and the posted-review ledger would mark
+// the head approved. Only perspectives with a stricter report already on
+// file pay for the binding, so a first review costs one directory read.
+func (c *Client) sameHeadStricterVerdicts(ctx context.Context, req ReviewRequest, dir string) []sameHeadStanding {
+	raw := strings.TrimSpace(req.Report)
+	if raw == "" {
+		return nil
+	}
+	dir = review.ReportDir(dir)
+	reports, err := review.ValidateReportsFor([]byte(raw), c.perspectives)
+	if err != nil {
+		return nil
+	}
+	stored := storedStricterPerspectives(dir, req.Repo, req.Number)
+	if len(stored) == 0 {
+		return nil
+	}
+	decisionRequested, decisionQuestion := reviewDecisionRequestFromBody(req.Body)
+	var prSnapshot func() reviewedPRSnapshot
+	var kept []sameHeadStanding
+	for _, report := range reports {
+		if decisionRequested {
+			report.DecisionRequested = true
+			report.DecisionQuestion = decisionQuestion
+			report.Verdict = review.VerdictRequiresHuman
+		}
+		if !stored[report.Perspective] {
+			continue
+		}
+		if _, _, setAside := c.reviewSetAsideReason(req, report, time.Now().UTC()); setAside {
+			continue
+		}
+		if prSnapshot == nil {
+			prSnapshot = c.reviewedPRSnapshotFunc(ctx, req)
+		}
+		prepared, path, _, ok := c.prepareOneVerdict(ctx, req, report, dir, func() string { return prSnapshot().Head }, prSnapshot, true)
+		if !ok {
+			continue
+		}
+		if prior, priorAt, ok := review.ReadReportFile(path); ok && review.KeepsPriorReport(prior, priorAt, prepared) {
+			kept = append(kept, sameHeadStanding{Perspective: prepared.Perspective, Verdict: prior.Verdict})
+		}
+	}
+	return kept
+}
+
+// sameHeadAcceptedFindingsBody is the review body for a request some of whose
+// perspectives the relay refuses (sameHeadStricterVerdicts): one line saying
+// the stricter verdict on the head still stands, then the findings of the
+// perspectives it accepts. ok is false when those carry nothing to post (all
+// approve, no in-scope finding): then the review is not posted at all.
+func sameHeadAcceptedFindingsBody(req ReviewRequest, kept []sameHeadStanding, perspectives review.PerspectiveSet) (string, bool) {
+	reports, err := review.ValidateReportsFor([]byte(strings.TrimSpace(req.Report)), perspectives)
+	if err != nil {
+		return "", false
+	}
+	refused := map[review.Perspective]bool{}
+	standing := make([]string, 0, len(kept))
+	for _, k := range kept {
+		refused[k.Perspective] = true
+		standing = append(standing, k.String())
+	}
+	var b strings.Builder
+	carries := false
+	for _, r := range reports {
+		if refused[r.Perspective] {
+			continue
+		}
+		var inScope []outputschema.Finding
+		for _, f := range r.Findings {
+			if review.InScopeFinding(f) {
+				inScope = append(inScope, f)
+			}
+		}
+		if r.Verdict == review.VerdictApprove && len(inScope) == 0 {
+			continue
+		}
+		carries = true
+		fmt.Fprintf(&b, "\n\n**%s** (%s)", r.Perspective, r.Verdict)
+		if summary := strings.TrimSpace(r.Summary); summary != "" {
+			b.WriteString(": " + summary)
+		}
+		for _, f := range inScope {
+			fmt.Fprintf(&b, "\n- [%s] %s", f.Severity, strings.TrimSpace(f.Title))
+			if f.File != "" {
+				if f.Line > 0 {
+					fmt.Fprintf(&b, " (`%s:%d`)", f.File, f.Line)
+				} else {
+					fmt.Fprintf(&b, " (`%s`)", f.File)
+				}
+			}
+			if summary := strings.TrimSpace(f.Summary); summary != "" {
+				b.WriteString(": " + summary)
+			}
+		}
+	}
+	if !carries {
+		return "", false
+	}
+	return "The stricter verdict on this head still stands (" + strings.Join(standing, ", ") +
+		"); a later review of the same head does not replace it. This review carries only the other perspectives' findings." + b.String(), true
+}
+
+// storedStricterPerspectives is the perspectives that have a requires_human,
+// changes_requested or reject report on file for the PR, whatever its head.
+func storedStricterPerspectives(dir, repo string, number int) map[review.Perspective]bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	prefix := strings.ToLower(review.ReportFilePrefix(repo, number))
+	var out map[review.Perspective]bool
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(strings.ToLower(name), prefix) || !strings.HasSuffix(name, review.ReviewReportFileSuffix) {
+			continue
+		}
+		prior, _, ok := review.ReadReportFile(filepath.Join(dir, name))
+		if !ok || !review.SettledNonApprove(prior.Verdict) {
+			continue
+		}
+		if out == nil {
+			out = map[review.Perspective]bool{}
+		}
+		out[prior.Perspective] = true
+	}
+	return out
 }
 
 // canonicalVerdictHead returns the head SHA a verdict is stored under. The
@@ -207,8 +435,9 @@ type reviewedPRSnapshot struct {
 }
 
 // reviewedPRSnapshotFunc returns a memoized lookup of req's PR head SHA and
-// body digest: one REST call per relayed request at most, and none when
-// nothing asks. A fetch failure is logged once and yields an empty snapshot.
+// body digest through the forge-neutral PR reader (verdictPRReader): one read
+// per relayed request at most, and none when nothing asks. A fetch failure is
+// logged once and yields an empty snapshot.
 func (c *Client) reviewedPRSnapshotFunc(ctx context.Context, req ReviewRequest) func() reviewedPRSnapshot {
 	var (
 		snap    reviewedPRSnapshot
@@ -219,25 +448,33 @@ func (c *Client) reviewedPRSnapshotFunc(ctx context.Context, req ReviewRequest) 
 			return snap
 		}
 		fetched = true
-		if c == nil || c.client == nil {
+		reader := c.verdictPRReader()
+		repo := strings.TrimSpace(req.Repo)
+		if reader == nil || repo == "" || req.Number <= 0 {
 			return snap
 		}
-		owner, name := c.splitRepo(strings.TrimSpace(req.Repo))
-		if owner == "" || name == "" || req.Number <= 0 {
-			return snap
-		}
-		pr, _, err := c.client.PullRequests.Get(WithRESTCaller(ctx, "hive:review_verdict_relay"), owner, name, req.Number)
-		if err != nil || pr == nil {
+		pr, err := reader.ReviewedPR(ctx, repo, req.Number)
+		if err != nil {
+			// Carry the error: without it the fleet feed saw only the bare
+			// message and could not tell a throttled 403/429, a revoked
+			// credential (401), a repo the installation cannot see (404) or a
+			// transient forge failure apart, so a run of them filed as
+			// unclassified_error_repeated (hivecommons/hive#21060). With the
+			// error attached the shared feed filters apply (rate limit dropped,
+			// 401 -> github_credentials_rejected) and a persistent non-throttle
+			// failure lands in github_fetch_transient. The verdict is still
+			// recorded; only the bound head and body digest are lost.
 			c.logger.Warn("review-request watcher: could not fetch PR to bind verdict head and body digest",
-				slog.String("repo", req.Repo), slog.Int("number", req.Number))
+				slog.String("repo", req.Repo), slog.Int("number", req.Number),
+				slog.String("error", err.Error()))
 			return snap
 		}
 		snap = reviewedPRSnapshot{
-			Head:       strings.TrimSpace(pr.GetHead().GetSHA()),
-			BodyDigest: review.PullRequestBodyDigest(pr.GetTitle(), pr.GetBody()),
-			Author:     safeGetLogin(pr.GetUser()),
-			Base:       strings.TrimSpace(pr.GetBase().GetRef()),
-			Supersedes: prSupersedesNumberOrZero(pr.GetBody()),
+			Head:       strings.TrimSpace(pr.HeadSHA),
+			BodyDigest: review.PullRequestBodyDigest(pr.Title, pr.Body),
+			Author:     strings.TrimSpace(pr.Author),
+			Base:       strings.TrimSpace(pr.Base),
+			Supersedes: prSupersedesNumberOrZero(pr.Body),
 		}
 		return snap
 	}
@@ -287,7 +524,7 @@ func (c *Client) workflowPermissionsTighteningOnly(ctx context.Context, req Revi
 			if f == nil {
 				continue
 			}
-			files = append(files, review.ChangedFile{Path: f.GetFilename(), Status: f.GetStatus(), Patch: f.GetPatch()})
+			files = append(files, review.ChangedFile{Path: f.GetFilename(), Status: f.GetStatus(), Patch: f.GetPatch(), PreviousPath: f.GetPreviousFilename()})
 		}
 		if resp == nil || resp.NextPage == 0 {
 			complete = true
@@ -433,24 +670,97 @@ func (c *Client) logVerdictDispatchRefusal(ctx context.Context, req ReviewReques
 // the report as stored, whether it was, and whether it was bound to a review
 // dispatch rather than admitted as advisory.
 func (c *Client) writeOneVerdict(ctx context.Context, req ReviewRequest, report review.PerspectiveReport, dir string, prHead func() string, prSnapshot func() reviewedPRSnapshot) (review.PerspectiveReport, bool, bool) {
+	report, path, auth, ok := c.prepareOneVerdict(ctx, req, report, dir, prHead, prSnapshot, false)
+	if !ok {
+		return report, false, false
+	}
+
+	// The file is per perspective, not per run: a second automatic review
+	// of the same head would overwrite the first. A less strict verdict does
+	// not replace a requires_human, changes_requested or reject on the same
+	// head unless its review was dispatched after that verdict arrived
+	// (review.KeepsPriorReport; projectbluefin/dakota-iso#376 merged on the
+	// later approve).
+	if prior, priorAt, ok := review.ReadReportFile(path); ok && review.KeepsPriorReport(prior, priorAt, report) {
+		c.logger.Info("review-request watcher: verdict not recorded: a later automatic review of the same head does not replace a stricter verdict",
+			slog.String("repo", report.Repo), slog.Int("number", report.Number),
+			slog.String("perspective", string(report.Perspective)),
+			slog.String("head", report.HeadSHA),
+			slog.String("kept_verdict", string(prior.Verdict)),
+			slog.String("verdict", string(report.Verdict)),
+			slog.String("agent", req.Agent),
+			slog.Bool("dispatched", auth.Dispatched))
+		return report, false, false
+	}
+
+	// The arrival time travels inside the report (review.ReportArrival), so
+	// a copied or restored report dir, which rewrites modification times,
+	// cannot reorder it against a later dispatch.
+	report.ReceivedAt = time.Now().UTC()
+
+	// Re-marshalled from the validated struct rather than written through from
+	// the request. One array element is not a standalone document, and the
+	// collector reads each file as one report; re-marshalling also drops the
+	// descriptive extra keys models add, which ValidateReport tolerates but
+	// nothing downstream reads, and carries the bound head SHA above.
+	raw, err := json.Marshal(report)
+	if err != nil {
+		c.logger.Warn("review-request watcher: could not serialize verdict",
+			slog.String("perspective", string(report.Perspective)), slog.String("error", err.Error()))
+		return report, false, false
+	}
+
+	// Write-then-rename: review.Collect scans this dir on its own schedule and
+	// must never observe a half-written report.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		c.logger.Warn("review-request watcher: could not write verdict",
+			slog.String("path", path), slog.String("error", err.Error()))
+		return report, false, false
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		c.logger.Warn("review-request watcher: could not commit verdict",
+			slog.String("path", path), slog.String("error", err.Error()))
+		return report, false, false
+	}
+	c.logger.Info("review-request watcher: verdict recorded",
+		slog.String("repo", report.Repo), slog.Int("number", report.Number),
+		slog.String("perspective", string(report.Perspective)),
+		slog.String("verdict", string(report.Verdict)),
+		slog.String("path", path))
+	return report, true, auth.Dispatched
+}
+
+// prepareOneVerdict binds one perspective's verdict to its dispatch and
+// stamps it the way the relay stores it (head, body digest, authorship,
+// review head, reporter, dispatch time), returning the report, the file it
+// is stored under, and the binding. ok is false when the verdict is refused.
+// dryRun binds without side effects or refusal logs: the watcher's check
+// before it posts a review (sameHeadStricterVerdicts).
+func (c *Client) prepareOneVerdict(ctx context.Context, req ReviewRequest, report review.PerspectiveReport, dir string, prHead func() string, prSnapshot func() reviewedPRSnapshot, dryRun bool) (review.PerspectiveReport, string, verdictAuthorization, bool) {
 	// The verdict must be about the PR that was actually reviewed. Without this
 	// an agent authorized to comment on one PR could record a binding
 	// requires_human/reject verdict against any other PR in the fleet.
 	if !strings.EqualFold(strings.TrimSpace(report.Repo), strings.TrimSpace(req.Repo)) || report.Number != req.Number {
-		c.logger.Warn("review-request watcher: verdict target does not match reviewed PR, discarded",
-			slog.String("reviewed", fmt.Sprintf("%s#%d", req.Repo, req.Number)),
-			slog.String("claimed", fmt.Sprintf("%s#%d", report.Repo, report.Number)),
-			slog.String("agent", req.Agent))
-		return report, false, false
+		if !dryRun {
+			c.logger.Warn("review-request watcher: verdict target does not match reviewed PR, discarded",
+				slog.String("reviewed", fmt.Sprintf("%s#%d", req.Repo, req.Number)),
+				slog.String("claimed", fmt.Sprintf("%s#%d", report.Repo, report.Number)),
+				slog.String("agent", req.Agent))
+		}
+		return report, "", verdictAuthorization{}, false
 	}
 	// Bind to a real dispatch record. A combined review answers one kick with
 	// several verdicts, so each element is checked on its own: the dispatch is
 	// recorded per perspective, and a perspective nothing dispatched is refused
 	// here exactly as it would be for a single-object verdict.
-	auth := c.verdictDispatchAuthorizedAt(ctx, report, req, prSnapshot)
+	auth := c.verdictDispatchAuthorizedFor(ctx, report, req, prSnapshot, dryRun)
 	if !auth.OK {
-		c.logVerdictDispatchRefusal(ctx, req, report, auth.Reason)
-		return report, false, false
+		if !dryRun {
+			c.logVerdictDispatchRefusal(ctx, req, report, auth.Reason)
+		}
+		return report, "", auth, false
 	}
 	// A dispatched verdict is stored under the head its dispatch record names,
 	// whatever the reviewer wrote: the match above already proved the two
@@ -495,6 +805,24 @@ func (c *Client) writeOneVerdict(ctx context.Context, req ReviewRequest, report 
 	report.Head = auth.ReviewHead
 	report.Decided = auth.Decided
 	report.ReporterAgent = strings.TrimSpace(req.Agent)
+	if meta := c.attributionMeta(req.Agent); req.Agent != "" {
+		if strings.TrimSpace(report.ReviewModel) == "" && strings.TrimSpace(meta.Model) != "" {
+			report.ReviewModel = strings.TrimSpace(meta.Model)
+		}
+		if strings.TrimSpace(report.HarnessName) == "" {
+			if t := strings.TrimSpace(meta.Tool); t != "" {
+				report.HarnessName = t
+			} else if b := strings.TrimSpace(meta.Backend); b != "" {
+				report.HarnessName = b
+			}
+		}
+		if strings.TrimSpace(report.HarnessVersion) == "" && strings.TrimSpace(meta.ToolVersion) != "" {
+			report.HarnessVersion = strings.TrimSpace(meta.ToolVersion)
+		}
+		if strings.TrimSpace(report.HiveVersion) == "" && strings.TrimSpace(meta.HiveVersion) != "" {
+			report.HiveVersion = strings.TrimSpace(meta.HiveVersion)
+		}
+	}
 	if !report.Decided {
 		report.Dispositions = nil
 	}
@@ -527,17 +855,12 @@ func (c *Client) writeOneVerdict(ctx context.Context, req ReviewRequest, report 
 		report.BodyDigest = prSnapshot().BodyDigest
 	}
 
-	// Re-marshalled from the validated struct rather than written through from
-	// the request. One array element is not a standalone document, and the
-	// collector reads each file as one report; re-marshalling also drops the
-	// descriptive extra keys models add, which ValidateReport tolerates but
-	// nothing downstream reads, and carries the bound head SHA above.
-	raw, err := json.Marshal(report)
-	if err != nil {
-		c.logger.Warn("review-request watcher: could not serialize verdict",
-			slog.String("perspective", string(report.Perspective)), slog.String("error", err.Error()))
-		return report, false, false
-	}
+	// When the planner asked for this review, as the same-head guard may
+	// count it (verdictAuthorization.DispatchedAt), never the reviewer's own
+	// value. received_at is the relay's too: stamped as the file is written
+	// (writeOneVerdict), so whatever the reviewer put there is dropped.
+	report.DispatchedAt = auth.DispatchedAt
+	report.ReceivedAt = time.Time{}
 
 	// One file per perspective, and per review head when the perspective was
 	// dispatched to several heads, so each head's verdict is kept rather than
@@ -553,28 +876,7 @@ func (c *Client) writeOneVerdict(ctx context.Context, req ReviewRequest, report 
 		name += "-decided"
 	}
 	name += review.ReviewReportFileSuffix
-	path := filepath.Join(dir, name)
-
-	// Write-then-rename: review.Collect scans this dir on its own schedule and
-	// must never observe a half-written report.
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		c.logger.Warn("review-request watcher: could not write verdict",
-			slog.String("path", path), slog.String("error", err.Error()))
-		return report, false, false
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		c.logger.Warn("review-request watcher: could not commit verdict",
-			slog.String("path", path), slog.String("error", err.Error()))
-		return report, false, false
-	}
-	c.logger.Info("review-request watcher: verdict recorded",
-		slog.String("repo", report.Repo), slog.Int("number", report.Number),
-		slog.String("perspective", string(report.Perspective)),
-		slog.String("verdict", string(report.Verdict)),
-		slog.String("path", path))
-	return report, true, auth.Dispatched
+	return report, filepath.Join(dir, name), auth, true
 }
 
 // verdictAuthorization is what admitting a verdict establishes about it:
@@ -601,6 +903,11 @@ type verdictAuthorization struct {
 	// earlier head (hivecommons/hive#15823); HeadSHA is then the head it
 	// was accepted for.
 	HeadMove *verdictHeadMove
+	// DispatchedAt is when the planner asked for the review the verdict
+	// bound to, counted only when the verdict is that dispatch's own answer
+	// (see verdictDispatchAuthorizedFor). Zero for an advisory admission, a
+	// sibling binding and a verdict recorded before the kick was delivered.
+	DispatchedAt time.Time
 }
 
 // dispatchRecordHiveAuthored is the authorship a dispatch record vouches
@@ -629,6 +936,22 @@ func (c *Client) verdictDispatchAuthorized(report review.PerspectiveReport, req 
 // or a head carrying the same patch (verdictHeadMove). prSnapshot may be nil,
 // in which case no head move is resolved.
 func (c *Client) verdictDispatchAuthorizedAt(ctx context.Context, report review.PerspectiveReport, req ReviewRequest, prSnapshot func() reviewedPRSnapshot) verdictAuthorization {
+	return c.verdictDispatchAuthorizedFor(ctx, report, req, prSnapshot, false)
+}
+
+// verdictDispatchAuthorizedFor is verdictDispatchAuthorizedAt; dryRun binds
+// without rewriting a dispatch row across a head move and without the
+// advisory-fallback log, for the watcher's check before it posts.
+//
+// DispatchedAt on the result is the planning time only for the dispatched
+// agent's own answer: a row of the same agent (or the same agent across a
+// head move) whose kick was delivered (review.PendingDelivered), or a
+// recent-dispatch row, which exists only once delivered. A sibling
+// reviewer's binding and a verdict the agent recorded before its kick
+// reached it (a queue-mode review it ran on its own) bind as before but get
+// no planning time, so they never count as a deliberate re-review
+// (review.KeepsPriorReport).
+func (c *Client) verdictDispatchAuthorizedFor(ctx context.Context, report review.PerspectiveReport, req ReviewRequest, prSnapshot func() reviewedPRSnapshot, dryRun bool) verdictAuthorization {
 	state, err := review.LoadDispatchState("")
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -655,7 +978,11 @@ func (c *Client) verdictDispatchAuthorizedAt(ctx context.Context, report review.
 		if c.sameVerdictAuthor(verdictAuthorAgent(p.AuthorAgent, report), req.Agent) {
 			return verdictRefused("author_self_approval")
 		}
-		consider(tier, verdictAuthorization{OK: true, Dispatched: true, HeadSHA: p.HeadSHA, BodyDigest: p.BodyDigest, HiveAuthored: dispatchRecordHiveAuthored(p.AuthorAgent, p.HiveAuthored), ReviewHead: strings.TrimSpace(p.Head), Decided: p.Decision, HeadMove: move})
+		var dispatchedAt time.Time
+		if (tier == rowTierExact || tier == rowTierHeadMove) && review.PendingDelivered(state, p) {
+			dispatchedAt = p.Dispatched
+		}
+		consider(tier, verdictAuthorization{OK: true, Dispatched: true, HeadSHA: p.HeadSHA, BodyDigest: p.BodyDigest, HiveAuthored: dispatchRecordHiveAuthored(p.AuthorAgent, p.HiveAuthored), ReviewHead: strings.TrimSpace(p.Head), Decided: p.Decision, HeadMove: move, DispatchedAt: dispatchedAt})
 	}
 	if bestTier < 0 {
 		cutoff := now.Add(-review.RecentDispatchTTL)
@@ -670,12 +997,20 @@ func (c *Client) verdictDispatchAuthorizedAt(ctx context.Context, report review.
 			if c.sameVerdictAuthor(verdictAuthorAgent(r.AuthorAgent, report), req.Agent) {
 				return verdictRefused("author_self_approval")
 			}
-			consider(tier, verdictAuthorization{OK: true, Dispatched: true, HeadSHA: r.HeadSHA, BodyDigest: r.BodyDigest, HiveAuthored: dispatchRecordHiveAuthored(r.AuthorAgent, r.HiveAuthored), ReviewHead: strings.TrimSpace(r.Head), Decided: r.Decision, HeadMove: move})
+			var dispatchedAt time.Time
+			if tier == rowTierExact || tier == rowTierHeadMove {
+				dispatchedAt = review.RecentDispatchedAt(r)
+			}
+			consider(tier, verdictAuthorization{OK: true, Dispatched: true, HeadSHA: r.HeadSHA, BodyDigest: r.BodyDigest, HiveAuthored: dispatchRecordHiveAuthored(r.AuthorAgent, r.HiveAuthored), ReviewHead: strings.TrimSpace(r.Head), Decided: r.Decision, HeadMove: move, DispatchedAt: dispatchedAt})
 		}
 	}
 	if bestTier >= 0 {
 		if best.HeadMove != nil {
-			best = c.acceptVerdictAcrossHeadMove(best, state, report, req)
+			if dryRun {
+				best.HeadSHA = best.HeadMove.To
+			} else {
+				best = c.acceptVerdictAcrossHeadMove(best, state, report, req)
+			}
 		}
 		return best
 	}
@@ -687,7 +1022,9 @@ func (c *Client) verdictDispatchAuthorizedAt(ctx context.Context, report review.
 	// "awaiting review approval", and combined verdict arrays from the
 	// reviewer recorded only the one perspective whose dispatch happened to be
 	// assigned to that same agent.
-	c.logAdvisoryFallbackCandidates(state, report, req)
+	if !dryRun {
+		c.logAdvisoryFallbackCandidates(state, report, req)
+	}
 	return c.advisoryVerdictAuthorized(report, req)
 }
 
@@ -809,7 +1146,7 @@ func (c *Client) advisoryVerdictAuthorized(report review.PerspectiveReport, req 
 	if head == "" {
 		return verdictRefused("missing_head_sha_without_dispatch")
 	}
-	if !c.isReviewerAgent(req.Agent) {
+	if !c.isReviewerAgent(req.Agent) && !c.externalReviewerGranted(req.Agent, req.Repo) {
 		return verdictRefused("non_reviewer_without_dispatch")
 	}
 	if c.sameVerdictAuthor(verdictAuthorAgent("", report), req.Agent) {

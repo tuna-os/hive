@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -125,12 +126,14 @@ func InProgressCommentBody(agent, hiveID string, started, expires time.Time) str
 	return b.String()
 }
 
-// claimOwnershipLabel is the per-agent ownership label a `claim` request
-// applies (App bots can't be assignees). The stage the claim implies is not
+// claimOwnershipLabel is the ownership label a `claim` request applies (App
+// bots can't be assignees). A materialized replica maps to its lane's single
+// label (scanner-2 -> hive/claimed-by-scanner) so a sibling can see the hold.
+// The stage the claim implies is not
 // a label the request writes: it is an InProgress fact for the stage engine
 // (see Client.StageFacts).
-func claimOwnershipLabel(agent string) string {
-	return claims.ClaimedByLabel(claims.Claim{Holder: agent, Kind: claims.KindAgent})
+func (c *Client) claimOwnershipLabel(agent string) string {
+	return c.claimLabel(agent, claims.KindAgent)
 }
 
 // submitInProgressFact tells the stage engine an agent kick started on the
@@ -164,9 +167,17 @@ func (c *Client) markInProgressStarted(ctx context.Context, repo string, number 
 		return
 	}
 	body := InProgressCommentBody(agent, set.HiveID, now, now.Add(set.TTL))
-	if err := c.CreateIssueCommentBudgeted(ctx, repo, number, body); err != nil && c.logger != nil {
-		c.logger.Warn("in-progress: posting start mark failed", "repo", repo, "issue", number, "agent", agent, "error", err)
+	err := c.CreateIssueCommentBudgeted(ctx, repo, number, body)
+	if err == nil || c.logger == nil {
+		return
 	}
+	if errors.Is(err, ErrIssueCommentBudget) {
+		// A deliberate suppression (the issue already has its daily quota of
+		// hive comments), not a failure: debug, so it is not self-reported.
+		c.logger.Debug("in-progress: start mark suppressed by comment budget", "repo", repo, "issue", number, "agent", agent)
+		return
+	}
+	c.logger.Warn("in-progress: posting start mark failed", "repo", repo, "issue", number, "agent", agent, "error", err)
 }
 
 // clearInProgressForPR moves every issue a freshly opened PR names from the
@@ -339,6 +350,11 @@ func SweepInProgressIssues(ctx context.Context, client *Client, result *Actionab
 			// The marker's pr_started= is what stages the withheld issue
 			// 030 rather than 020 (hivecommons/hive#13069).
 			issue.ClaimPRStarted = issue.ClaimPRStarted || claim.PRStarted
+			// A sibling replica that lost the claim race left its own
+			// claimed-by label behind; the live holder's lane label stays.
+			for _, l := range removeSiblingReplicaLabels(ctx, client, issue.Repo, issue.Number, issue.Labels, claim, logger) {
+				issue.Labels = removeIssueLabel(issue.Labels, l)
+			}
 			appendRepoWorkIssueDetail(result, issue, inProgressWorkBucket, "In progress by "+claim.Identity+" since "+startedLabel(claim))
 			if logger != nil {
 				logger.Info("withholding issue: in-progress stage with a live start mark",
@@ -388,11 +404,19 @@ func startedLabel(claim issueclaim.Claim) string {
 	return claim.StartedAt.UTC().Format(time.RFC3339)
 }
 
-// issueHasPREvidence reports whether the PR-claim guard already attached a
-// pull request to the issue this cycle.
-func issueHasPREvidence(issue Issue) bool {
+// IssueHasPREvidence reports whether the PR-claim guard already attached a
+// pull request to the issue this cycle: a linked PR, claim context, the
+// covered-by-PR label, or likely-done. The dispatcher's suppression path and
+// the scanner autoscale demand signal both call it, so the two cannot drift
+// (hivecommons/hive#21427).
+func IssueHasPREvidence(issue Issue) bool {
 	return len(issue.LinkedPRs) > 0 || issue.ClaimContext != nil ||
 		HasCoveredByPRLabel(issue.Labels) || issueHasLabel(issue.Labels, LikelyDoneLabel)
+}
+
+// issueHasPREvidence is the in-package spelling kept for existing callers.
+func issueHasPREvidence(issue Issue) bool {
+	return IssueHasPREvidence(issue)
 }
 
 func (c *Client) removeInProgressLabel(ctx context.Context, issue *Issue, why string, logger *slog.Logger) {

@@ -49,7 +49,8 @@ ARG RUNNER_BASE_IMAGE=summerwind/actions-runner:v2.337.0-ubuntu-24.04
 FROM ${RUNNER_BASE_IMAGE}
 
 ARG GITHUB_CLI_VERSION=2.105.0
-ARG GITHUB_CLI_KEYRING_SHA256=6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b
+ARG GITHUB_CLI_SHA256_AMD64=79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f
+ARG GITHUB_CLI_SHA256_ARM64=b1278c75107423d818f1937fd92cafc9e5e9b606631568f68d7fb816f5885a02
 
 # The base image runs as uid 1001 (`runner`), which does not own /etc/apt.
 USER root
@@ -93,9 +94,11 @@ RUN set -eux; \
 #
 # The Ubuntu packages are precisely what ci-install-tool.sh is asked to install
 # across .github/workflows/*, so this list is what makes every one of those call
-# sites take the no-op path. GitHub CLI comes from the official apt repository:
-# the package version is pinned by ARG and the repository keyring is fetched as a
-# binary keyring, SHA256-checked, and referenced with Signed-By.
+# sites take the no-op path. GitHub CLI comes from the
+# cli/cli GitHub release asset (per-arch tarball), pinned by ARG and checked
+# against a per-arch SHA-256, the same way src/Dockerfile installs it. The
+# cli.github.com apt repository is not used: it serves only the latest release,
+# so an exact pin stopped resolving on every new release (#19129).
 #
 # Verification runs in the build, not just in the cluster: if a future base
 # image drops one of these or the mirror goes stale, the build fails here
@@ -107,24 +110,95 @@ RUN set -eux; \
       curl \
       gcc \
       libc6-dev \
-      tmux; \
-    install -d -m 0755 /usr/share/keyrings; \
-    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-      -o /usr/share/keyrings/githubcli-archive-keyring.gpg; \
-    echo "${GITHUB_CLI_KEYRING_SHA256}  /usr/share/keyrings/githubcli-archive-keyring.gpg" | sha256sum -c -; \
-    chmod 0644 /usr/share/keyrings/githubcli-archive-keyring.gpg; \
-    printf 'deb [arch=%s signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\n' "$(dpkg --print-architecture)" \
-      > /etc/apt/sources.list.d/github-cli.list; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      "gh=${GITHUB_CLI_VERSION}"; \
+      make \
+      python3-pip \
+      python3-venv \
+      rsync \
+      shellcheck \
+      tmux \
+      zstd; \
     rm -rf /var/lib/apt/lists/*; \
+    ARCH="$(dpkg --print-architecture)"; \
+    case "$ARCH" in \
+      amd64) GH_SHA256="${GITHUB_CLI_SHA256_AMD64}" ;; \
+      arm64) GH_SHA256="${GITHUB_CLI_SHA256_ARM64}" ;; \
+      *) echo "unsupported arch for gh: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+      -o /tmp/gh.tar.gz "https://github.com/cli/cli/releases/download/v${GITHUB_CLI_VERSION}/gh_${GITHUB_CLI_VERSION}_linux_${ARCH}.tar.gz"; \
+    echo "${GH_SHA256}  /tmp/gh.tar.gz" | sha256sum -c -; \
+    tar xz --strip-components=2 -C /usr/local/bin -f /tmp/gh.tar.gz "gh_${GITHUB_CLI_VERSION}_linux_${ARCH}/bin/gh"; \
+    chmod 0755 /usr/local/bin/gh; \
+    rm -f /tmp/gh.tar.gz; \
     gcc --version; \
     tmux -V; \
     gh --version; \
     command -v gcc; \
     command -v tmux; \
+    command -v make; \
+    command -v shellcheck; \
+    command -v zstd; \
+    command -v rsync; \
+    python3 -m ensurepip --version; \
     command -v gh
+
+# Hot-CI phase 1: bake the per-shard setup into the image so jobs stop
+# downloading it. Measured: "Install gotestsum" was the largest single prep step
+# in the test shards, and the Go/Node tool-cache guards exist because
+# setup-go/setup-node race on the shared node-local cache (#10234, #10518).
+#
+# All three are pinned by ARG and verified against a per-arch SHA-256. Workflows
+# only use them when they match: .github/scripts/ci-baked-toolchain.sh accepts
+# the baked Go only if it equals the version in src/go.mod and the baked Node
+# only if it is major 22, and the gotestsum steps check for v1.13.0. Anything
+# else falls back to the previous steps, so older images and go.mod bumps stay
+# correct. Keep GO_VERSION in step with src/go.mod when rebuilding.
+ARG GO_VERSION=1.26.12
+ARG GO_SHA256_AMD64=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
+ARG GO_SHA256_ARM64=f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428
+ARG NODE_VERSION=22.24.0
+ARG NODE_SHA256_AMD64=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463
+ARG NODE_SHA256_ARM64=c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85
+ARG GOTESTSUM_VERSION=1.13.0
+ARG GOTESTSUM_SHA256_AMD64=11ccddeaf708ef228889f9fe2f68291a75b27013ddfc3b18156e094f5f40e8ee
+ARG GOTESTSUM_SHA256_ARM64=7644a4c5cd1bb978d56245aeab25a586ac5ac62adebed20a399548867c13499d
+RUN set -eux; \
+    ARCH="$(dpkg --print-architecture)"; \
+    case "$ARCH" in \
+      amd64) GO_SUM="${GO_SHA256_AMD64}"; NODE_SUM="${NODE_SHA256_AMD64}"; NODE_ARCH=x64; GTS_SUM="${GOTESTSUM_SHA256_AMD64}" ;; \
+      arm64) GO_SUM="${GO_SHA256_ARM64}"; NODE_SUM="${NODE_SHA256_ARM64}"; NODE_ARCH=arm64; GTS_SUM="${GOTESTSUM_SHA256_ARM64}" ;; \
+      *) echo "unsupported arch: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    fetch() { curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$2" "$1"; }; \
+    fetch "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" /tmp/go.tgz; \
+    echo "${GO_SUM}  /tmp/go.tgz" | sha256sum -c -; \
+    tar -xz -C /usr/local -f /tmp/go.tgz; \
+    fetch "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.gz" /tmp/node.tgz; \
+    echo "${NODE_SUM}  /tmp/node.tgz" | sha256sum -c -; \
+    tar -xz --strip-components=1 -C /usr/local -f /tmp/node.tgz \
+      --exclude='*/CHANGELOG.md' --exclude='*/LICENSE' --exclude='*/README.md'; \
+    fetch "https://github.com/gotestyourself/gotestsum/releases/download/v${GOTESTSUM_VERSION}/gotestsum_${GOTESTSUM_VERSION}_linux_${ARCH}.tar.gz" /tmp/gts.tgz; \
+    echo "${GTS_SUM}  /tmp/gts.tgz" | sha256sum -c -; \
+    tar -xz -C /usr/local/bin -f /tmp/gts.tgz gotestsum; \
+    chmod 0755 /usr/local/bin/gotestsum; \
+    rm -f /tmp/go.tgz /tmp/node.tgz /tmp/gts.tgz; \
+    /usr/local/go/bin/go version; \
+    node --version; \
+    npm --version; \
+    gotestsum --version
+ENV PATH=/usr/local/go/bin:${PATH}
+# semgrep and zizmor, pinned to the versions static-security.yml installs, in
+# venvs the workflow reuses when the version matches (it falls back to a
+# per-job pip install otherwise). Saves the ~1 min/PR pip install on the pool.
+ARG SEMGREP_VERSION=1.183.0
+ARG ZIZMOR_VERSION=1.31.1
+RUN set -eux; \
+    python3 -m venv /opt/semgrep; \
+    /opt/semgrep/bin/pip install --quiet --no-cache-dir --disable-pip-version-check "semgrep==${SEMGREP_VERSION}"; \
+    python3 -m venv /opt/zizmor; \
+    /opt/zizmor/bin/pip install --quiet --no-cache-dir --disable-pip-version-check "zizmor==${ZIZMOR_VERSION}"; \
+    /opt/semgrep/bin/semgrep --version --disable-version-check; \
+    /opt/zizmor/bin/zizmor --version
 
 # CA trust bundle refresh: distrust two Mozilla roots the root programs
 # withdrew on 2026-10-17..20. Older Ubuntu 24.04 ca-certificates builds still

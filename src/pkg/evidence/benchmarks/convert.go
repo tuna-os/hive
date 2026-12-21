@@ -12,7 +12,11 @@ import (
 
 // Options parameterise one export.
 type Options struct {
-	HiveID      string
+	HiveID string
+	// HiveHash, when set, is used as source.hive_id as given and HiveID is
+	// ignored. Offline exports use it for owners who know their hash (shown in
+	// Settings > Benchmarks) but do not want the hive id on a command line.
+	HiveHash    string
 	HiveVersion string
 	Cluster     string
 	// Since drops PRs whose newest record is not strictly newer than it (the
@@ -56,7 +60,7 @@ const (
 )
 
 var knownHarnesses = map[string]bool{"agy": true, "aider": true, "bob": true, "claude": true, "cline": true, "codex": true,
-	"copilot": true, "gemini": true, "goose": true, "kilo": true, "muse": true, "omnigent": true, "omp": true,
+	"codewhale": true, "copilot": true, "crush": true, "droid": true, "gemini": true, "goose": true, "grok": true, "kilo": true, "kiro": true, "muse": true, "omnigent": true, "omp": true, "qwen": true, "hermes": true, "openclaw": true,
 	"opencode": true, "openhands": true, "pi": true, "clanker": true}
 
 var verdictRank = map[string]int{"reject": 4, "changes_requested": 3, "requires_human": 2, "comment": 1, "approve": 0}
@@ -75,7 +79,10 @@ func Convert(bundles []*evidence.Bundle, opts Options) []Record {
 		now = time.Now()
 	}
 	now = now.UTC()
-	hash := HiveHash(opts.HiveID)
+	hash := opts.HiveHash
+	if hash == "" {
+		hash = HiveHash(opts.HiveID)
+	}
 	version := strings.TrimSpace(opts.HiveVersion)
 	if version == "" {
 		version = kindUnknown

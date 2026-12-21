@@ -8,8 +8,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/defs"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/defs"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/defsrc"
 )
@@ -116,6 +116,15 @@ func validateDefinitionName(name string) error {
 	return defs.ValidateName(name)
 }
 
+// runtimeRepoPRRefusal is the per-repo open-PRs gate for a runtime outside
+// the hive process. Such a runtime cannot read the hive's workflow hand-off
+// record, so a workflow_only repo refuses every new sandbox PR here (fail
+// closed), and an off repo refuses them as in the hive. The hive's callback
+// (cruxhost CreatePR) applies the same rule.
+func runtimeRepoPRRefusal(cfg *config.Config) func(agent, repo, message string) string {
+	return func(_, repo, _ string) string { return cfg.RepoOpenPRsRefusal(repo, false) }
+}
+
 // projectContextFromConfig builds the ProjectContext cmd/hive builds in
 // bootAgentsWith, minus the fields that need a GitHub client (App bot
 // identity). Nil cfg yields the zero context, which is what a definition-file
@@ -125,19 +134,21 @@ func projectContextFromConfig(cfg *config.Config) crux.ProjectContext {
 		return crux.ProjectContext{}
 	}
 	pc := crux.ProjectContext{
-		Org:                cfg.Project.Org,
-		Repos:              cfg.Project.Repos,
-		RepoPaused:         cfg.IsRepoPaused,
-		AgentRepos:         cfg.ReposForAgent,
-		AgentPrimaryRepo:   cfg.PrimaryRepoForAgent,
-		PrimaryRepoName:    cfg.Project.PrimaryRepo,
-		ACMMLevel:          cfg.ACMMLevelOrZero(),
-		PRsAllowed:         cfg.Project.PRsAllowed(),
-		PolicyDir:          policyDir(cfg.Policies),
-		SharedUIDReadToken: cfg.GitHub.SharedUIDReadToken,
-		AppAuthoredPRs:     cfg.GitHub.AppAuthoredPRsEnabled(),
-		AppBotLogin:        cfg.GitHub.BotLogin(),
-		BobSessionPrefix:   cfg.Governor.Bob.SessionPrefix,
+		Org:                  cfg.Project.Org,
+		Repos:                cfg.Project.Repos,
+		RepoPaused:           cfg.IsRepoPaused,
+		AgentRepos:           cfg.ReposForAgent,
+		AgentPrimaryRepo:     cfg.PrimaryRepoForAgent,
+		PrimaryRepoName:      cfg.Project.PrimaryRepo,
+		ACMMLevel:            cfg.ACMMLevelOrZero(),
+		PRsAllowed:           cfg.Project.PRsAllowed(),
+		RepoPRRefusal:        runtimeRepoPRRefusal(cfg),
+		PolicyDir:            policyDir(cfg.Policies),
+		SharedUIDReadToken:   cfg.GitHub.SharedUIDReadToken,
+		AppAuthoredPRs:       cfg.GitHub.AppAuthoredPRsEnabled(),
+		AppBotLogin:          cfg.GitHub.BotLogin(),
+		BobSessionPrefix:     cfg.Governor.Bob.SessionPrefix,
+		PlainTextAgentFooter: func() bool { return cfg.Project.PlainTextAgentFooter },
 		InferenceDefaultModel: func(backend string) string {
 			return cfg.Governor.DefaultInferenceModel(backend)
 		},

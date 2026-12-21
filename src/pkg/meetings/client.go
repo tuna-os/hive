@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/hivecommons/hive/pkg/prosefilter"
 )
 
 // MCP over streamable HTTP (POST /mcp), the transport Quorum serves. The
@@ -99,11 +101,14 @@ type rpcResponse struct {
 // errSessionExpired: Quorum restarted and forgot our MCP session.
 var errSessionExpired = errors.New("mcp session expired")
 
-func (c *Client) post(ctx context.Context, body any, wantID int64) (json.RawMessage, error) {
+func (c *Client) post(ctx context.Context, body any, wantID int64, beforeDispatch func() error) (json.RawMessage, error) {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
+	// Every chat line and spoken line (chat.post, say, say.prewarm) leaves
+	// through here: apply the shared outbound dash rule (#19103).
+	data, _ = prosefilter.SanitizeJSON(data, meetingProseKeys)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/mcp", bytes.NewReader(data))
 	if err != nil {
 		return nil, err
@@ -119,6 +124,11 @@ func (c *Client) post(ctx context.Context, body any, wantID int64) (json.RawMess
 	}
 	if inited {
 		req.Header.Set(mcpVersionHeader, mcpProtocolVersion)
+	}
+	if beforeDispatch != nil {
+		if err := beforeDispatch(); err != nil {
+			return nil, err
+		}
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -176,9 +186,9 @@ func (c *Client) post(ctx context.Context, body any, wantID int64) (json.RawMess
 	return msg.Result, nil
 }
 
-func (c *Client) request(ctx context.Context, method string, params any) (json.RawMessage, error) {
+func (c *Client) request(ctx context.Context, method string, params any, beforeDispatch func() error) (json.RawMessage, error) {
 	id := c.nextID.Add(1)
-	return c.post(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}, id)
+	return c.post(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}, id, beforeDispatch)
 }
 
 func (c *Client) initialize(ctx context.Context) error {
@@ -189,14 +199,14 @@ func (c *Client) initialize(ctx context.Context) error {
 		"protocolVersion": mcpProtocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "hive-meetings", "version": "1"},
-	})
+	}, nil)
 	if err != nil {
 		return err
 	}
 	c.mu.Lock()
 	c.inited = true
 	c.mu.Unlock()
-	_, err = c.post(ctx, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}, 0)
+	_, err = c.post(ctx, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}, 0, nil)
 	return err
 }
 
@@ -213,14 +223,18 @@ func (c *Client) ensureInit(ctx context.Context) error {
 // Call invokes a contract tool and decodes its {ok:true,...} result into
 // out (which may be nil). {ok:false} comes back as a *ToolError.
 func (c *Client) Call(ctx context.Context, tool string, args, out any) error {
+	return c.call(ctx, tool, args, out, nil)
+}
+
+func (c *Client) call(ctx context.Context, tool string, args, out any, beforeDispatch func() error) error {
 	if err := c.ensureInit(ctx); err != nil {
 		return err
 	}
 	params := map[string]any{"name": tool, "arguments": args}
-	raw, err := c.request(ctx, "tools/call", params)
+	raw, err := c.request(ctx, "tools/call", params, beforeDispatch)
 	if errors.Is(err, errSessionExpired) {
 		if err = c.initialize(ctx); err == nil {
-			raw, err = c.request(ctx, "tools/call", params)
+			raw, err = c.request(ctx, "tools/call", params, beforeDispatch)
 		}
 	}
 	if err != nil {
@@ -295,6 +309,11 @@ type JoinArgs struct {
 	VoiceID string `json:"voice_id,omitempty"`
 	// HostName names the companion's mic channel speaker.
 	HostName string `json:"host_name,omitempty"`
+	// SpeechAllowed lets a companion meeting's say speak through the
+	// person's microphone (quorum docs/contract.md). A Quorum without it
+	// ignores it and keeps answering say with platform_unavailable.
+	SpeechAllowed  bool `json:"speech_allowed,omitempty"`
+	beforeDispatch func() error
 }
 
 // JoinResult is meeting.join's result.
@@ -328,7 +347,7 @@ type textArgs struct {
 // Join calls meeting.join.
 func (c *Client) Join(ctx context.Context, a JoinArgs) (JoinResult, error) {
 	var r JoinResult
-	err := c.Call(ctx, "meeting.join", a, &r)
+	err := c.call(ctx, "meeting.join", a, &r, a.beforeDispatch)
 	return r, err
 }
 
@@ -359,6 +378,10 @@ func (c *Client) TranscriptRead(ctx context.Context, nativeID string, afterSeq i
 	return r, err
 }
 
+// meetingProseKeys are the tool-argument fields that become meeting chat or
+// speech.
+var meetingProseKeys = prosefilter.Keys{"text": prosefilter.Prose, "texts": prosefilter.Prose}
+
 // ChatPost calls chat.post.
 func (c *Client) ChatPost(ctx context.Context, nativeID, text string) error {
 	return c.Call(ctx, "chat.post", textArgs{nativeID, text}, nil)
@@ -366,6 +389,13 @@ func (c *Client) ChatPost(ctx context.Context, nativeID, text string) error {
 
 // confirmArgs is chat.post with confirm:true (quorum 0.2.2+).
 type confirmArgs struct {
+	MeetingID string `json:"meeting_id"`
+	Text      string `json:"text"`
+	Confirm   bool   `json:"confirm"`
+}
+
+// sayQueuedArgs is say with confirm:false (quorum 0.6.0+).
+type sayQueuedArgs struct {
 	MeetingID string `json:"meeting_id"`
 	Text      string `json:"text"`
 	Confirm   bool   `json:"confirm"`
@@ -390,6 +420,33 @@ func (c *Client) ChatPostConfirmed(ctx context.Context, nativeID, text string) (
 	return r.Delivery == DeliveryConfirmed, nil
 }
 
+// ChatPostWithID calls chat.post without waiting for delivery and returns
+// the platform's message id for the line, when it reports one (quorum with
+// chat.edit). An older Quorum posts the line and reports no id, so the
+// caller keeps its static line; a nil error means the line was accepted.
+func (c *Client) ChatPostWithID(ctx context.Context, nativeID, text string) (string, error) {
+	var r struct {
+		MessageID string `json:"message_id"`
+	}
+	if err := c.Call(ctx, "chat.post", confirmArgs{nativeID, text, false}, &r); err != nil {
+		return "", err
+	}
+	return r.MessageID, nil
+}
+
+// chatEditArgs is chat.edit's arguments (quorum with chat.edit).
+type chatEditArgs struct {
+	MeetingID string `json:"meeting_id"`
+	MessageID string `json:"message_id"`
+	Text      string `json:"text"`
+}
+
+// ChatEdit calls chat.edit: it replaces a line chat.post posted, by the
+// message id chat.post returned.
+func (c *Client) ChatEdit(ctx context.Context, nativeID, messageID, text string) error {
+	return c.Call(ctx, "chat.edit", chatEditArgs{nativeID, messageID, text}, nil)
+}
+
 // Say calls say.
 func (c *Client) Say(ctx context.Context, nativeID, text string) error {
 	_, err := c.SayTimed(ctx, nativeID, text)
@@ -402,6 +459,19 @@ func (c *Client) Say(ctx context.Context, nativeID, text string) error {
 func (c *Client) SayTimed(ctx context.Context, nativeID, text string) (SayResult, error) {
 	var r SayResult
 	err := c.Call(ctx, "say", textArgs{nativeID, text}, &r)
+	return r, err
+}
+
+// SayQueued calls say with confirm:false (quorum 0.6.0+): the call returns
+// at the line's first audio instead of waiting for it to be spoken, so a
+// caller streaming a reply sentence by sentence can send the next line
+// while this one is still being spoken. Quorum keeps the order: lines of
+// one meeting play one after another, and meeting.leave still drains every
+// queued line. A Quorum without the field ignores it and waits as before,
+// so the older behaviour is the degradation, never an error.
+func (c *Client) SayQueued(ctx context.Context, nativeID, text string) (SayResult, error) {
+	var r SayResult
+	err := c.Call(ctx, "say", sayQueuedArgs{nativeID, SpeechText(text), false}, &r)
 	return r, err
 }
 

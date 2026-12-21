@@ -13,14 +13,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/claude"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/claude"
+	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/fleetreport"
 )
 
@@ -235,9 +237,11 @@ const (
 var copilotUserEndpointURL = "https://api.github.com/copilot_internal/user"
 
 // copilotSDKHelperPath is where the image installs the Node helper that
-// lists Copilot models through the official @github/copilot-sdk (source:
-// bin/copilot-models.mjs, COPYed by src/Dockerfile). The SDK spawns the
-// pinned copilot CLI as a JSON-RPC server, so the probe rides the CLI's
+// lists Copilot models through an official SDK (@microsoft/copilot-sdk, or the
+// legacy @github/copilot-sdk — whichever can negotiate the pinned CLI's
+// JSON-RPC protocol version; source: bin/copilot-models.mjs, COPYed by
+// src/Dockerfile). The SDK spawns the pinned copilot CLI as a JSON-RPC server,
+// so the probe rides the CLI's
 // own stored auth and TLS handling — auth configurations the raw-HTTP
 // probe below cannot reach (verified live against copilot CLI 1.0.59 in a
 // hive pod: 25 models via stored device-flow auth behind the egress
@@ -300,8 +304,31 @@ var claudeStaticModels = []string{
 // copilotStaticModels is the fallback offered when the Copilot models probe
 // cannot run (no token) or fails. Copilot's real list is entitlement-filtered
 // per plan and changes often, so live discovery is strongly preferred; this
-// is only a floor so the dropdown is never empty.
+// is only a floor so the dropdown is never empty. Refreshed 2026-11-30
+// (#20535): the GPT-6 family, claude-fable-5.2, claude-fable-5.1 and
+// claude-haiku-5.5 are spelled exactly as the `model` setting of
+// `copilot help config` lists them in @github/copilot 1.0.117;
+// gemini-flash-3.5 was dropped because neither 1.0.117 nor the pinned 1.0.88
+// lists it (their Gemini Flash ids are gemini-3.8-flash / gemini-3.5-flash).
+// Refreshed 2026-12-07 (#21959): gemini-2.5-pro and o4-mini were dropped
+// because GitHub retired them in Copilot (Gemini 2.5 Pro on 2026-07-31,
+// o4-mini on 2025-10-23, per the model deprecation history of the Copilot
+// docs) and neither @github/copilot 1.0.121 nor the pinned 1.0.88 lists them.
+// gemini-3.8-flash, the latest Gemini Flash both versions list, replaces
+// gemini-2.5-pro; the GPT Luna ids above already cover o4-mini.
+// Refreshed 2026-12-14 (#23822): o3 was dropped because GitHub deprecated
+// GPT o3 in Copilot on 2025-10-23 (same retirement batch as o4-mini above;
+// GitHub Changelog 2025-10-23). @github/copilot 1.0.125's `help config` no
+// longer enumerates ids, so the changelog is the evidence. o3 stays in
+// copilotPinnedCLIModels, which bounds this list as a superset (as o4-mini
+// already does).
+// Every id here must also be in copilotPinnedCLIModels, which bounds it.
 var copilotStaticModels = []string{
+	"gpt-6.2-sol",
+	"gpt-6.1-sol",
+	"gpt-6.1-terra",
+	"gpt-6-sol",
+	"gpt-6-luna",
 	"gpt-5.6-sol",
 	"gpt-5.6-terra",
 	"gpt-5.6-luna",
@@ -318,14 +345,14 @@ var copilotStaticModels = []string{
 	"claude-fable-5",
 	"claude-opus-5.5",
 	"claude-sonnet-5.5",
+	"claude-fable-5.2",
+	"claude-fable-5.1",
+	"claude-haiku-5.5",
 	"claude-opus-4.6",
 	"claude-sonnet-4.6",
 	"claude-sonnet-4.5",
 	"claude-haiku-4.5",
-	"gemini-2.5-pro",
-	"gemini-flash-3.5",
-	"o3",
-	"o4-mini",
+	"gemini-3.8-flash",
 }
 
 // copilotPinnedCLIModels bounds the Copilot fallback and live lists (copilot
@@ -338,8 +365,16 @@ var copilotStaticModels = []string{
 // Sonnet 5. The DOTTED claude-opus-5.5 / claude-sonnet-5.5 below are the
 // CLI's actual accepted ids for that model (every other X.Y id in this list
 // — the 4.x family, GPT's 5.x, Gemini's — is dotted too); keep this list and
-// the crux root's copilotCLIAcceptedModels in sync.
+// the crux root's copilotCLIAcceptedModels in sync. The GPT-6 family,
+// claude-fable-5.2, claude-fable-5.1 and claude-haiku-5.5 were added from the
+// `copilot help config` model list of @github/copilot 1.0.117 (#20535), and
+// gemini-3.8-flash from the same list in 1.0.121 and 1.0.88 (#21959).
 var copilotPinnedCLIModels = []string{
+	"gpt-6.2-sol",
+	"gpt-6.1-sol",
+	"gpt-6.1-terra",
+	"gpt-6-sol",
+	"gpt-6-luna",
 	"gpt-5.6-sol",
 	"gpt-5.6-terra",
 	"gpt-5.6-luna",
@@ -358,6 +393,9 @@ var copilotPinnedCLIModels = []string{
 	"claude-fable-5",
 	"claude-opus-5.5",
 	"claude-sonnet-5.5",
+	"claude-fable-5.2",
+	"claude-fable-5.1",
+	"claude-haiku-5.5",
 	"claude-opus-4.8",
 	"claude-opus-4.7",
 	"claude-opus-4.6",
@@ -365,6 +403,7 @@ var copilotPinnedCLIModels = []string{
 	"claude-sonnet-4.6",
 	"claude-sonnet-4.5",
 	"claude-haiku-4.5",
+	"gemini-3.8-flash",
 	"gemini-3.6-flash",
 	"gemini-3.5-flash",
 	"gemini-3.1-pro-preview",
@@ -404,6 +443,21 @@ var claudeAlwaysIncludeModels = []string{
 	"fable",
 }
 
+// geminiAlwaysIncludeModels are the Gemini CLI's own model aliases, always
+// offered in the gemini dropdown (mirrors claudeAlwaysIncludeModels). The
+// Google models API never returns them, but they are valid `gemini --model`
+// values that follow whatever concrete model the installed CLI maps them to
+// (see src/docs/cli-pins.md), so they are appended to every served gemini
+// list: live discovery with an API key and the static fallback alike. That
+// keeps the dashboard's model auto-heal from moving an agent off an alias.
+// They are never priced: the hive must cost the concrete model the CLI used.
+var geminiAlwaysIncludeModels = []string{
+	"auto",
+	"pro",
+	"flash",
+	"flash-lite",
+}
+
 // bobStaticModels is bob's complete model list: exactly one entry, the auto
 // sentinel. bob has no model catalog to discover and no usable --model flag
 // (see bobAutoModel), so offering anything else would invite a selection that
@@ -416,39 +470,65 @@ var bobStaticModels = []string{bobAutoModel}
 // models — Claude ids are rejected with a ChatGPT account ("model is not
 // supported when using Codex with a ChatGPT account"), so codex must never
 // fall through to the copilot list. The catalog is baked into the CLI binary
-// (per-CLI-version, not per-account); this snapshot matches codex 0.166.0
-// and 0.167.0 (captured 2026-11-07 from live `codex app-server` model/list
-// exchanges; the 0.159.0 capture was #9804): visible ids in
-// picker order (GPT-6.1 Sol is the default and has been since at least
-// 0.160.0; GPT-6.1 Terra arrived in 0.165.0; GPT-6 Sol and Luna arrived in
+// (per-CLI-version, not per-account); this snapshot matches codex 0.177.4
+// (captured 2026-12-14 via `codex debug models`, bundled catalog (#23822);
+// the 0.170.0 capture was 2026-11-18 from a live `codex app-server`
+// model/list exchange with no login; the 0.159.0 capture was #9804):
+// visible ids in
+// picker order (GPT-6.3 Astra is priority 1 in 0.177.4; GPT-6.2 Sol was the
+// default in 0.170.0; GPT-6.2 Astra arrived after
+// 0.167.0; GPT-6.1 Terra arrived in 0.165.0; GPT-6 Sol and Luna arrived in
 // 0.156.1, #8417), then the hidden ids — hidden entries are still valid
 // --model values (see orderCodexServedModels). gpt-5.2 and gpt-5.4-mini were
 // retired from the catalog in 0.155.0; gpt-5.4 was retired between 0.156.1
 // and 0.159.0.
 // Keep in sync with CODEX_CLI_MODELS in static/index.html.
 var codexStaticModels = []string{
+	"gpt-6.3-astra",
+	"gpt-6.2-sol",
+	"gpt-6.2-astra",
+	"gpt-6.1-terra",
 	"gpt-6.1-sol",
 	"gpt-6-astra",
 	"gpt-6-sol",
 	"gpt-6-luna",
 	"gpt-5.6-sol",
-	"gpt-6.1-terra",
 	"gpt-5.6-terra",
 	"gpt-5.6-luna",
 	"gpt-5.5",
-	// Hidden in the 0.166.0 and 0.167.0 pickers but still valid --model values.
+	// Hidden in the 0.177.4 picker but still valid --model values.
 	"gpt-daybreak-blue-latest",
 	"gpt-daybreak-red-latest",
 	"codex-auto-review",
 }
 
 // geminiStaticModels is the fallback when no Gemini API key is configured (or
-// discovery fails). Keep CURRENT.
+// discovery fails). Keep CURRENT. Every concrete id is in VALID_GEMINI_MODELS
+// of @google/gemini-cli 0.70.0 (packages/core/src/config/models.ts, checked
+// 2026-11-23, #19520): gemini-3.1-pro-preview is its Gemini 3.1 preview,
+// gemini-3.5-flash its default Flash and gemini-3.8-flash its latest Flash.
+// gemini-3.6-flash and gemini-3.7-flash are on OpenRouter but not in that
+// set, so they are not offered. Refreshed 2026-12-07 (#21959):
+// gemini-2.5-pro and gemini-2.5-flash were dropped because Google shut them
+// down on 2026-12-01 (Gemini API deprecations page); gemini-3.8-flash above
+// is the named successor of gemini-2.5-pro, and gemini-3.5-flash-lite (in
+// VALID_GEMINI_MODELS of @google/gemini-cli 0.72.0) replaces gemini-2.5-flash.
+// geminiPinnedCLIModels still carries the 2.5 ids because gemini-cli 0.72.0
+// still accepts them. Keep it in sync with GEMINI_CLI_MODELS in
+// static-src/js/backends-tokens.js. Both the concrete ids AND the bare
+// aliases the Gemini CLI accepts are included.
 var geminiStaticModels = []string{
+	"gemini-3.1-pro-preview",
 	"gemini-3-pro-preview",
+	"gemini-3.8-flash",
+	"gemini-3.5-flash",
 	"gemini-3-flash-preview",
-	"gemini-2.5-pro",
-	"gemini-2.5-flash",
+	"gemini-3.5-flash-lite",
+	// Bare aliases the Gemini CLI also accepts (see geminiAlwaysIncludeModels).
+	"auto",
+	"pro",
+	"flash",
+	"flash-lite",
 }
 
 // claudePinnedCLIModels is the closed model set accepted by the Claude Code
@@ -484,12 +564,25 @@ var claudePinnedCLIModels = []string{
 // geminiPinnedCLIModels is the conservative Gemini CLI allowlist used to bound
 // the Google models API inventory. The API is account/provider-facing; the
 // installed CLI accepts the stable Gemini Code Assist ids below, not every
-// generateContent model the API may return.
+// generateContent model the API may return. No Gemini CLI is pinned in the
+// images, so the ids are checked by hand against VALID_GEMINI_MODELS of the
+// latest @google/gemini-cli (0.70.0, #19520; see geminiStaticModels). The
+// bare aliases are CLI-defined and are listed so the static fallback passes
+// filterPinnedCLIModels.
 var geminiPinnedCLIModels = []string{
+	"gemini-3.1-pro-preview",
 	"gemini-3-pro-preview",
+	"gemini-3.8-flash",
+	"gemini-3.5-flash",
 	"gemini-3-flash-preview",
 	"gemini-2.5-pro",
 	"gemini-2.5-flash",
+	"gemini-3.5-flash-lite",
+	// Bare aliases the Gemini CLI also accepts (see geminiAlwaysIncludeModels).
+	"auto",
+	"pro",
+	"flash",
+	"flash-lite",
 }
 
 // gooseProviderStaticModels maps a configured goose provider to a sensible
@@ -500,6 +593,10 @@ var piKiroStaticModels = []string{
 	"kiro-api-key/claude-sonnet-5-5:high",
 	"kiro-api-key/claude-sonnet-5:high",
 	"kiro-api-key/gpt-5.6-sol:high",
+	"kiro-api-key/claude-opus-5-5:high",
+	"kiro-api-key/claude-haiku-5-5:high",
+	"kiro-api-key/amazon-ergo:high",
+	"kiro-api-key/auto:high",
 }
 
 var gooseProviderStaticModels = map[string][]string{
@@ -514,7 +611,12 @@ var gooseProviderStaticModels = map[string][]string{
 type cliModelResult struct {
 	models           []string
 	reasoningEfforts map[string][]string
-	fallback         bool // true when the list is the static fallback, not live discovery
+	// defaultReasoningEfforts is the effort each model advertises as its own
+	// default, keyed like reasoningEfforts (Copilot's SDK reports it,
+	// hivecommons/hive#23087). It is what an agent with no effort configured
+	// runs at by the backend's account — never a value the hive applied.
+	defaultReasoningEfforts map[string]string
+	fallback                bool // true when the list is the static fallback, not live discovery
 	// degraded is true when the list came from a LIVE probe that is NOT the
 	// catalog the CLI actually uses (#7384): the installed Copilot SDK helper
 	// failed and discovery fell through to the raw-HTTP chat-completions
@@ -531,10 +633,20 @@ type cliModelResult struct {
 	// because the current probe failed transiently (#11865). It IS the
 	// CLI's catalog — just not freshly confirmed — so it stays out of the
 	// degraded/fallback treatment; discoveryErr names the refresh failure so
-	// the dropdown says why the list is cached rather than live.
+	// the dropdown says why the list is cached rather than live. At boot the
+	// same replay is served before any probe has answered; then refreshing
+	// is set instead and discoveryErr is empty.
 	stale bool
 	// staleAt is when the stale catalog was discovered (zero unless stale).
 	staleAt time.Time
+	// refreshing is true when the list is a boot-time stand-in (the
+	// persisted last-good catalog, or the static list when there is none)
+	// served while this process's FIRST background discovery runs. Nothing
+	// has failed yet, so discoveryErr stays empty: failed() is false, the
+	// handler emits no discovery failure block, and nothing audits or
+	// self-reports it. The dashboard labels it "refreshing" and re-fetches
+	// shortly. Only queryCLIModelsForBoot sets it; it is never cached.
+	refreshing bool
 	// discoveryErr is the token-free reason discovery failed or degraded —
 	// the underlying error text, capped — for the audit log and the model
 	// dropdown. Empty on a clean live result AND on the ordinary
@@ -626,11 +738,18 @@ type cliModelNotice struct {
 	// Also spliced into Detail; kept separately so the hub and tests can
 	// read it without parsing prose. Empty when the source is unknown.
 	Credential string `json:"credential,omitempty"`
+	// Expected marks a notice whose condition is a property of the backend
+	// itself rather than a failure of this hive (Cline has no CLI
+	// model-catalog command, so its list is necessarily manual). The
+	// dashboard logs an expected notice once at info instead of warning on
+	// every load; the dropdown label is unchanged.
+	Expected bool `json:"expected,omitempty"`
 }
 
 type cliModelCacheEntry struct {
-	result cliModelResult
-	at     time.Time
+	result         cliModelResult
+	at             time.Time
+	effortDefaults []verifiedEffortDefault
 }
 
 // cliModelCache is a short-TTL per-backend cache guarding the discovery probes.
@@ -679,6 +798,13 @@ type cliModelLastGoodFile struct {
 	Backend string    `json:"backend"`
 	Models  []string  `json:"models"`
 	At      time.Time `json:"at"`
+	// ReasoningEfforts / DefaultReasoningEfforts keep per-model effort
+	// capability across a restart, so a replayed catalog still offers the
+	// effort picker (hivecommons/hive#23087). Older files lack them; the
+	// picker then waits for the first live probe.
+	ReasoningEfforts        map[string][]string     `json:"reasoning_efforts,omitempty"`
+	DefaultReasoningEfforts map[string]string       `json:"default_reasoning_efforts,omitempty"`
+	VerifiedEffortDefaults  []verifiedEffortDefault `json:"verified_effort_defaults,omitempty"`
 }
 
 func newCLIModelCache() *cliModelCache {
@@ -746,10 +872,19 @@ func (c *cliModelCache) loadLastGood() {
 		if json.Unmarshal(raw, &f) != nil || f.Backend == "" || len(f.Models) == 0 || f.At.IsZero() {
 			continue
 		}
-		c.lastGood[f.Backend] = cliModelCacheEntry{
-			result: cliModelResult{models: append([]string(nil), f.Models...)},
-			at:     f.At,
+		e := cliModelCacheEntry{
+			result: cliModelResult{
+				models:                  append([]string(nil), f.Models...),
+				reasoningEfforts:        f.ReasoningEfforts,
+				defaultReasoningEfforts: f.DefaultReasoningEfforts,
+			},
+			at:             f.At,
+			effortDefaults: f.VerifiedEffortDefaults,
 		}
+		if f.Backend == "copilot" && len(e.effortDefaults) == 0 {
+			e.effortDefaults = recordVerifiedEffortDefaults(cliModelCacheEntry{}, e.result, e.at)
+		}
+		c.lastGood[f.Backend] = e
 	}
 }
 
@@ -762,7 +897,11 @@ func (c *cliModelCache) persistLastGood(backend string, e cliModelCacheEntry) {
 	if st, err := os.Stat(c.lastGoodDir); err != nil || !st.IsDir() {
 		return
 	}
-	raw, err := json.Marshal(cliModelLastGoodFile{Backend: backend, Models: e.result.models, At: e.at})
+	raw, err := json.Marshal(cliModelLastGoodFile{
+		Backend: backend, Models: e.result.models, At: e.at,
+		ReasoningEfforts: e.result.reasoningEfforts, DefaultReasoningEfforts: e.result.defaultReasoningEfforts,
+		VerifiedEffortDefaults: e.effortDefaults,
+	})
 	if err != nil {
 		return
 	}
@@ -771,8 +910,9 @@ func (c *cliModelCache) persistLastGood(backend string, e cliModelCacheEntry) {
 
 // lastGoodFor returns the retained last-good authoritative catalog for a
 // backend, if one exists and is younger than cliModelLastGoodTTL, as a stale
-// result carrying reason as its discoveryErr.
-func (c *cliModelCache) lastGoodFor(backend, reason string) (cliModelResult, bool) {
+// result with no discoveryErr. The caller says why it is served: a failed
+// probe sets discoveryErr, the boot replay sets refreshing instead.
+func (c *cliModelCache) lastGoodFor(backend string) (cliModelResult, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.lastGood[backend]
@@ -780,11 +920,11 @@ func (c *cliModelCache) lastGoodFor(backend, reason string) (cliModelResult, boo
 		return cliModelResult{}, false
 	}
 	return cliModelResult{
-		models:           append([]string(nil), e.result.models...),
-		reasoningEfforts: e.result.reasoningEfforts,
-		stale:            true,
-		staleAt:          e.at,
-		discoveryErr:     reason,
+		models:                  append([]string(nil), e.result.models...),
+		reasoningEfforts:        e.result.reasoningEfforts,
+		defaultReasoningEfforts: e.result.defaultReasoningEfforts,
+		stale:                   true,
+		staleAt:                 e.at,
 	}, true
 }
 
@@ -931,8 +1071,15 @@ func (c *cliModelCache) set(backend string, r cliModelResult) {
 			c.lastGood = make(map[string]cliModelCacheEntry)
 		}
 		e := cliModelCacheEntry{
-			result: cliModelResult{models: append([]string(nil), r.models...), reasoningEfforts: r.reasoningEfforts},
-			at:     now,
+			result: cliModelResult{
+				models:                  append([]string(nil), r.models...),
+				reasoningEfforts:        r.reasoningEfforts,
+				defaultReasoningEfforts: r.defaultReasoningEfforts,
+			},
+			at: now,
+		}
+		if backend == "copilot" {
+			e.effortDefaults = recordVerifiedEffortDefaults(c.lastGood[backend], r, now)
 		}
 		c.lastGood[backend] = e
 		c.persistLastGood(backend, e)
@@ -986,6 +1133,8 @@ func (s *Server) queryCLIModels(backend string) cliModelResult {
 		r = s.discoverAgyModels()
 	case ompBackendID:
 		r = s.discoverOmpModels()
+	case opencodeBackendID:
+		r = s.discoverOpencodeModels(execOpencodeModelsProbe)
 	case bobBackendID:
 		// bob picks its own model and exposes no catalog, so there is nothing
 		// to discover. The single auto sentinel is authoritative (not a
@@ -1017,12 +1166,16 @@ func (s *Server) queryCLIModels(backend string) cliModelResult {
 	s.auditDiscoveryTransition(backend, r)
 	// Applied after stabilization/fallback so the pinned ids survive BOTH
 	// paths: a live sample that omits a rollout-gated id and the static
-	// fallback list (see copilotAlwaysIncludeModels / claudeAlwaysIncludeModels).
+	// fallback list (see copilotAlwaysIncludeModels / claudeAlwaysIncludeModels
+	// / geminiAlwaysIncludeModels).
 	if backend == "copilot" {
-		r.models = dedupeModels(append(r.models, copilotAlwaysIncludeModels...))
+		r.models = canonicalModelList(backend, append(r.models, copilotAlwaysIncludeModels...))
 	}
 	if backend == "claude" {
-		r.models = dedupeModels(append(r.models, claudeAlwaysIncludeModels...))
+		r.models = canonicalModelList(backend, append(r.models, claudeAlwaysIncludeModels...))
+	}
+	if backend == "gemini" {
+		r.models = dedupeModels(append(r.models, geminiAlwaysIncludeModels...))
 	}
 	if s.cliModels != nil {
 		s.cliModels.set(backend, r)
@@ -1031,6 +1184,20 @@ func (s *Server) queryCLIModels(backend string) cliModelResult {
 }
 
 func (s *Server) queryCLIModelsForBoot(backend string) cliModelResult {
+	if backend == bobBackendID {
+		// bob has no catalog to discover: its single auto sentinel is
+		// authoritative and identical on every boot, so it is never a
+		// stand-in and never reads as refreshing, even when a persisted
+		// last-good copy of it exists. The cache is still filled as before
+		// so model validation sees it.
+		if s.cliModels != nil {
+			if r, ok := s.cliModels.get(backend); ok {
+				return r
+			}
+			s.refreshCLIModelsAsync(backend)
+		}
+		return s.staticCLIModelResult(backend)
+	}
 	if s.cliModels != nil {
 		if r, ok := s.cliModels.get(backend); ok {
 			return r
@@ -1044,13 +1211,21 @@ func (s *Server) queryCLIModelsForBoot(backend string) cliModelResult {
 		// catalog (persisted under /data) rather than the static list, so
 		// the dropdown never regresses to "fallback" across a restart
 		// (#11865). The first probe replaces it within one cache window.
-		if r, ok := s.cliModels.lastGoodFor(backend, "discovery refresh running in background"); ok {
-			r.discoveryErr = fmt.Sprintf("serving the CLI catalog discovered at %s; discovery refresh running in background",
-				r.staleAt.UTC().Format(cliModelStaleTimeLayout))
+		// It is marked refreshing, not failed: the refresh has not answered
+		// yet, so a hive that restarted 12 minutes after its last probe
+		// must not read "refresh failing" until the page is reloaded.
+		if r, ok := s.cliModels.lastGoodFor(backend); ok {
+			r.refreshing = true
 			return r
 		}
 	}
-	return s.staticCLIModelResult(backend)
+	r := s.staticCLIModelResult(backend)
+	if s.cliModels != nil && r.fallback {
+		// The static stand-in for the same first refresh (no catalog was
+		// persisted yet).
+		r.refreshing = true
+	}
+	return r
 }
 
 func (s *Server) refreshCLIModelsAsync(backend string) {
@@ -1070,12 +1245,15 @@ func (s *Server) staticCLIModelResult(backend string) cliModelResult {
 	default:
 		models := filterPinnedCLIModels(backend, dedupeModels(cliStaticFallback(backend)))
 		if backend == "copilot" {
-			models = dedupeModels(append(models, copilotAlwaysIncludeModels...))
+			models = canonicalModelList(backend, append(models, copilotAlwaysIncludeModels...))
 		}
 		if backend == "claude" {
-			models = dedupeModels(append(models, claudeAlwaysIncludeModels...))
+			models = canonicalModelList(backend, append(models, claudeAlwaysIncludeModels...))
 		}
-		return cliModelResult{models: models, fallback: true, discoveryErr: "discovery refresh running in background"}
+		if backend == "gemini" {
+			models = dedupeModels(append(models, geminiAlwaysIncludeModels...))
+		}
+		return cliModelResult{models: models, fallback: true}
 	}
 }
 
@@ -1208,6 +1386,8 @@ func cliStaticFallback(backend string) []string {
 		return agyStaticModels
 	case ompBackendID:
 		return ompStaticModels
+	case opencodeBackendID:
+		return opencodeStaticModels
 	case bobBackendID:
 		return bobStaticModels
 	case "pi":
@@ -1295,7 +1475,7 @@ func (s *Server) discoverCopilotModels() cliModelResult {
 	// list the HTTP probe serves after that is a different catalog from the
 	// CLI's and must be marked degraded, not live (#7384).
 	var sdkErr string
-	if models, err := s.probeCopilotModelsSDK(token); err != nil {
+	if catalog, err := s.probeCopilotModelsSDK(token); err != nil {
 		notice = copilotProbeNoticeFor(err, credential)
 		if !errors.Is(err, errCopilotSDKHelperAbsent) {
 			sdkErr = cliModelErrText(err)
@@ -1318,10 +1498,15 @@ func (s *Server) discoverCopilotModels() cliModelResult {
 			s.logger.Warn("copilot SDK model discovery failed; the model list will not match the CLI",
 				"err", err.Error())
 		}
-	} else if len(models) == 0 {
+	} else if len(catalog.models) == 0 {
 		s.logger.Info("copilot SDK model discovery returned no models, falling back to HTTP probe")
 	} else {
-		return cliModelResult{models: dedupeModels(canonicalizeCopilotModelIDs(models)), fallback: false}
+		return cliModelResult{
+			models:                  dedupeModels(canonicalizeCopilotModelIDs(catalog.models)),
+			reasoningEfforts:        catalog.efforts,
+			defaultReasoningEfforts: catalog.defaultEfforts,
+			fallback:                false,
+		}
 	}
 
 	if sdkErr != "" && notice == nil && s.cliModels != nil {
@@ -1333,7 +1518,7 @@ func (s *Server) discoverCopilotModels() cliModelResult {
 		// and flipping the dropdown to "degraded" for one cache window
 		// (#11865). An entitlement rejection (notice != nil) is different:
 		// the CLI's list is genuinely gone, so it falls through as before.
-		if last, ok := s.cliModels.lastGoodFor("copilot", "copilot SDK helper failed: "+sdkErr); ok {
+		if last, ok := s.cliModels.lastGoodFor("copilot"); ok {
 			// Stable text (no relative age) so the audit transition key does
 			// not churn on every probe while the condition persists.
 			last.discoveryErr = fmt.Sprintf("serving the CLI catalog discovered at %s; the refresh failed: %s",
@@ -1567,7 +1752,7 @@ var runCopilotSDKHelperMu sync.RWMutex
 // probeCopilotModelsSDK runs the SDK helper under its own timeout and parses
 // the resulting model ids. token may be empty — the CLI then resolves stored
 // device-flow auth on its own, which is exactly the hardening this path adds.
-func (s *Server) probeCopilotModelsSDK(token string) ([]string, error) {
+func (s *Server) probeCopilotModelsSDK(token string) (copilotSDKCatalog, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), copilotSDKProbeTimeout)
 	defer cancel()
 	runCopilotSDKHelperMu.RLock()
@@ -1575,7 +1760,7 @@ func (s *Server) probeCopilotModelsSDK(token string) ([]string, error) {
 	runCopilotSDKHelperMu.RUnlock()
 	out, err := run(ctx, token)
 	if err != nil {
-		return nil, err
+		return copilotSDKCatalog{}, err
 	}
 	return parseCopilotSDKModels(out)
 }
@@ -1644,10 +1829,50 @@ func copilotSDKHelperExecErr(ctx context.Context, err error, stderr string) erro
 	if isBinaryStderr(msg) {
 		return fmt.Errorf("sdk helper: %w (stderr was binary: the kernel refused to exec the Copilot CLI ELF and sh tried to run it as a script — ENOEXEC, see the copilot exec shim; not a model-catalog fault)", err)
 	}
+	msg = summarizeCopilotSDKStderr(msg)
 	if len(msg) > copilotSDKStderrLogLimit {
 		msg = msg[:copilotSDKStderrLogLimit]
 	}
 	return fmt.Errorf("sdk helper: %w (stderr: %s)", err, msg)
+}
+
+// copilotSDKHelperErrPrefix starts the one line bin/copilot-models.mjs writes
+// on failure (its fail()); everything else on stderr is forwarded CLI output.
+const copilotSDKHelperErrPrefix = "copilot-models: "
+
+// summarizeCopilotSDKStderr drops known-benign CLI stderr lines and moves the
+// helper's own failure line to the front, so the capped error names the cause.
+//
+// #22223: Copilot CLI 1.0.118+ (a Node SEA) extracts its package cache by
+// spawning process.execPath --binary-version. Under the ld.so exec shim
+// (#17729) process.execPath is the loader, which rejects the flag with two
+// lines of stderr; the CLI then extracts in-process and runs fine. Those two
+// lines alone took ~200 of the 300-byte budget, and the real failure was cut
+// off at "co…".
+func summarizeCopilotSDKStderr(msg string) string {
+	var own, rest []string
+	for _, line := range strings.Split(msg, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || isBenignCopilotLoaderLine(line) {
+			continue
+		}
+		if strings.HasPrefix(line, copilotSDKHelperErrPrefix) {
+			own = append(own, line)
+			continue
+		}
+		rest = append(rest, line)
+	}
+	return strings.Join(append(own, rest...), "\n")
+}
+
+// isBenignCopilotLoaderLine matches the dynamic loader's rejection of the
+// CLI's --binary-version extraction self-spawn (see summarizeCopilotSDKStderr).
+func isBenignCopilotLoaderLine(line string) bool {
+	if !strings.Contains(line, "ld-linux") {
+		return false
+	}
+	return strings.Contains(line, "unrecognized option '--binary-version'") ||
+		strings.Contains(line, "--help' for more information")
 }
 
 // isBinaryStderr reports stderr that is not text: invalid UTF-8 or control
@@ -1665,12 +1890,24 @@ func isBinaryStderr(s string) bool {
 	return false
 }
 
-// copilotSDKModel mirrors one entry of the helper's stdout JSON. The helper
-// also emits name/efforts/defaultEffort for future use; discovery only needs
-// the id and the policy gate today.
+// copilotSDKModel mirrors one entry of the helper's stdout JSON. efforts and
+// defaultEffort are the SDK's supportedReasoningEfforts and
+// defaultReasoningEffort for that model; both are absent for a model with no
+// reasoning-effort control, and on CLIs whose SDK does not report them.
 type copilotSDKModel struct {
-	ID          string `json:"id"`
-	PolicyState string `json:"policyState"`
+	ID            string   `json:"id"`
+	PolicyState   string   `json:"policyState"`
+	Efforts       []string `json:"efforts"`
+	DefaultEffort string   `json:"defaultEffort"`
+}
+
+// copilotSDKCatalog is the parsed helper output: usable model ids plus, keyed
+// by the same canonical ids, the reasoning-effort levels each model
+// advertises and its advertised default (hivecommons/hive#23087).
+type copilotSDKCatalog struct {
+	models         []string
+	efforts        map[string][]string
+	defaultEfforts map[string]string
 }
 
 // parseCopilotSDKModels decodes the helper output ({"models":[...]}) and
@@ -1678,15 +1915,17 @@ type copilotSDKModel struct {
 // than "enabled" are excluded, as is the "auto" pseudo-entry — the dropdown
 // pipeline expects real catalog ids and re-appends the auto sentinel itself
 // via copilotAlwaysIncludeModels (matching the raw-HTTP probe, whose catalog
-// never returns "auto").
-func parseCopilotSDKModels(data []byte) ([]string, error) {
+// never returns "auto"). Each kept model's advertised effort levels are
+// preserved under its canonical id; levels the pinned CLI cannot parse are
+// dropped so the picker never offers a value the launch flag would reject.
+func parseCopilotSDKModels(data []byte) (copilotSDKCatalog, error) {
 	var body struct {
 		Models []copilotSDKModel `json:"models"`
 	}
 	if err := json.Unmarshal(data, &body); err != nil {
-		return nil, fmt.Errorf("parse sdk helper output: %w", err)
+		return copilotSDKCatalog{}, fmt.Errorf("parse sdk helper output: %w", err)
 	}
-	var out []string
+	var out copilotSDKCatalog
 	for _, m := range body.Models {
 		if m.ID == "" || m.ID == copilotAutoModel {
 			continue
@@ -1694,7 +1933,25 @@ func parseCopilotSDKModels(data []byte) ([]string, error) {
 		if m.PolicyState != "" && m.PolicyState != copilotPolicyStateEnabled {
 			continue
 		}
-		out = append(out, m.ID)
+		out.models = append(out.models, m.ID)
+		id := crux.CanonicalizeCopilotModel(m.ID)
+		var levels []string
+		for _, e := range m.Efforts {
+			if slices.Contains(config.CopilotReasoningEffortLevels, e) && !slices.Contains(levels, e) {
+				levels = append(levels, e)
+			}
+		}
+		if len(levels) == 0 {
+			continue
+		}
+		if out.efforts == nil {
+			out.efforts = make(map[string][]string)
+			out.defaultEfforts = make(map[string]string)
+		}
+		out.efforts[id] = levels
+		if slices.Contains(levels, m.DefaultEffort) {
+			out.defaultEfforts[id] = m.DefaultEffort
+		}
 	}
 	return out, nil
 }
@@ -1888,6 +2145,16 @@ func parseCopilotModelsResponse(r io.Reader) ([]string, error) {
 // claudePodCredentialsPath).
 var geminiModelsURL = "https://generativelanguage.googleapis.com/v1beta/models"
 
+// modelDiscoverySeamsMu guards the string test seams on the model-discovery
+// path — geminiModelsURL, claudePodCredentialsPath and anthropicModelsEndpoint
+// below — the same way runCopilotSDKHelperMu guards its seam: a background
+// refresh goroutine started by an earlier test (via /api/config/backends →
+// refreshCLIModelsAsync) can still be reading a seam when the next test swaps
+// it, which the race detector then reports against whichever test swapped it
+// last (the shuffle suite hit this as a race between
+// claudeCredentialCandidatePaths and writeClaudeCredentials).
+var modelDiscoverySeamsMu sync.RWMutex
+
 // discoverGeminiModels lists content-generation models for the configured
 // Gemini API key. Best-effort: no key or a failed call → fallback=true.
 func (s *Server) discoverGeminiModels() cliModelResult {
@@ -1924,7 +2191,10 @@ func geminiAPIKey() string {
 // (with the "models/" prefix stripped) of models that support generateContent.
 func fetchGeminiModels(apiKey string) ([]string, error) {
 	client := &http.Client{Timeout: cliModelQueryTimeout}
-	url := fmt.Sprintf("%s?pageSize=%d", geminiModelsURL, geminiModelsPageSize)
+	modelDiscoverySeamsMu.RLock()
+	base := geminiModelsURL
+	modelDiscoverySeamsMu.RUnlock()
+	url := fmt.Sprintf("%s?pageSize=%d", base, geminiModelsPageSize)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
@@ -2014,7 +2284,10 @@ func (s *Server) discoverClaudeModels() cliModelResult {
 		}
 		return cliModelResult{fallback: true}
 	}
-	models, err := fetchClaudeModels(anthropicModelsEndpoint, header, value)
+	modelDiscoverySeamsMu.RLock()
+	endpoint := anthropicModelsEndpoint
+	modelDiscoverySeamsMu.RUnlock()
+	models, err := fetchClaudeModels(endpoint, header, value)
 	if err != nil || len(models) == 0 {
 		if err != nil {
 			// Do NOT log the credential or response body; just the failure.
@@ -2083,8 +2356,11 @@ func claudeCredentialCandidatePaths(agentPaths []string) []string {
 			paths = append(paths, p)
 		}
 	}
-	if !containsString(paths, claudePodCredentialsPath) {
-		paths = append(paths, claudePodCredentialsPath)
+	modelDiscoverySeamsMu.RLock()
+	pod := claudePodCredentialsPath
+	modelDiscoverySeamsMu.RUnlock()
+	if !containsString(paths, pod) {
+		paths = append(paths, pod)
 	}
 	if home := os.Getenv("HOME"); home != "" {
 		if p := filepath.Join(home, ".claude", ".credentials.json"); !containsString(paths, p) {

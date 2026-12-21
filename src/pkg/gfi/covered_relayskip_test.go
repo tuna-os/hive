@@ -8,11 +8,16 @@ import (
 
 // relaySkipNeedsTriage stands in for hub.contribute_skip_labels with the
 // labels the default set shares with the GFI gates (`blocked`, `tracking`)
-// plus `needs-triage`.
-func relaySkipNeedsTriage(labels []string) (string, bool) {
+// plus `needs-triage`, which (like config.HubConfig
+// .MatchContributeSkipLabelFor) does not skip a trusted author's issue.
+func relaySkipNeedsTriage(labels []string, authorTrusted bool) (string, bool) {
 	for _, l := range labels {
 		switch strings.ToLower(strings.TrimSpace(l)) {
-		case "needs-triage", "blocked", "tracking":
+		case "needs-triage":
+			if !authorTrusted {
+				return l, true
+			}
+		case "blocked", "tracking":
 			return l, true
 		}
 	}
@@ -31,6 +36,14 @@ func TestScoreRelaySkip(t *testing.T) {
 	}
 	if d := Score(good(), p, now); !d.Eligible {
 		t.Fatalf("control: %+v", d)
+	}
+	// The relay hands a trusted author's issue out despite needs-triage
+	// (hivecommons/hive#13298), so it may be advertised too.
+	c = good()
+	c.Labels = append(c.Labels, "needs-triage")
+	c.AuthorTrusted = true
+	if d := Score(c, p, now); !d.Eligible {
+		t.Fatalf("trusted author with needs-triage: %+v", d)
 	}
 	// The withdrawable gates still come first: `blocked` is in the relay's
 	// default skip set too, and must keep withdrawing.
@@ -138,5 +151,20 @@ func TestSweepRelaySkipNeverSelectsNorWithdraws(t *testing.T) {
 	res = s.Sweep(context.Background(), forge, []Candidate{advertised}, opts)
 	if len(res.Withdrawn) != 0 || len(forge.removed[advertised.Key()]) != 0 {
 		t.Fatalf("relay-skip withdrew an advertised issue: %+v removed=%v", res, forge.removed[advertised.Key()])
+	}
+}
+
+// A person outside the project who files an issue gets no labels and no
+// invitation comment from the GFI sweep (hivecommons/hive#24285).
+func TestSweepNeverAdvertisesOutsideReporter(t *testing.T) {
+	forge := newFakeForge()
+	c := good()
+	c.OutsideReporter = true
+	res := NewSweeper().Sweep(context.Background(), forge, []Candidate{c}, quietOpts())
+	if len(res.Selected) != 0 || len(res.Withdrawn) != 0 || res.Skipped[SkipOutsideReporter] != 1 {
+		t.Fatalf("outside reporter's issue advertised: %+v", res)
+	}
+	if forge.commentCount(c.Repo, c.Number) != 0 || len(forge.added[c.Key()]) != 0 || len(forge.removed[c.Key()]) != 0 {
+		t.Fatalf("outside reporter's issue written: added=%v removed=%v comments=%d", forge.added[c.Key()], forge.removed[c.Key()], forge.commentCount(c.Repo, c.Number))
 	}
 }

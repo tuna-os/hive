@@ -264,10 +264,12 @@
         case 'nousCampaignAction': nousCampaignAction(el.dataset.arg0, el.dataset.arg1); break;
         case 'toggleConfigSwitch': toggleConfigSwitch(el, el.dataset.section, el.dataset.key); break;
         case 'toggleContributorPRBaseSync': toggleContributorPRBaseSync(el); break;
+        case 'toggleOwnThreadsResolveFixedBlocking': toggleOwnThreadsResolveFixedBlocking(el); break;
         case 'toggleReviewRequireLabels': toggleReviewRequireLabels(el); break;
         case 'toggleSentinelEnabled': toggleSentinelEnabled(el); break;
         case 'toggleSentinelBehavior': toggleSentinelBehavior(el); break;
         case 'toggleSentinelTrustedAuthorsBlock': toggleSentinelTrustedAuthorsBlock(el); break;
+        case 'toggleSentinelAutoRefine': toggleSentinelAutoRefine(el); break;
         case 'resetSentinelPaths': resetSentinelPaths(); break;
         case 'wsWavefrontSetEnabled': wsWavefrontSetEnabled(el); break;
         case 'toggleAgentEnabled': setAgentEnabled(el.dataset.agent, el.dataset.enabled !== 'true'); break;
@@ -399,9 +401,20 @@
       el.addEventListener('scroll', sync, { passive: true });
       // Content arrives async (release notes fetch) and hidden modals have no
       // layout until opened: re-check whenever size or children change.
-      if (typeof ResizeObserver === 'function') new ResizeObserver(sync).observe(el);
-      if (typeof MutationObserver === 'function') new MutationObserver(sync).observe(el, { childList: true, subtree: true, characterData: true });
-      if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('resize', sync, { passive: true });
+      const size = typeof ResizeObserver === 'function' ? new ResizeObserver(sync) : null;
+      const content = typeof MutationObserver === 'function' ? new MutationObserver(sync) : null;
+      const viewport = typeof window === 'undefined' ? null : window;
+      size?.observe(el);
+      content?.observe(el, { childList: true, subtree: true, characterData: true });
+      viewport?.addEventListener?.('resize', sync, { passive: true });
+      el.hiveModalScrollCleanup = () => {
+        size?.disconnect();
+        content?.disconnect();
+        viewport?.removeEventListener?.('resize', sync);
+        el.removeEventListener('scroll', sync);
+        if (el.dataset) delete el.dataset.modalScrollWired;
+        delete el.hiveModalScrollCleanup;
+      };
       sync();
       return el;
     }
@@ -425,22 +438,56 @@
       x.addEventListener('click', () => { if (typeof onClose === 'function') onClose(); });
       dlg.insertBefore(x, dlg.firstChild);
     }
-    function hiveWireDialog(overlay, resolve, cancelValue, okSelector, cancelSelector, submit) {
+    function hiveWireDialog(overlay, resolve, cancelValue, okSelector, cancelSelector, submit, submitOnEnter = true) {
       let done = false;
       const focusableSelector = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
+      // Remember the control that opened the dialog so Escape or Cancel puts
+      // the keyboard user back where they were instead of at the top of the
+      // page. A destructive action re-renders its list on confirm, so the
+      // trigger may be detached by then; focus only moves when it still is.
+      const trigger = typeof document !== 'undefined' ? document.activeElement : null;
+      const okButton = okSelector ? overlay.querySelector(okSelector) : null;
+      const cancelButton = cancelSelector ? overlay.querySelector(cancelSelector) : null;
+      // Reads a class whether classList is a DOMTokenList (the browser) or the
+      // plain array the node dialog harness builds.
+      const hasClass = (el, name) => {
+        if (!el) return false;
+        if (el.classList && typeof el.classList.contains === 'function') return el.classList.contains(name);
+        return String(el.className || '').split(/\s+/).indexOf(name) >= 0;
+      };
+      const danger = hasClass(okButton, 'btn-danger');
       const close = (val) => {
         if (done) return;
         done = true;
         document.removeEventListener('keydown', onKey, true);
+        for (const el of overlay.querySelectorAll('.modal-scroll')) el.hiveModalScrollCleanup?.();
         overlay.remove();
+        if (trigger && trigger !== document.body && typeof trigger.focus === 'function' &&
+            (typeof document.contains !== 'function' || document.contains(trigger))) {
+          try { trigger.focus(); } catch (e) { /* focus is a courtesy, never a failure */ }
+        }
         resolve(val);
       };
       overlay.hiveDialogClose = () => close(cancelValue);
       const onKey = (e) => {
-        if (e.key === 'Escape') { e.preventDefault(); close(cancelValue); return; }
-        if (e.key === 'Enter') {
+        if (e.key === 'Escape') {
+          // The dialog owns Escape while it is open: keep the same guard the
+          // inline rename editor uses so the reading pane (or another overlay)
+          // behind this one does not also close (#18694 follow-up).
+          e.preventDefault();
+          e.stopPropagation();
+          close(cancelValue);
+          return;
+        }
+        if (e.key === 'Enter' && submitOnEnter) {
           const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
-          if (tag !== 'textarea') { e.preventDefault(); submit(close); }
+          if (tag === 'textarea') return;
+          // Never let Enter confirm a destructive action unless the danger
+          // button itself holds focus. Enter on Cancel cancels; Enter on the
+          // dialog body does nothing, so a stray key press cannot delete.
+          if (danger && document.activeElement !== okButton) return;
+          e.preventDefault();
+          submit(close);
           return;
         }
         if (e.key !== 'Tab') return;
@@ -452,19 +499,20 @@
         else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
       };
       overlay.addEventListener('click', (e) => { if (e.target === overlay) close(cancelValue); });
-      const ok = overlay.querySelector(okSelector);
-      const cancel = cancelSelector ? overlay.querySelector(cancelSelector) : null;
-      if (ok) ok.addEventListener('click', () => submit(close));
-      if (cancel) cancel.addEventListener('click', () => close(cancelValue));
+      if (okButton) okButton.addEventListener('click', () => submit(close));
+      if (cancelButton) cancelButton.addEventListener('click', () => close(cancelValue));
       document.addEventListener('keydown', onKey, true);
       if (typeof hiveModalSheetDecorate === 'function') hiveModalSheetDecorate(overlay, () => close(cancelValue));
-      const initial = overlay.querySelector('[data-initial-focus]') || ok || cancel;
+      // A destructive dialog starts on Cancel, not on the red button, so a
+      // stray Enter immediately after it opens cancels instead of deleting.
+      const initial = overlay.querySelector('[data-initial-focus]') || (danger ? cancelButton : okButton) || okButton || cancelButton;
       if (initial) setTimeout(() => { initial.focus(); if (initial.select) initial.select(); }, 0);
       return close;
     }
     // cfg.check = { label } adds a checkbox under the body (a "don't show this
     // again" opt-out); the promise then resolves { checked } instead of true
     // so the caller can persist the choice. Without cfg.check it is true/false.
+    // cfg.scrollBody keeps the heading and actions in view above and below long content.
     function hiveConfirm(opts, title) {
       const cfg = hiveNormalizeDialogOptions(opts, title);
       return new Promise(resolve => {
@@ -477,17 +525,18 @@
         const body = cfg.title ? message : (parts.length > 1 ? parts.slice(1).join('\n\n') : message);
         const confirmLabel = cfg.confirmLabel || cfg.ok || 'OK';
         const check = cfg.check && typeof cfg.check === 'object' ? cfg.check : null;
-        overlay.innerHTML = `<div class="hive-dialog" role="dialog" aria-modal="true" aria-labelledby="hive-dialog-title">
+        const scrollBody = cfg.scrollBody === true;
+        overlay.innerHTML = `<div class="hive-dialog${scrollBody ? ' hive-confirm-scroll' : ''}" role="dialog" aria-modal="true" aria-labelledby="hive-dialog-title">
           <div id="hive-dialog-title" class="hive-dialog-title">${hiveDialogEscape(heading)}</div>
-          <div class="hive-dialog-body">${hiveDialogEscape(body)}</div>
+          <div class="hive-dialog-body${scrollBody ? ' long modal-scroll' : ''}"${scrollBody ? ' tabindex="0" data-initial-focus' : ''}>${hiveDialogEscape(body)}</div>
           ${check ? `<label class="hive-dialog-check"><input type="checkbox" class="hive-dialog-check-input"${check.checked ? ' checked' : ''}>${hiveDialogEscape(check.label || 'Don\'t show this again')}</label>` : ''}
           <div class="hive-dialog-buttons">
             <button type="button" class="hv-btn btn-secondary hive-dialog-btn cancel">${hiveDialogEscape(cfg.cancelLabel || 'Cancel')}</button>
-            <button type="button" class="hv-btn ${hiveConfirmIsDanger(cfg, message) ? 'btn-danger' : 'btn-primary'} hive-dialog-btn primary" data-initial-focus>${hiveDialogEscape(confirmLabel)}</button>
+            <button type="button" class="hv-btn ${hiveConfirmIsDanger(cfg, message) ? 'btn-danger' : 'btn-primary'} hive-dialog-btn primary">${hiveDialogEscape(confirmLabel)}</button>
           </div></div>`;
         document.body.appendChild(overlay);
         const box = check ? overlay.querySelector('.hive-dialog-check-input') : null;
-        hiveWireDialog(overlay, resolve, false, '.primary', '.cancel', close => close(check ? { checked: !!(box && box.checked) } : true));
+        hiveWireDialog(overlay, resolve, false, '.primary', '.cancel', close => close(check ? { checked: !!(box && box.checked) } : true), !scrollBody);
       });
     }
     // cfg.check = { label } adds the same opt-out box as hiveConfirm; the
@@ -495,17 +544,30 @@
     function hivePrompt(opts, defaultValue, legacyOpts) {
       const cfg = (opts && typeof opts === 'object') ? Object.assign({}, opts) : Object.assign({}, legacyOpts || {}, { title: String(opts || ''), defaultValue: defaultValue });
       const check = cfg.check && typeof cfg.check === 'object' ? cfg.check : null;
+      const sel = cfg.select && typeof cfg.select === 'object' ? cfg.select : null;
       return new Promise(resolve => {
         const overlay = document.createElement('div');
         overlay.className = 'hive-dialog-overlay';
         hiveRememberModalOpen(overlay);
         const id = 'hive-prompt-' + Math.random().toString(36).slice(2);
         const errId = id + '-error';
-        overlay.innerHTML = `<div class="hive-dialog" role="dialog" aria-modal="true" aria-labelledby="${id}-title">
+        const selId = id + '-select';
+        // cfg.choices = [{ value, label }] replaces the free-text input with
+        // a read-only choice: one entry is shown as plain text (its value
+        // rides in a hidden input), several as a <select> (#23881).
+        const choices = Array.isArray(cfg.choices) ? cfg.choices.filter(c => c && typeof c.value === 'string') : [];
+        let choiceHtml = '';
+        if (choices.length === 1) {
+          choiceHtml = '<div class="hive-dialog-body">' + hiveDialogEscape(choices[0].label || choices[0].value) + '</div><input id="' + id + '" type="hidden" value="' + hiveDialogEscape(choices[0].value) + '">';
+        } else if (choices.length > 1) {
+          choiceHtml = '<select id="' + id + '" class="hive-dialog-select campaigns-input" aria-describedby="' + errId + '" data-initial-focus>' + choices.map(c => '<option value="' + hiveDialogEscape(c.value) + '">' + hiveDialogEscape(c.label || c.value) + '</option>').join('') + '</select>';
+        }
+        overlay.innerHTML = `<div class="hive-dialog${cfg.wide ? ' hive-dialog-wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="${id}-title">
           <div id="${id}-title" class="hive-dialog-title">${hiveDialogEscape(cfg.title || 'Input')}</div>
           <label for="${id}" class="hive-dialog-label">${hiveDialogEscape(cfg.label || cfg.message || cfg.title || '')}</label>
-          <input id="${id}" class="hive-dialog-input" type="text" value="${hiveDialogEscape(cfg.defaultValue || '')}" placeholder="${hiveDialogEscape(cfg.placeholder || '')}" autocomplete="off"${Array.isArray(cfg.options) && cfg.options.length ? ' list="' + id + '-list"' : ''} aria-describedby="${errId}" data-initial-focus>
-          ${Array.isArray(cfg.options) && cfg.options.length ? '<datalist id="' + id + '-list">' + cfg.options.map(o => '<option value="' + hiveDialogEscape(o.value) + '">' + hiveDialogEscape(o.label || '') + '</option>').join('') + '</datalist>' : ''}
+          ${choiceHtml || `<input id="${id}" class="hive-dialog-input" type="text" value="${hiveDialogEscape(cfg.defaultValue || '')}" placeholder="${hiveDialogEscape(cfg.placeholder || '')}" autocomplete="off"${Array.isArray(cfg.options) && cfg.options.length ? ' list="' + id + '-list"' : ''} aria-describedby="${errId}" data-initial-focus>`}
+          ${choiceHtml ? '' : Array.isArray(cfg.options) && cfg.options.length ? '<datalist id="' + id + '-list">' + cfg.options.map(o => '<option value="' + hiveDialogEscape(o.value) + '">' + hiveDialogEscape(o.label || '') + '</option>').join('') + '</datalist>' : ''}
+          ${sel ? '<label for="' + selId + '" class="hive-dialog-label">' + hiveDialogEscape(sel.label || '') + '</label><select id="' + selId + '" class="hive-dialog-select campaigns-input">' + (Array.isArray(sel.options) ? sel.options : []).map(o => '<option value="' + hiveDialogEscape(o.value) + '"' + (o.value === sel.value ? ' selected' : '') + '>' + hiveDialogEscape(o.label || o.value) + '</option>').join('') + '</select>' : ''}
           <div id="${errId}" class="hive-dialog-error" role="alert"></div>
           ${check ? `<label class="hive-dialog-check"><input type="checkbox" class="hive-dialog-check-input"${check.checked ? ' checked' : ''}>${hiveDialogEscape(check.label || 'Don\'t ask again')}</label>` : ''}
           <div class="hive-dialog-buttons">
@@ -515,6 +577,7 @@
         document.body.appendChild(overlay);
         const input = overlay.querySelector('#' + id);
         const err = overlay.querySelector('#' + errId);
+        const selEl = sel ? overlay.querySelector('#' + selId) : null;
         const box = check ? overlay.querySelector('.hive-dialog-check-input') : null;
         hiveWireDialog(overlay, resolve, null, '.primary', '.cancel', close => {
           const value = input ? input.value.trim() : '';
@@ -526,7 +589,11 @@
               return;
             }
           }
-          close(check ? { value, checked: !!(box && box.checked) } : value);
+          if (!check && !selEl) { close(value); return; }
+          const result = { value };
+          if (check) result.checked = !!(box && box.checked);
+          if (selEl) result.select = selEl.value;
+          close(result);
         });
       });
     }
@@ -565,6 +632,49 @@
       sel.removeAllRanges();
       sel.addRange(range);
     }
+    // Copy button of the export viewer. The outcome goes in the popup's own
+    // status line, not a toast: #toast-container (z-index 10001) sits under
+    // .hive-dialog-overlay (20000) and its blur, so a toast here is unreadable.
+    // Each click clears the last outcome first and only the newest click may
+    // write one, so a slow earlier clipboard promise cannot overwrite it. The
+    // text lands on the next task so a repeated message is announced again.
+    // A success clears itself. Resolves true (copied), false (selected for
+    // manual copy) or null (superseded by a later click).
+    function hiveExportCopy(text, textEl, statusEl) {
+      const seq = (statusEl._hiveExportSeq || 0) + 1;
+      statusEl._hiveExportSeq = seq;
+      const current = function() { return statusEl._hiveExportSeq === seq; };
+      const stopClear = function() {
+        if (statusEl._hiveExportClear) { clearTimeout(statusEl._hiveExportClear); statusEl._hiveExportClear = 0; }
+      };
+      const show = function(msg) {
+        setTimeout(function() { if (current()) statusEl.textContent = msg; }, 0);
+      };
+      const manualCopy = function(msg) {
+        textEl.focus();
+        hiveSelectAllText(textEl);
+        show(msg);
+        return false;
+      };
+      stopClear();
+      statusEl.textContent = '';
+      if (!(navigator.clipboard && navigator.clipboard.writeText)) {
+        return Promise.resolve(manualCopy('The text is selected; press Ctrl+C (or Cmd+C) to copy it.'));
+      }
+      return navigator.clipboard.writeText(text).then(function() {
+        if (!current()) return null;
+        show('Copied to clipboard.');
+        stopClear();
+        statusEl._hiveExportClear = setTimeout(function() {
+          statusEl._hiveExportClear = 0;
+          if (current()) statusEl.textContent = '';
+        }, 4000);
+        return true;
+      }, function() {
+        if (!current()) return null;
+        return manualCopy('Your browser blocked the clipboard. The text is selected; press Ctrl+C (or Cmd+C) to copy it.');
+      });
+    }
     // In-app viewer for text the dashboard hands to the user: a single link
     // (OAuth authorization URLs, terminal URLs, external links) or a text
     // export (JSON, YAML, CSV). No textarea: a link is one full-width,
@@ -591,6 +701,7 @@
             ? '<code class="hive-export-link" tabindex="0" aria-readonly="true"></code>'
             : '<pre class="hive-export-text" tabindex="0" aria-readonly="true"></pre>'}
         </div>
+        <p class="hive-export-status muted-xs" role="status" aria-live="polite"></p>
         <div class="hive-dialog-buttons">
           <button type="button" class="hv-btn btn-ghost hive-dialog-btn hive-export-close">Close</button>
           <button type="button" class="hv-btn btn-secondary hive-export-copy">Copy to clipboard</button>
@@ -624,14 +735,10 @@
         copy.classList.add('btn-primary');
         copy.setAttribute('data-initial-focus', '');
       }
+      const copyStatus = overlay.querySelector('.hive-export-status');
       copy.addEventListener('click', function(e) {
         e.preventDefault();
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(function(){ showToast('Copied ' + title + ' to clipboard', 'success'); }, function(){ textEl.focus(); hiveSelectAllText(textEl); showToast('Clipboard blocked — selected text for manual copy', 'error'); });
-        } else {
-          textEl.focus(); hiveSelectAllText(textEl);
-          showToast('Selected text for manual copy', 'info');
-        }
+        hiveExportCopy(text, textEl, copyStatus);
       });
       document.body.appendChild(overlay);
       // Enter activates the focused action (Open leads with initial focus);
@@ -850,6 +957,23 @@
         action.textContent = opts.actionLabel;
         action.addEventListener('click', (e) => { e.stopPropagation(); opts.onAction(); dismissToast(el, null, null, true); });
         el.appendChild(action);
+      }
+      if (opts.dismissible) {
+        // × on a timed toast: dismisses early without making it sticky, so
+        // the countdown bar and hover-pause stay as on every other toast.
+        el.classList.add('closable');
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.className = 'toast-close';
+        close.textContent = '×';
+        close.setAttribute('aria-label', 'Dismiss');
+        close.setAttribute('data-ux-tier', 'beginner');
+        close.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (typeof opts.onDismiss === 'function') opts.onDismiss();
+          dismissToast(el, null, null, true);
+        });
+        el.appendChild(close);
       }
       container.appendChild(el);
       if (persistent) {
@@ -1121,7 +1245,7 @@
           return;
         }
         if (data.status === 'deferred') {
-          dismissToast(toast, 'Kick deferred — waiting for first governor scan', 'info');
+          dismissToast(toast, 'Kick deferred — ' + (data.reason || 'waiting for first governor scan'), 'info');
           return;
         }
         await reportKickOutcome(agent, toast, `Queued for ${agent}`);

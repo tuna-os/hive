@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/meetings"
 	"github.com/hivecommons/hive/pkg/meetings/live"
@@ -113,6 +113,11 @@ func TestResearchSignalMapping(t *testing.T) {
 		if _, ok := researchSignal(research.Event{Kind: kind}); ok {
 			t.Errorf("%s must not map", kind)
 		}
+	}
+	sig, _ := researchSignal(research.Event{Kind: research.EventDone, Text: "t", Truncated: true,
+		TruncatedReason: research.TruncatedLengthCeiling, TruncatedLimit: 500})
+	if !sig.Truncated || sig.TruncatedReason != research.TruncatedLengthCeiling || sig.TruncatedLimit != 500 {
+		t.Errorf("truncation flag not carried: %+v", sig)
 	}
 }
 

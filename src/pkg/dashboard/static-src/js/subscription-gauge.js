@@ -15,6 +15,7 @@
         rate_limited: name + ' rate-limited the usage check; hive will try again.',
         timeout: 'The usage check timed out; hive will try again.',
         unrecognized_schema: name + ' changed its usage format, so hive could not read it.',
+        usage_unavailable: name + ' reported no usage figures for this account yet; hive will try again.',
         probe_failed: 'The usage check failed; hive will try again.',
       })[cause];
       const NOT_USED = ['not_installed', 'no_credentials'];
@@ -55,12 +56,49 @@
       };
       // Paid credit pools and prepaid balances are not plan limits.
       const NOT_LIMITS = ['credits', 'balance'];
+      // Claude's extra usage (usage credits past the plan limits) as one
+      // line: on/off and spent of the monthly cap. null hides the line: the
+      // provider did not say, which is never shown as 0 or off. Display
+      // only; the dashboard never turns credits on or spends them.
+      const creditsFor = (x) => {
+        if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
+        const enabled = typeof x.enabled === 'boolean' ? x.enabled : null;
+        const reached = x.spend_limit_reached === true;
+        const exp = Number.isInteger(x.exponent) && x.exponent >= 0 && x.exponent <= 6 ? x.exponent : 2;
+        const amount = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v / Math.pow(10, exp) : null);
+        const used = amount(x.used_minor);
+        const cap = amount(x.limit_minor);
+        const currency = String(x.currency || '').toUpperCase();
+        const money = (n) => (currency === 'USD' || currency === '' ? '$' + n.toFixed(exp) : n.toFixed(exp) + ' ' + currency);
+        const parts = [];
+        if (reached) parts.push('limit reached');
+        else if (enabled !== null) parts.push(enabled ? 'on' : 'off');
+        if (enabled !== false) {
+          if (used !== null && cap !== null) parts.push(money(used) + ' of ' + money(cap) + ' used this month');
+          else if (cap !== null) parts.push(money(cap) + ' monthly cap');
+          else if (used !== null) parts.push(money(used) + ' used this month');
+        }
+        if (!parts.length) return null;
+        return { text: 'Usage credits: ' + parts.join(' · '), status: reached ? 'warn' : 'ok', enabled: enabled, limitReached: reached, used: used, cap: cap, currency: currency };
+      };
       // listed: the provider is in used_by, so agents spend it and a missing
       // or failed reading is worth saying. Unlisted (a server without
       // used_by) keeps the Claude-only rule: hidden when Claude is not used.
+      // The signed-in account per provider (#20897): only login, id and the
+      // api-key marker are kept. The server sends accounts to write-access
+      // viewers only; absent means nothing is shown.
+      const accounts = resp && resp.accounts && typeof resp.accounts === 'object' && !Array.isArray(resp.accounts) ? resp.accounts : {};
+      const accountFor = (provider) => {
+        const a = accounts[provider];
+        if (!a || typeof a !== 'object' || Array.isArray(a)) return null;
+        const login = typeof a.login === 'string' ? a.login.trim() : '';
+        const id = typeof a.id === 'string' ? a.id.trim() : '';
+        const method = a.method === 'api-key' ? 'api-key' : '';
+        return login || id || method ? { login: login, id: id, method: method } : null;
+      };
       const providerRow = (provider, reading, usedBy, listed) => {
         const name = NAMES[provider] || provider;
-        const base = { provider: provider, name: name, usedBy: usedBy || [] };
+        const base = { provider: provider, name: name, usedBy: usedBy || [], idle: !!usedBy && usedBy.length === 0, account: accountFor(provider) };
         if (!reading) {
           return Object.assign(base, {
             state: 'no-reading', shown: listed, cause: 'absent',
@@ -127,6 +165,7 @@
           ageMs: ageMs,
           outOfDate: !!reading.stale || (ageMs !== null && ageMs > OUT_OF_DATE_MS),
           planName: String(reading.plan_type || ''),
+          credits: creditsFor(reading.extra_usage),
           accountNote: 'Reflects the ' + name + ' account this hive is signed in with.',
         });
       };
@@ -134,9 +173,17 @@
       const readingFor = (id) => providers.find((p) => p && p.provider === id) || null;
       const usedBy = resp && resp.used_by && typeof resp.used_by === 'object' && !Array.isArray(resp.used_by) ? resp.used_by : null;
       const rank = (id) => (ORDER.includes(id) ? ORDER.indexOf(id) : ORDER.length);
+      // A provider with a signed-in account and a real reading keeps its row
+      // when no agent spends it: a bulk backend switch must not hide the
+      // plan the account still has.
+      const hasDials = (id) => {
+        const r = readingFor(id);
+        return !!r && Array.isArray(r.limits) && r.limits.some((l) => l && typeof l.pct_remaining === 'number' && Number.isFinite(l.pct_remaining) && !NOT_LIMITS.includes(String(l.kind || '').toLowerCase()));
+      };
+      const spent = usedBy ? Object.keys(usedBy).filter((id) => Array.isArray(usedBy[id]) && usedBy[id].length > 0) : [];
+      const signedIn = usedBy ? Object.keys(accounts).filter((id) => !spent.includes(id) && accountFor(id) && hasDials(id)) : [];
       const ids = usedBy
-        ? Object.keys(usedBy).filter((id) => Array.isArray(usedBy[id]) && usedBy[id].length > 0)
-          .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+        ? spent.concat(signedIn).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
         : ['anthropic'];
       // Gateways (OpenRouter, LiteLLM, vLLM, …) have no plan to measure, so
       // they get a spend row in dollars at the gateway's prices instead of a
@@ -153,7 +200,7 @@
             state: unknown.length && usd === 0 ? 'unknown' : (unknown.length ? 'partial' : 'priced'),
           };
         });
-      const rows = ids.map((id) => providerRow(id, readingFor(id), usedBy ? usedBy[id].map(String) : null, !!usedBy))
+      const rows = ids.map((id) => providerRow(id, readingFor(id), usedBy ? (Array.isArray(usedBy[id]) ? usedBy[id].map(String) : []) : null, !!usedBy))
         .filter((row) => row.shown);
       if (!rows.length) {
         const legacy = !usedBy ? providerRow('anthropic', readingFor('anthropic'), null, false) : null;
@@ -179,14 +226,14 @@
       return usd + ' at gateway prices (estimate from token counts).';
     }
 
-    // Shared loader. The headroom endpoint is owner-only and the fetch
-    // wrapper drops a stored token on any 401/403 from /api/, so nothing is
-    // fetched until the viewer is known to be the owner. The endpoint serves
-    // stored readings: polling it never triggers a measurement.
+    // Shared loader. The headroom endpoint is write-tier (read-write and up)
+    // and the fetch wrapper drops a stored token on any 401/403 from /api/,
+    // so nothing is fetched until the viewer has write access. The endpoint
+    // serves stored readings: polling it never triggers a measurement.
     let _subscriptionGaugeData = null;
     const SUBSCRIPTION_GAUGE_POLL_MS = 60000;
     function subscriptionGaugeOwner() {
-      return typeof dashboardRoleAtLeast === 'function' && dashboardRoleAtLeast(window._hiveRole || 'read', 'owner');
+      return typeof dashboardRoleAtLeast === 'function' && dashboardRoleAtLeast(window._hiveRole || 'read', 'read-write');
     }
     function subscriptionGaugeOverviewEnabled() {
       try { return typeof overviewChartsState !== 'function' || overviewChartsState().showUsageGauge !== false; } catch (e) { return true; }
@@ -223,6 +270,7 @@
     function renderSubscriptionGaugeSurfaces() {
       renderSubscriptionGaugeOverview();
       if (typeof renderSubscriptionGaugeChip === 'function') renderSubscriptionGaugeChip();
+      if (typeof renderUsageMini === 'function') renderUsageMini();
     }
 
     // An E-to-F fuel dial drawn with DOM calls: numbers only, colours from
@@ -303,6 +351,8 @@
       const single = rows.length === 1 && !spend.length;
       const metaFor = (row) => {
         const meta = [];
+        const who = row.account && typeof accountIdentityText === 'function' ? accountIdentityText(row.account) : '';
+        if (who) meta.push('Signed in as ' + who);
         if (row.state === 'reading') {
           if (row.capturedAt) meta.push('Measured ' + relativeTimeShort(row.capturedAt));
           if (row.planName) meta.push('Plan: ' + row.planName);
@@ -323,6 +373,7 @@
           box.appendChild(rowHead);
         }
         if (row.usedBy && row.usedBy.length) box.appendChild(el('div', 'overview-usage-gauge__users', 'Used by ' + subscriptionGaugeUsers(row.usedBy)));
+        else if (row.idle) box.appendChild(el('div', 'overview-usage-gauge__users', 'No agents use ' + row.name + ' right now'));
         if (row.state !== 'reading') {
           box.appendChild(el('div', 'overview-usage-gauge__note', 'No reading: ' + row.reason));
         } else {
@@ -339,6 +390,11 @@
             grid.appendChild(cell);
           });
           box.appendChild(grid);
+          if (row.credits) {
+            const credits = el('div', 'overview-usage-gauge__credits', row.credits.text);
+            credits.setAttribute('data-status', row.credits.status);
+            box.appendChild(credits);
+          }
         }
         parts.push(box);
       });

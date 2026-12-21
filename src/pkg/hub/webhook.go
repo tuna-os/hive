@@ -47,6 +47,9 @@ type installationEvent struct {
 			Login string `json:"login"`
 		} `json:"account"`
 		AppID int64 `json:"app_id"`
+		// Permissions maps a permission name to the access level the
+		// installation granted ("read", "write" or "admin").
+		Permissions map[string]string `json:"permissions"`
 	} `json:"installation"`
 	Repositories []struct {
 		Name     string `json:"name"`
@@ -131,8 +134,15 @@ var spokeWebhookRelayGuard = isPrivateURL
 // answers 30x to an internal host would otherwise re-open the SSRF the guard
 // above closes. The spoke receiver is a fixed path, so a redirect is never
 // legitimate here.
+//
+// Its transport dials only an address spokeWebhookRelayGuard passed, so a
+// DashboardURL whose name rebinds between the guard and the dial is refused
+// instead of reached (#18992).
 var spokeWebhookRelayClient = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	Transport: pinnedFetchTransport(func(ctx context.Context, rawURL string) bool {
+		return spokeWebhookRelayGuard(ctx, rawURL)
+	}),
 }
 
 // relayWebhookToSpoke forwards a verified PR-shaped delivery, byte for byte
@@ -235,6 +245,8 @@ func (s *HubServer) handleInstallationEvent(body []byte) {
 		s.logger.Warn("failed to parse installation event", "error", err)
 		return
 	}
+
+	s.recordInstallationGrant(&evt)
 
 	if evt.Action != "created" && evt.Action != "added" {
 		s.logger.Debug("ignoring installation event", "action", evt.Action)
@@ -490,6 +502,11 @@ func (s *HubServer) loadAppPrivateKey(hive *RegistryEntry) string {
 	return decoded
 }
 
+// spokeAuthTokenLoadTimeout bounds the kubectl secret read on the auth-check
+// request path, so a hung kubectl can never hold a signed-in request until
+// nginx gives up with a 504.
+const spokeAuthTokenLoadTimeout = 5 * time.Second
+
 func (s *HubServer) loadSpokeAuthToken(hive *RegistryEntry) string {
 	if token := s.loadSpokeProofTokenFile(hive.ID); token != "" {
 		return token
@@ -505,9 +522,15 @@ func (s *HubServer) loadSpokeAuthToken(hive *RegistryEntry) string {
 		return ""
 	}
 
-	out, err := kubectlForCluster(&cluster, "get", "secret", "hive-secrets", "-n", ns,
+	ctx, cancel := context.WithTimeout(context.Background(), spokeAuthTokenLoadTimeout)
+	defer cancel()
+	out, err := kubectlForClusterContext(ctx, &cluster, "get", "secret", "hive-secrets", "-n", ns,
 		"-o", "jsonpath={.data.dashboard-token}").Output()
-	if err != nil || len(out) == 0 {
+	if err != nil {
+		s.logger.Warn("spoke auth token load failed", "hive", hive.ID, "cluster_id", clusterID, "error", err)
+		return ""
+	}
+	if len(out) == 0 {
 		return ""
 	}
 
@@ -643,4 +666,74 @@ func (s *HubServer) checkPendingWebhookMatch(org, hiveID string) {
 		InstallationID: pw.InstallationID,
 		PrivateKey:     privateKey,
 	})
+}
+
+// installationGrant is what one GitHub App installation has granted, as last
+// reported by a verified installation webhook. Later fleet steps (#22480)
+// compare it with the permissions the App asks for.
+type installationGrant struct {
+	InstallationID int64             `json:"installation_id"`
+	Account        string            `json:"account"`
+	AppID          int64             `json:"app_id"`
+	Permissions    map[string]string `json:"permissions"`
+	Suspended      bool              `json:"suspended,omitempty"`
+	UpdatedAt      time.Time         `json:"updated_at"`
+}
+
+// recordInstallationGrant updates installationGrants from a verified
+// installation event. created, unsuspend and new_permissions_accepted store
+// the installation's current grant; suspend stores it marked suspended;
+// deleted drops it. Other actions (including installation_repositories added/removed) leave
+// the record alone.
+func (s *HubServer) recordInstallationGrant(evt *installationEvent) {
+	id := evt.Installation.ID
+	if id == 0 {
+		return
+	}
+	s.installationGrantsMu.Lock()
+	defer s.installationGrantsMu.Unlock()
+	switch evt.Action {
+	case "created", "unsuspend", "new_permissions_accepted", "suspend":
+		if s.installationGrants == nil {
+			s.installationGrants = make(map[int64]*installationGrant)
+		}
+		perms := make(map[string]string, len(evt.Installation.Permissions))
+		for k, v := range evt.Installation.Permissions {
+			perms[k] = v
+		}
+		s.installationGrants[id] = &installationGrant{
+			InstallationID: id,
+			Account:        evt.Installation.Account.Login,
+			AppID:          evt.Installation.AppID,
+			Permissions:    perms,
+			Suspended:      evt.Action == "suspend",
+			UpdatedAt:      time.Now(),
+		}
+		s.logger.Info("recorded github app installation grant",
+			"action", evt.Action,
+			"installation_id", id,
+			"account", evt.Installation.Account.Login,
+			"app_id", evt.Installation.AppID,
+			"permissions", len(perms),
+		)
+	case "deleted":
+		delete(s.installationGrants, id)
+	}
+}
+
+// installationGrantFor returns a copy of the recorded grant for an
+// installation, or false when none is recorded.
+func (s *HubServer) installationGrantFor(id int64) (installationGrant, bool) {
+	s.installationGrantsMu.Lock()
+	defer s.installationGrantsMu.Unlock()
+	g, ok := s.installationGrants[id]
+	if !ok {
+		return installationGrant{}, false
+	}
+	out := *g
+	out.Permissions = make(map[string]string, len(g.Permissions))
+	for k, v := range g.Permissions {
+		out.Permissions[k] = v
+	}
+	return out, true
 }

@@ -1,7 +1,6 @@
 package dashboard
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -73,7 +72,7 @@ func TestIsClientDisconnect(t *testing.T) {
 }
 
 func TestJSONResponseLogLevels(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	defer slog.SetDefault(prev)
@@ -87,5 +86,32 @@ func TestJSONResponseLogLevels(t *testing.T) {
 	jsonResponse(&failingWriter{header: http.Header{}}, map[string]interface{}{"c": make(chan int)})
 	if !strings.Contains(buf.String(), "level=WARN") {
 		t.Errorf("marshal failure should log at WARN, got:\n%s", buf.String())
+	}
+}
+
+// TestStatusJSONResponseGzipDisconnectLogLevels covers #20544: a status client
+// hanging up before the gzip stream is closed is a disconnect, not a WARN.
+func TestStatusJSONResponseGzipDisconnectLogLevels(t *testing.T) {
+	var buf lockedBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prev)
+
+	newReq := func() *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		r.Header.Set("Accept-Encoding", "gzip")
+		return r
+	}
+	epipe := &net.OpError{Op: "write", Err: os.NewSyscallError("write", syscall.EPIPE)}
+
+	statusJSONResponse(&failingWriter{header: http.Header{}, err: epipe}, newReq(), map[string]string{"a": "b"})
+	if strings.Contains(buf.String(), "level=WARN") || !strings.Contains(buf.String(), "status gzip close failed") {
+		t.Errorf("broken pipe on gzip close should log at DEBUG only, got:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	statusJSONResponse(&failingWriter{header: http.Header{}, err: errors.New("disk on fire")}, newReq(), map[string]string{"a": "b"})
+	if !strings.Contains(buf.String(), "level=WARN") {
+		t.Errorf("genuine write failure should log at WARN, got:\n%s", buf.String())
 	}
 }

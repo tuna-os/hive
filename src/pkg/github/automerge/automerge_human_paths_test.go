@@ -148,8 +148,13 @@ func assertHeldOnce(t *testing.T, f *humanPathFront, path string) {
 	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.labels) == 0 || f.labels[0] != "hold" {
-		t.Fatalf("labels added = %v, want hold", f.labels)
+	if len(f.labels) == 0 || f.labels[0] != hgithub.HumanMergePathLabel {
+		t.Fatalf("labels added = %v, want %s", f.labels, hgithub.HumanMergePathLabel)
+	}
+	for _, l := range f.labels {
+		if strings.EqualFold(l, "hold") {
+			t.Fatalf("labels added = %v: the human-merge-path rule never applies hold", f.labels)
+		}
 	}
 	if len(f.comments) != 1 {
 		t.Fatalf("comments posted = %d, want exactly 1", len(f.comments))
@@ -213,9 +218,9 @@ func TestSelfAuthoredSweepHumanMergePathUnconfiguredOrNoMatchMerges(t *testing.T
 		paths func(string) []string
 		hits  int
 	}{
-		{name: "unconfigured engine", paths: nil, hits: 0},
-		{name: "other repo configured", paths: humanPathsFor("acme/other", testHumanMergePattern), hits: 0},
-		{name: "configured without match", paths: humanPathsFor("acme/widget", "docs/**"), hits: 1},
+		{name: "unconfigured engine", paths: nil, hits: 1},
+		{name: "other repo configured", paths: humanPathsFor("acme/other", testHumanMergePattern), hits: 1},
+		{name: "configured without match", paths: humanPathsFor("acme/widget", "docs/**"), hits: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			merges := 0
@@ -391,7 +396,7 @@ func TestSetHumanMergePathsNilEngine(t *testing.T) {
 // whose files carry patches.
 var (
 	testPinNewSHA  = strings.Repeat("b", 40)
-	testPinOldLine = "      - uses: actions/checkout@" + strings.Repeat("a", 40) + " # v4"
+	testPinOldLine = "      - uses: actions/checkout@" + strings.Repeat("a", 40) + " # v5.0.0"
 	testPinNewLine = "      - uses: actions/checkout@" + testPinNewSHA + " # v5"
 )
 
@@ -406,6 +411,13 @@ func testPinFileNoComment(name string) map[string]any {
 	strip := func(line string) string { return line[:strings.Index(line, " #")] }
 	return map[string]any{"filename": name, "status": "modified", "additions": 1, "deletions": 1,
 		"patch": "@@ -3 +3 @@\n-" + strip(testPinOldLine) + "\n+" + strip(testPinNewLine)}
+}
+
+// testPinFileNoted is the same pin bump with an unchanged note after the
+// version comment on both lines; the upstream tag read is still tags/v5.
+func testPinFileNoted(name, note string) map[string]any {
+	return map[string]any{"filename": name, "status": "modified", "additions": 1, "deletions": 1,
+		"patch": "@@ -3 +3 @@\n-" + testPinOldLine + note + "\n+" + testPinNewLine + note}
 }
 
 // testPinRef is a git ref (or annotated tag) object pointing at sha.
@@ -473,6 +485,9 @@ func TestHumanMergePathGatePinOnlyException(t *testing.T) {
 		{name: "trusted pure pin, commit list unavailable: held", paths: humanPathsFor("acme/widget", testHumanMergePattern), pinOnly: pinOnlyFor("acme/widget", testPinOnlyException()), author: "renovate-bot", entries: []map[string]any{testPinFile(workflow)},
 			commitsStatus: http.StatusBadGateway, wantHold: true, wantHits: 1, wantCommitHits: 1},
 		{name: "upstream tag points elsewhere: held", paths: humanPathsFor("acme/widget", testHumanMergePattern), pinOnly: pinOnlyFor("acme/widget", testPinOnlyException()), author: "renovate-bot", entries: []map[string]any{testPinFile(workflow)},
+			upstream: map[string]any{"/git/ref/tags/v5": testPinRef("commit", strings.Repeat("c", 40))}, wantHold: true, wantHits: 1, wantCommitHits: 1, wantUpstreamHits: 1},
+		{name: "trailing note kept, upstream tag is the pin: not held", paths: humanPathsFor("acme/widget", testHumanMergePattern), pinOnly: pinOnlyFor("acme/widget", testPinOnlyException()), author: "renovate-bot", entries: []map[string]any{testPinFileNoted(workflow, " (just)")}, wantHits: 1, wantCommitHits: 1},
+		{name: "trailing note kept, upstream tag points elsewhere: held", paths: humanPathsFor("acme/widget", testHumanMergePattern), pinOnly: pinOnlyFor("acme/widget", testPinOnlyException()), author: "renovate-bot", entries: []map[string]any{testPinFileNoted(workflow, " (just)")},
 			upstream: map[string]any{"/git/ref/tags/v5": testPinRef("commit", strings.Repeat("c", 40))}, wantHold: true, wantHits: 1, wantCommitHits: 1, wantUpstreamHits: 1},
 		{name: "upstream tag missing (fork-network SHA): held", paths: humanPathsFor("acme/widget", testHumanMergePattern), pinOnly: pinOnlyFor("acme/widget", testPinOnlyException()), author: "renovate-bot", entries: []map[string]any{testPinFile(workflow)},
 			upstream: map[string]any{}, wantHold: true, wantHits: 1, wantCommitHits: 1, wantUpstreamHits: 1},

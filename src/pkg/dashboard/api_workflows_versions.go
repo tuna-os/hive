@@ -94,14 +94,8 @@ func (s *Server) handleWorkflowConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	inferred := workflowmodel.Inferred(m)
-	next, err := st.NextVersion(name)
-	if err != nil {
-		workflowStoreError(w, err)
-		return
-	}
 	c := workflowmodel.Confirm(m, requestUser(r))
-	c.Spec.Meta.Version = next
-	e, err := st.Save(c, requestUser(r), time.Now().UTC())
+	e, err := st.SaveNextVersion(c, requestUser(r), time.Now().UTC())
 	if err != nil {
 		workflowStoreError(w, err)
 		return
@@ -170,7 +164,7 @@ func workflowLabelsPreview(p *workflowmodel.Profile) map[string]interface{} {
 			}
 			for _, def := range stagelabels.Table {
 				if def.Number == st.Lifecycle.Number {
-					stages = append(stages, workflowStageLabel{State: sid, Number: def.Number, Label: def.Stage.Label()})
+					stages = append(stages, workflowStageLabel{State: sid, Number: def.Number, Label: def.Stage.LabelAs(st.Lifecycle.StageLabel)})
 					break
 				}
 			}

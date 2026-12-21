@@ -23,9 +23,14 @@ func TestHiveMarkerAgent(t *testing.T) {
 		{"governor trailer names no agent", AppendTrailer("x", hiveWriteMeta()), "", true},
 		{"footer with display name", footer("Docs Assessor"), "Docs Assessor", true},
 		{"footer without name", footer(""), "", true},
-		{"trailer wins over footer", "x\n\n— hive: agent=scanner backend=bob\n\n---\n🐝 **Hive Agent**: `Other` | **SHA:** `a`", "scanner", true},
+		{"trailer wins over footer", "x\n\n-- hive: agent=scanner backend=bob\n\n---\n🐝 **Hive Agent**: `Other` | **SHA:** `a`", "scanner", true},
 		{"footer not at the end is not the footer", "---\n🐝 **Hive Agent**: `x` | **SHA:** `a`\nmore prose after", "", false},
 		{"crlf footer", "Body\r\n\r\n---\r\n🐝 **Hive Agent**: `Docs Assessor` | **SHA:** `abc`", "Docs Assessor", true},
+		{"plain footer with display name", "Body\n\n---\n**Hive Agent**: `Docs Assessor` | **SHA:** `abc`", "Docs Assessor", true},
+		{"plain footer without name", "Body\n\n---\n**Hive Agent**: | **SHA:** `abc`", "", true},
+		{"capture from terminal footer", "Quoted 🐝 **Hive Agent**: `Wrong`\n\n---\n**Hive Agent**: `Right` | **SHA:** `abc`", "Right", true},
+		{"plain crlf footer", "Body\r\n\r\n---\r\n**Hive Agent**: `scanner` | **SHA:** `abc`", "scanner", true},
+		{"plain footer followed by prose", "Body\n\n---\n**Hive Agent**: `scanner` | **SHA:** `abc`\nmore prose", "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

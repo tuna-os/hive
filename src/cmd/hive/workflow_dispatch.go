@@ -39,7 +39,10 @@ import (
 //     its state (workflow_dispatch_handoff.go): an agent that declined or
 //     ended its turn without the deliverable did not start it, and the
 //     item is handed once more to a different agent that qualifies
-//     (hivecommons/hive#18749).
+//     (hivecommons/hive#18749), or, when none does, back to the same agent
+//     after a doubling cooldown; once workflow.dispatch.handoff_retry
+//     max_attempts were not started the item is parked for a person with
+//     needs-human and one comment (hivecommons/hive#20877).
 
 // workflowDispatchLogFile is the durable log under the workflow store root.
 const workflowDispatchLogFile = "workflow-dispatch.json"
@@ -166,8 +169,9 @@ func (rt *workflowDispatchRuntime) clearPending(key string) {
 // workflowDispatchKick is one planned hand-off and the record its delivery
 // writes.
 type workflowDispatchKick struct {
-	Message scheduler.KickMessage
-	Entry   scheduler.WorkflowDispatchEntry
+	Message  scheduler.KickMessage
+	Entry    scheduler.WorkflowDispatchEntry
+	Dispatch github.WorkflowDispatch
 }
 
 // workflowDispatchActive reports whether the cycle dispatches at all.
@@ -206,6 +210,12 @@ func workflowDispatchItems(ctx context.Context, cfg *config.Config, ghClient *gi
 		}
 	}
 	for _, b := range cfg.Project.WorkflowBindings {
+		// The draft listing is a GitHub read: on a mixed hive a forge repo's
+		// binding would list a same-named GitHub repo's drafts and hand their
+		// numbers off as the forge repo's (hivecommons/hive#19709).
+		if githubClientForRepo(cfg, ghClient, b.Repo) == nil {
+			continue
+		}
 		p := ghClient.WorkflowModelFor(b.Repo)
 		if !dispatchesPRState(p) {
 			continue
@@ -238,10 +248,17 @@ func dispatchesPRState(p *workflowmodel.Profile) bool {
 	return false
 }
 
-// workflowDispatchReplyFor is the cached reply lookup the planner uses.
-func workflowDispatchReplyFor(ctx context.Context, ghClient *github.Client) func(d github.WorkflowDispatch) (github.DispatchReply, bool, error) {
+// workflowDispatchReplyFor is the cached reply lookup the planner uses. The
+// reply is read from the item's GitHub comments, so on a mixed hive a forge
+// item's lookup fails closed (errRepoNotOnGitHub: the item is skipped with a
+// reply error) instead of reading a same-named GitHub repo's comments
+// (hivecommons/hive#19709). A GitHub-only hive reads exactly as before.
+func workflowDispatchReplyFor(ctx context.Context, cfg *config.Config, ghClient *github.Client) func(d github.WorkflowDispatch) (github.DispatchReply, bool, error) {
 	rt := workflowDispatchRT
 	return func(d github.WorkflowDispatch) (github.DispatchReply, bool, error) {
+		if githubClientForRepo(cfg, ghClient, d.Repo) == nil {
+			return github.DispatchReply{}, false, errRepoNotOnGitHub
+		}
 		ref := d.Ref() + "|" + d.Target.Reply
 		at := d.UpdatedAt
 		rt.mu.Lock()
@@ -250,7 +267,7 @@ func workflowDispatchReplyFor(ctx context.Context, ghClient *github.Client) func
 		if ok && !at.IsZero() && cached.updatedAt.Equal(at) {
 			return cached.reply, cached.found, nil
 		}
-		r, found, err := ghClient.LatestDispatchReply(ctx, d.Repo, d.Number, d.Target.Reply)
+		r, found, err := ghClient.LatestDispatchReplyFor(ctx, d.Repo, d.Number, d.Target.Reply, github.WorkflowCommandsFor(d.Profile, d, d.Labels))
 		if err != nil {
 			return github.DispatchReply{}, false, err
 		}
@@ -289,7 +306,7 @@ func planWorkflowDispatchKicks(ctx context.Context, cfg *config.Config, ghClient
 	dlog := rt.dispatchLog(cfg, logger)
 	now := time.Now()
 	items := workflowDispatchItems(ctx, cfg, ghClient, actionable, logger)
-	reply := workflowDispatchReplyFor(ctx, ghClient)
+	reply := workflowDispatchReplyFor(ctx, cfg, ghClient)
 	if rt.absences == nil {
 		rt.absences = map[string]int{}
 	}
@@ -297,6 +314,7 @@ func planWorkflowDispatchKicks(ctx context.Context, cfg *config.Config, ghClient
 	if actionable != nil {
 		rt.noteSeen(seen)
 	}
+	parkExhaustedWorkflowHandoffs(cfg, dlog, seen, workflowHandoffParker(ctx, cfg, ghClient), now, logger)
 	if len(items) == 0 {
 		return nil
 	}
@@ -307,6 +325,7 @@ func planWorkflowDispatchKicks(ctx context.Context, cfg *config.Config, ghClient
 // issue for its agent.
 func buildWorkflowDispatchKicks(cfg *config.Config, rt *workflowDispatchRuntime, dlog *scheduler.WorkflowDispatchLog, items []github.WorkflowDispatch, reply func(d github.WorkflowDispatch) (github.DispatchReply, bool, error), ledger *claims.Ledger, eligible func(agent string) bool, now time.Time, logger *slog.Logger) []workflowDispatchKick {
 	problems := map[string]string{}
+	policy := workflowHandoffPolicy(cfg)
 	cands, skips := scheduler.PlanWorkflowDispatch(items, scheduler.WorkflowDispatchPlanDeps{
 		Agent: func(d github.WorkflowDispatch) (string, bool) {
 			r := resolveWorkflowDispatchAgent(cfg, d, false)
@@ -317,10 +336,10 @@ func buildWorkflowDispatchKicks(cfg *config.Config, rt *workflowDispatchRuntime,
 		},
 		Eligible: eligible,
 		Reply:    reply,
-		Done:     func(key string) bool { return dlog.Done(key) || rt.inFlight(key, now) },
+		Done:     func(key string) bool { return dlog.DoneUnder(key, policy) || rt.inFlight(key, now) },
 		Prior: func(key string) (scheduler.WorkflowDispatchEntry, bool) {
 			e, ok := dlog.Get(key)
-			return e, ok && e.Retryable()
+			return e, ok && e.RetryableUnder(policy)
 		},
 		RetryAgent: func(d github.WorkflowDispatch, tried []string) (string, bool) {
 			r := resolveWorkflowDispatchAgent(cfg, d, false, tried...)
@@ -329,11 +348,19 @@ func buildWorkflowDispatchKicks(cfg *config.Config, rt *workflowDispatchRuntime,
 			}
 			return r.Agent, r.OK()
 		},
+		SameAgent: func(d github.WorkflowDispatch, prior scheduler.WorkflowDispatchEntry) (string, bool) {
+			return workflowSameAgentRetry(policy, d, prior, now)
+		},
 	})
 	for _, s := range skips {
 		if logger != nil && s.Reason != scheduler.WorkflowSkipDone && s.Reason != scheduler.WorkflowSkipNoReply {
-			logger.Info("workflow dispatch: item not handed off", "item", s.Ref, "profile", s.Profile, "reason", s.Reason,
-				"problem", problems[s.Ref], "fix", workflowDispatchFix(s.Profile))
+			reason, prov := workflowSkipReasonLog(s, dlog, now)
+			attrs := append([]any{"item", s.Ref, "profile", s.Profile, "reason", reason,
+				"problem", problems[s.Ref], "fix", workflowDispatchFix(s.Profile)}, prov...)
+			if s.Wait != "" {
+				attrs = append(attrs, "same_agent_retry", s.Wait)
+			}
+			logger.Info("workflow dispatch: item not handed off", attrs...)
 		}
 	}
 	var out []workflowDispatchKick
@@ -349,8 +376,12 @@ func buildWorkflowDispatchKicks(cfg *config.Config, rt *workflowDispatchRuntime,
 			refs = []string{c.Dispatch.Ref()}
 		}
 		rt.markPending(c.Key, now)
+		// The open-PRs provenance (repo_open_prs.go) is recorded by the
+		// caller once the text is final: the knowledge primer still
+		// prepends to it (recordPlannedHandoffKick).
 		out = append(out, workflowDispatchKick{
-			Message: scheduler.KickMessage{Agent: c.Agent, Message: msg, IssueRefs: refs},
+			Dispatch: c.Dispatch,
+			Message:  scheduler.KickMessage{Agent: c.Agent, Message: msg, IssueRefs: refs},
 			Entry: scheduler.NextWorkflowDispatchEntry(scheduler.WorkflowDispatchEntry{
 				Key: c.Key, Ref: c.Dispatch.Ref(), Profile: c.Dispatch.Target.Profile,
 				State: c.Dispatch.State, Agent: c.Agent, By: "governor",
@@ -358,7 +389,8 @@ func buildWorkflowDispatchKicks(cfg *config.Config, rt *workflowDispatchRuntime,
 		})
 		if logger != nil {
 			logger.Info("workflow dispatch: handing item to agent", "item", c.Dispatch.Ref(), "model", c.Dispatch.Model,
-				"state", c.Dispatch.State, "profile", c.Dispatch.Target.Profile, "agent", c.Agent, "agent_mode", c.AgentMode, "retry", c.Prior != nil)
+				"state", c.Dispatch.State, "profile", c.Dispatch.Target.Profile, "agent", c.Agent, "agent_mode", c.AgentMode, "retry", c.Prior != nil,
+				"same_agent", c.SameAgent, "attempt", out[len(out)-1].Entry.Attempts, "max_attempts", policy.MaxAttempts)
 		}
 	}
 	return out
@@ -443,26 +475,45 @@ func workflowDispatchPrepare(cfg *config.Config, client func() *github.Client, l
 		}
 		agent := res.Agent
 		c := scheduler.WorkflowDispatchCandidate{Dispatch: d, Agent: agent, Key: scheduler.WorkflowDispatchKey(d, nil), ManualBy: by, AgentMode: res.Mode}
-		// An earlier hand-off of this state carries its attempts over, so
-		// a send that is not started either is not retried without end.
-		var prior *scheduler.WorkflowDispatchEntry
-		if e, ok := workflowDispatchRT.dispatchLog(cfg, logger).Get(c.Key); ok {
-			prior = &e
-			if e.Status == scheduler.WorkflowHandoffNotStarted && e.Agent != agent {
-				// The agent that did not start it may still hold the claim.
-				releaseWorkflowDispatchClaim(cfg, ledger, d, e.Agent)
-			}
+		entry, prior := workflowManualHandoffRecord(workflowDispatchRT.dispatchLog(cfg, logger), d, agent, by)
+		parked := prior != nil && prior.ParkedAt != nil
+		if prior != nil && prior.Status == scheduler.WorkflowHandoffNotStarted && prior.Agent != agent {
+			// The agent that did not start it may still hold the claim.
+			releaseWorkflowDispatchClaim(cfg, ledger, d, prior.Agent)
 		}
 		if !claimForWorkflowDispatch(cfg, ledger, c, logger) {
 			return dashboard.WorkflowDispatchPlan{}, dashboard.ErrWorkflowDispatchHeld
 		}
-		entry := scheduler.NextWorkflowDispatchEntry(scheduler.WorkflowDispatchEntry{Key: c.Key, Ref: d.Ref(), Profile: d.Target.Profile, State: d.State, Agent: agent, By: by}, prior)
+		message := scheduler.BuildWorkflowDispatchPrompt(c, cfg.Workflow.Dispatch.Profile(d.Target.Profile).PromptTemplate)
+		// Provenance for the per-repo open-PRs gate, before the handler
+		// sends the kick (repo_open_prs.go).
+		workflowHandoffKicks.record(agent, d.Ref(), message, time.Now())
 		return dashboard.WorkflowDispatchPlan{
 			Ref: d.Ref(), Model: d.Model, State: d.State, Profile: d.Target.Profile, Agent: agent,
-			Message: scheduler.BuildWorkflowDispatchPrompt(c, cfg.Workflow.Dispatch.Profile(d.Target.Profile).PromptTemplate),
+			Message: message,
 			Record: func(at time.Time) {
 				recordWorkflowDispatchDelivered(cfg, workflowDispatchKick{Entry: entry}, at, logger)
+				if parked {
+					unparkWorkflowHandoff(ctx, cfg, gh, d, logger)
+				}
 			},
 		}, nil
 	}
+}
+
+// workflowManualHandoffRecord is the record the owner's "Send to <profile>"
+// writes once its kick lands, and the earlier record of the same key, if
+// any. The send starts the attempt count over (hivecommons/hive#20877): the
+// automatic retries after a send that is not started are bounded by
+// workflow.dispatch.handoff_retry again and end in one park. The key is the
+// one the governor's pass reads (scheduler.WorkflowDispatchKey with no
+// trigger, hivecommons/hive#18902), so neither path repeats the other.
+func workflowManualHandoffRecord(dlog *scheduler.WorkflowDispatchLog, d github.WorkflowDispatch, agent, by string) (scheduler.WorkflowDispatchEntry, *scheduler.WorkflowDispatchEntry) {
+	key := scheduler.WorkflowDispatchKey(d, nil)
+	var prior *scheduler.WorkflowDispatchEntry
+	if e, ok := dlog.Get(key); ok {
+		prior = &e
+	}
+	entry := scheduler.NextWorkflowDispatchEntry(scheduler.WorkflowDispatchEntry{Key: key, Ref: d.Ref(), Profile: d.Target.Profile, State: d.State, Agent: agent, By: by}, nil)
+	return entry, prior
 }

@@ -24,6 +24,9 @@ type protectionCollector struct {
 	c *Client
 	// required is keyed "owner/repo@branch".
 	required map[string]requiredSet
+
+	conversationRequired map[string]conversationRule
+
 	// reviews is keyed "owner/repo"; a nil map value records a repo whose
 	// GraphQL query failed, so it is attempted only once.
 	reviews map[string]map[int]prReviewState
@@ -44,13 +47,17 @@ type requiredSet struct {
 type prReviewState struct {
 	decision           ReviewDecision
 	changesRequestedBy []string
-	approvals          int
-	latestHumanState   ReviewDecision
-	latestHumanBy      string
-	latestHumanAt      time.Time
-	comments           int
-	reviewThreads      int
-	linkedIssues       []PRLinkedIssue
+	// changesRequestedByWriters is changesRequestedBy cut to reviewers whose
+	// association with the repository is OWNER, MEMBER or COLLABORATOR.
+	changesRequestedByWriters []string
+	approvals                 int
+	latestHumanState          ReviewDecision
+	latestHumanBy             string
+	latestHumanAt             time.Time
+	latestHumanCommit         string
+	comments                  int
+	reviewThreads             int
+	linkedIssues              []PRLinkedIssue
 }
 
 func newProtectionCollector(c *Client) *protectionCollector {
@@ -74,21 +81,29 @@ func (pc *protectionCollector) attach(ctx context.Context, pr *PullRequest, repo
 		return
 	}
 	var f ProtectionFacts
+	pr.reviewConversationKnown = false
 
 	rs, reviewKnown := pc.reviewState(ctx, pr.Repo, pr.Number)
 	if reviewKnown {
 		f.ReviewDecision = rs.decision
 		f.ChangesRequestedBy = rs.changesRequestedBy
+		f.ChangesRequestedByWriters = rs.changesRequestedByWriters
 		f.ApprovalsGiven = rs.approvals
 		f.LatestHumanReviewState = rs.latestHumanState
 		f.LatestHumanReviewBy = rs.latestHumanBy
 		f.LatestHumanReviewSubmittedAt = rs.latestHumanAt
+		f.LatestHumanReviewCommit = rs.latestHumanCommit
 		// Triage signals go on the PR itself, not under Protection: they
 		// are not branch-protection facts, and they are wanted even when
 		// GitHub returned no review decision at all (#8968).
 		pr.CommentCount = rs.comments
 		pr.ReviewThreadCount = rs.reviewThreads
 		pr.LinkedIssues = rs.linkedIssues
+		// A PR with no review threads cannot have had a conversation notice,
+		// so it is left unknown and the clear path never lists its comments.
+		if rs.reviewThreads > 0 {
+			f.UnresolvedReviewThreads, f.reviewThreadCommentIDs, pr.reviewConversationKnown = pc.reviewConversationBlocker(ctx, pr)
+		}
 	}
 
 	if reported != nil {
@@ -133,7 +148,7 @@ func (pc *protectionCollector) attach(ctx context.Context, pr *PullRequest, repo
 			// A check-run listing alone cannot prove a context is missing:
 			// legacy commit statuses may provide it. Failed status reads
 			// leave absence unknown, including for App-bound policy.
-			observedRequired := 0
+			observedRequired, passedRequired := 0, 0
 			var missing, red []string
 			for name := range req.set {
 				// Canonical facts retain their name-set contract. App-aware
@@ -145,6 +160,9 @@ func (pc *protectionCollector) attach(ctx context.Context, pr *PullRequest, repo
 					red = append(red, name)
 				case reported[name] || statusReported:
 					observedRequired++
+					if requiredCheckPassed(pr.CIActivity, name) {
+						passedRequired++
+					}
 				default:
 					if statusesKnown {
 						missing = append(missing, name)
@@ -153,6 +171,7 @@ func (pc *protectionCollector) attach(ctx context.Context, pr *PullRequest, repo
 			}
 			f.FailingRequiredChecks = red
 			f.RequiredChecksAllReported = len(req.set) > 0 && observedRequired == len(req.set)
+			f.RequiredChecksPassed = len(req.set) > 0 && passedRequired == len(req.set)
 			if observedRequired > 0 || strings.EqualFold(pr.MergeableState, "blocked") {
 				sort.Strings(missing)
 				f.MissingRequiredChecks = missing
@@ -175,10 +194,39 @@ func (pc *protectionCollector) attach(ctx context.Context, pr *PullRequest, repo
 	// dashboard still wants "changes requested by @x" / "2 approvals" on
 	// such a PR (#8968). The decision itself stays ReviewDecisionNone —
 	// unknown, never inferred — exactly as the contract above requires.
-	if f.ReviewDecision == ReviewDecisionNone && !f.RequiredChecksKnown && f.ApprovalsGiven == 0 && len(f.ChangesRequestedBy) == 0 && !f.CodeOwnerReviewRequired {
+	if f.ReviewDecision == ReviewDecisionNone && !f.RequiredChecksKnown && f.ApprovalsGiven == 0 && len(f.ChangesRequestedBy) == 0 && !f.CodeOwnerReviewRequired && f.UnresolvedReviewThreads == 0 {
+		pr.Protection = nil
 		return
 	}
 	pr.Protection = &f
+}
+
+// requiredCheckPassed reports that the head carries at least one observation
+// of the required check name in a (the check runs listed for the head, plus
+// the commit statuses when attach read them) and that every one of them
+// completed with conclusion success, neutral or skipped. A run still queued
+// or in progress, any other conclusion, no observation at all, and a
+// producer ChecksForRequired cannot attribute (state "unknown") all read as
+// not passed. It reads only data the pass already holds: no API call.
+func requiredCheckPassed(a *PRCIActivity, name string) bool {
+	if a == nil {
+		return false
+	}
+	checks := a.ChecksForRequired(name)
+	if len(checks) == 0 {
+		return false
+	}
+	for _, check := range checks {
+		if check.State != "completed" {
+			return false
+		}
+		switch check.Conclusion {
+		case "success", "neutral", "skipped":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // attachRequiredChecks stamps the base branch's required-check policy onto
@@ -289,7 +337,7 @@ const reviewDecisionQuery = `query($owner:String!,$name:String!,$cursor:String){
       nodes{
         number
         reviewDecision
-        latestOpinionatedReviews(first:50){nodes{state submittedAt authorAssociation author{__typename login}}}
+        latestOpinionatedReviews(first:50){nodes{state submittedAt authorAssociation author{__typename login} commit{oid}}}
       }
     }
   }
@@ -309,7 +357,7 @@ const reviewSignalsQuery = `query($owner:String!,$name:String!,$cursor:String){
       nodes{
         number
         reviewDecision
-        latestOpinionatedReviews(first:50){nodes{state submittedAt authorAssociation author{__typename login}}}
+        latestOpinionatedReviews(first:50){nodes{state submittedAt authorAssociation author{__typename login} commit{oid}}}
         comments(first:1){totalCount}
         reviewThreads(first:1){totalCount}
         closingIssuesReferences(first:20){nodes{number title state stateReason url repository{nameWithOwner}}}
@@ -342,6 +390,10 @@ type reviewDecisionNode struct {
 				Typename string `json:"__typename"`
 				Login    string `json:"login"`
 			} `json:"author"`
+			// Commit is the head the review was submitted against.
+			Commit *struct {
+				Oid string `json:"oid"`
+			} `json:"commit"`
 		} `json:"nodes"`
 	} `json:"latestOpinionatedReviews"`
 	Comments struct {
@@ -447,12 +499,19 @@ func (c *Client) reviewStateFromNode(n reviewDecisionNode) prReviewState {
 		case ReviewDecisionChangesRequested:
 			if login != "" {
 				st.changesRequestedBy = append(st.changesRequestedBy, login)
+				if trustedCommentAssociations[strings.ToUpper(strings.TrimSpace(r.AuthorAssociation))] {
+					st.changesRequestedByWriters = append(st.changesRequestedByWriters, login)
+				}
 			}
 		}
 		if c.isTrustedHumanReviewAuthor(login, typename, r.AuthorAssociation) && (state == ReviewDecisionApproved || state == ReviewDecisionChangesRequested) && r.SubmittedAt.After(st.latestHumanAt) {
 			st.latestHumanState = state
 			st.latestHumanBy = login
 			st.latestHumanAt = r.SubmittedAt
+			st.latestHumanCommit = ""
+			if r.Commit != nil {
+				st.latestHumanCommit = strings.TrimSpace(r.Commit.Oid)
+			}
 		}
 	}
 	return st

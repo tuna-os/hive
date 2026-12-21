@@ -179,7 +179,7 @@ func TestStageTrackerDecidedProjection(t *testing.T) {
 			DecisionNeeded: &StageTrackerDecision{Question: "@hanthor requested changes on this head", AskedBy: decisionAskedByReviewer}}}
 		s.applyDecidedProjection(items, now)
 		pr := items[0]
-		if pr.Decided == nil || pr.Decided.Effect != decidedEffectPending {
+		if pr.Decided == nil || pr.Decided.Effect != decidedEffectDeferred {
 			t.Fatalf("decided = %+v", pr.Decided)
 		}
 		if pr.Stage != stagelabels.Fixing.Number() || pr.Decided.StageBefore != stagelabels.NeedsDecision.Number() || pr.Decided.Stage != stagelabels.Fixing.Number() {
@@ -188,8 +188,8 @@ func TestStageTrackerDecidedProjection(t *testing.T) {
 		if pr.DecisionNeeded != nil || contains(pr.Modifiers, modNeedsHuman) || pr.MergeGate != nil {
 			t.Fatalf("stale 085 ask survived the decision: %+v", pr)
 		}
-		if pr.Caption != "Waiting for fixer · no code work observed" || pr.CodeActivity == nil || pr.CodeActivity.Active || pr.DisplayColumn != trackerNumberReviewPending {
-			t.Fatalf("caption %q", pr.Caption)
+		if pr.Decided.Asked != "the author agent" || pr.Decided.AskedAt == nil || !strings.Contains(pr.Caption, "Asked the author agent at 17:51 UTC · waiting") {
+			t.Fatalf("deferred state did not name the ask: decided %+v caption %q", pr.Decided, pr.Caption)
 		}
 		if !strings.HasPrefix(pr.Decided.Title, "You chose Let hive decide · hive decided: direction given (") {
 			t.Fatalf("title %q must lead with the choice, not the stale ask", pr.Decided.Title)
@@ -222,5 +222,32 @@ func TestDecisionGlossaryNamesClankerNotHive(t *testing.T) {
 		if strings.Contains(delegatedecision.GlossaryJSON(), bad) {
 			t.Fatalf("glossary says %q; a contributor's agent is their clanker", bad)
 		}
+	}
+}
+
+func TestStageTrackerDecidedApprovalWithParkLabelNotQueued(t *testing.T) {
+	now := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
+	s := &Server{}
+	s.sweepState = func() automerge.SweepState { return automerge.SweepState{} }
+	item := func(labels ...string) StageTrackerItem {
+		return StageTrackerItem{Kind: "pr", Repo: "hivecommons/hive", Number: 21388, Stage: stagelabels.NeedsDecision.Number(),
+			StageSlug: stagelabels.NeedsDecision.Slug(), Labels: labels,
+			LastOperatorAction: &StageTrackerOperatorAction{Action: operatorActionApprove, Actor: "clubanderson", At: now.Add(-time.Minute),
+				Outcome: operatorActionOutcomeApplied, StageAt: stagelabels.NeedsDecision.Number()}}
+	}
+
+	items := []StageTrackerItem{item(stagelabels.NeedsDecision.Label())}
+	s.applyDecidedProjection(items, now)
+	if items[0].Stage != stagelabels.NeedsDecision.Number() || items[0].Decided == nil || items[0].Decided.Effect != decidedEffectNone {
+		t.Fatalf("a PR still wearing the 085 label was projected: stage %d decided %+v", items[0].Stage, items[0].Decided)
+	}
+	if strings.Contains(items[0].Decided.Text, stageTrackerQueuedForMergeWord+" ·") {
+		t.Fatalf("decided text %q reads as queued", items[0].Decided.Text)
+	}
+
+	items = []StageTrackerItem{item()}
+	s.applyDecidedProjection(items, now)
+	if items[0].Stage != stagelabels.AwaitingMergeAdmission.Number() {
+		t.Fatalf("a lifted park label must still project 080, got stage %d", items[0].Stage)
 	}
 }

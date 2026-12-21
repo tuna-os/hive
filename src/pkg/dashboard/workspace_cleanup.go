@@ -12,8 +12,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/hivecommons/crux/sandbox"
 )
 
 const (
@@ -23,12 +26,23 @@ const (
 	workspaceCleanupEnabledEnv  = "HIVE_WORKSPACE_CLEANUP_ENABLED"
 	workspaceCleanupIntervalEnv = "HIVE_WORKSPACE_CLEANUP_INTERVAL"
 	workspaceMaxAgeEnv          = "HIVE_WORKSPACE_CLEANUP_MAX_AGE"
+	// workspaceFailedMaxAgeEnv overrides how long a FAILED sandbox kick's
+	// workspace is kept. Successful kicks are torn down by the executor as
+	// soon as their artifacts are collected (#21499).
+	workspaceFailedMaxAgeEnv = "HIVE_WORKSPACE_CLEANUP_FAILED_MAX_AGE"
 
 	// workspaceCleanupIntervalDefault is how often the sweep runs.
 	workspaceCleanupIntervalDefault = 1 * time.Hour
 	// workspaceMaxAgeDefault is how old an entry must be before it is
 	// considered stale and removed.
 	workspaceMaxAgeDefault = 2 * time.Hour
+	// workspaceFailedMaxAgeDefault matches agent_sandbox's
+	// failed_workspace_retention_s default (48h): long enough to inspect a
+	// failed kick, short enough to bound /data.
+	workspaceFailedMaxAgeDefault = 48 * time.Hour
+	// sandboxWorkspaceDirName is the default per-kick workspace root under
+	// the agents directory (sandbox.WorkspaceRoot's default child).
+	sandboxWorkspaceDirName = "sandbox"
 )
 
 // workspaceCleanupEnabled reports whether the background sweep runs at all.
@@ -52,6 +66,33 @@ func workspaceCleanupInterval() time.Duration {
 // HIVE_WORKSPACE_CLEANUP_MAX_AGE (Go duration, e.g. "6h") or the default.
 func workspaceMaxAge() time.Duration {
 	return durationFromEnv(workspaceMaxAgeEnv, workspaceMaxAgeDefault)
+}
+
+// workspaceFailedMaxAgeCfg carries the configured failed-workspace retention
+// from boot config into the sweep. The env var still wins when set.
+var workspaceFailedMaxAgeCfg atomic.Int64 // nanoseconds
+
+// SetWorkspaceFailedMaxAge wires the configured failed-kick debugging window.
+// Zero or negative leaves the env/default in charge.
+func SetWorkspaceFailedMaxAge(d time.Duration) {
+	if d > 0 {
+		workspaceFailedMaxAgeCfg.Store(int64(d))
+	}
+}
+
+// workspaceFailedMaxAge is the debugging window for a failed sandbox kick's
+// workspace. Successful workspaces never reach this path: the executor removes
+// them at kick end.
+func workspaceFailedMaxAge() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(workspaceFailedMaxAgeEnv)); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	if v := workspaceFailedMaxAgeCfg.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return workspaceFailedMaxAgeDefault
 }
 
 // durationFromEnv parses a Go duration from the named env var, falling back
@@ -151,6 +192,11 @@ func sweepWorkspaces(logger *slog.Logger, audit *AuditLog) {
 		// mid-rewrite index, detached worktrees); the sweep exists for
 		// scratch-dir hygiene, and a git clone is not scratch.
 		if isGitClone(agentPath) {
+			// Agent-written kick notes are still removed: they are never
+			// working-tree content, and a workspace the agent turned into a
+			// clone must not become a place where a stale note survives
+			// forever (#19559).
+			removedFiles += sweepAgentNotes(logger, agentPath, agentName, now, maxAge, &failed)
 			logger.Info("workspace cleanup: workspace is a git clone; skipping sweep",
 				"agent", agentName)
 			continue
@@ -159,6 +205,14 @@ func sweepWorkspaces(logger *slog.Logger, audit *AuditLog) {
 		entries, err := os.ReadDir(agentPath)
 		if err != nil {
 			continue
+		}
+
+		// The sandbox root holds per-kick workspaces: successful ones are
+		// torn down by the executor, so whatever remains is a failed kick
+		// kept for debugging, with its own longer TTL (#21499).
+		agentMaxAge := maxAge
+		if agentName == sandboxWorkspaceDirName {
+			agentMaxAge = workspaceFailedMaxAge()
 		}
 
 		agentRemovedDirs := 0
@@ -170,12 +224,17 @@ func sweepWorkspaces(logger *slog.Logger, audit *AuditLog) {
 			}
 
 			entryPath := filepath.Join(agentPath, name)
+			// Never delete a workspace a running kick still owns, however old
+			// it looks. Age alone cannot see a long kick.
+			if sandbox.PathActive(entryPath) {
+				continue
+			}
 			info, err := entry.Info()
 			if err != nil {
 				continue
 			}
 			age := now.Sub(info.ModTime())
-			if age < maxAge {
+			if age < agentMaxAge {
 				continue
 			}
 
@@ -251,7 +310,8 @@ func logRemoveFailure(logger *slog.Logger, path string, err error, msg string, a
 // unprivileged user (dev/UID 1001) while agent workspaces are owned by
 // per-agent UIDs (hive-scanner, hive-architect, etc.). Strategy:
 //  1. Try os.RemoveAll directly (works when group-writable or same owner).
-//  2. On EPERM, use su-exec (SUID binary) to run rm -rf as the file owner.
+//  2. On EPERM, use su-exec (SUID binary) to make the tree owner-writable
+//     and remove it as the file owner.
 //  3. chmod the tree writable and retry (works when current user owns the files).
 //  4. As last resort, shell out to rm -rf as the current user.
 func removeTree(path string) error {
@@ -267,8 +327,7 @@ func removeTree(path string) error {
 	// so the unprivileged dev user can switch to agent UIDs.
 	ownerName, lookupErr := fileOwnerName(path)
 	if lookupErr == nil && ownerName != "" {
-		cmd := exec.Command("su-exec", ownerName, "rm", "-rf", path)
-		if suErr := cmd.Run(); suErr == nil {
+		if suErr := removeTreeAsOwner(path, ownerName); suErr == nil {
 			return nil
 		}
 	}
@@ -316,6 +375,16 @@ func removeTree(path string) error {
 	return nil
 }
 
+// removeTreeAsOwner makes read-only module directories writable before removal.
+// Recursive chmod does not follow symlinks encountered in the tree. Attempt
+// removal even if chmod fails: some entries may already be removable.
+func removeTreeAsOwner(path, ownerName string) error {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink == 0 {
+		_ = exec.Command("su-exec", ownerName, "chmod", "-R", "u+w", "--", path).Run()
+	}
+	return exec.Command("su-exec", ownerName, "rm", "-rf", "--", path).Run()
+}
+
 // isGitClone reports whether dir is the root of a git checkout: it contains a
 // .git entry, either a directory (normal clone) or a file (linked worktree's
 // "gitdir:" pointer). Lstat so a symlinked .git also counts — any .git
@@ -359,7 +428,57 @@ func isPermError(err error) bool {
 	return false
 }
 
+// isAgentNoteFile reports whether name is an agent-authored session note the
+// hive does not own: ".kick" and its variants (".kick.fixed", ".kick.bak", …).
+// Nothing in the hive reads or writes these, yet agents on some models write
+// their conclusions there and `cat .kick` at the start of every later session,
+// so one session's wrong belief ("GitHub is unavailable") became permanent
+// behaviour across restarts (#19559). They are swept like any other stale
+// artifact even though they are dotfiles.
+func isAgentNoteFile(name string) bool {
+	return name == ".kick" || strings.HasPrefix(name, ".kick.")
+}
+
+// sweepAgentNotes removes stale agent note files (isAgentNoteFile) from the
+// top level of agentPath. Used for git-clone workspaces, which the main sweep
+// otherwise leaves untouched. Only regular files are removed. Returns the
+// number of files removed and adds removal failures to *failed.
+func sweepAgentNotes(logger *slog.Logger, agentPath, agentName string, now time.Time, maxAge time.Duration, failed *int) int {
+	entries, err := os.ReadDir(agentPath)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isAgentNoteFile(name) || !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		age := now.Sub(info.ModTime())
+		if age < maxAge {
+			continue
+		}
+		if err := removeTree(filepath.Join(agentPath, name)); err != nil {
+			logger.Warn("workspace cleanup: failed to remove stale agent note",
+				"agent", agentName, "file", name, "error", err)
+			*failed++
+			continue
+		}
+		logger.Info("workspace cleanup: removed stale agent note",
+			"agent", agentName, "file", name, "age", age.Round(time.Minute))
+		removed++
+	}
+	return removed
+}
+
 func isSkippedEntry(name string) bool {
+	if isAgentNoteFile(name) {
+		return false
+	}
 	switch name {
 	// Agent infrastructure dirs — never remove
 	case ".cache", ".config", ".npm-cache", "bin":

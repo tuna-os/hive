@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hivecommons/crux/sessiontaint"
 )
 
 // PRRequestDir is where agents drop PR-open requests. An agent pushes its branch
@@ -319,6 +321,7 @@ func (c *Client) processPRRequests(ctx context.Context, nowFn func() time.Time) 
 }
 
 func (c *Client) processPRRequestsInDir(ctx context.Context, nowFn func() time.Time, dir string) {
+	SweepSettledRequestFiles(c.logger, dir, SettledRequestTTL, nowFn())
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -438,6 +441,16 @@ func (c *Client) handleOnePRRequest(ctx context.Context, path string, nowFn func
 		return
 	}
 
+	// Per-repo open-PRs mode (repo_policies[].open_prs). Same reasoning as
+	// the two gates above: this relay is the only way an agent opens a PR,
+	// so the mode is enforced here, before any GitHub call. For
+	// workflow_only the gate checks the hive's own hand-off record for this
+	// agent and repo (and the issues the request names), never PR text.
+	if reason, refused := c.refuseOpenPRs(req.Agent, req.Repo, req.IssueN, "relay"); refused {
+		c.rejectPRRequest(path, req, GateOpenPRs, reason, nowFn)
+		return
+	}
+
 	// A head that can never be a branch (the literal HEAD of a detached
 	// checkout, an empty or malformed name) is refused before any GitHub call:
 	// no retry can fix it and every later gate would judge the wrong ref.
@@ -492,6 +505,17 @@ func (c *Client) handleOnePRRequest(ctx context.Context, path string, nowFn func
 		c.failPRRequest(path, req, err, nowFn)
 		return
 	}
+	owner, name := c.prRequestRepo(req.Repo)
+	target, filer, err := PRFiledForHelpTarget(ctx, c.client, owner+"/"+name, req.Title+"\n"+req.Body, func() string { return req.Agent }, c.filedForHelpReleased(nowFn()), req.IssueN...)
+	if err != nil {
+		c.failPRRequest(path, req, err, nowFn)
+		return
+	}
+	if filer != "" {
+		_, after := c.filedForHelpRelease()
+		c.rejectPRRequest(path, req, "claim", target+": "+FiledForHelpRefusal(filer, req.Agent, false, after, time.Time{}, time.Time{}), nowFn)
+		return
+	}
 	// #10527: an authorized PR request naming an issue is the agent's start
 	// signal on it, whether or not the claim gates below let the PR open.
 	for _, n := range req.IssueN {
@@ -517,6 +541,11 @@ func (c *Client) handleOnePRRequest(ctx context.Context, path string, nowFn func
 	// the request can make safe. Both run because a request can be honest about
 	// a branch that is still unpublishable.
 	if err := c.validatePRRequestContent(ctx, req); err != nil {
+		var sameBranch *prSameBranchError
+		if errors.As(err, &sameBranch) {
+			c.rejectPRRequest(path, req, "head", sameBranch.Error(), nowFn)
+			return
+		}
 		if reason, policy := prContentMetadataReason(err); policy {
 			c.rejectPRRequest(path, req, "content", reason, nowFn)
 			return
@@ -545,6 +574,18 @@ func (c *Client) handleOnePRRequest(ctx context.Context, path string, nowFn func
 		return
 	}
 
+	// A base that is the head of a person's PR (#20634): a stacked PR merged
+	// into it would ship the lane's work under the person's name when their
+	// PR is squash-merged. Before the signed-commit rewrite and CreatePR, so
+	// a refused request writes nothing. A failed lookup is retried.
+	if reason, err := c.personPRBaseRefusal(ctx, req); err != nil {
+		c.failPRRequest(path, req, err, nowFn)
+		return
+	} else if reason != "" {
+		c.rejectPRRequest(path, req, GatePersonPRBase, reason, nowFn)
+		return
+	}
+
 	// Enforce the PR-title convention in code instead of relying on prompt prose:
 	// hivecommons/hive#7159 told agents that [<lane>] is not used for PRs, but
 	// custom prompt overrides and model behavior still produced prefixed titles.
@@ -564,6 +605,17 @@ func (c *Client) handleOnePRRequest(ctx context.Context, path string, nowFn func
 	body = c.relayBody(req.Agent, body)
 	if c.attributionTrailerOn() {
 		body = AppendTrailer(body, meta)
+	}
+
+	// Per-repo path ignore list (#21574): refuse a PR whose every changed
+	// path is out of scope. Checked before the signed-commit rewrite and
+	// CreatePR because both are writes; an all-ignored change should create
+	// nothing. A PR that also touches an in-scope path is left alone, so this
+	// never changes the agent's claim or merge eligibility for real work. An
+	// unreadable diff is not a refusal.
+	if reason := c.PRPathIgnoreRefusal(ctx, req.Repo, req.Base, req.Head); reason != "" {
+		c.rejectPRRequest(path, req, GatePathIgnore, reason, nowFn)
+		return
 	}
 
 	// Signed commits (github.app_signed_commits): re-author the head branch
@@ -588,7 +640,16 @@ func (c *Client) handleOnePRRequest(ctx context.Context, path string, nowFn func
 		}
 	}
 
-	res, err := c.CreatePR(ctx, req.Repo, req.Head, req.Base, title, body)
+	// Pipeline note (hivecommons/hive#23629 follow-up): a consolidation PR
+	// carries the decomposer/consolidator trail visibly, from the same credit
+	// marker and Fixes lines its body already holds. An ordinary PR body is
+	// returned unchanged.
+	body = WithPipelineNote(body)
+	// Draft-first (hivecommons/hive#22937): on an opted-in repo the PR is
+	// born a draft with the marker the ready sweep keys on. Off, this is
+	// CreatePR with the body unchanged.
+	create, body := c.draftFirstCreate(req.Repo, body)
+	res, err := create(ctx, req.Repo, req.Head, req.Base, title, body)
 	resp := PRResponse{
 		At:            nowFn().UTC().Format(time.RFC3339),
 		SignedCommit:  signed.OID,
@@ -598,6 +659,16 @@ func (c *Client) handleOnePRRequest(ctx context.Context, path string, nowFn func
 		c.failPRRequest(path, req, err, nowFn)
 		return
 	}
+	// Session taint (#18987), observe only. Recorded once per PR this request
+	// opened, after every gate; a reused or duplicate PR is not a new write.
+	// The enforcement phases move this check before the write.
+	if !res.AlreadyExisted && !res.IsDuplicate() {
+		c.observeSessionTaint(ctx, req.Agent, sessiontaint.SinkRelayPR, req.Repo)
+	}
+	// Actor trail (hivecommons/hive#22377 follow-up): a PR carrying the
+	// consolidator credit records the consolidate and carried stages on every
+	// child it names, on the same ledger record the claim gate writes.
+	c.recordConsolidationTrail(req.Repo, req.IssueN, body, res.Number, nowFn())
 	resp.OK = true
 	resp.Number = res.Number
 	resp.URL = res.URL
@@ -702,6 +773,18 @@ func (c *Client) handleOnePRRequest(ctx context.Context, path string, nowFn func
 			c.logger.Info("pr-request watcher: applied hold label (hold-gated ACMM level)",
 				slog.String("repo", req.Repo), slog.Int("number", res.Number), slog.String("agent", req.Agent))
 		}
+		// Hive's local record of hold sources: a webhook re-read of the new
+		// PR cannot read the level-gate notice below, and with no earlier
+		// held row to carry from it listed the hold as `unknown`. Only the
+		// gate's own label is recorded; a reporter-trust hold at a gated
+		// level wears the decision label instead.
+		if holdByLevel && !reporter.Held {
+			owner, name := c.splitRepo(req.Repo)
+			if err := RecordHoldSource(HoldKindPR, owner+"/"+name, res.Number, HoldSourceLevelGate); err != nil {
+				c.logger.Debug("pr-request watcher: level-gate hold source not recorded",
+					slog.String("repo", req.Repo), slog.Int("number", res.Number), slog.String("error", err.Error()))
+			}
+		}
 	}
 
 	// Explain the hold on the PR itself, once, when we opened it. A "hold" with
@@ -767,8 +850,12 @@ func (c *Client) handleOnePRRequest(ctx context.Context, path string, nowFn func
 		// bump until the reconciler noticed). The issues are told instead
 		// and the refusal is logged at WARN, because the agent's own
 		// hive-open-pr call returned before this ran and never sees it.
+		// The WARN message is listed verbatim in
+		// fleetreport.IsBenignMessage (hivecommons/hive#24331): it is the
+		// guard coordinating agents, not a runtime defect, so it stays in
+		// local logs. Keep the two strings in sync.
 		blocked := append(append([]int(nil), covered...), partial...)
-		c.logger.Warn("pr-request watcher: no PR opened — another hive agent's open PR edits an overlapping set of files; the branch stays on the remote",
+		c.logger.Warn("pr-request watcher: no PR opened - another hive agent's open PR edits an overlapping set of files; the branch stays on the remote",
 			slog.String("repo", req.Repo), slog.String("head", req.Head), slog.String("agent", req.Agent),
 			slog.Int("blocking_pr", res.Number), slog.Any("issues", blocked))
 		c.noteDuplicateGuardOnIssues(ctx, req, res.Number, blocked)
@@ -822,7 +909,16 @@ func (c *Client) handleOnePRRequest(ctx context.Context, path string, nowFn func
 // failPRRequest records a transient validation or PR-creation failure. The
 // request remains queued and is retried with the same bounded backoff used for
 // all other forge failures.
+//
+// A missing base branch is not transient: no retry or push can create it, so
+// it is rejected here whichever gate hit it. The title-artifact gate compares
+// against the base before the content gate does, and a request with a wrong
+// base reached the retry loop through it (hivecommons/hive#22746).
 func (c *Client) failPRRequest(path string, req PRRequest, err error, nowFn func() time.Time) {
+	if reason, missingBase := missingBaseReason(err); missingBase {
+		c.rejectPRRequest(path, req, "base", reason, nowFn)
+		return
+	}
 	resp := PRResponse{OK: false, Error: err.Error(), At: nowFn().UTC().Format(time.RFC3339)}
 	c.writePRResult(path, resp)
 
@@ -858,6 +954,23 @@ func (c *Client) failPRRequest(path string, req PRRequest, err error, nowFn func
 			c.logger.Info("pr-request watcher: head branch still not on the remote, retrying", attrs...)
 		}
 	}
+	var compareNotFound *errCompareNotFound
+	ambiguousCompare := errors.As(err, &compareNotFound)
+	if ambiguousCompare {
+		// Classified failure: first sighting is ERROR (one fleet observation
+		// per request), retries stay at INFO, below the fleet feed floor.
+		attempt := c.prRetries.attempts(path) + 1
+		attrs := []any{
+			slog.String("repo", req.Repo), slog.String("head", req.Head),
+			slog.Int("attempt", attempt), slog.String("agent", req.Agent),
+			slog.String("error", err.Error()),
+		}
+		if attempt == 1 {
+			c.logger.Error("pr-request watcher: compare returned 404 although head and base exist", attrs...)
+		} else {
+			c.logger.Info("pr-request watcher: compare still returns 404, retrying", attrs...)
+		}
+	}
 	if c.prRetries.noteFailure(path, nowFn()) {
 		_ = os.Rename(path, path+".failed")
 		c.prRetries.clear(path)
@@ -868,7 +981,7 @@ func (c *Client) failPRRequest(path string, req PRRequest, err error, nowFn func
 	}
 	// The specific error above already reports this failure to the fleet.
 	// Avoid a second, unclassified report for the same retry.
-	if missingHead {
+	if missingHead || ambiguousCompare {
 		return
 	}
 	c.logger.Warn("pr-request watcher: request failed, will retry with backoff",

@@ -1,8 +1,13 @@
 package config
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
+
+	"github.com/hivecommons/crux/keystore"
 )
 
 // ReplanConfig governs the Phase 3 stall-replan lane: a periodic check that
@@ -38,6 +43,18 @@ func (r ReplanConfig) IsEnabled() bool {
 // server, or an llm-d front interchangeably: it only needs an
 // OpenAI-compatible /v1/chat/completions URL. The key value is resolved from
 // a file or env var and is never stored in hive.yaml.
+//
+// The key's fallback order after the trajectory block's own api_key_file /
+// api_key_env is: a configured model gateway that serves the resolved
+// endpoint, then the legacy LiteLLM key. A gateway that owns the endpoint
+// owns its credential — the Model Gateways tab rotates the key there — while
+// the legacy LiteLLM key belongs to the legacy endpoint, which may be a
+// different route (hivecommons/hive#25071: a classifier whose endpoint came
+// from governor.trajectory or governor.litellm kept presenting a key those
+// blocks resolved even when the gateway serving that endpoint held the
+// current one, so the endpoint answered 401/403 on every call and, under
+// fail-open, untrusted text passed on unclassified with no way for a key
+// saved in Settings → Model Gateways to reach it).
 func (g *GovernorConfig) ResolveReviewer() (endpoint, apiKey, model string) {
 	t := g.Trajectory
 	endpoint = strings.TrimRight(strings.TrimSpace(t.Endpoint), "/")
@@ -46,6 +63,9 @@ func (g *GovernorConfig) ResolveReviewer() (endpoint, apiKey, model string) {
 	}
 	apiKey = resolveKeyFromFileThenEnv(t.APIKeyFile, t.APIKeyEnv)
 	if apiKey == "" {
+		apiKey = g.gatewayKeyForEndpoint(endpoint)
+	}
+	if apiKey == "" {
 		apiKey = g.LiteLLM.ResolveAPIKey()
 	}
 	model = strings.TrimSpace(t.Model)
@@ -53,6 +73,36 @@ func (g *GovernorConfig) ResolveReviewer() (endpoint, apiKey, model string) {
 		model = g.LiteLLM.DefaultModel
 	}
 	return endpoint, apiKey, model
+}
+
+// gatewayKeyForEndpoint is the key of the explicitly configured model gateway
+// that serves endpoint, when one does and it resolves a key. Only the
+// operator-listed gateways are consulted: the implicit gateway
+// ResolvedGateways synthesizes from the legacy LiteLLM block describes the
+// legacy route, whose key the legacy resolver below already reads in its own
+// file-then-env order. Matching is on the normalized endpoint (trailing
+// slash and surrounding space ignored); a watsonx gateway is skipped because
+// its IAM-minted bearer is minted at request time, not read as this raw key
+// (the same exclusion IoscanClassifierGateway applies when picking a
+// classifier route). Empty when endpoint is empty, no explicit gateway
+// serves it, or none of the matching ones resolves a key.
+func (g *GovernorConfig) gatewayKeyForEndpoint(endpoint string) string {
+	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	if endpoint == "" {
+		return ""
+	}
+	for _, gw := range g.Gateways {
+		if strings.EqualFold(strings.TrimSpace(gw.Kind), GatewayKindWatsonx) {
+			continue
+		}
+		if strings.TrimRight(strings.TrimSpace(gw.Endpoint), "/") != endpoint {
+			continue
+		}
+		if key := gw.ResolveAPIKey(); key != "" {
+			return key
+		}
+	}
+	return ""
 }
 
 // ReviewerReady reports whether the reviewer has both an endpoint and a model
@@ -68,12 +118,8 @@ func (g *GovernorConfig) ReviewerReady() bool {
 // NAME, returning "" if neither yields a value. Mirrors the LiteLLM/inference
 // resolution order without pulling in defaults.
 func resolveKeyFromFileThenEnv(file, env string) string {
-	if file != "" {
-		if data, err := os.ReadFile(file); err == nil {
-			if k := strings.TrimSpace(string(data)); k != "" {
-				return k
-			}
-		}
+	if k, _ := readKeyFile(file); k != "" {
+		return k
 	}
 	if env != "" {
 		if k := os.Getenv(env); k != "" {
@@ -81,4 +127,29 @@ func resolveKeyFromFileThenEnv(file, env string) string {
 		}
 	}
 	return ""
+}
+
+// readKeyFile reads a single-value key file through the keystore, so a file
+// sealed at rest (hivecommons/hive#18214, for example the durable Copilot
+// token at /data/copilot-user-token) yields its plaintext, never the
+// envelope. A raw os.ReadFile here sent the sealed envelope as the bearer
+// token, which the knowledge advisor's endpoint refused on every call.
+// problem is a log-safe description when the file is configured and present
+// but unusable; it never carries file content. A missing file or an empty
+// path is no problem: resolution falls through to the env var.
+func readKeyFile(file string) (key, problem string) {
+	if file == "" {
+		return "", ""
+	}
+	k, err := keystore.ReadString(context.Background(), file)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "", ""
+	case err != nil:
+		return "", fmt.Sprintf("key file %s cannot be read: %v", file, err)
+	case keystore.IsEnvelopeString(k):
+		// ReadString opens envelopes; one that survived is not usable.
+		return "", fmt.Sprintf("key file %s still holds a sealed keystore envelope", file)
+	}
+	return k, ""
 }

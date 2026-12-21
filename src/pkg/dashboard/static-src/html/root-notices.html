@@ -4,6 +4,10 @@
   <div id="dash-notices">
     <div id="release-status" class="release-status" hidden></div>
     <div id="planning-intro" hidden></div>
+    <p id="hive-description-reminder" class="hive-description-prompt" hidden>
+      <a href="#settings/project.description">Describe this hive for contributors</a>
+      <span>Add one line to help people decide whether to contribute to your hive.</span>
+    </p>
   <div id="gh-app-install-banner" class="gh-app-install-banner" hidden>
     <span class="fs-2xl">&#9888;&#65039;</span>
     <div style="flex:1">
@@ -54,6 +58,34 @@
     </div>
     <button type="button" class="hv-btn btn-primary gh-app-btn" data-action="gh1">Fix in Projects</button>
   </div>
+  <div id="gh-reach-banner" class="gh-app-install-banner" role="alert" hidden>
+    <span class="fs-2xl">&#128268;</span>
+    <div class="gh-app-body">
+      <div class="gh-app-title">GitHub unreachable &mdash; scans paused</div>
+      <div class="gh-app-desc" id="gh-reach-banner-desc"></div>
+      <div class="gh-app-desc" id="gh-reach-banner-detail"></div>
+    </div>
+  </div>
+  <div id="pr-gate-banner" class="gh-app-install-banner perm-issue" hidden>
+    <span class="fs-2xl">&#9888;&#65039;</span>
+    <div class="gh-app-body">
+      <div class="gh-app-title">PR-contents gate cannot be posted</div>
+      <div class="gh-app-desc" id="pr-gate-banner-desc"></div>
+    </div>
+  </div>
+  <div id="clanker-requested-banner" class="gh-app-install-banner perm-issue" hidden>
+    <span class="fs-2xl">&#9888;&#65039;</span>
+    <div class="gh-app-body">
+      <div class="gh-app-title">Clanker-requested policy cannot act</div>
+      <div class="gh-app-desc" id="clanker-requested-banner-list"></div>
+    </div>
+  </div>
+  <div id="clanker-requested-note" class="gh-app-install-banner" hidden>
+    <span class="fs-2xl">&#8505;&#65039;</span>
+    <div class="gh-app-body">
+      <div class="gh-app-desc">This hive receives no GitHub event delivery, so the clanker-requested policy handles PRs through the backstop poll alone.</div>
+    </div>
+  </div>
   <div id="issues-disabled-banner" class="gh-app-install-banner perm-issue" hidden>
     <span class="fs-2xl">&#9888;&#65039;</span>
     <div class="gh-app-body">
@@ -70,8 +102,7 @@
   </div>
   <div id="hub-banner" style="display:none"></div>
   <div id="system-alerts-banner" style="display:none"></div>
-  <div class="gh-auth-alert" id="gh-auth-alert">GitHub API authentication failed. Check GitHub App key or token configuration.</div>
+  <div class="gh-auth-alert" id="gh-auth-alert"><span>GitHub API authentication failed. Check the GitHub App key or token in Settings &rarr; Forge App, then re-check.</span> <button type="button" class="hv-btn btn-secondary btn-sm" data-action="dismissGhAuthAlert" title="Dismiss until the next sign-in failure">Dismiss</button></div>
   <div class="gh-rate-alert" id="gh-rate-alert"></div>
   <div id="release-notes-banner" class="hidden"></div>
   </div>
-<div id="toast-container"></div>

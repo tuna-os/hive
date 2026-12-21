@@ -11,8 +11,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	gh "github.com/google/go-github/v72/github"
 	"github.com/hivecommons/hive/pkg/advisory"
 	"github.com/hivecommons/hive/pkg/apphealth"
 	"github.com/hivecommons/hive/pkg/beads"
@@ -230,6 +232,7 @@ type githubAuth struct {
 // config.PlaceholderAppID.
 func initGitHubAuth(ctx context.Context, cfg *config.Config, logger *slog.Logger) githubAuth {
 	var out githubAuth
+	applyInstallationAllowlist(cfg, logger)
 	appKeyFile := appKeys.Resolve(cfg.GitHub.KeyFile, os.Getenv("GH_APP_KEY_FILE"), cfg.GitHub.AppID)
 
 	// HasApp() rejects config.PlaceholderAppID. Build AppAuth as soon as a real
@@ -263,6 +266,10 @@ func initGitHubAuth(ctx context.Context, cfg *config.Config, logger *slog.Logger
 
 	if out.AppAuth != nil {
 		logger.Info("using GitHub App authentication", "app_id", cfg.GitHub.AppID)
+		// hivecommons/hive#22836: report installations from accounts off
+		// github.allowed_installation_accounts that predate this boot, and
+		// remove them when github.remove_off_list_installations opts in.
+		github.StartInstallationAllowlistSweep(ctx, out.AppAuth, logger)
 		if cfg.GitHub.InstallationID == 0 {
 			out.Failure = "The GitHub App is configured but has no installation. Install the app on your org; this hive will discover the installation automatically."
 			out.State = github.AppStateNotInstalled
@@ -276,8 +283,9 @@ func initGitHubAuth(ctx context.Context, cfg *config.Config, logger *slog.Logger
 		// Hooks (hold labels, #6203 repo pause, #6204 agent scope, and the
 		// rest) are installed by bootGitHub through configureGitHubClient, the
 		// same function every rebuild path uses (#9614).
-		out.Client = github.NewClientFromAppWithBotLogin(out.AppAuth, cfg.Project.Org, cfg.Project.Repos, logger, cfg.GitHub.BotLogin())
+		out.Client = github.NewClientFromAppWithBotLogin(out.AppAuth, cfg.Project.Org, cfg.Project.ActiveRepos(), logger, cfg.GitHub.BotLogin())
 		startDocsTokenRefresh(ctx, cfg, appKeyFile, logger)
+		startReviewerIdentity(ctx, cfg, out.Client, logger)
 		return out
 	}
 
@@ -287,7 +295,7 @@ func initGitHubAuth(ctx context.Context, cfg *config.Config, logger *slog.Logger
 	}
 	switch {
 	case ghToken != "":
-		out.Client = github.NewClient(ghToken, cfg.Project.Org, cfg.Project.Repos, logger, cfg.GitHub.ResolvedAPIURL()) // hooks: see the App branch above
+		out.Client = github.NewClient(ghToken, cfg.Project.Org, cfg.Project.ActiveRepos(), logger, cfg.GitHub.ResolvedAPIURL()) // hooks: see the App branch above
 		// PAT path only: introspect the token's granted scopes ONCE, here, so a
 		// too-narrow token is named at boot instead of surfacing hours later as
 		// a generic 403 inside an agent — or, worse, as an empty backlog that
@@ -331,6 +339,10 @@ func initGitHubAuth(ctx context.Context, cfg *config.Config, logger *slog.Logger
 		// at load, so reaching it means the config was mutated afterwards.
 		// Still a degraded boot rather than an exit: the dashboard is where an
 		// operator fixes it.
+		if cfg.AllReposOffGitHub() {
+			logger.Info("no GitHub credentials; every repo is on another forge, so none are needed", "forge", cfg.Project.ForgeKind())
+			return out
+		}
 		out.Failure = "No GitHub credentials configured. Set github.token, or github.app_id plus an App installation."
 		logger.Error("no GitHub token configured (set github.token or github.app_id in config) — starting in dashboard-only mode")
 	}
@@ -377,6 +389,104 @@ func startDocsTokenRefresh(ctx context.Context, cfg *config.Config, appKeyFile s
 			}
 		}
 	}()
+}
+
+// reviewerIdentityIsolationActive gates the reviewer App identity on
+// per-agent UID isolation (#20153 requirement 7): in shared-UID mode every
+// agent can read key files, so a second key must not be loaded. It checks the
+// UID map isolation actually produced, not only the deployment's expectation
+// (see reviewerIsolationInEffect). A variable so boot tests can stage either
+// mode.
+var reviewerIdentityIsolationActive = reviewerIsolationInEffect
+
+// startReviewerIdentity loads the opt-in reviewer App identity
+// (github.identities.reviewer) beside the author client, the way
+// startDocsTokenRefresh loads the docs installation. Any failure (shared-UID
+// mode, missing key, failed mint) leaves the reviewer unset so reviews keep
+// using the author App, and is reported once: a warning log, the dashboard's
+// reviewer_identity health check and a fallback counter (requirement 8).
+func startReviewerIdentity(ctx context.Context, cfg *config.Config, client *github.Client, logger *slog.Logger) {
+	reviewer, ok := cfg.GitHub.ReviewerIdentity()
+	if !ok || client == nil {
+		github.ClearReviewerIdentityFallback()
+		return
+	}
+	fallback := func(reason string, err error) {
+		args := []any{"reviewer_app_id", reviewer.AppID, "reviewer_installation_id", reviewer.InstallationID, "reason", reason}
+		if err != nil {
+			args = append(args, "error", err)
+		}
+		logger.Warn("reviewer App identity unavailable; reviews fall back to the author App", args...)
+		reviewerIdentity.install(client, nil, "")
+		github.RecordReviewerIdentityFallback(reason)
+	}
+	if !reviewerIdentityIsolationActive() {
+		fallback("per-agent UID isolation is not active, so no second App key is loaded", nil)
+		return
+	}
+	keyFile := appKeys.Resolve(reviewer.KeyFile, "", reviewer.AppID)
+	auth, err := github.NewAppAuthWithCache(
+		reviewer.AppID, reviewer.InstallationID,
+		keyFile, github.ReviewerTokenCachePath, logger, cfg.GitHub.ResolvedAPIURL(),
+	)
+	if err != nil {
+		fallback("reviewer App key could not be loaded", err)
+		return
+	}
+	login := cfg.GitHub.ReviewerBotLogin()
+	go func() {
+		// Mint in the BACKGROUND like the docs token: a hanging mint must
+		// not delay readiness. The reviewer client is installed only after a
+		// token exists, so a failed mint is a fallback, not a broken client.
+		if _, err := auth.Token(ctx); err != nil {
+			fallback("reviewer installation token mint failed", err)
+			return
+		}
+		reviewerIdentity.install(client, github.NewReviewerGitHubClient(auth), login)
+		github.ClearReviewerIdentityFallback()
+		logger.Info("reviewer App identity loaded", "reviewer_app_id", reviewer.AppID, "reviewer_installation_id", reviewer.InstallationID, "login", login)
+	}()
+}
+
+// reviewerIdentityHolder remembers the reviewer App client startReviewerIdentity
+// loaded, so configureGitHubClient can install it on every rebuilt author
+// client (#9614): without it an App credential change would silently drop
+// the reviewer identity until the pod restarted. live is the most recently
+// configured client, so a background mint that finishes after a rebuild
+// lands on the client that is actually serving.
+type reviewerIdentityHolder struct {
+	mu    sync.Mutex
+	cl    *gh.Client
+	login string
+	live  *github.Client
+}
+
+var reviewerIdentity reviewerIdentityHolder
+
+// install records the reviewer identity (nil cl clears it) and applies it to
+// client and to the live client when a rebuild has replaced client.
+func (h *reviewerIdentityHolder) install(client *github.Client, cl *gh.Client, login string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cl, h.login = cl, login
+	client.SetReviewerIdentity(cl, login)
+	if h.live != nil && h.live != client {
+		h.live.SetReviewerIdentity(cl, login)
+	}
+}
+
+// applyReviewerIdentity installs the remembered reviewer identity on client
+// and makes client the live target for a mint still in flight. Called from
+// configureGitHubClient on boot and on every rebuild.
+func applyReviewerIdentity(client *github.Client) {
+	if client == nil {
+		return
+	}
+	h := &reviewerIdentity
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.live = client
+	client.SetReviewerIdentity(h.cl, h.login)
 }
 
 // buildAgentMinter constructs the opt-in per-agent mint credential issuer from
@@ -611,4 +721,22 @@ func (b *boot) adoptDiscoveryAppAuth(newAppAuth *github.AppAuth) {
 	}
 	b.logger.Info("github app identity adopted for installation discovery",
 		"app_id", newAppAuth.AppID(), "api_url", newAppAuth.APIURL())
+}
+
+// applyInstallationAllowlist installs github.allowed_installation_accounts
+// (hivecommons/hive#22836) before any token is minted. Off-list
+// installations are only deleted when github.remove_off_list_installations
+// opts in, and the hive's own configured installations never are: an
+// allowlist typo refuses their tokens but never uninstalls the App from the
+// operator's org.
+func applyInstallationAllowlist(cfg *config.Config, logger *slog.Logger) {
+	protected := []int64{cfg.GitHub.InstallationID, cfg.GitHub.DocsInstallationID}
+	if cfg.GitHub.Identities != nil && cfg.GitHub.Identities.Reviewer != nil {
+		protected = append(protected, cfg.GitHub.Identities.Reviewer.InstallationID)
+	}
+	github.SetInstallationAllowlist(cfg.GitHub.AllowedInstallationAccounts, cfg.GitHub.RemoveOffListInstallations, protected...)
+	if n := len(cfg.GitHub.AllowedInstallationAccounts); n > 0 {
+		logger.Info("github app installation allowlist active", "accounts", n,
+			"remove_off_list_installations", cfg.GitHub.RemoveOffListInstallations)
+	}
 }

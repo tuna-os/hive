@@ -306,13 +306,22 @@ func (c *Client) CloseOnMergeLedgerSweep(ctx context.Context, ledger *ClaimLedge
 		}
 		pr, err := c.getPullRequestForCloseOnMerge(ctx, claim.PRRepo, claim.PRNumber)
 		if err != nil {
+			if closeOnMergePRUnreadable(err) {
+				// The PR is gone or this identity cannot see it: a terminal
+				// condition of the data, not a runtime failure. WARN here
+				// fed the repeated-error self-report once per claim of an
+				// unreadable PR (hivecommons/hive#23931). Remember it so it is
+				// re-checked at most once per recheck window.
+				if opts.Logger != nil {
+					opts.Logger.Info("close-on-merge: merged PR not readable; skipping", "repo", claim.PRRepo, "pr", claim.PRNumber, "error", err)
+				}
+				if ledger.MarkCloseOnMergeSettled(claim.Repo, claim.Issue, claim.PRNumber, now) {
+					sweep.Marked++
+				}
+				continue
+			}
 			if opts.Logger != nil {
 				opts.Logger.Warn("close-on-merge: could not read merged PR", "repo", claim.PRRepo, "pr", claim.PRNumber, "error", err)
-			}
-			// 404/403 will not heal on the next tick: remember it so the
-			// warning repeats at most once per recheck window.
-			if closeOnMergePRUnreadable(err) && ledger.MarkCloseOnMergeSettled(claim.Repo, claim.Issue, claim.PRNumber, now) {
-				sweep.Marked++
 			}
 			continue
 		}
@@ -421,6 +430,14 @@ func (c *Client) CloseOnMergeBackfill(ctx context.Context, opts CloseOnMergeOpti
 					}
 					pr, err := c.getPullRequestForCloseOnMerge(ctx, ref.Repo, prNum)
 					if err != nil {
+						if closeOnMergePRUnreadable(err) {
+							// Gone or not visible to this identity; retrying the
+							// same link every backfill cannot change the answer.
+							if opts.Logger != nil {
+								opts.Logger.Info("close-on-merge backfill: linked PR not readable; skipping", "repo", repo, "issue", issue.GetNumber(), "pr_repo", ref.Repo, "pr", prNum, "error", err)
+							}
+							continue
+						}
 						if opts.Logger != nil {
 							opts.Logger.Warn("close-on-merge backfill: reading linked PR failed", "repo", repo, "issue", issue.GetNumber(), "pr_repo", ref.Repo, "pr", prNum, "error", err)
 						}
@@ -574,14 +591,28 @@ func closeOnMergePRClaimsIssue(pr *gh.PullRequest, prRepo, issueRepo string, iss
 	if pr == nil || issue <= 0 {
 		return false
 	}
-	text := pr.GetTitle() + "\n" + pr.GetBody()
-	if _, ok := FindClosingKeywordReference(text, prRepo, issueRepo, issue); ok {
+	if closeOnMergePRHasClosingKeyword(pr, prRepo, issueRepo, issue) {
 		return true
 	}
-	if n, ok := issueFromBranchName(headRef(pr)); ok && n == issue && strings.EqualFold(prRepo, issueRepo) {
+	// A dependency bot's branch number is a version, not an issue
+	// (issueFromPRBranch), so merging a bump never closes that issue. A branch
+	// whose number the PR text names against another repo is that repo's issue,
+	// not this one (branchIssueClaim; hivecommons/hive#12144, #19956).
+	if n, ok := issueFromPRBranch(pr); ok && n == issue && strings.EqualFold(prRepo, issueRepo) &&
+		!namesNumberInOtherRepo(pr.GetTitle()+"\n"+pr.GetBody(), prRepo, n) {
 		return true
 	}
 	return false
+}
+
+// closeOnMergePRHasClosingKeyword reports whether the PR title or body names
+// the issue with an explicit closing keyword (Fixes/Closes/Resolves).
+func closeOnMergePRHasClosingKeyword(pr *gh.PullRequest, prRepo, issueRepo string, issue int) bool {
+	if pr == nil || issue <= 0 {
+		return false
+	}
+	_, ok := FindClosingKeywordReference(pr.GetTitle()+"\n"+pr.GetBody(), prRepo, issueRepo, issue)
+	return ok
 }
 
 func closeOnMergePRRefsIssue(pr *gh.PullRequest, prRepo, issueRepo string, issue int) bool {
@@ -606,7 +637,11 @@ func prLeavesIssueOpen(text, prRepo, issueRepo string, issue int) bool {
 	if issue <= 0 {
 		return false
 	}
-	if _, closing := FindClosingKeywordReference(text, prRepo, issueRepo, issue); closing {
+	// A prose-only closing match next to an explicit stays-open statement
+	// ("**Review fix — #838 stays open:** `Refs #838`") closes nothing on
+	// GitHub's side; the statement wins (hivecommons/hive#23769). The
+	// GitHub-form check inside keeps a genuine `Fixes #N` closing.
+	if _, closing := FindClosingKeywordReference(text, prRepo, issueRepo, issue); closing && !bodyExplicitlyLeavesIssueOpen(text, issueRepo, issue) {
 		return false
 	}
 	for _, ref := range ParseReferencedIssues(text, prRepo) {
@@ -690,8 +725,8 @@ func (c *Client) closeIssueForMergedPRClaimWithIssue(ctx context.Context, issueR
 		if opts.Logger != nil {
 			// This is PR metadata, not a failed runtime operation. WARN would
 			// turn repeated sweeps into an unclassified fleet self-report.
-			opts.Logger.Info("close-on-merge: PR used non-closing Refs for its claimed issue",
-				"repo", issueRepo, "issue", issueNumber, "pr", pr.GetNumber(), "author", author)
+			opts.Logger.Info("close-on-merge: PR used non-closing Refs for its claimed issue; leaving it open",
+				"repo", issueRepo, "issue", issueNumber, "pr", pr.GetNumber(), "author", author, "reason", "refs_only")
 		}
 	}
 	owner, repoName := c.splitRepo(issueRepo)
@@ -760,9 +795,9 @@ func (c *Client) closeIssueForMergedPRClaimWithIssue(ctx context.Context, issueR
 		}
 		return res
 	}
-	if closeOnMergeReopenedAfter(events, opts.Identity) {
+	if reopen, ok := closeOnMergeReopenEvent(events, opts.Identity); ok {
 		res.Action, res.Reason = CloseOnMergeSkipped, "reopened_after_merge"
-		body := closeOnMergeReopenedComment(pr)
+		body := closeOnMergeReopenedComment(pr, reopen)
 		if _, err := c.PostIssueNote(WithRESTCaller(ctx, "hive:close_on_merge"), issueRepo, issueNumber, prstatus.KeyIssueReopened, body, func(ctx context.Context) error {
 			_, _, err := c.client.Issues.CreateComment(ctx, owner, repoName, issueNumber, &gh.IssueComment{Body: gh.Ptr(body)})
 			return err
@@ -1073,26 +1108,44 @@ func closeOnMergeAwaitingComment(pr *gh.PullRequest) string {
 }
 
 // closeOnMergeReopenedComment records that the issue was reopened after pr
-// merged, so later sweeps skip pr without another timeline read.
-func closeOnMergeReopenedComment(pr *gh.PullRequest) string {
-	return fmt.Sprintf("%s\nReopened by a person after #%d merged. Hive will not close this issue for #%d again; close it by hand or with a new PR.",
-		closeOnMergeReopenedMarker(pr.GetNumber()), pr.GetNumber(), pr.GetNumber())
+// merged, so later sweeps skip pr without another timeline read. reopen is
+// the reopened event: a bot reopen (a CI-alert workflow reusing one issue,
+// hivecommons/hive#23267) names the bot instead of calling it a person.
+func closeOnMergeReopenedComment(pr *gh.PullRequest, reopen IssueEvent) string {
+	return fmt.Sprintf("%s\nReopened by %s after #%d merged. Hive will not close this issue for #%d again; close it by hand or with a new PR.",
+		closeOnMergeReopenedMarker(pr.GetNumber()), closeOnMergeReopenActor(reopen), pr.GetNumber(), pr.GetNumber())
+}
+
+// closeOnMergeReopenActor words who reopened the issue: "a person" for a
+// human account, the bot's login (or "a bot") for a bot or GitHub App.
+func closeOnMergeReopenActor(reopen IssueEvent) string {
+	login := strings.TrimSpace(reopen.Actor)
+	if !reopen.ActorIsBot && !strings.HasSuffix(strings.ToLower(login), "[bot]") {
+		return "a person"
+	}
+	if login == "" {
+		return "a bot"
+	}
+	return "`" + login + "`"
 }
 
 func closeOnMergeReopenedMarker(pr int) string {
 	return fmt.Sprintf(reopenedAfterMergeMarkerFormat, pr)
 }
 
-// closeOnMergeReopenedAfter reports a reopened event among events (already
-// limited to after the PR merged) by any actor, bots such as the /reopen
-// workflow's github-actions[bot] included, except the hive itself.
-func closeOnMergeReopenedAfter(events []IssueEvent, identity HiveIdentity) bool {
+// closeOnMergeReopenEvent returns the latest reopened event among events
+// (already limited to after the PR merged) by any actor, bots such as the
+// /reopen workflow's github-actions[bot] included, except the hive itself,
+// so the marker comment can say who reopened.
+func closeOnMergeReopenEvent(events []IssueEvent, identity HiveIdentity) (IssueEvent, bool) {
+	var latest IssueEvent
+	found := false
 	for _, e := range events {
 		if e.Event == "reopened" && !identity.Matches(e.Actor) {
-			return true
+			latest, found = e, true
 		}
 	}
-	return false
+	return latest, found
 }
 
 func closeOnMergeShortSHA(sha string) string {

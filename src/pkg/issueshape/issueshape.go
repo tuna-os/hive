@@ -7,16 +7,21 @@
 // (hivecommons/hive#13536).
 package issueshape
 
-import cruxissueshape "github.com/hivecommons/hive/crux/issueshape"
+import cruxissueshape "github.com/hivecommons/crux/issueshape"
+
+// FileReferenceMessage is the refusal for a FileReferenceBody body.
+const FileReferenceMessage = cruxissueshape.FileReferenceMessage
 
 var (
 	UnsubstitutedTemplatePlaceholder = cruxissueshape.UnsubstitutedTemplatePlaceholder
 	BodyHasMisEscapedNewlines        = cruxissueshape.BodyHasMisEscapedNewlines
+	FileReferenceBody                = cruxissueshape.FileReferenceBody
 	UnchosenOptionList               = cruxissueshape.UnchosenOptionList
 	AgentIssueTitle                  = cruxissueshape.AgentIssueTitle
 	IsFilerTag                       = cruxissueshape.IsFilerTag
 	HasAgentPrefix                   = cruxissueshape.HasAgentPrefix
 	AgentPrefix                      = cruxissueshape.AgentPrefix
 	StripAgentPrefix                 = cruxissueshape.StripAgentPrefix
+	ReportError                      = cruxissueshape.ReportError
 	SameTitle                        = cruxissueshape.SameTitle
 )

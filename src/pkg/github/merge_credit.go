@@ -11,6 +11,8 @@ import (
 	"sync"
 
 	gh "github.com/google/go-github/v72/github"
+
+	"github.com/hivecommons/hive/pkg/prosefilter"
 )
 
 // Issue-author credit at merge time (hivecommons/hive#14581).
@@ -37,10 +39,6 @@ const mergeCreditCaller = "hive:merge_credit"
 // mergeCreditMaxIssues bounds the issue lookups one merge performs; a PR
 // body closing more issues than this credits the first ones only.
 const mergeCreditMaxIssues = 10
-
-// mergeCreditMaxCommitPages bounds the commit read for the squash message
-// (GitHub caps the endpoint at 250 commits, three pages of 100).
-const mergeCreditMaxCommitPages = 3
 
 // mergeCreditNoreplyDomain is the address domain GitHub resolves a
 // co-author by; the id-prefixed form resolves regardless of profile email.
@@ -287,18 +285,9 @@ func isHumanIssueAuthor(user *gh.User) bool {
 }
 
 func (m *MergeCreditor) listCommits(ctx context.Context, owner, repo string, number int) ([]*gh.RepositoryCommit, error) {
-	opts := &gh.ListOptions{PerPage: 100}
-	var all []*gh.RepositoryCommit
-	for page := 0; page < mergeCreditMaxCommitPages; page++ {
-		commits, resp, err := m.gh.PullRequests.ListCommits(ctx, owner, repo, number, opts)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, commits...)
-		if resp == nil || resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
+	all, _, err := ListPRRepositoryCommits(ctx, m.gh, owner, repo, number)
+	if err != nil {
+		return nil, err
 	}
 	if len(all) == 0 {
 		return nil, fmt.Errorf("pull request has no commits")
@@ -344,14 +333,18 @@ func uncreditedAuthors(commits []*gh.RepositoryCommit, authors []IssueAuthorCred
 // with its body — and appends the credit trailers after it. Merge-from-base
 // commits are left out, as GitHub leaves them out. Every line the commits
 // carried, Signed-off-by included, is kept where it was; the post-merge DCO
-// monitor scans the whole body, not just the final trailer block.
+// monitor scans the whole body, not just the final trailer block. The one
+// exception is AI tool attribution (a Co-authored-by naming Claude, Copilot
+// and the like, or a "Generated with" footer): it is dropped, so it never
+// lands on the default branch (hivecommons/hive#20620).
 func squashCreditMessage(commits []*gh.RepositoryCommit, added []IssueAuthorCredit) string {
 	var messages []string
 	for _, rc := range commits {
 		if rc == nil || len(rc.Parents) > 1 {
 			continue
 		}
-		if msg := strings.TrimSpace(rc.GetCommit().GetMessage()); msg != "" {
+		msg, _ := prosefilter.StripAIAttribution(rc.GetCommit().GetMessage())
+		if msg = strings.TrimSpace(msg); msg != "" {
 			messages = append(messages, msg)
 		}
 	}

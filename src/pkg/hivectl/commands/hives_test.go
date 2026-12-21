@@ -23,10 +23,12 @@ type fakeRegistrar struct {
 	result       hubRegistration
 	err          error
 	errorsByBase map[string]error
+	clients      []hivectl.RegistrationClient
 }
 
-func (f *fakeRegistrar) Register(_ context.Context, base, user string) (hubRegistration, error) {
+func (f *fakeRegistrar) Register(_ context.Context, base, user string, client hivectl.RegistrationClient) (hubRegistration, error) {
 	f.calls = append(f.calls, base+" "+user)
+	f.clients = append(f.clients, client)
 	if err := f.errorsByBase[base]; err != nil {
 		return hubRegistration{}, err
 	}
@@ -309,6 +311,31 @@ func TestHivesUseReordersTheProjection(t *testing.T) {
 	}
 }
 
+func TestHivesInstanceProjectsProfile(t *testing.T) {
+	h := newHivesHarness(t)
+	set := twoHives()
+	set.Profiles[0].Backend = "claude"
+	set.Profiles[0].Model = "opus"
+	if err := h.store.Save(set); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.run(t, "", "hives", "instance", "acme"); err != nil {
+		t.Fatalf("hives instance: %v", err)
+	}
+	wantDir := filepath.Join(h.dir, "instances", "acme")
+	if got := strings.TrimSpace(h.out.String()); got != wantDir {
+		t.Fatalf("instance output = %q, want %q", got, wantDir)
+	}
+	instance, err := hivectl.NewProfileStore(wantDir).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instance.Profiles) != 1 || instance.Profiles[0].Name != "acme" {
+		t.Fatalf("instance profiles = %#v, want only acme", instance.Profiles)
+	}
+}
+
 func TestHivesUseSignalsRunningRelay(t *testing.T) {
 	h := newHivesHarness(t)
 	h.signalResult = hivectl.RelaySwitchResult{Running: true, Target: "pid 1234"}
@@ -476,7 +503,8 @@ func TestHivesAddRegistersAndAppends(t *testing.T) {
 	h := newHivesHarness(t)
 	h.seed(t, twoHives())
 
-	if err := h.run(t, "", "hives", "add", "third", "--hub", "wss://third.example/contribute"); err != nil {
+	if err := h.run(t, "", "hives", "add", "third", "--hub", "wss://third.example/contribute",
+		"--quota-reserve", "10", "--quota-reserve-weekly", "25"); err != nil {
 		t.Fatalf("hives add: %v", err)
 	}
 	if len(h.reg.calls) != 1 || h.reg.calls[0] != "https://third.example octocat" {
@@ -490,6 +518,9 @@ func TestHivesAddRegistersAndAppends(t *testing.T) {
 	if added == nil || added.RegistrationToken != "new-token" || added.ContributorID != "contrib_new" {
 		t.Fatalf("added profile = %+v", added)
 	}
+	if added.QuotaReserve != (hivectl.QuotaReserve{MinRemainingPct: "10", WeeklyMinRemainingPct: "25"}) {
+		t.Errorf("profile quota reserve = %+v", added.QuotaReserve)
+	}
 	// Adding does not steal the active slot from a hive already in use.
 	if set.Active != "acme" {
 		t.Errorf("active = %q, want the previously active hive", set.Active)
@@ -501,6 +532,26 @@ func TestHivesAddRegistersAndAppends(t *testing.T) {
 		if !strings.Contains(env, want) {
 			t.Errorf("projection lost %q:\n%s", want, env)
 		}
+	}
+}
+
+// `hives add` names its client to the hub (#24544): hivectl by default, the
+// flags when an outside tool drives it.
+func TestHivesAddSendsRegistrationClient(t *testing.T) {
+	t.Setenv(hivectl.ClientNameEnv, "")
+	t.Setenv(hivectl.ClientVersionEnv, "")
+	h := newHivesHarness(t)
+	h.seed(t, twoHives())
+	if err := h.run(t, "", "hives", "add", "third", "--hub", "wss://third.example/contribute"); err != nil {
+		t.Fatalf("hives add: %v", err)
+	}
+	if err := h.run(t, "", "hives", "add", "fourth", "--hub", "wss://fourth.example/contribute",
+		"--client-name", "forager", "--client-version", "0.1.0"); err != nil {
+		t.Fatalf("hives add with client flags: %v", err)
+	}
+	want := []hivectl.RegistrationClient{{Name: "hivectl"}, {Name: "forager", Version: "0.1.0"}}
+	if len(h.reg.clients) != 2 || h.reg.clients[0] != want[0] || h.reg.clients[1] != want[1] {
+		t.Fatalf("clients = %+v, want %+v", h.reg.clients, want)
 	}
 }
 
@@ -583,6 +634,8 @@ func TestHivesAddValidation(t *testing.T) {
 		args  []string
 		want  string
 	}{
+		{name: "quota reserve outside range", args: []string{"hives", "add", "x", "--hub", "wss://x.example/contribute", "--quota-reserve", "101"}, want: "0 to 100"},
+		{name: "fractional relay reserve", args: []string{"hives", "add", "x", "--relay", "x-codex", "--quota-reserve-short", "10.5"}, want: "0 to 100"},
 		{name: "hub required", args: []string{"hives", "add", "x"}, want: "--hub is required"},
 		{name: "hub scheme", args: []string{"hives", "add", "x", "--hub", "ftp://x.example"}, want: "must use ws://"},
 		{name: "hub with a comma", args: []string{"hives", "add", "x", "--hub", "wss://a.example/contribute,wss://b.example/contribute"}, want: "comma"},
@@ -788,6 +841,216 @@ func TestHivesReissueWithHTTPHub(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHivesReissueUpdatesSiblingSessions(t *testing.T) {
+	const hub = "wss://acme.example/alpha/contribute"
+	const replacement = "wss://replacement.example/contribute"
+	type credential struct {
+		token string
+		id    string
+	}
+	legacyDestination := map[string]credential{
+		"replacement":             {token: "replacement"},
+		"replacement-other":       {token: "other-replacement"},
+		"replacement-empty-token": {},
+	}
+	for _, tc := range []struct {
+		name, profileName, responseID, hubOverride string
+		initialCredentials, wantChanges            map[string]credential
+		wantWarning, targetDisabled                bool
+	}{
+		{
+			name: "same contributor", profileName: "acme", responseID: "c1",
+			wantChanges: map[string]credential{
+				"acme-review": {"new", "c1"}, "acme": {"new", "c1"},
+				"same-id": {"new", "c1"}, "legacy": {"new", "c1"},
+			},
+		},
+		{
+			name: "legacy response", profileName: "acme",
+			wantChanges: map[string]credential{"acme": {"new", "c1"}},
+			wantWarning: true,
+		},
+		{
+			name: "different contributor", profileName: "acme", responseID: "c2",
+			wantChanges: map[string]credential{
+				"acme": {"new", "c2"}, "other-user": {"new", "c2"},
+			},
+		},
+		{
+			name: "different contributor with legacy target", profileName: "acme", responseID: "c2",
+			initialCredentials: map[string]credential{"acme": {token: "old"}, "same-id": {"old", "c1"}},
+			wantChanges:        map[string]credential{"acme": {"new", "c2"}, "other-user": {"new", "c2"}},
+			wantWarning:        true,
+		},
+		{
+			name: "changed hub", profileName: "acme", responseID: "c1", hubOverride: replacement,
+			wantChanges: map[string]credential{
+				"acme": {"new", "c1"}, "replacement": {"new", "c1"},
+				"replacement-review": {"new", "c1"}, "replacement-empty-token": {"new", "c1"},
+			},
+		},
+		{
+			name: "new profile", profileName: "fresh", responseID: "c1", hubOverride: replacement,
+			wantChanges: map[string]credential{
+				"fresh": {"new", "c1"}, "replacement": {"new", "c1"},
+				"replacement-review": {"new", "c1"}, "replacement-empty-token": {"new", "c1"},
+			},
+		},
+		{
+			name: "new profile on legacy destination", profileName: "fresh", responseID: "c1", hubOverride: replacement,
+			initialCredentials: legacyDestination,
+			wantChanges:        map[string]credential{"fresh": {"new", "c1"}},
+			wantWarning:        true,
+		},
+		{
+			name: "changed hub to legacy destination with disabled target", profileName: "acme", responseID: "c1", hubOverride: replacement,
+			initialCredentials: legacyDestination,
+			wantChanges:        map[string]credential{"acme": {"new", "c1"}},
+			wantWarning:        true,
+			targetDisabled:     true,
+		},
+		{
+			name: "conflicting token owners", profileName: "fresh", responseID: "c1", hubOverride: replacement,
+			initialCredentials: map[string]credential{"replacement-other": {"replacement", "c2"}},
+			wantChanges: map[string]credential{
+				"fresh": {"new", "c1"}, "replacement": {"new", "c1"}, "replacement-empty-token": {"new", "c1"},
+			},
+			wantWarning: true,
+		},
+		{
+			name: "changed hub with legacy response", profileName: "acme", hubOverride: replacement,
+			wantChanges: map[string]credential{"acme": {"new", ""}},
+			wantWarning: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHivesHarness(t)
+			h.reissuer.result = hubRegistration{RegistrationToken: "new", ContributorID: tc.responseID}
+			profiles := []hivectl.Profile{
+				{Name: "acme", Hub: hub, ContributorID: "c1", RegistrationToken: "old", Backend: "claude", Model: "custom", Disabled: tc.targetDisabled},
+				{Name: "same-id", Hub: "https://ACME.example:443/alpha", ContributorID: "c1", RegistrationToken: "stale"},
+				{Name: "legacy", Hub: hub, RegistrationToken: "old"},
+				{Name: "other-user", Hub: hub, ContributorID: "c2", RegistrationToken: "other-token"},
+				{Name: "other-endpoint", Hub: "wss://acme.example/beta/contribute", ContributorID: "c1", RegistrationToken: "old"},
+				{Name: "replacement", Hub: replacement, ContributorID: "c1", RegistrationToken: "replacement"},
+				{Name: "replacement-review", Hub: replacement, RegistrationToken: "replacement", Session: "review"},
+				{Name: "replacement-other", Hub: replacement, ContributorID: "c2", RegistrationToken: "other-replacement"},
+				{Name: "replacement-empty-token", Hub: replacement, ContributorID: "c1"},
+				{Name: "replacement-empty-legacy", Hub: replacement},
+			}
+			for i := range profiles {
+				if initial, ok := tc.initialCredentials[profiles[i].Name]; ok {
+					profiles[i].RegistrationToken = initial.token
+					profiles[i].ContributorID = initial.id
+				}
+			}
+			h.seed(t, &hivectl.ProfileSet{Active: "acme", Profiles: profiles})
+
+			activeName, activeHub := "acme-review", hub
+			if tc.hubOverride != "" {
+				activeName, activeHub = "replacement-review", replacement
+				if err := h.run(t, "", "hives", "use", activeName); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := h.run(t, "", "hives", "session", "acme", "--label", "review", "--activate"); err != nil {
+				t.Fatal(err)
+			}
+			before := h.profiles(t).Ordered()
+			args := []string{"hives", "reissue", tc.profileName}
+			if tc.hubOverride != "" {
+				args = append(args, "--hub", tc.hubOverride)
+			}
+			if err := h.run(t, "", args...); err != nil {
+				t.Fatal(err)
+			}
+
+			set := h.profiles(t)
+			active, _ := set.Find(activeName)
+			if set.Active != activeName || active == nil || active.Session != "review" || active.Hub != activeHub {
+				t.Fatalf("active session metadata changed: %+v", active)
+			}
+			if activeName == "acme-review" && (active.Backend != "claude" || active.Model != "custom") {
+				t.Fatalf("copied session settings changed: %+v", active)
+			}
+			stderr := h.errs.String()
+			if strings.Contains(stderr, "warning:") != tc.wantWarning {
+				t.Errorf("warning expected = %t, stderr = %q", tc.wantWarning, stderr)
+			}
+			if tc.wantWarning && !strings.Contains(stderr, "hivectl hives use -- "+tc.profileName) {
+				t.Errorf("warning lacks command to switch to the refreshed profile: %q", stderr)
+			}
+			if !strings.Contains(h.out.String(), "restart the relay") {
+				t.Errorf("output lacks relay restart guidance: %q", h.out.String())
+			}
+			if tc.targetDisabled {
+				target, _ := set.Find(tc.profileName)
+				if target == nil || !target.Disabled {
+					t.Errorf("reissue enabled the disabled profile %q", tc.profileName)
+				}
+				if !strings.Contains(stderr, "hivectl hives enable -- "+tc.profileName) {
+					t.Errorf("warning lacks command to enable the refreshed profile: %q", stderr)
+				}
+			}
+
+			if tc.profileName == "fresh" {
+				before = append(before, hivectl.Profile{Name: "fresh"})
+			}
+			if len(set.Profiles) != len(before) {
+				t.Fatalf("got %d profiles, want %d", len(set.Profiles), len(before))
+			}
+			var wantTokens, wantIDs []string
+			for _, old := range before {
+				want := credential{old.RegistrationToken, old.ContributorID}
+				if changed, ok := tc.wantChanges[old.Name]; ok {
+					want = changed
+				}
+				profile, _ := set.Find(old.Name)
+				if profile == nil || profile.RegistrationToken != want.token || profile.ContributorID != want.id {
+					t.Errorf("profile %q = %+v, want token %q and ID %q", old.Name, profile, want.token, want.id)
+				}
+				wantTokens = append(wantTokens, want.token)
+				wantIDs = append(wantIDs, want.id)
+			}
+			env := h.env(t)
+			for _, line := range []string{
+				"HIVE_REGISTRATION_TOKEN=" + strings.Join(wantTokens, ","),
+				"CONTRIBUTOR_ID=" + strings.Join(wantIDs, ","),
+				"HIVE_SESSION=review",
+			} {
+				if !strings.Contains(env, line+"\n") {
+					t.Errorf("contributor.env is missing %q:\n%s", line, env)
+				}
+			}
+		})
+	}
+}
+
+func TestHivesReissueMatchesDefaultPortForInternalHost(t *testing.T) {
+	h := newHivesHarness(t)
+	const hub = "ws://hive_internal/contribute"
+	h.reissuer.result = hubRegistration{RegistrationToken: "new", ContributorID: "c1"}
+	h.seed(t, &hivectl.ProfileSet{
+		Active: "acme",
+		Profiles: []hivectl.Profile{
+			{Name: "acme", Hub: hub, ContributorID: "c1", RegistrationToken: "old"},
+			{Name: "acme-review", Hub: "http://hive_internal:80", ContributorID: "c1", RegistrationToken: "old", Session: "review"},
+			{Name: "other", Hub: "ws://other_internal/contribute", ContributorID: "c1", RegistrationToken: "old"},
+			{Name: "other-port", Hub: "ws://hive_internal:8080/contribute", ContributorID: "c1", RegistrationToken: "old"},
+		},
+	})
+	if err := h.run(t, "", "hives", "reissue", "acme"); err != nil {
+		t.Fatal(err)
+	}
+
+	set := h.profiles(t)
+	for name, want := range map[string]string{"acme-review": "new", "other": "old", "other-port": "old"} {
+		profile, _ := set.Find(name)
+		if profile == nil || profile.RegistrationToken != want {
+			t.Errorf("profile %q = %+v, want token %q", name, profile, want)
+		}
 	}
 }
 
@@ -1062,7 +1325,7 @@ func TestHTTPRegistrarSendsNoCredential(t *testing.T) {
 	}))
 	defer server.Close()
 
-	reg, err := httpRegistrar{timeout: 5 * time.Second}.Register(context.Background(), server.URL, "octocat")
+	reg, err := httpRegistrar{timeout: 5 * time.Second}.Register(context.Background(), server.URL, "octocat", hivectl.RegistrationClient{})
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
@@ -1084,7 +1347,7 @@ func TestHTTPRegistrarReportsHTTPErrors(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := httpRegistrar{timeout: 5 * time.Second}.Register(context.Background(), server.URL, "octocat")
+	_, err := httpRegistrar{timeout: 5 * time.Second}.Register(context.Background(), server.URL, "octocat", hivectl.RegistrationClient{})
 	if err == nil || !strings.Contains(err.Error(), "503") || !strings.Contains(err.Error(), "hub is down") {
 		t.Fatalf("error = %v, want one naming the status and body", err)
 	}
@@ -1096,7 +1359,7 @@ func TestHTTPRegistrarRejectsNonJSON(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := httpRegistrar{timeout: 5 * time.Second}.Register(context.Background(), server.URL, "octocat")
+	_, err := httpRegistrar{timeout: 5 * time.Second}.Register(context.Background(), server.URL, "octocat", hivectl.RegistrationClient{})
 	if err == nil || !strings.Contains(err.Error(), "non-JSON") {
 		t.Fatalf("error = %v, want a non-JSON complaint", err)
 	}
@@ -1242,5 +1505,31 @@ func TestHivesListShowsUnsupportedRepositoryScope(t *testing.T) {
 	}
 	if !strings.Contains(h.out.String(), "acme (scope: unsupported)") {
 		t.Fatalf("unsupported scope not visible: %s", h.out.String())
+	}
+}
+
+// hivecommons/hive#24315: a second instance of the SAME hive carries its own
+// backend, model and effort, so two models can run side by side under one
+// contributor identity.
+func TestHivesSessionOverridesSelectionForSameHive(t *testing.T) {
+	h := newHivesHarness(t)
+	h.seed(t, twoHives())
+	if err := h.run(t, "", "hives", "session", "acme", "--label", "opus-high",
+		"--model", "opus", "--effort", "high", "--backend", "claude"); err != nil {
+		t.Fatalf("hives session with overrides: %v", err)
+	}
+	set := h.profiles(t)
+	got, _ := set.Find("acme-opus-high")
+	if got == nil {
+		t.Fatalf("session profile missing: %+v", set.Profiles)
+	}
+	if got.Hub != "wss://acme.example/contribute" {
+		t.Fatalf("session profile hub = %q, want the same hive", got.Hub)
+	}
+	if got.Model != "opus" || got.Effort != "high" || got.Backend != "claude" {
+		t.Fatalf("session selection = backend %q model %q effort %q, want claude/opus/high", got.Backend, got.Model, got.Effort)
+	}
+	if got.RegistrationToken != "tok-acme" {
+		t.Fatalf("session profile did not keep the source credential")
 	}
 }

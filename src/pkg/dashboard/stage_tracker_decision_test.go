@@ -252,7 +252,7 @@ func TestStageTrackerVerdictLookup(t *testing.T) {
 }
 
 // The lead merge-gate answer is "Approve and let hive merge" whenever it
-// can be clicked; "Merge now as maintainer" steps forward only when
+// can be clicked; "Merge PR…" steps forward only when
 // queueing is greyed out, so the lead is never a button nobody can press.
 func TestStageTrackerDecisionHumanMergeLeadOptions(t *testing.T) {
 	since := time.Date(2026, 10, 28, 15, 0, 0, 0, time.UTC)
@@ -266,7 +266,9 @@ func TestStageTrackerDecisionHumanMergeLeadOptions(t *testing.T) {
 		leadOn   bool
 	}{
 		{name: "plain row leads with queue-merge", mutate: func(*StageTrackerItem) {}, wantLead: decisionActionQueueMerge, leadOn: true},
-		{name: "needs-rebase row still leads with queue-merge", mutate: func(it *StageTrackerItem) { it.Labels = []string{"needs-rebase"} }, wantLead: decisionActionQueueMerge, leadOn: true},
+		// A branch that conflicts with its base cannot enter the queue, so
+		// the rebase-then-merge click leads instead (hivecommons/hive#24311).
+		{name: "needs-rebase row leads with the rebase follow-through", mutate: func(it *StageTrackerItem) { it.Labels = []string{"needs-rebase"} }, wantLead: decisionActionMergeNow, leadOn: true},
 		{name: "admitted head leads with merge-now", mutate: func(it *StageTrackerItem) { it.AdmittedBy = stagelabels.OperatorApprovalAdmission("octo") }, wantLead: decisionActionMergeNow, leadOn: true},
 		{name: "breaking change leads with merge-now", mutate: func(it *StageTrackerItem) { it.Reason = stageengineprstage.AutoMergeReasonHumanMergeRequired }, wantLead: decisionActionMergeNow, leadOn: true},
 		{name: "held row keeps queue-merge first, both greyed", mutate: func(*StageTrackerItem) {}, held: true, wantLead: decisionActionQueueMerge},
@@ -297,7 +299,7 @@ func TestStageTrackerDecisionHumanMergeLeadOptions(t *testing.T) {
 // asks the person to merge, so the decision leads with the two ways to do
 // that — "Approve and let hive merge" first (the maintainer's default last
 // word: the hive's sweep merges on its next tick once CI is green), then
-// "Merge now as maintainer" — each with its consequence, then direction /
+// "Merge PR…" — each with its consequence, then direction /
 // close / hold (hivecommons/hive#15078: hotshot#317 had no such action).
 func TestStageTrackerDecisionForHumanMerge(t *testing.T) {
 	since := time.Date(2026, 10, 28, 15, 0, 0, 0, time.UTC)
@@ -315,7 +317,7 @@ func TestStageTrackerDecisionForHumanMerge(t *testing.T) {
 		t.Fatalf("queue-merge = %+v", queue)
 	}
 	merge := d.Options[1]
-	if !merge.Enabled || merge.Label != "Merge now as maintainer" || merge.Consequence != "Merges #317 into main now, credited to you" {
+	if !merge.Enabled || merge.Label != "Merge PR…" || merge.Consequence != "Merges #317 into main now, credited to you" {
 		t.Fatalf("merge-now = %+v", merge)
 	}
 	// hivecommons/hive#15394: the first read is one plain sentence of
@@ -586,5 +588,53 @@ func TestStageTrackerDecisionSentinelGateOnReadyStage(t *testing.T) {
 	it.SentinelNotice = true
 	if d := stageTrackerDecisionNeeded(it, nil, "hive:sentinel-alert"); d == nil || !strings.HasPrefix(d.Question, "Ready to merge") {
 		t.Fatalf("notice-only decision = %+v, want ready to merge", d)
+	}
+}
+
+// The waiting-on-contributor decision for a fork head the engine declined
+// to adopt names that reason instead of "adoption is held (policy)".
+func TestStageTrackerDecisionForkRehomeRefusedBlocker(t *testing.T) {
+	now := time.Date(2026, 10, 28, 16, 0, 0, 0, time.UTC)
+	s, store, status := adoptionFixture(t, now, "", onlinePresence)
+	store.MarkForkRehomeRefused(stagelabels.Key("hivecommons/hive", 14524), "feed")
+	it := trackerItem(t, s.buildStageTracker(status, store, now), "pr", 14524)
+	d := it.DecisionNeeded
+	if it.Takeover == nil || !it.Takeover.GraceElapsed || d == nil {
+		t.Fatalf("takeover = %+v decision = %+v", it.Takeover, d)
+	}
+	if d.BlockerReason != "adoption:"+stagelabels.AdoptBlockedForkRehomeRefused {
+		t.Fatalf("blocker_reason = %q", d.BlockerReason)
+	}
+	if strings.Contains(d.Blocker, "(policy)") || !strings.Contains(d.Blocker, "the hive cannot push to this fork's branch, so it will not adopt it") {
+		t.Fatalf("blocker = %q", d.Blocker)
+	}
+	// Adopt now is offered disabled with the reason, and the question no
+	// longer asks to take the PR over.
+	if o := decisionOptionByAction(t, d, decisionActionAdoptNow); o.Enabled || o.ReasonIfDisabled != takeoverAdoptNowDisabledFork {
+		t.Fatalf("adopt-now option = %+v", o)
+	}
+	if strings.Contains(strings.ToLower(d.Question), "take the pr over now") {
+		t.Fatalf("question = %q", d.Question)
+	}
+}
+
+// Under the person-PR takeover timer the question drops the timer's
+// promise on a declined fork head: the engine's timer skips forks.
+func TestStageTrackerDecisionForkRehomeRefusedDropsPersonTakeover(t *testing.T) {
+	now := time.Date(2026, 10, 28, 16, 0, 0, 0, time.UTC)
+	since := now.Add(-26 * time.Hour)
+	pt := "This repository's takeover timer is on: the hive posts a notice and takes the PR over 24h later."
+	it := StageTrackerItem{
+		Repo: "o/r", Number: 7, Kind: "pr", Stage: stagelabels.ReturnedToContributor.Number(), Author: "hanthor",
+		Adoption:       &StageTrackerAdoption{Author: "hanthor", Due: true, BlockedBy: stagelabels.AdoptBlockedForkRehomeRefused, Since: &since, Nudges: 2, AuthorOnline: true},
+		Takeover:       &StageTrackerTakeover{Author: "hanthor", AuthorOnline: true, AdoptNowReason: takeoverAdoptNowDisabledFork, GraceElapsed: true},
+		PersonTakeover: &StageTrackerPersonTakeover{After: "24h", Grace: "24h", Text: pt},
+	}
+	d := decisionForWaitingOnContributor(it, false, now)
+	if strings.Contains(d.Question, pt) || strings.Contains(strings.ToLower(d.Question), "take the pr over now") {
+		t.Fatalf("question = %q", d.Question)
+	}
+	if strings.Contains(d.Blocker, "takeover timer") {
+		t.Fatalf("blocker = %q", d.Blocker)
 	}
 }

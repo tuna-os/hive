@@ -27,7 +27,7 @@ func (s *Scheduler) addHeldPRCoordination(agentName string, actionable *github.A
 	if message == "" || !s.isHoldGatedPRAgent(agentName) {
 		return message
 	}
-	claims, failClosed := s.formatHeldPRClaimsWithPolicy(actionable)
+	claims, failClosed := s.formatHeldPRClaimsWithPolicy(agentName, actionable)
 	if failClosed {
 		// Persists every tick while the held PR stays open; warn once per agent
 		// like the main fail-closed kick path, then demote repeats to Debug.
@@ -43,6 +43,9 @@ for hours. Review latency is not abandonment.
 
 If one of your own held PRs shows unaddressed CHANGES REQUESTED, address the
 review on that same branch and reply on the PR. Never remove the hold label.
+A PR marked ` + "`[YOURS: you opened it]`" + ` is yours whatever its lane, topic,
+labels or subject: you opened it, so its review is your work. Never skip it as
+"not mine" or "another lane's".
 
 OPEN HOLD-GATED PRs:
 ` + claims + `
@@ -264,8 +267,16 @@ func (s *Scheduler) redPRFixSection(agentName string) string {
 	if err != nil {
 		data = nil
 	}
-	return formatRedPRFixDataWithTopics(data, base, github.CIFailureSignals().ForAgent(base), s.busyBranchChecker(base), s.topicClaimsFor(agentName))
+	section := formatRedPRFixDataWithTopics(data, base, github.CIFailureSignals().ForAgent(base), s.busyBranchChecker(base), s.topicClaimsFor(agentName))
+	// The formatter has no config; the level decides whether green CI merges
+	// the repaired PR or a maintainer does (hivecommons/hive#20044).
+	return strings.Replace(section, redPRFixMergeAfterGreenDefault, s.mergeAfterGreenSentence(agentName), 1)
 }
+
+// redPRFixMergeAfterGreenDefault is the fix-before-new section's "what happens
+// once it is green" clause at a level where the sweep merges agent PRs.
+// redPRFixSection swaps it for the hold-gated text at L3-L5.
+const redPRFixMergeAfterGreenDefault = "the sweep merges green PRs"
 
 // CIFailureKickMessage is the targeted kick a webhook CI-failure signal
 // sends to the owning agent: the same fix-before-new section a regular kick
@@ -299,7 +310,7 @@ func (s *Scheduler) CIFailureKickMessage(agentName string, sig github.CIFailureS
 // block: the hold is a merge checkpoint, not a repair checkpoint
 // (hivecommons/hive#7438), and the agent's own policy says never to touch a
 // held item — this line is the explicit, narrow exception.
-const heldRedPRNote = "held for human review — fix CI, do not remove the hold"
+const heldRedPRNote = "held for human review — fix CI, do not remove the hold, do not merge or rebase the base into it"
 
 // heldRedPRExemptAgent is the one agent whose held PRs are NOT routed back
 // for repair: the level-hold comment tells humans that cross-repo outreach
@@ -308,6 +319,13 @@ const heldRedPRNote = "held for human review — fix CI, do not remove the hold"
 // no outreach hold (hivecommons/hive, operator decision 2026-10-16) and so is
 // routed for repair like any other lane's red PR.
 const heldRedPRExemptAgent = "outreach"
+
+// reroutedNoPushNote is the line a red PR's row carries when its repair was
+// moved off an owner whose mode cannot push to the branch
+// (hivecommons/hive#20677).
+func reroutedNoPushNote(owner string) string {
+	return "rerouted from " + owner + ": its mode cannot push to this branch, so the fix is yours; treat any findings it left on the PR as advisory input"
+}
 
 // formatRedPRFixData renders the fix-before-new section for one agent from
 // raw ci-failing.json bytes. Empty result means the agent has no open,
@@ -363,6 +381,7 @@ func formatRedPRFixDataWithTopics(data []byte, agent string, signals []github.CI
 		Number           int        `json:"number"`
 		Repo             string     `json:"repo"`
 		Title            string     `json:"title"`
+		Author           string     `json:"author"`
 		Agent            string     `json:"agent"`
 		FailingChecks    []string   `json:"failing_checks"`
 		Excerpt          string     `json:"excerpt"`
@@ -385,9 +404,11 @@ func formatRedPRFixDataWithTopics(data []byte, agent string, signals []github.CI
 		RebaseMax        int        `json:"rebase_attempts_max"`
 		BaseRef          string     `json:"base_ref"`
 		TrustedAuthor    bool       `json:"trusted_author"`
+		PersonAuthored   bool       `json:"person_authored"`
 		AppAuthored      bool       `json:"app_authored"`
 		HeadPushedAt     *time.Time `json:"head_pushed_at"`
 		Issues           []int      `json:"issues"`
+		HeadRef          string     `json:"head_ref"`
 	}
 	var payload struct {
 		Items []ciFailingRow `json:"ci_failing"`
@@ -423,6 +444,7 @@ func formatRedPRFixDataWithTopics(data []byte, agent string, signals []github.CI
 				Repo:          sig.Repo,
 				Title:         sig.Title,
 				Agent:         sig.Agent,
+				Author:        sig.Author,
 				FailingChecks: []string{sig.Check},
 				Excerpt:       ciFailureSignalEvidence(sig),
 			}
@@ -438,7 +460,7 @@ func formatRedPRFixDataWithTopics(data []byte, agent string, signals []github.CI
 		row ciFailingRow
 		why string
 	}
-	var busyRows []busyRow
+	var busyRows, depBotRows []busyRow
 	forks := 0
 	for _, pr := range payload.Items {
 		if pr.Escalated {
@@ -481,6 +503,12 @@ func formatRedPRFixDataWithTopics(data []byte, agent string, signals []github.CI
 			baseRed = append(baseRed, pr)
 			continue
 		}
+		if dependencyBotBranchRow(pr.HeadRef, pr.Author, pr.AppAuthored, pr.Adopted) {
+			// A dependency bot's branch: never a push target, whatever
+			// the age of its head (dependency_bot_branch.go).
+			depBotRows = append(depBotRows, busyRow{row: pr, why: dependencyBotOwner(pr.HeadRef, pr.Author)})
+			continue
+		}
 		if busy != nil {
 			if why := busy(busyBranchRow{Repo: pr.Repo, Number: pr.Number, Issues: pr.Issues, AppAuthored: pr.AppAuthored, Adopted: pr.Adopted, HeadPushedAt: pr.HeadPushedAt, Own: ownRepairRow(pr.Agent, agent, pr.TrustedAuthor, pr.ReroutedFrom)}); why != "" {
 				busyRows = append(busyRows, busyRow{row: pr, why: why})
@@ -489,24 +517,28 @@ func formatRedPRFixDataWithTopics(data []byte, agent string, signals []github.CI
 		}
 		mine = append(mine, pr)
 	}
-	if len(mine) == 0 && len(busyRows) == 0 {
+	if len(mine) == 0 && len(busyRows) == 0 && len(depBotRows) == 0 {
 		return ""
 	}
 
 	var b strings.Builder
-	// Busy rows go after the gate (or alone): they are not push targets
-	// and must not hold back new work.
-	writeBusy := func() {
-		writeBusyRedPRs(&b, len(busyRows), func(i int) busyRedPR {
-			r := busyRows[i]
+	// Busy and dependency-bot rows go after the gate (or alone): they are
+	// not push targets and must not hold back new work.
+	noPushRow := func(rows []busyRow) func(i int) busyRedPR {
+		return func(i int) busyRedPR {
+			r := rows[i]
 			return busyRedPR{Number: r.row.Number, Repo: r.row.Repo, Title: r.row.Title, FailingChecks: r.row.FailingChecks, Excerpt: r.row.Excerpt, Why: r.why}
-		})
+		}
+	}
+	writeNoPush := func() {
+		writeBusyRedPRs(&b, len(busyRows), noPushRow(busyRows))
+		writeDependencyBotRedPRs(&b, len(depBotRows), noPushRow(depBotRows))
 	}
 	if len(mine) == 0 {
-		writeBusy()
+		writeNoPush()
 		return b.String()
 	}
-	b.WriteString(fmt.Sprintf("\n## 🔴 FIX-BEFORE-NEW — your open PRs with failing CI or merge conflicts (%d)\n\n", len(mine)))
+	b.WriteString(fmt.Sprintf("\n%s — your open PRs with failing CI or merge conflicts (%d)\n\n", redPRFixHeader, len(mine)))
 	if forks > 0 {
 		b.WriteString(fmt.Sprintf("(%d red PR(s) from forks are NOT listed here: you cannot push to a fork — they appear under CI_FAILING as comment-only.)\n", forks))
 	}
@@ -537,7 +569,7 @@ func formatRedPRFixDataWithTopics(data []byte, agent string, signals []github.CI
 	b.WriteString("Push to the SAME branch. Do NOT open a replacement PR. Do NOT leave these\n")
 	b.WriteString("for a later cycle — every kick will re-list them until they are green.\n")
 	b.WriteString("After each push move on: do NOT watch, poll, or sleep on CI (no gh run watch/view loops) —\n")
-	b.WriteString("the sweep merges green PRs; infrastructure failures get one comment and a DEFER.\n\n")
+	b.WriteString(redPRFixMergeAfterGreenDefault + "; infrastructure failures get one comment and a DEFER.\n\n")
 	for i, pr := range mine {
 		if i >= redPRFixMaxDetailed {
 			b.WriteString(fmt.Sprintf("  … and %d more (full list: %s)\n", len(mine)-i, ciFailingPath))
@@ -552,6 +584,15 @@ func formatRedPRFixDataWithTopics(data []byte, agent string, signals []github.CI
 				b.WriteString("    " + adoptedSentinelNote + "\n")
 			}
 		}
+		if pr.PersonAuthored && !pr.Adopted {
+			// hivecommons/hive#19110, #19102, #19063: own follow-up commits
+			// pushed to a person's PR fail the squash sign-off check.
+			who := "a person"
+			if a := strings.TrimSpace(pr.Author); a != "" {
+				who = a
+			}
+			b.WriteString("    PERSON'S PR (author " + who + "): " + stagelabels.PersonPRAgentCommitRule + "\n")
+		}
 		if pr.Conflict {
 			state := strings.TrimSpace(pr.MergeableState)
 			if state == "" {
@@ -562,6 +603,16 @@ func formatRedPRFixDataWithTopics(data []byte, agent string, signals []github.CI
 			if from := strings.TrimSpace(pr.ReroutedFrom); from != "" {
 				b.WriteString("    rerouted from paused/unavailable lane: " + from + "\n")
 			}
+		} else if from := strings.TrimSpace(pr.ReroutedFrom); from != "" && !pr.Adopted {
+			// The owner's mode cannot push this branch (hivecommons/hive#20677):
+			// the repair is yours, and what the owner found is input to it.
+			b.WriteString("    " + reroutedNoPushNote(from) + "\n")
+		}
+		if !pr.Conflict && github.QueueGatedBase(pr.Repo, pr.BaseRef) {
+			// A merge queue re-tests the PR against its base, so a
+			// base-sync head only re-runs CI (hivecommons/hive#22647). A
+			// conflicted row keeps its rebase-resolve line instead.
+			b.WriteString("    merge queue: " + github.QueueGatedBaseSyncNote(pr.BaseRef) + "\n")
 		}
 		if pr.Held {
 			b.WriteString("    " + heldRedPRNote + "\n")
@@ -577,8 +628,60 @@ func formatRedPRFixDataWithTopics(data []byte, agent string, signals []github.CI
 		}
 	}
 	b.WriteString("\n")
-	writeBusy()
+	writeNoPush()
 	return b.String()
+}
+
+// redPRFixHeader opens the fix-before-new section; KickCarriesRebaseAttempt
+// finds the section by it.
+const redPRFixHeader = "## 🔴 FIX-BEFORE-NEW"
+
+// KickCarriesRebaseAttempt reports whether a kick message hands the agent
+// the rebase-resolve work for attempt of repo#number: the PR is one of the
+// detailed rows of the message's fix-before-new section and its rebase
+// line names that attempt. Routing a rebase only lists it in ci-failing.json
+// for the fixer's next kick, so the delivery of a kick this reports true for
+// is when the attempt's deadline starts (rebasemerge.Attempts.Deliver). A
+// row past the detailed cap, a busy-branch or dependency-bot row, or a row
+// the kick listed for another attempt was not handed over.
+func KickCarriesRebaseAttempt(message, repo string, number, attempt int) bool {
+	if number <= 0 || attempt < 1 || strings.TrimSpace(repo) == "" {
+		return false
+	}
+	rowPrefix := fmt.Sprintf("  #%d ", number)
+	repoPrefix := strings.ToLower(strings.TrimSpace(repo)) + " "
+	rebaseLine := fmt.Sprintf("    rebase-resolve (attempt %d/", attempt)
+	lines := strings.Split(message, "\n")
+	// Every line that opens the section is checked: earlier kick text (an
+	// issue body quoting a kick) can carry the header too.
+	for i, line := range lines {
+		if strings.HasPrefix(line, redPRFixHeader+" ") && redPRFixRowsCarry(lines[i+1:], rowPrefix, repoPrefix, rebaseLine) {
+			return true
+		}
+	}
+	return false
+}
+
+// redPRFixRowsCarry scans the lines after one fix-before-new header for a
+// detailed row starting rowPrefix, for repoPrefix, with rebaseLine under it.
+func redPRFixRowsCarry(lines []string, rowPrefix, repoPrefix, rebaseLine string) bool {
+	inRow, seenRow := false, false
+	for _, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "  #"):
+			seenRow = true
+			rest, ok := strings.CutPrefix(line, rowPrefix)
+			inRow = ok && strings.HasPrefix(strings.ToLower(rest), repoPrefix)
+		case line == "":
+			// The rows end at the first blank line after them.
+			if seenRow {
+				return false
+			}
+		case inRow && strings.HasPrefix(line, rebaseLine):
+			return true
+		}
+	}
+	return false
 }
 
 // reviewThreadsPath is the review-thread monitor's artifact
@@ -776,7 +879,7 @@ func scanReviewThreadPR(pr github.ReviewThreadPR, enforce threadEnforcer) (githu
 // then never open the PRs that would drain the backlog causing the overflow.
 const maxHeldPRsPerRepoPerKick = 100
 
-func (s *Scheduler) formatHeldPRClaimsWithPolicy(actionable *github.ActionableResult) (string, bool) {
+func (s *Scheduler) formatHeldPRClaimsWithPolicy(agentName string, actionable *github.ActionableResult) (string, bool) {
 	if actionable == nil {
 		return "  (none)", false
 	}
@@ -788,6 +891,7 @@ func (s *Scheduler) formatHeldPRClaimsWithPolicy(actionable *github.ActionableRe
 	byRepo := make(map[string][]github.HoldItem)
 	heldPRs := make(map[string]github.PullRequest, len(actionable.PRs.Held))
 	topics := s.allTopicClaims()
+	opened := s.prsOpenedBy(agentName)
 	for _, pr := range actionable.PRs.Held {
 		heldPRs[fmt.Sprintf("%s#%d", pr.Repo, pr.Number)] = pr
 	}
@@ -818,7 +922,7 @@ func (s *Scheduler) formatHeldPRClaimsWithPolicy(actionable *github.ActionableRe
 			if reviewState != "" {
 				reviewState = " — " + reviewState
 			}
-			b.WriteString(fmt.Sprintf("  %s#%d%s %s%s\n", item.Repo, item.Number, topicTag(topics, item.Repo, item.Number), title, reviewState))
+			b.WriteString(fmt.Sprintf("  %s#%d%s%s %s%s\n", item.Repo, item.Number, ownPRTag(opened, item.Repo, item.Number), topicTag(topics, item.Repo, item.Number), title, reviewState))
 			shown++
 		}
 		if omitted := len(items) - limit; omitted > 0 {
@@ -851,6 +955,23 @@ func heldPRReviewState(pr github.PullRequest) string {
 	case github.ReviewDecisionApproved:
 		return "approved" + by
 	case github.ReviewDecisionNone:
+		// No latest trusted human verdict was determined. GitHub's own
+		// review decision still says whether changes were requested or the
+		// PR approved; never report "no human review yet" over it
+		// (hivecommons/hive#19325).
+		switch pr.Protection.ReviewDecision {
+		case github.ReviewDecisionChangesRequested:
+			if names := strings.Join(pr.Protection.ChangesRequestedBy, ", @"); names != "" {
+				by = " by @" + names
+			}
+			status := "unaddressed"
+			if github.HumanReviewAddressed(pr) {
+				status = "addressed"
+			}
+			return "CHANGES REQUESTED" + by + " (" + status + ")"
+		case github.ReviewDecisionApproved:
+			return "approved"
+		}
 		if len(pr.RequestedReviewers) > 0 || len(pr.RequestedTeams) > 0 {
 			return "review requested"
 		}
@@ -860,6 +981,13 @@ func heldPRReviewState(pr github.PullRequest) string {
 	}
 }
 
+// independentReviewSection is emitted only for an agent with a review_models
+// pool. Model independence is a review_models property, not a role property: an
+// operator-created reviewer with no pool gets no sub-agent/model instruction.
+// It still reviews, on its own configured backend and model, and the author
+// split is enforced separately by reviewersForPR (it is never offered its own
+// PR). To give a new reviewer cross-model independence, set
+// agents.<name>.review_models.
 func (s *Scheduler) independentReviewSection(agentName string) string {
 	baseName := s.cfg.BaseAgentName(agentName)
 	agentCfg, ok := s.cfg.Agents[baseName]
@@ -933,8 +1061,9 @@ func rebaseResolveInstructions(baseRef string, attempt, max int, trustedAuthor b
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "rebase-resolve (attempt %d/%d): `gh pr checkout`, `git rebase %s`, resolve every conflict keeping both sides' intent, re-run the build and tests, then `git push --force-with-lease` to the PR's OWN branch. Do not open a new PR; do not squash away the author's commits.", attempt, max, base)
+	b.WriteString(" " + stagelabels.SessionNotesRebaseRule)
 	if trustedAuthor {
-		b.WriteString(" This is a trusted author's PR the hive carries on their behalf — keep their authorship and sign-off intact.")
+		b.WriteString(" This is a trusted author's PR the hive carries on their behalf: replay their commits with their authorship and sign-off intact, and add no commit or Signed-off-by of your own.")
 	}
 	if attempt >= max {
 		b.WriteString(" Last attempt: if the head is still conflicting after this push the hive stops and asks a person.")

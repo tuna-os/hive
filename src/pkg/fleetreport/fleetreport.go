@@ -16,9 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hivecommons/hive/crux/logscrub"
+	"github.com/hivecommons/crux/logscrub"
 	"github.com/hivecommons/hive/pkg/acmmadvisor"
-	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/hivestate"
 )
 
@@ -141,7 +140,15 @@ type ObservationMetadata struct {
 	Version    string
 	ClusterID  string
 	HiveState  *hivestate.Trends
-	Now        time.Time
+	// HiveName, SpokeURL, Owners and OwnersHidden fill the reporting hive's
+	// line in the Affected-hives block so the hub can join later reports from
+	// other hives onto the same fleet issue (#23201). They are optional: the
+	// hub fills what an older spoke does not send.
+	HiveName     string
+	SpokeURL     string
+	Owners       []string
+	OwnersHidden bool
+	Now          time.Time
 }
 
 type State struct {
@@ -149,6 +156,18 @@ type State struct {
 	Open     map[string]OpenIssue      `json:"open,omitempty"`
 	// Filings records NEW issue creations (for the daily cap / min gap).
 	Filings []time.Time `json:"filings,omitempty"`
+	// WriteRetries paces the retry of a failed upstream write per
+	// fingerprint. It is deliberately separate from Open: a failed write
+	// must not look like an issue this hive has posted (#21807).
+	WriteRetries map[string]WriteRetry `json:"write_retries,omitempty"`
+}
+
+// WriteRetry is the backoff state for one fingerprint whose upstream write
+// failed (#21807). A report is never given up: the backoff is capped and the
+// attempt repeats until it succeeds, which deletes the entry.
+type WriteRetry struct {
+	Attempts      int       `json:"attempts,omitempty"`
+	NextAttemptAt time.Time `json:"next_attempt_at,omitempty"`
 }
 
 type CriterionState struct {
@@ -385,7 +404,7 @@ func Evaluate(obs Observation, prev State, dryRun bool) Result {
 		if ev.Class == "" || !IsKnownClass(ev.Class) {
 			continue
 		}
-		if onboardingOnlyCondition(obs, ev) {
+		if localOnlyCondition(ev) {
 			continue
 		}
 		fp := RuntimeFingerprint(ev.Class, ev.Message)
@@ -436,20 +455,59 @@ func Evaluate(obs Observation, prev State, dryRun bool) Result {
 	return res
 }
 
-// onboardingOnlyCondition reports whether ev is the expected state of a hive
-// that has not been onboarded yet rather than a fleet defect (#17593). An
-// unclaimed hosted slot has no real project.org — either none at all, or the
-// synthetic "available-<id>" / legacy "placeholder" org the pool replenisher
-// seeds and the hub templates into the spoke hive.yaml — so it legitimately
-// has no GitHub App installation; the dashboard already surfaces that as the
-// github_app_not_installed onboarding banner. Once a real org is configured, a
-// missing installation is a real misconfiguration and is still reported.
-func onboardingOnlyCondition(obs Observation, ev Evidence) bool {
-	if ev.Class != ClassGitHubAppNotInstalled {
-		return false
+// localOnlyCondition reports whether ev is an operator-action state on this
+// hive rather than a fleet defect, so it is never filed upstream. The local
+// signal already reaches the operator, and an upstream issue only gets triaged
+// back to them:
+//   - github_app_not_installed: the expected state of an unclaimed hosted slot
+//     (#17593) and, equally, of a hive with a real org whose owner has not
+//     installed the GitHub App or set github.installation_id (v5 #19614). The
+//     dashboard already surfaces it as the github_app_not_installed onboarding
+//     banner.
+//   - agent_login_required: the login scanner pauses an agent only once its
+//     credential probe found no valid credential, and the watchdog logs a
+//     credential failure only on a False auth verdict. Both mean the operator
+//     has to re-authenticate the backend on that spoke. The pause sends a
+//     "Login required" notification with the login command, and the watchdog
+//     raises a dashboard alert. The v5 sightings (#15021, #16953, #19628)
+//     all ended in an owner re-login, and #20145 is the same state filed by
+//     a v6 hive.
+//   - github_credentials_rejected: GitHub answered 401 Bad credentials, so
+//     the token this spoke uses was revoked, expired or is wrong. Only the
+//     operator can replace it; the WARN stays in the spoke's logs (#20621).
+//   - github_app_statuses_permission_missing: the App is not granted Commit
+//     statuses write by default (#22015), so a refused prow/lgtm or PR gate
+//     status write is a configuration state of that installation. The hive
+//     degrades around it (the prow/lgtm binding is skipped and the lgtm label
+//     plus a PR comment stand in; the PR gate is forced off), says so once at
+//     boot and once per run, and nothing in the code is left to fix (#22303).
+//   - github_app_repo_not_covered: the App and its credentials are healthy and
+//     the installation is on the configured org; some configured repo is
+//     simply not ticked in the installation's repository access. Only an org
+//     owner can change that selection (or an operator can drop the repo from
+//     the hive config), and the dashboard already raises the repo-not-covered
+//     banner with the exact missing repos and the installation settings link.
+//     Filing the same condition upstream changes nothing, so every uncovered
+//     hive filed its own copy of one owner action (#14013, #14387, #14619,
+//     #17803, #19915, #22636, #23318). The class stays log-fed so the state is
+//     still recognised, counted and cleared, and the recurring line does not
+//     fall back to unclassified_error_repeated.
+//   - gfi_labelling_forbidden: the good-first-issue sweep got GitHub's 403
+//     "Resource not accessible by integration" on a repository in the
+//     project's repos, so the App installation cannot write it (#22598). The
+//     sweep already stops retrying that repository, and the WARN names the
+//     repository and the remedy (install the App on it, or drop it from the
+//     project's repos). Both are owner actions on that hive; an upstream
+//     issue only routes them back to the owner (#24213).
+//
+// A tracker a pre-fix release opened retires through the ordinary recovery
+// path, because the skipped evidence no longer marks its fingerprint active.
+func localOnlyCondition(ev Evidence) bool {
+	switch ev.Class {
+	case ClassGitHubAppNotInstalled, ClassAgentLoginRequired, ClassGitHubCredentialsRejected, ClassGitHubAppStatusesPermission, ClassGitHubAppRepoNotCovered, ClassGFILabellingForbidden:
+		return true
 	}
-	org := strings.TrimSpace(obs.ProjectOrg)
-	return org == "" || config.IsPlaceholderOrg(org)
+	return false
 }
 
 // BuildObservationReports converts detector findings into reports consumed by
@@ -457,14 +515,18 @@ func onboardingOnlyCondition(obs Observation, ev Evidence) bool {
 // deduplication stay in the publisher and hub relay.
 func BuildObservationReports(obs Observation, findings []ObservationFinding) []Report {
 	meta := ObservationMetadata{
-		HiveID:     obs.HiveID,
-		HiveSlug:   obs.HiveSlug,
-		ProjectOrg: obs.ProjectOrg,
-		ACMMLevel:  obs.ACMMLevel,
-		Version:    obs.Version,
-		ClusterID:  obs.Cluster,
-		HiveState:  obs.HiveState,
-		Now:        obs.Now,
+		HiveID:       obs.HiveID,
+		HiveSlug:     obs.HiveSlug,
+		ProjectOrg:   obs.ProjectOrg,
+		ACMMLevel:    obs.ACMMLevel,
+		Version:      obs.Version,
+		ClusterID:    obs.Cluster,
+		HiveState:    obs.HiveState,
+		HiveName:     obs.HiveName,
+		SpokeURL:     obs.SpokeURL,
+		Owners:       obs.Owners,
+		OwnersHidden: obs.OwnersHidden,
+		Now:          obs.Now,
 	}
 	reports := make([]Report, 0, len(findings))
 	for _, finding := range findings {
@@ -527,6 +589,29 @@ func BuildObservationReport(finding ObservationFinding, meta ObservationMetadata
 	fmt.Fprintf(&b, "| next step | %s |\n", observationCell(finding.NextStep))
 	fmt.Fprintf(&b, "| series | `%s` |\n", series)
 	fmt.Fprintf(&b, "| reported at | %s |\n", now.UTC().Format(time.RFC3339))
+
+	// The Affected-hives block names every hive the fleet issue covers. The
+	// hub appends a joining hive's line on each report, and a recovery removes
+	// only that hive's line; the issue closes when every affected hive has
+	// cleared. Observation reports carry no watched repository names, so the
+	// block names hives only and omits the repos/owners lines.
+	// The block is keyed by hive id so the relay's own affected entry (also
+	// keyed by the reporting hive id) merges into one line instead of adding a
+	// second. A report with no identity keeps the pre-block shape.
+	hiveKey := safeToken(meta.HiveID)
+	if hiveKey != "" {
+		entry := AffectedHive{
+			Hive:         hiveKey,
+			Name:         meta.HiveName,
+			URL:          meta.SpokeURL,
+			Owners:       meta.Owners,
+			OwnersHidden: meta.OwnersHidden,
+			Seen:         1,
+		}
+		b.WriteString("\n")
+		b.WriteString(AffectedBlock{Hives: []AffectedHive{entry}, Seen: 1}.Render())
+		b.WriteString("\n")
+	}
 
 	findingCopy := finding
 	findingCopy.Kind = kind
@@ -780,6 +865,25 @@ var benignSubstrings = []string{
 	// every agent warn once in the same boot — an operator configuration
 	// condition, not a repeated runtime defect (hivecommons/hive#14020).
 	"copilot cli substituted the configured model",
+	// NormalizeModelIDConventions (src/pkg/config/agent_overlay.go) rewrites
+	// a Claude model id stored in the other CLI's spelling to the agent's
+	// backend form (claude-sonnet-4-6 to claude-sonnet-4.6 on copilot) and
+	// warns once per (agent, from, to) per process (#19330). A hive with
+	// many agents in that state warns once per agent in the same boot, and
+	// the rewrite is the intended repair, surfaced on the dashboard via
+	// ModelIDNormalizations, not a repeated runtime defect
+	// (hivecommons/hive#20716).
+	"rewrote a claude model id to the naming convention of the agent's backend",
+	// The dashboard write paths (src/pkg/dashboard/api_model_id_conventions.go
+	// noteModelIDNormalization) apply the same rewrite when an operator saves
+	// or switches an agent onto a model id in the other CLI's spelling, and
+	// warn once per save alongside the per-agent banner and the response
+	// warning. Repeated saves from the dashboard crossed the repeat threshold
+	// (13 in 10m), but the id the CLI accepts is what was stored — the repair
+	// working as designed, not a runtime defect (hivecommons/hive#20940).
+	// "failed to apply normalized model" and "failed to persist normalized
+	// model to agent overlay" stay reportable.
+	"rewrote a claude model id to the backend's naming convention",
 	// The inference translator (src/crux/proxy/github_proxy_inference.go)
 	// refuses every request from an agent with neither an agent model nor a
 	// gateway default_model, and names the remedy on the agent's dashboard
@@ -787,6 +891,13 @@ var benignSubstrings = []string{
 	// an operator configuration condition, not an upstream inference defect
 	// (hivecommons/hive#16170).
 	"inference model not configured; request refused",
+	// The inference proxy (src/crux/proxy/github_proxy_inference_response.go)
+	// warns when a load balancer, WAF or ingress in front of the configured
+	// gateway answers 403 with its own non-JSON page: the request never
+	// reached the gateway. The agent's LastError names the upstream and its
+	// Server header; the access policy is the operator's to change, not an
+	// inference defect (hivecommons/hive#21139).
+	"inference request refused in front of the gateway",
 	// The scheduler (src/pkg/scheduler/kick_priming.go) warns when the primer
 	// render exceeds knowledge.primer.max_bytes (#12124). The render already
 	// carries its own truncation marker. A hive whose vault outgrows the cap
@@ -866,7 +977,9 @@ var rateLimitSubstrings = []string{
 	"429 too many requests",
 	"github pacing: request shed",
 	"github pacing: slot would miss request deadline",
-	"github rest budget below reserve ",
+	// No trailing space: the MTTR skip WARN ends at "reserve" and carries the
+	// floor as an attribute (hivecommons/hive#21714).
+	"github rest budget below reserve",
 	"rate-limit caution window is engaged",
 }
 
@@ -965,13 +1078,24 @@ func IsBenignMessage(msg string) bool {
 	// reportable. Strings from pkg/scheduler warnBlockedKick.
 	switch strings.TrimSpace(m) {
 	case "ioscan fail-closed withheld kick on an injection finding",
-		"ioscan fail-closed withheld held-pr coordination kick on an injection finding":
+		"ioscan fail-closed withheld held-pr coordination kick on an injection finding",
+		"ioscan fail-closed withheld kick on a spent classifier call limit",
+		"ioscan fail-closed withheld held-pr coordination kick on a spent classifier call limit":
 		return true
 	}
 	// A CI gate refusal is the merge safety policy working as designed, even
 	// when a required check remains unsuccessful across repeated polls (#14364).
 	// Keep the operator warning, but do not turn it into a runtime defect.
 	if strings.TrimSpace(m) == "merge-request watcher: refused to merge, ci not confirmed" {
+		return true
+	}
+	// A human-merge-path PR that does not qualify for the pin-only exception
+	// (#16265) is refused by policy: the request is denied, the PR is held for
+	// a person, and the companion "DENIED (policy)" line is already benign.
+	// Agents re-request the same PR, so the rejection detail crossed the repeat
+	// threshold on its own (hivecommons/hive#20169). Match only the rejection
+	// notice; hold and changed-file listing failures stay reportable.
+	if strings.TrimSpace(m) == "merge-request watcher: pin-only exception rejected" {
 		return true
 	}
 	// Pending expiry is a bounded retry, logged per perspective/PR. A burst
@@ -998,6 +1122,41 @@ func IsBenignMessage(msg string) bool {
 	case "provider quota exhausted: withholding agent kicks",
 		"provider spending limit: withholding agent kicks",
 		"provider spending limit: withholding all but the probe kick":
+		return true
+	}
+	// The open-PR backpressure gate (gateKickMessagesForOpenPRBackpressure,
+	// hivecommons/hive#21371) withholding filing agents' kicks while open
+	// hive PRs are at governor.max_open_hive_prs is the gate working as
+	// designed: the notice repeats every eval cycle until merges bring the
+	// count under the limit, so it crossed the repeat threshold on its own
+	// (hivecommons/hive#22724). Match only the complete notice.
+	if strings.TrimSpace(m) == "open hive pr backpressure: withholding agent kicks" {
+		return true
+	}
+	// The pr-request watcher's overlapping-files refusal is the duplicate
+	// guard working as designed: another hive agent's open PR already edits
+	// the requested file set, so no second PR is opened and the branch stays
+	// on the remote (src/pkg/github/pr_request_watcher.go). The outcome is
+	// already communicated everywhere it matters — a redirect comment on the
+	// blocking PR, a note on the blocked issues, the blocking PR in the
+	// agent's result file, and the duplicate_reason audit record — and a hive
+	// in surge mode routinely has several agents' requests land on one open
+	// PR, so five refusals in ten minutes are coordination, not a defect
+	// (hivecommons/hive#24331). Match only the complete notice; other
+	// pr-request watcher failures stay reportable.
+	if strings.TrimSpace(m) == "pr-request watcher: no pr opened - another hive agent's open pr edits an overlapping set of files; the branch stays on the remote" {
+		return true
+	}
+	// The governor's resume-kick gate refusing a crash-restarted agent
+	// (mergeResumeKicks, cmd/hive) is the cadence/budget policy working as
+	// designed (#2573, #2627): the held agent is surfaced as a dashboard alert
+	// (interval throttle) or under the fleet-wide budget banner, and the
+	// notice repeats every eval cycle until the next scheduled slot, so it
+	// crossed the repeat threshold on its own (hivecommons/hive#21958). Match
+	// only the complete gate notices; kick delivery failures stay reportable.
+	switch strings.TrimSpace(m) {
+	case "restarted agent not resume-kicked (cadence/budget gate); it idles until its next scheduled slot",
+		"restarted agent not resume-kicked (cadence/budget gate); budget exhausted, kicks suspended":
 		return true
 	}
 	// Contributor tier limits are normal policy enforcement on each poll,

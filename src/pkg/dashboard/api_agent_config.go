@@ -6,16 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/taskmcp"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/taskmcp"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/policies"
 	"github.com/hivecommons/hive/pkg/resolve"
@@ -198,18 +201,23 @@ func (s *Server) handleAgentConfigGet(w http.ResponseWriter, r *http.Request) {
 			// The agent's repository scope (#6204), plus the hive's own repo
 			// list so the dialog can offer real choices instead of a free-text
 			// field the operator has to spell from memory.
-			"repos":            agentCfg.Repos,
-			"projectRepos":     s.deps.Config.Project.Repos,
-			"laneKeywords":     agentCfg.LaneKeywords,
-			"detectKeywords":   agentCfg.DetectKeywords,
-			"aliases":          agentCfg.Aliases,
-			"cavemanMode":      agentCfg.CavemanMode,
-			"jevMode":          agentCfg.JevMode,
-			"jevReady":         s.deps.Config.JevReady(),
-			"explainMode":      agentCfg.ExplainMode,
-			"sandboxSubstrate": agentSandboxSubstrateOrEmpty(agentCfg),
-			"sandboxEnabled":   agentCfg.Sandbox != nil && agentCfg.Sandbox.Enabled != nil && *agentCfg.Sandbox.Enabled,
-			"sandboxEffective": agentCfg.SandboxEnabled(s.deps.Config.AgentSandbox),
+			"repos":          agentCfg.Repos,
+			"projectRepos":   s.deps.Config.Project.Repos,
+			"laneKeywords":   agentCfg.LaneKeywords,
+			"detectKeywords": agentCfg.DetectKeywords,
+			"aliases":        agentCfg.Aliases,
+			"cavemanMode":    agentCfg.CavemanMode,
+			"jevMode":        agentCfg.JevMode,
+			"jevReady":       s.deps.Config.JevReady(),
+			"explainMode":    agentCfg.ExplainMode,
+			"headlessTurns":  agentCfg.HeadlessTurnsEnabled(),
+			// The Claude CLI's context and compaction windows (#19913),
+			// 0 = unset (discover / CLI default).
+			"maxContextTokens":        agentCfg.MaxContextTokens,
+			"autoCompactWindowTokens": agentCfg.AutoCompactWindowTokens,
+			"sandboxSubstrate":        agentSandboxSubstrateOrEmpty(agentCfg),
+			"sandboxEnabled":          agentCfg.Sandbox != nil && agentCfg.Sandbox.Enabled != nil && *agentCfg.Sandbox.Enabled,
+			"sandboxEffective":        agentCfg.SandboxEnabled(s.deps.Config.AgentSandbox),
 			// What turning the sandbox on would resolve to (#18525): whether
 			// the agent's own fields plus agent_sandbox defaults are a
 			// complete block, and which other agents a block can be copied from.
@@ -428,6 +436,11 @@ func (s *Server) handleAgentConfigGeneral(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Held from the first read of the current values through the save, so a
+	// concurrent section write cannot interleave with this one.
+	s.agentConfigMu.Lock()
+	defer s.agentConfigMu.Unlock()
+
 	name := r.PathValue("name")
 	if _, ok := s.deps.Config.Agents[name]; !ok {
 		jsonError(w, "agent not found", http.StatusNotFound)
@@ -438,6 +451,21 @@ func (s *Server) handleAgentConfigGeneral(w http.ResponseWriter, r *http.Request
 	if err := decodeBody(r, &body); err != nil {
 		jsonError(w, "invalid body", http.StatusBadRequest)
 		return
+	}
+
+	// Chat config assist attribution (#19978): verified against the stored
+	// proposal, never taken from the query string alone.
+	viaProposal, viaClaimed := s.chatConfigVia(r, name, "general", func(f string) bool { _, ok := body[f]; return ok })
+	// A card Apply (#19985) is bound to its stored proposal here, under
+	// agentConfigMu; without the header this is a normal dialog save.
+	apply, applyOK := s.chatConfigApplyBegin(w, r, name, "general", body)
+	if !applyOK {
+		return
+	}
+	if apply != nil {
+		w = apply.w
+		defer apply.finish()
+		viaProposal, viaClaimed = &apply.p, true
 	}
 
 	if err := validateAgentGeneralInput(body); err != nil {
@@ -650,7 +678,9 @@ func (s *Server) handleAgentConfigGeneral(w http.ResponseWriter, r *http.Request
 	}
 	if v, ok := body["role"]; ok {
 		if s, ok := v.(string); ok {
-			agentCfg.Role = sanitizeString(s)
+			// Persist the canonical form so one spelling means one thing for
+			// lane routing, review admission and the token tier.
+			agentCfg.Role = config.NormalizeRole(sanitizeString(s))
 		}
 	}
 	if v, ok := body["engine"]; ok {
@@ -794,6 +824,11 @@ func (s *Server) handleAgentConfigGeneral(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if sandboxEditsPresent(body) {
+		effectiveJob := agentCfg.SandboxJob(s.deps.Config.AgentSandbox)
+		if err := config.ValidateSandboxJobMetadata(&effectiveJob); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		if err := sandboxEnabledProblem(name, agentCfg, s.deps.Config.AgentSandbox); err != nil {
 			jsonError(w, err.Error(), http.StatusBadRequest)
 			return
@@ -817,7 +852,12 @@ func (s *Server) handleAgentConfigGeneral(w http.ResponseWriter, r *http.Request
 			agentCfg.Sandbox = &config.AgentSandboxOverride{}
 		}
 		if agentCfg.Sandbox != nil {
-			agentCfg.Sandbox.Substrate = sub
+			// Copy before writing: agentCfg.Sandbox may still be the pointer the
+			// live config holds, and a later validation failure must leave the
+			// in-memory config untouched (#19847).
+			sandbox := *agentCfg.Sandbox
+			sandbox.Substrate = sub
+			agentCfg.Sandbox = &sandbox
 		}
 	}
 	if v, ok := body["cavemanMode"]; ok {
@@ -848,6 +888,54 @@ func (s *Server) handleAgentConfigGeneral(w http.ResponseWriter, r *http.Request
 			}
 			jevModeChanged = agentCfg.JevEnabled() != (config.AgentConfig{JevMode: s}).JevEnabled()
 			agentCfg.JevMode = s
+		}
+	}
+	// agents.<key>.headless_turns (#19902): one `claude -p` per kick on a
+	// translator route instead of a resident interactive CLI. The pane's
+	// shape is fixed at launch, so a change restarts the agent below like
+	// jev_mode. Saved to the config file, the dashboard overlay and the
+	// per-agent file together, so every reload layer agrees.
+	headlessTurnsChanged := false
+	if v, ok := body["headlessTurns"]; ok {
+		if b, ok := v.(bool); ok {
+			headlessTurnsChanged = agentCfg.HeadlessTurnsEnabled() != b
+			// Stored as an explicit pointer, false included, so an "off"
+			// saved to the overlay beats a seed opt-in on the next load.
+			agentCfg.HeadlessTurns = &b
+		}
+	}
+	// agents.<key>.max_context_tokens and auto_compact_window_tokens (#19913):
+	// the window the Claude CLI compacts against on a translator route whose
+	// gateway reports none, and the CLI's auto-compaction window. Both reach
+	// the CLI as env at launch, so a change restarts the agent below. 0 clears
+	// the key. Saved to every layer together, like headless_turns.
+	contextWindowChanged := false
+	if v, ok := body["maxContextTokens"]; ok {
+		if f, ok := v.(float64); ok {
+			n := int(f)
+			if n < 0 || float64(n) != f {
+				jsonError(w, "max_context_tokens must be a whole number of tokens, 0 or more (0 = discover from the gateway)", http.StatusBadRequest)
+				return
+			}
+			contextWindowChanged = contextWindowChanged || agentCfg.MaxContextTokens != n
+			agentCfg.MaxContextTokens = n
+		}
+	}
+	if v, ok := body["autoCompactWindowTokens"]; ok {
+		if f, ok := v.(float64); ok {
+			n := int(f)
+			if float64(n) != f {
+				jsonError(w, "auto_compact_window_tokens must be a whole number of tokens", http.StatusBadRequest)
+				return
+			}
+			// Same gate as config.Validate, so the write path cannot persist a
+			// value that would fail the next config load.
+			if err := config.ValidateAutoCompactWindowTokens(n); err != nil {
+				jsonError(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			contextWindowChanged = contextWindowChanged || agentCfg.AutoCompactWindowTokens != n
+			agentCfg.AutoCompactWindowTokens = n
 		}
 	}
 	if v, ok := body["explainMode"]; ok {
@@ -940,6 +1028,15 @@ func (s *Server) handleAgentConfigGeneral(w http.ResponseWriter, r *http.Request
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Persist before acting on the change: a save that fails is reported, and
+	// the in-memory roster is restored so the dashboard, the agent processes
+	// and the file all keep agreeing on the old config (#19847).
+	if status, err := s.saveConfigStrict(); err != nil {
+		s.deps.Config.Agents = prevAgents
+		s.logger.Error("failed to persist config after agent update", "agent", name, "error", err)
+		jsonError(w, "agent config not saved: "+err.Error(), status)
+		return
+	}
 	agentCfg = s.deps.Config.Agents[name]
 	addedAgents := s.deps.AgentMgr.ReconcileAgents(s.deps.Config.EnabledAgents())
 	for _, added := range addedAgents {
@@ -1002,14 +1099,14 @@ func (s *Server) handleAgentConfigGeneral(w http.ResponseWriter, r *http.Request
 		s.logger.Warn("failed to sync agent config to process", "agent", name, "error", err)
 	}
 
-	if err := s.saveConfig(); err != nil {
-		s.logger.Error("failed to persist config after agent update", "agent", name, "error", err)
-	}
-
 	s.deps.AgentMgr.SyncModeFiles(s.deps.AgentMgr.GetACMMLevel())
 	if agentsDir := s.deps.Config.Data.AgentsDir; agentsDir != "" {
 		if err := config.SaveAgentFile(agentsDir, name, agentCfg); err != nil {
 			s.logger.Error("failed to persist agent overlay after update", "agent", name, "error", err)
+			s.AddSystemAlert("agent-field-save-failed", "error",
+				"Could not save the settings for "+name+" to its agent overlay; they will revert on the next config load: "+err.Error())
+		} else {
+			s.ClearSystemAlert("agent-field-save-failed")
 		}
 	}
 	// Apply model/backend live so the change takes effect immediately and isn't
@@ -1027,25 +1124,85 @@ func (s *Server) handleAgentConfigGeneral(w http.ResponseWriter, r *http.Request
 			s.logger.Warn("failed to apply model from config dialog", "agent", name, "error", err)
 		}
 	}
-	if modelChanged || backendChanged || jevModeChanged {
+	if modelChanged || backendChanged || jevModeChanged || headlessTurnsChanged || contextWindowChanged {
 		if err := s.restartForAgentConfigChange(r, name, modelChanged || backendChanged); err != nil {
-			s.logger.Warn("restart after config-dialog model/backend/jev_mode change failed", "agent", name, "error", err)
+			s.logger.Warn("restart after config-dialog model/backend/jev_mode/headless_turns/context window change failed", "agent", name, "error", err)
 		}
 	}
 
-	generalAudit := auditDetail("section", "general")
+	generalAudit := generalAuditDetail(prevAgents[name], agentCfg)
 	if ghCapPresent {
-		generalAudit = auditDetail("section", "general", "github_api_hourly_cap", ghCapAudit)
+		generalAudit += ", " + auditDetail("github_api_hourly_cap", ghCapAudit)
 	}
-	s.auditFromRequest(r, "config_agent_general", generalAudit, name)
+	s.auditFromRequest(r, "config_agent_general", chatConfigViaDetail(generalAudit, viaProposal, viaClaimed, "", ""), name)
+	if viaProposal != nil {
+		s.chatConfigProposals.remove(viaProposal.ID)
+	}
 	s.refreshAndPersist()
 	okResponse(w, map[string]string{"status": "updated", "agent": name})
+}
+
+// agentGeneralAuditFields are the scalar general-section fields whose before
+// and after values the config_agent_general audit line records, keyed by the
+// request body field that sets them. List and nested fields (repos, keywords,
+// sandbox, prompt and definition sources) are not valued here.
+var agentGeneralAuditFields = []struct {
+	key string
+	get func(config.AgentConfig) string
+}{
+	{"enabled", func(a config.AgentConfig) string { return strconv.FormatBool(a.Enabled) }},
+	{"onDemand", func(a config.AgentConfig) string { return strconv.FormatBool(a.OnDemand) }},
+	{"clearOnKick", func(a config.AgentConfig) string { return strconv.FormatBool(a.ClearOnKick) }},
+	{"continuous", func(a config.AgentConfig) string { return strconv.FormatBool(a.Continuous) }},
+	{"continuousCooldown", func(a config.AgentConfig) string { return a.ContinuousCooldown.String() }},
+	{"continuousBudgetPct", func(a config.AgentConfig) string { return strconv.Itoa(a.ContinuousBudgetPct) }},
+	{"displayName", func(a config.AgentConfig) string { return a.DisplayName }},
+	{"description", func(a config.AgentConfig) string { return a.Description }},
+	{"launchCmd", func(a config.AgentConfig) string { return a.LaunchCmd }},
+	{"bobSessionLabel", func(a config.AgentConfig) string { return a.Bob.SessionLabel }},
+	{"staleTimeout", func(a config.AgentConfig) string { return strconv.Itoa(a.StaleTimeout) }},
+	{"replicas", func(a config.AgentConfig) string { return strconv.Itoa(a.Replicas) }},
+	{"restartStrategy", func(a config.AgentConfig) string { return a.RestartStrategy }},
+	{"cliPinned", func(a config.AgentConfig) string { return strconv.FormatBool(a.CLIPinned) }},
+	{"model", func(a config.AgentConfig) string { return a.Model }},
+	{"cliPinValue", func(a config.AgentConfig) string { return a.Backend }},
+	{"emoji", func(a config.AgentConfig) string { return a.Emoji }},
+	{"color", func(a config.AgentConfig) string { return a.Color }},
+	{"sortOrder", func(a config.AgentConfig) string { return strconv.Itoa(a.SortOrder) }},
+	{"beadRole", func(a config.AgentConfig) string { return a.BeadRole }},
+	{"role", func(a config.AgentConfig) string { return a.Role }},
+	{"kickTemplate", func(a config.AgentConfig) string { return a.KickTemplate }},
+	{"mode", func(a config.AgentConfig) string { return a.Mode }},
+	{"cavemanMode", func(a config.AgentConfig) string { return a.CavemanMode }},
+	{"jevMode", func(a config.AgentConfig) string { return a.JevMode }},
+	{"explainMode", func(a config.AgentConfig) string { return a.ExplainMode }},
+	{"headlessTurns", func(a config.AgentConfig) string { return strconv.FormatBool(a.HeadlessTurnsEnabled()) }},
+	{"maxContextTokens", func(a config.AgentConfig) string { return strconv.Itoa(a.MaxContextTokens) }},
+	{"autoCompactWindowTokens", func(a config.AgentConfig) string { return strconv.Itoa(a.AutoCompactWindowTokens) }},
+}
+
+// generalAuditDetail records every listed field the write changed with its
+// before and after value, so a change made in the dialog can be undone from
+// the audit log alone (#19788).
+func generalAuditDetail(before, after config.AgentConfig) string {
+	kv := []string{"section", "general"}
+	for _, f := range agentGeneralAuditFields {
+		if b, a := f.get(before), f.get(after); b != a {
+			kv = append(kv, f.key, auditChange(b, a))
+		}
+	}
+	return auditDetail(kv...)
 }
 
 func (s *Server) handleAgentConfigCadences(w http.ResponseWriter, r *http.Request) {
 	if !requireOwnerRole(w, r) {
 		return
 	}
+
+	// Held from the first read of the current values through the save, so a
+	// concurrent section write cannot interleave with this one.
+	s.agentConfigMu.Lock()
+	defer s.agentConfigMu.Unlock()
 
 	name := r.PathValue("name")
 	if _, ok := s.deps.Config.Agents[name]; !ok {
@@ -1059,47 +1216,57 @@ func (s *Server) handleAgentConfigCadences(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	for modeName, raw := range body {
-		mode, ok := s.deps.Config.Governor.Modes[modeName]
-		if !ok {
-			continue
-		}
-		if mode.Cadences == nil {
-			mode.Cadences = make(map[string]config.Cadence)
-		}
-		var seconds int64
-		var cadence config.Cadence
-		if err := json.Unmarshal(raw, &seconds); err == nil {
-			if seconds <= 0 {
-				cadence = "pause"
-			} else {
-				cadence = config.Cadence(formatCadenceDuration(seconds))
-			}
-		} else if err := json.Unmarshal(raw, &cadence); err != nil {
-			jsonError(w, "invalid cadence for "+modeName+": must be seconds, interval string, or schedule object", http.StatusBadRequest)
-			return
-		}
-		if err := cadence.Validate(); err != nil {
-			jsonError(w, "invalid cadence for "+modeName+": "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		if cadence.Mode() == config.CadenceModeInterval && cadence.IsPaused() {
-			mode.Cadences[name] = "pause"
-		} else {
-			mode.Cadences[name] = cadence
-		}
-		s.deps.Config.Governor.Modes[modeName] = mode
+	viaProposal, viaClaimed := s.chatConfigVia(r, name, "cadences", func(f string) bool { _, ok := body[f]; return ok })
+	// A card Apply (#19985) is bound to its stored proposal here, under
+	// agentConfigMu; without the header this is a normal dialog save.
+	apply, applyOK := s.chatConfigApplyBegin(w, r, name, "cadences", body)
+	if !applyOK {
+		return
+	}
+	if apply != nil {
+		w = apply.w
+		defer apply.finish()
+		viaProposal, viaClaimed = &apply.p, true
+	}
+
+	gov := &s.deps.Config.Governor
+	cadences, err := validateCadencesBody(gov, body)
+	if err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// Each edited mode gets a fresh Cadences map rather than a write into the
+	// shared one, so restoring the previous ModeConfig values undoes the edit.
+	prevModes := make(map[string]config.ModeConfig, len(cadences))
+	prevOwners := cloneCadenceOwners(gov.CadenceOwners)
+	for modeName, cadence := range cadences {
+		mode := gov.Modes[modeName]
+		prevModes[modeName] = mode
+		next := make(map[string]config.Cadence, len(mode.Cadences)+1)
+		maps.Copy(next, mode.Cadences)
+		next[name] = cadence
+		mode.Cadences = next
+		mode.ReleaseCompiledCadence(name)
+		gov.Modes[modeName] = mode
 		// Operator edits claim ownership so the pack apply that runs on every
 		// restart (and on steady-state re-applies) cannot reconcile the cadence
 		// back to the pack default — the same contract model/backend edits
 		// already have (#5632).
-		s.deps.Config.Governor.ClaimCadenceOwnership(modeName, name)
+		gov.ClaimCadenceOwnership(modeName, name)
 	}
 
-	if err := s.saveConfig(); err != nil {
+	if status, err := s.saveConfigStrict(); err != nil {
+		maps.Copy(gov.Modes, prevModes)
+		gov.CadenceOwners = prevOwners
 		s.logger.Error("failed to persist config after cadence update", "agent", name, "error", err)
+		jsonError(w, "cadences not saved: "+err.Error(), status)
+		return
 	}
-	s.auditFromRequest(r, "config_agent_cadences", auditDetail("section", "cadences"), name)
+	s.auditFromRequest(r, "config_agent_cadences", chatConfigViaDetail(cadencesAuditDetail(name, prevModes, cadences), viaProposal, viaClaimed, "", ""), name)
+	if viaProposal != nil {
+		s.chatConfigProposals.remove(viaProposal.ID)
+	}
 	// The rebuild kicked here is asynchronous, so the browser's post-save
 	// GET /api/status can be served the CACHED pre-mutation snapshot and
 	// repaint the OLD cadence — the operator then waits for a later broadcast
@@ -1112,32 +1279,134 @@ func (s *Server) handleAgentConfigCadences(w http.ResponseWriter, r *http.Reques
 	jsonResponse(w, map[string]any{"ok": true, "status": "updated", "agent": name, "minStatusSeq": floor})
 }
 
-func (s *Server) handleAgentConfigModels(w http.ResponseWriter, r *http.Request) {
-	if !requireOwnerRole(w, r) {
-		return
+// validateCadencesBody validates every mode of a cadences write before any of
+// them is applied, so a bad later entry cannot leave earlier modes changed in
+// memory (#19847). It returns the normalised cadence per mode and changes no
+// shared state. Every error is a 400.
+func validateCadencesBody(gov *config.GovernorConfig, body map[string]json.RawMessage) (map[string]config.Cadence, error) {
+	cadences := make(map[string]config.Cadence, len(body))
+	for modeName, raw := range body {
+		if _, ok := gov.Modes[modeName]; !ok {
+			return nil, fmt.Errorf("unknown governor mode %q", modeName)
+		}
+		var seconds int64
+		var cadence config.Cadence
+		if err := json.Unmarshal(raw, &seconds); err == nil {
+			if seconds <= 0 {
+				cadence = "pause"
+			} else {
+				cadence = config.Cadence(formatCadenceDuration(seconds))
+			}
+		} else if err := json.Unmarshal(raw, &cadence); err != nil {
+			return nil, errors.New("invalid cadence for " + modeName + ": must be seconds, interval string, or schedule object")
+		}
+		if err := cadence.Validate(); err != nil {
+			return nil, errors.New("invalid cadence for " + modeName + ": " + err.Error())
+		}
+		if cadence.Mode() == config.CadenceModeInterval && cadence.IsPaused() {
+			cadence = "pause"
+		}
+		cadences[modeName] = cadence
 	}
+	return cadences, nil
+}
 
-	name := r.PathValue("name")
-	var body struct {
-		Backend string `json:"backend"`
-		Model   string `json:"model"`
-		// A pointer so "clear the effort" (explicit "") and "leave it
-		// unchanged" (field absent) stay distinguishable — Backend/Model
-		// above treat "" as unchanged, but empty is a meaningful effort
-		// value (the backend's own default).
-		ReasoningEffort *string `json:"reasoning_effort"`
-	}
-	if err := decodeBody(r, &body); err != nil {
-		jsonError(w, "invalid body", http.StatusBadRequest)
-		return
-	}
+// auditUnset stands in for a value that was not set, in before/after audit
+// details.
+const auditUnset = "(unset)"
 
-	agentCfg, ok := s.deps.Config.Agents[name]
-	if !ok {
-		jsonError(w, "agent not found", http.StatusNotFound)
-		return
+// auditChange formats one before/after pair for an audit detail.
+func auditChange(before, after string) string {
+	if before == "" {
+		before = auditUnset
 	}
+	if after == "" {
+		after = auditUnset
+	}
+	return before + " -> " + after
+}
 
+// cadencesAuditDetail records each written mode with agent name's cadence
+// before and after the write, in mode order, so a change can be undone from
+// the audit log alone (#19788).
+func cadencesAuditDetail(name string, prevModes map[string]config.ModeConfig, cadences map[string]config.Cadence) string {
+	kv := []string{"section", "cadences"}
+	for _, mode := range slices.Sorted(maps.Keys(cadences)) {
+		kv = append(kv, mode, auditChange(string(prevModes[mode].Cadences[name]), string(cadences[mode])))
+	}
+	return auditDetail(kv...)
+}
+
+// cloneCadenceOwners deep-copies the governor's cadence ownership markers so a
+// failed cadence save can restore them.
+func cloneCadenceOwners(owners map[string]map[string]string) map[string]map[string]string {
+	if owners == nil {
+		return nil
+	}
+	out := make(map[string]map[string]string, len(owners))
+	for mode, agents := range owners {
+		out[mode] = maps.Clone(agents)
+	}
+	return out
+}
+
+// agentModelsBody is the PUT /api/config/agent/{name}/models request.
+type agentModelsBody struct {
+	Backend string `json:"backend"`
+	Model   string `json:"model"`
+	// ClearModel is an explicit reset to the backend default, sent as
+	// "model": null (an empty or absent model means "leave unchanged").
+	ClearModel bool `json:"-"`
+	// A pointer so "clear the effort" (explicit "") and "leave it
+	// unchanged" (field absent) stay distinguishable: Backend/Model
+	// above treat "" as unchanged, but empty is a meaningful effort
+	// value (the backend's own default).
+	ReasoningEffort *string `json:"reasoning_effort"`
+}
+
+func (b *agentModelsBody) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Backend         string          `json:"backend"`
+		Model           json.RawMessage `json:"model"`
+		ReasoningEffort *string         `json:"reasoning_effort"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*b = agentModelsBody{Backend: raw.Backend, ReasoningEffort: raw.ReasoningEffort}
+	if len(raw.Model) == 0 {
+		return nil
+	}
+	if string(raw.Model) == "null" {
+		b.ClearModel = true
+		return nil
+	}
+	return json.Unmarshal(raw.Model, &b.Model)
+}
+
+// clearsModel reports whether the body asks for the backend default model:
+// "model": null or "model": "default".
+func (b agentModelsBody) clearsModel() bool {
+	return b.ClearModel || strings.EqualFold(strings.TrimSpace(b.Model), "default")
+}
+
+// agentModelsUpdate is a validated models write: the agent config to store,
+// and the backend and model the agent launches with before and after it, live
+// overrides included. A caller that checks a change (the chat proposal check,
+// #19788) sees exactly the values the endpoint applies.
+type agentModelsUpdate struct {
+	Cfg                                         config.AgentConfig
+	PrevBackend, PrevModel                      string
+	EffectiveBackend, EffectiveModel            string
+	ModelWarning                                string
+	ModelChanged, BackendChanged, EffortChanged bool
+}
+
+// validateModelsBody validates a models write for agent name in full and
+// returns the normalised result. It changes no shared state: the returned
+// config is a copy, and the handler stores it only after every check passed.
+// Every error is a 400.
+func (s *Server) validateModelsBody(name string, agentCfg config.AgentConfig, body agentModelsBody) (agentModelsUpdate, error) {
 	// What the agent LAUNCHES with is not agentCfg alone: launchInTmux
 	// prefers a live ModelOverride/BackendOverride (set by the card
 	// dropdowns via /api/model and /api/switch, by a pin, or by the
@@ -1155,8 +1424,7 @@ func (s *Server) handleAgentConfigModels(w http.ResponseWriter, r *http.Request)
 			prevBackend = proc.BackendOverride
 		}
 	}
-	effectiveBackend, effectiveModel := prevBackend, prevModel
-	modelChanged, backendChanged, effortChanged := false, false, false
+	u := agentModelsUpdate{PrevBackend: prevBackend, PrevModel: prevModel, EffectiveBackend: prevBackend, EffectiveModel: prevModel}
 
 	// Operator edits claim ownership so the pack apply that runs on every
 	// restart cannot reconcile the choice back to the pack default.
@@ -1167,49 +1435,54 @@ func (s *Server) handleAgentConfigModels(w http.ResponseWriter, r *http.Request)
 		// the failure surfaces hours later as "unknown backend: <x>" on the
 		// kick path, with the agent silently never launching.
 		if err := s.deps.Config.Governor.ValidateBackend(backend); err != nil {
-			jsonError(w, err.Error(), http.StatusBadRequest)
-			return
+			return agentModelsUpdate{}, err
 		}
 		if !s.deps.Config.BackendAllowed(backend) {
-			jsonError(w, fmt.Sprintf("backend %q is disabled on this spoke by the backends allow/deny list in hive.yaml", backend), http.StatusBadRequest)
-			return
+			return agentModelsUpdate{}, fmt.Errorf("backend %q is disabled on this spoke by the backends allow/deny list in hive.yaml", backend)
 		}
 		agentCfg.Backend = backend
 		agentCfg.BackendOwner = config.FieldOwnerOperator
 		s.reconcileLaunchCmdForBackend(name, &agentCfg)
-		effectiveBackend = agentCfg.Backend
-		backendChanged = backend != prevBackend
+		u.EffectiveBackend = agentCfg.Backend
+		u.BackendChanged = backend != prevBackend
 	}
 	modelWarning := ""
-	if body.Model != "" {
+	clearModel := body.clearsModel()
+	if clearModel {
+		// Back to the backend default: drop the saved model and the live
+		// override, and hand ownership back so the choice is not pinned.
+		agentCfg.Model = ""
+		agentCfg.ModelOwner = config.FieldOwnerPack
+		u.EffectiveModel = ""
+		u.ModelChanged = prevModel != ""
+	} else if body.Model != "" {
 		model := sanitizeString(body.Model)
 		// Refuse an id the effective backend's CLI is certain to reject
 		// (a dotted claude-… id on claude), and only warn about a
 		// well-formed id hive's list does not know — it may be newer than
 		// the list. Without this the save succeeded and the agent then
 		// restart-looped on "There's an issue with the selected model".
-		if err := malformedModelIDError(effectiveBackend, model); err != nil {
-			jsonError(w, err.Error(), http.StatusBadRequest)
-			return
+		if err := malformedModelIDError(u.EffectiveBackend, model); err != nil {
+			return agentModelsUpdate{}, err
 		}
-		modelWarning = s.unknownModelIDWarning(effectiveBackend, model)
+		modelWarning = s.unknownModelIDWarning(u.EffectiveBackend, model)
 		agentCfg.Model = model
 		agentCfg.ModelOwner = config.FieldOwnerOperator
-		effectiveModel = agentCfg.Model
-		modelChanged = agentCfg.Model != prevModel
+		u.EffectiveModel = agentCfg.Model
+		u.ModelChanged = agentCfg.Model != prevModel
 	}
 	// A backend change with no model in the request keeps the saved model,
 	// so re-spell it for the new backend: the Copilot spelling
 	// claude-sonnet-5.5 is refused by the Claude CLI, and a model the new
 	// backend cannot run at all is cleared rather than kept.
-	if backendChanged && body.Model == "" && agentCfg.Model != "" {
-		respelled, ok := crux.ModelForBackend(agentCfg.Model, effectiveBackend)
+	if u.BackendChanged && body.Model == "" && agentCfg.Model != "" {
+		respelled, ok := crux.ModelForBackend(agentCfg.Model, u.EffectiveBackend)
 		if !ok {
 			modelWarning = fmt.Sprintf("model %q cannot run on the %s backend, so it was cleared and the agent launches on the backend's default model; pick a %s model to choose one.",
-				agentCfg.Model, effectiveBackend, effectiveBackend)
+				agentCfg.Model, u.EffectiveBackend, u.EffectiveBackend)
 		}
 		agentCfg.Model = respelled
-		effectiveModel = agentCfg.Model
+		u.EffectiveModel = agentCfg.Model
 	}
 	// Once this request names a backend or a model, the saved config is what
 	// the agent must launch with. A live model override that still differs
@@ -1217,10 +1490,11 @@ func (s *Server) handleAgentConfigModels(w http.ResponseWriter, r *http.Request)
 	// otherwise keep winning at launch and be persisted again, so the
 	// operator's write never took effect: a PUT carrying only the backend the
 	// agent already ran on left a stale override in place with no restart.
-	if (body.Backend != "" || body.Model != "") && liveModelOverride != "" && liveModelOverride != agentCfg.Model {
-		modelChanged = true
-		effectiveModel = agentCfg.Model
+	if (body.Backend != "" || body.Model != "" || clearModel) && liveModelOverride != "" && liveModelOverride != agentCfg.Model {
+		u.ModelChanged = true
+		u.EffectiveModel = agentCfg.Model
 	}
+	u.ModelWarning = modelWarning
 	if body.ReasoningEffort != nil {
 		effort := sanitizeString(*body.ReasoningEffort)
 		// Same set-time rejection rationale as ValidateBackend above: an
@@ -1228,82 +1502,104 @@ func (s *Server) handleAgentConfigModels(w http.ResponseWriter, r *http.Request)
 		// a broken launch command. Validated against the backend/model the
 		// agent will actually launch with, including values set in this
 		// same request. omp is per-model, not backend-wide.
-		if err := s.validateAgentReasoningEffort(effectiveBackend, effectiveModel, effort); err != nil {
-			jsonError(w, err.Error(), http.StatusBadRequest)
-			return
+		if err := s.validateAgentReasoningEffort(u.EffectiveBackend, u.EffectiveModel, effort); err != nil {
+			return agentModelsUpdate{}, err
 		}
-		effortChanged = effort != agentCfg.ReasoningEffort
+		u.EffortChanged = effort != agentCfg.ReasoningEffort
 		agentCfg.ReasoningEffort = effort
 	}
+	u.Cfg = agentCfg
+	return u, nil
+}
+
+func (s *Server) handleAgentConfigModels(w http.ResponseWriter, r *http.Request) {
+	if !requireOwnerRole(w, r) {
+		return
+	}
+
+	name := r.PathValue("name")
+	var body agentModelsBody
+	if err := decodeBody(r, &body); err != nil {
+		jsonError(w, "invalid body", http.StatusBadRequest)
+		return
+	}
+
+	// Held from the first read of the current values through the save, so a
+	// concurrent section write cannot interleave with this one.
+	s.agentConfigMu.Lock()
+	defer s.agentConfigMu.Unlock()
+
+	agentCfg, ok := s.deps.Config.Agents[name]
+	if !ok {
+		jsonError(w, "agent not found", http.StatusNotFound)
+		return
+	}
+
+	viaProposal, viaClaimed := s.chatConfigVia(r, name, "models", func(f string) bool {
+		return (f == "model" && body.Model != "") || (f == "reasoning_effort" && body.ReasoningEffort != nil)
+	})
+	// A card Apply (#19985) is bound to its stored proposal here, under
+	// agentConfigMu; without the header this is a normal dialog save.
+	apply, applyOK := s.chatConfigApplyBegin(w, r, name, "models", chatConfigModelsBodyJSON(body))
+	if !applyOK {
+		return
+	}
+	if apply != nil {
+		w = apply.w
+		defer apply.finish()
+		viaProposal, viaClaimed = &apply.p, true
+	}
+
+	u, err := s.validateModelsBody(name, agentCfg, body)
+	if err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	agentCfg = u.Cfg
+	modelWarning := u.ModelWarning
+	prevCfg := s.deps.Config.Agents[name]
 	s.deps.Config.Agents[name] = agentCfg
+
+	// The reconcile above guarantees no backend/launch_cmd contradiction
+	// reaches the save guard, so a failure here is an I/O problem or a hive
+	// with nothing writable. Report it and restore the previous config rather
+	// than answer 200 for a change that is gone on the next restart (#19847).
+	if status, err := s.saveConfigStrict(); err != nil {
+		s.deps.Config.Agents[name] = prevCfg
+		s.logger.Error("failed to persist config after model update", "agent", name, "error", err)
+		jsonError(w, "model/method choice for "+name+" not saved: "+err.Error(), status)
+		return
+	}
+	s.persistAgentModelsOverlay(name, agentCfg)
 
 	// Sync updated backend/model into the agent process so status builders
 	// reflect the change without requiring a restart.
 	if err := s.updateAgentProcessConfig(name, agentCfg); err != nil {
 		s.logger.Warn("failed to sync agent config to process", "agent", name, "error", err)
 	}
+	viaBefore, viaAfter := "", ""
+	if viaProposal != nil {
+		switch viaProposal.Field {
+		case "model":
+			viaBefore, viaAfter = u.PrevModel, u.EffectiveModel
+		case "reasoning_effort":
+			viaBefore, viaAfter = prevCfg.ReasoningEffort, agentCfg.ReasoningEffort
+		}
+	}
+	s.auditFromRequest(r, "config_agent_models", chatConfigViaDetail(auditDetail("backend", agentCfg.Backend, "model", agentCfg.Model, "reasoning_effort", agentCfg.ReasoningEffort), viaProposal, viaClaimed, viaBefore, viaAfter), name)
+	if viaProposal != nil {
+		s.chatConfigProposals.remove(viaProposal.ID)
+	}
 
-	// The reconcile above guarantees no backend/launch_cmd contradiction
-	// reaches the save guard; a failure here is an I/O problem, and the
-	// in-memory change already applied, so surface it rather than abort.
-	if err := s.saveConfig(); err != nil {
-		s.logger.Error("failed to persist config after model update", "agent", name, "error", err)
-		s.AddSystemAlert("agent-field-save-failed", "error",
-			"Could not save the model/method choice for "+name+" — it will revert on the next restart: "+err.Error())
-	} else if agentsDir := s.deps.Config.Data.AgentsDir; agentsDir != "" {
-		if err := config.SaveAgentFile(agentsDir, name, agentCfg); err != nil {
-			s.logger.Error("failed to persist agent overlay after model update", "agent", name, "error", err)
-			s.AddSystemAlert("agent-field-save-failed", "error",
-				"Could not save the model/method choice for "+name+" to its agent overlay — it will revert on the next config load: "+err.Error())
-		} else {
-			s.ClearSystemAlert("agent-field-save-failed")
-		}
-	} else {
-		s.ClearSystemAlert("agent-field-save-failed")
+	resp := withModelWarning(map[string]any{"ok": true, "status": "updated", "agent": name, "applied": true, "restarted": false}, modelWarning)
+	s.noteModelIDNormalization(name, modelWarning)
+	if restarted, restartErr := s.applyAgentModelsToRuntime(r, name, agentCfg, u); restartErr != nil {
+		resp["status"] = "updated; applied to the launch configuration but the restart failed — restart the agent to pick it up"
+		resp["restart_error"] = restartErr.Error()
+	} else if restarted {
+		resp["restarted"] = true
 	}
-	s.auditFromRequest(r, "config_agent_models", auditDetail("backend", agentCfg.Backend, "model", agentCfg.Model, "reasoning_effort", agentCfg.ReasoningEffort), name)
-
-	// Apply the change to the LIVE launch configuration, exactly as
-	// handleAgentConfigGeneral and the card dropdowns (/api/model, /api/switch)
-	// do (#7374). UpdateConfig above only refreshed agent.Config; a stale
-	// ModelOverride left by an earlier /api/model or the governor still won
-	// at launch, so "persist, then restart" produced a real respawn on the
-	// OLD model with a 200 and a correct-looking overlay file. Setting the
-	// override to the saved value keeps config, status and the next launch
-	// in agreement; the effort lives in agent.Config and is already synced.
-	// Model, backend and effort are all launch-time flags, so the change is
-	// applied by restarting — once, for however many of them moved. The
-	// backend goes first: SetModelOverride spells the model for the agent's
-	// effective backend, so it must already be the new one.
-	if backendChanged {
-		if err := s.deps.AgentMgr.SetBackendOverride(name, agentCfg.Backend); err != nil {
-			s.logger.Warn("failed to apply backend from config endpoint", "agent", name, "error", err)
-		}
-	}
-	if modelChanged {
-		if err := s.deps.AgentMgr.SetModelOverride(name, agentCfg.Model); err != nil {
-			s.logger.Warn("failed to apply model from config endpoint", "agent", name, "error", err)
-		}
-	}
-	resp := map[string]any{"ok": true, "status": "updated", "agent": name, "applied": true, "restarted": false}
-	if modelWarning != "" {
-		resp["warning"] = modelWarning
-	}
-	if modelChanged || backendChanged || effortChanged {
-		if err := s.restartForAgentConfigChange(r, name, modelChanged || backendChanged); err != nil {
-			// Persisted and applied to the launch configuration, but the
-			// running session (if any) is still on the old flags. Say so in
-			// the response rather than returning a bare "updated" — the
-			// silent success is what made this bug invisible.
-			s.logger.Warn("restart after config-endpoint model/backend/effort change failed", "agent", name, "error", err)
-			resp["status"] = "updated; applied to the launch configuration but the restart failed — restart the agent to pick it up"
-			resp["restart_error"] = err.Error()
-		} else {
-			resp["restarted"] = true
-			s.deps.Logger.Info("audit: agent restarted to apply config change", "agent", name,
-				"model_changed", modelChanged, "backend_changed", backendChanged, "effort_changed", effortChanged, "trigger", "dashboard-api")
-		}
-	}
+	s.propagateModelsUpdate(name, agentCfg, u)
 	resp["minStatusSeq"] = s.refreshAndPersistSeq()
 	jsonResponse(w, resp)
 }
@@ -1448,6 +1744,9 @@ func (s *Server) handleAgentConfigChannels(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	s.agentConfigMu.Lock()
+	defer s.agentConfigMu.Unlock()
+
 	name := r.PathValue("name")
 	agentCfg, ok := s.deps.Config.Agents[name]
 	if !ok {
@@ -1482,6 +1781,9 @@ func (s *Server) handleAgentConfigTools(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	s.agentConfigMu.Lock()
+	defer s.agentConfigMu.Unlock()
+
 	name := r.PathValue("name")
 	agentCfg, ok := s.deps.Config.Agents[name]
 	if !ok {
@@ -1506,6 +1808,9 @@ func (s *Server) handleAgentConfigConnections(w http.ResponseWriter, r *http.Req
 	if !requireOwnerRole(w, r) {
 		return
 	}
+
+	s.agentConfigMu.Lock()
+	defer s.agentConfigMu.Unlock()
 
 	name := r.PathValue("name")
 	agentCfg, ok := s.deps.Config.Agents[name]
@@ -1773,6 +2078,9 @@ func (s *Server) handleAgentPromptSave(w http.ResponseWriter, r *http.Request) {
 	if !requireOwnerRole(w, r) {
 		return
 	}
+
+	s.agentConfigMu.Lock()
+	defer s.agentConfigMu.Unlock()
 
 	name := r.PathValue("name")
 	if _, ok := s.deps.Config.Agents[name]; !ok {

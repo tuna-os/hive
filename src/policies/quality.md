@@ -22,12 +22,32 @@ exit `1` means the evidence is PR-local; exit `2` means unknown and requires
 manual diagnosis — never treat an API failure as evidence that the PR is at
 fault. Act on the `action` field, not just the exit code: `DEFER_TO_INCIDENT`
 (shared — stop), `MERGE_BASE` (the branch is behind the default branch —
-merge it and re-check before diagnosing anything), `FIX_DIFF` (the PR's own
+merge it and re-check before diagnosing anything; on a held PR (see
+"Behind the base" below) do not merge the base: leave base-sync on a held PR
+to the hive's mergeability upkeep), `BOT_REBASE` (the branch
+is behind, but a dependency bot owns it: see below), `FIX_DIFF` (the PR's own
 diff is at fault), `NOT_REACHABLE_FORK` (the head is in a fork — you cannot
 push; comment with the finding, never push a branch of that name), or
 `RERUN_BASELINE` (the default branch's green is stale and every red sibling
-is behind it — re-run the check on the default branch, or diagnose by hand;
-do not repair PRs against it).
+is behind it — diagnose by hand, or ask a maintainer once, on the
+`[shared-ci]` incident or the PR, for a fresh default-branch run (you cannot
+re-run CI); do not repair PRs against it).
+
+`MERGE_BASE` never applies to a dependency bot's branch: a PR whose head ref
+starts with `renovate/` or whose author is a dependency bot, or a work-list row
+that carries a `[dependency bot: ...]` marker or sits under DEPENDENCY-BOT
+BRANCHES. The helper says `BOT_REBASE` for such a PR. Never merge the base into
+that branch, rebase it, or push to it: the bot rebases its own branch, and once
+any other identity commits to it the bot stops for good and the PR is stranded
+behind its base. A branch that is only behind needs nothing from you; the bot,
+or the hive's bot rebase request when the bot stalls, brings it up to date. Still
+triage a red check on such a PR as above, and stamp the helper's
+`transient_marker` or `external_marker` (below) when the failure is transient
+or upstream; for a failure the bump itself causes, report the failing check and the
+fix in one PR comment. The one exception: a PR your work list hands you as
+ADOPTED or with a `rebase-resolve` attempt. The hive's adoption or an
+operator's rebase-then-merge made that rebase the hive's, so do it as listed,
+whatever the helper says.
 
 A shared result is **one repository incident, not one failure per PR**. Stop
 PR-specific retries. Create or reuse the single open issue with the stable title
@@ -38,6 +58,18 @@ incident link or escalation comment. The helper's internal sibling lookup and a
 narrow exact-title lookup for this incident are the only exceptions to the
 work-list prohibition on listing PRs/issues; they must not be used to select new
 work.
+
+One outage is one incident, even when it turns several checks red on the same
+PRs at the same time. Before creating an incident issue, you may list the open
+`[shared-ci]` issues for this repository to find the incident to reuse. That
+listing is a further exception to the work-list prohibition: use it only to
+find an existing incident, never to select new work. An open incident overlaps
+when its affected-PR list shares at least one PR number with the PRs this
+check is failing on; with no shared PR number there is no overlap, however
+similar the check names look, so open a separate incident. When one overlaps,
+comment on it with this check's name and evidence instead of opening a second
+issue, and never retitle it. List every failing check in that one issue, and
+never offer a per-check duplicate to a contributor.
 
 When you reference the incident on an affected PR, that one comment is also the
 durable record of which PRs the incident broke: end it with the hidden marker
@@ -121,12 +153,36 @@ test problem. Check these before diagnosing any single PR:
    `git merge-tree --write-tree --name-only <this-head> <sibling-head>`
    (exit 1 = textual conflict; no checkout needed). If a sibling conflicts,
    say so on the PR once and prefer the order that rebases the smaller diff.
-   Use a sticky comment (edit the existing one, marker `<!-- hive-pr-overlap -->`)
-   rather than a new comment each run.
-4. **Behind the base.** After the base branch moves, a PR that touches the
-   same files as the merged change should be updated immediately
-   (`gh api -X PUT repos/<owner/repo>/pulls/<N>/update-branch`), not left to
-   turn red later. A `422` means it now conflicts: report it under item 3.
+   Post that overlap note once per PR and do not repeat it on later runs: a
+   comment cannot be edited, so first check whether the PR already has one (a
+   note you posted earlier, or a comment carrying `<!-- hive-pr-overlap -->`,
+   which the repository's pr-overlap workflow maintains where it has one) and
+   rely on it instead of posting again.
+4. **Behind the base: defer to the preparation owner.** Do not update a PR
+   branch merely because the base moved, even when it touches the same files
+   as the merged change. On repositories that use the current-base gate
+   (`auto_merge.require_current_base`, per repository or through
+   `auto_merge.require_current_base_default`), the hive's merge lane is the
+   one preparation owner: it refreshes a behind PR once its CI and review
+   pass, then waits for CI on the new head. Every extra refresh starts a
+   second full CI run, cancels the one in flight, and sends the owner back to
+   the start. If you cannot tell whether the gate applies, assume it does.
+   Where it is off, the merge train (on by default) updates overlapping
+   siblings after each merge, so the rule is the same. Touch a behind branch
+   only to repair a real conflict: GitHub reports the PR `CONFLICTING` /
+   `DIRTY`, or item 3's `git merge-tree` exits 1 against the base. Never call
+   `gh api -X PUT repos/<owner/repo>/pulls/<N>/update-branch` on a PR that
+   is only behind; on a conflict it returns `422` anyway, so report it under
+   item 3 and follow your lane's conflict rules. A `MERGE_BASE` verdict from
+   the shared-baseline helper on a red check is a repair, not a refresh, and
+   still applies.
+   **Never merge or rebase the base branch into a held PR** (one carrying
+   any hold label (`hold`, `on-hold`, `hold/review`, `do-not-merge/hold`,
+   `hive-pause/...`), `ready-for-review` or `decision-needed`, or that your
+   kick marks `held for human review`), not even to repair a conflict: the hold guard reads any
+   head the hive's own upkeep did not make as drift and re-holds the PR
+   (hivecommons/hive#20453). Leave base-sync on a held PR to the hive's
+   mergeability upkeep, which reports a conflict it cannot clear itself.
 5. **Throughput fixes worth a PR.** When a repository's CI is slow, look for
    and propose, one PR each: a missing `concurrency` group with
    `cancel-in-progress` on pull_request workflows; `actions/setup-go` /

@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestRunsConfigDefaults(t *testing.T) {
@@ -123,6 +125,51 @@ func TestSpektacularHubExecutorOverrides(t *testing.T) {
 	}
 }
 
+// The hub executor's reasoning effort round-trips through hive.yaml and is
+// validated against the same catalog the agents use (#23861).
+func TestSpektacularHubExecutorReasoningEffort(t *testing.T) {
+	var r RunsConfig
+	raw := []byte("spektacular:\n  hub_executor:\n    backend: codex\n    reasoning_effort: HIGH\n")
+	if err := yaml.Unmarshal(raw, &r); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Spektacular.HubExecutor.NormalizedReasoningEffort(); got != "high" {
+		t.Errorf("NormalizedReasoningEffort = %q, want high", got)
+	}
+	out, err := yaml.Marshal(r.Spektacular.HubExecutor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "reasoning_effort: HIGH") {
+		t.Errorf("marshalled hub executor missing reasoning_effort:\n%s", out)
+	}
+	for _, tc := range []struct {
+		backend, effort string
+		wantErr         bool
+	}{
+		{"codex", "high", false},
+		{"codex", "bogus", true},
+		{"claude", "xhigh", false},
+		{"claude", "minimal", true},
+		{"copilot", "high", false},
+		{"copilot", "bogus", true},
+		{"omp", "xhigh", false},
+		{"bob", "high", true},
+		{"", "medium", false},
+		{"", "bogus", true},
+		{"codex", "", false},
+	} {
+		s := SpektacularConfig{HubExecutor: SpektacularHubExecutorConfig{Backend: tc.backend, ReasoningEffort: tc.effort}}
+		err := s.Validate()
+		if tc.wantErr && err == nil {
+			t.Errorf("backend %q effort %q: want error, got nil", tc.backend, tc.effort)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("backend %q effort %q: unexpected error %v", tc.backend, tc.effort, err)
+		}
+	}
+}
+
 func TestSpektacularInterviewModeDefaultsToHuman(t *testing.T) {
 	if got := (SpektacularConfig{}).InterviewMode(); got != "human" {
 		t.Fatalf("empty InterviewMode() = %q, want human", got)
@@ -172,5 +219,83 @@ func TestRunsEngineUnknownFailsClosed(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "nonesuch") {
 		t.Fatalf("error %q does not name the bad value", err)
+	}
+}
+
+func TestRunsEngineOptionalEnginesNormalize(t *testing.T) {
+	// ValidateEngine's registered-name check for the optional engines is
+	// asserted where the engine packages are linked (their register tests
+	// and cmd/hive's wire tests): this package's test binary links none of
+	// them, so only the normalisation is asserted here.
+	for _, name := range []string{RunsEngineOpenSpec, RunsEngineSpecKit} {
+		r := RunsConfig{Engine: " " + strings.ToUpper(name) + " "}
+		if got := r.EngineOrDefault(); got != name {
+			t.Fatalf("EngineOrDefault() = %q, want %q", got, name)
+		}
+	}
+}
+
+func TestPlanningEngineEnabledReadsTheSelectedEnginesBlock(t *testing.T) {
+	cases := []struct {
+		name string
+		runs RunsConfig
+		want bool
+	}{
+		{name: "unset engine reads spektacular", runs: RunsConfig{Spektacular: SpektacularConfig{Enabled: true}}, want: true},
+		{name: "unset engine off stays off", runs: RunsConfig{OpenSpec: OpenSpecConfig{Enabled: true}}, want: false},
+		{name: "spektacular selected reads its own block", runs: RunsConfig{Engine: RunsEngineSpektacular, OpenSpec: OpenSpecConfig{Enabled: true}}, want: false},
+		{name: "openspec selected reads its own block", runs: RunsConfig{Engine: RunsEngineOpenSpec, OpenSpec: OpenSpecConfig{Enabled: true}}, want: true},
+		{name: "openspec selected ignores spektacular", runs: RunsConfig{Engine: RunsEngineOpenSpec, Spektacular: SpektacularConfig{Enabled: true}}, want: false},
+		{name: "speckit selected reads its own block", runs: RunsConfig{Engine: RunsEngineSpecKit, SpecKit: SpecKitConfig{Enabled: true}}, want: true},
+		{name: "speckit selected ignores the others", runs: RunsConfig{Engine: RunsEngineSpecKit, Spektacular: SpektacularConfig{Enabled: true}, OpenSpec: OpenSpecConfig{Enabled: true}}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.runs.PlanningEngineEnabled(); got != tc.want {
+				t.Fatalf("PlanningEngineEnabled() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPlanningEngineSettingNamesTheSelectedBlock(t *testing.T) {
+	if got := (RunsConfig{}).PlanningEngineSetting(); got != "runs.spektacular.enabled" {
+		t.Fatalf("default PlanningEngineSetting() = %q", got)
+	}
+	if got := (RunsConfig{Engine: RunsEngineOpenSpec}).PlanningEngineSetting(); got != "runs.openspec.enabled" {
+		t.Fatalf("openspec PlanningEngineSetting() = %q", got)
+	}
+	if got := (RunsConfig{Engine: RunsEngineSpecKit}).PlanningEngineSetting(); got != "runs.speckit.enabled" {
+		t.Fatalf("speckit PlanningEngineSetting() = %q", got)
+	}
+}
+
+func TestOpenSpecConfigDefaults(t *testing.T) {
+	if got := (OpenSpecConfig{}).BinaryOrDefault(); got != DefaultOpenSpecBinary {
+		t.Fatalf("BinaryOrDefault() = %q, want %q", got, DefaultOpenSpecBinary)
+	}
+	if got := (OpenSpecConfig{}).PollInterval(); got != time.Duration(DefaultOpenSpecPollS)*time.Second {
+		t.Fatalf("PollInterval() = %v", got)
+	}
+	if got := (OpenSpecConfig{Binary: " /opt/openspec "}).BinaryOrDefault(); got != "/opt/openspec" {
+		t.Fatalf("configured BinaryOrDefault() = %q", got)
+	}
+	if got := (OpenSpecConfig{PollIntervalS: 7}).PollInterval(); got != 7*time.Second {
+		t.Fatalf("configured PollInterval() = %v", got)
+	}
+}
+
+func TestSpecKitConfigDefaults(t *testing.T) {
+	if got := (SpecKitConfig{}).BinaryOrDefault(); got != DefaultSpecKitBinary {
+		t.Fatalf("BinaryOrDefault() = %q, want %q", got, DefaultSpecKitBinary)
+	}
+	if got := (SpecKitConfig{}).PollInterval(); got != time.Duration(DefaultSpecKitPollS)*time.Second {
+		t.Fatalf("PollInterval() = %v", got)
+	}
+	if got := (SpecKitConfig{Binary: " /opt/specify "}).BinaryOrDefault(); got != "/opt/specify" {
+		t.Fatalf("configured BinaryOrDefault() = %q", got)
+	}
+	if got := (SpecKitConfig{PollIntervalS: 7}).PollInterval(); got != 7*time.Second {
+		t.Fatalf("configured PollInterval() = %v", got)
 	}
 }

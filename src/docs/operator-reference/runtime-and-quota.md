@@ -8,6 +8,8 @@ The dashboard top bar includes a fleet breaker: a circular pause/play control pl
 
 Engage pauses every agent that is currently running and is not `on_demand`. Agents already paused before engage are skipped and keep their original pause reason. Release resumes only the exact agents the breaker paused and still owns (`PausedTrigger == fleet-breaker`); if an operator manually re-pauses an agent while the breaker is engaged, release leaves it paused. The breaker state is persisted so a crash/restart can still release the same captured set.
 
+A hive owner or hub admin can also pause and resume a hosted hive from the hub: **My Hives → ⋮ → Pause hive / Resume hive** queues the same engage or release, which the spoke applies on its next heartbeat. While the breaker is engaged, the My Hives row shows a **⏸ paused** pill next to the hive's mode. For the owner or an admin the pill reads **⏸ paused · ▶ resume** and clicking it resumes the hive; its hover names how many agents the breaker holds and who paused them. On the hive's own dashboard, an owner's chip reads **paused · resume**. A viewer who cannot release the breaker there sees a **Resume in My Hives ↗** link next to the chip when the hive is hub-linked (#19778).
+
 Fixes #2953.
 
 ## Self-reported issues
@@ -170,6 +172,17 @@ loops, so the proxy enforces two safeguards:
   config reload reaches the proxy without a restart. Both can also be set
   from the dashboard and the admin MCP; see
   [Changing the agent caps](#changing-the-agent-caps).
+- **Replicas share their base lane's budget.** The budget bucket is the base
+  agent name, not the replica name: `scanner`, `scanner-2` and `scanner-3`
+  spend one `agents.scanner` allowance between them, and the same holds for
+  reviewer replicas ([#21236](https://github.com/hivecommons/hive/issues/21236)).
+  That bucket's cap is the per-agent cap times the number of agents in the
+  lane (base, replicas and review heads), so each autoscaled replica brings
+  its own allowance: three reviewers at 300/h share a 900/h bucket
+  ([#23205](https://github.com/hivecommons/hive/issues/23205)). The
+  `agent_caps` rows show it as `budget_cap`.
+  A `429` names the replica that hit the cap and the budget key it was charged
+  to, so an operator can still see which pane spent it.
 - `github.agent_reserve_floor` (default `400`) protects the shared core bucket.
   When the latest rate-limit reading shows `core.remaining` below the floor,
   agent read requests receive a proxy `429` even if the agent has not
@@ -194,9 +207,23 @@ loops, so the proxy enforces two safeguards:
   is full, every new store evicts a body some poller is about to revalidate,
   and that poll is charged again. The **ETag cache** row under Debug → GitHub
   API budget (and `etag_cache.bytes` / `max_bytes` in `/api/gh-rate-limits`)
-  shows the fill level; raising the cap from Settings → Forge App applies at
-  once. Bodies are stored gzip-compressed, so the cap is several times its
-  size in raw JSON.
+  shows the fill level; raising the cap from Settings → Forge App, or with the
+  admin MCP operation `github.settings`, applies at once. Bodies are stored
+  gzip-compressed, so the cap is several times its size in raw JSON.
+
+The reserve floors and the ETag cache bounds are on Settings → Forge App. The
+admin MCP operation `github.settings` changes the same fields (`api_reserve`,
+`api_critical`, `agent_reserve_floor`, `pr_detail_ttl_s`,
+`graphql_pr_batch_page_size`, `etag_cache_max_mb`, `etag_cache_max_entries`)
+through `write_preview` and `write_confirm`. Its preview shows each field
+before and after, names a lower floor as widening, and says how much more
+memory a bigger ETag cache may use. `agent_reserve_floor`, `pr_detail_ttl_s`,
+`graphql_pr_batch_page_size` and the ETag cache bounds apply without a
+restart, whichever way they are saved. `api_reserve` and `api_critical` apply
+when the hive rebuilds its GitHub client: a hive running as a GitHub App does
+that on the save (`reinit: ok` in the answer), and any other hive applies
+them at the next restart. See
+[the admin MCP guide](../admin-mcp.md#registered-operations).
 
 ### Hub bearer validation and exhausted user tokens
 
@@ -242,7 +269,10 @@ identity it ended up with. Audit the rest of the fleet the same way:
    regenerates its `*-listener-config` from the new secret. App traffic lands
    in the installation's own 15,000 req/h bucket.
 3. **Remove the PAT from the hub.** With the three App variables set, unset
-   `HIVE_HUB_GITHUB_TOKEN` on `deploy/hive-hub`; the startup log then reads
+   `HIVE_HUB_GITHUB_TOKEN` on `deploy/hive-hub` (scope it to the hub
+   container: `kubectl -n hive-hub set env deploy/hive-hub -c hub
+   HIVE_HUB_GITHUB_TOKEN-`; without `-c hub` it writes to every container in
+   the pod); the startup log then reads
    `hub GitHub API identity selected mode=app` instead of the `WARN`, and
    `GET /api/gh-rate-limits` reports the App installation's `core.limit`.
 4. **Rotate.** Once no cluster holds it, revoke the leaked user token
@@ -413,7 +443,9 @@ tab shows it under the toggle.
 
 `burn_per_min` is the hive's own charged core calls per minute over the last
 10 minutes, as measured. Agent calls, `304` answers, and search and GraphQL
-calls are not counted. Right after the setting is saved, and until the loop
+calls are not counted, because pacing can only slow the hive's own loop. The
+[projection](#burn-rate-and-projected-run-out) uses a wider rate that also
+counts agent calls. Right after the setting is saved, and until the loop
 next looks, the general-advanced block shows the saved value with the reason
 `saved; applies from the next eval cycle`.
 
@@ -429,6 +461,66 @@ sets how many `top_consumers` rows come back (default 10, at most 50).
 `?usage=1` adds `by_caller`, `window_totals`, `window_seconds`,
 `top_consumers_total`, `core_reset_in_seconds`, `api_budget_thresholds` and
 `agent_caps`. Without them the payload is what it always was.
+
+### Burn rate and projected run-out
+
+The core bucket's `remaining` says how many calls are left now. It does not say
+whether they last until the reset. `GET /api/gh-rate-limits`, `/api/status`
+(`ghRateLimits`) and the admin MCP's `github_api_usage` therefore carry a
+`projection` ([#23151](https://github.com/hivecommons/hive/issues/23151)): the
+current pace, carried forward from `core.remaining` to the API reserve
+(conserve mode), the critical floor and zero.
+
+**What it counts.** Charged core calls per minute over the last 10 minutes,
+from every caller that spends the hive's own bucket: the hive's sweeps and
+steps, and agents' calls through the GitHub proxy. It leaves out calls billed
+to a different bucket: the reviewer App's, the unauthenticated per-IP bucket,
+an App-JWT call, search and GraphQL. A `304` is free and is not counted. The
+projection reads the hive's in-memory count, so it spends no API call, and it
+is there whether or not [API budget pacing](#api-budget-pacing) is on.
+
+| Field                                        | Meaning                                                                                                                  |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `burn_per_min`                               | The charged core calls per minute.                                                                                       |
+| `burn_span_s`                                | The span the rate covers: 600 seconds, or less while the history is shorter.                                             |
+| `basis`                                      | Which calls the rate counts, in words.                                                                                   |
+| `calls_to_conserve`, `calls_to_critical`     | Calls left before `remaining` falls below `github.api_reserve` and `github.api_critical`; `0` once it has.               |
+| `conserve_at`, `critical_at`, `exhausted_at` | When the burn reaches the reserve, the critical floor and zero. `null` when it is already past, or not before the reset. |
+| `lasts_until_reset`                          | `true` when calls are left and the burn reaches no further threshold before `core.reset`.                                |
+| `top_burners`                                | Up to five callers spending the most over the span, each with `caller` and `per_min`.                                    |
+
+A 7,200-call hive with 5,589 left, burning 130 calls a minute, reaches the
+800-call reserve in about 37 minutes. If the window resets in 25 minutes,
+`conserve_at` is `null` and `lasts_until_reset` is `true`. If it resets in 45
+minutes, `conserve_at` is set, and the hive will be in conserve mode for the
+last eight minutes of the hour unless the pace drops.
+
+`projection` is `null`, with `projection_reason` saying why, until there is
+something to project from: no rate-limit reading yet, a window that has
+already reset, or less than 5 minutes of recorded calls (right after a
+restart).
+
+**Recent modes.** `api_budget.recent` lists the conserve and critical
+stretches of the last 24 hours, newest first, at most 50: `mode`, `entered`,
+`left` (`null` while it is still the mode), `duration_s` and `remaining`
+(calls left when it began). It is kept in memory, so it starts empty after a
+restart. `api_budget.since` only covers the current mode.
+
+**On the dashboard.** A ⏳ **GitHub API** chip in the top bar shows the calls
+left, the reset countdown and the burn on every page. It turns amber when the
+projection reaches conserve before the reset, and red when it reaches the
+critical floor or zero, so the warning comes before the 10%-free banner. It
+also follows the current mode and the share left: amber at conserve or 25% free,
+red at critical or 10% free. Its tooltip holds the whole projection, the top
+burners and the last day's stretches. Clicking it opens Debug → GitHub API
+budget, which shows the same reading in the **Burn rate**, **At this pace**,
+**Top burners** and **Ran low (24h)** rows. The chip shows at every
+experience tier; Diagnostics only shows in the Advanced view, so below it the
+click says where the card is instead. On a narrow bar the chip shows only its
+icon and keeps its colour.
+
+The projection assumes the pace holds. It cannot see calls another
+application makes against the same App installation.
 
 ### Changing the agent caps
 
@@ -639,14 +731,21 @@ v5 and v6 spokes) tracking one repo all stay on webhook mode.
   until `ci-failing.json` catches up, so nothing is lost if the kick is
   gated. A **contributor** PR nudges the automerge lanes for a targeted pass
   over that PR now (the contributor lane / `stage/072` path), with or
-  without the ForgeState cache. Guards, in this order: `governor.ci_failure_webhook_kick`
+  without the ForgeState cache. A PR **another bot** opened (a dependency
+  bot such as Renovate, Dependabot or mergeraptor, or a login
+  `review.bot_authors` names exactly; its `*[bot]` pattern is left out, so
+  a contributor agent posting as an App stays a contributor) gets the same
+  targeted pass, with reaction route `bot` and outcome and activity wording
+  `bot-authored: re-swept, no contributor fix`: no contributor can push to
+  that bot's branch and the hive does not fix it. Guards, in this order: `governor.ci_failure_webhook_kick`
   (default `true`; `false` records signals only), the repo pause
   (`project.paused_repos`), the agent's config/runtime pause (the fleet
   breaker pauses every agent), governor kick eligibility, and one
   webhook-triggered kick or nudge per PR head per
   `governor.ci_failure_kick_cooldown_s` (default `600`). The activity log
   records `ci_failure_kick` — "CI failed on #N (check) — kicked agent X" /
-  "nudged contributor lane". **Agents never watch or poll CI themselves**:
+  "nudged contributor lane" / "bot-authored: re-swept, no contributor fix".
+  **Agents never watch or poll CI themselves**:
   detection is out-of-band via this webhook path, or the sweep as fallback.
 - **Upstream releases kick subscribed agents.** `governor.release_feeds`
   lists, per agent, GitHub release/tag, PyPI or generic index feeds. The
@@ -880,7 +979,11 @@ them exactly as before. What changes:
   the bound is kicked as-is, an older one is confirmed with one targeted
   `GET` (dropped from the kick if it closed or merged meanwhile), and a ref
   in a stale repo is withheld (`kick ref withheld: snapshot not fresh enough
-  to act on`). A kick whose refs all fail is not sent.
+  to act on`). A kick whose refs all fail is not sent. A confirming read that
+  errors is retried once; if it still fails the ref is kept with its
+  freshness recorded as unknown (`kick ref unreadable: freshness unknown,
+  kick allowed`) rather than treated as failed, since an unanswered read is
+  not a stale item.
 - **Single-item reads feed the cache.** The webhook patch `GET` and the
   freshness confirmation `GET` are observed into the cache (as a webhook
   patch carrying the `X-GitHub-Delivery` id, or as a read-through), and the
@@ -902,6 +1005,16 @@ rebuilds the store with them. Enabling the cache changes no classification:
 only the two list calls per repo move behind it.
 
 ##### Rate-limit pacing priority
+
+The caution window follows what GitHub asked for: a secondary-limit `Retry-After`
+(capped at `HIVE_GITHUB_SECONDARY_MAX_RETRY_AFTER`, default `10m`; `1m` assumed
+via `HIVE_GITHUB_SECONDARY_DEFAULT_RETRY_AFTER` when absent) plus a paced tail of
+`HIVE_GITHUB_SECONDARY_CAUTION_TAIL` (default `2m`). Independently of any window,
+`/search` calls are serial with at least `HIVE_GITHUB_SEARCH_MIN_GAP` (default
+`2s`) between them, in-flight issue/PR list reads are capped at
+`HIVE_GITHUB_LIST_MAX_CONCURRENCY` (default `4`), and the dashboard collector
+pauses `HIVE_METRICS_REPO_SPACING` (default `1s`, plus jitter) between per-repo
+calls so a pod start with many watched repos does not burst.
 
 After a GitHub rate-limit refusal (a secondary-limit 403 or a primary-limit
 reset) the shared transport enters a slow-start caution window and paces
@@ -926,6 +1039,10 @@ periodic housekeeping cannot starve the governor:
   taking a slot, and a tick whose first slot is already further out than the
   tick could wait is skipped outright (`low-priority work shed`, logged at
   most once a minute per caller) and retried on its next tick;
+- the dashboard's open PR / issue list reads (`GET /repos/{o}/{r}/pulls|issues`)
+  stay served at low priority with spacing, queueing up to
+  `HIVE_GITHUB_MONITOR_LIST_MAX_QUEUE` (default `30s`) instead of being shed, so
+  the Activity Monitor keeps its data through a caution window;
 - the self-authored automerge sweep backs its tick off to at least 60s while
   the window is engaged and resumes its adaptive interval when it ends;
 - once an automerge lane (queued, self-authored, trusted-author, contributor)
@@ -1056,9 +1173,10 @@ workflows blockers require a separate hand-off to a capable lane. `GET /api/stat
 
 #### Onboarding errors point to the Getting Started guide
 
-Every setup problem the dashboard's **🧭 Guide** (top navbar; also *Getting
-Started* in the sidebar) has a step for is classified server-side and rendered
-with a tip — *New hive? Open the 🧭 Guide → step ‘Install the Forge App
+Every setup problem the dashboard's **🚀 Getting started** checklist (top bar
+**? Help** menu; also *Getting started* in the sidebar Help group) has a step
+for is classified server-side and rendered with a tip — *New hive? Open 🚀
+Getting started → step ‘Install the Forge App
 (GitHub App)’ for the install URL and permissions checklist* — whose link opens
 the guide at that step. The classification rides the status payload as
 `onboardingIssues: [{kind, guideStep, message}]`, on system alerts as
@@ -1068,7 +1186,7 @@ the guide at that step. The classification rides the status payload as
 `github-app-permissions`, `github-app-credentials`, `github-base-url`
 (→ step `github-app`), `repo-target`, `no-repos` (→ `repos`), `no-agents`
 (→ `add-agent`), `proxy-token` (→ `welcome`). Error text is unchanged; the tip
-is appended. While any onboarding issue is active the Guide chip stays visible
+is appended. While any onboarding issue is active the Getting started entries stay visible
 even if the checklist was dismissed earlier. The guide's GitHub App step shows
 the concrete install URL for the configured forge host (`githubAppInstallURL`,
 GHES-aware; on an enterprise host with no `github_app_slug` it says what to
@@ -1158,6 +1276,162 @@ cap)` line, and the fetch logs the library. Unparseable or non-positive values
 fall back to the default. The kick primer's own byte cap is the yaml key
 `knowledge.primer.max_bytes` (default `4096`); see
 [knowledge-curator.md](../knowledge-curator.md#kick-primer-size-cap-knowledgeprimermax_bytes).
+
+### Wire usage ledger (ADR-0027 phase P1)
+
+`tokens.wire_ledger.enabled` (default `false`) makes the GitHub proxy append
+one metadata-only row per inference request it carries. It is the phase P1
+observation ledger from
+[ADR-0027](../adr/0027-hybrid-wire-and-transcript-cost-accounting.md); it
+changes no policy decision and no usage total. Phase P1 only writes the ledger;
+phase P2 (below) makes the token collector read it when the knob is on.
+
+```yaml
+tokens:
+  wire_ledger:
+    enabled: true
+```
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `tokens.wire_ledger.enabled` | `false` | Build the append-only wire usage ledger. Off means nothing is minted or written and the cumulative inference sink path is byte-identical. |
+| `HIVE_WIRE_USAGE_LEDGER` | unset | Environment override; `1`/`true`/`yes`/`on` enables and `0`/`false`/`no`/`off` disables, winning over the YAML value. An unrecognized value is ignored. Read once at boot. |
+
+Rows are written to `<data.metrics_dir>/wire-usage/ledger.jsonl`, one JSON
+object per line, appended. The `wire-usage/` subdirectory is deliberate: the
+token collector globs only `*.jsonl` directly under the metrics dir, so it
+never scans this file as a session transcript. Each row carries the ledger's
+own `request_id`, `agent`, `backend`, `provider`, `model`, `input_tokens`,
+`output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `started_at`,
+`ended_at`, `outcome` (`ok`/`error`), `attempts`, `measure_source` (`wire`),
+`billing_basis` (`unknown` in P1) and, when the upstream supplied one,
+`provider_request_id`. It carries no prompt, completion, tool content, header,
+URL or credential.
+
+A streaming request emits one row at completion, never one per chunk. Retries
+fold into the same row and increment `attempts`. A cancelled or failed request
+emits one row with `outcome: error` and the tokens observed before it stopped.
+A ledger write failure (full queue, unreadable directory, disk error) is logged
+locally and never delays or fails the proxied request. Set the knob and restart
+the hive to take effect; deleting the file is safe because the next scan falls
+back to the cumulative sink read.
+
+#### Merge and precedence (phase P2, #21094)
+
+When the knob is on and the ledger file exists, the token collector uses the
+ledger as its wire source instead of the cumulative `inference-*.jsonl` and
+`copilot-live-*.jsonl` sink files, and skips those sink sessions for that scan
+so the same request is never counted twice. If the knob is off, the ledger file
+is absent, or the file cannot be read, the sink path is unchanged; a corrupt
+line is skipped and logged at debug and never fails collection.
+
+Two observations of one request are never summed. The collector applies this
+order:
+
+1. A wire row and a transcript row that share a request id become one
+   `reconciled` row: the transcript row keeps the tokens and is marked
+   reconciled, and the wire row adds nothing. Transcript rows usually carry no
+   request id, so this join is best effort.
+2. With no shared id, a transcript session for the same agent whose active time
+   window covers the request wins: the wire row adds nothing.
+3. Otherwise the wire row is the only observation and is counted as `wire`.
+
+Wire rows carry no session id, so step 2 matches on the session's time window.
+That is coarser than per request but preserves the Copilot live-capture rule: a
+session observed from its start is counted once from the wire, and a session
+that predates capture is counted once from its shutdown transcript.
+
+Every row and bucket a wire-aware scan produces carries `measure_source`
+(`wire`, `transcript` or `reconciled`) and `billing_basis` (`unknown` in P2); a
+total spanning both sources is marked `measure_source: mixed` with
+`measure_mixed: true` and a per-source `by_measure_source` split. A scan with no
+wire rows emits none of these fields, so transcript-only totals and
+per-agent/per-model buckets are byte-identical. `price_source` is unchanged:
+`unknown`-priced models stay excluded from USD and are shown as price unknown,
+never $0.
+
+#### Reconciliation report (phase P4, #21096)
+
+When the knob is on and the ledger file exists, the dashboard serves a
+read-only report at `GET /api/cost/reconcile`. It shows, per agent and per
+model, what the wire observed versus what the transcripts recorded, the
+delta, and the reason each observation took the source it did. With the knob
+off, or before any ledger file exists, the route returns 404: an operator who
+has not opted in sees nothing new.
+
+The report is **diagnostic only**. It changes no total, gates nothing, and
+mutates neither the ledger nor the token aggregate. A row is never a budget
+input; the P2 merge remains the only code that decides a total.
+
+Each row names the `agent`, its `backend` and the `model`, carries
+`wire_tokens`, `transcript_tokens`, `delta_tokens` (wire minus transcript), the
+same three as list-price costs, the count of wire requests and transcript
+sessions, and two count maps. `backend` is the route an observation recorded: a
+wire row's proxy backend (the gateway an agent was routed through) or a
+transcript session's backend; it reads `mixed` when the two sources, or two
+observations on one side, named different backends:
+
+- `winners` counts, per source (`wire`, `transcript`, `reconciled`), the
+  observations the P2 rule takes from that source.
+- `buckets` counts, per reason, why each observation took its source.
+
+| Bucket | Meaning |
+|---|---|
+| `wire_only_no_transcript` | The wire saw the request; no transcript session covers it and no request id matches. The wire row is the only observation. |
+| `transcript_only_no_wire` | A transcript session exists but the wire saw no request that covers or reconciles with it (transcript-only, or a suspected proxy bypass). |
+| `reconciled_request_id` | A wire row and a transcript row share a request id and describe one request. |
+| `window_overlap_transcript_wins` | The wire saw the request and a transcript session for the agent covers its time window, but the rows share no request id; the transcript wins. |
+| `duplicate_request_id_dropped` | A repeated ledger line for a request id already counted; the P2 dedupe drops it so a copied or rewritten ledger cannot double count. |
+| `unattributed` | A ledger row or transcript session that cannot be assigned to an agent or model. Counted as a stated coverage gap, never as zero. |
+
+The ADR-0027 §8 phase table names some of these differently. The report's
+names are the ones above, and they map as: `wire_only` →
+`wire_only_no_transcript`; `transcript_preferred` →
+`window_overlap_transcript_wins`; `reconciled` → `reconciled_request_id`;
+`transcript_extra` and `bypass_suspected` → `transcript_only_no_wire`. The
+buckets partition observations, so an alias is never a second count.
+
+An absent measurement is reported as absent (a JSON `null`), never as zero:
+"the wire saw nothing" and "the wire saw zero tokens" are different statements.
+`unattributed` rows appear in their own count with a note, not folded into an
+agent row.
+
+Costs are list-price estimates, not spend. `billing_basis` stays `unknown`
+because P4 cannot observe whether a request was metered or subscription
+covered, `cost_basis` is `list_price_estimate`, and a model with no price has
+no cost figure rather than `$0` (it is named in `unknown_price_models`). The
+`caveat` field says the same thing in the payload.
+
+#### CLI-only backends whose local account cannot be read (#21182)
+
+Some CLI backends keep no sign-in Hive can read: Omnigent runs `--server
+local` and picks its harness at run time, and omp without an auth broker keeps
+its accounts in a per-agent SQLite `agent.db` Hive deliberately has no driver
+for. For these backends, **the wire ledger is the supported usage source**.
+Their identity card stays as it is (it shows no account, or omp's broker host);
+the ledger gives their token usage, not their account.
+
+The rule is the same P2 precedence above, applied to every agent:
+
+- An `omp` (or Omnigent) session routed through Hive's inference path produces
+  one wire row per request. Because the agent has no readable transcript, the
+  rows are counted as `wire`: the agent appears in **usage by sandbox** and
+  **cost per session** with `measure_source: "wire"` and
+  `pr_attribution: "none"`, in the Cost total at agent level, and in the
+  **wire-only** row under cost by repo. `GET /api/cost/reconcile` lists it
+  under `wire_only_no_transcript` with its `agent`, `backend` and `model`.
+- If Hive can read a transcript for the agent, the transcript wins and the
+  wire rows add nothing (no double count).
+- Only inference that traverses **this hive's own proxy** is visible. An agent
+  that talks straight to a provider, or authenticates through an external
+  broker that bypasses the hive, produces no wire rows: its spend is
+  **invisible**, not zero. In omp's case `OMP_AUTH_BROKER_URL` selects broker
+  mode; the broker holds the sign-in, so whether usage is measured depends on
+  whether the inference request itself still goes through Hive's proxy.
+
+Enabling the knob is the whole configuration: `tokens.wire_ledger.enabled:
+true` (or `HIVE_WIRE_USAGE_LEDGER=1`). No extra dependency is added and the
+image stays CGO-free.
 
 ### Inference endpoint fallbacks
 

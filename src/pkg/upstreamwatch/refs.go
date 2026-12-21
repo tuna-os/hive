@@ -7,6 +7,7 @@ import "strings"
 const (
 	prRefPrefix      = "upstream#"
 	releaseRefPrefix = "release:"
+	commitRefPrefix  = "commits:"
 )
 
 // UpstreamRef renders a stored ref in its upstream-qualified, human-readable
@@ -26,6 +27,12 @@ func UpstreamRef(upstream, ref string) string {
 			return ""
 		}
 		return upstream + "@" + tag
+	case strings.HasPrefix(ref, commitRefPrefix):
+		branch := strings.TrimPrefix(ref, commitRefPrefix)
+		if branch == "" {
+			return ""
+		}
+		return upstream + "@" + branch
 	case strings.HasPrefix(ref, prRefPrefix):
 		num := strings.TrimPrefix(ref, prRefPrefix)
 		if num == "" {
@@ -52,6 +59,12 @@ func UpstreamURL(upstream, ref string) string {
 			return ""
 		}
 		return "https://github.com/" + upstream + "/releases/tag/" + tag
+	case strings.HasPrefix(ref, commitRefPrefix):
+		branch := strings.TrimPrefix(ref, commitRefPrefix)
+		if branch == "" {
+			return ""
+		}
+		return "https://github.com/" + upstream + "/tree/" + branch
 	case strings.HasPrefix(ref, prRefPrefix):
 		num := strings.TrimPrefix(ref, prRefPrefix)
 		if num == "" {
@@ -115,4 +128,27 @@ func MarkerDiffURL(markerRef string) string {
 		return ""
 	}
 	return "https://github.com/" + upstream + "/pull/" + num + ".diff"
+}
+
+// MarkerStoredRef splits an upstream-qualified marker ref ("owner/repo#123"
+// or "owner/repo@<tag>", as ParseMarkerRef returns it) into the upstream and
+// the stored ref ("upstream#123" / "release:<tag>") the state is keyed by.
+// ok is false for anything that is not a well-formed marker ref.
+func MarkerStoredRef(markerRef string) (upstream, ref string, ok bool) {
+	markerRef = strings.TrimSpace(markerRef)
+	i := strings.IndexAny(markerRef, "#@")
+	if i <= 0 {
+		return "", "", false
+	}
+	upstream, rest := markerRef[:i], markerRef[i+1:]
+	if _, _, ok := SplitRepo(upstream); !ok || rest == "" || strings.ContainsAny(rest, " \t\r\n") {
+		return "", "", false
+	}
+	if markerRef[i] == '@' {
+		return upstream, releaseRefPrefix + rest, true
+	}
+	if strings.Trim(rest, "0123456789") != "" {
+		return "", "", false
+	}
+	return upstream, prRefPrefix + rest, true
 }

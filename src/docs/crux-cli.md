@@ -22,7 +22,7 @@ cd src/crux && GOWORK=off go build ./cmd/crux  # the same, proving the module bu
 
 The image ships the Hive-hosted one at `/usr/local/bin/crux`. The module's
 binary is what a downstream checkout of `github.com/hivecommons/hive/crux`
-builds; see [`src/crux/README.md`](../crux/README.md). `--version` prints the
+builds; see [`src/crux/README.md`](https://github.com/hivecommons/crux/blob/main/README.md). `--version` prints the
 version set with `-ldflags "-X main.version=…"` (`dev` otherwise).
 
 ## Commands
@@ -155,9 +155,10 @@ records two kick instruments through the OTel API
 | `crux.agent.kick.outcomes` | counter | `agent.role`, `outcome` |
 
 `agent.role` is the configured agent name (`unknown` when the kicked name is
-not a configured agent); `outcome` is `ok`, `cancelled` (the agent restarted
-mid-kick) or `error`. No issue or PR numbers, run ids or free text are ever
-attributes.
+not a configured agent); `outcome` is `ok`, `cancelled` (the kick was
+abandoned because the agent restarted, or because an operator paused or
+stopped it, mid-kick) or `error`. No issue or PR numbers, run ids or free
+text are ever attributes.
 
 Export is off by default. Both `crux` builds install an OTLP/HTTP trace and
 metric pipeline at startup only when the standard OpenTelemetry environment

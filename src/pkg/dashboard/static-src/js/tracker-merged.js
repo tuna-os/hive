@@ -440,6 +440,17 @@
         today: Number(m.today) || 0, total_7d: Number(m.total_7d) || 0, total_30d: Number(m.total_30d) || 0, all_time: Number(m.all_time) || 0,
         recent: (Array.isArray(m.recent) ? m.recent : []).filter(e => e && e.repo && Number(e.number) > 0).map(e => ({ repo: String(e.repo), number: Number(e.number), title: String(e.title || ''), url: String(e.url || ''), merged_by: String(e.merged_by || ''), lane: String(e.lane || ''), issue: Number(e.issue) || 0, at: Date.parse(e.merged_at || '') || 0 })),
         tz: String(m.tz || ''), day_start: Date.parse(m.day_start || '') || 0,
+        // Merge velocity: the server's one helper answer (merges per hour
+        // over the trailing velocity_window_minutes). null (not 0) when the
+        // payload predates the field, so the chip hides it rather than
+        // drawing a fake zero; a genuine 0 renders "0.0/hr".
+        velocity_per_hour: m.velocity_per_hour == null || !Number.isFinite(Number(m.velocity_per_hour)) ? null : Number(m.velocity_per_hour),
+        velocity_window_minutes: Number(m.velocity_window_minutes) || 0,
+        // Sparkline series: the server's 24 hourly buckets. null (not [])
+        // when the payload predates the field, so the chip hides the
+        // sparkline rather than drawing a fake empty one; a live hive's
+        // quiet day carries 24 real zeros.
+        velocity_series: Array.isArray(m.velocity_series) ? m.velocity_series.map(Number) : null,
       } : (prev.server || null);
       const known = {};
       for (const e of (server ? server.recent : [])) known[stageTrackerMergedIdent(e.repo, e.number)] = true;
@@ -486,9 +497,33 @@
         .concat(server.recent.map(e => Object.assign({}, e, { live: false }))).slice(0, STAGE_TRACKER_MERGED_LIST_MAX);
       const fmt = at => { const d = new Date(at); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
       const lines = recent.slice(0, STAGE_TRACKER_MERGED_TIP_MAX).map(e => `${e.repo}#${e.number}${e.title ? ' ' + e.title : ''} · ${e.at ? fmt(e.at) : ''}`.trim());
-      const head = `Merged: ${count} all time\n${sub}${server.tz ? ' (' + server.tz + ')' : ''}`;
+      // Velocity is the server's, never this tab's guesses: the ledger's
+      // trailing-window rate. null hides it (an older hive's payload);
+      // a genuine 0 shows "0.0/hr". One decimal keeps a quiet hive honest
+      // without implying more precision than a 60-minute window has.
+      const velocity = server.velocity_per_hour == null || !Number.isFinite(Number(server.velocity_per_hour)) ? null : Math.max(0, Number(server.velocity_per_hour));
+      const velocityWindow = Math.max(1, Math.floor(Number(server.velocity_window_minutes) || 60));
+      const velocityText = velocity == null ? '' : velocity.toFixed(1) + '/hr';
+      const velocityTip = 'Merges per hour · trailing ' + velocityWindow + ' min';
+      // Projections: week = velocity * 168, year = velocity * 8760.
+      // Format: a measured zero is the integer "0" (0/wk, 0/yr) the way the
+      // velocity keeps its "0.0/hr"; one decimal under 10, rounded integers
+      // to 999, and formatNumber's thousands separators from 1000 up.
+      const fmtProj = v => {
+        if (v === 0) return '0';
+        if (v < 10) return v.toFixed(1);
+        if (v < 1000) return Math.round(v).toString();
+        return formatNumber(Math.round(v));
+      };
+      const projectionWeekText = velocity == null ? '' : fmtProj(velocity * 168) + '/wk';
+      const projectionYearText = velocity == null ? '' : fmtProj(velocity * 8760) + '/yr';
+      const projectionTip = 'Projected from the trailing ' + velocityWindow + ' min merge rate';
+      const projectionWeekTip = projectionWeekText ? projectionWeekText + ' · ' + projectionTip : '';
+      const projectionYearTip = projectionYearText ? projectionYearText + ' · ' + projectionTip : '';
+      const velocityHead = velocity == null ? '' : `\n${velocityText} · ${velocityTip}`;
+      const head = `Merged: ${count} all time\n${sub}${server.tz ? ' (' + server.tz + ')' : ''}${velocityHead}`;
       const title = (lines.length ? head + '\n' + lines.join('\n') : head) + '\nClick for the recent list';
-      return { count, today, week, sub, title, recent, allTime: server.all_time, total30d: server.total_30d + local.length, tz: server.tz };
+      return { count, today, week, sub, title, recent, allTime: server.all_time, total30d: server.total_30d + local.length, tz: server.tz, velocity, velocityText, velocityTip, velocityWindow, projectionWeekText, projectionYearText, projectionWeekTip, projectionYearTip, velocitySeries: server.velocity_series || null };
     }
     // Pure: who merged, for a list line — the hive, a login, or nothing known.
     function stageTrackerMergedByText(by) {
@@ -520,21 +555,101 @@
       const fact = typeof _stageTrackerTerminalFacts !== 'undefined' && _stageTrackerTerminalFacts ? _stageTrackerTerminalFacts[key] : null;
       return fact && fact.merged_by ? String(fact.merged_by).trim() : '';
     }
-    // Pure: the popover's inner HTML.
-    function stageTrackerMergedPopHtml(txt, nowMs) {
+    // Pure: the popover's inner HTML. filter (default: the tab's
+    // _stageTrackerMergedFilter, when the page has one) narrows the list to
+    // GET /api/merged-prs's answer for its since / merged-by / repo.
+    function stageTrackerMergedPopHtml(txt, nowMs, filter) {
       const fmtAt = at => { if (!at) return ''; const d = new Date(at); const sameDay = stageTrackerLocalMidnight(at) === stageTrackerLocalMidnight(nowMs); const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; return sameDay ? hm : `${typeof formatDashboardDate === 'function' ? formatDashboardDate(d, { month: 'short', day: 'numeric' }) : d.toISOString().slice(5, 10)} ${hm}`; };
-      const rows = (txt.recent || []).map(e => {
-        const meta = [esc(stageTrackerMergedByText(e.merged_by)), e.lane ? esc(e.lane) : '', e.at ? fmtAt(e.at) : ''].filter(Boolean).join(' · ');
+      const f = filter || (typeof _stageTrackerMergedFilter !== 'undefined' ? _stageTrackerMergedFilter : null);
+      const active = !!(f && typeof stageTrackerMergedFilterQuery === 'function' && stageTrackerMergedFilterQuery(f));
+      const list = active
+        ? ((f.result && Array.isArray(f.result.entries)) ? f.result.entries : []).map(e => ({ repo: String(e.repo || ''), number: Number(e.number) || 0, title: String(e.title || ''), url: String(e.url || ''), merged_by: String(e.merged_by || ''), lane: String(e.lane || ''), author: String(e.author || ''), at: Date.parse(e.merged_at || '') || 0 }))
+        : (txt.recent || []);
+      const rows = list.map(e => {
+        const meta = [esc(stageTrackerMergedByText(e.merged_by)), e.lane ? esc(e.lane) : '', active && e.author ? esc('PR by @' + e.author) : '', e.at ? fmtAt(e.at) : ''].filter(Boolean).join(' · ');
         // Numbers and counts go through String(): esc() drops non-strings.
         const n = esc(String(e.number || ''));
         const num = e.url ? `<a href="${esc(e.url)}" target="_blank" rel="noopener">#${n}</a>` : `#${n}`;
-        return `<li><span class="ham-merged-num" title="${esc(String(e.repo || ''))}#${n}">${num}</span><span class="ham-merged-title" title="${esc(e.title || '')}">${esc(e.title || e.repo)}</span><span class="ham-merged-repo">${esc(String(e.repo || ''))}</span><span class="ham-merged-meta">${meta}</span></li>`;
+        // History opens the item's audit trail, ledger entry and row
+        // (GET /api/audit/item, the admin MCP's item_history_read).
+        const hist = e.repo && Number(e.number) > 0 ? `<button type="button" class="ham-merged-hist" data-action="openAuditItemHistory" data-arg0="${esc(String(e.repo))}" data-arg1="${n}" data-arg-types="s,j" data-stop="1" title="Everything the hive recorded about this PR">history</button>` : '';
+        return `<li><span class="ham-merged-num" title="${esc(String(e.repo || ''))}#${n}">${num}</span><span class="ham-merged-title" title="${esc(e.title || '')}">${esc(e.title || e.repo)}</span><span class="ham-merged-repo">${esc(String(e.repo || ''))}</span><span class="ham-merged-meta">${meta}${hist}</span></li>`;
       }).join('');
-      const head = `<div class="ham-merged-pop-head"><span>Recent merges</span><span class="ham-merged-pop-sum">${esc(String(txt.today))} today · ${esc(String(txt.week))} this week · ${esc(String(txt.total30d))} in 30 days</span></div>`;
-      const body = rows ? `<ol class="ham-merged-list">${rows}</ol>` : `<div class="ham-empty">No merges recorded yet.</div>`;
+      let head = `<div class="ham-merged-pop-head"><span>Recent merges</span><span class="ham-merged-pop-sum">${esc(String(txt.today))} today · ${esc(String(txt.week))} this week · ${esc(String(txt.total30d))} in 30 days</span></div>`;
+      let body = rows ? `<ol class="ham-merged-list">${rows}</ol>` : `<div class="ham-empty">No merges recorded yet.</div>`;
+      if (active) {
+        const c = (f.result && f.result.counts) || {};
+        const sum = f.result ? `${esc(String(f.result.matched || 0))} shown · ${esc(String(c.by_hive || 0))} by the hive · ${esc(String(c.by_human || 0))} by people in the window` : '';
+        head = `<div class="ham-merged-pop-head"><span>Merges</span><span class="ham-merged-pop-sum">${sum}</span></div>`;
+        if (f.loading) body = `<div class="ham-empty">Loading…</div>`;
+        else if (f.error) body = `<div class="ham-empty">Could not load the merges: ${esc(String(f.error))}</div>`;
+        else if (!rows) body = `<div class="ham-empty">No merges match these filters.</div>`;
+      }
+      if (f && typeof stageTrackerMergedFilterHtml === 'function') {
+        const repos = {};
+        for (const e of (txt.recent || []).concat(list)) if (e && e.repo) repos[String(e.repo)] = true;
+        if (typeof _stageTrackerPRTitle !== 'undefined' && _stageTrackerPRTitle) for (const k of Object.keys(_stageTrackerPRTitle)) { const i = k.lastIndexOf('/pr#'); if (i > 0) repos[k.slice(0, i)] = true; }
+        if (f.repo) repos[f.repo] = true;
+        head += stageTrackerMergedFilterHtml(f, Object.keys(repos).sort());
+      }
       const foot = `<div class="ham-merged-pop-foot">${esc(String(txt.count))} all time${txt.tz ? ' · days roll at midnight ' + esc(txt.tz) : ''}. Every pull request the hive tracked that reached merged — by the hive, a person or another bot.</div>`;
       return head + body + foot;
     }
+    // The Merged list's filters (since / merged by / repo) and the last
+    // GET /api/merged-prs answer for them. All defaults: the recent list.
+    var _stageTrackerMergedFilter = { since: '', merged_by: '', repo: '', result: null, loading: false, error: '', seq: 0 };
+    // Pure: the /api/merged-prs query for a filter, '' when it is the
+    // default view. A merged-by or repo filter on "Recent" reads 7 days.
+    function stageTrackerMergedFilterQuery(f) {
+      if (!f || (!f.since && !f.merged_by && !f.repo)) return '';
+      const p = new URLSearchParams();
+      p.set('since', f.since || '7d');
+      if (f.merged_by) p.set('merged_by', f.merged_by);
+      if (f.repo) p.set('repo', f.repo);
+      p.set('limit', '200');
+      return p.toString();
+    }
+    // Pure: the filter bar under the popover's head.
+    function stageTrackerMergedFilterHtml(f, repos) {
+      const opts = (pairs, cur) => pairs.map(p => `<option value="${esc(p[0])}"${p[0] === cur ? ' selected' : ''}>${esc(p[1])}</option>`).join('');
+      const since = [['', 'Recent'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days'], ['90d', 'Last 90 days']];
+      const by = [['', 'Merged by anyone'], ['hive', 'Merged by the hive'], ['human', 'Merged by people']];
+      const repo = [['', 'All repos']].concat((repos || []).map(r => [String(r), String(r)]));
+      return `<div class="ham-merged-filter" role="group" aria-label="Filter the merges">` +
+        `<select data-ham-merged-filter="since" aria-label="Merged since" title="How far back to list merges. Recent is the newest 20; the ledger keeps 90 days.">${opts(since, f.since || '')}</select>` +
+        `<select data-ham-merged-filter="merged_by" aria-label="Merged by" title="Who pressed merge: the hive itself, or any person or other bot.">${opts(by, f.merged_by || '')}</select>` +
+        `<select data-ham-merged-filter="repo" aria-label="Repository" title="Only merges in this repository.">${opts(repo, f.repo || '')}</select>` +
+        `</div>`;
+    }
+    // Stateful: read GET /api/merged-prs for the current filter and redraw.
+    // A newer change wins over an answer still in flight.
+    async function stageTrackerMergedFilterFetch() {
+      const f = _stageTrackerMergedFilter;
+      const q = stageTrackerMergedFilterQuery(f);
+      const seq = ++f.seq;
+      if (!q) { f.result = null; f.loading = false; f.error = ''; stageTrackerMergedPopDraw(null, Date.now()); return; }
+      f.loading = true; f.error = '';
+      stageTrackerMergedPopDraw(null, Date.now());
+      try {
+        const r = await fetch('/api/merged-prs?' + q);
+        const body = await r.json().catch(() => ({}));
+        if (seq !== f.seq) return;
+        if (!r.ok) throw new Error(body && body.error ? body.error : 'HTTP ' + r.status);
+        f.result = body;
+      } catch (e) {
+        if (seq !== f.seq) return;
+        f.result = null;
+        f.error = String((e && e.message) || e);
+      }
+      f.loading = false;
+      stageTrackerMergedPopDraw(null, Date.now());
+    }
+    document.addEventListener('change', function(e) {
+      const sel = e.target && typeof e.target.closest === 'function' ? e.target.closest('[data-ham-merged-filter]') : null;
+      if (!sel) return;
+      _stageTrackerMergedFilter[sel.getAttribute('data-ham-merged-filter')] = String(sel.value || '');
+      stageTrackerMergedFilterFetch();
+    });
     var _stageTrackerMerged = { server: null, local: {} };
     var _stageTrackerMergedShown = 0;
     // Merges whose glyph is still on its way: the count holds them back
@@ -756,6 +871,67 @@
       }
       const title = txt.title.replace(/^Merged: \d+ all time/, `Merged: ${shown} all time`);
       if (chip.title !== title) chip.title = title;
+      // Velocity rides beside the odometers, not in them: it is a rate, not
+      // a count, so it never rolls and never blocks on a flight. An older
+      // hive's payload leaves velocity null and the span stays hidden; a
+      // genuine zero still draws "0.0/hr" rather than blank.
+      const vel = chip.querySelector('.ham-merged-vel');
+      if (vel) {
+        const velText = txt.velocityText || '';
+        if (vel.textContent !== velText) vel.textContent = velText;
+        if (vel.hidden !== !velText) vel.hidden = !velText;
+        if (vel.title !== txt.velocityTip) vel.title = txt.velocityTip;
+        const velLabel = txt.velocity == null ? '' : txt.velocityText + ' · ' + txt.velocityTip;
+        if (vel.getAttribute('aria-label') !== velLabel) vel.setAttribute('aria-label', velLabel);
+      }
+      // Projections: week/year extrapolations from the hourly velocity.
+      // Hidden when velocity is null (older hive), shown (including 0) when velocity is present.
+      const proj = chip.querySelector('.ham-merged-proj');
+      if (proj) {
+        const pw = txt.projectionWeekText || '';
+        const py = txt.projectionYearText || '';
+        const combined = pw && py ? pw + ' · ' + py : (pw || py);
+        if (proj.textContent !== combined) proj.textContent = combined;
+        const hasProj = !!combined;
+        if (proj.hidden !== !hasProj) proj.hidden = !hasProj;
+        // Tooltip and aria-label name the projection basis: the trailing
+        // window the rate was measured over (velocityWindowMinutes, never
+        // a hardcoded 60). The aria-label also says the word "projected"
+        // up front, so a screen reader hears what the numbers are before
+        // the basis that produced them.
+        const projBasis = 'Projected from the trailing ' + (txt.velocityWindow || 60) + ' min merge rate';
+        const projTip = hasProj ? combined + ' · ' + projBasis : '';
+        if (proj.title !== projTip) proj.title = projTip;
+        const projLabel = hasProj ? 'Projected merges ' + combined.replace(' · ', ' and ') + ', ' + projBasis : '';
+        if (proj.getAttribute('aria-label') !== projLabel) proj.setAttribute('aria-label', projLabel);
+      }
+      // Sparkline: hourly merges-per-hour series over trailing 24h.
+      // Only rendered when a series exists (non-null). A genuine zero velocity with
+      // a series shows an empty-but-present sparkline; null velocity hides it.
+      const spark = chip.querySelector('.ham-merged-spark');
+      if (spark && typeof renderSparkline === 'function' && Array.isArray(txt.velocitySeries) && txt.velocitySeries.length) {
+        // Use the existing sparkline vocabulary: .spark inline span, currentColor stroke.
+        // The series is merges-per-hour per bucket; we render it as-is.
+        // We use a minimal inline sparkline (no wrapper) to fit in the chip.
+        const series = txt.velocitySeries;
+        const hasData = series.some(v => v > 0);
+        const color = hasData ? 'var(--accent)' : 'var(--muted)';
+        const ariaDetail = hasData ? 'latest ' + (series[series.length - 1] || 0).toFixed(1) + '/hr, 24-hour trend' : 'no merges in trailing 24 hours';
+        const aria = 'Merge velocity sparkline: ' + ariaDetail + ' · projected from trailing ' + (txt.velocityWindow || 60) + ' min rate';
+        renderSparkline(spark, series, {
+          width: 60, height: 14,
+          color: color,
+          wrapper: false,
+          ariaLabel: aria,
+          svgTitle: '24-hour merge velocity trend · ' + ariaDetail,
+          strokeWidth: 1.2,
+          dot: false,
+        });
+        if (spark.hidden !== !hasData) spark.hidden = !hasData;
+      } else if (spark) {
+        // No series available (older hive or no data in window): hide the sparkline.
+        if (!spark.hidden) spark.hidden = true;
+      }
       if (tick && !hold) {
         chip.classList.remove('cue-tick'); void chip.offsetWidth; stageTrackerTransient(chip, 'cue-tick', 320);
         const live = document.getElementById('activity-monitor-merged-live');
@@ -829,6 +1005,8 @@
       pop.hidden = !want;
       if (chip) chip.setAttribute('aria-expanded', want ? 'true' : 'false');
       if (want) stageTrackerMergedPopDraw(null, Date.now());
+      // A filtered list is re-read on open, so it shows merges since.
+      if (want && typeof stageTrackerMergedFilterQuery === 'function' && stageTrackerMergedFilterQuery(_stageTrackerMergedFilter)) stageTrackerMergedFilterFetch();
       return want;
     }
     function hamMergedOpen() {
@@ -839,7 +1017,7 @@
     document.addEventListener('click', function(e) {
       const pop = document.getElementById('activity-monitor-merged-pop');
       if (!pop || pop.hidden) return;
-      if (e.target && typeof e.target.closest === 'function' && e.target.closest('.merge-banner')) return;
+      if (e.target && typeof e.target.closest === 'function' && (e.target.closest('.merge-banner') || e.target.closest('#activity-monitor-merged-pop'))) return;
       const bar = document.getElementById('activity-monitor-sticky');
       if (bar && e.target && typeof e.target.closest === 'function' && e.target.closest('#activity-monitor-sticky')) return;
       hamMergedToggle(false);
@@ -1286,7 +1464,7 @@
       // The banner itself is the dismiss target (a tap on a phone, a click
       // anywhere on a desktop); its links carry data-stop so they still act.
       el.setAttribute('data-action', 'hamBannerDismiss'); el.setAttribute('data-arg-types', 't');
-      el.innerHTML = `<span class="merge-banner-ico" aria-hidden="true">✓</span><div class="merge-banner-body"><div class="merge-banner-head">${repoChip ? repoChip + ' ' : ''}${num ? `<span class="merge-banner-num">#${esc(num)}</span> ` : ''}merged${t.merger ? ` by <span class="merge-banner-by">${esc(t.merger)}</span>` : ''}${info.preview ? ' <span class="text-muted">(test)</span>' : ''}${t.when ? ` <time class="merge-banner-when" datetime="${esc(new Date(info.at || Date.now()).toISOString())}">· ${esc(t.when)}</time>` : ''}</div><div class="merge-banner-text" title="${esc(t.text)}"><span class="merge-banner-title">${esc(t.title)}</span>${t.meta ? ` <span class="merge-banner-meta">${esc(t.meta)}</span>` : ''}</div><div class="merge-banner-links">${b.rowKey ? `<button type="button" data-action="hamBannerShowRow" data-arg0="${esc(b.rowKey)}" data-stop="1">Show row</button>` : ''}${info.url ? `<a href="${esc(info.url)}" target="_blank" rel="noopener" data-action="hamBannerOpenLink" data-stop="1">Open on GitHub</a>` : ''}<button type="button" data-action="hamMergedOpen" data-stop="1">All merges</button></div></div><button type="button" class="merge-banner-close" data-action="hamBannerDismiss" data-arg-types="t" data-stop="1" aria-label="Dismiss">×</button>`;
+      el.innerHTML = `<span class="merge-banner-ico" aria-hidden="true">✓</span><div class="merge-banner-body"><div class="merge-banner-head">${repoChip ? repoChip + ' ' : ''}${num ? `<span class="merge-banner-num">#${esc(num)}</span> ` : ''}merged${t.merger ? ` by <span class="merge-banner-by">${esc(t.merger)}</span>` : ''}${info.preview ? ' <span class="text-muted">(test)</span>' : ''}${t.when ? ` <time class="merge-banner-when" datetime="${esc(new Date(info.at || Date.now()).toISOString())}">· ${esc(t.when)}</time>` : ''}</div><div class="merge-banner-text" title="${esc(t.text)}"><span class="merge-banner-title">${esc(t.title)}</span>${t.meta ? ` <span class="merge-banner-meta">${esc(t.meta)}</span>` : ''}</div><div class="merge-banner-links">${b.rowKey ? `<button type="button" data-action="hamBannerShowRow" data-arg0="${esc(b.rowKey)}" data-stop="1">Show row</button>` : ''}${info.url ? `<a href="${esc(info.url)}" target="_blank" rel="noopener" data-action="hamBannerOpenLink" data-stop="1">Open on GitHub ↗</a>` : ''}<button type="button" data-action="hamMergedOpen" data-stop="1">All merges</button></div></div><button type="button" class="merge-banner-close" data-action="hamBannerDismiss" data-arg-types="t" data-stop="1" aria-label="Dismiss">×</button>`;
       box.appendChild(el);
       while (stageTrackerMergeBannerList(box).length > STAGE_TRACKER_MERGE_BANNER_MAX) { const oldest = stageTrackerMergeBannerList(box)[0]; toastCountdownCancel(oldest); oldest.remove(); }
       stageTrackerMergeBannerLayout(box);

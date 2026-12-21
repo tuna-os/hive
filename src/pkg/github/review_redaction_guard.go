@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/hivecommons/hive/crux/logscrub"
+	"github.com/hivecommons/crux/logscrub"
 )
 
 // Refusing a review whose evidence is a line the reviewer never actually saw.
@@ -93,4 +93,12 @@ func redactedQuoteRefusal(body string) string {
 		" A mask is a hive artifact, never a defect in the change under review." +
 		" If the placeholder itself is genuinely your subject (reviewing a scrubber," +
 		" say), describe it in prose instead of quoting it as code."
+}
+
+// RedactedQuoteRefusal is redactedQuoteRefusal for the relays outside this
+// package (the forge request relay, hivecommons/hive#22074), so a review body
+// bound for any forge is refused for the same masked quotation one bound for
+// GitHub is.
+func RedactedQuoteRefusal(body string) string {
+	return redactedQuoteRefusal(body)
 }

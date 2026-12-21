@@ -74,7 +74,7 @@
         // SAME agent config dialog they do — enabling is one field inside it, not a
         // one-click flip — and a bare "Enable…" read as a state toggle, so nobody
         // discovered that a disabled agent is fully configurable before it runs.
-        return `<div class="oc-nav-item disabled-agent" data-agent-nav="${esc(a.name)}" title="${esc(title)}"><button type="button" class="oc-nav-drag-handle" draggable="true" data-nav-order-grip="agent" data-agent="${esc(a.name)}" data-stop="1" aria-label="Move ${esc(label)} agent" aria-pressed="false" title="Drag or focus and press Alt+↑/↓ to reorder">⠿</button><span class="oc-agent-dot off"></span>${emojiHtml}<span class="oc-nav-text">${esc(label)}</span>${modeHtml}<button class="oc-enable-agent" data-action="openConfigDialog" data-config-type="agent" data-agent="${esc(a.name)}" data-tab="General" title="Configure ${esc(label)} — review its settings and enable it from the General tab">⚙ Enable…</button><span class="oc-nav-actions"><button class="oc-nav-delete" data-action="deleteAgentFromConfig" data-agent="${esc(a.name)}" title="Delete">✕</button></span></div>`;
+        return `<div class="oc-nav-item disabled-agent" data-agent-nav="${esc(a.name)}" title="${esc(title)}"><button type="button" class="oc-nav-drag-handle" draggable="true" data-nav-order-grip="agent" data-agent="${esc(a.name)}" data-stop="1" aria-label="Move ${esc(label)} agent" aria-pressed="false" title="Drag or focus and press Alt+↑/↓ to reorder">⠿</button><span class="oc-agent-dot off"></span>${emojiHtml}<span class="oc-nav-text">${esc(label)}</span>${queueEffectBadgeHTML(a)}${modeHtml}<button class="oc-enable-agent" data-action="openConfigDialog" data-config-type="agent" data-agent="${esc(a.name)}" data-tab="General" title="Configure ${esc(label)} — review its settings and enable it from the General tab">⚙ Enable…</button><span class="oc-nav-actions"><button class="oc-nav-delete" data-action="deleteAgentFromConfig" data-agent="${esc(a.name)}" title="Delete">✕</button></span></div>`;
       }
       const isOnDemand = a.onDemand === true;
       // Manual/persisted pause wins over offByCadence — see the agent-detail
@@ -108,7 +108,10 @@
       const label = a.displayName || a.name;
       const emojiHtml = a.emoji ? `<span class="oc-nav-emoji">${a.emoji}</span>` : '';
       const modeHtml = (a.modeEmoji || a.mode) ? `<span class="oc-nav-mode" title="${esc(a.mode || '')}">${a.modeEmoji || modeEmoji(a.mode)}</span>` : '';
-      return `<a class="oc-nav-item${isActive}" data-agent-nav="${esc(a.name)}" data-action="ocSelectAgent" data-agent="${esc(a.name)}" title="${esc(agentDesc)}"><button type="button" class="oc-nav-drag-handle" draggable="true" data-nav-order-grip="agent" data-agent="${esc(a.name)}" data-stop="1" aria-label="Move ${esc(label)} agent" aria-pressed="false" title="Drag or focus and press Alt+↑/↓ to reorder">⠿</button><span class="oc-agent-dot ${dotState}" data-status="${statusAttr(dotState)}"${isOff ? ` title="${esc(agentOffTitle(a))}"` : ''}></span>${emojiHtml}<span class="oc-nav-text">${esc(label)}</span>${needsLoginDown ? '<span class="oc-nav-key" title="CLI needs login">\uD83D\uDD11</span>' : ''}${a.sandboxed ? statusBadgeHTML('ready', 'S', 'Sandboxed', 'done') : ''}${modeHtml}<span class="oc-nav-actions"><button class="hv-btn btn-secondary" data-action="openConfigDialog" data-config-type="agent" data-agent="${esc(a.name)}" title="Configure">⚙</button><button class="oc-nav-delete" data-action="deleteAgentFromConfig" data-agent="${esc(a.name)}" title="Delete">✕</button></span></a>`;
+      // #22459: while Drain mode is engaged, producers are dimmed so the
+      // paused set is obvious. The badge itself is agent-queue-effect.js.
+      const drainPaused = !!(window._drainState && window._drainState.engaged && agentQueueEffect(a) === 'produces');
+      return `<a class="oc-nav-item${isActive}${drainPaused ? ' drain-paused' : ''}" data-agent-nav="${esc(a.name)}" data-action="ocSelectAgent" data-agent="${esc(a.name)}" title="${esc(agentDesc)}"><button type="button" class="oc-nav-drag-handle" draggable="true" data-nav-order-grip="agent" data-agent="${esc(a.name)}" data-stop="1" aria-label="Move ${esc(label)} agent" aria-pressed="false" title="Drag or focus and press Alt+↑/↓ to reorder">⠿</button><span class="oc-agent-dot ${dotState}" data-status="${statusAttr(dotState)}"${isOff ? ` title="${esc(agentOffTitle(a))}"` : ''}></span>${emojiHtml}<span class="oc-nav-text">${esc(label)}</span>${needsLoginDown ? '<span class="oc-nav-key" title="CLI needs login">\uD83D\uDD11</span>' : ''}${a.sandboxed ? statusBadgeHTML('ready', 'S', 'Sandboxed', 'done') : ''}${queueEffectBadgeHTML(a)}${modeHtml}<span class="oc-nav-actions"><button class="hv-btn btn-secondary" data-action="openConfigDialog" data-config-type="agent" data-agent="${esc(a.name)}" title="Configure">⚙</button><button class="oc-nav-delete" data-action="deleteAgentFromConfig" data-agent="${esc(a.name)}" title="Delete">✕</button></span></a>`;
     }
 
     // variant 'stat' renders the tile as a Governor-section .gov-stat; the
@@ -617,10 +620,23 @@
       }
     }
 
+    // Rendered size of a Clanker row's contributor face, in CSS pixels. It
+    // matches the 18px emoji slot the row used before, so swapping the glyph
+    // for a face does not change the row height.
+    const OC_NAV_AVATAR_PX = 18;
+
     function ocUpdateSidebarAgents() {
       const tree = document.getElementById('oc-agent-tree');
       if (!tree) return;
       const agents = _sidebarAgents();
+      // "All agents (n)": the live count beside the collapsible agent list.
+      // A doctor is listed in its own section below, so it is not repeated
+      // among the Clanker-run agent rows.
+      const doctorKeys = new Set((window._lastDoctors || []).map(function(d) { return String((d && d.role) || '') + ':' + String((d && d.login) || ''); }));
+      const clankerAgents = (Array.isArray(window._lastClankerAgents) ? window._lastClankerAgents : [])
+        .filter(function(a) { return !doctorKeys.has(String((a && a.role) || '') + ':' + String((a && a.login) || '')); });
+      const count = document.getElementById('oc-agent-tree-count');
+      if (count) count.textContent = '(' + (agents.length + clankerAgents.length) + ')';
       const agentMap = {};
       agents.forEach(a => { agentMap[a.name] = a; });
       const groups = _sidebarBuildGroups(agents);
@@ -647,7 +663,38 @@
         }
       }
 
+      // Clanker-run agents are their own rows, keyed by connection (role plus
+      // the person running it), never a relabel of the hive's in-process
+      // agent of that role. An in-hive agent row therefore stays unmarked.
+      if (clankerAgents.length) {
+        html += '<div class="oc-clanker-agent-list" role="group" aria-label="Hive agents running in a ClankeR">' +
+          clankerAgents.map(function(a) {
+            const login = String((a && a.login) || '');
+            const role = String((a && a.role) || '');
+            // The contributor id is a relay identity (c-<hex>) with no avatar
+            // of its own; the face is drawn from the login, and the id rides
+            // the hover so the operator can tie the row to its relay.
+            const cid = String((a && a.contributorId) || '');
+            const tip = role + ' is running in ' + login + "'s ClankeR" + (cid ? ' (' + cid + ')' : '') +
+              (a && a.admitted === false ? ' - an ordinary relay role claim, not a granted agent' : '');
+            // The face is drawn from the login through the shared avatar
+            // helpers, so it is escaped, sized and error-handled like every
+            // other avatar on the dashboard. No login -> the robot glyph.
+            const face = login && typeof avatarImg === 'function' && typeof ghAvatarURL === 'function'
+              ? avatarImg(ghAvatarURL(login, OC_NAV_AVATAR_PX * 2), OC_NAV_AVATAR_PX, 'margin-right:var(--sp-1);flex:0 0 auto')
+              : '<span class="oc-nav-emoji" aria-hidden="true">🤖</span>';
+            return '<div class="oc-nav-item oc-clanker-agent" data-clanker-agent="' + esc(role + ':' + login) + '"' +
+              (cid ? ' data-clanker-contributor="' + esc(cid) + '"' : '') + ' title="' + esc(tip) + '">' +
+              face +
+              '<span class="oc-nav-text">' + esc(role) + ' <span class="oc-clanker-owner">' + esc(login) + '</span></span>' +
+              '<span class="oc-runner-badge" role="img" aria-label="Runs in a ClankeR">ClankeR</span></div>';
+          }).join('') + '</div>';
+      }
       tree.innerHTML = html;
+      // Queue-effect chips (Producers / Drainers / Checkers / Paused) filter
+      // the rows in place; hidden rows keep their DOM for drag ordering.
+      agentQueueEffectRenderChips(agents);
+      agentQueueEffectApplyFilter(tree, agentMap);
       const collapsed = safeJsonParse(localStorage.getItem('hive-sidebar-collapsed') || '{}', {});
       tree.querySelectorAll('.oc-sidebar-group[data-group-name]').forEach(g => {
         const name = g.dataset.groupName;
@@ -659,6 +706,223 @@
         }
       });
       _sidebarAttachDragHandlers();
+      // Refresh Drain mode state (throttled) so an automatic expiry release is
+      // reflected here without its own poller.
+      ocRefreshDrainState(false);
+      ocUpdateSidebarDoctors();
+      if (typeof navGroupsRefresh === 'function') navGroupsRefresh();
+    }
+
+    // ── Hive Doctors (hivecommons/hive#24939) ──────────────────────────────
+    // A doctor is a PERSON running a Clanker as the hive-doctor role, so the
+    // row's text is their login, not a synthetic agent name. The section
+    // reuses the All agents collapsible mechanics and persists its own state
+    // under a separate key. Opening a row (click or keyboard on the real
+    // button, or hover) shows the same self-report identity rows the hive
+    // files; they are fetched once, lazily, and never block the sidebar.
+    let _doctorIdentityRows = null;
+    // Detail panels the reader PINNED open by click. The agent-status frame
+    // re-renders this list every few seconds, so an open panel has to be
+    // restored or it would slam shut while being read.
+    const _doctorOpen = new Set();
+
+    function _doctorKey(login) {
+      return String(login || '').replace(/[^A-Za-z0-9_-]/g, '_');
+    }
+
+    function _doctorDetailHtml(rows) {
+      if (!rows || !rows.length) return '<div class="oc-doctor-empty">identity unavailable</div>';
+      return '<dl class="oc-doctor-identity">' + rows.map(function(r) {
+        return '<dt>' + esc(String((r && r.label) || '')) + '</dt><dd>' + esc(String((r && r.value) || '')) + '</dd>';
+      }).join('') + '</dl>';
+    }
+
+    async function _doctorIdentityRowsOnce() {
+      if (_doctorIdentityRows) return _doctorIdentityRows;
+      _doctorIdentityRows = fetch('/api/doctors/identity', { headers: { 'Accept': 'application/json' } })
+        .then(function(r) { return r.ok ? r.json() : { rows: [] }; })
+        .then(function(d) { return (d && d.rows) || []; })
+        .catch(function() { return []; });
+      return _doctorIdentityRows;
+    }
+
+    async function ocShowDoctorDetail(login, pin) {
+      if (pin) _doctorOpen.add(login);
+      const el = document.getElementById('oc-doctor-detail-' + _doctorKey(login));
+      if (!el) return;
+      el.hidden = false;
+      const btn = el.previousElementSibling;
+      if (btn && btn.getAttribute) btn.setAttribute('aria-expanded', 'true');
+      if (el.dataset.loaded === '1') return;
+      el.textContent = 'Loading…';
+      const rows = await _doctorIdentityRowsOnce();
+      el.innerHTML = _doctorDetailHtml(rows);
+      el.dataset.loaded = '1';
+    }
+
+    function ocToggleDoctorDetail(login) {
+      const el = document.getElementById('oc-doctor-detail-' + _doctorKey(login));
+      if (!el) return;
+      if (el.hidden) { ocShowDoctorDetail(login, true); return; }
+      _doctorOpen.delete(login);
+      el.hidden = true;
+      const btn = el.previousElementSibling;
+      if (btn && btn.getAttribute) btn.setAttribute('aria-expanded', 'false');
+    }
+
+    function ocToggleDoctorTree(el) {
+      el.classList.toggle('collapsed');
+      const children = el.nextElementSibling;
+      if (children) children.classList.toggle('collapsed');
+      try { localStorage.setItem('hive-doctor-tree-collapsed', el.classList.contains('collapsed') ? '1' : '0'); } catch (_) {}
+    }
+
+    function ocUpdateSidebarDoctors() {
+      const tree = document.getElementById('oc-doctor-tree');
+      if (!tree) return;
+      const doctors = Array.isArray(window._lastDoctors) ? window._lastDoctors : [];
+      const count = document.getElementById('oc-doctor-tree-count');
+      if (count) count.textContent = '(' + doctors.length + ')';
+      const toggle = document.getElementById('oc-doctor-tree-toggle');
+      if (toggle) toggle.classList.toggle('oc-doctor-idle', doctors.length === 0);
+      if (!doctors.length) {
+        // Empty is empty: the header and its (0) count say so. No placeholder
+        // row, so a live update that empties the list cannot flash a sentence
+        // back in either.
+        tree.innerHTML = '';
+        return;
+      }
+      tree.innerHTML = doctors.map(function(d) {
+        const login = String((d && d.login) || '');
+        const role = String((d && d.role) || '');
+        const key = _doctorKey(login);
+        const open = _doctorOpen.has(login);
+        return '<button type="button" class="oc-nav-item oc-doctor-row" data-ux-tier="advanced" data-doctor="' + esc(login) + '" data-action="ocToggleDoctorDetail" data-arg0="' + esc(login) + '" aria-expanded="' + (open ? 'true' : 'false') + '" aria-controls="oc-doctor-detail-' + key + '" title="' + esc(login + ' — hive doctor' + (role ? ' (' + role + ')' : '') + ' running in a ClankeR. Open for this hive\'s self-report identity.') + '">' +
+          '<span class="oc-nav-emoji" aria-hidden="true">🩺</span><span class="oc-nav-text">' + esc(login) + '</span>' +
+          '<span class="oc-runner-badge" role="img" aria-label="Runs in a ClankeR">ClankeR</span></button>' +
+          '<div class="oc-doctor-detail" id="oc-doctor-detail-' + key + '"' + (open ? '' : ' hidden') + '></div>';
+      }).join('');
+      tree.querySelectorAll('.oc-doctor-row').forEach(function(btn) {
+        // Hover reveals without pinning; click (or Enter/Space on the button)
+        // pins it open across re-renders.
+        btn.addEventListener('mouseenter', function() { ocShowDoctorDetail(btn.dataset.doctor, false); });
+      });
+      _doctorOpen.forEach(function(login) {
+        if (doctors.some(function(d) { return String((d && d.login) || '') === login; })) ocShowDoctorDetail(login, false);
+        else _doctorOpen.delete(login);
+      });
+    }
+
+    (function() {
+      try {
+        if (localStorage.getItem('hive-doctor-tree-collapsed') === '1') {
+          const t = document.getElementById('oc-doctor-tree-toggle');
+          if (t) { t.classList.add('collapsed'); const c = t.nextElementSibling; if (c) c.classList.add('collapsed'); }
+        }
+      } catch (_) {}
+    })();
+
+    // ── Drain mode (#22459) ────────────────────────────────────────────────
+    let _drainStateFetchedAt = 0;
+
+    // Every .oc-drain root (left menu and Settings → Agents header) is painted
+    // from the server state in window._drainState, never from the click.
+    function ocDrainRender() {
+      const roots = document.querySelectorAll('.oc-drain');
+      const st = window._drainState || {};
+      const engaged = st.engaged === true;
+      roots.forEach(el => {
+        const toggle = el.querySelector('.oc-drain-toggle input');
+        if (!toggle) return;
+        toggle.checked = engaged;
+        el.classList.toggle('drain-engaged', engaged);
+        const until = el.querySelector('.oc-drain-until');
+        if (until) {
+          if (engaged) {
+            until.hidden = false;
+            until.textContent = st.until ? ('until ' + ocDrainFormatUntil(st.until)) : 'until off';
+          } else {
+            until.hidden = true;
+            until.textContent = '';
+          }
+        }
+      });
+    }
+
+    // The same control for the Settings → Agents header (no ids, so the
+    // sidebar copy keeps its own).
+    function drainControlHtml() {
+      const st = window._drainState || {};
+      const on = st.engaged === true;
+      const until = on ? (st.until ? 'until ' + ocDrainFormatUntil(st.until) : 'until off') : '';
+      return `<div class="oc-drain oc-drain-settings${on ? ' drain-engaged' : ''}" data-drain-settings="1">
+        <label class="oc-drain-toggle" title="Drain mode pauses every producing agent in every governor mode. Resume restores their saved cadences.">
+          <input type="checkbox"${on ? ' checked' : ''} data-change-action="toggleDrainMode" data-arg-types="t" data-stop="1" aria-label="Drain mode: pause every producing agent">
+          <span class="oc-drain-text">Drain mode</span>
+          <span class="oc-drain-until"${on ? '' : ' hidden'}>${esc(until)}</span>
+        </label>
+        <div class="oc-drain-controls">
+          <select title="How long producers stay paused" aria-label="Drain duration"><option value="7200">2h</option><option value="28800">8h</option><option value="0">until off</option></select>
+          <input type="text" placeholder="reason (optional)" aria-label="Drain reason" maxlength="200" />
+        </div>
+      </div>`;
+    }
+
+    function ocDrainFormatUntil(iso) {
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return iso;
+      return formatDashboardDateTime(d, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }, iso);
+    }
+
+    async function ocRefreshDrainState(force) {
+      const now = Date.now();
+      if (!force && now - _drainStateFetchedAt < 60000) return;
+      _drainStateFetchedAt = now;
+      try {
+        window._drainState = await (await fetch('/api/producers/hold')).json();
+      } catch (_) {
+        return;
+      }
+      ocDrainRender();
+      if (window._lastAgents) ocUpdateSidebarAgents();
+    }
+
+    async function toggleDrainMode(el) {
+      const engaged = el.checked;
+      const root = (el.closest && el.closest('.oc-drain')) || document;
+      const durationEl = root.querySelector('select');
+      const reasonEl = root.querySelector('input[type="text"]');
+      let body;
+      if (engaged) {
+        body = { action: 'hold' };
+        const forS = parseInt((durationEl && durationEl.value) || '0', 10);
+        if (forS > 0) body.for_s = forS;
+        const reason = ((reasonEl && reasonEl.value) || '').trim();
+        if (reason) body.reason = reason;
+      } else {
+        body = { action: 'release' };
+      }
+      el.disabled = true;
+      try {
+        const resp = await fetch('/api/producers/hold', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        if (!resp.ok) throw new Error(await resp.text());
+        window._drainState = await resp.json();
+        showToast(engaged ? 'Drain mode engaged — producers paused' : 'Drain mode released — producers resumed', 'success');
+        if (typeof refreshStatus === 'function') refreshStatus();
+      } catch (err) {
+        showToast('Drain mode failed: ' + (err && err.message ? err.message : err), 'error');
+        // Re-sync the checkbox to the server's truth rather than the click.
+        await ocRefreshDrainState(true);
+        return;
+      } finally {
+        el.disabled = false;
+        ocDrainRender();
+        if (window._lastAgents) ocUpdateSidebarAgents();
+      }
     }
 
     function _sidebarAgents() {
@@ -673,4 +937,6 @@
     }
 
     applyLayout(getLayout());
+    // Paint Drain mode's persisted state on first load.
+    ocRefreshDrainState(true);
 

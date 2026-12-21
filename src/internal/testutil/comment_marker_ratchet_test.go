@@ -25,7 +25,11 @@ import (
 //
 // v6 carries one more than v5's 45: its own emitters (ApproveIssueRelease,
 // inheritDeferredDecisions, noteSignoffAttributionDecision,
-// postAdoptionEscalationNote) outnumber the v5-only ones it lacks.
+// postAdoptionEscalationNote) outnumber the v5-only ones it lacks. The
+// 2026-11-18 v5 top-up added v5's closeCoveredContributorPR, which writes an
+// `adoption-covered` marker and posts once per head (the stage record's
+// AdoptBlockedCoveredByOpenPR guard) but is not one of the in-place editors
+// this scan recognises.
 const commentMarkerBaseline = 46
 
 // commentEmitterCalls are the raw comment-create calls the ratchet looks
@@ -136,7 +140,7 @@ func commentEmitters(relPath string, src string) (marked, unmarked []string) {
 func TestCommentMarkerRatchet(t *testing.T) {
 	var marked, unmarked []string
 	files := 0
-	err := filepath.WalkDir(commentMarkerRoot, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(commentMarkerRoot, ratchetWalk(commentMarkerRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -156,7 +160,7 @@ func TestCommentMarkerRatchet(t *testing.T) {
 		marked = append(marked, m...)
 		unmarked = append(unmarked, u...)
 		return nil
-	})
+	}))
 	if err != nil {
 		t.Fatalf("walking %s: %v", commentMarkerRoot, err)
 	}

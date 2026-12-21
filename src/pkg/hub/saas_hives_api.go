@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -18,10 +19,18 @@ import (
 
 type MyHiveEntry struct {
 	RegistryEntry
-	Role        string `json:"role"`
-	ProvError   string `json:"provError,omitempty"`
-	ProvStatus  string `json:"provStatus,omitempty"`
-	AutoUpgrade bool   `json:"autoUpgrade"`
+	Role              string                 `json:"role"`
+	HostedPodIncident *hostedPodIncidentView `json:"hostedPodIncident,omitempty"`
+	// AccessRole is the role the hub's Manage Access endpoints honor for the
+	// viewer on this hive (hubAccessRole). It differs from Role on a
+	// self-registered spoke, whose heartbeat-reported owner shows as "owner"
+	// but holds no hub access rights (#19653). Always sent, so "" means no
+	// access rather than an older hub that never set it.
+	AccessRole   string `json:"accessRole"`
+	AskViaTunnel bool   `json:"askViaTunnel,omitempty"`
+	ProvError    string `json:"provError,omitempty"`
+	ProvStatus   string `json:"provStatus,omitempty"`
+	AutoUpgrade  bool   `json:"autoUpgrade"`
 	// OwnerName is the resolved human display label for an opaque OIDC Owner
 	// identity ("ibmid:5500…" → "Jane Doe"), stamped at serve time from the
 	// stored user record. Empty when Owner is already the best label (GitHub
@@ -41,16 +50,25 @@ type MyHiveEntry struct {
 	// hub-owned record like TrackedChannel. The dashboard renders it as the
 	// PINNED pill and hides the branch picker while it is set (#6290).
 	DigestPin *DigestPin `json:"digestPin,omitempty"`
+	// HubProvisioned is true when the hub's own SaaS store holds this hive
+	// (a meta.json record), set by enrichFromSaaSMeta. The dashboard gates
+	// actions whose handler needs that record, such as the restart-counter
+	// reset, on it, so a heartbeat-registered spoke on a self-hosted hub
+	// does not show a button that can only answer 404 (#20454).
+	HubProvisioned bool `json:"hubProvisioned,omitempty"`
 	// AutoUpgradeMode is always sent NORMALIZED (never empty when autoUpgrade is
 	// on) so the dashboard can render the effective mode without re-deriving the
 	// legacy empty-means-instant rule in JavaScript.
 	AutoUpgradeMode string `json:"autoUpgradeMode,omitempty"`
 	// AutoUpgradeSchedule is the EFFECTIVE schedule: the configured mode, or
 	// "candidate-bypass" when a candidate-channel hive ignores the window.
-	AutoUpgradeSchedule string `json:"autoUpgradeSchedule,omitempty"`
-	NextUpdateAt        string `json:"nextUpdateAt,omitempty"`
-	NextUpdateStatus    string `json:"nextUpdateStatus,omitempty"`
-	UpgradeWhyNotNow    string `json:"upgradeWhyNotNow,omitempty"`
+	AutoUpgradeSchedule      string `json:"autoUpgradeSchedule,omitempty"`
+	NextUpdateAt             string `json:"nextUpdateAt,omitempty"`
+	NextUpdateStatus         string `json:"nextUpdateStatus,omitempty"`
+	UpgradeWhyNotNow         string `json:"upgradeWhyNotNow,omitempty"`
+	CanStartScheduledUpgrade bool   `json:"canStartScheduledUpgrade,omitempty"`
+	CanRescheduleUpgrade     bool   `json:"canRescheduleUpgrade,omitempty"`
+	UpgradeRescheduledAt     string `json:"upgradeRescheduledAt,omitempty"`
 	// UpgradeState is the derived upgrade state machine for this hive
 	// (scheduled / draining / pulling / rolling / verifying / done / missed)
 	// with the drain countdown and the agents holding it; UpgradeHistory is
@@ -590,6 +608,18 @@ func serverTimingHeader(metrics ...serverTimingMetric) string {
 
 func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values) ([]byte, error) {
 	user := ensureSaaSUser(username)
+	shareEnabled := customersShareEnabled()
+	var shareHiveIDs []string
+	if shareEnabled {
+		// Capture actual grants before the fleet's owner normalization can
+		// add missing grants. Admin visibility alone is not a personal grant.
+		for id, role := range user.Hives {
+			if role != "" {
+				shareHiveIDs = append(shareHiveIDs, id)
+			}
+		}
+		sort.Strings(shareHiveIDs)
+	}
 
 	s.mu.Lock()
 	offlineEvents := s.markStaleHives()
@@ -636,6 +666,8 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 			return
 		}
 		entry.ProvStatus = sh.Status
+		entry.RegistryEntry.ProvStatus = sh.Status
+		entry.HubProvisioned = true
 		// The tracked release channel comes from meta, never the registry: the
 		// spoke's heartbeat rewrites GitBranch with the image's baked-in branch
 		// every beat, which is exactly how the channel selection was being
@@ -777,6 +809,7 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 	}
 
 	isAdmin := isHubAdmin(username)
+	var ownerRepairs []string
 	for _, h := range allHives {
 		if role, ok := user.Hives[h.ID]; ok {
 			// A stale/demoted stored role must not hide owner-gated UI (the
@@ -786,7 +819,7 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 			// OWN hives (#4081).
 			if role != "owner" && canonicalEqual(h.Owner, username) {
 				role = "owner"
-				user.Hives[h.ID] = "owner" // heal the demoted stored role
+				ownerRepairs = appendOwnerRepair(ownerRepairs, h.ID, saasByID)
 			}
 			if isAdmin && role != "owner" {
 				role = "owner"
@@ -800,7 +833,7 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 			entry := MyHiveEntry{RegistryEntry: h, Role: "owner", AutoUpgrade: autoUpgradeMap[h.ID], AutoUpgradeMode: autoUpgradeModeMap[h.ID]}
 			enrichFromSaaSMeta(&entry)
 			result = append(result, entry)
-			user.Hives[h.ID] = "owner"
+			ownerRepairs = appendOwnerRepair(ownerRepairs, h.ID, saasByID)
 			continue
 		}
 		if isAdmin {
@@ -826,7 +859,7 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 				// role (#4081).
 				if role != "owner" && canonicalEqual(sh.Owner, username) {
 					role = "owner"
-					user.Hives[hiveID] = "owner"
+					ownerRepairs = append(ownerRepairs, hiveID)
 				}
 				entry := MyHiveEntry{
 					RegistryEntry: RegistryEntry{
@@ -852,7 +885,9 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 
 	for _, sh := range listSaaSHives() {
 		if (canonicalEqual(sh.Owner, username) || isAdmin) && !seen[sh.ID] {
-			user.Hives[sh.ID] = "owner"
+			if canonicalEqual(sh.Owner, username) {
+				ownerRepairs = append(ownerRepairs, sh.ID)
+			}
 			entry := MyHiveEntry{
 				RegistryEntry: RegistryEntry{
 					ID:          sh.ID,
@@ -874,10 +909,28 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 		}
 	}
 
-	if len(user.Hives) > 0 {
-		if err := saveSaaSUser(user); err != nil {
-			s.logger.Warn("handleMyHives: save failed", "user", username, "error", err)
+	if len(ownerRepairs) > 0 {
+		// Fleet refreshes independently of profile edits. Persist only the
+		// repaired grants against a fresh record, not the old profile snapshot.
+		customerProfileMu.Lock()
+		if current := loadSaaSUser(username); current != nil {
+			for _, id := range ownerRepairs {
+				current.Hives[id] = roleOwner
+			}
+			if err := saveSaaSUser(current); err != nil {
+				s.logger.Warn("handleMyHives: owner repair failed", "user", username, "error", err)
+			}
 		}
+		customerProfileMu.Unlock()
+	}
+	repaired := make(map[string]bool, len(ownerRepairs))
+	for _, id := range ownerRepairs {
+		repaired[id] = true
+	}
+	for i := range result {
+		result[i].AccessRole = hubAccessRole(username, user.Hives, result[i].ID, isAdmin, saasByID[result[i].ID], repaired)
+		result[i].AskViaTunnel = result[i].HubTunnel != nil && !user.Blocked && !s.tunnels.Disabled &&
+			s.askTunnelAllowed(result[i].ID, username)
 	}
 
 	// Read the user roster ONCE for the access hover rather than per row —
@@ -885,7 +938,7 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 	// can carry dozens of rows.
 	var allSaaSUsers []SaaSUser
 	for _, h := range result {
-		if h.Role == "owner" || isAdmin {
+		if h.AccessRole == roleOwner || isAdmin {
 			allSaaSUsers = listAllSaaSUsers()
 			break
 		}
@@ -916,22 +969,28 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 		// scrubbed here alongside the other per-row gates.
 		if h.Role != "owner" && !isAdmin {
 			result[i].Compliance = nil
+			// Betty improvement themes derive from attendee questions; same
+			// owner/admin-only gate as Compliance.
+			result[i].Improve = nil
 		}
 		// Who-has-access is shown only to owners (and admin), matching
-		// handleAccessList's rule. A read/read-write member is deliberately not
-		// told who else shares the hive.
-		if h.Role == "owner" || isAdmin {
+		// handleAccessList's rule (AccessRole, so a self-registered spoke's
+		// heartbeat owner is not an owner here). A read/read-write member is
+		// deliberately not told who else shares the hive.
+		if h.AccessRole == roleOwner || isAdmin {
 			// Notes is admin-only CRM text; a non-admin owner gets name+Slack only.
 			result[i].Access = accessForHive(h.ID, allSaaSUsers, isAdmin)
+		}
+		if h.Role == "owner" || isAdmin {
 			// Recent activity for the status hover, same owner/admin rule as
-			// the access list and as handleHiveTimeline itself. s.timeline is
+			// handleHiveTimeline itself. s.timeline is
 			// nil in tests that construct a bare HubServer, and recent() is a
 			// read under the store's own leaf mutex — no s.mu is held here.
 			if s.timeline != nil {
 				result[i].RecentEvents = s.timeline.recent(h.ID, myHivesRecentEventCount)
 			}
 		}
-		if config.RoleAtLeast(h.Role, config.RoleReadWrite) || isAdmin {
+		if config.RoleAtLeast(h.AccessRole, config.RoleReadWrite) || isAdmin {
 			reqs := loadAccessRequests(h.ID)
 			var pending []PendingAccessRequest
 			for _, req := range reqs {
@@ -999,6 +1058,7 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 	// Attach the user-journey stage to every row so the table can show who is
 	// stalled where. Derived on read; never persisted on the registry entry.
 	journeyNow := time.Now()
+	podIncidents := s.hostedPodIncidentSnapshot()
 	stableLine := activeReleaseLine(channelTargets, displaySHAs)
 	if stableLine == "" {
 		stableLine = fallbackReleaseLine
@@ -1051,7 +1111,17 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 			}
 		}
 
-		result[i].UpgradeState, result[i].UpgradeHistory = s.upgradeProgressForRow(&result[i].RegistryEntry, saasByID[result[i].ID], result[i].TrackedChannel, journeyNow)
+		sh := saasByID[result[i].ID]
+		channel := spokeReleaseChannel(result[i].ImageRef, result[i].TrackedChannel)
+		result[i].UpgradeState, result[i].UpgradeHistory = s.upgradeProgressForRow(&result[i].RegistryEntry, sh, channel, journeyNow)
+		if sh != nil && sh.AutoUpgrade {
+			decision, moved := hiveUpgradeSchedule(sh, channel, journeyNow)
+			result[i].CanRescheduleUpgrade = scheduledWindowToday(sh.AutoUpgradeMode, sh.AutoUpgradeLastFired, channel, journeyNow).FireDate != ""
+			result[i].CanStartScheduledUpgrade = decision.FireDate != "" && result[i].UpgradeState.State == spoke.UpgradeStateDelayed
+			if moved != nil {
+				result[i].UpgradeRescheduledAt = moved.At.UTC().Format(time.RFC3339)
+			}
+		}
 		if _, ok := s.upgradeInterrupts.pending(result[i].ID, journeyNow); ok && result[i].Upgrading {
 			result[i].UpgradeInterruptPending = true
 		}
@@ -1166,6 +1236,10 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 		if stalled, _ := stalledRunWaitingOnHuman(result[i].Runs, journeyNow); stalled {
 			result[i].StalledRuns = true
 		}
+		if incident, ok := podIncidents[result[i].ID]; ok {
+			result[i].HostedPodIncident = hostedPodView(incident, isAdmin)
+			result[i].HealthVerdict = hostedPodVerdict(incident, isAdmin, queuedWork, result[i].ACMMLevel)
+		}
 
 		// Sparkline history dominated this payload: at 42 hives the two series
 		// were ~755 KB of an 818 KB response (92%), yet they are drawn into a
@@ -1275,8 +1349,14 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 		"candidate_bypasses_schedule": !candidateAutoUpgradeScheduleOverride(),
 		"channel_targets":             channelTargets,
 		"stable_promotion":            stablePromotion,
-		"hub_auto_upgrade":            isHubAutoUpgrade(),
-		"hub_upgrade_state":           s.hubUpgradeState(),
+		// HIVE_HUB_RELEASE_TRACKING_DISABLED (#20188): with tracking off the
+		// latest image is never known, so the dashboard must not render its
+		// "waiting for latest version" Upgrade button and spinner, the auto
+		// checkbox, the channel block or the image-pulls line, whose wait
+		// would never end. It shows "Release tracking is off" instead.
+		"release_tracking_disabled": releaseTrackingDisabled(),
+		"hub_auto_upgrade":          isHubAutoUpgrade(),
+		"hub_upgrade_state":         s.hubUpgradeState(),
 		// Kill-switch state rides the top-level payload (NOT the hive-row
 		// shape, so no HIVES_CACHE_VERSION bump): the dashboard shows a
 		// prominent banner while anything is paused, and admins get toggles.
@@ -1289,6 +1369,12 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 		// the existence of a hive they have no access to.
 		"alerts": s.fleetAlerts(result, alertFleet),
 	}
+	if shareEnabled {
+		resp["customersShareEnabled"] = true
+		if len(shareHiveIDs) > 0 {
+			resp["profileShareHiveIDs"] = shareHiveIDs
+		}
+	}
 
 	myReq := loadProvisionRequest(username)
 	if myReq != nil {
@@ -1300,6 +1386,15 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 		// memberships and roles, so it must stay inside this branch. A non-admin
 		// caller never receives provision_requests at all.
 		resp["provision_requests"] = enrichProvisionRequests(listProvisionRequests())
+		// #25035: an unreadable user record holds every hive's access list for
+		// a bounded time; once that bound passes, this alert says so and names
+		// the file to repair (or says the lists are still held, when the whole
+		// user store directory is unreadable). Absent once a scan completes, which is
+		// also how the dashboard banner clears. Admin-only: only an operator
+		// can repair the user store.
+		if alert := hubAccessListHold.alertView(); alert != nil {
+			resp["user_store_alert"] = alert
+		}
 		// Who is logged into their hive RIGHT NOW, for the green-dashed avatar
 		// treatment. Presence data about other users → admin-only, same as the
 		// engagement stats it complements.
@@ -1602,30 +1697,7 @@ func (s *HubServer) handleCreateHive(w http.ResponseWriter, r *http.Request) {
 	// Queued, not spawned: execution is bounded hub-wide and per cluster so a
 	// provisioning burst cannot stampede kubectl/OCI (see provision_queue.go).
 	enqueueProvision(targetCluster, func() {
-		h := &provisionHiveRecord
-		cluster := s.clusterForHive(h)
-		if cluster == nil {
-			h.Status = "error"
-			h.Error = "no cluster config available"
-			if saveErr := saveSaaSHive(h); saveErr != nil {
-				s.logger.Warn("failed to persist hive error status", "hive_id", hiveID, "error", saveErr)
-			}
-			s.logger.Error("no cluster config for provisioning", "hive_id", hiveID, "cluster_id", h.ClusterID)
-			return
-		}
-		if err := provisionHive(h, &provisionReq, cluster, s.appKeysByAppID(), s.logger); err != nil {
-			h.Status = "error"
-			h.Error = err.Error()
-			if saveErr := saveSaaSHive(h); saveErr != nil {
-				s.logger.Warn("failed to persist hive error status", "hive_id", hiveID, "error", saveErr)
-			}
-			s.logger.Warn("hosted hive provision failed", "hive_id", hiveID, "error", err)
-			return
-		}
-		h.Status = "provisioning"
-		if saveErr := saveSaaSHive(h); saveErr != nil {
-			s.logger.Warn("failed to persist hive provisioning status", "hive_id", hiveID, "error", saveErr)
-		}
+		s.runProvisionJob(&provisionHiveRecord, &provisionReq)
 	})
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1702,8 +1774,54 @@ func (s *HubServer) handleOpenHive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve the spoke's base URL: prefer the heartbeat-reported dashboard URL
-	// (correct for firewalled spokes), fall back to the hub-reachable-cluster host pattern.
+	base := s.openHiveBaseURL(id)
+	if base == "" {
+		http.Error(w, `{"error":"hive has no reachable dashboard URL yet"}`, http.StatusConflict)
+		return
+	}
+
+	// Access gate: only the owner, an authorized user, or the hub admin may open
+	// the spoke. The role we pass is advisory — the spoke re-checks its own
+	// allowlist and uses that role authoritatively.
+	role, ok := openHiveRole(username, id)
+	if !ok {
+		http.Error(w, `{"error":"access denied"}`, http.StatusForbidden)
+		return
+	}
+
+	// Upgrade/startup gate (#20912): only AFTER the access check, so a caller
+	// with no access to this hive never learns whether it is up, upgrading or
+	// on which version. When the spoke is not serving, the hub answers with its
+	// own branded page instead of handing the browser to a router error page.
+	if r.URL.Query().Get(openGateBypassParam) == "" {
+		if st := s.openGateStatus(r.Context(), id, base); !st.Ready {
+			s.writeOpenGatePage(w, r, id, st)
+			return
+		}
+	}
+
+	// Mint the handoff token. Without a hub secret we can't sign one, so fall
+	// back to a plain dashboard redirect (spoke will prompt for login).
+	//
+	// Ed25519-only: every v4 spoke verifies SSO handoff tokens with an Ed25519
+	// PUBLIC key (see MintSSOToken/VerifySSOToken in sso.go). There is no
+	// per-hive branching or legacy symmetric fallback here — the hub always
+	// mints with its Ed25519 signing seed, and a spoke that cannot verify
+	// Ed25519 tokens simply falls through to the plain dashboard redirect below.
+	if s.hubSecret != "" {
+		if tok := spoke.MintSSOTokenWithGitHubLink(s.ssoSigningSeedForHive(id, time.Now()), username, role, id, s.ssoGitHubLinkForRequest(r, username), time.Now()); tok != "" {
+			http.Redirect(w, r, base+"/sso?token="+url.QueryEscape(tok), http.StatusSeeOther)
+			return
+		}
+	}
+	http.Redirect(w, r, base+"/", http.StatusSeeOther)
+}
+
+// openHiveBaseURL resolves the spoke base URL /open hands the browser to, with
+// no trailing slash, or "" when the hive has none yet. It prefers the
+// heartbeat-reported dashboard URL (correct for firewalled spokes) and falls
+// back to the hub-reachable-cluster host pattern.
+func (s *HubServer) openHiveBaseURL(id string) string {
 	base := ""
 	s.mu.RLock()
 	for i := range s.registry.Hives {
@@ -1724,51 +1842,27 @@ func (s *HubServer) handleOpenHive(w http.ResponseWriter, r *http.Request) {
 	if base == "" && (strings.HasPrefix(id, "hosted-") || strings.HasPrefix(id, "saas-")) {
 		base = s.placeholderHostURL(id)
 	}
-	if base == "" {
-		http.Error(w, `{"error":"hive has no reachable dashboard URL yet"}`, http.StatusConflict)
-		return
-	}
-	base = strings.TrimRight(base, "/")
+	return strings.TrimRight(base, "/")
+}
 
-	// Access gate: only the owner, an authorized user, or the hub admin may open
-	// the spoke. The role we pass is advisory — the spoke re-checks its own
-	// allowlist and uses that role authoritatively.
-	// Every branch below either assigns role or rejects the request, so no
-	// initializer is needed (and ineffassign flags one as dead).
-	var role string
+// openHiveRole is the /open access gate: the owner, an authorized user, or the
+// hub admin may open the spoke. It returns the advisory role to put in the SSO
+// token and whether access is allowed at all.
+func openHiveRole(username, id string) (string, bool) {
 	if isHubAdmin(username) {
-		role = saasRoleOwner
-	} else {
-		user := loadSaaSUser(username)
-		if user == nil {
-			http.Error(w, `{"error":"access denied"}`, http.StatusForbidden)
-			return
-		}
-		if h := loadSaaSHive(id); h != nil && canonicalEqual(h.Owner, username) {
-			role = saasRoleOwner
-		} else if r, ok := user.Hives[id]; ok {
-			role = r
-		} else {
-			http.Error(w, `{"error":"access denied"}`, http.StatusForbidden)
-			return
-		}
+		return saasRoleOwner, true
 	}
-
-	// Mint the handoff token. Without a hub secret we can't sign one, so fall
-	// back to a plain dashboard redirect (spoke will prompt for login).
-	//
-	// Ed25519-only: every v4 spoke verifies SSO handoff tokens with an Ed25519
-	// PUBLIC key (see MintSSOToken/VerifySSOToken in sso.go). There is no
-	// per-hive branching or legacy symmetric fallback here — the hub always
-	// mints with its Ed25519 signing seed, and a spoke that cannot verify
-	// Ed25519 tokens simply falls through to the plain dashboard redirect below.
-	if s.hubSecret != "" {
-		if tok := MintSSOToken(s.ssoSigningSeed(), username, role, id, time.Now()); tok != "" {
-			http.Redirect(w, r, base+"/sso?token="+url.QueryEscape(tok), http.StatusSeeOther)
-			return
-		}
+	user := loadSaaSUser(username)
+	if user == nil {
+		return "", false
 	}
-	http.Redirect(w, r, base+"/", http.StatusSeeOther)
+	if h := loadSaaSHive(id); h != nil && canonicalEqual(h.Owner, username) {
+		return saasRoleOwner, true
+	}
+	if role, ok := user.Hives[id]; ok {
+		return role, true
+	}
+	return "", false
 }
 
 func (s *HubServer) handleDeleteHive(w http.ResponseWriter, r *http.Request) {
@@ -1899,7 +1993,13 @@ func (s *HubServer) handleToggleVisibility(w http.ResponseWriter, r *http.Reques
 
 	h := loadSaaSHive(id)
 	if h == nil {
-		http.Error(w, `{"error":"hive not found — only hosted hives can be toggled from here"}`, http.StatusNotFound)
+		// Self-service (byo-) hives have no SaaS record; their owner toggles
+		// visibility on the self-service record instead (#23411).
+		if IsSelfServiceHiveID(id) {
+			s.toggleSelfServiceVisibility(w, r, id, username)
+			return
+		}
+		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
 		return
 	}
 	if !userIsHiveOwner(username, h) {
@@ -2051,7 +2151,10 @@ func (s *HubServer) handleResetAgentRestarts(w http.ResponseWriter, r *http.Requ
 	}
 	h := loadSaaSHive(id)
 	if h == nil {
-		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
+		// The hive may well be on the page: a spoke registered by heartbeat
+		// has a registry entry but no SaaS record to store the reset in.
+		// Say what to do instead of "hive not found" (#20454).
+		http.Error(w, `{"error":"this hive was not provisioned by this hub; reset the restart counter on the hive's own dashboard"}`, http.StatusNotFound)
 		return
 	}
 	if !userIsHiveOwner(username, h) {
@@ -2131,6 +2234,13 @@ func (s *HubServer) pushVisibilityToSpoke(id string, isPublic bool) {
 // loopback httptest server; production always uses isPrivateURL.
 var hiveConfigSSRFGuard = isPrivateURL
 
+// hiveConfigTransport dials only an address hiveConfigSSRFGuard passed, so a
+// DashboardURL whose name rebinds after the guard ran is refused at dial time
+// (#18992).
+var hiveConfigTransport = pinnedFetchTransport(func(ctx context.Context, rawURL string) bool {
+	return hiveConfigSSRFGuard(ctx, rawURL)
+})
+
 func (s *HubServer) handleProxyHiveConfig(w http.ResponseWriter, r *http.Request) {
 	hiveID := r.PathValue("hiveID")
 	caller := s.getAuthUser(r)
@@ -2177,6 +2287,7 @@ func (s *HubServer) handleProxyHiveConfig(w http.ResponseWriter, r *http.Request
 		// Do NOT follow redirects — a 30x could send us from a public
 		// DashboardURL to an internal host, re-opening the SSRF the guard closes.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport:     hiveConfigTransport,
 	}
 	resp, err := client.Get(strings.TrimRight(dashURL, "/") + "/api/config/download")
 	if err != nil {
@@ -2264,31 +2375,7 @@ func (s *HubServer) handleDibsRepos(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.RUnlock()
 	for _, sh := range listSaaSHives() {
-		// GitHub family only — the pkg/forge adapters (gitlab/gitea) never
-		// point at github.com repos.
-		if sh.Forge != "" && sh.Forge != "github" {
-			continue
-		}
-		// "" and "github.com" both mean public GitHub; anything else is a
-		// real GHE host and excludes the hive. Production meta.json records
-		// carry the explicit "github.com" the spoke heartbeats (#4233).
-		explicitPublicHost := sh.GitHubHost != "" && sameGitHubHost(sh.GitHubHost, publicGitHubHost)
-		if sh.GitHubHost != "" && !explicitPublicHost {
-			continue
-		}
-		// A GHE pin elsewhere in the resolution chain (hive-level
-		// github_base_url, or the cluster default) also excludes — except
-		// that an explicit github.com github_host outranks the CLUSTER
-		// fallback: the host is spoke-reported truth, the cluster value only
-		// a default for hives that never said.
-		cluster := s.clusters[sh.ClusterID]
-		if explicitPublicHost {
-			cluster = ClusterConfig{}
-		}
-		if effectiveGitHubBaseURL(&sh, &cluster) != "" {
-			continue
-		}
-		if sh.Org == "" || strings.HasPrefix(sh.Org, placeholderOrgPrefix) {
+		if !s.saasHiveOnPublicGitHub(&sh) {
 			continue
 		}
 		// Same stable-key normalization as handleSaaSWhoami, so the two
@@ -2309,17 +2396,7 @@ func (s *HubServer) handleDibsRepos(w http.ResponseWriter, r *http.Request) {
 		if base != "" && !isPrivateURL(r.Context(), base) {
 			contributeURL = strings.TrimRight(base, "/") + "/contribute"
 		}
-		for _, repo := range append([]string{sh.PrimaryRepo}, sh.Repos...) {
-			if repo == "" {
-				continue
-			}
-			// A primary_repo may already carry "owner/repo" (GHE/legacy
-			// records do) — that pair IS the repo ID; otherwise the hive's
-			// org is the owner half.
-			repoID := repo
-			if !strings.Contains(repo, "/") {
-				repoID = sh.Org + "/" + repo
-			}
+		for _, repoID := range saasHiveRepoIDs(&sh) {
 			if seen[repoID] {
 				continue
 			}
@@ -2346,4 +2423,71 @@ func (s *HubServer) handleDibsRepos(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(entries); err != nil {
 		s.logger.Warn("dibs repos: encoding response", "error", err)
 	}
+}
+
+// saasHiveOnPublicGitHub reports whether a hive's repos live on public
+// github.com under a real assigned org. It is the hive half of the DIBS
+// inclusion rules above, shared with the LFX Insights project derivation
+// (affiliation_lfx_projects.go), so both read "public" the same way.
+func (s *HubServer) saasHiveOnPublicGitHub(sh *SaaSHive) bool {
+	return s.saasHivePublicGitHubSkip(sh) == ""
+}
+
+// Why saasHivePublicGitHubSkip leaves a hive out. The LFX Insights admin
+// report counts hives by these reasons.
+const (
+	hiveSkipOtherForge  = "other_forge"
+	hiveSkipGHE         = "ghe"
+	hiveSkipPlaceholder = "placeholder"
+)
+
+// saasHivePublicGitHubSkip is saasHiveOnPublicGitHub with the reason: "" when
+// the hive is on public github.com under a real org, else why not.
+func (s *HubServer) saasHivePublicGitHubSkip(sh *SaaSHive) string {
+	// GitHub family only — the pkg/forge adapters (gitlab/gitea) never
+	// point at github.com repos.
+	if sh.Forge != "" && sh.Forge != "github" {
+		return hiveSkipOtherForge
+	}
+	// "" and "github.com" both mean public GitHub; anything else is a
+	// real GHE host and excludes the hive. Production meta.json records
+	// carry the explicit "github.com" the spoke heartbeats (#4233).
+	explicitPublicHost := sh.GitHubHost != "" && sameGitHubHost(sh.GitHubHost, publicGitHubHost)
+	if sh.GitHubHost != "" && !explicitPublicHost {
+		return hiveSkipGHE
+	}
+	// A GHE pin elsewhere in the resolution chain (hive-level
+	// github_base_url, or the cluster default) also excludes — except
+	// that an explicit github.com github_host outranks the CLUSTER
+	// fallback: the host is spoke-reported truth, the cluster value only
+	// a default for hives that never said.
+	cluster := s.clusters[sh.ClusterID]
+	if explicitPublicHost {
+		cluster = ClusterConfig{}
+	}
+	if effectiveGitHubBaseURL(sh, &cluster) != "" {
+		return hiveSkipGHE
+	}
+	if sh.Org == "" || strings.HasPrefix(sh.Org, placeholderOrgPrefix) {
+		return hiveSkipPlaceholder
+	}
+	return ""
+}
+
+// saasHiveRepoIDs lists a hive's repos as "owner/repo" IDs, primary first.
+// A primary_repo may already carry "owner/repo" (GHE/legacy records do);
+// that pair IS the repo ID, otherwise the hive's org is the owner half.
+func saasHiveRepoIDs(sh *SaaSHive) []string {
+	var out []string
+	for _, repo := range append([]string{sh.PrimaryRepo}, sh.Repos...) {
+		if repo == "" {
+			continue
+		}
+		repoID := repo
+		if !strings.Contains(repo, "/") {
+			repoID = sh.Org + "/" + repo
+		}
+		out = append(out, repoID)
+	}
+	return out
 }

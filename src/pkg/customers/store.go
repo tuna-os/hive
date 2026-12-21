@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -68,6 +69,20 @@ type Store struct {
 	// saved is the bytes last written, so an unchanged store is not
 	// rewritten.
 	saved []byte
+	// colony mirrors every change into colony.db (the colony store); nil
+	// with no colony.db attached. See colony.go.
+	colony *Colony
+	// pendingForget holds, during one change, the people Forget removed and
+	// the tombstones it wrote for them, so the colony half forgets rather
+	// than keeps a merged-away record.
+	pendingForget map[string][]string
+}
+
+// Colony is the colony mirror, or nil in json mode.
+func (s *Store) Colony() *Colony {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.colony
 }
 
 // Open opens <dir>/people.json, creating dir if needed. A missing file is
@@ -203,17 +218,53 @@ func (s *Store) restoreLocked(sn snapshot) {
 func (s *Store) change(fn func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer func() { s.pendingForget = nil }()
 	sn := s.snapshotLocked()
 	if err := fn(); err != nil {
 		s.restoreLocked(sn)
 		return err
 	}
 	s.reindexLocked()
+	if s.colony.colonyOnly() {
+		// colony-only: one colony transaction, and no people.json.
+		if err := s.saveColonyOnlyLocked(sn); err != nil {
+			s.restoreLocked(sn)
+			return err
+		}
+		return nil
+	}
+	before := s.saved
 	if err := s.saveLocked(); err != nil {
 		s.restoreLocked(sn)
 		return err
 	}
+	if s.colony != nil && !bytes.Equal(before, s.saved) {
+		// people.json is written first and stays the rollback copy; the
+		// colony write follows.
+		changed, gone := s.diffLocked(sn)
+		s.colony.mirrorPeople(changed, gone, s.pendingForget, s.saved, s.forgottenLocked)
+	}
 	return nil
+}
+
+// diffLocked lists the people whose colony-held part changed since sn, and
+// the ids that left the store.
+func (s *Store) diffLocked(sn snapshot) (changed []Person, gone []string) {
+	for id, p := range s.people {
+		old, ok := sn.people[id]
+		if ok && old.Status == p.Status && reflect.DeepEqual(old.Identities, p.Identities) && reflect.DeepEqual(old.Profile, p.Profile) {
+			continue
+		}
+		changed = append(changed, clonePerson(p))
+	}
+	for id := range sn.people {
+		if _, ok := s.people[id]; !ok {
+			gone = append(gone, id)
+		}
+	}
+	sort.Slice(changed, func(i, j int) bool { return changed[i].ID < changed[j].ID })
+	sort.Strings(gone)
+	return changed, gone
 }
 
 // changePerson applies fn to one person and saves.
@@ -525,39 +576,351 @@ func (s *Store) SetNotes(id, notes string) (Person, error) {
 	})
 }
 
+// SetProfileField sets one profile field by hand. An empty value clears it
+// and keeps the manual mark, so the automatic source does not refill what a
+// person removed. A country is read as an ISO code or a country name. Setting
+// the location re-derives an automatic country from it.
+func (s *Store) SetProfileField(id, field, value, by string) (Person, error) {
+	value, err := cleanText(value, MaxProfileFieldLen, false)
+	if err != nil {
+		return Person{}, err
+	}
+	if field == FieldCountry && value != "" {
+		if value = CountryFromInput(value); value == "" {
+			return Person{}, fmt.Errorf("%w: not a country", ErrInvalid)
+		}
+	}
+	return s.changePerson(id, func(p *Person) error {
+		f := p.Profile.Field(field)
+		if f == nil {
+			return fmt.Errorf("%w: unknown profile field", ErrInvalid)
+		}
+		*f = ProfileField{Value: value, Source: SourceManual, At: s.now(), By: by}
+		if field == FieldLocation {
+			deriveAutoCountry(p, s.now())
+		}
+		return nil
+	})
+}
+
+// ResetProfileField hands a field back to the automatic source: it is
+// emptied and the next accept-time fetch may fill it. A country is derived
+// again at once from the location the profile already holds.
+func (s *Store) ResetProfileField(id, field string) (Person, error) {
+	return s.changePerson(id, func(p *Person) error {
+		f := p.Profile.Field(field)
+		if f == nil {
+			return fmt.Errorf("%w: unknown profile field", ErrInvalid)
+		}
+		*f = ProfileField{}
+		deriveAutoCountry(p, s.now())
+		return nil
+	})
+}
+
+// deriveAutoCountry keeps an automatic country in step with the location: it
+// fills or updates it from DeriveCountry, and drops one the location no longer
+// supports. A country a person set or cleared, or one from the hub, is never
+// touched, except that a location-derived country replaces a hub derived or
+// admin-set one (forge public > hub derived, #19306). It reports
+// whether anything changed.
+func deriveAutoCountry(p *Person, now time.Time) bool {
+	c := &p.Profile.Country
+	if c.Source == SourceManual || (c.Source == SourceHub && !HubValueYieldsToForge(*c)) {
+		return false
+	}
+	code := DeriveCountry(p.Profile.Location.Value)
+	if c.Source == SourceHub && code == "" {
+		// A hub derived or admin-set country is not the location's to drop.
+		return false
+	}
+	if code == c.Value {
+		return false
+	}
+	if code == "" {
+		*c = ProfileField{}
+		return true
+	}
+	*c = ProfileField{Value: code, Source: SourceAuto, Rule: CountryRuleLocation, At: now}
+	return true
+}
+
+// DismissAffiliation remembers a refused affiliation suggestion so it is not
+// offered again. The list is bounded; the oldest refusal is forgotten first.
+func (s *Store) DismissAffiliation(id, value string) (Person, error) {
+	value, err := cleanText(value, MaxProfileFieldLen, false)
+	if err != nil {
+		return Person{}, err
+	}
+	key := strings.ToLower(value)
+	if key == "" {
+		return Person{}, fmt.Errorf("%w: empty affiliation", ErrInvalid)
+	}
+	return s.changePerson(id, func(p *Person) error {
+		// Dismissing an auto-accepted organization clears it as well.
+		if org := p.Profile.Organization; org.Source == SourceAuto && org.Rule == AffiliationAutoAcceptedGitdm &&
+			strings.ToLower(org.Value) == key {
+			p.Profile.Organization = ProfileField{}
+		}
+		if affiliationDismissed(p.Profile, key) {
+			return nil
+		}
+		d := append(p.Profile.DismissedAffiliations, key)
+		if len(d) > MaxDismissedAffiliations {
+			d = d[len(d)-MaxDismissedAffiliations:]
+		}
+		p.Profile.DismissedAffiliations = d
+		return nil
+	})
+}
+
+// ApplyAutoProfile fills profile fields from a public GitHub profile. It
+// only writes a field a person has not set (manual) and the hub did not fill
+// (hub), only with a non-empty value, derives the country from the location,
+// and reports whether anything changed.
+func (s *Store) ApplyAutoProfile(id string, values map[string]string) (Person, bool, error) {
+	changed := false
+	p, err := s.changePerson(id, func(p *Person) error {
+		for _, name := range ProfileFields {
+			f := p.Profile.Field(name)
+			v, err := cleanText(values[name], MaxProfileFieldLen, false)
+			if err != nil || v == "" || f.Source == SourceManual || (f.Source == SourceHub && !HubValueYieldsToForge(*f)) || f.Value == v {
+				continue
+			}
+			*f = ProfileField{Value: v, Source: SourceAuto, Rule: ProfileSourceGitHub, At: s.now()}
+			changed = true
+		}
+		if deriveAutoCountry(p, s.now()) {
+			changed = true
+		}
+		return nil
+	})
+	return p, changed, err
+}
+
+// Hub rules for values the person entered themselves (#19319 labels hub
+// values by who supplied them). Precedence: a value set here by hand, then
+// one the person entered on the hub, then the person's public forge profile,
+// then a hub value the hub derived or an admin set.
+const (
+	hubRulePersonEntered = "hub_person"
+	hubRuleUnrecorded    = "hub_unrecorded"
+)
+
+// hubYieldsToForge reports whether a hub field may be replaced by the
+// person's public forge profile: only a value the hub labeled as derived or
+// admin-set. A consented or person-entered value, an unlabeled one and one
+// saved before the hub recorded its source are kept.
+func hubYieldsToForge(f ProfileField) bool {
+	switch f.Rule {
+	case "", ProfileSourceHub, hubRulePersonEntered, hubRuleUnrecorded:
+		return false
+	}
+	return f.Source == SourceHub
+}
+
+// ProfileFillValue is one field value the profile fill read, with where it
+// came from.
+type ProfileFillValue struct {
+	Value  string
+	Source string // a ProfileSource* rule
+	Login  string
+}
+
+// profileFillFields are the fields a forge profile may fill. The country is
+// never read from a forge: it is derived from the location.
+var profileFillFields = []string{FieldRealName, FieldOrganization, FieldLocation}
+
+// ApplyProfileFill writes one profile-fill lookup to a person and records the
+// fetch. Rules, each pinned by profilefill_test.go:
+//   - A manual field, and a hub value the person entered or consented to, is
+//     never touched. A hub value the hub derived or an admin set yields to a
+//     non-empty forge value (hubYieldsToForge).
+//   - An empty field is filled.
+//   - An automatic field a source that answered this time filled before is
+//     the fill's own: it is updated, or cleared when that source no longer
+//     publishes it. Any other non-empty field is kept.
+//   - The country is derived again from the location.
+//
+// values is already merged in source priority order. It reports whether a
+// field changed, and records an "unchanged" fetch that changed a field as
+// "filled".
+func (s *Store) ApplyProfileFill(id string, values map[string]ProfileFillValue, fetch ProfileFetch) (Person, bool, error) {
+	changed := false
+	answered := map[string]bool{}
+	for _, src := range fetch.Sources {
+		answered[src] = true
+	}
+	p, err := s.changePerson(id, func(p *Person) error {
+		for _, name := range profileFillFields {
+			f := p.Profile.Field(name)
+			if f.Source == SourceManual || (f.Source == SourceHub && !hubYieldsToForge(*f)) {
+				continue
+			}
+			if f.Source == SourceHub {
+				// A hub value the hub derived or an admin set yields to the
+				// person's own public profile: treat it as empty.
+				if strings.TrimSpace(values[name].Value) == "" {
+					continue
+				}
+				*f = ProfileField{}
+			}
+			nv := values[name]
+			v, err := cleanText(nv.Value, MaxProfileFieldLen, false)
+			if err != nil {
+				v = ""
+			}
+			owned := f.Source == SourceAuto && IsForgeProfileRule(f.Rule) && answered[f.Rule]
+			if f.Source == SourceAuto && f.Rule == AffiliationAutoAcceptedGitdm && strings.TrimSpace(values[name].Value) != "" {
+				// The person's own forge company outranks an auto-accepted
+				// gitdm value.
+				*f = ProfileField{}
+			}
+			switch {
+			case v != "" && (f.Value == "" || owned):
+				if f.Value == v && f.Rule == nv.Source && f.Login == nv.Login {
+					continue
+				}
+				*f = ProfileField{Value: v, Source: SourceAuto, Rule: nv.Source, Login: nv.Login, At: fetch.At}
+				changed = true
+			case v == "" && owned && f.Value != "":
+				*f = ProfileField{}
+				changed = true
+			}
+		}
+		if c := p.Profile.Country; c.Source == SourceHub && hubYieldsToForge(c) &&
+			IsForgeProfileRule(p.Profile.Location.Rule) && DeriveCountry(p.Profile.Location.Value) != "" {
+			p.Profile.Country = ProfileField{}
+		}
+		if deriveAutoCountry(p, s.now()) {
+			changed = true
+		}
+		rec := fetch
+		rec.Sources = append([]string(nil), fetch.Sources...)
+		if changed && rec.Outcome == FetchUnchanged {
+			rec.Outcome = FetchFilled
+		}
+		p.Profile.Fetched = &rec
+		return nil
+	})
+	return p, changed, err
+}
+
+// errNoChange makes change roll back a pass that found nothing to write, so
+// the file is not rewritten.
+var errNoChange = errors.New("customers: nothing changed")
+
+// AutoAcceptAffiliation applies the gitdm_high auto-accept policy to one
+// person: it writes the candidate AutoAcceptCandidate picks from enriched
+// into the organization, as an automatic value labelled
+// AffiliationAutoAcceptedGitdm. The rules are checked again under the lock,
+// so an edit made since the caller read the person wins. It reports whether
+// it wrote anything.
+func (s *Store) AutoAcceptAffiliation(id string, enriched []EnrichedAffiliation) (bool, error) {
+	changed := false
+	_, err := s.changePerson(id, func(p *Person) error {
+		if p.Status != StatusCustomer {
+			return errNoChange
+		}
+		cur, ok := AutoAcceptCandidate(*p, enriched, s.now())
+		if !ok {
+			return errNoChange
+		}
+		p.Profile.Organization = ProfileField{Value: cur.Org, Source: SourceAuto, Rule: AffiliationAutoAcceptedGitdm, At: s.now().UTC()}
+		changed = true
+		return nil
+	})
+	if errors.Is(err, errNoChange) {
+		err = nil
+	}
+	return changed, err
+}
+
+// ClearProfileFetched forgets the last profile-fill lookup of every customer,
+// so the next passes refresh everyone ("Refresh from profiles" for all). It
+// returns how many records it cleared.
+func (s *Store) ClearProfileFetched() (int, error) {
+	n := 0
+	err := s.change(func() error {
+		for id, p := range s.people {
+			if p.Profile.Fetched == nil {
+				continue
+			}
+			p.Profile.Fetched = nil
+			s.people[id] = p
+			n++
+		}
+		return nil
+	})
+	return n, err
+}
+
 // Forget deletes a customer and leaves a salted-hash tombstone for each of
 // their confirmed identities, so a later sweep does not rebuild them. An
 // unconfirmed claim is not tombstoned: it may be someone else's. The returned
 // person is what was deleted; the caller removes their edges. Hive-user
 // identities and names are not tombstoned: a dashboard user who signs in
 // again gets a fresh, empty profile.
+//
+// The person also leaves colony.db and the .pre-colony backups, in every
+// store state (#19855): through the mirror with a colony store attached,
+// and otherwise by opening colony.db only if one exists.
 func (s *Store) Forget(id string) (Person, error) {
 	var out Person
+	var tombs []string
+	var forgets map[string][]string
 	err := s.change(func() error {
 		p, ok := s.people[id]
 		if !ok {
 			return ErrNotFound
 		}
 		out = clonePerson(p)
-		for _, i := range p.Identities {
+		tomb := func(i Identity) {
 			if i.Kind == KindName || i.Kind == KindHiveUser || i.Claimed {
-				continue
+				return
 			}
-			s.tombs[s.tombstoneHash(i.Key())] = true
+			h := s.tombstoneHash(i.Key())
+			s.tombs[h] = true
+			tombs = append(tombs, h)
+		}
+		for _, i := range p.Identities {
+			tomb(i)
 		}
 		for _, m := range p.MergedFrom {
 			for _, i := range m.Person.Identities {
-				if i.Kind == KindName || i.Kind == KindHiveUser || i.Claimed {
-					continue
-				}
-				s.tombs[s.tombstoneHash(i.Key())] = true
+				tomb(i)
 			}
 		}
 		delete(s.people, id)
 		s.dropRefsLocked(id)
+		// Everyone merged into the person goes with them: their records
+		// sit in MergedFrom here and, emptied, in colony.db.
+		s.pendingForget = map[string][]string{id: tombs}
+		var merged func(p Person)
+		merged = func(p Person) {
+			for _, m := range p.MergedFrom {
+				s.pendingForget[m.Person.ID] = nil
+				merged(m.Person)
+			}
+		}
+		merged(p)
+		forgets = make(map[string][]string, len(s.pendingForget))
+		for k := range s.pendingForget {
+			forgets[k] = nil
+		}
+		forgets[id] = tombs
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	if s.Colony() == nil {
+		// json mode. A colony.db or backup it cannot reach is recorded and
+		// retried; people.json has forgotten the person either way, so
+		// the forget does not fail here.
+		_ = ForgetOffline(filepath.Dir(s.path), forgets, s.now)
+	}
+	return out, nil
 }
 
 // dropRefsLocked removes the pins and hints that mention an id.

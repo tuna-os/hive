@@ -158,7 +158,9 @@
     // server; verdict and sentinel.rule narrow the returned hits here, since
     // the endpoint facets on them but does not filter by them. Each project
     // card's health badge reads GET /api/repos/{owner}/{repo}/health (#14638);
-    // a 503 there means search is off, so no card shows one.
+    // a 404 there means search is off or no health is computed yet, so no card
+    // shows one. (Never a 503: the hosted Ingress swaps 503 bodies for its
+    // generic "hive unavailable" page, hiding the real reason.)
     var SEARCH_PANE_FACETS = [
       { field: 'kind', label: 'Kind', server: true },
       { field: 'repo', label: 'Repo', server: true },
@@ -191,6 +193,11 @@
       if (r.status === 404 || r.status === 403) { searchPaneSetAvailable(false); return null; }
       let body = null;
       try { body = await r.json(); } catch (e) { body = null; }
+      // The availability probe answers {available:false} when the search
+      // index is disabled — the normal unconfigured case, which the server
+      // now reports quietly (200) instead of the 404 the browser logged as a
+      // console error on every dashboard load.
+      if (body && body.available === false) { searchPaneSetAvailable(false); return null; }
       searchPaneSetAvailable(true);
       if (!r.ok) return { error: (body && body.error) || ('Search failed: HTTP ' + r.status) };
       return { dto: body || {} };
@@ -373,6 +380,8 @@
 
     // GitHub auth health — sticky banner when 401
     const GH_AUTH_POLL_MS = 30000;
+    const GH_AUTH_ALERT_DISMISSED_KEY = 'hive-gh-auth-alert-dismissed';
+    const GH_RATE_ALERT_DISMISSED_KEY = 'hive-gh-rate-alert-dismissed';
     async function checkGhAuth() {
       try {
         const res = await fetch('/api/gh-auth');
@@ -380,10 +389,23 @@
         const el = document.getElementById('gh-auth-alert');
         if (data.ok) {
           el.className = 'gh-auth-alert';
+          sessionStorage.removeItem(GH_AUTH_ALERT_DISMISSED_KEY);
+        } else if (sessionStorage.getItem(GH_AUTH_ALERT_DISMISSED_KEY)) {
+          el.className = 'gh-auth-alert';
         } else {
           el.className = 'gh-auth-alert active';
         }
       } catch (_) { /* dashboard unreachable — different problem */ }
+    }
+    function dismissGhAuthAlert() {
+      sessionStorage.setItem(GH_AUTH_ALERT_DISMISSED_KEY, '1');
+      const el = document.getElementById('gh-auth-alert');
+      if (el) el.className = 'gh-auth-alert';
+    }
+    function dismissGhRateAlert() {
+      sessionStorage.setItem(GH_RATE_ALERT_DISMISSED_KEY, '1');
+      const el = document.getElementById('gh-rate-alert');
+      if (el) { el.className = 'gh-rate-alert'; setIfChanged(el, ''); }
     }
     dashboardScheduleWork('gh-auth-banner', checkGhAuth).catch(console.error);
     dashboardSetInterval('gh-auth-banner', checkGhAuth, GH_AUTH_POLL_MS);
@@ -396,6 +418,7 @@
       const now = Math.floor(Date.now() / 1000);
 
       maybeRefreshGhRateLimits(ghRateLimits);
+      renderGhBudgetChip(ghRateLimits);
       const coreStatus = debugGhRateLimitStatus(core);
       if (coreStatus.limit > 0 && !coreStatus.resetPassed && coreStatus.remainingPct <= GH_RATE_CRITICAL_REMAINING_PCT && core.reset) {
         const resetDate = new Date(core.reset);
@@ -420,6 +443,12 @@
       });
       const activePullbacks = pullbacks.filter(p => now < (p.expiry_epoch || 0));
       if (active.length === 0 && activePullbacks.length === 0) {
+        el.className = 'gh-rate-alert';
+        setIfChanged(el, '');
+        sessionStorage.removeItem(GH_RATE_ALERT_DISMISSED_KEY);
+        return;
+      }
+      if (sessionStorage.getItem(GH_RATE_ALERT_DISMISSED_KEY)) {
         el.className = 'gh-rate-alert';
         setIfChanged(el, '');
         return;
@@ -453,7 +482,9 @@
           ⏸ Pullback (${esc(p.cli || '?')}): paused <strong>${esc(paused)}</strong> — resumes in ${remainMin}m${resetStr}
         </div>`;
       }).join('');
-      setIfChanged(el, `<div class="gh-rate-alert-title">GitHub API Rate Limit (${active.length} agent${active.length > 1 ? 's' : ''})</div>${items}${pullbackHtml}`);
+      const hint = '<div class="gh-rate-alert-hint">Agents resume on their own when the quota resets; no action is needed unless this persists.</div>';
+      const dismiss = '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="dismissGhRateAlert" title="Dismiss until the rate limit clears">Dismiss</button>';
+      setIfChanged(el, `<div class="gh-rate-alert-title">GitHub API Rate Limit (${active.length} agent${active.length > 1 ? 's' : ''}) ${dismiss}</div>${items}${hint}${pullbackHtml}`);
       stopSystemAlertLinkClicks(el);
     }
 
@@ -474,7 +505,7 @@
         if (!res.ok) return;
         const fresh = await res.json();
         if (!fresh || !fresh.core || !window._lastStatus) return;
-        window._lastStatus.ghRateLimits = Object.assign({}, window._lastStatus.ghRateLimits || {}, { core: fresh.core, etag_cache: fresh.etag_cache, top_consumers: fresh.top_consumers, api_budget: fresh.api_budget || fresh.apiBudget });
+        window._lastStatus.ghRateLimits = Object.assign({}, window._lastStatus.ghRateLimits || {}, { core: fresh.core, etag_cache: fresh.etag_cache, top_consumers: fresh.top_consumers, api_budget: fresh.api_budget || fresh.apiBudget, projection: fresh.projection || null, projection_reason: fresh.projection_reason || '' });
         window._lastStatus.api_budget = fresh.api_budget || fresh.apiBudget || window._lastStatus.api_budget;
         renderGhRateLimits(window._lastStatus.ghRateLimits);
         renderDebugSection();
@@ -494,6 +525,9 @@
 
     // Skip innerHTML assignment when content hasn't changed — prevents
     // DOM reflow that causes scroll position to jump on SSE updates.
+    // Returns whether it wrote, so callers can skip post-render DOM work.
     function setIfChanged(el, html) {
-      if (el.innerHTML !== html) el.innerHTML = html;
+      if (el.innerHTML === html) return false;
+      el.innerHTML = html;
+      return true;
     }

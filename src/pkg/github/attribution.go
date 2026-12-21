@@ -16,9 +16,29 @@ import (
 )
 
 // AttributionTrailerPrefix opens the visible trailer line. Neutral wording,
-// stable and greppable — also the marker AppendTrailer uses to avoid stacking
-// a second trailer onto a retried request.
-const AttributionTrailerPrefix = "— hive:"
+// stable and greppable, also the marker AppendTrailer uses to avoid stacking
+// a second trailer onto a retried request. It is a plain-ASCII "-- " because
+// em-dashes are never allowed in text hive writes.
+const AttributionTrailerPrefix = "-- hive:"
+
+// LegacyAttributionTrailerPrefix is the em-dash spelling of the trailer that
+// hive wrote before the plain-ASCII rule. Readers must keep recognising it:
+// thousands of PRs and issues already carry it. Writers never emit it.
+const LegacyAttributionTrailerPrefix = "\u2014 hive:"
+
+// trailerPrefixes lists every spelling a reader must accept, current first.
+var trailerPrefixes = []string{AttributionTrailerPrefix, LegacyAttributionTrailerPrefix}
+
+// HasAttributionTrailerPrefix reports whether s starts with either spelling of
+// the trailer prefix, and which one.
+func HasAttributionTrailerPrefix(s string) (string, bool) {
+	for _, p := range trailerPrefixes {
+		if strings.HasPrefix(s, p) {
+			return p, true
+		}
+	}
+	return "", false
+}
 
 // Audit action names for creation events, following the audit log's
 // snake_case action convention (cf. "config_governor_health").
@@ -49,14 +69,47 @@ const (
 	// issue-create whose body is a dedupe checklist with nothing actionable
 	// in it (hivecommons/hive#15381).
 	AuditActionAgentIssueEmptyAdvisoryRefused = "agent_issue_empty_advisory_refused"
+	// AuditActionAgentIssueWritingIncomplete: with
+	// issues.write_for_floor_tier on, the relay filed a new agent-written
+	// work item that lacks a part of the writing checklist (file
+	// references, tests, out of scope) and added a note naming them. The
+	// issue is always filed; detail names the recent contributor models it
+	// was written for and the missing parts. The value keeps its first
+	// name, like the setting's key, so audit filters set on it keep working.
+	AuditActionAgentIssueWritingIncomplete = "agent_issue_floor_tier_incomplete"
+	// AuditActionAgentIssueRepeatBreakdownRefused: the relay refused a child
+	// issue for a parent whose earlier breakdown still has open children
+	// (hivecommons/hive#21062).
+	AuditActionAgentIssueRepeatBreakdownRefused = "agent_issue_repeat_breakdown_refused"
+	// AuditActionAgentIssueFolded: the issue-request watcher folded an agent
+	// finding into an open twin as a <!-- hive-finding-folded --> comment
+	// instead of filing it (hivecommons/hive#24287). Target is the twin;
+	// detail carries folded_title (quoted) and reason (subject, file_set or
+	// component:<path>). Recorded alongside agent_issue_created
+	// consolidated=true, and only when this request wrote the fold: a
+	// re-file that a marked human-filed twin absorbs silently records nothing.
+	AuditActionAgentIssueFolded = "agent_issue_folded"
 	// AuditActionHiveIssueCreated is the audit action recorded when the hive
 	// itself creates an issue (advisory issue, ACMM-gap issue).
 	AuditActionHiveIssueCreated = "hive_issue_created"
+	// AuditActionHiveIssueReused is the audit action recorded when the hive's
+	// ACMM-gap filing reuses a matching open issue instead of creating one —
+	// a GitHub consolidate-open match or a Linear FindOpenIssue match
+	// (hivecommons/hive#25074). It is deliberately NOT
+	// AuditActionHiveIssueCreated: the hive did not create the issue, and the
+	// issue-created throughput counts must not count a reuse.
+	AuditActionHiveIssueReused = "hive_issue_reused"
 	// AuditActionPRMerged is the audit action recorded when the hive merges a
 	// PR as the App bot over REST (MergePR). It closes the create→merge loop on
 	// the dashboard audit log: issue created → PR created → PR merged. Detail
 	// carries path= naming which hive path merged it (see PRAuditPath*).
 	AuditActionPRMerged = "pr_merged"
+	// AuditActionPromotionDecision records one auto_merge.promotions
+	// decision on a branch-promotion pull request (promotion.go): the
+	// sentinel's content exemption, the promotion lane's merge, or its
+	// refusal because the live tree check failed right before the merge.
+	// Detail carries decision=, head=, source=, source_sha= and tree=.
+	AuditActionPromotionDecision = "promotion_decision"
 	// AuditActionReleaseCreated is the audit action recorded when an eligible
 	// owner approval makes the hub create a GitHub release.
 	AuditActionReleaseCreated = "release_created"
@@ -99,10 +152,31 @@ const (
 	// downgrades a Hive-authored non-risk engineering decision request from
 	// stage/085 parking to the ordinary actionable path.
 	AuditActionAgentIssueDecisionResolved = "agent_issue_decision_resolved"
+	// AuditActionGateProposalStaleNoted is recorded when the stale
+	// gate-proposal sweep posts or refreshes its note on a gate proposal
+	// parked past decisions.gate_proposal.stale_after with no owner-only
+	// rationale and no implementing pull request (hivecommons/hive#24267).
+	// The detail carries outcome (created/updated) and parked_since; nothing
+	// is recorded when the note was skipped, unchanged or held by the
+	// write-back gate.
+	AuditActionGateProposalStaleNoted = "gate_proposal_stale_noted"
+	// AuditActionFiledForHelpCloseReleased is recorded when the
+	// filed-for-help close-release sweep strips a `hive:filed-for-help`
+	// marker from an issue that has closed (hivecommons/hive#24307), so the
+	// gates that read the marker live stop parking the PRs it held at
+	// stage/085. The detail carries the filer the marker named; nothing is
+	// recorded when the marker was absent, the issue was open again, or the
+	// write-back gate held the release.
+	AuditActionFiledForHelpCloseReleased = "filed_for_help_close_released"
 	// AuditActionAgentReviewRequested is recorded when the issue-request
 	// watcher asks users and/or teams to review a PR on an agent's behalf
 	// (kind "request_review", #9587). The detail carries who was asked.
 	AuditActionAgentReviewRequested = "agent_review_requested"
+	// AuditActionAgentPREdited is recorded when the issue-request watcher
+	// replaces the title and/or body of a hive-authored PR on an agent's
+	// behalf (kind "edit_pr", #19399). The detail names the fields edited,
+	// not their text.
+	AuditActionAgentPREdited = "agent_pr_edited"
 	// AuditActionAgentBranchPushed is recorded when the push-branch-request
 	// watcher pushes an agent's local branch to GitHub on its behalf (op
 	// push_branch, #9587). The detail carries the branch and the pushed
@@ -130,6 +204,13 @@ const (
 	// AuditActionSentinelBlockedApproval records an approval/LGTM path refused
 	// because the configured sentinel alert label is present.
 	AuditActionSentinelBlockedApproval = "sentinel-blocked-approval"
+	// AuditActionPRReviewDismissed records the hive dismissing the App's own
+	// standing CHANGES_REQUESTED review on a repo that set review_event:
+	// request_changes (hivecommons/hive#20137). The review relay records it
+	// when a later non-blocking verdict on a newer head cleared it (detail:
+	// review_id=, head=); the automerge sweep records it when a trusted
+	// person approved the current head (detail: review_id=, head=, approver=).
+	AuditActionPRReviewDismissed = "pr_review_dismissed"
 	// AuditActionReviewLabelGateRefused records a hive-review relay request
 	// refused because the PR carries none of review.require_labels.
 	AuditActionReviewLabelGateRefused = "review_label_gate_refused"
@@ -163,7 +244,7 @@ const (
 	// counted as relay merges.
 	PRAuditPathForge = "forge"
 	// PRAuditPathDashboard marks a merge an operator asked for from the
-	// dashboard's activity monitor ("Merge now as maintainer" on a
+	// dashboard's activity monitor ("Merge PR…" on a
 	// Ready-for-human-merge row, hivecommons/hive#15078): the hive's App
 	// performs it, the audit line names the person.
 	PRAuditPathDashboard = "dashboard"
@@ -186,6 +267,7 @@ const (
 const (
 	backendBob     = "bob"      // IBM bobshell CLI; the binary is `bob`
 	backendLiteLLM = "litellm"  // Claude Code pointed at a LiteLLM proxy
+	backendCopilot = "copilot"  // GitHub Copilot CLI
 	toolBobshell   = "bobshell" // display name for the bob binary's version
 	binaryClaude   = "claude"
 	// bobAutoModel mirrors the dashboard's cli_models.go bobAutoModel: bob
@@ -194,7 +276,57 @@ const (
 	// model actually served the session) is a known follow-up, deliberately
 	// out of scope here.
 	bobAutoModel = "auto"
+	// copilotAutoModel mirrors the dashboard's cli_models.go copilotAutoModel:
+	// `copilot --model auto` is Copilot Fusion (Auto), where the CLI picks the
+	// concrete model per task. The trailer renders it as "auto(cli)" so a
+	// reader can tell the CLI resolved the model rather than the value being a
+	// placeholder (#23915).
+	copilotAutoModel = "auto"
+	// copilotCLIResolvedSuffix marks a model the CLI resolves itself, e.g.
+	// "auto(cli)".
+	copilotCLIResolvedSuffix = "(cli)"
+	// fusionTierUnknown is the recorded value for a Copilot Fusion run whose
+	// tier the relay could not read, so a missing tier never reads as
+	// "standard" (#23915).
+	fusionTierUnknown = "unknown"
 )
+
+// renderRequestedModel renders the model descriptor for the trailer. Copilot
+// Fusion (Auto) is the one case where a bare "auto" reads like a defect: the
+// CLI chose the concrete model, so the trailer says so explicitly (#23915).
+// Every other value passes through unchanged.
+func renderRequestedModel(backend, model string) string {
+	m := strings.TrimSpace(model)
+	if backend == backendCopilot && strings.EqualFold(m, copilotAutoModel) {
+		return copilotAutoModel + copilotCLIResolvedSuffix
+	}
+	return m
+}
+
+// isCopilotFusionRun reports whether the invocation is Copilot Fusion (Auto),
+// where the model identity includes the Fusion tier (#23915). A model already
+// rendered with the CLI-resolved suffix is still Fusion.
+func isCopilotFusionRun(backend, model string) bool {
+	if backend != backendCopilot {
+		return false
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	m = strings.TrimSuffix(m, copilotCLIResolvedSuffix)
+	return m == copilotAutoModel
+}
+
+// fusionTierFor renders the fusion_tier value: the tier a relay reported, or
+// an explicit "unknown" for a Fusion run whose tier it could not read. Empty
+// for a non-Fusion run, which omits the key entirely.
+func fusionTierFor(backend, model, tier string) string {
+	if t := strings.TrimSpace(tier); t != "" {
+		return t
+	}
+	if isCopilotFusionRun(backend, model) {
+		return fusionTierUnknown
+	}
+	return ""
+}
 
 // InvocationMeta is the launch-time metadata the hive knows about what it
 // invoked. Fields left empty are OMITTED from the trailer and audit detail —
@@ -213,6 +345,14 @@ type InvocationMeta struct {
 	// Effort is the reasoning effort (e.g. "low", "medium", "high", "minimal")
 	// requested at launch for backends that support it. Omitted when empty.
 	Effort string
+	// FusionTier is the effective Copilot Fusion tier (e.g. "high", "max")
+	// a relay reported for a Fusion (model=auto) run (hivecommons/hive#23915),
+	// rendered as "fusion_tier=<v>". Fusion has no reasoning effort, so the
+	// tier is never written into Effort. A Fusion run whose relay reported no
+	// tier renders "fusion_tier=unknown" rather than omitting the key, so an
+	// unread tier never looks like a standard run. Non-Fusion runs omit the
+	// key (additive), leaving their signatures unchanged.
+	FusionTier string
 	// AdvisorModel is the SECOND model that reviewed the work — omp's
 	// --advisor today (hivecommons/hive#7760) — rendered as "advisor=<model>".
 	// Omitted when the launch had no reviewer; a single-model backend's trailer
@@ -221,6 +361,26 @@ type InvocationMeta struct {
 	// AdvisorEffort is the advisor's reasoning effort, rendered as
 	// "advisor_effort=<v>". Omitted when empty.
 	AdvisorEffort string
+	// Prewalk* are omp prewalk's planner and executor, each with its effort
+	// (hivecommons/hive#21253), rendered as "prewalk_planner=<model>",
+	// "prewalk_planner_effort=<v>", "prewalk_executor=<model>" and
+	// "prewalk_executor_effort=<v>". Omitted when empty (additive keys).
+	PrewalkPlannerModel   string
+	PrewalkPlannerEffort  string
+	PrewalkExecutorModel  string
+	PrewalkExecutorEffort string
+	// Orchestrator* are the planner and executor (each with its effort) an
+	// agy Orchestrator run used (hivecommons/hive#23583). The Orchestrator id
+	// in Model does not name them: agy keeps them in its saved settings.
+	// Rendered as "orchestrator_planner=<model>",
+	// "orchestrator_planner_effort=<v>", "orchestrator_executor=<model>" and
+	// "orchestrator_executor_effort=<v>"; omitted when empty (additive keys).
+	// Unlike the prewalk keys, a literal "unknown" is a recorded value: the
+	// run was an Orchestrator run whose pair could not be read.
+	OrchestratorPlannerModel   string
+	OrchestratorPlannerEffort  string
+	OrchestratorExecutorModel  string
+	OrchestratorExecutorEffort string
 	// Tool is the display name for the version field (e.g. "bobshell"); the
 	// trailer renders it as "<tool>=<version>".
 	Tool string
@@ -241,6 +401,13 @@ type InvocationMeta struct {
 	// item and the contributor configuration tier that qualified at dispatch.
 	StandbyLane string
 	StandbyTier string
+	// HiveVersion is the build version of the hive that opened the artifact
+	// (the string `hive --version` reports), rendered as
+	// "hive_version=<version>" so a reporter can tell which hive build wrote
+	// a PR or issue (hivecommons/hive#22516). Omitted when empty (additive
+	// key). The key is not "hive=" because the origin marker already uses
+	// that for the hive's identity.
+	HiveVersion string
 }
 
 // pairs returns the known metadata as ordered key/value pairs, omitting
@@ -254,10 +421,19 @@ func (m InvocationMeta) pairs() []string {
 	}
 	add("agent", m.Agent)
 	add("backend", m.Backend)
-	add("model", m.Model)
+	add("model", renderRequestedModel(m.Backend, m.Model))
+	add("fusion_tier", fusionTierFor(m.Backend, m.Model, m.FusionTier))
 	add("effort", m.Effort)
 	add("advisor", m.AdvisorModel)
 	add("advisor_effort", m.AdvisorEffort)
+	add("prewalk_planner", m.PrewalkPlannerModel)
+	add("prewalk_planner_effort", m.PrewalkPlannerEffort)
+	add("prewalk_executor", m.PrewalkExecutorModel)
+	add("prewalk_executor_effort", m.PrewalkExecutorEffort)
+	add("orchestrator_planner", m.OrchestratorPlannerModel)
+	add("orchestrator_planner_effort", m.OrchestratorPlannerEffort)
+	add("orchestrator_executor", m.OrchestratorExecutorModel)
+	add("orchestrator_executor_effort", m.OrchestratorExecutorEffort)
 	if ver := strings.TrimSpace(m.ToolVersion); ver != "" {
 		tool := strings.TrimSpace(m.Tool)
 		if tool == "" {
@@ -271,12 +447,13 @@ func (m InvocationMeta) pairs() []string {
 	}
 	add("standby_lane", m.StandbyLane)
 	add("standby_tier", m.StandbyTier)
+	add("hive_version", m.HiveVersion)
 	return kv
 }
 
 // Trailer renders the one-line visible trailer, e.g.:
 //
-//	— hive: agent=quality backend=bob model=auto bobshell=1.0.6 session=abc123
+//	-- hive: agent=quality backend=bob model=auto bobshell=1.0.6 session=abc123
 //
 // Unknown fields are omitted; all-unknown metadata renders "" (no trailer at
 // all rather than a bare prefix).
@@ -361,41 +538,142 @@ func ParseRunTrailers(body string) (runKey, planRef string) {
 	return trailers[runtrailer.KeyRun], trailers[runtrailer.KeyPlan]
 }
 
-// AppendTrailer appends the visible trailer to body, blank-line separated.
-// No-op when the trailer is empty or the body already has a trailer line
-// (HasAttributionLine) — a request the watcher retries after a partial
-// failure must not stack trailers. A body that only mentions `— hive:` in its
-// text still gets the line.
+// AppendTrailer makes the visible trailer the last non-blank line of body,
+// blank-line separated, and leaves exactly one trailer in it. A stale or
+// duplicated trailer (one the agent wrote itself, or one left above a later
+// footer) is removed first; every other line is kept. Applying it twice, or to
+// a body that already ends with the current trailer, changes nothing, so a
+// request the watcher retries after a partial failure does not stack trailers.
+// No-op when the trailer is empty. A body that only mentions `— hive:` in its
+// text still gets the line (only lines that start with the prefix count).
 func AppendTrailer(body string, m InvocationMeta) string {
 	t := m.Trailer()
-	if t == "" || HasAttributionLine(body) {
+	if t == "" {
 		return body
 	}
-	body = strings.TrimRight(body, "\n")
+	if last, i := attributionLastNonBlank(body); i >= 0 && trailerSameContent(last, t) && countTrailerLines(body) == 1 {
+		return body
+	}
+	body = strings.TrimRight(stripTrailerLines(body), "\n")
 	if body == "" {
 		return t
 	}
 	return body + "\n\n" + t
 }
 
+// StampAgentComment returns body, an agent-authored comment or review reply
+// that reached the forge through the proxy, with the `-- hive:` trailer for
+// agent. The trailer goes above the gh-wrapper identity footer when there is
+// one (the footer must stay the terminal block), otherwise at the end. A
+// trailer the agent wrote itself is replaced by the real one, applying it
+// twice changes nothing, and an empty body or a disabled trailer passes
+// through untouched.
+func (c *Client) StampAgentComment(agent, body string) string {
+	if strings.TrimSpace(body) == "" || strings.TrimSpace(agent) == "" || !c.attributionTrailerOn() {
+		return body
+	}
+	meta := c.attributionMeta(agent)
+	normalized := strings.ReplaceAll(body, "\r\n", "\n")
+	loc := attributionIdentityFooter.FindStringIndex(normalized)
+	if loc == nil {
+		return AppendTrailer(body, meta)
+	}
+	head, footer := strings.TrimRight(normalized[:loc[0]], "\n"), normalized[loc[0]:]
+	if strings.TrimSpace(head) == "" {
+		return body
+	}
+	return AppendTrailer(head, meta) + "\n" + footer
+}
+
+// stampedReply is a hive-authored reply with the trailer of agent, honoring
+// the dashboard toggle.
+func (c *Client) stampedReply(body, agent string) string {
+	if !c.attributionTrailerOn() {
+		return body
+	}
+	return AppendTrailer(body, c.attributionMeta(agent))
+}
+
 // HasAttributionLine reports whether body has a line that starts with the
-// `— hive:` prefix: the signature line itself, read the way the repos' monthly
-// agent audit reads it (a line whose first characters are `— hive:`). A body
-// that only mentions `— hive:` in its text has none. Danathar/arch-bootc#473
+// `-- hive:` prefix (or its legacy em-dash spelling): the signature line
+// itself, read the way the repos' monthly agent audit reads it (a line whose
+// first characters are the prefix). A body that only mentions `-- hive:` in its text has none. Danathar/arch-bootc#473
 // and Danathar/atomic-image-builder#640 and #678 described that audit, so
 // their text named the prefix; AppendTrailer, which tested for the prefix
 // anywhere, took that for a signature and opened them unsigned, and the audit
 // then failed on them.
 func HasAttributionLine(body string) bool {
 	for _, line := range strings.Split(body, "\n") {
-		if strings.HasPrefix(strings.TrimSuffix(line, "\r"), AttributionTrailerPrefix) {
+		if _, ok := HasAttributionTrailerPrefix(strings.TrimSuffix(line, "\r")); ok {
 			return true
 		}
 	}
 	return false
 }
 
-// HasAttributionTrailer reports whether body carries the visible `— hive:`
+// trailerSameContent reports whether line is the trailer t, in either prefix
+// spelling.
+func trailerSameContent(line, t string) bool {
+	line = strings.TrimSpace(line)
+	for _, p := range trailerPrefixes {
+		if strings.HasPrefix(line, p) {
+			return strings.TrimPrefix(line, p) == strings.TrimPrefix(t, AttributionTrailerPrefix)
+		}
+	}
+	return false
+}
+
+func attributionLastNonBlank(body string) (string, int) {
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			return lines[i], i
+		}
+	}
+	return "", -1
+}
+
+// trailerLineIndexes lists the lines outside code fences that are a trailer.
+func trailerLineIndexes(lines []string) map[int]bool {
+	out := map[int]bool{}
+	fence := false
+	for i, l := range lines {
+		tl := strings.TrimSpace(l)
+		if strings.HasPrefix(tl, "```") || strings.HasPrefix(tl, "~~~") {
+			fence = !fence
+			continue
+		}
+		if fence {
+			continue
+		}
+		if _, ok := HasAttributionTrailerPrefix(tl); ok {
+			out[i] = true
+		}
+	}
+	return out
+}
+
+func countTrailerLines(body string) int {
+	return len(trailerLineIndexes(strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")))
+}
+
+// stripTrailerLines drops every trailer line outside code fences.
+func stripTrailerLines(body string) string {
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	drop := trailerLineIndexes(lines)
+	if len(drop) == 0 {
+		return body
+	}
+	kept := make([]string, 0, len(lines))
+	for i, l := range lines {
+		if !drop[i] {
+			kept = append(kept, l)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+// HasAttributionTrailer reports whether body carries the visible `-- hive:`
 // trailer, i.e. whether the artifact was hive-mediated: opened through the
 // PR-request watcher, stamped by ReconcilePRAttribution, or opened by a
 // contributor relay running on a person's own credentials (whose PRs GitHub
@@ -405,13 +683,52 @@ func HasAttributionLine(body string) bool {
 // (hivecommons/hive#7638). Author login alone cannot make this call: a relay
 // PR has a human author, and a human's hand-written PR has the same one.
 func HasAttributionTrailer(body string) bool {
-	return strings.Contains(body, AttributionTrailerPrefix)
+	return strings.Contains(body, AttributionTrailerPrefix) || strings.Contains(body, LegacyAttributionTrailerPrefix)
 }
+
+// identityFooterLinePattern is the `🐝 **Hive Agent**: …` line of
+// bin/gh-wrapper.sh's _identity_footer, shared by the terminal-block regex
+// and the per-line check ParseAttributionTrailer applies to a footer that is
+// no longer last.
+const identityFooterLinePattern = "(?:🐝 )?\\*\\*Hive Agent\\*\\*:(?: `[^`\\n]+`)?(?: \\| \\*\\*Instance:\\*\\* `[^`\\n]+`)? \\| \\*\\*SHA:\\*\\* `[^`\\n]+`"
 
 // attributionIdentityFooter matches only the terminal block emitted by
 // bin/gh-wrapper.sh's _identity_footer, not arbitrary trailing Markdown. The
 // footer may end with the origin marker (`<!-- hive:origin … -->`, #12539).
-var attributionIdentityFooter = regexp.MustCompile("\\n[ \\t]*---[ \\t]*\\n🐝 \\*\\*Hive Agent\\*\\*:(?: `[^`\\n]+`)?(?: \\| \\*\\*Instance:\\*\\* `[^`\\n]+`)? \\| \\*\\*SHA:\\*\\* `[^`\\n]+`[ \\t]*(?:\\n[ \\t]*<!-- " + OriginMarkerName + "[^>]*-->)?[ \\t\\n]*$")
+var attributionIdentityFooter = regexp.MustCompile("\\n[ \\t]*---[ \\t]*\\n" + identityFooterLinePattern + "[ \\t]*(?:\\n[ \\t]*<!-- " + OriginMarkerName + "[^>]*-->)?[ \\t\\n]*$")
+
+// attributionIdentityFooterLine is identityFooterLinePattern as a whole line.
+var attributionIdentityFooterLine = regexp.MustCompile("^" + identityFooterLinePattern + "[ \\t]*$")
+
+// attributionFooterRefLine matches a closing or reference keyword line that
+// tools and the hive itself write below the trailer: `Refs #489`, `Closes
+// #1000`, `Fixes owner/repo#12, #13`, `Part of #7`, optionally followed by a
+// note after a dash, colon or parenthesis (`Refs #503 - remaining: lockdev`).
+// It is anchored to the whole line, so prose that merely starts with "Fixes"
+// is not a footer line.
+var attributionFooterRefLine = func() *regexp.Regexp {
+	keyword := `(?:` + strings.Join(closingKeywords, "|") + `|refs?|part\s+of)`
+	ref := `(?:(?:[\w.-]+/[\w.-]+)?#\d+|https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+)`
+	gap := `(?:\s*:\s*|\s+)`
+	sep := `(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s+)`
+	note := `(?:[.;]|\s*(?:-|\x{2013}|\x{2014}|:|\().*)?`
+	return regexp.MustCompile(`(?i)^` + keyword + gap + ref + `(?:` + sep + `(?:` + keyword + gap + `)?` + ref + `)*` + note + `$`)
+}()
+
+// isAttributionFooterLine reports whether line (already trimmed) is one of
+// the lines that may follow the trailer without hiding it: a closing or
+// reference keyword line, a single-line HTML comment (the hive's own
+// `<!-- hive:issue-link-fixed -->` and similar markers), or a
+// `🤖 Generated with …` line coding tools append.
+func isAttributionFooterLine(line string) bool {
+	if strings.HasPrefix(line, "<!--") && strings.Index(line, "-->") == len(line)-len("-->") {
+		return true
+	}
+	if strings.HasPrefix(line, "🤖 Generated with ") {
+		return true
+	}
+	return attributionFooterRefLine.MatchString(line)
+}
 
 // OriginFooterNote reports whether body is an agent's free-text note whose
 // only machine marker is the identity footer's `<!-- hive:origin … -->`
@@ -441,30 +758,56 @@ func OriginFooterNote(body string) (note string, ok bool) {
 	return note, true
 }
 
-// ParseAttributionTrailer extracts the launch metadata from the final visible
-// `— hive:` line in a PR body, optionally followed by Hive's identity footer.
-// Mentions of the template earlier in the body are deliberately ignored so
-// docs and quoted examples do not count as agent PRs.
-func ParseAttributionTrailer(body string) (InvocationMeta, bool) {
+// attributionTrailerLine finds body's own trailer: the last `— hive:` line
+// with nothing after it but blank lines, footer lines
+// (isAttributionFooterLine) and one Hive identity footer. It returns the
+// trimmed trailer and its index among body's "\n"-separated lines, or ("",
+// -1) when any other line follows the last trailer or there is none. Line
+// indices are those of the CRLF-normalized body, which has the same lines.
+func attributionTrailerLine(body string) (string, int) {
 	body = strings.ReplaceAll(body, "\r\n", "\n")
-	body = attributionIdentityFooter.ReplaceAllString(body, "")
+	footerSeen := false
+	if loc := attributionIdentityFooter.FindStringIndex(body); loc != nil {
+		body = body[:loc[0]]
+		footerSeen = true
+	}
 	lines := strings.Split(body, "\n")
-	trailer := ""
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
-		if line == "" {
+		if line == "" || isAttributionFooterLine(line) {
 			continue
 		}
-		if strings.HasPrefix(line, AttributionTrailerPrefix) {
-			trailer = line
+		// The identity footer is no longer last when a line was appended
+		// below it (`Fixes #N` added to a contributor PR). One footer, with
+		// its `---` rule directly above, is skipped like the terminal one.
+		if !footerSeen && i > 0 && strings.TrimSpace(lines[i-1]) == "---" && attributionIdentityFooterLine.MatchString(lines[i]) {
+			footerSeen = true
+			i--
+			continue
+		}
+		if _, ok := HasAttributionTrailerPrefix(line); ok {
+			return line, i
 		}
 		break
 	}
+	return "", -1
+}
+
+// ParseAttributionTrailer extracts the launch metadata from the final visible
+// `— hive:` line in a PR body. Only footer lines may follow it: Hive's
+// identity footer, closing/reference keyword lines, single-line HTML
+// comments and a `🤖 Generated with …` line (attributionTrailerLine). Mentions
+// of the template earlier in the body, or a trailer followed by any other
+// line, are deliberately ignored so docs and quoted examples do not count as
+// agent PRs.
+func ParseAttributionTrailer(body string) (InvocationMeta, bool) {
+	trailer, _ := attributionTrailerLine(body)
 	if trailer == "" {
 		return InvocationMeta{}, false
 	}
 	meta := InvocationMeta{}
-	fields := strings.Fields(strings.TrimSpace(strings.TrimPrefix(trailer, AttributionTrailerPrefix)))
+	prefix, _ := HasAttributionTrailerPrefix(trailer)
+	fields := strings.Fields(strings.TrimSpace(strings.TrimPrefix(trailer, prefix)))
 	for _, field := range fields {
 		key, value, ok := strings.Cut(field, "=")
 		if !ok {
@@ -480,11 +823,54 @@ func ParseAttributionTrailer(body string) (InvocationMeta, bool) {
 			meta.Model = value
 		case "effort":
 			meta.Effort = value
+		case "fusion_tier":
+			meta.FusionTier = value
+		case "advisor":
+			meta.AdvisorModel = NormalizeAttributionModel(value)
+		case "advisor_effort":
+			meta.AdvisorEffort = value
+		case "prewalk_planner":
+			meta.PrewalkPlannerModel = NormalizeAttributionModel(value)
+		case "prewalk_planner_effort":
+			meta.PrewalkPlannerEffort = value
+		case "prewalk_executor":
+			meta.PrewalkExecutorModel = NormalizeAttributionModel(value)
+		case "prewalk_executor_effort":
+			meta.PrewalkExecutorEffort = value
+		case "orchestrator_planner":
+			meta.OrchestratorPlannerModel = NormalizeAttributionModel(value)
+		case "orchestrator_planner_effort":
+			meta.OrchestratorPlannerEffort = value
+		case "orchestrator_executor":
+			meta.OrchestratorExecutorModel = NormalizeAttributionModel(value)
+		case "orchestrator_executor_effort":
+			meta.OrchestratorExecutorEffort = value
+		case "hive_version":
+			// Version strings are case-sensitive and not normalized like
+			// model names: keep the raw field value.
+			_, raw, _ := strings.Cut(field, "=")
+			meta.HiveVersion = strings.TrimSpace(raw)
+		case "session", "requested_by", "standby_lane", "standby_tier":
+			// Known non-tool metadata keys; leave Tool/ToolVersion untouched.
+		default:
+			// Harness / tool version pair rendered as "<tool>=<version>"
+			// (e.g. "claude=2.1.337", "codex=0.5.2", "tool=2.1.0").
+			_, raw, _ := strings.Cut(field, "=")
+			raw = strings.TrimSpace(raw)
+			if toolVersionPattern.MatchString(raw) {
+				meta.Tool = strings.ToLower(strings.TrimSpace(key))
+				meta.ToolVersion = raw
+			}
 		}
 	}
 	meta.Agent = NormalizeAttributionValue(meta.Agent)
 	meta.Backend = NormalizeAttributionValue(meta.Backend)
 	meta.Model = NormalizeAttributionModel(meta.Model)
+	// A Copilot Fusion trailer says "auto(cli)" so the CLI-resolved provenance
+	// is explicit (#23915); the requested model it records is still "auto".
+	if meta.Backend == backendCopilot && meta.Model == copilotAutoModel+copilotCLIResolvedSuffix {
+		meta.Model = copilotAutoModel
+	}
 	if meta.Agent == "unknown" {
 		meta.Agent = ""
 	}
@@ -495,6 +881,21 @@ func ParseAttributionTrailer(body string) (InvocationMeta, bool) {
 	// or placeholder value stays "" rather than "unknown".
 	if meta.Effort == "unknown" {
 		meta.Effort = ""
+	}
+	// advisor/prewalk keys are additive: a trailer written before they existed
+	// parses with them empty, which means legacy/unknown, never "solo". Only
+	// placeholder values are cleared. The orchestrator_* keys are not in this
+	// loop on purpose: their "unknown" means an Orchestrator run whose pair
+	// could not be read, which stats and review independence must tell apart
+	// from a trailer that never had the keys.
+	for _, p := range []*string{
+		&meta.AdvisorModel, &meta.AdvisorEffort,
+		&meta.PrewalkPlannerModel, &meta.PrewalkPlannerEffort,
+		&meta.PrewalkExecutorModel, &meta.PrewalkExecutorEffort,
+	} {
+		if *p == "unknown" {
+			*p = ""
+		}
 	}
 	return meta, true
 }

@@ -97,6 +97,7 @@ func FactsFromPRObservations(list []stageObservation) Facts {
 func ReviewFactsFrom(d stageDetail, head string) ReviewFacts {
 	d = NormalizeStageDetail(d)
 	r := ReviewFacts{
+		ReviewPaused:      d.Verdict.ReviewPaused,
 		Verdict:           d.Verdict.Verdict,
 		VerdictKnown:      d.VerdictKnown,
 		HumanReviews:      d.Reviews,
@@ -139,6 +140,7 @@ func VerdictStateFrom(d stageDetail) stagelabels.VerdictState {
 // round-trip classifies identically.
 func VerdictFromReviewFacts(r ReviewFacts) ContributorLaneVerdict {
 	return ContributorLaneVerdict{
+		ReviewPaused:      r.ReviewPaused,
 		Configured:        r.State != stagelabels.VerdictUnavailable,
 		Approved:          r.State == stagelabels.VerdictApproved,
 		Verdict:           r.Verdict,
@@ -239,8 +241,9 @@ func derivePR(f Facts) Decision {
 func passDecision(verdict stageVerdict, role stagelabels.Role, obs stageObservation, f Facts) Decision {
 	pass := f.PR.Pass
 	obs.AuthorKind = pass.AuthorKind
-	if verdict.Stage == stagelabels.NeedsAuthor || verdict.Stage == stagelabels.ReturnedToContributor {
-		verdict.Stage = FixingStage(obs)
+	verdict = SplitByAuthorKind(verdict, obs, pass)
+	if pass.AuthorUpdateLapsed && AuthorUpdateOwed(verdict) {
+		verdict = AuthorUpdateLapsedStage()
 	}
 	obs.LaneReason = obs.Reason
 	if verdict.Reason != "" {
@@ -279,7 +282,7 @@ func passDecision(verdict stageVerdict, role stagelabels.Role, obs stageObservat
 	dco := f.PR.DCO
 	if !verdict.Terminal && verdict.Stage != stagelabels.None && pass.DCOKnown && verdict.Reason != prstage.ReasonSupersessionPending {
 		dco = pass.DCO
-		if pass.DCO == stagelabels.DCONo && pass.DCORequired {
+		if pass.DCO == stagelabels.DCONo && pass.DCORequired && !strings.HasPrefix(verdict.Reason, prstage.FiledForHelpReasonPrefix) {
 			verdict.Stage = FixingStage(obs)
 			verdict.Rank = stageRankOwned
 			obs.Reason = stagelabels.LaneReasonDCOMissing
@@ -302,10 +305,25 @@ func passDecision(verdict stageVerdict, role stagelabels.Role, obs stageObservat
 			obs.Reason = pass.EscalationReason
 		}
 	}
+	if author := FixingStage(obs); !verdict.Terminal && pass.AuthorsTurn && !pass.AdoptionLive && verdict.Stage.YieldsToAdoptionFor(pass.Route) && (author == stagelabels.ReturnedToContributor || author == stagelabels.NeedsAuthor) {
+		// A person returned a head the hive cannot push to its author:
+		// the author's stage stands over the adoption pin, for the
+		// decision's changes request whatever the lane read.
+		verdict.Stage = author
+		verdict.Rank = stageRankOwned
+		verdict.Reason = autoMergeReasonHumanChangesRequested
+		obs.Reason = autoMergeReasonHumanChangesRequested
+		human = nil
+	}
 	if !verdict.Terminal && !pass.AdoptionLive && pass.ForkEscalationReason != "" && verdict.Stage == stagelabels.ReturnedToContributor {
 		verdict.Stage = stagelabels.NeedsDecision
 		verdict.Rank = stageRankOwned
 		obs.Reason = pass.ForkEscalationReason
+	}
+	if !verdict.Terminal && !pass.AdoptionLive && pass.AuthorRepliedReason != "" && verdict.Stage != stagelabels.None {
+		verdict.Stage = stagelabels.NeedsDecision
+		verdict.Rank = stageRankOwned
+		obs.Reason = pass.AuthorRepliedReason
 	}
 	if HoldsEscalation(verdict) {
 		reason := pass.ForkEscalationReason
@@ -331,10 +349,28 @@ func passDecision(verdict stageVerdict, role stagelabels.Role, obs stageObservat
 		verdict.Rank = stageRankOwned
 		obs.Reason = stagelabels.LaneReasonBotAuthorFinding
 	}
+	if pass.BotAuthorOptionalRed != "" && BotAuthorOptionalRedApplies(verdict, obs, pass.Route, BotAuthorOptionalRedKeep(prev, hadPrev, obs.HeadSHA)) {
+		verdict.Stage = stagelabels.NeedsDecision
+		verdict.Rank = stageRankOwned
+		obs.Reason = pass.BotAuthorOptionalRed
+	}
 	if !verdict.Terminal && pass.Reauthoring > 0 && verdict.Stage == FixingStage(obs) {
 		obs.Reason = stagelabels.ReauthoringReason(pass.Reauthoring)
 	}
-	if !verdict.Terminal && pass.FixerExhausted > 0 && pass.Reauthoring == 0 && verdict.Stage == FixingStage(obs) {
+	if !verdict.Terminal && pass.HumanDecisionBlocked && verdict.Stage == FixingStage(obs) {
+		// The fixer's spent attempts were on a PR already waiting on a
+		// person's decision: they do not count, so the PR parks at 085 for
+		// the decision instead of being re-authored or closed as
+		// superseded (hivecommons/hive#21806).
+		verdict.Stage = stagelabels.NeedsDecision
+		verdict.Rank = stageRankOwned
+		obs.Reason = StageReasonDecisionRequested
+		human = &stagelabels.Route{Stage: stagelabels.NeedsDecision}
+	}
+	// The pass records FixerExhausted for the hive's own PR on its fixing
+	// stage, and for a contributor's PR the hive adopted in place, pinned at
+	// 074 above while the adoption is live: either way its fixer gave up.
+	if !verdict.Terminal && pass.FixerExhausted > 0 && pass.Reauthoring == 0 && (verdict.Stage == FixingStage(obs) || (pass.AdoptionLive && verdict.Stage == stagelabels.AdoptedByHive)) {
 		verdict.Stage = stagelabels.NeedsDecision
 		verdict.Rank = stageRankOwned
 		obs.Reason = stagelabels.FixerExhaustedReason(pass.FixerExhausted)

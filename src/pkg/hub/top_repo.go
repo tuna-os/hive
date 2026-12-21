@@ -40,11 +40,27 @@ const (
 type topRepoAssociation struct {
 	TopRepo           string
 	TopRepoURL        string
+	TopRepoUpdatedAt  string
 	Affiliation       string
 	AffiliationSource string
-	ProfileBio        string
-	ProfileLocation   string
-	PublicActivity    string
+	// AffiliationConfidence is colony's confidence for a colony:<provider>
+	// source ("high", "medium" or "low"); empty for every other source.
+	AffiliationConfidence string
+	ProfileBio            string
+	ProfileLocation       string
+	PublicActivity        string
+	// CNCFContributions is the colony devstats all-time CNCF total.
+	CNCFContributions int
+	// LFXContributions, LFXRole and LFXOrgMembership are the LFX Insights
+	// facts (affiliation_lfx.go).
+	LFXContributions int
+	LFXRole          string
+	LFXOrgMembership string
+}
+
+// hasLFXFacts reports whether the association holds any LFX Insights fact.
+func (a topRepoAssociation) hasLFXFacts() bool {
+	return a.LFXContributions > 0 || a.LFXRole != "" || a.LFXOrgMembership != ""
 }
 
 type topRepoResolver struct {
@@ -56,18 +72,31 @@ func userTopRepoAssociation(u *SaaSUser, _ []RegistryEntry) topRepoAssociation {
 	if u == nil {
 		return topRepoAssociation{}
 	}
+	cache := userTopRepoCache(u)
 	assoc := topRepoAssociation{
-		TopRepo:           strings.TrimSpace(u.TopRepo),
-		TopRepoURL:        strings.TrimSpace(u.TopRepoURL),
-		Affiliation:       strings.TrimSpace(u.Affiliation),
-		AffiliationSource: strings.TrimSpace(u.AffiliationSource),
-		ProfileBio:        strings.TrimSpace(u.ProfileBio),
-		ProfileLocation:   strings.TrimSpace(u.ProfileLocation),
-		PublicActivity:    strings.TrimSpace(u.PublicActivity),
+		TopRepo:               strings.TrimSpace(cache.TopRepo),
+		TopRepoURL:            strings.TrimSpace(cache.TopRepoURL),
+		TopRepoUpdatedAt:      strings.TrimSpace(cache.UpdatedAt),
+		Affiliation:           strings.TrimSpace(u.Affiliation),
+		AffiliationSource:     strings.TrimSpace(u.AffiliationSource),
+		AffiliationConfidence: strings.TrimSpace(u.AffiliationConfidence),
+		ProfileBio:            strings.TrimSpace(u.ProfileBio),
+		ProfileLocation:       strings.TrimSpace(u.ProfileLocation),
+		PublicActivity:        strings.TrimSpace(u.PublicActivity),
+		CNCFContributions:     u.CNCFContributions,
+		LFXContributions:      u.LFXContributions,
+		LFXRole:               strings.TrimSpace(u.LFXRole),
+		LFXOrgMembership:      strings.TrimSpace(u.LFXOrgMembership),
 	}
 	if assoc.Affiliation == "" && assoc.TopRepo != "" {
 		assoc.Affiliation = repoOwner(assoc.TopRepo)
 		assoc.AffiliationSource = affiliationSourceContributions
+	}
+	// A value set on the hub by the person or an admin outranks anything a
+	// refresh derived (affiliation_colony.go). Applied on read, so the
+	// refresh can never overwrite it.
+	if org, source, ok := hubSetAffiliation(u); ok {
+		assoc.Affiliation, assoc.AffiliationSource, assoc.AffiliationConfidence = org, source, ""
 	}
 	return assoc
 }
@@ -111,10 +140,11 @@ func topRepoRefreshDue(u *SaaSUser, now time.Time) bool {
 	if u == nil {
 		return false
 	}
-	if strings.TrimSpace(u.TopRepo) != "" && (strings.TrimSpace(u.Affiliation) == "" || strings.TrimSpace(u.AffiliationSource) == "") {
+	cache := userTopRepoCache(u)
+	if strings.TrimSpace(cache.TopRepo) != "" && (strings.TrimSpace(u.Affiliation) == "" || strings.TrimSpace(u.AffiliationSource) == "") {
 		return true
 	}
-	stamp := strings.TrimSpace(u.TopRepoUpdatedAt)
+	stamp := strings.TrimSpace(cache.UpdatedAt)
 	if stamp == "" {
 		return true
 	}
@@ -127,7 +157,22 @@ func topRepoRefreshDue(u *SaaSUser, now time.Time) bool {
 
 func (s *HubServer) refreshUserTopRepo(ctx context.Context, u *SaaSUser, now time.Time) error {
 	resolver := topRepoResolver{client: hubGitHubHTTPClient()}
-	assoc, err := resolver.resolve(ctx, s.topRepoProfile(u))
+	profile := s.topRepoProfile(u)
+	assoc, err := resolver.resolve(ctx, profile)
+	// colony is asked only when the footprint answered or found nothing: on a
+	// transient GitHub error the old cache is kept, so a lookup (and, for
+	// devstats, a login sent and budget spent) would be thrown away.
+	if err == nil || isTopRepoNoData(err) {
+		assoc, err = mergeColonyAffiliation(assoc, err, s.colonyAffiliationLookup(u, profile, now), u.CNCFContributions)
+		// LFX Insights runs after colony, so it sees the Affiliation colony
+		// chose. Its facts alone make a "no data" footprint saveable.
+		if err == nil || isTopRepoNoData(err) {
+			assoc = s.lfxInsightsEnrich(u, profile, assoc)
+			if err != nil && assoc.hasLFXFacts() {
+				err = nil
+			}
+		}
+	}
 	if err != nil {
 		if errors.Is(err, errTopRepoNoData) {
 			_ = saveUserTopRepoCache(u, topRepoAssociation{}, now)
@@ -135,28 +180,6 @@ func (s *HubServer) refreshUserTopRepo(ctx context.Context, u *SaaSUser, now tim
 		return err
 	}
 	return saveUserTopRepoCache(u, assoc, now)
-}
-
-func saveUserTopRepoCache(u *SaaSUser, assoc topRepoAssociation, now time.Time) error {
-	if u == nil {
-		return fmt.Errorf("nil user")
-	}
-	latest := loadSaaSUser(userCanonicalID(u))
-	if latest == nil && userCanonicalID(u) != u.GitHubUsername {
-		latest = loadSaaSUser(u.GitHubUsername)
-	}
-	if latest == nil {
-		latest = u
-	}
-	latest.TopRepo = assoc.TopRepo
-	latest.TopRepoURL = assoc.TopRepoURL
-	latest.Affiliation = assoc.Affiliation
-	latest.AffiliationSource = assoc.AffiliationSource
-	latest.ProfileBio = assoc.ProfileBio
-	latest.ProfileLocation = assoc.ProfileLocation
-	latest.PublicActivity = assoc.PublicActivity
-	latest.TopRepoUpdatedAt = now.UTC().Format(time.RFC3339)
-	return saveSaaSUser(latest)
 }
 
 type topRepoProfile struct {
@@ -204,7 +227,11 @@ func topRepoProfileLogin(u *SaaSUser) string {
 	if u == nil {
 		return ""
 	}
-	if login := strings.TrimSpace(u.LinkedGitHubLogin); login != "" {
+	// A link proven by the hub's GitHub OAuth step (#19992) names a
+	// github.com account, which is a different namespace from the GHE API
+	// this profile may query, so only an unproven (operator-set) value is
+	// used here.
+	if login := strings.TrimSpace(u.LinkedGitHubLogin); login != "" && u.LinkedGitHubProvenAt.IsZero() {
 		return login
 	}
 	provider, subject, ok := parseCanonical(userCanonicalID(u))

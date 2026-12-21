@@ -37,16 +37,23 @@ function extractConst(name) {
 const GH_AUTH = ['hiveRoleSettled'];
 const MEETINGS = ['meetingsIsOwner', 'meetingsRoleKnown', 'meetingsOnRoleReady', 'fetchMeetings', 'renderMeetings', 'meetingsJoinFormHtml',
   'meetingsRowHtml', 'meetingsFormatTime', 'meetingsFriendlyReason', 'meetingsReasonHtml', 'meetingsLabel',
-  'meetingsFinished', 'meetingsCanDelete', 'meetingsDeleteButtonHtml'];
+  'meetingsFinished', 'meetingsCanDelete', 'meetingsDeleteButtonHtml', 'fetchMeetingsBudget', 'meetingsBudgetHtml', 'meetingsBudgetText', 'meetingsTrustedHtml', 'rowChevronHtml'];
 const CALENDAR = ['calendarRoleKnown', 'calendarOnRoleReady', 'calendarCanView', 'calendarIsOwner', 'fetchCalendar', 'calendarRefreshMeetings',
-  'fetchMeetingDrafts', 'renderCalendar', 'renderMeetingDrafts', 'meetingDraftsSplit', 'calendarFormHtml', 'calendarViewerTimeZone',
+  'renderCalendar', 'calendarFormHtml', 'calendarField', 'calendarViewerTimeZone',
   'calendarRowHtml', 'calendarFormatTime', 'calendarPlatformLabel', 'calendarMeetingLink', 'calendarActionButtons', 'renderCalendarIndicator',
   'calendarIndicatorState', 'calendarBadgeCount', 'calendarMeetingList', 'calendarCanDelete',
   'calendarDisplayTitle', 'calendarLooksForwarded', 'calendarRepeatText', 'calendarFormatRange', 'calendarWhen', 'calendarApprovalWhy'];
+// Meeting drafts moved out of the Calendar panel into the Inception space and
+// the open meeting's detail view; their renderer is shared (meeting-drafts.js).
+const DRAFTS = ['meetingDraftsRoleKnown', 'meetingDraftsCanView', 'meetingDraftsSplit', 'fetchMeetingDrafts', 'renderMeetingDrafts',
+  'meetingDraftsInceptionHtml', 'meetingDraftsSectionHtml', 'meetingDraftsListHtml', 'meetingDraftCalloutHtml',
+  'meetingDraftRowHtml', 'meetingDraftEditHtml', 'meetingDraftsOpenMeetingId', 'meetingDraftsRowPanelHtml'];
 
 function makeSandbox(opts) {
   const els = {};
   const el = (id) => (els[id] = els[id] || { id, innerHTML: '', dataset: {}, querySelector: () => null, setAttribute() {} });
+  el('calendar-email-in').hidden = true;
+  el('calendar-add-form').hidden = true;
   const calls = [];
   const sb = {
     window: { _hiveRoleListeners: [] },
@@ -67,18 +74,19 @@ function makeSandbox(opts) {
       if (url === '/api/meetings/actions') return { ok: true, status: 200, json: async () => ({ drafts: [] }) };
       return { ok: true, status: 200, json: async () => ({}) };
     },
-    _meetingsList: null, _meetingsError: '', _meetingsOpen: null,
+    _meetingsList: null, _meetingsError: '', _meetingsOpen: null, _meetingsFocusRow: '', _meetingsBudget: {}, _meetingsLedger: null, _meetingsTrusted: [],
     _calendarData: null, _calendarError: '', _calendarMeetings: {},
     _meetingDrafts: null, _meetingDraftsError: '', _meetingDraftRepos: ['o/r'],
     console, Math, Number, Array, Error, Promise, String, Object, Date, Intl, isNaN,
   };
   vm.createContext(sb);
-  const consts = ['MEETINGS_ERROR_INLINE_CHARS', 'MEETINGS_PLATFORM_LABELS', 'MEETINGS_PILL_STATUS', 'MEETINGS_LIVE_STATES',
+  const consts = ['MEETINGS_ERROR_INLINE_CHARS', 'MEETINGS_PLATFORM_LABELS', 'MEETINGS_PILL_STATUS', 'MEETINGS_LIVE_STATES', 'MEETINGS_BUDGET_BADGES',
     'CALENDAR_ACTIVE_STATES', 'CALENDAR_DEFAULT_NAME', 'CALENDAR_PLATFORM_LABELS', 'CALENDAR_PLATFORM_ICONS', 'CALENDAR_SOURCE_LABELS',
-    'CALENDAR_STATUS_LABELS', 'CALENDAR_PILL_STATUS', 'CALENDAR_FWD_PREFIX', 'MEETINGS_FINAL_STATES', 'CALENDAR_FINISHED_STATUSES'].map(extractConst);
+    'CALENDAR_STATUS_LABELS', 'CALENDAR_PILL_STATUS', 'CALENDAR_FWD_PREFIX', 'MEETINGS_FINAL_STATES', 'CALENDAR_FINISHED_STATUSES',
+    'MEETING_DRAFT_TYPES', 'MEETING_DRAFT_STATUS', 'MEETING_DRAFT_PILL_STATUS', 'MEETING_DRAFT_HINT'].map(extractConst);
   // const declarations stay script-scoped in a vm context; re-declare the
   // mutable module state with var so the extracted functions share it.
-  vm.runInContext(consts.join('\n') + '\n' + GH_AUTH.concat(MEETINGS, CALENDAR).map(extractFunction).join('\n'), sb);
+  vm.runInContext(consts.join('\n') + '\n' + GH_AUTH.concat(MEETINGS, CALENDAR, DRAFTS).map(extractFunction).join('\n'), sb);
   // Same registrations meetings.js and calendar.js perform at load.
   sb.window._hiveRoleListeners.push(sb.meetingsOnRoleReady, sb.calendarOnRoleReady);
   return sb;
@@ -92,13 +100,24 @@ test('meetings and calendar are in the dashboard layout template', () => {
   assert.match(m[1], /'inbox-section','calendar-section','meetings-section'/);
 });
 
+test('calendar link label follows the selected meeting after moving back to an earlier occurrence', () => {
+  const sb = makeSandbox({});
+  const link = sb.calendarMeetingLink({
+    meeting_id: 'earlier',
+    status: 'ended',
+    history: [{ meeting_id: 'earlier', status: 'ended' }, { meeting_id: 'later', status: 'live' }],
+  });
+  assert.match(link, /data-arg0="earlier">Notes</);
+});
+
 test('while the role is unknown both panels show loading, not the not-allowed notice, and fetch nothing', async () => {
   const sb = makeSandbox({});
   await sb.fetchMeetings();
   await sb.fetchCalendar();
   assert.match(sb.els['meetings-panel'].innerHTML, /Loading meetings/);
-  assert.match(sb.els['calendar-panel'].innerHTML, /Loading calendar/);
-  assert.doesNotMatch(sb.els['meetings-panel'].innerHTML + sb.els['calendar-panel'].innerHTML, /visible to the hive owner/);
+  assert.match(sb.els['calendar-results'].innerHTML, /Loading calendar/);
+  assert.equal(sb.els['calendar-add-form'].hidden, true);
+  assert.doesNotMatch(sb.els['meetings-panel'].innerHTML + sb.els['calendar-results'].innerHTML, /visible to the hive owner/);
   assert.deepEqual(sb.calls, []);
 });
 
@@ -114,8 +133,12 @@ test('role arriving as owner fetches and renders the join form and the calendar'
   assert.ok(sb.calls.includes('/api/meetings/schedule'));
   assert.match(sb.els['meetings-panel'].innerHTML, /data-action="meetingsJoin"/);
   assert.match(sb.els['meetings-panel'].innerHTML, /No meetings yet/);
-  assert.match(sb.els['calendar-panel'].innerHTML, /Nothing scheduled/);
-  assert.match(sb.els['meeting-drafts-panel'].innerHTML, /No drafts waiting/);
+  assert.match(sb.els['calendar-results'].innerHTML, /Nothing scheduled/);
+  assert.equal(sb.els['calendar-add-form'].hidden, false);
+  assert.match(sb.els['calendar-add-form'].innerHTML, /data-action="calendarAdd"/);
+  // Drafts now render in the Inception space, not the Calendar panel.
+  await sb.fetchMeetingDrafts();
+  assert.match(sb.els['inception-drafts-panel'].innerHTML, /No drafts waiting/);
   assert.doesNotMatch(sb.els['meetings-panel'].innerHTML, /visible to the hive owner/);
 });
 
@@ -125,7 +148,8 @@ test('role arriving as read shows the not-allowed notices', async () => {
   sb.hiveRoleSettled(false);
   await settle();
   assert.match(sb.els['meetings-panel'].innerHTML, /visible to the hive owner only/);
-  assert.match(sb.els['calendar-panel'].innerHTML, /visible to the hive owner and read-write users/);
+  assert.match(sb.els['calendar-results'].innerHTML, /visible to the hive owner and read-write users/);
+  assert.equal(sb.els['calendar-add-form'].hidden, true);
   assert.equal(sb.calls.length, 0);
 });
 
@@ -172,4 +196,18 @@ test('calendar row: forwarded prefix stripped for display, series leads with nex
   assert.match(html, /DMARC aligned/);
   assert.match(html, /calendar-row-actions/);
   assert.equal(sb.calendarApprovalWhy({ status: 'scheduled', source: 'email' }), '');
+});
+
+test('the meeting row shows the budget meter with a text alternative and a badge, never question text', async () => {
+  const sb = makeSandbox({});
+  const b = { meeting_id: 'm1', tokens_used: 124000, token_budget: 200000, percent: 62, intents_answered: 15, level: 'ok', skipped: 0 };
+  const ok = sb.meetingsBudgetHtml(b);
+  assert.match(ok, /aria-label="62% of the meeting budget used"/);
+  assert.match(ok, /<meter /);
+  assert.doesNotMatch(ok, /kc-pill/);
+  const warn = sb.meetingsBudgetHtml({ ...b, percent: 85, level: 'warning', skipped: 2 });
+  assert.match(warn, /budget 80%/);
+  assert.match(warn, /2 questions not answered/);
+  assert.match(sb.meetingsBudgetHtml({ ...b, percent: 100, level: 'exhausted' }), /budget exhausted/);
+  assert.equal(sb.meetingsBudgetHtml(null), '');
 });

@@ -187,10 +187,10 @@ func (s Stall) Since() time.Time {
 // A kick lists up to governor.kick_limits.max_issues issues, and the agent
 // starts on at most a few of them, so a listing is not a claim: it posts no
 // GitHub comment and is not an Attempt. It holds the issue back from other
-// agents and relay contributors for DefaultListedTTL, and lets the agent's
-// first start signal on the issue (a comment, a label or claim request, a
-// pull-request request) turn into a real claim for as long as the agent's
-// claim TTL after the kick.
+// agents and relay contributors until the kick ends or DefaultListedTTL
+// elapses. The agent's first start signal on the issue (a comment, a label
+// or claim request, a pull-request request) can become a real claim within
+// the agent claim TTL after the kick.
 type Listing struct {
 	Repo   string `json:"repo"`
 	Issue  int    `json:"issue"`
@@ -207,8 +207,7 @@ func (li Listing) Key() string { return Key(li.Repo, li.Issue) }
 // Expired reports whether the listing's hold has lapsed at now.
 func (li Listing) Expired(now time.Time) bool { return !now.Before(li.ExpiresAt) }
 
-// DefaultListedTTL is how long a kick listing holds an issue back from other
-// workers. Short on purpose: it covers the kick being live, not the work.
+// DefaultListedTTL caps the hold when no turn-end signal arrives.
 const DefaultListedTTL = 30 * time.Minute
 
 // Request is one attempt to claim an issue.
@@ -225,11 +224,24 @@ type Request struct {
 	// PRStarted is the PR evidence behind an agent start signal; see
 	// Claim.PRStarted.
 	PRStarted bool
+	// Readmit marks a re-record of a claim whose holder was already admitted
+	// and still holds a live lease on the item (the claim lapsed while the
+	// forge was unreachable, hivecommons/hive#22701). The admission check
+	// treats it as a renewal, not a fresh dispatch: the holder's own open PR
+	// must not refuse it. Unlike PRStarted it records no PR evidence.
+	Readmit bool
 	// TTL overrides the ledger's default for the Kind. Zero means default;
 	// values above MaxTTL are clamped.
 	TTL time.Duration
 	// Force transfers a same-rank claim instead of warning.
 	Force bool
+	// ClaimedAt backdates a new KindHuman claim to when the person made it
+	// outside the ledger (the forge signal's time: a `/claim` comment, the
+	// assignment, the hand-applied label; hivecommons/hive#22182,
+	// hivecommons/hive#22377). Zero, a future time, or any other Kind means
+	// now. The expiry still runs from now, so an old claim is not recorded
+	// already lapsed.
+	ClaimedAt time.Time
 }
 
 // Outcome is what a Request did.
@@ -277,6 +289,12 @@ type Hooks struct {
 	OnTakenOver func(now, previous Claim)
 	// OnReleased fires when a claim is released explicitly or by expiry.
 	OnReleased func(Claim, string)
+	// OnOwnerOverride fires after OnReleased when ForceReleaseClaim drops a
+	// claim on a hive owner's behalf, with the owner as actor. The actor is
+	// passed by the caller that verified it, never parsed out of the
+	// free-text reason, so a release reason cannot attribute an override to
+	// someone who did not make it (hivecommons/hive#24823).
+	OnOwnerOverride func(c Claim, actor, reason string)
 }
 
 // Policy sets TTLs.
@@ -375,7 +393,12 @@ type Ledger struct {
 	// on it, so one run is escalated once however often it is observed.
 	escalated map[string]time.Time
 	// listed holds the kick listings (#10527) by issue key.
-	listed      map[string]Listing
+	listed map[string]Listing
+	// endedKicks covers delivery notifications that arrive after the turn end.
+	endedKicks map[string][]kickTurn
+	// trail holds the actor trail per issue key (trail.go): the middle
+	// pipeline stages the claim gate's record makes visible.
+	trail       map[string][]TrailEntry
 	path        string
 	policy      Policy
 	hooks       Hooks
@@ -396,14 +419,16 @@ func New(path string, policy Policy, hooks Hooks) (*Ledger, error) {
 		policy = DefaultPolicy()
 	}
 	l := &Ledger{
-		claims:    map[string]Claim{},
-		attempts:  map[string][]Attempt{},
-		escalated: map[string]time.Time{},
-		listed:    map[string]Listing{},
-		path:      path,
-		policy:    policy,
-		hooks:     hooks,
-		now:       time.Now,
+		claims:     map[string]Claim{},
+		attempts:   map[string][]Attempt{},
+		escalated:  map[string]time.Time{},
+		listed:     map[string]Listing{},
+		endedKicks: map[string][]kickTurn{},
+		trail:      map[string][]TrailEntry{},
+		path:       path,
+		policy:     policy,
+		hooks:      hooks,
+		now:        time.Now,
 	}
 	err := l.load()
 	return l, err
@@ -449,6 +474,17 @@ func (l *Ledger) SetAdmissionCheck(check func(Request) (string, error)) {
 	l.mu.Unlock()
 }
 
+// AdmissionCheckInstalled reports whether automated claims have an admission
+// check. It is a snapshot; callers must not remove the check while dispatching.
+func (l *Ledger) AdmissionCheckInstalled() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.admit != nil
+}
+
 // SetCommitCheck installs a local-only, atomic admission reservation. It runs
 // under the claim mutex for a new automated holder, after all remote admission
 // reads. It must not call this ledger or perform remote I/O.
@@ -468,6 +504,10 @@ func (l *Ledger) SetNow(fn func() time.Time) {
 // Claim applies a Request under the precedence rules. Hooks run after the
 // state change is persisted.
 func (l *Ledger) Claim(req Request) (Result, error) {
+	return l.claim(req, false)
+}
+
+func (l *Ledger) claim(req Request, onStart bool) (Result, error) {
 	req.Repo = strings.TrimSpace(req.Repo)
 	req.Holder = strings.TrimSpace(req.Holder)
 	if l == nil || req.Repo == "" || req.Issue <= 0 || req.Holder == "" || !req.Kind.Valid() {
@@ -487,15 +527,25 @@ func (l *Ledger) Claim(req Request) (Result, error) {
 	}
 	l.mu.Lock()
 	now := l.now()
-	expired := l.expireLocked(now)
 	key := Key(req.Repo, req.Issue)
+	// Admission can take time. A listing may have ended and another worker
+	// may have claimed the issue while the agent's start was being checked.
+	if onStart && !l.canClaimOnStartLocked(key, req.Holder, now) {
+		l.mu.Unlock()
+		return Result{}, nil
+	}
+	expired := l.expireLocked(now)
 	ttl := l.policy.ttlFor(req.Kind, req.TTL)
+	claimedAt := now
+	if req.Kind == KindHuman && !req.ClaimedAt.IsZero() && req.ClaimedAt.Before(now) {
+		claimedAt = req.ClaimedAt
+	}
 	next := Claim{
 		Repo: req.Repo, Issue: req.Issue,
 		Holder: req.Holder, HolderID: req.HolderID, Kind: req.Kind,
 		Session: req.Session, Hive: l.hive,
 		Tier: req.Tier, Verified: req.Verified, PRStarted: req.PRStarted,
-		ClaimedAt: now, ExpiresAt: now.Add(ttl),
+		ClaimedAt: claimedAt, ExpiresAt: now.Add(ttl),
 	}
 	prev, held := l.claims[key]
 	newHolder := !held || (!sameHolder(prev, req) &&
@@ -520,6 +570,7 @@ func (l *Ledger) Claim(req Request) (Result, error) {
 		l.claims[key] = next
 		res = Result{Outcome: OutcomeClaimed, Claim: next}
 		l.recordAttemptLocked(next)
+		l.recordTrailLocked(key, TrailEntry{Stage: TrailStageClaimed, Role: TrailRoleClaim, Actor: next.Holder, At: claimedAt})
 	case sameHolder(prev, req):
 		prev.ExpiresAt = now.Add(ttl)
 		prev.PRStarted = prev.PRStarted || req.PRStarted
@@ -533,6 +584,7 @@ func (l *Ledger) Claim(req Request) (Result, error) {
 		res = Result{Outcome: OutcomeTakenOver, Claim: next, Previous: &p}
 		l.endAttemptLocked(prev, "taken over by "+req.Holder, now)
 		l.recordAttemptLocked(next)
+		l.recordTrailLocked(key, TrailEntry{Stage: TrailStageClaimed, Role: TrailRoleClaim, Actor: next.Holder, At: claimedAt})
 	case req.Kind.rank() == prev.Kind.rank():
 		p := prev
 		res = Result{Outcome: OutcomeHeld, Claim: prev, Previous: &p}
@@ -565,6 +617,32 @@ func (l *Ledger) Claim(req Request) (Result, error) {
 		}
 	}
 	return res, saveErr
+}
+
+// ExtendHeld extends the TTL of the live claim on key when holderID still
+// holds it, without running the admission check (hivecommons/hive#22701). A
+// lease renewal uses it when the admission check could not reach the forge:
+// the holder already passed admission, so a rate limit or outage must not let
+// its claim lapse while the work continues. The next renewal that reaches the
+// forge runs the full check again, so a person's claim still preempts
+// (hivecommons/hive#18899). Returns false when there is no live claim on key
+// or another holder has it. Hooks do not fire: nothing about the claim
+// changed but its expiry.
+func (l *Ledger) ExtendHeld(key, holderID string) (Claim, bool) {
+	if l == nil || key == "" || holderID == "" {
+		return Claim{}, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	c, ok := l.claims[key]
+	if !ok || c.Expired(now) || c.HolderID != holderID {
+		return Claim{}, false
+	}
+	c.ExpiresAt = now.Add(l.policy.ttlFor(c.Kind, 0))
+	l.claims[key] = c
+	_ = l.saveLocked()
+	return c, true
 }
 
 func sameHolder(c Claim, req Request) bool {
@@ -649,6 +727,37 @@ func (l *Ledger) ForceRelease(repo string, issue int, reason string) (Claim, boo
 		hooks.OnReleased(c, reason)
 	}
 	return c, ok
+}
+
+// ForceReleaseClaim drops c only while it is still the claim the ledger
+// holds for its issue, whoever holds it: an owner override decided against
+// that exact claim (an owner's `/unclaim` comment read after it was taken,
+// hivecommons/hive#24823) never releases a renewal's successor or a takeover
+// that landed meanwhile. actor is the verified owner making the override; when
+// non-empty, OnOwnerOverride fires with it after OnReleased. It reports
+// whether c was released.
+func (l *Ledger) ForceReleaseClaim(c Claim, actor, reason string) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	current, ok := l.claims[c.Key()]
+	if !ok || current != c {
+		l.mu.Unlock()
+		return false
+	}
+	delete(l.claims, c.Key())
+	l.endAttemptLocked(c, reason, l.now())
+	_ = l.saveLocked()
+	hooks := l.hooks
+	l.mu.Unlock()
+	if hooks.OnReleased != nil {
+		hooks.OnReleased(c, reason)
+	}
+	if actor = strings.TrimSpace(actor); actor != "" && hooks.OnOwnerOverride != nil {
+		hooks.OnOwnerOverride(c, actor, reason)
+	}
+	return true
 }
 
 // ReleaseBlocked rechecks non-human claims against the admission gate. Failed
@@ -768,6 +877,11 @@ func (l *Ledger) HoldForPR(holderID, key, prRepo string, prNumber int) (Claim, b
 // whose covering pull request merged, closed, or stopped covering the issue.
 const ReasonCoveringPRDone = "covering PR merged or closed"
 
+// ReasonPRAdopted is the release reason for a PR-held contributor claim whose
+// PR the hive adopted and closed in favour of its own copy
+// (hivecommons/hive#24824): the work moved to a PR the holder does not hold.
+const ReasonPRAdopted = "pr_adopted"
+
 // ReasonHolderRelaunched is the release reason recorded when a hive agent's
 // CLI was relaunched (hive boot, operator or self-heal restart): the context
 // that held the claim is gone, so the issue goes back to the pool at once
@@ -784,6 +898,64 @@ const ReasonExpired = "expired"
 // unresumed (hivecommons/hive#13579). Unlike ReasonExpired the claim's own
 // until= may still be in the future, so the hooks post a release marker.
 const ReasonLeaseExpired = "lease expired"
+
+// ReasonHumanClaim is the release-reason prefix for a contributor claim that
+// ended because an owner or maintainer claimed the issue outside the ledger:
+// the human assignee, a `/claim` comment, or a hand-applied
+// `hive/claimed-by-human` label (hivecommons/hive#18899). The full reason is
+// HumanClaimReason: "human claim: assigned by andy".
+const ReasonHumanClaim = "human claim"
+
+// ReasonHiveClaim prefixes the reason for a live ledger claim by one of the
+// hive's own agents: "hive claim: scanner". Adoption does not open a copy
+// beside work the hive already holds (hivecommons/hive#18900). It is not a
+// HumanClaimReason, so it never triggers the contributor yank.
+const ReasonHiveClaim = "hive claim"
+
+const humanClaimBy = " by "
+
+// humanClaimAssignedTo is the via of an assignment an owner or maintainer
+// made for someone else: "assigned to bob".
+const humanClaimAssignedTo = "assigned to "
+
+// HumanClaimReason renders the admission/release reason for a person's claim
+// found on the forge: via says how ("assigned", "/claim comment",
+// "hive/claimed-by-human label"), login who.
+func HumanClaimReason(via, login string) string {
+	return ReasonHumanClaim + ": " + strings.TrimSpace(via) + humanClaimBy + strings.TrimSpace(login)
+}
+
+// HumanClaimAssignedReason renders the reason for an assignment claim: the
+// assignee holds the issue, the assigner (an owner or maintainer) made the
+// claim. A self-assignment reads "human claim: assigned by andy"; an
+// assignment for someone else "human claim: assigned to bob by andy", so
+// ParseHumanClaimReason still names the assignee (hivecommons/hive#22377).
+func HumanClaimAssignedReason(assignee, assigner string) string {
+	assignee, assigner = strings.TrimSpace(assignee), strings.TrimSpace(assigner)
+	if assignee == "" || strings.EqualFold(assignee, assigner) {
+		return HumanClaimReason("assigned", assigner)
+	}
+	return HumanClaimReason(humanClaimAssignedTo+assignee, assigner)
+}
+
+// ParseHumanClaimReason reports whether reason is a HumanClaimReason and
+// returns the person holding the claim: the assignee of an assignment
+// (HumanClaimAssignedReason), otherwise the login the reason names.
+func ParseHumanClaimReason(reason string) (login string, ok bool) {
+	rest, found := strings.CutPrefix(strings.TrimSpace(reason), ReasonHumanClaim+": ")
+	if !found {
+		return "", false
+	}
+	i := strings.LastIndex(rest, humanClaimBy)
+	if i < 0 {
+		return "", false
+	}
+	login = strings.TrimSpace(rest[i+len(humanClaimBy):])
+	if assignee, to := strings.CutPrefix(rest[:i], humanClaimAssignedTo); to && strings.TrimSpace(assignee) != "" {
+		login = strings.TrimSpace(assignee)
+	}
+	return login, login != ""
+}
 
 // ReleaseAgentClaims drops every live KindAgent claim held by agent and fires
 // OnReleased for each. Unlike ReleaseByHolderID it never touches a human or
@@ -839,32 +1011,51 @@ func (l *Ledger) LookupKey(key string) (Claim, bool) {
 	return c, true
 }
 
-// HeldKeys returns the keys of every live claim NOT held by exceptHolderID
-// (empty matches nothing). Consumers merge it into their exclusion sets.
-func (l *Ledger) HeldKeys(exceptHolderID string) map[string]bool {
+// Hold identifies a live claim or kick listing. A listing has an expiry and
+// an agent name in Holder, with an empty claim Kind.
+type Hold struct {
+	Kind             Kind
+	Holder           string
+	ListingExpiresAt time.Time
+}
+
+// Holds returns a snapshot of the claims and listings that exclude other
+// workers. An empty exceptHolderID excludes no holder.
+func (l *Ledger) Holds(exceptHolderID string) map[string]Hold {
 	if l == nil {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	out := make(map[string]bool, len(l.claims))
+	out := make(map[string]Hold, len(l.claims))
 	for k, c := range l.claims {
-		if c.Expired(now) {
+		if c.Expired(now) || (exceptHolderID != "" && c.HolderID == exceptHolderID) {
 			continue
 		}
-		if exceptHolderID != "" && c.HolderID == exceptHolderID {
-			continue
-		}
-		out[k] = true
+		out[k] = Hold{Kind: c.Kind, Holder: c.Holder}
 	}
 	for k, li := range l.listed {
 		if li.Expired(now) || (exceptHolderID != "" && li.Holder == exceptHolderID) {
 			continue
 		}
-		out[k] = true
+		out[k] = Hold{Holder: li.Holder, ListingExpiresAt: li.ExpiresAt}
 	}
 	return out
+}
+
+// HeldKeys returns the keys of every live claim or listing held by someone
+// other than exceptHolderID (empty matches nothing).
+func (l *Ledger) HeldKeys(exceptHolderID string) map[string]bool {
+	holds := l.Holds(exceptHolderID)
+	if holds == nil {
+		return nil
+	}
+	keys := make(map[string]bool, len(holds))
+	for key := range holds {
+		keys[key] = true
+	}
+	return keys
 }
 
 // List returns every live claim, sorted by key.
@@ -889,8 +1080,14 @@ func (l *Ledger) List() []Claim {
 // were dropped. Callers run it on the same cadence as the PR-claim scan so no
 // new poller is needed.
 func (l *Ledger) Expire() int {
+	return len(l.ExpireClaims())
+}
+
+// ExpireClaims is Expire returning the dropped claims, so the caller can
+// name what lapsed (hivecommons/hive#22701).
+func (l *Ledger) ExpireClaims() []Claim {
 	if l == nil {
-		return 0
+		return nil
 	}
 	l.mu.Lock()
 	dropped := l.expireLocked(l.now())
@@ -904,7 +1101,7 @@ func (l *Ledger) Expire() int {
 			hooks.OnReleased(c, ReasonExpired)
 		}
 	}
-	return len(dropped)
+	return dropped
 }
 
 // fireExpired reports lazily-expired claims through OnReleased so the label
@@ -1002,6 +1199,12 @@ func (l *Ledger) listingWindow() time.Duration {
 // holder. It posts nothing and counts as no claim. An issue under a live claim
 // or a live listing for another agent is left alone and reports false.
 func (l *Ledger) MarkListed(repo string, issue int, holder string) (Listing, bool) {
+	return l.MarkKickListed(repo, issue, holder, time.Time{})
+}
+
+// MarkKickListed uses the delivery time rather than the time dispatch applies
+// its side effects. Zero uses the ledger clock for non-dispatch callers.
+func (l *Ledger) MarkKickListed(repo string, issue int, holder string, deliveredAt time.Time) (Listing, bool) {
 	repo, holder = strings.TrimSpace(repo), strings.TrimSpace(holder)
 	if l == nil || repo == "" || issue <= 0 || holder == "" {
 		return Listing{}, false
@@ -1013,9 +1216,17 @@ func (l *Ledger) MarkListed(repo string, issue int, holder string) (Listing, boo
 	_, held := l.claims[key]
 	prev, listed := l.listed[key]
 	var li Listing
-	ok := !held && (!listed || prev.Expired(now) || prev.Holder == holder)
+	if deliveredAt.IsZero() {
+		deliveredAt = now
+	}
+	ok := !held && (!listed || (!prev.ListedAt.After(deliveredAt) && (prev.Expired(now) || prev.Holder == holder)))
 	if ok {
-		li = Listing{Repo: repo, Issue: issue, Holder: holder, ListedAt: now, ExpiresAt: now.Add(DefaultListedTTL)}
+		li = Listing{Repo: repo, Issue: issue, Holder: holder, ListedAt: deliveredAt, ExpiresAt: deliveredAt.Add(DefaultListedTTL)}
+		for _, turn := range l.endedKicks[holder] {
+			if turn.contains(deliveredAt) && turn.endedAt.Before(li.ExpiresAt) {
+				li.ExpiresAt = turn.endedAt
+			}
+		}
 		l.listed[key] = li
 	}
 	if ok || len(expired) > 0 {
@@ -1025,6 +1236,76 @@ func (l *Ledger) MarkListed(repo string, issue int, holder string) (Listing, boo
 	l.mu.Unlock()
 	fireExpired(hooks, expired)
 	return li, ok
+}
+
+// The dispatcher's delivery timestamp is taken just after the runtime's
+// kick timestamp. Both describe the same turn when the delivery falls
+// between the runtime's kick and end timestamps.
+type kickTurn struct {
+	kickAt, endedAt time.Time
+}
+
+func (turn kickTurn) contains(deliveredAt time.Time) bool {
+	return !deliveredAt.Before(turn.kickAt) && !deliveredAt.After(turn.endedAt)
+}
+
+// EndKick releases the listing holds for this turn while keeping the delivery
+// timestamps for late starts. Real claims are left in the ledger.
+func (l *Ledger) EndKick(holder string, kickAt, endedAt time.Time) error {
+	if l == nil || holder == "" || kickAt.IsZero() || endedAt.Before(kickAt) {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	turn := kickTurn{kickAt: kickAt, endedAt: endedAt}
+	cutoff := l.now().Add(-DefaultListedTTL)
+	recent := l.endedKicks[holder]
+	keep := recent[:0]
+	for _, previous := range recent {
+		if previous != turn && previous.endedAt.After(cutoff) {
+			keep = append(keep, previous)
+		}
+	}
+	if endedAt.After(cutoff) {
+		keep = append(keep, turn)
+	}
+	l.endedKicks[holder] = keep
+
+	changed := false
+	for key, li := range l.listed {
+		if li.Holder == holder && turn.contains(li.ListedAt) && endedAt.Before(li.ExpiresAt) {
+			li.ExpiresAt = endedAt
+			l.listed[key] = li
+			changed = true
+		}
+	}
+	if changed {
+		return l.saveLocked()
+	}
+	return nil
+}
+
+// Unlist drops a kick listing this holder owns, so an issue a claim attempt
+// listed but could not claim (admission refused it) is not withheld from other
+// workers until the listing TTL. It returns whether a listing was removed.
+func (l *Ledger) Unlist(repo string, issue int, holder string) bool {
+	if l == nil {
+		return false
+	}
+	repo, holder = strings.TrimSpace(repo), strings.TrimSpace(holder)
+	if repo == "" || issue <= 0 || holder == "" {
+		return false
+	}
+	l.mu.Lock()
+	key := Key(repo, issue)
+	li, ok := l.listed[key]
+	removed := ok && li.Holder == holder
+	if removed {
+		delete(l.listed, key)
+		_ = l.saveLocked()
+	}
+	l.mu.Unlock()
+	return removed
 }
 
 // Listed returns the live kick listing on an issue, if any.
@@ -1058,18 +1339,81 @@ func (l *Ledger) ClaimOnStart(repo string, issue int, agent string, prStarted bo
 		return Result{}, false, nil
 	}
 	l.mu.Lock()
-	now := l.now()
-	key := Key(repo, issue)
-	c, held := l.claims[key]
-	li, listed := l.listed[key]
-	ok := (held && !c.Expired(now) && c.Kind == KindAgent && c.Holder == agent) ||
-		(listed && li.Holder == agent && now.Before(li.ListedAt.Add(l.listingWindow())))
+	ok := l.canClaimOnStartLocked(Key(repo, issue), agent, l.now())
 	l.mu.Unlock()
 	if !ok {
 		return Result{}, false, nil
 	}
-	res, err := l.Claim(Request{Repo: repo, Issue: issue, Holder: agent, HolderID: agent, Kind: KindAgent, PRStarted: prStarted})
-	return res, true, err
+	res, err := l.claim(Request{Repo: repo, Issue: issue, Holder: agent, HolderID: agent, Kind: KindAgent, PRStarted: prStarted}, true)
+	return res, res.Outcome != "" || err != nil, err
+}
+
+func (l *Ledger) canClaimOnStartLocked(key, agent string, now time.Time) bool {
+	if c, held := l.claims[key]; held && !c.Expired(now) {
+		return c.Kind == KindAgent && c.Holder == agent
+	}
+	li, listed := l.listed[key]
+	return listed && li.Holder == agent && now.Before(li.ListedAt.Add(l.listingWindow()))
+}
+
+// ClaimOnStartOrList is ClaimOnStart for a producer whose claim request can
+// arrive before the kick-delivery notification recorded the listing. When the
+// issue is neither live-claimed nor listed, it lists the issue to agent and
+// claims it; MarkListed is serialised by the ledger, so exactly one of several
+// racing replicas becomes the lister/claimer and every other replica observes
+// the winner's claim or listing and backs off (hivecommons/hive#21860).
+//
+// An attempt that listed the issue but was then refused by admission drops
+// the listing it made, so the issue is not withheld for the listing TTL. A
+// transient error leaves the listing in place for the caller's retry.
+func (l *Ledger) ClaimOnStartOrList(repo string, issue int, agent string, prStarted bool) (Result, bool, error) {
+	res, started, err := l.ClaimOnStart(repo, issue, agent, prStarted)
+	if err != nil || started {
+		return res, started, err
+	}
+	holderResult := func(holder string) (Result, bool, error) {
+		c := Claim{Repo: strings.TrimSpace(repo), Issue: issue, Holder: holder, Kind: KindAgent}
+		return Result{Outcome: OutcomeHeld, Claim: c, Previous: &c}, false, nil
+	}
+	if holder, ok := l.liveHolder(repo, issue); ok {
+		return holderResult(holder)
+	}
+	if _, ok := l.MarkListed(repo, issue, agent); !ok {
+		// The winner may already have claimed, which deletes its listing.
+		if holder, ok := l.liveHolder(repo, issue); ok {
+			return holderResult(holder)
+		}
+		return Result{}, false, nil
+	}
+	res, started, err = l.ClaimOnStart(repo, issue, agent, prStarted)
+	if err != nil {
+		return res, false, err
+	}
+	if !started || !res.Outcome.Changed() {
+		l.Unlist(repo, issue, agent)
+		return res, false, nil
+	}
+	return res, true, nil
+}
+
+// liveHolder names the holder of the live claim, or else the live listing, on
+// an issue. Both are read under one lock: a claim replaces its listing
+// atomically, so separate Lookup and Listed calls can miss both.
+func (l *Ledger) liveHolder(repo string, issue int) (string, bool) {
+	if l == nil {
+		return "", false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	key := Key(strings.TrimSpace(repo), issue)
+	if c, ok := l.claims[key]; ok && !c.Expired(now) {
+		return c.Holder, true
+	}
+	if li, ok := l.listed[key]; ok && !li.Expired(now) {
+		return li.Holder, true
+	}
+	return "", false
 }
 
 // LastAttempt returns the most recent agent claim recorded on the issue, by
@@ -1164,6 +1508,8 @@ type persisted struct {
 	Escalated map[string]time.Time `json:"escalated,omitempty"`
 	// Listed carries the kick listings (#10527).
 	Listed []Listing `json:"listed,omitempty"`
+	// Trail carries the per-issue actor trail (trail.go).
+	Trail map[string][]TrailEntry `json:"trail,omitempty"`
 }
 
 const persistVersion = 1
@@ -1204,6 +1550,16 @@ func (l *Ledger) load() error {
 			l.listed[li.Key()] = li
 		}
 	}
+	for k, list := range p.Trail {
+		if k == "" {
+			continue
+		}
+		for _, e := range list {
+			if e.Stage != "" {
+				l.trail[k] = append(l.trail[k], e)
+			}
+		}
+	}
 	return nil
 }
 
@@ -1229,6 +1585,9 @@ func (l *Ledger) saveLocked() error {
 		p.Listed = append(p.Listed, li)
 	}
 	sort.Slice(p.Listed, func(i, j int) bool { return p.Listed[i].Key() < p.Listed[j].Key() })
+	if len(l.trail) > 0 {
+		p.Trail = l.trail
+	}
 	data, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return err

@@ -32,7 +32,10 @@ func TestIssueFilingPoliciesParkDecisionIssues(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", e.Name(), err)
 		}
-		if !bytes.Contains(data, []byte("\ngh issue create")) && !bytes.Contains(data, []byte("hive-open-issue")) {
+		// `hive-open-issue comment` only posts a note on an existing item;
+		// it files nothing, so it does not make a policy issue-filing.
+		filing := bytes.ReplaceAll(data, []byte("hive-open-issue comment"), nil)
+		if !bytes.Contains(filing, []byte("\ngh issue create")) && !bytes.Contains(filing, []byte("hive-open-issue")) {
 			continue
 		}
 		checked++
@@ -75,7 +78,11 @@ func TestLanePoliciesParkOwnerOnlyHandOffs(t *testing.T) {
 			t.Fatalf("read %s: %v", e.Name(), err)
 		}
 		escalates := bytes.Contains(data, []byte("needs-direction"))
-		if !bytes.Contains(data, []byte("hive-open-issue")) {
+		// `hive-open-issue comment` only posts a note on an existing item
+		// (the non-GitHub forge note, #20232); it parks nothing, so it does
+		// not make a lane one that must carry the park rule.
+		parks := bytes.ReplaceAll(data, []byte("hive-open-issue comment"), nil)
+		if !bytes.Contains(parks, []byte("hive-open-issue")) {
 			if !escalates && !strings.HasPrefix(e.Name(), "scanner") {
 				continue
 			}
@@ -177,6 +184,48 @@ func TestNeedsDecisionDeferringParkLinksBlockedBy(t *testing.T) {
 			checked++
 			if !bytes.Contains(line, want) {
 				t.Errorf("%s: the 045 rule does not tell a deferring park to link its blocker", e.Name())
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no 045 rules found; the guard would pass vacuously")
+	}
+}
+
+// A park that recommends changing a repo's merge policy must first read the
+// effective value and its change history from the kick: Danathar/goodreads-mcp#488
+// parked a recommendation to re-add paths the owner had removed on purpose a
+// week earlier, on the scanner's own unverified inference. Every lane's 045
+// rule points at the kick's MERGE POLICY section and prefers aligning docs or
+// audit over undoing a deliberate owner change.
+func TestNeedsDecisionMergePolicyRecommendationChecksHistory(t *testing.T) {
+	t.Parallel()
+
+	want := []byte("Before recommending a merge-policy change (`human_merge_paths`, `human_merge_pin_only`, `required_checks`), read the kick's MERGE POLICY section")
+	deliberate := []byte("treat it as deliberate and recommend bringing the repo's docs, CI or audit in line instead of undoing it")
+	unverified := []byte("do not recommend changing it on inference")
+	entries, err := fs.ReadDir(DefaultPolicies, "defaults")
+	if err != nil {
+		t.Fatalf("read embedded defaults: %v", err)
+	}
+	checked := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		data, err := DefaultPolicies.ReadFile(path.Join("defaults", e.Name()))
+		if err != nil {
+			t.Fatalf("read %s: %v", e.Name(), err)
+		}
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			if !bytes.HasPrefix(line, []byte("- `stage/045-needs-decision`:")) {
+				continue
+			}
+			checked++
+			for _, w := range [][]byte{want, deliberate, unverified} {
+				if !bytes.Contains(line, w) {
+					t.Errorf("%s: the 045 rule lacks %s", e.Name(), w)
+				}
 			}
 		}
 	}

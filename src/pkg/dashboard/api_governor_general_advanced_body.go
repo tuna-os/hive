@@ -17,6 +17,18 @@ type generalAdvancedBody struct {
 	// APIBudgetPacing is governor.api_budget_pacing: spread the hive's GitHub
 	// calls over the rate-limit window. The loop reads it every cycle.
 	APIBudgetPacing *bool `json:"api_budget_pacing"`
+	// WriteForFloorTier is issues.write_for_floor_tier: write contributor
+	// work items for the weakest tier likely to pick them up. Read on every
+	// kick and every relay request, so no restart is needed.
+	WriteForFloorTier *bool `json:"write_for_floor_tier"`
+	// PlainTextAgentFooter is project.plain_text_agent_footer: agent
+	// attribution footers without the emoji. Hive-wide, read when a
+	// session launches, so it applies to new sessions without a restart.
+	PlainTextAgentFooter *bool `json:"plain_text_agent_footer"`
+	// Description is project.description (hivecommons/hive#24616): the
+	// owner's one-line summary a hub lists next to the hive's name. Checked
+	// with config.ValidateHiveDescription; empty removes it.
+	Description *string `json:"description"`
 	governorLoopSettings
 }
 

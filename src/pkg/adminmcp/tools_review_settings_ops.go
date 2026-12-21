@@ -45,22 +45,23 @@ type reviewSettingsOp struct{}
 type reviewSettingsKind int
 
 const (
-	rsBool      reviewSettingsKind = iota
-	rsInt                          // a whole number
-	rsNumber                       // any number
-	rsString                       // a string
-	rsList                         // a list of strings, replaced whole
-	rsMap                          // an object of strings, replaced whole
-	rsTriBool                      // stored as unset, true or false; the body takes true or false
-	rsEventMode                    // event_driven_mode: auto, on or off, stored as review.event_driven
-	rsWhole                        // an object the endpoint replaces whole; sub names its keys
+	rsBool       reviewSettingsKind = iota
+	rsInt                           // a whole number
+	rsNumber                        // any number
+	rsString                        // a string
+	rsList                          // a list of strings, replaced whole
+	rsMap                           // an object of strings, replaced whole
+	rsTriBool                       // stored as unset, true or false; the body takes true or false
+	rsEventMode                     // event_driven_mode: auto, on or off, stored as review.event_driven
+	rsWhole                         // an object the endpoint replaces whole; sub names its keys
+	rsObjectList                    // a list of objects, replaced whole
 )
 
 // reviewSettingsField is one field of the PUT /api/config/review body.
 type reviewSettingsField struct {
 	// key is the body path. A dotted key is a field of a sub-object the
 	// endpoint applies field by field (severity, backlog, reviewer_autoscale,
-	// contributor_prs, review_bots).
+	// contributor_prs, own_threads, review_bots).
 	key string
 	// read is where the settings_read section reports the field, dotted;
 	// empty means the same path as key.
@@ -83,6 +84,9 @@ type reviewSettingsField struct {
 var reviewSettingsFields = []reviewSettingsField{
 	{key: "require_approval", kind: rsBool},
 	{key: "shadow", kind: rsBool},
+	// A trusted merger's APPROVED review standing in for the missing swarm
+	// verdict (hivecommons/hive#24888). Off by default.
+	{key: "trusted_approval_satisfies", kind: rsBool},
 	{key: "fan_out", kind: rsBool},
 	{key: "max_parallel_reviews", kind: rsInt},
 	{key: "max_perspectives_per_pr", kind: rsInt},
@@ -93,6 +97,7 @@ var reviewSettingsFields = []reviewSettingsField{
 	{key: "all_authors", kind: rsBool},
 	{key: "fix_human_prs", kind: rsTriBool},
 	{key: "contributor_prs.base_sync", kind: rsBool},
+	{key: "own_threads.resolve_fixed_blocking", kind: rsBool},
 	{key: "acknowledge_no_findings", kind: rsBool},
 	{key: "human_decision_label", kind: rsString},
 	{key: "self_authored_decision_policy", kind: rsString},
@@ -110,6 +115,7 @@ var reviewSettingsFields = []reviewSettingsField{
 	{key: "event_driven_mode", read: "event_driven", kind: rsEventMode},
 	{key: "event_debounce_s", kind: rsInt},
 	{key: "pending_ttl", kind: rsString},
+	{key: "spare_ci_pending", kind: rsString},
 	{key: "max_redispatch", kind: rsInt},
 	{key: "head_max_retries", kind: rsInt},
 	{key: "out_of_scope_backlog_disabled", kind: rsBool},
@@ -128,6 +134,15 @@ var reviewSettingsFields = []reviewSettingsField{
 		{key: "repos", kind: rsList},
 		{key: "labels", kind: rsList, keep: true},
 		{key: "min_ready_to_open", kind: rsInt},
+	}},
+	// external_verdicts is the owner-only grant that lets a reviewer outside
+	// the hive record a verdict (#24977). The endpoint replaces the block
+	// whole, so both keys travel together.
+	{key: "external_verdicts", kind: rsWhole, sub: []reviewSettingsField{
+		{key: "enabled", kind: rsBool},
+		{key: "grants", kind: rsObjectList},
+		{key: "reviewer_limit_per_hour", kind: rsInt},
+		{key: "pr_limit_per_hour", kind: rsInt},
 	}},
 	// The governor settings read reports the effective review-bot threshold
 	// (classification.review_bots), which GET /api/config/review does not.
@@ -201,7 +216,7 @@ func reviewSettingsGroupKeys(group string) []string {
 
 func (reviewSettingsOp) Name() string { return WriteOpReviewSettings }
 func (reviewSettingsOp) Description() string {
-	return "Change review settings (the review block, Settings → Review Gate) through PUT " + reviewSettingsPath + ", the endpoint the dashboard's Review Gate controls save with. Owner only. Pass only what changes, shaped like the endpoint's body, for example {\"reviewer_autoscale\": {\"enabled\": true, \"max\": 2}}; only those fields are sent and every other review setting keeps its value. severity, backlog, reviewer_autoscale, contributor_prs and review_bots are changed field by field. A list or perspective_prompts is replaced by the value given. verdict_labels and recommendations are replaced whole by the endpoint, so a key left out of them is cleared (recommendations.labels is kept). An unknown field is refused and the refusal lists the accepted ones; null is refused, because the endpoint reads it as no change. The preview reads the current settings and shows each named field before and after. write_confirm refuses if any of them changed after the preview, then reads them back and reports what the hive now holds. The endpoint's own checks (an autoscale min above its max and the like) come back as its error."
+	return "Change review settings (the review block, Settings → Review Gate) through PUT " + reviewSettingsPath + ", the endpoint the dashboard's Review Gate controls save with. Owner only. Pass only what changes, shaped like the endpoint's body, for example {\"reviewer_autoscale\": {\"enabled\": true, \"max\": 2}}; only those fields are sent and every other review setting keeps its value. severity, backlog, reviewer_autoscale, contributor_prs, own_threads and review_bots are changed field by field. A list or perspective_prompts is replaced by the value given. verdict_labels and recommendations are replaced whole by the endpoint, so a key left out of them is cleared (recommendations.labels is kept). An unknown field is refused and the refusal lists the accepted ones; null is refused, because the endpoint reads it as no change. The preview reads the current settings and shows each named field before and after. write_confirm refuses if any of them changed after the preview, then reads them back and reports what the hive now holds. The endpoint's own checks (an autoscale min above its max and the like) come back as its error."
 }
 
 func (reviewSettingsOp) InputSchema() map[string]any {
@@ -245,6 +260,16 @@ func (f *reviewSettingsField) schema() map[string]any {
 			sub[f.sub[i].key] = f.sub[i].schema()
 		}
 		return map[string]any{"type": "object", "properties": sub, "additionalProperties": false, "description": "Replaced whole by the endpoint: a key you leave out is cleared."}
+	case rsObjectList:
+		return map[string]any{"type": "array", "items": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"login": map[string]any{"type": "string", "description": "Lower-case GitHub login."},
+				"role":  map[string]any{"type": "string", "enum": []string{config.ExternalVerdictRoleReviewer}},
+				"repos": map[string]any{"type": "array", "items": stringSchema(), "description": "owner/name repositories this grant covers."},
+			},
+			"additionalProperties": false,
+		}, "description": "The whole new list."}
 	default:
 		return stringSchema()
 	}
@@ -339,6 +364,42 @@ func (f *reviewSettingsField) parse(raw any, name string) (any, error) {
 				return nil, fmt.Errorf("%s[%s] must be a string", name, k)
 			}
 		}
+	case rsObjectList:
+		list, ok := raw.([]any)
+		if !ok {
+			return nil, fmt.Errorf("%s must be a list of grant objects", name)
+		}
+		out := make([]map[string]any, 0, len(list))
+		for i, item := range list {
+			obj, ok := item.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%s[%d] must be an object with login, role and repos", name, i)
+			}
+			if err := rejectUnknownKeys(obj, fmt.Sprintf("%s[%d]", name, i), "login", "role", "repos"); err != nil {
+				return nil, err
+			}
+			grant := map[string]any{}
+			for _, key := range []string{"login", "role"} {
+				v, present := obj[key]
+				if !present {
+					continue
+				}
+				s, ok := v.(string)
+				if !ok {
+					return nil, fmt.Errorf("%s[%d].%s must be a string", name, i, key)
+				}
+				grant[key] = s
+			}
+			if v, present := obj["repos"]; present {
+				repos, ok := reviewSettingsStrings(v)
+				if !ok {
+					return nil, fmt.Errorf("%s[%d].repos must be a list of strings", name, i)
+				}
+				grant["repos"] = repos
+			}
+			out = append(out, grant)
+		}
+		return out, nil
 	case rsWhole:
 		m, ok := raw.(map[string]any)
 		if !ok {
@@ -425,6 +486,23 @@ func (f *reviewSettingsField) current(raw any) any {
 			m = map[string]any{}
 		}
 		return m
+	case rsObjectList:
+		// The read side decodes JSON into []any, while parse returns the
+		// typed slice the endpoint will send; both must compare the same.
+		switch list := raw.(type) {
+		case []map[string]any:
+			if list == nil {
+				return []map[string]any{}
+			}
+			return list
+		case []any:
+			if list == nil {
+				return []any{}
+			}
+			return list
+		default:
+			return []any{}
+		}
 	case rsTriBool:
 		if b, ok := raw.(bool); ok {
 			return b
@@ -685,9 +763,17 @@ func reviewSettingsDisclosure(rows []reviewSettingsRow) string {
 			if row.before == true && row.after == false {
 				notes = append(notes, "require_approval turns off: a pull request no longer needs an approving review verdict to pass the review gate.")
 			}
+		case "trusted_approval_satisfies":
+			if row.before == false && row.after == true {
+				notes = append(notes, "trusted_approval_satisfies turns on: a trusted merger's APPROVED review on a pull request's current head then stands in for the review swarm's missing verdict, so such a head can pass the review gate without a swarm verdict.")
+			}
 		case "severity.block_at":
 			if b, a := reviewSettingsBlockRank(row.before), reviewSettingsBlockRank(row.after); a > 0 && a < b {
 				notes = append(notes, fmt.Sprintf("severity.block_at moves from %s to %s: findings that blocked a merge before are posted without blocking.", compactJSON(row.before), compactJSON(row.after)))
+			}
+		case "own_threads.resolve_fixed_blocking":
+			if row.before == false && row.after == true {
+				notes = append(notes, "own_threads.resolve_fixed_blocking turns on: on a base that requires conversation resolution, the hive resolves its own medium, high or critical note once the thread is outdated and its review of the current head approved, so that note no longer holds the merge for a person.")
 			}
 		case "reviewer_autoscale.enabled":
 			if row.before == false && row.after == true {

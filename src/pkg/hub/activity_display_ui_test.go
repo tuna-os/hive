@@ -138,8 +138,9 @@ func TestActivityDisplay_AmStateRoundTripsAndFiltersTheBoard(t *testing.T) {
 	}
 	src := activityDisplayHarness(t) + "\nvar view = " + string(vb) + ";\n" + `
 var nums = function (v) { return v.items.map(function (it) { return it.repo + '#' + it.n; }); };
-var spoke = 'https://spoke.example/?display=1&am.kind=pr&am.q=parser&am.author=hive&am.labels=bug&am.group=repo#section-activity-monitor-section';
+var spoke = 'https://spoke.example/?display=1&am.kind=pr&am.q=parser&am.author=hive&am.filedBy=Alice&am.labels=bug&am.group=repo#section-activity-monitor-section';
 var s = activityUrlView(spoke);
+var byLogin = activityUrlView('https://spoke.example/?am.repo=o/b&am.q=author%3A%40me');
 var hub = 'https://hub.example/activity?display=1&am.sort=number&am.dir=asc&am.group=none&token=secret';
 var h = activityUrlView(hub);
 result = {
@@ -147,6 +148,8 @@ result = {
   spokeGroup: s.group,
   spokeItems: nums(activityVisibleView(view, s.filter)),
   unapplied: activityUnappliedKeys(s.filter),
+  loginQueryItems: nums(activityVisibleView(view, byLogin.filter)),
+  loginQueryUnapplied: activityUnappliedKeys(byLogin.filter),
   hubGroup: h.group,
   hubItems: nums(activityVisibleView(view, h.filter)),
   furthest: nums(activityVisibleView(view, activityUrlView('https://hub.example/activity').filter)),
@@ -156,6 +159,8 @@ result = {
   regroup: activityViewHref(hub, h.filter, 'hive'),
   keepsSpokeKeys: activityViewHref('https://hub.example/activity', s.filter, s.group),
   newest: activityUnappliedKeys(activityUrlView('https://hub.example/activity?am.sort=newest').filter),
+  column: activityUnappliedKeys(activityUrlView('https://hub.example/activity?am.sort=column&am.col=80').filter),
+  columnItems: nums(activityVisibleView(view, activityUrlView('https://hub.example/activity?am.sort=column&am.col=80').filter)),
 };`
 	var got struct {
 		Defaults struct {
@@ -165,7 +170,8 @@ result = {
 		SpokeGroup, HubGroup                      string
 		SpokeItems, HubItems, Furthest, Untouched []string
 		Repo                                      []string
-		Unapplied, Newest                         []string
+		Unapplied, Newest, Column, ColumnItems    []string
+		LoginQueryItems, LoginQueryUnapplied      []string
 		Back, Regroup, KeepsSpokeKeys             string
 	}
 	runEvidenceJS(t, src, &got)
@@ -181,11 +187,17 @@ result = {
 	if strings.Join(got.SpokeItems, ",") != "o/a#7" {
 		t.Errorf("am.kind=pr&am.q=parser&am.author=hive kept %v, want only o/a#7", got.SpokeItems)
 	}
-	if strings.Join(got.Unapplied, ",") != "am.labels" {
-		t.Errorf("unapplied keys = %v, want [am.labels]", got.Unapplied)
+	if strings.Join(got.Unapplied, ",") != "am.labels,am.filedBy" {
+		t.Errorf("unapplied keys = %v, want [am.labels am.filedBy]", got.Unapplied)
+	}
+	if strings.Join(got.LoginQueryUnapplied, ",") != "am.q" || strings.Join(got.LoginQueryItems, ",") != "o/b#9" {
+		t.Errorf("author search should be listed as unapplied without blocking the repo filter; unapplied = %v, items = %v", got.LoginQueryUnapplied, got.LoginQueryItems)
 	}
 	if strings.Join(got.Newest, ",") != "am.sort" {
 		t.Errorf("am.sort=newest needs created_at, which the digest lacks; unapplied = %v, want [am.sort]", got.Newest)
+	}
+	if strings.Join(got.Column, ",") != "am.sort" || strings.Join(got.ColumnItems, ",") != "o/a#12,o/a#7,o/b#9,o/a#3" {
+		t.Errorf("a spoke column sort is listed unapplied and sorts furthest on the hub; unapplied = %v, items = %v", got.Column, got.ColumnItems)
 	}
 	if got.HubGroup != "none" || strings.Join(got.HubItems, ",") != "o/a#3,o/a#7,o/a#12,o/b#9" {
 		t.Errorf("am.sort=number&am.dir=asc&am.group=none = %q %v", got.HubGroup, got.HubItems)
@@ -205,7 +217,7 @@ result = {
 	if got.Regroup != "https://hub.example/activity?display=1&am.sort=number&am.dir=asc" {
 		t.Errorf("grouping by hive again = %q; the default must be omitted", got.Regroup)
 	}
-	if got.KeepsSpokeKeys != "https://hub.example/activity?am.kind=pr&am.q=parser&am.author=hive&am.labels=bug" {
+	if got.KeepsSpokeKeys != "https://hub.example/activity?am.kind=pr&am.q=parser&am.author=hive&am.filedBy=alice&am.labels=bug" {
 		t.Errorf("a spoke view re-serialised on the hub = %q; the spoke keys must survive", got.KeepsSpokeKeys)
 	}
 }

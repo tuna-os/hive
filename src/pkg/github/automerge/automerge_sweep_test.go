@@ -135,6 +135,65 @@ func TestSweepQueuedAutoMergesMergesLabelledGreenPRAudits(t *testing.T) {
 	}
 }
 
+func TestSweepQueuedAutoMergesInaccessibleRepo(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantErr    bool
+		wantMerged bool
+	}{
+		{name: "not found", status: http.StatusNotFound, wantMerged: true},
+		{name: "server error", status: http.StatusInternalServerError, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var merged []int
+			var apiURL string
+			api := newAutoMergeSweepAPI(t, hgithub.AutoMergeQueuedLabel, []sweepPR{{
+				number: 7, author: "alice", queuedBy: "bob", label: true,
+				mergeableState: "clean", statusState: "success",
+				checkStatus: "completed", checkConclusion: "success",
+			}}, &merged, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/repos/acme/missing/issues" {
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+				}
+				if r.URL.Query().Get("page") == "" {
+					w.Header().Set("Link", `<`+apiURL+`/repos/acme/missing/issues?page=2>; rel="next"`)
+					_, _ = w.Write([]byte(`[{"number":42,"pull_request":{"url":"pr-url"}}]`))
+					return
+				}
+				http.Error(w, "repository unavailable", tc.status)
+			})
+			defer api.Close()
+			apiURL = api.URL
+			var logs bytes.Buffer
+			client := hgithub.NewClient("token", "acme", []string{"missing", "widget"}, nil, api.URL)
+			client.SetAppBotLogin(testHiveAppBotLogin)
+			c := New(client, Options{
+				Logger:          slog.New(slog.NewTextHandler(&logs, nil)),
+				BasePreparation: NewBasePreparationStore(""),
+				HeadFirstSeen:   NewHeadFirstSeenTracker(),
+				MergerAuthorizer: func(login string) bool {
+					return testTrustedMergers[strings.ToLower(strings.TrimSpace(login))]
+				},
+			})
+			result, err := c.SweepQueuedAutoMerges(context.Background(), AutoMergeSweepOptions{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("sweep error = %v, want error %v", err, tc.wantErr)
+			}
+			if tc.wantMerged {
+				if len(result.Merged) != 1 || len(merged) != 1 || merged[0] != 7 {
+					t.Fatalf("merged result=%v calls=%v, want PR 7", result.Merged, merged)
+				}
+				if !strings.Contains(logs.String(), "missing") || !strings.Contains(logs.String(), "404") {
+					t.Fatalf("missing repository and 404 must be logged: %s", logs.String())
+				}
+			} else if len(merged) != 0 {
+				t.Fatalf("merged %v after server error", merged)
+			}
+		})
+	}
+}
+
 func TestSweepTrustedAuthorAutoMergesEligibility(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
@@ -270,6 +329,11 @@ func TestTrustedAuthorPolicyHelpers(t *testing.T) {
 	defaults := engine.currentTrustedAuthorPolicy()
 	if !defaults.Enabled || defaults.RequireRole != "merger" || !defaults.ExcludeLabels["hold"] {
 		t.Fatalf("currentTrustedAuthorPolicy defaults = %+v", defaults)
+	}
+	for _, label := range []string{"needs-e2e", "e2e-proof-required"} {
+		if defaults.ExcludeLabels[label] {
+			t.Errorf("trusted-author fallback excludes %s before the proof gate", label)
+		}
 	}
 	if decision := engine.trustedAuthorDecision("alice", "owner"); !decision.Allowed || decision.Role != "owner" {
 		t.Fatalf("trustedAuthorDecision = %+v, want allowed owner", decision)
@@ -1034,6 +1098,8 @@ func TestTrySweepQueuedPRMissingHeadAndMergeNotApplied(t *testing.T) {
 					})
 				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/reviews":
 					json.NewEncoder(w).Encode([]map[string]any{{"state": "COMMENTED", "body": "noise"}, {"state": "APPROVED", "body": "Approved by @bob for Hive auto-merge on green CI.", "commit_id": "sha7", "user": map[string]string{"login": testHiveAppBotLogin}}})
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/files":
+					json.NewEncoder(w).Encode([]map[string]string{{"filename": "pkg/a.go"}})
 				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/status":
 					json.NewEncoder(w).Encode(map[string]any{"state": "success", "total_count": 1, "statuses": []map[string]string{{"context": "ci/build", "state": "success"}}})
 				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/check-runs":
@@ -1076,6 +1142,8 @@ func TestTrySweepQueuedPRMergeError(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/reviews":
 			json.NewEncoder(w).Encode([]map[string]any{{"state": "APPROVED", "body": "Approved by @bob for Hive auto-merge on green CI.", "commit_id": "sha7", "user": map[string]string{"login": testHiveAppBotLogin}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/files":
+			json.NewEncoder(w).Encode([]map[string]string{{"filename": "pkg/a.go"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/status":
 			json.NewEncoder(w).Encode(map[string]any{"state": "success", "total_count": 1, "statuses": []map[string]string{{"context": "ci/build", "state": "success"}}})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/check-runs":
@@ -1114,6 +1182,8 @@ func TestTrySweepQueuedPRRequiredChecksExpectedIsRemembered(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/reviews":
 			json.NewEncoder(w).Encode([]map[string]any{{"state": "APPROVED", "body": "Approved by @bob for Hive auto-merge on green CI.", "commit_id": "sha7", "user": map[string]string{"login": testHiveAppBotLogin}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/files":
+			json.NewEncoder(w).Encode([]map[string]string{{"filename": "pkg/a.go"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/status":
 			json.NewEncoder(w).Encode(map[string]any{"state": "success", "total_count": 1, "statuses": []map[string]string{{"context": "ci/build", "state": "success"}}})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/check-runs":
@@ -1955,6 +2025,9 @@ type selfAuthoredPR struct {
 	// okToTestWorkflowStatus is the status GET /contents/.github/workflows/hive-ok-to-test.yml
 	// answers with (0 = 404).
 	okToTestWorkflowStatus int
+	// body, when set, is the PR description (an adoption copy's Supersedes
+	// line, for the sentinel-label trust rule).
+	body string
 }
 
 func newSelfAuthoredAutoMergeAPI(t *testing.T, prs []selfAuthoredPR, merged *[]int, getCounts ...*map[int]int) *httptest.Server {
@@ -1996,9 +2069,9 @@ func newSelfAuthoredAutoMergeAPI(t *testing.T, prs []selfAuthoredPR, merged *[]i
 			}
 			json.NewEncoder(w).Encode(reviews)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/pulls/") && strings.HasSuffix(r.URL.Path, "/files"):
-			// The merge train lists changed files to group overlapping PRs
-			// (hivecommons/hive#15117); disjoint here, so no train forms.
-			json.NewEncoder(w).Encode([]map[string]any{})
+			// Distinct files keep the PRs out of the same merge train.
+			number := pathNumber(t, r.URL.Path, "/repos/acme/widget/pulls/", "/files")
+			json.NewEncoder(w).Encode([]map[string]string{{"filename": "pkg/" + strconv.Itoa(number) + ".go"}})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/pulls/"):
 			number := pathNumber(t, r.URL.Path, "/repos/acme/widget/pulls/", "")
 			pr := byNumber[number]
@@ -2021,6 +2094,9 @@ func newSelfAuthoredAutoMergeAPI(t *testing.T, prs []selfAuthoredPR, merged *[]i
 				"head":            map[string]string{"sha": headSHA},
 				"base":            map[string]string{"ref": "main"},
 				"labels":          issueLabels("", pr.extraLabels),
+			}
+			if pr.body != "" {
+				body["body"] = pr.body
 			}
 			if pr.updatedAt != "" {
 				body["updated_at"] = pr.updatedAt
@@ -2047,6 +2123,8 @@ func newSelfAuthoredAutoMergeAPI(t *testing.T, prs []selfAuthoredPR, merged *[]i
 			json.NewEncoder(w).Encode(map[string]any{"total_count": count, "jobs": jobs})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/branches/main":
 			json.NewEncoder(w).Encode(map[string]any{"commit": map[string]string{"sha": "basesha"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/rules/branches/main":
+			json.NewEncoder(w).Encode([]any{})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/branches/main/protection/required_status_checks":
 			json.NewEncoder(w).Encode(map[string]any{
 				"strict":   true,
@@ -2178,6 +2256,59 @@ func TestSweepSelfAuthoredAutoMergesMergesGreenAppPRWithoutHumanReview(t *testin
 	}
 }
 
+func TestSweepSelfAuthoredAutoMergesInaccessibleRepo(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		wantErr bool
+	}{
+		{name: "not found", status: http.StatusNotFound},
+		{name: "server error", status: http.StatusInternalServerError, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var apiURL string
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/acme/missing/pulls":
+					if r.URL.Query().Get("page") == "" {
+						w.Header().Set("Link", `<`+apiURL+`/repos/acme/missing/pulls?page=2>; rel="next"`)
+						_, _ = w.Write([]byte(`[{"number":42,"state":"open","user":{"login":"kubestellar-hive[bot]"}}]`))
+						return
+					}
+					http.Error(w, "repository unavailable", tc.status)
+				case "/repos/acme/widget/pulls":
+					_, _ = w.Write([]byte(`[{"number":7,"state":"open","user":{"login":"kubestellar-hive[bot]"},"labels":[{"name":"hold"}]}]`))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+					http.Error(w, "unexpected request", http.StatusInternalServerError)
+				}
+			}))
+			defer api.Close()
+			apiURL = api.URL
+			var logs bytes.Buffer
+			client := hgithub.NewClient("token", "acme", []string{"missing", "widget"}, nil, api.URL)
+			client.SetAppBotLogin(testHiveAppBotLogin)
+			c := New(client, Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			result, err := c.SweepSelfAuthoredAutoMerges(context.Background(), AutoMergeSweepOptions{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("sweep error = %v, want error %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				if result.Seen != 0 {
+					t.Fatalf("seen = %d, want no PRs processed after server error", result.Seen)
+				}
+				return
+			}
+			if result.Seen != 1 || result.Skipped != 1 || len(result.Merged) != 0 {
+				t.Fatalf("result = %+v, want only the held PR in the accessible repo processed", result)
+			}
+			if !strings.Contains(logs.String(), "missing") || !strings.Contains(logs.String(), "repo-not-found") {
+				t.Fatalf("skipped missing repository must be logged: %s", logs.String())
+			}
+		})
+	}
+}
+
 func TestTrySweepSelfAuthoredPRRequiredChecksDecision(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -2239,6 +2370,38 @@ func TestTrySweepSelfAuthoredPRRequiredChecksDecision(t *testing.T) {
 			name: "sentinel label on trusted self-authored PR is eligible",
 			pr: selfAuthoredPR{
 				number: 26, author: testHiveAppBotLogin, mergeableState: "clean", extraLabels: []string{"sentinel-alert"},
+				statusState: "success", checkStatus: "completed", checkConclusion: "success",
+			},
+			wantMerge: true,
+		},
+		{
+			// The App's superseding copy of an untrusted author's PR carries
+			// that author's commits, and Sentinel judges it by the adopted
+			// author (sentinelCodeAuthor): the label the sweep put on the
+			// copy blocks this lane the same as it blocks the contributor's
+			// own PR (GHSA-7gvm-xhjj-pr49).
+			name: "sentinel label on the App's adopted copy of an untrusted author's PR blocks the lane",
+			pr: selfAuthoredPR{
+				number: 29, author: testHiveAppBotLogin, mergeableState: "clean", extraLabels: []string{"sentinel-alert"},
+				body:        "Supersedes #12 (adopted; original commits by @mallory preserved).",
+				statusState: "success", checkStatus: "completed", checkConclusion: "success",
+			},
+			wantReason: "sentinel",
+		},
+		{
+			name: "the App's adopted copy with no sentinel label merges",
+			pr: selfAuthoredPR{
+				number: 33, author: testHiveAppBotLogin, mergeableState: "clean",
+				body:        "Supersedes #12 (adopted; original commits by @mallory preserved).",
+				statusState: "success", checkStatus: "completed", checkConclusion: "success",
+			},
+			wantMerge: true,
+		},
+		{
+			name: "sentinel label on the App's copy of the App's own PR stays eligible",
+			pr: selfAuthoredPR{
+				number: 34, author: testHiveAppBotLogin, mergeableState: "clean", extraLabels: []string{"sentinel-alert"},
+				body:        "Supersedes #12 (dco-rehome; original commits by @" + testHiveAppBotLogin + " preserved).",
 				statusState: "success", checkStatus: "completed", checkConclusion: "success",
 			},
 			wantMerge: true,
@@ -3077,12 +3240,18 @@ func serveUnprotectedSweepBase(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func newAutoMergeSweepClient(apiURL string) *Engine {
+	// #21152: the REST 404 negative cache is process-wide and keyed by
+	// host:port. httptest hands out ephemeral ports that the kernel reuses for
+	// a later test, so a 404 cached against a previous test's server would be
+	// replayed against this one and fail a request the mock answers 200 to.
+	// Clear it as this test's server starts.
+	hgithub.ResetREST404NegativeCacheForTest()
 	client := hgithub.NewClient("token", "acme", []string{"widget"}, nil, apiURL)
 	client.SetAppBotLogin(testHiveAppBotLogin)
 	// Audit F3: the sweep fails CLOSED without an authorizer, so every test
 	// exercising the merge path must install one. Tests that assert the
 	// fail-closed behaviour itself build their client without this helper.
-	return New(client, Options{BasePreparation: NewBasePreparationStore(""), HeadFirstSeen: NewHeadFirstSeenTracker(), MergerAuthorizer: func(login string) bool {
+	return New(client, Options{BasePreparation: NewBasePreparationStore(""), HeadFirstSeen: NewHeadFirstSeenTracker(), SentinelLabel: func() string { return defaultSentinelLabel }, MergerAuthorizer: func(login string) bool {
 		return testTrustedMergers[strings.ToLower(strings.TrimSpace(login))]
 	}})
 }
@@ -3104,7 +3273,9 @@ func newAutoMergeSweepAPI(t *testing.T, expectedLabel string, prs []sweepPR, mer
 		byNumber[pr.number] = pr
 	}
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if servePRCommitsSigned(w, r) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/pulls/") && strings.HasSuffix(r.URL.Path, "/commits") {
+			number := pathNumber(t, r.URL.Path, "/repos/acme/widget/pulls/", "/commits")
+			servePRCommitsSigned(w, r, byNumber[number].headSHA)
 			return
 		}
 		switch {
@@ -3180,6 +3351,9 @@ func newAutoMergeSweepAPI(t *testing.T, expectedLabel string, prs []sweepPR, mer
 				"commit_id": reviewCommitID,
 				"user":      map[string]string{"login": reviewAuthor},
 			}})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/pulls/") && strings.HasSuffix(r.URL.Path, "/files"):
+			number := pathNumber(t, r.URL.Path, "/repos/acme/widget/pulls/", "/files")
+			json.NewEncoder(w).Encode([]map[string]string{{"filename": "pkg/" + strconv.Itoa(number) + ".go"}})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/pulls/"):
 			number := pathNumber(t, r.URL.Path, "/repos/acme/widget/pulls/", "")
 			pr := byNumber[number]
@@ -3621,13 +3795,24 @@ func TestSweepSelfAuthoredNeedsRebaseLabelAsksSupersededCloser(t *testing.T) {
 // signed-off branch commit, so a fixture's squash merge keeps a
 // Signed-off-by instead of being refused as unsigned (hivecommons/hive#18203).
 // It reports whether it served the request.
-func servePRCommitsSigned(w http.ResponseWriter, r *http.Request) bool {
+func servePRCommitsSigned(w http.ResponseWriter, r *http.Request, heads ...string) bool {
 	if r.Method != http.MethodGet || !strings.Contains(r.URL.Path, "/pulls/") || !strings.HasSuffix(r.URL.Path, "/commits") {
 		return false
 	}
+	head := ""
+	if len(heads) > 0 {
+		head = heads[0]
+	}
+	if head == "" {
+		_, number, _ := strings.Cut(strings.TrimSuffix(r.URL.Path, "/commits"), "/pulls/")
+		head = "sha" + number
+	}
 	json.NewEncoder(w).Encode([]map[string]any{{
-		"sha":     "c0",
-		"commit":  map[string]any{"message": "Fix\n\nSigned-off-by: hive[bot] <hive@example.com>"},
+		"sha": head,
+		"commit": map[string]any{
+			"message": "Fix\n\nSigned-off-by: hive[bot] <hive@example.com>",
+			"author":  map[string]string{"email": "hive@example.com"},
+		},
 		"parents": []map[string]any{{"sha": "p"}},
 	}})
 	return true

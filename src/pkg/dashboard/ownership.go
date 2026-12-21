@@ -11,12 +11,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/classify"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/escalation"
 	"github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/review"
+	"github.com/hivecommons/hive/pkg/stagelabels"
 )
 
 // The "your turn" decision (hivecommons/hive#11507, part A #11565): for every
@@ -85,6 +86,14 @@ const (
 	// refuses whose cited lines are gone from the default branch
 	// (RepoWorkIssue.CitedLinesGone).
 	OwnershipReasonCitedLinesGone = "cited_lines_gone"
+	// OwnershipReasonOpenForDiscussion: an untrusted reporter's issue the
+	// stage engine marks a design proposal (stage/018-open-for-discussion).
+	// What it needs first is a maintainer's call, not admission.
+	OwnershipReasonOpenForDiscussion = "open_for_discussion"
+	// OwnershipReasonHiveCapabilityGap: a delegated decision cannot be carried
+	// out because the hive lacks a required capability (workflows permission,
+	// adoption disabled, etc.). This is a health item, not human work.
+	OwnershipReasonHiveCapabilityGap = "hive_capability_gap"
 )
 
 // ownershipReasonVerbs is the fixed reason-code set with the one verb each
@@ -118,6 +127,8 @@ var ownershipReasonVerbs = map[string]string{
 	OwnershipReasonAgentFindingNotAdmitted:     OwnershipVerbAdmit,
 	OwnershipReasonPersonIssueNotAdmitted:      OwnershipVerbAdmit,
 	OwnershipReasonCitedLinesGone:              OwnershipVerbClose,
+	OwnershipReasonOpenForDiscussion:           OwnershipVerbDecide,
+	OwnershipReasonHiveCapabilityGap:           OwnershipVerbReview,
 }
 
 // OwnershipActionReleaseHold is the dashboard's existing release-hold action.
@@ -170,6 +181,10 @@ const (
 	// overview breakdown but are not pipeline work.
 	repoWorkBucketHiveAdvisory        = "hive_advisory"
 	repoWorkBucketDependencyDashboard = "dependency_dashboard"
+	// repoWorkBucketCarried is a PR-only bucket: a PR an open stack PR
+	// carries, or a native-stack layer waiting on a lower red layer
+	// (hivecommons/hive#22615).
+	repoWorkBucketCarried = "carried"
 )
 
 // Ownership is the server's your-turn decision for one issue or pull
@@ -181,8 +196,10 @@ const (
 // WaitingElsewhere marks a not-your-turn item that is gated on someone other
 // than the operator: a hold whose sources include a person or the dashboard's
 // pause, a hive needs-human PR still within the adjudicator wait, a pending
-// reporter confirmation, an issue an open PR covers, or a blocked issue with
-// an open GitHub blocked-by link. The Overview equation
+// reporter confirmation, an issue an open PR covers, a blocked issue with
+// an open GitHub blocked-by link, or a stalled 070 hive PR whose red is
+// deferred to an open shared-CI incident or to external CI
+// (ownership_hive_fix_stalled.go). The Overview equation
 // and charts read it; it is never set on a your-turn item and is not part of
 // the ownership identity. Reason may say what it waits on and until when
 // (the adjudicator wait does; hivecommons/hive#13183).
@@ -208,6 +225,11 @@ type Ownership struct {
 
 func notYourTurn() Ownership { return Ownership{} }
 
+// notYourTurnWithReason is a not-your-turn decision with a display reason.
+func notYourTurnWithReason(reasonCode, reason string) Ownership {
+	return Ownership{ReasonCode: reasonCode, Reason: reason}
+}
+
 // waitingElsewhere is the not-your-turn decision for an item gated on someone
 // other than the operator.
 func waitingElsewhere() Ownership { return Ownership{WaitingElsewhere: true} }
@@ -215,6 +237,14 @@ func waitingElsewhere() Ownership { return Ownership{WaitingElsewhere: true} }
 // waitingElsewhereFor is waitingElsewhere with a display reason.
 func waitingElsewhereFor(reason string) Ownership {
 	return Ownership{WaitingElsewhere: true, Reason: reason}
+}
+
+// waitingElsewhereCode is waitingElsewhere with a reason code, for a wait
+// the row alone cannot place: the overview card reads the code from the
+// stored decision instead of recomputing the cause (the hand-merge blocks
+// do the same), so it never lands on wait:unmatched.
+func waitingElsewhereCode(reasonCode, reason string) Ownership {
+	return Ownership{WaitingElsewhere: true, ReasonCode: reasonCode, Reason: reason}
 }
 
 // adjudicatorWaitReason says who a hive needs-human PR within the adjudicator
@@ -266,7 +296,14 @@ type ownershipEnv struct {
 	// adoptedPushRefused names why the hive cannot push a PR's branch
 	// (adopted_push.go); nil or "" lets a recorded answer read as the
 	// hive fixing it.
-	adoptedPushRefused    func(pr github.PullRequest) string
+	adoptedPushRefused func(pr github.PullRequest) string
+	// abandonedPR reads the stage store's abandoned flag for a contributor
+	// PR (ownership_abandoned.go): the reason text and whether it is set.
+	abandonedPR func(pr github.PullRequest) (string, bool)
+	// prParkReason reads the stage store's reason for a PR it has at
+	// stage/085-needs-decision, "" otherwise (prParkReasonFor). Nil reads
+	// none, and an 085 PR keeps its parking decision.
+	prParkReason          func(pr github.PullRequest) string
 	reviewerLaneAvailable func(repo string) bool
 	escalatedAt           func(repo string, number int) time.Time
 	// laneCanOpenPR reports whether the running agent serving a routed lane
@@ -297,9 +334,29 @@ type ownershipEnv struct {
 	// author in repo (automerge.Engine.MergeLaneTakesAuthor); nil turns the
 	// hand-merge rule off.
 	mergeLaneTakesAuthor func(repo, author string) bool
+	// trustedBotReviewAdvisory reports whether the merge sweeps read the
+	// review verdict as advisory for a PR by author in repo (a trusted bot
+	// while auto_merge.trusted_bot_skip_review is on). Nil means never.
+	trustedBotReviewAdvisory func(repo, author string) bool
 	// admitLabels are project.issue_filter.require_labels: the labels that
 	// let an issue the filter refuses onto the agent queues.
 	admitLabels []string
+	// triageAcceptLabels are the reporter-trust gate's admission labels
+	// (reporterTriageAcceptLabels). Nil reads the default.
+	triageAcceptLabels []string
+	// workers are the agents busy on an item this refresh, read from the
+	// snapshot's agents the way the Overview card and the Activity monitor
+	// read them (stageTrackerWorkersFromStatus). Nil reads as none.
+	workers map[string]stageTrackerWorker
+	// requiredChecksDeclared reports whether auto_merge.required_checks
+	// names a non-empty set for repo, the set the merge classifier tells
+	// non-required checks apart by. Nil reads as declared.
+	requiredChecksDeclared func(repo string) bool
+	// stuckDelegatedDecision reports whether an item has a stuck delegated
+	// decision due to a hive capability gap (workflows permission missing,
+	// adoption disabled, etc.). If true, the item is a health item, not
+	// human work. The string is the plain-language reason.
+	stuckDelegatedDecision func(repo string, number int) (string, bool)
 }
 
 func (e ownershipEnv) laneCanOpenPRFor(lane, repo string) bool {
@@ -481,13 +538,43 @@ func holdSourcesHide(sources []string) bool {
 	return false
 }
 
+// issueDecisionGateOnly distinguishes a decision request from a person's
+// separate hold. A dashboard pause always remains a hands-off signal.
+func issueDecisionGateOnly(labels, sources []string) bool {
+	person, decision := false, false
+	for _, source := range sources {
+		if source == github.HoldSourceDashboardPause {
+			return false
+		}
+		if source == github.HoldSourcePerson {
+			person = true
+		}
+	}
+	for _, label := range labels {
+		name := strings.ToLower(strings.TrimSpace(label))
+		if strings.EqualFold(name, github.DecisionNeededLabelName()) ||
+			strings.EqualFold(name, github.DefaultDecisionNeededLabel) {
+			decision = true
+		} else if github.HasHoldLabel([]string{label}) || name == "do-not-merge" || strings.HasPrefix(name, "do-not-merge/") {
+			return false
+		}
+	}
+	return person && decision
+}
+
 // holdSourcesOwnership maps a held pull request's hold sources to ownership
-// ("Hold sources" in #11507).
+// ("Hold sources" in #11507). No sources reads as `unknown`: the detection
+// lists `unknown` for a hold label nothing explains, so an empty list means
+// they were lost on the way, never a policy with no name ("Held by Hive
+// policy ()").
 func holdSourcesOwnership(sources []string) Ownership {
 	if holdSourcesHide(sources) {
 		return notYourTurn()
 	}
 	unique := uniqueLowerLabels(sources)
+	if len(unique) == 0 {
+		unique = []string{github.HoldSourceUnknown}
+	}
 	if len(unique) == 1 {
 		switch unique[0] {
 		case github.HoldSourceLevelGate:
@@ -517,6 +604,12 @@ type issueOwnershipInput struct {
 	// authorIsHuman is the enumeration's reporter classification
 	// (RepoWorkIssue.AuthorIsHuman) for a non-actionable row.
 	authorIsHuman bool
+	// author is the issue's author login (RepoWorkIssue.Author) for a
+	// non-actionable row.
+	author string
+	// latestPersonComment is RepoWorkIssue.LatestPersonComment: the newest
+	// comment by a person, read for reporter_triage rows only.
+	latestPersonComment *github.IssuePersonComment
 	// openLinkedPR is set when the issue has an open (unmerged) linked PR or
 	// open PR claim context.
 	openLinkedPR bool
@@ -580,7 +673,8 @@ func issueHasOpenLinkedPR(issue github.Issue) bool {
 func decideIssueOwnership(in issueOwnershipInput, env ownershipEnv) Ownership {
 	labels := labelSet(in.labels)
 	// (1) a person's hold or the dashboard's pause.
-	if in.held && holdSourcesHide(in.holdSources) {
+	decisionGate := in.held && issueDecisionGateOnly(in.labels, in.holdSources)
+	if in.held && holdSourcesHide(in.holdSources) && !decisionGate {
 		return waitingElsewhere()
 	}
 	// (2) sentinel-flagged.
@@ -608,6 +702,9 @@ func decideIssueOwnership(in issueOwnershipInput, env ownershipEnv) Ownership {
 	} else {
 		parking = env.parkingBucket(in.labels)
 	}
+	if decisionGate {
+		parking = config.DefaultNeedsDecisionLabel
+	}
 	if parking != "" {
 		// A decision park that an open hive PR closes waits on that PR:
 		// the PR is the answer, and merging it closes the issue. Owner
@@ -627,10 +724,38 @@ func decideIssueOwnership(in issueOwnershipInput, env ownershipEnv) Ownership {
 		if parking == config.DefaultNeedsDecisionLabel && in.decisionBlocker != "" {
 			return waitingElsewhereFor("Waits on the decision on " + in.decisionBlocker)
 		}
+		// If a delegated decision is stuck due to a hive capability gap
+		// (workflows permission missing, adoption disabled, etc.), this is a
+		// health item, not human work. Do not count it as your turn. The
+		// return carries its reason code so the card can place it.
+		if parking == config.DefaultNeedsDecisionLabel && env.stuckDelegatedDecision != nil {
+			if reason, stuck := env.stuckDelegatedDecision(in.repo, in.number); stuck {
+				return waitingElsewhereCode(OwnershipReasonHiveCapabilityGap, fmt.Sprintf("Hive cannot act: %s", reason))
+			}
+		}
 		return parkedOwnership(parking)
 	}
-	// (6) untrusted reporter awaiting an admission label.
+	// (6) untrusted reporter awaiting an admission label. Display only:
+	// the bucket keeps the issue off every agent queue whatever this says.
+	// (6a) a design proposal (stage/018) waits on a maintainer's call
+	// first; a decision (approved-direction) leaves the admission.
+	// (6b) a maintainer's comment that is still the newest from a person
+	// waits on whoever it asked (projectbluefin/server#655 and #679 sat
+	// in Admit after a maintainer had asked others for a fix or a design
+	// decision). The Overview card derives its waiting cause from the same helpers.
+	// (6c) first: the labels already carry a triage-accept label the
+	// enumeration has not re-read yet; the hive re-evaluates the issue on
+	// its next pass (hivecommons/hive#22591).
 	if in.bucket == repoWorkBucketReporterTriage {
+		if reporterTriageAccepted(in.labels, env.triageAcceptLabels) {
+			return waitingElsewhereFor(ownershipReasonTriageAccepted)
+		}
+		if reporterTriageOpenForDiscussion(labels) {
+			return yourTurn(OwnershipReasonOpenForDiscussion, "Design proposal open for discussion: decide or close")
+		}
+		if reason := maintainerReplyWaitReason(labels, in.author, in.latestPersonComment, env.staleDaysOrDefault(), env.now); reason != "" {
+			return waitingElsewhereFor(reason)
+		}
 		return yourTurn(OwnershipReasonUntrustedReporter, "Reporter is not trusted — add an admission label to let agents work on it")
 	}
 	// (7) awaiting the reporter's confirmation: the label or bucket, or a
@@ -698,6 +823,71 @@ func decideIssueOwnership(in issueOwnershipInput, env ownershipEnv) Ownership {
 	return notYourTurn()
 }
 
+// ownershipLabelOpenForDiscussion is stage/018-open-for-discussion, the
+// stage engine's unclaimed proposal / design issue.
+var ownershipLabelOpenForDiscussion = strings.ToLower(stagelabels.OpenForDiscussion.Label())
+
+// ownershipMaintainerAssociations are the GitHub author associations whose
+// comment on an untrusted reporter's issue is a maintainer's reply.
+var ownershipMaintainerAssociations = map[string]bool{"OWNER": true, "MEMBER": true, "COLLABORATOR": true}
+
+// ownershipCommentDateFormat renders a comment's day, e.g. Nov 16 (UTC);
+// ownershipCommentDateYearFormat adds the year when it is not the current
+// one, e.g. Nov 16, 2025.
+const (
+	ownershipCommentDateFormat     = "Jan 2"
+	ownershipCommentDateYearFormat = "Jan 2, 2006"
+)
+
+// reporterTriageOpenForDiscussion is rule (6a) for a reporter_triage row: a
+// design proposal (stage/018-open-for-discussion) nobody has decided yet
+// (no approved-direction).
+func reporterTriageOpenForDiscussion(labels map[string]bool) bool {
+	return labels[ownershipLabelOpenForDiscussion] && !labels[ownershipLabelApprovedDirection]
+}
+
+// maintainerReplyWaitReason is rule (6b): the waiting reason of an untrusted
+// reporter's issue whose newest comment by a person is a maintainer's
+// (OWNER, MEMBER or COLLABORATOR) who did not file it, and "" otherwise. It
+// is "" for a design proposal rule (6a) decides, once a decision is recorded
+// (approved-direction: admission is what is left), and once the comment is
+// older than the stale period (staleDays at now): an unanswered ask goes
+// back to Admit rather than parking the issue for good. With exactly one
+// login left among the comment's mentions once the issue's author and the
+// commenter are dropped, it waits on that login; otherwise on a reply. A
+// newer comment by anyone else, the reporter included, makes it "" again:
+// the newest person comment is then not the maintainer's. Logins are
+// written without "@" so the card never mentions anyone.
+func maintainerReplyWaitReason(labels map[string]bool, author string, c *github.IssuePersonComment, staleDays int, now time.Time) string {
+	if reporterTriageOpenForDiscussion(labels) || labels[ownershipLabelApprovedDirection] {
+		return ""
+	}
+	if c == nil || c.Login == "" || !ownershipMaintainerAssociations[strings.ToUpper(c.AuthorAssociation)] {
+		return ""
+	}
+	if author != "" && strings.EqualFold(c.Login, author) {
+		return ""
+	}
+	if issueStale(c.CreatedAt, c.CreatedAt, staleDays, now) {
+		return ""
+	}
+	var asked []string
+	for _, login := range c.Mentions {
+		if login == "" || strings.EqualFold(login, author) || strings.EqualFold(login, c.Login) {
+			continue
+		}
+		asked = append(asked, login)
+	}
+	day := c.CreatedAt.UTC().Format(ownershipCommentDateFormat)
+	if c.CreatedAt.UTC().Year() != now.UTC().Year() {
+		day = c.CreatedAt.UTC().Format(ownershipCommentDateYearFormat)
+	}
+	if len(asked) == 1 {
+		return "Waits on " + asked[0] + ": maintainer " + c.Login + " asked on " + day
+	}
+	return "Maintainer " + c.Login + " replied on " + day + "; waiting on a reply"
+}
+
 // ownershipLikelyDone is the effective hive/likely-done: the label without
 // hive/verified-open, the agent's verdict that the referenced PR did not
 // finish the issue and which overrides likely-done.
@@ -719,9 +909,13 @@ func ownershipVerifiedDone(in issueOwnershipInput, labels map[string]bool, env o
 // unheld actionable issue in the Unclaimed or Claimed band, or an actionable
 // hive/likely-done issue (hive/verified-open cancels likely-done), whose
 // routed lane may open PRs and which no lane has claimed (label, live claim or
-// unexpired task lease).
+// unexpired task lease). An epic or tracking issue stays open on purpose and is
+// never covered (#21679).
 func issueSafetyNetCovers(in issueOwnershipInput, labels map[string]bool, env ownershipEnv) bool {
 	if !in.actionable || in.held || !env.laneCanOpenPRFor(in.lane, in.repo) {
+		return false
+	}
+	if labels["epic"] || labels["tracking"] || labels["tracker"] {
 		return false
 	}
 	if issueClaimed(in.labels) || in.liveClaim || env.leasedFor(in.repo, in.number) {
@@ -734,14 +928,38 @@ func safetyNetOwnership(days int) Ownership {
 	return yourTurn(OwnershipReasonStaleSafetyNet, fmt.Sprintf("untouched for %d days", days))
 }
 
+// prDecisionGateOnly reports a pull request whose only hold label is the
+// hive's decision-needed gate (#21667), whatever source the hold was read as.
+// A dashboard pause always remains a hands-off signal, and so does prow's
+// do-not-merge(/*), which HasHoldLabel does not match by name.
+func prDecisionGateOnly(labels, sources []string) bool {
+	for _, source := range sources {
+		if source == github.HoldSourceDashboardPause {
+			return false
+		}
+	}
+	decision := false
+	for _, label := range labels {
+		name := strings.TrimSpace(label)
+		lower := strings.ToLower(name)
+		if strings.EqualFold(name, github.DecisionNeededLabelName()) || strings.EqualFold(name, github.DefaultDecisionNeededLabel) {
+			decision = true
+		} else if lower == "do-not-merge" || strings.HasPrefix(lower, "do-not-merge/") || github.HasHoldLabel([]string{name}) {
+			return false
+		}
+	}
+	return decision
+}
+
 // decidePROwnership applies the precedence rules of #11507 to a pull request.
 func decidePROwnership(pr github.PullRequest, held bool, env ownershipEnv) Ownership {
 	labels := labelSet(pr.Labels)
 	var sources []string
+	decisionGate := held && prDecisionGateOnly(pr.Labels, pr.HoldSources)
 	if held {
 		sources = pr.HoldSources
 		// (1) a person's hold or the dashboard's pause.
-		if holdSourcesHide(sources) {
+		if holdSourcesHide(sources) && !decisionGate {
 			return waitingElsewhere()
 		}
 	}
@@ -765,9 +983,29 @@ func decidePROwnership(pr github.PullRequest, held bool, env ownershipEnv) Owner
 	}
 	// (10) a held PR is decided by its hold sources and nothing later.
 	if held {
+		if decisionGate {
+			// If a delegated decision is stuck due to a hive capability gap,
+			// this is a health item, not human work. The return carries its
+			// reason code so the card can place it.
+			if env.stuckDelegatedDecision != nil {
+				if reason, stuck := env.stuckDelegatedDecision(pr.Repo, pr.Number); stuck {
+					return waitingElsewhereCode(OwnershipReasonHiveCapabilityGap, fmt.Sprintf("Hive cannot act: %s", reason))
+				}
+			}
+			return parkedOwnership(config.DefaultNeedsDecisionLabel)
+		}
 		return holdSourcesOwnership(sources)
 	}
 	hive := prAgentRole(pr) != ""
+	// (3b) a contributor PR the idle clock flagged abandoned
+	// (governor.labels.stage.abandon_after): its own "close or take over"
+	// group, so it does not drown among live decisions. A hold wins (a
+	// person is already deciding), and the hive's own PRs never carry it.
+	if !hive && env.abandonedPR != nil {
+		if text, ok := env.abandonedPR(pr); ok {
+			return yourTurn(OwnershipReasonAbandonedRecommendedClose, text)
+		}
+	}
 	adjudicated := env.hiveLevel >= ownershipAdjudicatorMinLevel
 	if hive && adjudicated && labels[ownershipLabelReviewerRecommendClose] {
 		return yourTurn(OwnershipReasonAdjudicatorRecommendedClose, "The adjudicator recommended closing this pull request")
@@ -799,6 +1037,13 @@ func decidePROwnership(pr github.PullRequest, held bool, env ownershipEnv) Owner
 	// records it unless review.human_decision_label is set (#12329, #12377).
 	if o, ok := env.reviewHoldOwnership(pr, withinAdjudicatorWait); ok {
 		return o
+	}
+	// Another bot's PR the review returned for changes: the hive withheld
+	// the fix because that bot owns the branch, so only a person moves it.
+	if !hive {
+		if o, ok := env.botPRReviewChangesOwnership(pr); ok {
+			return o
+		}
 	}
 	// (11) otherwise not your turn; the safety net covers non-draft, unheld
 	// hive PRs at L3 and above that no lane has claimed.
@@ -995,10 +1240,14 @@ func decideRepoOwnership(repos []FrontendRepo, cfg config.DashboardIssueBandsCon
 				updatedAt:       item.UpdatedAt,
 				reporterGate:    item.ReporterConfirmationGate,
 				authorIsHuman:   item.AuthorIsHuman,
+				author:          item.Author,
 				bucket:          item.Bucket,
 				bucketReason:    item.Reason,
 				citedLinesGone:  item.CitedLinesGone,
 				decisionBlocker: decisionBlockerFor(nonEmpty(item.Repo, repoName)+"#"+strconv.Itoa(item.Number), item.OpenBlockers, decisionParks, repoName),
+			}
+			if in.bucket == repoWorkBucketReporterTriage {
+				in.latestPersonComment = item.LatestPersonComment
 			}
 			in.hiveClosingPR = hiveClosingPRFor(*repo, repoName, item.Number)
 			if in.bucket == repoWorkBucketFiltered && in.bucketReason == github.IssueFilterReason {
@@ -1015,7 +1264,16 @@ func decideRepoOwnership(repos []FrontendRepo, cfg config.DashboardIssueBandsCon
 				}
 				pr := entry.pr
 				pr.Repo = nonEmpty(pr.Repo, repoName)
-				record(ownershipKindPR, pr.Number, pr.URL, withSuppressedStageNote(decidePROwnershipGated(pr, entry.verdict, held, cfg, env), entry.wire.SuppressedStage), pr.CreatedAt, pr.UpdatedAt)
+				decision := decidePROwnershipGated(pr, entry.verdict, held, cfg, env)
+				// If the stage label was suppressed by the write-back gate, this is
+				// not a human decision — it's a policy/configuration issue. Do not
+				// make it "your turn"; instead mark it as blocked by writeback gate.
+				if entry.wire.SuppressedStage != "" {
+					decision = notYourTurnWithReason("writeback_suppressed", "Stage label suppressed by write-back gate: "+entry.wire.SuppressedStageReason)
+				} else {
+					decision = withSuppressedStageNote(decision, entry.wire.SuppressedStage)
+				}
+				record(ownershipKindPR, pr.Number, pr.URL, decision, pr.CreatedAt, pr.UpdatedAt)
 			}
 		}
 		prRows(repo.OpenPrs, false)
@@ -1080,8 +1338,11 @@ func newOwnershipEnv(cfg *config.Config, agentStatuses map[string]*crux.Process,
 	if cfg != nil {
 		org = cfg.Project.Org
 	}
+	env.reviewSwarm.org = org
 	env.reviewSwarm.answer = decisionAnswerLookup(org)
 	env.adoptedPushRefused = adoptedPushRefusalFor(org)
+	env.abandonedPR = abandonedPRFor(org, now)
+	env.prParkReason = prParkReasonFor(org)
 	if leased := hub.leasedWorkItems(now, org); len(leased) > 0 {
 		env.leased = func(repo string, number int) bool { return leased[leaseItemKey(org, repo, number)] }
 	}
@@ -1101,6 +1362,12 @@ func newOwnershipEnv(cfg *config.Config, agentStatuses map[string]*crux.Process,
 	env.unparkCommandsRefused = func(repo string) bool { return labelDrivenRefusesUnparkCommands(cfg, repo) }
 	env.releaseOnApprove = cfg.RepoReleaseOnApprove
 	env.admitLabels = cfg.Project.IssueFilter.RequireLabelsForNotice()
+	env.triageAcceptLabels = reporterTriageAcceptLabels(cfg)
+	env.requiredChecksDeclared = func(repo string) bool {
+		set, ok := cfg.AutoMerge.RequiredCheckSetForRepo(repo)
+		return ok && len(set) > 0
+	}
+	env.reviewSwarm.selfLogins, env.reviewSwarm.ownerLogins = reviewDeciderLoginsFor(cfg)
 	env.laneCanOpenPR = laneCanOpenPRAt(env, agentStatuses)
 	return env
 }
@@ -1281,4 +1548,33 @@ func applyOwnershipDecisions(cfg *config.Config, repos []FrontendRepo, agentStat
 	env.operatorWaits = collectOperatorWaits(hub, org)
 	decideRepoOwnership(repos, bandsCfg, env)
 	recordOwnershipTransitions(repos, now)
+}
+
+// checkStuckDelegatedDecision checks if an item has a stuck delegated
+// decision due to a hive capability gap (workflows permission missing,
+// adoption disabled, etc.). Returns the plain-language reason and true if stuck.
+func checkStuckDelegatedDecision(s *Server, repo string, number int) (string, bool) {
+	actions := s.operatorActions().List(repo, number)
+	for i := len(actions) - 1; i >= 0; i-- {
+		if actions[i].Action != operatorActionLetHiveDecide {
+			continue
+		}
+		// Check for stuck outcomes: no-effect (decision made but not taken effect)
+		// or blocked (capability gap).
+		switch actions[i].Outcome {
+		case operatorActionOutcomeNoEffect:
+			if actions[i].Detail != "" {
+				return actions[i].Detail, true
+			}
+			return "delegated decision has not taken effect", true
+		case operatorActionOutcomeBlocked:
+			if actions[i].Detail != "" {
+				return actions[i].Detail, true
+			}
+			return "delegated decision blocked by hive capability gap", true
+		}
+		// Only check the most recent let-hive-decide action
+		break
+	}
+	return "", false
 }

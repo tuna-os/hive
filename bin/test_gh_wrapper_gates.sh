@@ -131,6 +131,7 @@ run_wrapper() {
   [[ "$out" == *"needs an explicit PR number or URL"* ]] && gate=no-identifier
   [[ "$out" == *"is not on the hive's allowlist"* ]] && gate=surface
   [[ "$out" == *"reason=ci_watch_blocked"* ]] && gate=ci_watch_blocked
+  [[ "$out" == *"reason=body_file_reference"* ]] && gate=file-reference
 
   echo "exit=${rc} stub=${reached} gate=${gate}"
   # Surface wrapper output only when debugging a failure.
@@ -400,6 +401,53 @@ assert_reached "repo fork (contributor flow) reaches gh" \
 assert_reached "read-only gh api reaches gh" \
   "$(run_wrapper "ISSUES_PRS_MERGE" 5 -- api repos/owner/repo/pulls)"
 
+# ── #20789: a body that is only a file reference is refused ─────────────────
+# `gh api -f body=@reply.md` posts the literal filename; only `-F` reads it.
+# The allowed cases assert only that THIS gate stayed quiet: whether a later
+# gate or the stub decides them is not what is under test here.
+assert_not_file_reference() {
+  local label="$1" result="$2"
+  if [[ "$result" != *"gate=file-reference"* && "$result" != harness-error* ]]; then
+    echo "  PASS: $label"
+    PASS=$((PASS + 1))
+  else
+    echo "  FAIL: $label"
+    echo "        got '$result', want the file-reference gate not to fire"
+    FAIL=$((FAIL + 1))
+  fi
+}
+echo "-- #20789 file-reference comment bodies --"
+assert_blocked "gh api -f body=@reply.md is refused" \
+  "$(run_wrapper "ISSUES_PRS_MERGE" 5 -- api repos/owner/repo/issues/1/comments -f body=@reply-6119971561.md)" file-reference
+assert_blocked "gh api -fbody=@reply.md (attached) is refused" \
+  "$(run_wrapper "ISSUES_PRS_MERGE" 5 -- api repos/owner/repo/issues/1/comments -fbody=@reply.md)" file-reference
+assert_blocked "gh api --raw-field body=@dir/reply is refused" \
+  "$(run_wrapper "ISSUES_PRS_MERGE" 5 -- api repos/owner/repo/issues/1/comments --raw-field body=@out/reply)" file-reference
+assert_blocked "gh api --raw-field=body=@reply.md is refused" \
+  "$(run_wrapper "ISSUES_PRS_MERGE" 5 -- api repos/owner/repo/issues/1/comments --raw-field=body=@reply.md)" file-reference
+assert_blocked "gh pr comment --body @reply.md is refused" \
+  "$(run_wrapper "ISSUES_PRS_MERGE" 5 -- pr comment 1 --repo owner/repo --body @reply.md)" file-reference
+assert_blocked "gh issue comment -b @reply.md is refused" \
+  "$(run_wrapper "ISSUES_PRS_MERGE" 5 -- issue comment 1 --repo owner/repo -b @reply.md)" file-reference
+assert_not_file_reference "gh api -F body=@reply.md (reads the file) is not refused" \
+  "$(run_wrapper "ISSUES_PRS_MERGE" 5 -- api repos/owner/repo/issues/1/comments -F body=@reply.md)"
+assert_not_file_reference "gh api -f body=@octocat (a mention) is not refused" \
+  "$(run_wrapper "ISSUES_PRS_MERGE" 5 -- api repos/owner/repo/issues/1/comments -f body=@octocat)"
+assert_not_file_reference "gh pr comment --body @octocat (a mention) is not refused" \
+  "$(run_wrapper "ISSUES_PRS_MERGE" 5 -- pr comment 1 --repo owner/repo --body @octocat)"
+assert_not_file_reference "gh pr comment with a mention and prose is not refused" \
+  "$(run_wrapper "ISSUES_PRS_MERGE" 5 -- pr comment 1 --repo owner/repo --body '@octocat see reply.md')"
+# The filesystem arm: a dot-free token that names a regular file in the
+# working directory is a file reference, but a directory of the same shape
+# (clones live at /tmp/<repo>) must not turn a real mention into a refusal.
+FSPROBE="${WORK}/fsprobe"
+mkdir -p "${FSPROBE}/octodir"
+: >"${FSPROBE}/replyfile"
+assert_blocked "gh pr comment --body @replyfile (a regular file in cwd) is refused" \
+  "$(cd "$FSPROBE" && run_wrapper "ISSUES_PRS_MERGE" 5 -- pr comment 1 --repo owner/repo --body @replyfile)" file-reference
+assert_not_file_reference "gh pr comment --body @octodir (a directory, not a file) is not refused" \
+  "$(cd "$FSPROBE" && run_wrapper "ISSUES_PRS_MERGE" 5 -- pr comment 1 --repo owner/repo --body @octodir)"
+
 # The allowlist admits `pr merge` as a VERB; the merge-eligibility allowlist is
 # what actually decides it. Asserting gate=eligibility here proves the surface
 # gate did not swallow the merge path — if it had, the eligibility gate would
@@ -506,6 +554,115 @@ if [[ $rc -eq 1 && "$out" == *"per-agent scoped GitHub token not available"* ]];
   PASS=$((PASS + 1))
 else
   echo "  FAIL: empty token cache blocks with the fail-loud message"
+  echo "        got rc=$rc out='$out'"
+  FAIL=$((FAIL + 1))
+fi
+
+# ── #20222: a hive with no GitHub repository names the forge tools ───────────
+# On a Forgejo-only hive no GitHub token is minted, so the token-delivery
+# message sent operators to repair something that is not broken. With
+# HIVE_NO_GITHUB_FORGE set the call is still denied (rc 1, stub never called),
+# with reason=no_github_repo. The text must say only that gh cannot reach the
+# repo and name the hive-gh reads that the read relay serves (#20233, #20279),
+# never that hive-gh cannot reach Forgejo or that checks cannot be read.
+echo "-- no-GitHub hive denies with the forge tools, not a token fault (#20222) --"
+# nogh_run <forge> <mode>: a direct gh call with no scoped token on a hive
+# whose repos are all on <forge>, as an agent in <mode>.
+nogh_run() {
+  : >"$STUB_LOG"
+  HIVE_GH_WRAPPER_REAL_GH="$STUB" \
+  STUB_LOG="$STUB_LOG" \
+  HIVE_AGENT="testagent" \
+  HIVE_AGENT_ID="testagent" \
+  HIVE_AGENT_MODE="$2" \
+  HIVE_AGENT_TOKEN_CACHE="$EMPTY_CACHE" \
+  HIVE_NO_GITHUB_FORGE="$1" \
+  HIVE_CONTRIBUTOR_MODE="false" \
+  bash "$WRAPPER" pr view 50 --repo owner/repo 2>&1
+}
+# nogh_check <label> <rc> <out> <wanted...> -- <unwanted...>: rc must be 1,
+# the stub must never be reached, every wanted string present and every
+# unwanted one absent. The denial must never blame token delivery.
+nogh_check() {
+  local label="$1" rc="$2" out="$3" ok=true seen_sep=false s
+  shift 3
+  for s in "$@" "--" "repair token delivery"; do
+    if [[ "$s" == "--" ]]; then seen_sep=true; continue; fi
+    if ! $seen_sep; then
+      [[ "$out" == *"$s"* ]] || { ok=false; echo "        missing: $s"; }
+    else
+      [[ "$out" != *"$s"* ]] || { ok=false; echo "        unexpected: $s"; }
+    fi
+  done
+  if [[ $rc -eq 1 && "$ok" == true && ! -s "$STUB_LOG" ]]; then
+    echo "  PASS: $label"
+    PASS=$((PASS + 1))
+  else
+    echo "  FAIL: $label"
+    echo "        got rc=$rc out='$out'"
+    FAIL=$((FAIL + 1))
+  fi
+}
+# A push-capable agent on Forgejo: only gh is said to be unable to reach the
+# repo, and the hive-gh reads served by the read relay (#20233, #20279),
+# hive-clone and hive-push-branch are named. Never that hive-gh cannot reach
+# Forgejo, that checks cannot be read, or that no agent tool exists.
+out="$(nogh_run forgejo ISSUES_PRS_MERGE)"; rc=$?
+nogh_check "Forgejo-only hive, push-capable mode: names the hive-gh reads, hive-clone and hive-push-branch" "$rc" "$out" \
+  "reason=no_github_repo" "gh cannot reach its repos" "do not report a token fault" \
+  "hive-gh pr view <N>" "hive-gh issue view <N>" "hive-gh pr checks <N>" "hive-gh run view" \
+  "hive-clone --repo" "hive-push-branch" "read relay did not answer" \
+  -- "hive-gh cannot" "and hive-gh" "no agent tool" "checks cannot"
+# A read-only agent is pointed at the reads but not told to push, which the
+# push relay would refuse.
+out="$(nogh_run forgejo ADVISORY)"; rc=$?
+nogh_check "Forgejo-only hive, read-only mode: names the reads, not hive-push-branch" "$rc" "$out" \
+  "reason=no_github_repo" "hive-gh pr view <N>" "hive-clone --repo" \
+  -- "hive-push-branch" "no agent tool"
+# A NO_GITHUB agent is told it has no forge access, as its kick text says.
+out="$(nogh_run forgejo NO_GITHUB)"; rc=$?
+nogh_check "Forgejo-only hive, NO_GITHUB mode: told it has no forge access" "$rc" "$out" \
+  "reason=no_github_repo" "no forge access" "bead store" \
+  -- "hive-gh pr view <N>" "Read one pull request"
+# Any other off-GitHub forge (or a mixed one) is denied too, with the generic
+# hint and without the Forgejo-only relay tools.
+out="$(nogh_run gitlab ISSUES_PRS_MERGE)"; rc=$?
+nogh_check "non-Forgejo no-GitHub hive: generic hint" "$rc" "$out" \
+  "reason=no_github_repo" "forge: gitlab" "do not report a token fault" "hive's relays" \
+  -- "hive-clone" "hive-gh pr view"
+
+# ── #23443: a user session runs the person's own gh login ────────────────────
+# A dashboard session holds no hive token by design, and its guidance tells the
+# person to file with their own `gh auth login`. The wrapper used to refuse
+# that with the token-delivery fault text. With HIVE_SESSION_ID set and no
+# scoped token, the call must reach the real gh unchanged with no hive token
+# injected; without HIVE_SESSION_ID the fail-loud denial stays.
+echo "-- user session passes gh through to the person's own login (#23443) --"
+session_run() {
+  : >"$STUB_LOG"
+  env -u GH_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_TOKEN \
+  HIVE_GH_WRAPPER_REAL_GH="$STUB" \
+  STUB_LOG="$STUB_LOG" \
+  HIVE_SESSION_ID="$1" \
+  HIVE_AGENT_TOKEN_CACHE="$EMPTY_CACHE" \
+  HIVE_CONTRIBUTOR_MODE="false" \
+  bash "$WRAPPER" auth login --hostname github.com 2>&1
+}
+out="$(session_run sess-1)"; rc=$?
+if [[ $rc -eq 0 && "$(cat "$STUB_LOG")" == "auth login --hostname github.com" && "$out" != *"BLOCKED"* ]]; then
+  echo "  PASS: session gh auth login reaches the real gh unchanged"
+  PASS=$((PASS + 1))
+else
+  echo "  FAIL: session gh auth login reaches the real gh unchanged"
+  echo "        got rc=$rc out='$out' stub='$(cat "$STUB_LOG")'"
+  FAIL=$((FAIL + 1))
+fi
+out="$(session_run "")"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"reason=token_cache_unavailable"* && ! -s "$STUB_LOG" ]]; then
+  echo "  PASS: without HIVE_SESSION_ID a missing token still fails loud"
+  PASS=$((PASS + 1))
+else
+  echo "  FAIL: without HIVE_SESSION_ID a missing token still fails loud"
   echo "        got rc=$rc out='$out'"
   FAIL=$((FAIL + 1))
 fi

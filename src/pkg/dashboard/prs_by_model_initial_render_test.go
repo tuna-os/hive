@@ -46,8 +46,14 @@ func TestGovernorPRModelsLoaderRerendersInitialStatusPayload(t *testing.T) {
 	script.WriteString(`
 const assert = require('node:assert/strict');
 let govPRModelsWindow = '7d';
+let govPRModelsFailures = 'model';
+let govPRModelsEffortSource = 'measured';
 let govPRModelsLoading = false;
 let govPRModelsData = null;
+let govPRModelsRankOrder = 'raw';
+const governorPRModelsSampleQuery = () => '';
+// The verdict summary (#22628) loads beside the detailed table; not under test here.
+const loadGovernorPRModelsSummary = () => {};
 const fetchURLs = [];
 const renders = [];
 const window = { _lastStatus: { cadenceMatrix: ['cadence-row'], hiveId: 'hive-without-governor-field' } };
@@ -58,15 +64,17 @@ async function fetch(url) {
 function renderGovernor(gov, cadenceMatrix, data) {
   renders.push({ gov, cadenceMatrix, data, loaded: govPRModelsData });
 }
+function isSectionCollapsed() { return false; }
+function toggleSection() { throw new Error('an expanded subsection must not be toggled'); }
 `)
-	for _, name := range []string{"normalizeGovernorPRModelsWindowName", "renderGovernorFromLastStatus", "setGovernorPRModelsWindow"} {
+	for _, name := range []string{"normalizeGovernorPRModelsWindowName", "renderGovernorFromLastStatus", "expandGovernorPRModelsSection", "setGovernorPRModelsWindow"} {
 		script.WriteString(jsFunc(t, html, name) + "\n")
 	}
 	script.WriteString(asyncJSFunc(t, html, "loadGovernorPRModels") + "\n")
 	script.WriteString(`
 (async () => {
   await loadGovernorPRModels(false, govPRModelsWindow);
-  assert.deepEqual(fetchURLs, ['/api/governor/pr-models?window=7d']);
+  assert.deepEqual(fetchURLs, ['/api/governor/pr-models?window=7d&sort=raw&failures=model&effort_source=measured']);
   assert.equal(govPRModelsData.window, '7d');
   assert.equal(renders.length, 1, 'initial load completion must repaint the panel');
   assert.deepEqual(renders[0].gov, {}, 'status payloads without a governor object still repaint the rendered governor tile');
@@ -74,9 +82,12 @@ function renderGovernor(gov, cadenceMatrix, data) {
 
   await setGovernorPRModelsWindow('30d');
   assert.equal(govPRModelsWindow, '30d');
-  assert.equal(fetchURLs[1], '/api/governor/pr-models?window=30d');
+  assert.equal(fetchURLs[1], '/api/governor/pr-models?window=30d&sort=raw&failures=model&effort_source=measured');
   assert.equal(govPRModelsData.window, '30d');
-  assert.equal(renders.length, 2, 'filter-change path and initial path share the same loader/rerender path');
+  // A window pill repaints at once (the new window shows as loading), then the
+  // loader repaints again when the data lands: the same loader/rerender path.
+  assert.equal(renders.length, 3, 'filter-change path and initial path share the same loader/rerender path');
+  assert.equal(renders[1].loaded.window, '7d', 'the immediate repaint runs before the new window loads');
 })().catch(err => { console.error(err && err.stack || err); process.exit(1); });
 `)
 	if out, err := exec.Command(node, "-e", script.String()).CombinedOutput(); err != nil {

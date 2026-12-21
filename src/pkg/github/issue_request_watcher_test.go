@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -109,7 +110,7 @@ func TestIssueRequestWatcher_CreatesAndConsumes(t *testing.T) {
 	dir := withIssueDir(t)
 
 	reqPath, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[sec-check] High: CVE-2026-1", Body: "detail",
+		Repo: "o/r", Title: "[sec-check] High: CVE-2026-1", Body: "detail — additional report details",
 		Labels: []string{"agent/security"}, Agent: "sec-check",
 	})
 	if err != nil {
@@ -148,7 +149,7 @@ func TestIssueRequestWatcher_DedupesByTitle(t *testing.T) {
 	dir := withIssueDir(t)
 
 	reqPath, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[sec-check] already filed", Body: "detail", Agent: "sec-check",
+		Repo: "o/r", Title: "[sec-check] already filed", Body: "detail — additional report details", Agent: "sec-check",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -184,7 +185,7 @@ func TestIssueRequestWatcher_RetriesTransientFailure(t *testing.T) {
 	dir := withIssueDir(t)
 
 	reqPath, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[scanner] flaky forge", Body: "x", Agent: "scanner",
+		Repo: "o/r", Title: "[scanner] flaky forge", Body: "x — additional report details", Agent: "scanner",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -226,7 +227,7 @@ func TestIssueRequestWatcher_QuarantinesAfterMaxAge(t *testing.T) {
 	dir := withIssueDir(t)
 
 	reqPath, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[scanner] never lands", Body: "x", Agent: "scanner",
+		Repo: "o/r", Title: "[scanner] never lands", Body: "x — additional report details", Agent: "scanner",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -402,7 +403,7 @@ func TestIssueRequestWatcher_AuthzFailsClosed(t *testing.T) {
 	// nil authorizer
 	c := testClient(t, srv.URL)
 	c.issueAuthz = nil
-	p1, _ := WriteIssueRequest(dir, IssueRequest{Repo: "o/r", Title: "t", Agent: "a"})
+	p1, _ := WriteIssueRequest(dir, IssueRequest{Repo: "o/r", Title: "a valid finding", Body: "A detailed report of the observed defect.", Agent: "a"})
 	c.ProcessIssueRequestsOnce(context.Background())
 	if _, err := os.Stat(p1 + ".denied"); err != nil {
 		t.Fatalf("nil authorizer must deny: %v", err)
@@ -413,7 +414,7 @@ func TestIssueRequestWatcher_AuthzFailsClosed(t *testing.T) {
 	c2.issueAuthz = func(agent string, uid int, kind string) error {
 		return errors.New("agent is advisory-only")
 	}
-	p2, _ := WriteIssueRequest(dir, IssueRequest{Repo: "o/r", Title: "t", Agent: "a"})
+	p2, _ := WriteIssueRequest(dir, IssueRequest{Repo: "o/r", Title: "a valid finding", Body: "A detailed report of the observed defect.", Agent: "a"})
 	c2.ProcessIssueRequestsOnce(context.Background())
 	if _, err := os.Stat(p2 + ".denied"); err != nil {
 		t.Fatalf("denial must quarantine: %v", err)
@@ -459,7 +460,7 @@ func TestIssueRequestWatcher_AuthzSeesKind(t *testing.T) {
 		return errors.New("deny to stop processing")
 	}
 	dir := withIssueDir(t)
-	_, _ = WriteIssueRequest(dir, IssueRequest{Repo: "o/r", Title: "t", Agent: "a"})
+	_, _ = WriteIssueRequest(dir, IssueRequest{Repo: "o/r", Title: "a valid finding", Body: "A detailed report of the observed defect.", Agent: "a"})
 	_, _ = WriteIssueRequest(dir, IssueRequest{Kind: "comment", Repo: "o/r", Number: 3, Body: "b", Agent: "a"})
 
 	c.ProcessIssueRequestsOnce(context.Background())
@@ -507,7 +508,7 @@ func TestIssueRequestWatcher_StartLoop(t *testing.T) {
 	drainAfter(t, cancel, done)
 
 	if _, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[sec-check] via ticker", Body: "b", Agent: "sec-check",
+		Repo: "o/r", Title: "[sec-check] via ticker", Body: "b — additional report details", Agent: "sec-check",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -801,7 +802,7 @@ func TestIssueRequestWatcher_RateLimitBackoffUsesReset(t *testing.T) {
 	defer srv.Close()
 	c := issueTestClient(t, srv.URL)
 	dir := withIssueDir(t)
-	reqPath, err := WriteIssueRequest(dir, IssueRequest{Repo: "o/r", Title: "rate limited", Body: "body", Agent: "quality"})
+	reqPath, err := WriteIssueRequest(dir, IssueRequest{Repo: "o/r", Title: "rate limited", Body: "body — additional report details", Agent: "quality"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -962,7 +963,7 @@ func TestIssueRequestWatcher_LinksParentSubIssue(t *testing.T) {
 	dir := withIssueDir(t)
 
 	reqPath, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[scanner] split child", Body: "Part of #100", Agent: "scanner", Parent: 100,
+		Repo: "o/r", Title: "[scanner] split child", Body: "Part of #100 — additional report details", Agent: "scanner", Parent: 100,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1012,7 +1013,7 @@ func TestIssueRequestWatcher_NoParent_NoSubIssueCall(t *testing.T) {
 	dir := withIssueDir(t)
 
 	_, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[scanner] standalone", Body: "no parent here", Agent: "scanner",
+		Repo: "o/r", Title: "[scanner] standalone", Body: "no parent here — additional report details", Agent: "scanner",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1060,7 +1061,7 @@ func TestIssueRequestWatcher_ParentLinkFailureDoesNotFailCreate(t *testing.T) {
 	dir := withIssueDir(t)
 
 	reqPath, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[scanner] split child", Body: "Part of #100", Agent: "scanner", Parent: 100,
+		Repo: "o/r", Title: "[scanner] split child", Body: "Part of #100 — additional report details", Agent: "scanner", Parent: 100,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1215,7 +1216,7 @@ func TestIssueRequestWatcher_NoConsolidateReason(t *testing.T) {
 			dir := withIssueDir(t)
 
 			reqPath, err := WriteIssueRequest(dir, IssueRequest{
-				Repo: "o/r", Title: "Fix capture path", Body: "detail", Agent: "scanner",
+				Repo: "o/r", Title: "Fix capture path", Body: "detail — additional report details", Agent: "scanner",
 				NoConsolidateReason: tt.reason,
 			})
 			if err != nil {
@@ -1429,6 +1430,65 @@ func TestIssueRequestWatcher_CloseUnaffectedWithoutOpenSubIssues(t *testing.T) {
 	}
 }
 
+func TestIssueRequestWatcher_CloseStateReason(t *testing.T) {
+	tests := []struct {
+		name        string
+		reason      string
+		pullRequest bool
+		wantReason  string
+		wantDenied  bool
+	}{
+		{name: "not planned", reason: "not_planned", wantReason: `"not_planned"`},
+		{name: "completed", reason: "completed", wantReason: `"completed"`},
+		{name: "default"},
+		{name: "invalid", reason: "bogus", wantDenied: true},
+		{name: "pull request ignores reason", reason: "not_planned", pullRequest: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := &issueCloseRequestServer{payload: issueCloseRequestPayload(nil, tt.pullRequest)}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPatch && r.URL.Path == "/repos/o/r/issues/12" {
+					var patch struct {
+						State       string          `json:"state"`
+						StateReason json.RawMessage `json:"state_reason"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+						t.Errorf("decode close PATCH: %v", err)
+					} else if patch.State != "closed" || string(patch.StateReason) != tt.wantReason {
+						t.Errorf("close PATCH state = %q, state_reason = %q; want closed, %q", patch.State, patch.StateReason, tt.wantReason)
+					}
+				}
+				stub.handler(w, r)
+			}))
+			defer srv.Close()
+			c := issueTestClient(t, srv.URL)
+			reqPath := filepath.Join(withIssueDir(t), "scanner-1.json")
+			raw := `{"kind":"close","repo":"o/r","number":12,"agent":"scanner","state_reason":` + strconv.Quote(tt.reason) + `}`
+			if err := os.WriteFile(reqPath, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			c.ProcessIssueRequestsOnce(context.Background())
+
+			res := readIssueCloseRequestResult(t, reqPath)
+			if tt.wantDenied {
+				if res.OK || !strings.Contains(res.Error, "state_reason") || !strings.Contains(res.Error, tt.reason) {
+					t.Fatalf("result = %+v, want refusal naming invalid state_reason", res)
+				}
+				if _, err := os.Stat(reqPath + ".denied"); err != nil {
+					t.Fatalf("invalid close must be parked as .denied: %v", err)
+				}
+				if got := stub.closes.Load() + stub.writes.Load(); got != 0 {
+					t.Fatalf("invalid close made %d writes, want none", got)
+				}
+			} else if got := stub.closes.Load(); !res.OK || got != 1 {
+				t.Fatalf("result = %+v, closes = %d; want success and one close", res, got)
+			}
+		})
+	}
+}
+
 // A failed read of the issue is not a verdict: nothing is closed, the
 // request stays queued with the error in its result, and the retry closes
 // the issue once the read works.
@@ -1597,4 +1657,150 @@ func TestIssueRequestWatcher_CloseQuarantinesMissingIssue(t *testing.T) {
 	if got := stub.reads.Load(); got != reads {
 		t.Fatalf("quarantined request was tried again: %d reads, want %d", got, reads)
 	}
+}
+
+// A close request for a tracking/archive issue is refused by policy on
+// every attempt (ErrTrackingIssue), so it can never succeed: the request is
+// quarantined as .failed on the first attempt instead of retrying with
+// backoff until the 24h horizon and self-reporting as issue_request_stuck
+// (hivecommons/hive#23675: close of kubestellar/docs#7924 failed 11 times
+// over 1h32m with this refusal).
+func TestIssueRequestWatcher_CloseQuarantinesTrackingIssue(t *testing.T) {
+	payload := issueCloseRequestPayload(nil, false)
+	payload["title"] = "Weekly competitor report"
+	payload["body"] = trackingTestBody
+	stub := &issueCloseRequestServer{payload: payload}
+	srv := httptest.NewServer(http.HandlerFunc(stub.handler))
+	defer srv.Close()
+	c := issueTestClient(t, srv.URL)
+	dir := withIssueDir(t)
+	reqPath, err := WriteIssueRequest(dir, IssueRequest{Kind: "close", Repo: "o/r", Number: 12, Agent: "scanner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 2, 9, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	c.processIssueRequests(context.Background(), clock)
+
+	if got := stub.closes.Load() + stub.writes.Load(); got != 0 {
+		t.Fatalf("writes for a tracking issue = %d, want none", got)
+	}
+	if _, err := os.Stat(reqPath + ".failed"); err != nil {
+		t.Fatalf("a tracking-issue refusal must quarantine the request as .failed: %v", err)
+	}
+	if _, err := os.Stat(reqPath); !os.IsNotExist(err) {
+		t.Fatalf("quarantined request must leave the queue, stat err=%v", err)
+	}
+	if _, err := os.Stat(reqPath + ".denied"); !os.IsNotExist(err) {
+		t.Fatalf("a tracking issue is a failure, not a denial, stat err=%v", err)
+	}
+	if res := readIssueCloseRequestResult(t, reqPath); res.OK || !strings.Contains(res.Error, "closing issue o/r#12") || !strings.Contains(res.Error, "tracking/archive") {
+		t.Fatalf("result = %+v, want the tracking-issue refusal", res)
+	}
+	if st := c.issueRetries[reqPath]; st != nil {
+		t.Fatalf("a tracking-issue refusal must not schedule a retry: %+v", st)
+	}
+
+	// Not retried: a pass an hour later makes no request.
+	reads := stub.reads.Load()
+	now = now.Add(time.Hour)
+	c.processIssueRequests(context.Background(), clock)
+	if got := stub.reads.Load(); got != reads {
+		t.Fatalf("quarantined request was tried again: %d reads, want %d", got, reads)
+	}
+}
+
+// A comment-only grant (an ADVISORY agent with `converse`) passes the
+// authorizer for kind=comment but not for kind=label. A comment that would
+// park the item (--blocked-on-pr, or a not-agent-work verdict as a field or a
+// body marker) labels and parks too, so it must be denied before any GitHub
+// write; a plain comment still posts (hivecommons/hive#20351).
+func TestIssueRequestWatcher_ParkingCommentNeedsLabelTier(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/comments") {
+			_, _ = io.WriteString(w, `{"id":9}`)
+			return
+		}
+		if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/comments") {
+			_, _ = io.WriteString(w, `[]`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	for name, req := range map[string]IssueRequest{
+		"blocked_on_pr":       {BlockedOnPR: 5, Body: "Blocked on #5."},
+		"verdict field":       {NotAgentWork: NotAgentWorkVerdictNeedsEnvironment, Body: "needs real logins"},
+		"verdict body marker": {Body: NotAgentWorkMarker(NotAgentWorkVerdictNeedsEnvironment) + "\nneeds real logins"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mu.Lock()
+			calls = nil
+			mu.Unlock()
+			c := testClient(t, srv.URL)
+			var kinds []string
+			c.issueAuthz = func(agent string, uid int, kind string) error {
+				kinds = append(kinds, kind)
+				if kind == "comment" {
+					return nil
+				}
+				return errors.New("may not create issues or comments at this ACMM level")
+			}
+			dir := withIssueDir(t)
+			req.Kind, req.Repo, req.Number, req.Agent = "comment", "o/r", 12, "talker"
+			reqPath, err := WriteIssueRequest(dir, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.ProcessIssueRequestsOnce(context.Background())
+
+			if got := strings.Join(kinds, ","); got != "comment,label" {
+				t.Errorf("authorizer kinds = %q, want comment,label", got)
+			}
+			if _, err := os.Stat(reqPath); !os.IsNotExist(err) {
+				t.Errorf("denied request should be consumed")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(calls) != 0 {
+				t.Errorf("a denied parking comment must make no GitHub call, got %v", calls)
+			}
+		})
+	}
+
+	t.Run("plain comment", func(t *testing.T) {
+		mu.Lock()
+		calls = nil
+		mu.Unlock()
+		c := testClient(t, srv.URL)
+		var kinds []string
+		c.issueAuthz = func(agent string, uid int, kind string) error {
+			kinds = append(kinds, kind)
+			if kind == "comment" {
+				return nil
+			}
+			return errors.New("denied")
+		}
+		dir := withIssueDir(t)
+		if _, err := WriteIssueRequest(dir, IssueRequest{Kind: "comment", Repo: "o/r", Number: 12, Agent: "talker", Body: "looks fine to me"}); err != nil {
+			t.Fatal(err)
+		}
+		c.ProcessIssueRequestsOnce(context.Background())
+		if got := strings.Join(kinds, ","); got != "comment" {
+			t.Errorf("authorizer kinds = %q, want comment only", got)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !strings.Contains(strings.Join(calls, "\n"), "POST /repos/o/r/issues/12/comments") {
+			t.Errorf("plain comment should post, calls = %v", calls)
+		}
+	})
 }

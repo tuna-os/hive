@@ -25,10 +25,47 @@ Run-stage completions reported by a v6 spoke also count as recent output, so
 a hive doing a long design/spec workflow does not go red merely because its
 current production is happening inside a run instead of as a repo write.
 
+Hosted hives also have a hub-side pod availability check. A hosted hive with
+no ready pod past the threshold is red even when its heartbeat is offline.
+Set the hub environment variable `HIVE_HOSTED_POD_NO_READY_THRESHOLD` to a Go
+duration such as `30m`; the default is `15m`. The reason and node, when
+available, appear in the WHY chip for hub admins; other users see only that
+no pod is ready. `/api/saas/my-hives` entries carry this as `hostedPodIncident`
+(`reason`, `node`, `since`, `csiCorrelated`; `reason`, `node` and
+`csiCorrelated` are admin-only). A
+FailedMount affecting two or more hives on the same node is flagged as a
+likely node or CSI problem. The operator is notified once per observed
+incident; a ready pod clears the incident. A hub crash between notification
+delivery and recording it can result in a duplicate.
+The poller's fast path selects pods with `app=hive,hive-id=<id>`. A Deployment
+provisioned before the `hive-id` label existed keeps that older pod template —
+image upgrades patch the image only — so the filtered list can come back empty
+while a pod is running. Two things keep that from reading as an outage (#21227):
+
+- **Fallback.** When the filtered list is empty, the poller re-lists `app=hive`
+  in the hive's **own** namespace and reports what it actually found: no pods
+  (still "No hive pods"), pods present but missing `hive-id`, or pods that are
+  present but not Ready with the specific reason. A pod in any other namespace
+  is never counted as this hive's, and a Ready pod is never reported as missing,
+  whatever its labels say. The polling path only reads.
+- **Startup backfill.** At hub startup the hub checks each reachable hosted
+  hive's Deployment pod template; when `hive-id` is absent it labels the running
+  pods only. It deliberately does **not** patch the template, because that would
+  change the pod-template hash and roll a customer hive. The backfill records a
+  durable note in `/data/saas/hosted-pod-label-backfill.json` stating that the
+  template still needs a maintenance-window fix. The pod label is lost whenever
+  the pod is recreated, so the poller fallback stays in place regardless.
+
+The hub's cluster credentials need permission to list pods and core
+Kubernetes events in hosted namespaces. Without event access, readiness
+remains visible but FailedMount attribution and correlation are unavailable.
+Notifications use the hub's existing `HIVE_NTFY_SERVER` and `HIVE_NTFY_TOPIC`
+settings. Failed deliveries are retried while the incident remains active.
+
 This is a different check from
 [dashboard route and health checks](health-checks.md), which covers HTTP
 probes of the dashboard URL. A hive can pass every route probe and still be
-red here, because the verdict measures *output*, not *reachability*.
+red here because its output is stale or its hosted pod is not ready.
 
 It is also distinct from [fleet drift signals](fleet-drift-signals.md), the
 per-hive deviation badges on My Hives (`heartbeat-stale`, `duplicate-spoke`,
@@ -212,6 +249,7 @@ agents down, advisory stale, …) deliberately get none rather than a guess.
 | Error streak | "agent NAME model calls failing (N consecutive) — pin a working model" | red | Pin a working model on the agent card | spoke dashboard agent card |
 | Consent wedge | "agent(s) NAME stuck at Copilot consent — restarting in a loop" | amber | Complete the Copilot consent flow on the live pod dashboard | spoke dashboard |
 | No cadence | "agent(s) NAME enabled but never kicked — set cadences" | amber | Set cadences on the agent card | spoke dashboard agent card |
+| PR gate cannot be posted | "PR-contents gate cannot be posted: the Hive App has no Commit statuses write grant" (or "GitHub refused the gate's commit status write") | red when a required context depends on the gate, else amber | Accept the Hive App's pending Commit statuses (read and write) permission request in the organization settings, then press Re-check | GitHub App settings (organization owner) |
 | Hold stale | "awaiting human review — N held for approval" | amber | Review the needs-human queue | the repo's PR list (direct link) |
 | Channel lag | "spoke lags its channel — N commits behind stable" | amber | Check auto-upgrade / force rollout | hub fleet version controls |
 | Run waiting on human | "run waiting on human since \<time\>" | amber | A run has waited on a human decision since \<time\>. Approve or reject it from the dashboard Runs section or `!runs`. | spoke dashboard Runs |
@@ -272,6 +310,10 @@ consent-screen restart **within the last hour**. A live loop refreshes the
 stamp on every kick attempt; once you complete the consent flow on the
 spoke dashboard, no new restarts occur and the agent ages out of the list
 by itself.
+
+### PR gate cannot be posted
+
+When `auto_merge.pr_gate` is set for a repository (see [GitHub App setup](github-app-setup.md#pr-contents-gate-posted-by-the-hive)) the spoke reads the installation's granted Commit statuses permission at startup and every 15 minutes, and records any 403 on a status write per repository. A missing grant forces the gate off and never promotes it; a refused write is not retried for 15 minutes. The spoke reports the cause (`grant-missing` or `write-refused`) and whether a required context depends on the gate in its heartbeat. The hub turns the verdict **red** when the gate cannot be posted and a required check of a scoped repository is one the gate posts (or the repository's required set is not declared, which counts as dependent), because merges would stall behind a check nobody can post. Otherwise the verdict is **amber**. Before the 2026-12-02 cutoff a repository in `shadow` mode is judged amber at worst, since the workflow still supplies the required check; from the cutoff, or in `enforce`, a dependency makes it red. A harder red keeps its own headline. A hive without the setting reports nothing and is judged exactly as before. The cause clears with the next beat once the grant is accepted.
 
 ### No cadence
 

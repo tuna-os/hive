@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	gh "github.com/google/go-github/v72/github"
 )
 
 // botUserLookupTimeout bounds the one-off bot user lookup behind
@@ -108,6 +110,7 @@ func (c *Client) resolveSelfLogin(ctx context.Context) string {
 		return ""
 	}
 	c.selfLogin = login
+	c.selfID = user.GetID()
 	return login
 }
 
@@ -137,4 +140,52 @@ func (c *Client) cachedSelfLogin() string {
 	c.selfLoginMu.Lock()
 	defer c.selfLoginMu.Unlock()
 	return c.selfLogin
+}
+
+// learnSelfLogin records the author of a comment this client just created.
+// GitHub answers a create with the comment, so its author is the account the
+// client's token posts as: known even for an App installation token, which
+// cannot call GET /user, and even when the configured identity names a
+// different App slug. Without it, a hive posting under an unconfigured login
+// never recognised its own once-only markers and answered the same comment on
+// every sweep.
+func (c *Client) learnSelfLogin(created *gh.IssueComment) {
+	if c == nil || created == nil {
+		return
+	}
+	login := strings.TrimSpace(created.GetUser().GetLogin())
+	if login == "" {
+		return
+	}
+	c.selfLoginMu.Lock()
+	defer c.selfLoginMu.Unlock()
+	if c.selfLogin == "" {
+		c.selfLogin = login
+		c.selfID = created.GetUser().GetID()
+	}
+}
+
+// AuthorIdentity returns the GitHub account the hive's agents act as and its
+// stable user id: the App bot ("<slug>[bot]") when the client authenticates
+// as a GitHub App, else the account the token belongs to. It resolves at most
+// one lookup through the existing cached paths (AppBotUserID,
+// resolveSelfLogin); id is 0 when GitHub has not told us yet. Display only
+// (#20897): never a token, never an email.
+func (c *Client) AuthorIdentity(ctx context.Context) (login string, id int64) {
+	if c == nil {
+		return "", 0
+	}
+	if bot := strings.TrimSpace(c.appBotLogin); bot != "" {
+		return bot, c.AppBotUserID(ctx)
+	}
+	login = c.resolveSelfLogin(ctx)
+	c.selfLoginMu.Lock()
+	defer c.selfLoginMu.Unlock()
+	if login == "" {
+		login = c.selfLogin
+	}
+	if login != c.selfLogin {
+		return login, 0
+	}
+	return login, c.selfID
 }

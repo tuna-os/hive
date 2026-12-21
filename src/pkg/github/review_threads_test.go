@@ -1,9 +1,11 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -34,13 +36,31 @@ type gqlThread struct {
 	// PRAuthor is the login GitHub shows as the PR's author. Rendered in the
 	// node re-fetch so a fixture can state that a PR is human-authored (a
 	// relay PR, #7638); the guard must not read it — the thread's FIRST
-	// comment author is what decides.
+	// comment author is what decides. The per-PR reviewThreads query
+	// renders it too, with PRAuthorType, as the pull request's author: the
+	// hive's own threads read it there (review_own_threads.go).
 	PRAuthor string
+	// PRAuthorType, when set, is the PR author's __typename (User, Bot).
+	PRAuthorType string
+	// HeadSHA, when set, is rendered as the PR's headRefOid.
+	HeadSHA string
+	// TotalComments, when set, is rendered as the comments connection's
+	// totalCount: a thread with more comments than the query's page read.
+	TotalComments int
 }
 
 type gqlComment struct {
 	Author string
 	Body   string
+	// AuthorType, when set, is rendered as the author's __typename (Bot,
+	// User), the way GraphQL reports an App's bot without "[bot]".
+	AuthorType string
+	// CreatedAt, when set, is rendered as the comment's createdAt.
+	CreatedAt time.Time
+	// PublishedAt, when set, is rendered as the comment's publishedAt.
+	PublishedAt time.Time
+	// Commit, when set, is rendered as the comment's originalCommit oid.
+	Commit string
 }
 
 // gqlMock serves POST /graphql for the review-thread code paths and records
@@ -56,6 +76,9 @@ type gqlMock struct {
 	replies  map[string][]string // thread id → bodies
 	// failWith, when non-empty, is returned as a GraphQL error for every call.
 	failWith string
+	// failStatus, when non-zero, is the HTTP status every call is answered
+	// with (a revoked token's 401, a throttled 403, ...).
+	failStatus int
 }
 
 func newGQLMock() *gqlMock {
@@ -73,20 +96,38 @@ func (m *gqlMock) add(t *gqlThread) {
 func (m *gqlMock) renderThread(t *gqlThread) map[string]any {
 	comments := make([]map[string]any, 0, len(t.Comments))
 	for i, c := range t.Comments {
-		comments = append(comments, map[string]any{
-			"author":     map[string]any{"login": c.Author},
+		author := map[string]any{"login": c.Author}
+		if c.AuthorType != "" {
+			author["__typename"] = c.AuthorType
+		}
+		cmt := map[string]any{
+			"author":     author,
 			"body":       c.Body,
 			"databaseId": t.DatabaseID + int64(i),
-		})
+		}
+		if !c.CreatedAt.IsZero() {
+			cmt["createdAt"] = c.CreatedAt.UTC().Format(time.RFC3339)
+		}
+		if !c.PublishedAt.IsZero() {
+			cmt["publishedAt"] = c.PublishedAt.UTC().Format(time.RFC3339)
+		}
+		if c.Commit != "" {
+			cmt["originalCommit"] = map[string]any{"oid": c.Commit}
+		}
+		comments = append(comments, cmt)
 	}
 	var line any
 	if t.Line > 0 {
 		line = t.Line
 	}
+	commentsConn := map[string]any{"nodes": comments}
+	if t.TotalComments > 0 {
+		commentsConn["totalCount"] = t.TotalComments
+	}
 	return map[string]any{
 		"id": t.ID, "isResolved": t.Resolved, "isOutdated": t.Outdated,
 		"path": t.Path, "line": line,
-		"comments": map[string]any{"nodes": comments},
+		"comments": commentsConn,
 		"pullRequest": map[string]any{
 			"number":     t.PRNumber,
 			"author":     map[string]any{"login": t.PRAuthor},
@@ -115,6 +156,11 @@ func (m *gqlMock) handler(t *testing.T) http.HandlerFunc {
 		defer m.mu.Unlock()
 		m.queries++
 		w.Header().Set("Content-Type", "application/json")
+		if m.failStatus != 0 {
+			w.WriteHeader(m.failStatus)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": http.StatusText(m.failStatus)})
+			return
+		}
 		if m.failWith != "" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": nil, "errors": []map[string]any{{"message": m.failWith}}})
 			return
@@ -161,14 +207,26 @@ func (m *gqlMock) handler(t *testing.T) http.HandlerFunc {
 				break
 			}
 			nodes := make([]map[string]any, 0, len(ids))
-			head := ""
+			head, headSHA := "", ""
+			prAuthor := map[string]any{}
 			for _, id := range ids {
 				th := m.threads[id]
 				nodes = append(nodes, m.renderThread(th))
 				head = th.HeadRef
+				if th.HeadSHA != "" {
+					headSHA = th.HeadSHA
+				}
+				if th.PRAuthor != "" {
+					prAuthor["login"] = th.PRAuthor
+				}
+				if th.PRAuthorType != "" {
+					prAuthor["__typename"] = th.PRAuthorType
+				}
 			}
 			data = map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
 				"headRefName": head,
+				"headRefOid":  headSHA,
+				"author":      prAuthor,
 				"reviewThreads": map[string]any{
 					"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
 					"nodes":    nodes,
@@ -314,7 +372,7 @@ func TestCollectReviewThreads(t *testing.T) {
 	mock.add(&gqlThread{ID: "PRRT_7", Comments: []gqlComment{bot}, PRNumber: 7, RepoOwner: "o", RepoName: "r", HeadRef: "hive/blocked", DatabaseID: 70})
 	// PR 8 is the hivecommons/hive#7638 case: a hive agent opened it on the
 	// operator's own credentials, so GitHub shows a human author, but the body
-	// carries the `— hive:` trailer. Its bot thread must be listed; the human
+	// carries the `-- hive:` trailer. Its bot thread must be listed; the human
 	// thread beside it must not. PR 4 (same author, no trailer) stays dropped.
 	mock.add(&gqlThread{ID: "PRRT_8", Path: "docs/perm.md", Line: 12, Comments: []gqlComment{{Author: "chatgpt-codex-connector", Body: "Update the permission note"}}, PRNumber: 8, RepoOwner: "o", RepoName: "r", HeadRef: "relay/fix-8", DatabaseID: 80})
 	mock.add(&gqlThread{ID: "PRRT_8h", Path: "docs/perm.md", Line: 30, Comments: []gqlComment{{Author: "dave", Body: "typo"}}, PRNumber: 8, RepoOwner: "o", RepoName: "r", HeadRef: "relay/fix-8", DatabaseID: 90})
@@ -456,6 +514,105 @@ func TestCollectReviewThreads_FetchFailureSkipsPR(t *testing.T) {
 	report := c.CollectReviewThreads(context.Background(), []PullRequest{{Repo: "r", Number: 1, Author: "hive[bot]"}}, time.Now())
 	if !report.Enabled || len(report.PRs) != 0 {
 		t.Errorf("failed PR must be omitted, report still enabled: %+v", report)
+	}
+}
+
+// reviewThreadLogClient is reviewThreadTestClient with a captured Debug log,
+// for the tests that assert what the monitor does (and does not) warn about.
+func reviewThreadLogClient(t *testing.T, srvURL string, bots config.ReviewBotsConfig, buf *bytes.Buffer) *Client {
+	t.Helper()
+	c := NewClientForTest(srvURL, "o", []string{"r"}, slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	c.SetAppBotLogin("hive[bot]")
+	c.SetReviewBots(bots)
+	return c
+}
+
+// #21087: a PR that left the open list between enumeration and this pass
+// (closed/deleted, so GraphQL answers a null pullRequest) is not a fetch
+// failure. It is skipped quietly and the rest of the pass continues.
+func TestCollectReviewThreads_PRNoLongerVisibleIsBenign(t *testing.T) {
+	mock := newGQLMock()
+	mock.add(&gqlThread{ID: "PRRT_1", Path: "a.go", Line: 3, Comments: []gqlComment{{Author: "chatgpt-codex-connector", Body: "nil deref"}}, PRNumber: 1, RepoOwner: "o", RepoName: "r", HeadRef: "hive/fix-1", DatabaseID: 10})
+	// PR 2 is absent from the mock: pullRequest comes back null.
+	srv := httptest.NewServer(mock.handler(t))
+	defer srv.Close()
+	var log bytes.Buffer
+	c := reviewThreadLogClient(t, srv.URL, testBots, &log)
+
+	prs := []PullRequest{
+		{Repo: "r", Number: 1, Author: "hive[bot]"},
+		{Repo: "r", Number: 2, Author: "hive[bot]"},
+		{Repo: "r", Number: 3, Author: "hive[bot]"},
+	}
+	// PR 3 is also gone; both must be skipped without aborting PR 1.
+	report := c.CollectReviewThreads(context.Background(), prs, time.Now())
+	if len(report.PRs) != 1 || report.PRs[0].Number != 1 || report.TotalThreads != 1 {
+		t.Fatalf("gone PRs must be skipped, PR 1 still listed: %+v", report.PRs)
+	}
+	if got := mock.queryCount(); got != 3 {
+		t.Errorf("a gone PR must not abort the pass: %d queries, want 3", got)
+	}
+	if strings.Contains(log.String(), "thread fetch failed") {
+		t.Errorf("a gone PR is expected, not a fetch failure: %s", log.String())
+	}
+	if !strings.Contains(log.String(), "no longer visible") {
+		t.Errorf("the skip should still be visible at debug: %s", log.String())
+	}
+}
+
+// #21087: a GraphQL NOT_FOUND (the repository dropped out of the
+// installation's visibility) is the same benign "nothing to reconcile" case.
+func TestCollectReviewThreads_GraphQLNotFoundIsBenign(t *testing.T) {
+	mock := newGQLMock()
+	mock.failWith = "Could not resolve to a PullRequest with the number of 9."
+	srv := httptest.NewServer(mock.handler(t))
+	defer srv.Close()
+	var log bytes.Buffer
+	c := reviewThreadLogClient(t, srv.URL, testBots, &log)
+
+	report := c.CollectReviewThreads(context.Background(), []PullRequest{
+		{Repo: "r", Number: 9, Author: "hive[bot]"},
+		{Repo: "r", Number: 10, Author: "hive[bot]"},
+	}, time.Now())
+	if len(report.PRs) != 0 || !report.Enabled {
+		t.Fatalf("not-found PRs must be omitted, report still enabled: %+v", report)
+	}
+	if got := mock.queryCount(); got != 2 {
+		t.Errorf("not-found must not abort the pass: %d queries, want 2", got)
+	}
+	if strings.Contains(log.String(), "thread fetch failed") {
+		t.Errorf("not-found is expected, not a fetch failure: %s", log.String())
+	}
+}
+
+// #21087: a 401 rejects every PR identically, so the pass stops after the
+// first failure instead of stamping one WARN per open PR. The single WARN
+// still carries the error for the shared github_credentials_rejected filter.
+func TestCollectReviewThreads_CredentialsFailureStopsPass(t *testing.T) {
+	mock := newGQLMock()
+	mock.failStatus = http.StatusUnauthorized
+	srv := httptest.NewServer(mock.handler(t))
+	defer srv.Close()
+	var log bytes.Buffer
+	c := reviewThreadLogClient(t, srv.URL, testBots, &log)
+
+	prs := []PullRequest{
+		{Repo: "r", Number: 1, Author: "hive[bot]"},
+		{Repo: "r", Number: 2, Author: "hive[bot]"},
+		{Repo: "r", Number: 3, Author: "hive[bot]"},
+	}
+	report := c.CollectReviewThreads(context.Background(), prs, time.Now())
+	if len(report.PRs) != 0 || !report.Enabled {
+		t.Fatalf("failed PRs must be omitted, report still enabled: %+v", report)
+	}
+	if got := mock.queryCount(); got != 1 {
+		t.Errorf("a 401 must stop the pass after the first PR: %d queries, want 1", got)
+	}
+	if n := strings.Count(log.String(), "thread fetch failed"); n != 1 {
+		t.Errorf("one credential failure must log once, got %d WARNs: %s", n, log.String())
+	}
+	if !strings.Contains(log.String(), "401") {
+		t.Errorf("the WARN must keep the error for the credentials class: %s", log.String())
 	}
 }
 

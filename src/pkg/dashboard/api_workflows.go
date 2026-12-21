@@ -37,6 +37,8 @@ func (s *Server) registerWorkflowRoutes() {
 	s.registerWorkflowEditorRoutes()
 	s.registerWorkflowIngestSourceRoutes()
 	s.registerWorkflowMarketplaceRoutes()
+	s.mux.HandleFunc("PUT /api/workflows/dispatch/retry", s.handleWorkflowHandoffRetryPut)
+	s.mux.HandleFunc("PUT /api/workflows/sticky-label-removal", s.handleWorkflowStickyLabelRemovalPut)
 }
 
 func (s *Server) workflowStore(w http.ResponseWriter) *wfstore.Store {
@@ -59,6 +61,8 @@ func workflowStoreError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, wfstore.ErrNotFound):
 		jsonError(w, err.Error(), http.StatusNotFound)
+	case errors.Is(err, wfstore.ErrVersionExhausted):
+		jsonError(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, wfstore.ErrReadOnly):
 		jsonError(w, err.Error(), http.StatusForbidden)
 	case errors.Is(err, wfstore.ErrBadName), errors.Is(err, wfstore.ErrBadVersion), errors.Is(err, wfstore.ErrNotCompiled):
@@ -84,8 +88,11 @@ func (s *Server) handleWorkflowList(w http.ResponseWriter, r *http.Request) {
 		"enabled":   s.deps.Config != nil && s.deps.Config.Workflow.Enabled,
 		// Which agent fills each bound model's profiles, or why none
 		// does, and the agents the owner can pin (hivecommons/hive#18690).
-		"dispatch": s.workflowDispatchStatuses(),
-		"agents":   workflowDispatchAgentChoices(s.deps.Config),
+		"dispatch":      s.workflowDispatchStatuses(),
+		"agents":        workflowDispatchAgentChoices(s.deps.Config),
+		"handoff_retry": workflowHandoffRetryStatusFor(s.deps.Config),
+		// workflow.sticky_label_removal (hivecommons/hive#20979).
+		"sticky_label_removal": s.deps.Config == nil || s.deps.Config.Workflow.StickyLabelRemovalEnabled(),
 	})
 }
 
@@ -142,16 +149,12 @@ func (s *Server) handleWorkflowSave(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, fmt.Sprintf("body is %s@%s, path is %s@%s", m.Metadata.Name, m.Spec.Meta.Version, name, r.PathValue("version")), http.StatusBadRequest)
 		return
 	}
+	save := st.Save
 	// The editor posts meta.version "" to mean "next free integer version".
 	if r.PathValue("name") == "" && strings.TrimSpace(m.Spec.Meta.Version) == "" && m.Metadata.Name != "" {
-		v, err := st.NextVersion(m.Metadata.Name)
-		if err != nil {
-			workflowStoreError(w, err)
-			return
-		}
-		m.Spec.Meta.Version = v
+		save = st.SaveNextVersion
 	}
-	e, err := st.Save(&m, requestUser(r), time.Now().UTC())
+	e, err := save(&m, requestUser(r), time.Now().UTC())
 	if err != nil {
 		workflowStoreError(w, err)
 		return

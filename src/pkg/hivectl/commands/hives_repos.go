@@ -116,13 +116,24 @@ func newHivesReposCommand(env *commandEnv) *cobra.Command {
 	cmd.Flags().StringVar(&exclude, "exclude", "", "personally exclude owner/name or a canonical repository ID")
 	cmd.Flags().StringVar(&toggle, "toggle-exclude", "", "toggle a personal exclusion (same as x in the Hives overlay)")
 	cmd.Flags().StringVar(&clear, "clear", "", "clear personal inclusion and exclusion for a repository")
-	cmd.Flags().StringVar(&forge, "forge", "github", "forge for owner/name: github, gitlab, or gitea")
+	cmd.Flags().StringVar(&forge, "forge", "github", "forge for owner/name: github, gitlab, gitea, or forgejo")
 	cmd.Flags().StringVar(&host, "host", "github.com", "forge host for owner/name")
 	cmd.Flags().BoolVar(&deselectCurrent, "deselect-current", false, "clear current membership and personal inclusions, retaining exclusions and follow policy")
 	cmd.Flags().BoolVar(&follow, "follow-new-repos", false, "follow additions on supported refresh; use =false to stop following without changing membership")
 	cmd.Flags().BoolVar(&reset, "reset", false, "drop the selection and restore legacy unrestricted participation")
 	cmd.Flags().BoolVar(&yes, "yes", false, "confirm unrestricted reset")
 	return cmd
+}
+
+// changesRepoSelection reports whether this `hives repos` run edits the
+// selection; a plain read keeps printing the selection itself.
+func changesRepoSelection(cmd *cobra.Command) bool {
+	for _, flag := range []string{"select", "include", "exclude", "clear", "toggle-exclude", "reset", "deselect-current", "follow-new-repos"} {
+		if cmd.Flags().Changed(flag) {
+			return true
+		}
+	}
+	return false
 }
 
 func reloadHivesAfterEdit(cmd *cobra.Command, deps *hivesDeps) error {

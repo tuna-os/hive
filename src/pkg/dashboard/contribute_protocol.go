@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -98,6 +99,15 @@ const (
 	// read as not held, exactly as before, and a relay only sends it to a hub
 	// that advertises this token.
 	capQuotaHoldV1 = "quota_hold_v1"
+	// Values of login_hold's Login field.
+	loginHoldAIToolValue = "ai_tool"
+	loginHoldGitHubValue = "github"
+	// capLoginHoldV1: the hub accepts login_hold messages (State "held" or
+	// "released", Login "ai_tool" or "github") telling it the relay's expired
+	// login is withholding `ready` (hivecommons/hive#24538). A held connection
+	// does not count as contributor-first cover. Purely additive, like
+	// quota_hold_v1.
+	capLoginHoldV1 = "login_hold_v1"
 	// capBusyElsewhereV1: the hub accepts busy_elsewhere messages (State
 	// "busy" or "clear") telling it the relay is working ANOTHER hive's task.
 	// A relay subscribed to several hives works one task at a time, so while
@@ -106,6 +116,22 @@ const (
 	// not busy elsewhere, exactly as before, and a relay only sends it to a hub
 	// that advertises this token.
 	capBusyElsewhereV1 = "busy_elsewhere_v1"
+	// capFixOnlyReadyV1: the hub honours `fix_only` on a `ready`
+	// (hivecommons/hive#22785). Such a ready is answered with a queued fix-pr
+	// task or task_unavailable "fix_only_no_fix", never with an issue, so a
+	// relay that has used up its new-task batch can still collect rework that
+	// was queued while it was offline. Purely additive: a relay only sets the
+	// field toward a hub that advertises this token.
+	capFixOnlyReadyV1 = "fix_only_ready_v1"
+
+	// capEvalTaskV1: the hub can assign `eval` tasks (hivecommons/hive#22316,
+	// protocol child #22336): sandboxed same-issue runs used for head-to-head
+	// model comparison, never production work. An eval task is offered ONLY to
+	// a relay that declares the eval capability (opt-in) with remaining daily
+	// budget and ONLY when no real work is assignable to it, so eval never
+	// takes priority over production. Purely additive: a relay that never
+	// declares the capability is offered exactly what it is offered today.
+	capEvalTaskV1 = "eval_task_v1"
 
 	// capRunStage: the relay can receive stage-scoped run assignments. Unlike
 	// plain task metadata, a stage is load-bearing for per-stage generations, so
@@ -158,9 +184,17 @@ func serverCapabilities() []string {
 		capExtExecVibeKanban,
 		capExtExecClaudeManagedAgents,
 		capFixPRInterrupt,
+		capFixLentPush,
 		capRepoScope,
 		capQuotaHoldV1,
+		capLoginHoldV1,
 		capBusyElsewhereV1,
+		capFixOnlyReadyV1,
+		capEvalTaskV1,
+		capConsoleDiagnosticsV1,
+		// #24537: task_pause_v1 is appended per hive by
+		// advertisedServerCapabilities, since a hive may refuse pauses.
+		capTaskReleaseV1,
 	}
 }
 
@@ -344,6 +378,10 @@ type ContributorCapabilities struct {
 	// It lets the hub see, read-only, which protocol level a connected client is
 	// on (the mirror of the version the hub advertises on auth_ok).
 	RelayProtocolVersion string `json:"relay_protocol_version,omitempty"`
+	// RelayVersion is the hive release version the relay is running (e.g. "v6.242.0").
+	// It is distinct from the protocol version and lets the hub see which release
+	// a connected client is on. Optional; an older relay omits it.
+	RelayVersion string `json:"relay_version,omitempty"`
 	// RelayCapabilities is the relay's OUTBOUND capability set — the mirror of the
 	// hub's server_capabilities (serverCapabilities()), letting a relay name the
 	// negotiated features it actually implements rather than the hub inferring
@@ -372,6 +410,12 @@ type ContributorCapabilities struct {
 	// credential and backend fields it is DISPLAY-ONLY: task selection and
 	// admission never read it (ContributorCanRunTask ignores it).
 	IsolationClass string `json:"isolation_class,omitempty"`
+	// CanUpdateWorkflows reports whether the relay's GitHub token carries the
+	// workflow scope, which pushing a branch that touches .github/workflows/
+	// (or syncing a fork that is behind on such a file) needs (#23930). Nil
+	// means the relay cannot tell, e.g. a fine-grained token. Display-only:
+	// routing never reads it.
+	CanUpdateWorkflows *bool `json:"can_update_workflows,omitempty"`
 	// Pi readiness is a four-stage, machine-readable declaration (#5039). Auth
 	// deliberately distinguishes configured_unverified from verified: a key or
 	// auth-file entry is configuration, not proof that a provider accepted it.
@@ -386,16 +430,36 @@ type ContributorCapabilities struct {
 	// clamps it to contribute.max_parallel_fixes. 0/unset reads as capacity 1
 	// (preempt mode).
 	MaxParallelFixes int `json:"max_parallel_fixes,omitempty"`
+	// Eval is the relay's opt-in to head-to-head eval tasks and its daily cap
+	// (hivecommons/hive#22339). Nil, or opt_in false, means the hub never
+	// offers it an eval task.
+	Eval *ContributorEvalDeclaration `json:"eval,omitempty"`
 }
+
+// Task kinds the protocol carries. "issue" and "fix-pr" predate this
+// vocabulary; TaskKindEval (hivecommons/hive#22336) is the sandboxed
+// head-to-head evaluation task: same issue, pinned base commit, no push, no
+// PR, results returned as an eval_result frame instead of task_complete.
+const (
+	// TaskKindIssue is an ordinary production issue assignment.
+	TaskKindIssue = "issue"
+	// TaskKindFixPR is rework on the contributor's own red PR (#12436).
+	TaskKindFixPR = "fix-pr"
+	// TaskKindEval is a sandboxed evaluation assignment (#22316/#22336). A
+	// relay running one never opens a PR and reports eval_result, not
+	// task_complete.
+	TaskKindEval = "eval"
+)
 
 // IsZero reports whether the client declared no capabilities at all, so the hub
 // can store nil (indistinguishable from an unversioned client) rather than an
 // empty struct.
 func (c ContributorCapabilities) IsZero() bool {
 	return c.ContainerRuntime == "" && c.OS == "" && c.Arch == "" &&
-		c.AgentCLIVersion == "" && c.RelayProtocolVersion == "" && c.CredentialType == "" &&
+		c.AgentCLIVersion == "" && c.RelayProtocolVersion == "" && c.RelayVersion == "" && c.CredentialType == "" &&
 		c.IsolationClass == "" && len(c.RelayCapabilities) == 0 && c.MaxParallelFixes == 0 &&
-		c.PiBinary == "" && c.PiConfiguration == "" && c.PiAuthentication == "" && c.PiInvocation == ""
+		c.PiBinary == "" && c.PiConfiguration == "" && c.PiAuthentication == "" && c.PiInvocation == "" &&
+		c.Eval == nil && c.CanUpdateWorkflows == nil
 }
 
 // capabilityFieldMaxLen bounds each declared capability field the hub is willing
@@ -436,6 +500,7 @@ func (c ContributorCapabilities) Sanitized() ContributorCapabilities {
 		Arch:                 sanitizeCapabilityField(c.Arch),
 		AgentCLIVersion:      sanitizeCapabilityField(c.AgentCLIVersion),
 		RelayProtocolVersion: sanitizeCapabilityField(c.RelayProtocolVersion),
+		RelayVersion:         sanitizeCapabilityField(c.RelayVersion),
 		RelayCapabilities:    sanitizeCapabilityTokens(c.RelayCapabilities),
 		CredentialType:       sanitizeCapabilityField(c.CredentialType),
 		IsolationClass:       sanitizeCapabilityField(c.IsolationClass),
@@ -444,7 +509,17 @@ func (c ContributorCapabilities) Sanitized() ContributorCapabilities {
 		PiAuthentication:     sanitizeCapabilityField(c.PiAuthentication),
 		PiInvocation:         sanitizeCapabilityField(c.PiInvocation),
 		MaxParallelFixes:     clampMaxParallelFixes(c.MaxParallelFixes),
+		Eval:                 sanitizedEvalDeclaration(c.Eval),
+		CanUpdateWorkflows:   copyBoolPtr(c.CanUpdateWorkflows),
 	}
+}
+
+func copyBoolPtr(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := *b
+	return &v
 }
 
 // maxParallelFixesCeiling bounds the relay-declared fix-session count before
@@ -546,6 +621,58 @@ func NormalizeTaskFailureKind(v string) string {
 		return TaskFailureKindTask
 	default:
 		return TaskFailureKindUnspecified
+	}
+}
+
+// Task failure reason codes (#22321, part of the #22313 family): a relay
+// that declares failure_kind "environment" MAY also send one of these closed
+// codes as failure_reason, saying WHICH environment failed without echoing
+// client free text. failure_kind keeps its three values; this enum refines
+// "environment" only. Self-reported and advisory like the kind: recorded and
+// surfaced read-only, never an input to selection or the failure cooldown.
+const (
+	// TaskFailureReasonCLIExitBeforeFirstTurn: the agent CLI exited before the first turn produced output.
+	TaskFailureReasonCLIExitBeforeFirstTurn = "cli_exit_before_first_turn"
+	// TaskFailureReasonAuthRequired: the CLI asked for a sign-in (expired login, /login prompt, 401).
+	TaskFailureReasonAuthRequired = "auth_required"
+	// TaskFailureReasonMissingCredentials: no usable credential for the contributor's own AI account.
+	TaskFailureReasonMissingCredentials = "missing_credentials"
+	// TaskFailureReasonQuotaOrRateLimit: the contributor's AI account is out of quota or rate-limited.
+	TaskFailureReasonQuotaOrRateLimit = "quota_or_rate_limit"
+	// TaskFailureReasonProvider5xx: the provider answered a retryable server error (500/502/503/504/529).
+	TaskFailureReasonProvider5xx = "provider_5xx"
+	// TaskFailureReasonIdleTimeout: the run timed out with no agent activity.
+	TaskFailureReasonIdleTimeout = "idle_timeout"
+	// TaskFailureReasonContainerOrToolchain: the container, CLI version or toolchain could not run the work.
+	TaskFailureReasonContainerOrToolchain = "container_or_toolchain"
+	// TaskFailureReasonMemoryLimit: the container's memory limit repeatedly OOM-killed the agent's commands (#23658).
+	TaskFailureReasonMemoryLimit = "memory_limit"
+)
+
+// NormalizeTaskFailureReason maps a client-supplied reason code onto the
+// known set; absent, unknown or hostile values collapse to "" (never echoed
+// verbatim into an operator surface). Case-insensitive and space-trimmed,
+// mirroring NormalizeTaskFailureKind.
+func NormalizeTaskFailureReason(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case TaskFailureReasonCLIExitBeforeFirstTurn:
+		return TaskFailureReasonCLIExitBeforeFirstTurn
+	case TaskFailureReasonAuthRequired:
+		return TaskFailureReasonAuthRequired
+	case TaskFailureReasonMissingCredentials:
+		return TaskFailureReasonMissingCredentials
+	case TaskFailureReasonQuotaOrRateLimit:
+		return TaskFailureReasonQuotaOrRateLimit
+	case TaskFailureReasonProvider5xx:
+		return TaskFailureReasonProvider5xx
+	case TaskFailureReasonIdleTimeout:
+		return TaskFailureReasonIdleTimeout
+	case TaskFailureReasonContainerOrToolchain:
+		return TaskFailureReasonContainerOrToolchain
+	case TaskFailureReasonMemoryLimit:
+		return TaskFailureReasonMemoryLimit
+	default:
+		return ""
 	}
 }
 
@@ -655,10 +782,11 @@ func ContributorCanRunTask(caps *ContributorCapabilities, cliBackend string, req
 	if req.IsZero() || caps == nil {
 		return true
 	}
-	// The isolation class is display-only (#12200): a declaration that carries
+	// The isolation class (#12200) and the workflow scope (#23930) are display-only: a declaration that carries
 	// only it is still "declared nothing" for the fit decision.
 	fit := *caps
 	fit.IsolationClass = ""
+	fit.CanUpdateWorkflows = nil
 	if fit.IsZero() {
 		return true
 	}
@@ -754,4 +882,75 @@ func sanitizeCapabilityTokens(in []string) []string {
 		return nil
 	}
 	return out
+}
+
+// RelayVersionCompare compares two hive release versions (e.g. "v6.242.0").
+// Returns -1 if a < b, 0 if a == b, 1 if a > b.
+// Versions are expected to be in "vX.Y.Z" format (semantic versioning with v prefix).
+// If either version is empty or cannot be parsed, returns 0 (unknown, treat as equal).
+// A pre-release suffix ("v6.242.0-rc1") makes the dotted part non-numeric, so
+// such a version compares as equal to everything: it is never below a floor
+// (advisory-only, so a release candidate is admitted rather than warned about)
+// and never above one. Floors are therefore only meaningful against clean
+// release tags, which is what relays report (git describe --tags --abbrev=0).
+func RelayVersionCompare(a, b string) int {
+	a = strings.TrimSpace(strings.TrimPrefix(a, "v"))
+	b = strings.TrimSpace(strings.TrimPrefix(b, "v"))
+	if a == "" || b == "" {
+		return 0
+	}
+	aParts := strings.Split(a, ".")
+	bParts := strings.Split(b, ".")
+	if len(aParts) < 2 || len(bParts) < 2 {
+		return 0
+	}
+	for i := 0; i < len(aParts) && i < len(bParts); i++ {
+		aNum, aErr := strconv.Atoi(aParts[i])
+		bNum, bErr := strconv.Atoi(bParts[i])
+		if aErr != nil || bErr != nil {
+			return 0
+		}
+		if aNum < bNum {
+			return -1
+		}
+		if aNum > bNum {
+			return 1
+		}
+	}
+	// If we reach here, all compared parts are equal.
+	// The version with more parts is considered newer (e.g., 6.242.0 > 6.242).
+	if len(aParts) < len(bParts) {
+		// Check if remaining parts in b are all zeros
+		for i := len(aParts); i < len(bParts); i++ {
+			if n, _ := strconv.Atoi(bParts[i]); n > 0 {
+				return -1
+			}
+		}
+		return 0
+	}
+	if len(aParts) > len(bParts) {
+		for i := len(bParts); i < len(aParts); i++ {
+			if n, _ := strconv.Atoi(aParts[i]); n > 0 {
+				return 1
+			}
+		}
+		return 0
+	}
+	return 0
+}
+
+// RelayVersionBelowFloor checks if a relay version is below the configured floor.
+// Returns true if relayVersion < floorVersion (meaning it's below the floor).
+// If floorVersion is empty, returns false (no floor).
+// If relayVersion is empty or cannot be parsed, returns false (unknown, not below floor).
+func RelayVersionBelowFloor(relayVersion, floorVersion string) bool {
+	floorVersion = strings.TrimSpace(floorVersion)
+	if floorVersion == "" {
+		return false
+	}
+	relayVersion = strings.TrimSpace(relayVersion)
+	if relayVersion == "" {
+		return false
+	}
+	return RelayVersionCompare(relayVersion, floorVersion) < 0
 }

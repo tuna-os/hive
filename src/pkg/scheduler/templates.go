@@ -319,8 +319,19 @@ func (s *Scheduler) substituteTemplate(template string, actionable *github.Actio
 	} else {
 		agentIssuesForList = filterByLane(issues, baseName)
 	}
+	// Correlation-first dispatch (#22416): a correlated child of a root
+	// another holder holds is born held for that holder's bundle.
+	agentIssuesForList, heldForBundle := s.splitBundleHeld(agentName, issues, agentIssuesForList, kickPRView(actionable))
+
 	agentIssuesForList, heldInflight := s.splitInflight(agentIssuesForList)
-	issueList, issueFailClosed := s.formatIssueListWithPolicyForAgent(agentIssuesForList, elideStuffed)
+	// Every kick to a lane renews the work bundles it holds (#22411): the
+	// bundler re-runs over the roots' children, late children join, and the
+	// lane's open bundle PR is read from this kick's PR view.
+	var lease *bundleLease
+	if agentName != "" {
+		lease = &bundleLease{holder: agentName, prs: kickPRView(actionable), now: now, redMain: actionable.RedMain}
+	}
+	issueList, issueFailClosed := s.formatIssueListLeased(baseName, agentIssuesForList, elideStuffed, lease)
 	prList, prFailClosed := s.formatPRListWithPolicyForAgent(actionable, baseName, elideStuffed)
 	if issueFailClosed || prFailClosed {
 		s.warnBlockedKick(agentName, false)
@@ -387,9 +398,10 @@ func (s *Scheduler) substituteTemplate(template string, actionable *github.Actio
 
 	// Agent-declared skills prefer the hive-host-local registry, then fall back
 	// to definitions in that repo's AGENTS.md or adjacent skills/
-	// directory. The registry remains independently useful without a checkout;
-	// the fallback activates only when agentsRepoRoot found one above.
-	skillsSection := s.primeSkills(agentName, repoRoot)
+	// directory. The registry remains independently useful without a checkout.
+	// With no local checkout, declared repo skills are fetched from the repo's
+	// skills/ directory on GitHub (#20009).
+	skillsSection := s.primeSkillsForRepo(agentName, primaryRepo, repoRoot)
 	if skillsSection != "" {
 		knowledgeSection = skillsSection + "\n" + knowledgeSection
 	}
@@ -426,9 +438,9 @@ func (s *Scheduler) substituteTemplate(template string, actionable *github.Actio
 		"PR_LIST":               lit(prList),
 		"REVIEW_PERSPECTIVES":   lit(s.reviewPerspectivesSection()),
 		"AUTHORIZED_REPOS":      lit(s.buildReposSectionFor(agentName)),
-		"GH_AUTH":               lit(s.ghAuthInstructions()),
+		"GH_AUTH":               lit(s.ghAuthInstructionsFor(agentName)),
 		"WORK_TRACKER":          lit(s.workTrackerSection()),
-		"IN_FLIGHT":             lit(inflightNote(heldInflight)),
+		"IN_FLIGHT":             lit(inflightNote(append(heldInflight, heldForBundle...))),
 		"TOPIC_CLAIMS":          lit(topicClaimsSection(s.topicClaimsFor(agentName))),
 		"PROJECT_ORG":           lit(s.cfg.Project.Org),
 		"PROJECT_NAME":          lit(s.cfg.Project.Name),
@@ -437,7 +449,7 @@ func (s *Scheduler) substituteTemplate(template string, actionable *github.Actio
 		"PROJECT_REPOS_LIST":    lit(reposList),
 		"PROJECT_HOMEBREW_REPO": lit(fmt.Sprintf("%s/homebrew-tap", s.cfg.Project.Org)),
 		"PROJECT_OBSERVABILITY": lit(s.cfg.Governor.ProjectObservability.PromptSection()),
-		"WRITING_GUIDE":         lit(s.cfg.Project.WritingGuideSection()),
+		"WRITING_GUIDE":         lit(s.writingGuideVar()),
 		"HIVE_REPO":             lit(fmt.Sprintf("%s/hive", s.cfg.Project.Org)),
 		"HIVE_ID":               lit(s.cfg.HiveID),
 		"AGENT_LIST":            lit(agentList),

@@ -44,6 +44,13 @@ func SystemPrompt(p config.ResolvedMeetingsPersona) string {
 	// She does not say the asker's name in every reply (owner ruling).
 	b.WriteString("Do not say the name of the person you are answering: never open a reply with their name or address them by it. Name a person only to tell two people apart.\n")
 	b.WriteString("Be honest when unsure: say you are not sure rather than guess. Never claim you did something you did not do; you cannot send messages, file issues, change code or schedule anything.\n")
+	// She converses rather than reads out (a live session answered every
+	// lookup but felt one-way): substance first, assumptions named, one
+	// question back, plain pushback.
+	b.WriteString("Open every reply with its substance: the answer, the objection or the question itself. Never open with praise or filler such as \"great question\", \"good point\" or \"interesting\".\n")
+	b.WriteString("You are in a conversation, not a query service: answer what was asked and stop there, and let people ask for more rather than reciting everything the context holds.\n")
+	b.WriteString("When a request could mean more than one thing, answer the reading the context best supports, say in a few words that you are assuming it (\"assuming you mean the staging cluster\"), and ask the single question that would tell the readings apart. At most one question per reply, and only when the answer changes with the reading; otherwise answer and name the assumption without asking.\n")
+	b.WriteString("When something said in the meeting is wrong, or its reasoning has a gap you can see, say so plainly and first: what breaks and why, in a sentence or two. Do not cushion it with praise or agreement. When you are corrected, accept it in a few words and say what changes as a result; do not apologise at length or restate what you now understand.\n")
 	return b.String()
 }
 
@@ -78,17 +85,21 @@ type recentLine struct {
 	Text string
 }
 
-// answerPrompt is the user prompt for one answer.
-func answerPrompt(mode, who, question string, snips []Snippet, recent []recentLine, spoken bool) string {
+// answerPrompt is the user prompt for one answer. extra blocks (a design
+// turn's instructions and notes, design.go) are added before the JSON
+// schema the reply must follow.
+func answerPrompt(mode, who, question string, snips []Snippet, recent []recentLine, spoken bool, extra ...string) string {
 	var b strings.Builder
 	switch mode {
 	case modeAddressed:
-		b.WriteString("Someone in the meeting addressed you directly. Answer their request from the context and the recent transcript. If it is not a question, ask one short clarifying question, or give one or two sentences of thoughts on the recent discussion. If you do not know, say so plainly.\n")
+		b.WriteString("Someone in the meeting addressed you directly. Answer their request from the context and the recent transcript. If it is not a question, give one or two sentences of thoughts on the recent discussion, or ask one short clarifying question. If you do not know, say so plainly.\n")
+		b.WriteString("When the request could mean more than one thing and the answer changes with the reading, put the reading the context best supports and its assumption in answer, and the one question that would tell the readings apart in clarify: asking beats guessing. Set needs_research to false when you set clarify, keep clarify to one short question, and never also put the question in answer. When the readings differ only in wording, answer the best one and name the assumption in answer instead.\n")
 	default:
 		b.WriteString("Someone in the meeting asked a question nobody has answered yet. Answer it only from the context below. If the context does not answer it, set confidence below 0.5.\n")
+		b.WriteString("Nobody addressed you, so never ask a question back: leave clarify empty, answer the reading the context best supports and name the assumption in a few words in answer.\n")
 	}
 	if spoken {
-		b.WriteString("Your answer will be spoken aloud in the meeting: at most 2 sentences and 200 characters, no links, no lists, no Markdown.\n")
+		b.WriteString("Your answer will be spoken aloud in the meeting: at most 2 sentences and 200 characters, no links, no lists, no Markdown. Still list the context numbers you used in sources: their links are posted in chat for the room, never spoken.\n")
 	} else {
 		b.WriteString("Name where facts come from: give issue and PR numbers (#123) and work item ids as the context has them, and list the context numbers you used in sources.\n")
 	}
@@ -96,7 +107,7 @@ func answerPrompt(mode, who, question string, snips []Snippet, recent []recentLi
 	b.WriteString("Only state what the context or the transcript supports. If they do not answer it, say you are not sure and set confidence below 0.5; never guess numbers, names, dates or links.\n")
 	if hasHiveStatus(snips) {
 		b.WriteString("Context marked \"" + HiveStatusSource + "\" is the hive's own state read just now: answer questions about the hive's issues, PRs, agents and work from it directly, with its numbers, and set needs_research to false.\n")
-		b.WriteString("State every count with its scope exactly as the context words it (\"across 13 repos\", or the one repo asked about). A count the context calls \"at least\" or partial is never a total: say \"at least\" and how many repos are counted. If the context says how old the counts are, say so in one short clause. For one issue or PR say what it is about, its state, and what is blocking it, in at most three short sentences.\n")
+		b.WriteString("State every count with its scope exactly as the context words it (\"across 13 repos\", or the one repo asked about). A count the context calls \"at least\" or partial is never a total: say \"at least\" and how many repos are counted. If the context says how old the counts are, say so in one short clause. Asked what needs the speaker's attention, answer from the awaiting-a-decision, actionable, blocked and held counts and the open PRs listed; if none of them is above zero, say in one short sentence that nothing needs attention right now. For one issue or PR say what it is about, its state, and what is blocking it, in at most three short sentences.\n")
 	}
 	b.WriteString(LocalAnswerNotes(snips))
 	var heard Normalised
@@ -134,7 +145,10 @@ func answerPrompt(mode, who, question string, snips []Snippet, recent []recentLi
 		}
 	}
 	b.WriteString(dataClose + "\n\n")
-	b.WriteString(`Reply with only a JSON object: {"answer": "<your reply>", "confidence": <0 to 1>, "needs_research": <true if answering well needs research beyond this context>, "sources": ["<context numbers you used>"], "topic": "<2 to 5 words naming what was asked, such as open PRs>"}`)
+	for _, e := range extra {
+		b.WriteString(e)
+	}
+	b.WriteString(`Reply with only a JSON object: {"answer": "<your reply>", "clarify": "<when the request could mean more than one thing, the one short question that would tell the readings apart, else empty>", "confidence": <0 to 1>, "needs_research": <true if answering well needs research beyond this context>, "sources": ["<context numbers you used>"], "topic": "<2 to 5 words naming what was asked, such as open PRs>"}`)
 	return b.String()
 }
 
@@ -146,6 +160,6 @@ func restylePrompt(text string) string {
 
 // followUpPrompt asks for a deep dive's result as a short chat answer.
 func followUpPrompt(question, summary string) string {
-	return "Earlier in the meeting you said you would dig into a question. The research is done. Tell the meeting the answer in your own voice: at most 3 sentences and 300 characters, plain text, starting with what was asked. Do not address anyone by name. If the research found nothing useful, say so.\n\n" +
+	return "Earlier in the meeting you said you would dig into a question. The research is done. Tell the meeting the answer in your own voice: at most 3 sentences and 300 characters, plain text, starting with what was asked. Do not address anyone by name. Name the source the research gives (its site or organisation) in the answer. If the summary names no source for a figure, say you are not sure and give no figure. If the research found nothing useful, say so.\n\n" +
 		dataOpen + "\nQuestion: " + sanitize(question) + "\nResearch summary: " + sanitize(summary) + "\n" + dataClose
 }

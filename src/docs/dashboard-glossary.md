@@ -28,7 +28,7 @@ For a plain-language explanation of every dashboard section — what it shows, h
 | Re-home | Continue work in a replacement PR owned by the appropriate author; do not silently rewrite the original author's commits. |
 | Code scanning issue | An issue the hive filed from GitHub code scanning alerts (label `hive/code-scanning`). Its body starts with a hidden `<!-- hive:code-scanning tool=… rule=… paths=… alerts=… -->` marker listing every alert number it tracks; the sweep updates the alert table, and closes the issue when every alert is fixed or dismissed. See [Code scanning issues](code-scanning.md). |
 | Issue band / PR band | A display group in Projects, not a scheduler or merge permission. See the exact groups below. |
-| Board pressure (BP) | The open issues and PRs the configured repos put on this Hive's board: total open issues / total open PRs, before any of them is sorted into actionable, held, blocked or outside. The Overview sidebar pill reads `BP = 19/4`. |
+| Board pressure (BP) | Total open issues / total open PRs on the hive's board, before grouping them by what they need next. The Overview sidebar pill reads `BP = 19/4`; its tooltip marks last-good counts as stale. `BP = —/—` means counts are unavailable. |
 
 For exact stage labels, repair ownership and hold rules, see [Labels and control signals](labels-and-control-signals.md). For commands that inspect beads, see [`hivectl bead`](hivectl.md#bead--work-items).
 
@@ -59,13 +59,20 @@ The operator sidebar keeps the existing destinations, IDs, `data-action` handler
 | --- | --- |
 | Dashboard | Overview, Governor, Throughput |
 | Collaborate | Inbox, Calendar, Meetings, Customers, Inception (spek) |
-| Agents | Dynamic agent tree, `+ Add agent`, `+ Group` |
+| Agents | Control panel, Activity, then **All agents (n)**: the collapsible agent tree with `+ Add agent` and `+ Group`. Collapsing All agents keeps Control panel and Activity visible. |
 | Resources | Projects, Contributors |
 | Intelligence | Advisory, ACMM Eval, Knowledge, Experiment Lab |
-| Admin | Tokens, Cost, Review, Agents, Agent activity, Audit Log, Diagnostics |
-| Help | FAQ, Getting Started, API Spec (Redoc), Getting Started Guide, Join our Discord, Report an Issue |
+| Pull requests | Review, PR timeline |
+| Usage | Tokens, Cost |
+| Troubleshooting | Diagnostics, Audit log |
+| Help | Getting started, FAQ, Docs, API reference, Report an issue |
+| Community | Discord, Live on Twitch |
 
-Links stay in the group they are listed under here: reordering Dashboard sections (the sidebar grip or a saved layout) only reorders the Dashboard group, never moves a Collaborate, Resources, Intelligence, Admin or Help link into it. On the v6 line the sidebar also lists Runs. Sections hidden by the ACMM level or a feature setting are hidden from the sidebar too.
+The top bar **? Help** menu lists the same Help entries with the same targets: Getting started, Docs, FAQ and Report an issue. Getting started (the setup checklist, which links to the full guide on docs.hivecommons.dev) shows only for users who can change the hive.
+
+Earlier versions grouped Tokens, Cost, Review, Agents, Agent activity, Audit Log, Lifecycle Timeline and Diagnostics under Admin; the sections, their ids and route hashes are unchanged, only the labels (Agents is now Control panel, Agent activity is Activity, Lifecycle Timeline is PR timeline, Audit Log is Audit log) and groups moved.
+
+Links stay in the group they are listed under here: reordering Dashboard sections (the sidebar grip or a saved layout) only reorders the Dashboard group, never moves a Collaborate, Agents, Resources, Intelligence, Pull requests, Usage, Troubleshooting, Help or Community link into it. On the v6 line the sidebar also lists Runs. Sections hidden by the ACMM level or a feature setting are hidden from the sidebar too.
 
 Count badges use the shared `.badge-count` recipe. Zero counts render as dimmed `0` badges with `data-zero`.
 

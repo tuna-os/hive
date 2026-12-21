@@ -215,10 +215,46 @@ func TestPolicyGuardrailsPresent(t *testing.T) {
 			why:      "PRs must be opened by the App via hive-open-pr, not raw gh or the GitHub MCP create_pull_request",
 		},
 		{
+			name:     "ci-maintainer treats blocked pull_request_target runs as neutral",
+			file:     "ci-maintainer.md",
+			fragment: "Blocked `pull_request_target` runs are neutral",
+			why:      "GitHub blocks the event by default from 2026-12-02; without this the agent files CI-broken issues and workflow-edit PRs for every blocked run",
+		},
+		{
+			name:     "ci-maintainer-full treats blocked pull_request_target runs as neutral",
+			file:     "ci-maintainer-full.md",
+			fragment: "Blocked `pull_request_target` runs are neutral",
+			why:      "GitHub blocks the event by default from 2026-12-02; without this the agent files CI-broken issues and workflow-edit PRs for every blocked run",
+		},
+		{
+			name:     "ci-maintainer-holdgated treats blocked pull_request_target runs as neutral",
+			file:     "ci-maintainer-holdgated.md",
+			fragment: "Blocked `pull_request_target` runs are neutral",
+			why:      "GitHub blocks the event by default from 2026-12-02; without this the agent files CI-broken issues and workflow-edit PRs for every blocked run",
+		},
+		{
+			name:     "ci-maintainer-advisory treats blocked pull_request_target runs as neutral",
+			file:     "ci-maintainer-advisory.md",
+			fragment: "Blocked `pull_request_target` runs are neutral",
+			why:      "GitHub blocks the event by default from 2026-12-02; without this the agent files CI-broken issues and workflow-edit PRs for every blocked run",
+		},
+		{
 			name:     "brainstorm-advisory forbids setup",
 			file:     "brainstorm-advisory.md",
 			fragment: "DO NOT clone repos",
 			why:      "the advisory brainstorm agent must not clone or run init commands",
+		},
+		{
+			name:     "scanner closes a verified cross-repo issue itself",
+			file:     "scanner.md",
+			fragment: "## Closing an Issue You Verified Complete",
+			why:      "stops the crux#175 loop of 'verified complete, closing left to a maintainer' when the fix landed in a source repo and synced",
+		},
+		{
+			name:     "telemetry closes a verified cross-repo finding itself",
+			file:     "telemetry-full.md",
+			fragment: "## Closing a Finding You Verified Complete",
+			why:      "stops the crux#175 loop when a telemetry finding's fix landed in the source repository",
 		},
 	}
 

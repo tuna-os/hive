@@ -934,6 +934,13 @@ func (c *Engine) mergeTrainAfterFrontMerge(ctx context.Context, plan *mergeTrain
 			if c.requireCurrentBaseFor(plan.owner + "/" + plan.repo) {
 				continue // the next admitted preparation front owns its refresh
 			}
+			// Queue-aware base sync (#22646): on a queue-gated base the
+			// merge queue re-tests on the current base, so the sibling's
+			// base sync would only restart its CI.
+			if d, skip := c.skipBaseSyncForPR(ctx, plan.owner, plan.repo, n, g.Base, state); skip {
+				c.info("merge train: sibling base sync skipped; "+d.Reason, "repo", plan.displayRepo, "pr", n, "front", front)
+				continue
+			}
 			if err := c.executeUpdateBranchEffect(ctx, plan.owner, plan.repo, n, head, "merge-train:front-merged#"+strconv.Itoa(front)); err != nil {
 				switch classifyUpdateBranchError(err, c.isForkPR(live)) {
 				case updateBranchUpToDate:
@@ -1011,9 +1018,10 @@ type mergeTrainState struct {
 	mergeTrainAttemptCount map[string]int
 	mergeTrainMerged       map[string]int
 	mergeTrainLogged       map[string]string
-	// mergeTrainVerdicts remembers, per lane and PR, the last head whose
-	// verdict keeps it from fronting (or riding) a train.
-	mergeTrainVerdicts map[string]mergeTrainVerdict
+	// The lanes' verdicts per head live in the sweep memory
+	// (sweepMemory.mergeTrainVerdicts), shared by every engine over the
+	// same client: a train planned on the per-minute one-shot engine must
+	// see the verdict the long-lived loop reached, and the reverse.
 	// mergeTrainSeats remembers, per lane and PR, the head that holds a
 	// train seat and since when (hivecommons/hive#15825): the seat orders
 	// the train (earliest first) and its loss is the ejection the log and
@@ -1156,7 +1164,7 @@ func (c *Engine) mergeTrainEjectWhyLocked(lane, owner, repo string, number int, 
 	case mergeTrainDirty(pr.GetMergeableState()):
 		return mergeTrainEjectConflicting
 	}
-	if v, ok := c.mergeTrainVerdicts[mergeTrainVerdictKey(lane, owner, repo, number)]; ok && v.sha == sha {
+	if v, ok := c.mergeTrainVerdictFor(lane, owner, repo, number, sha); ok {
 		switch {
 		case v.humanMerge:
 			return mergeTrainEjectHumanMerge
@@ -1197,7 +1205,8 @@ type mergeTrainVerdict struct {
 // train's own rebase step repairs it.
 func mergeTrainBlockingReason(reason string) bool {
 	switch reason {
-	case "not-mergeable", autoMergeReasonForkNotEditable, autoMergeReasonClosedSuperseded, autoMergeReasonClosedEmptyDiff:
+	case "not-mergeable", autoMergeReasonForkNotEditable, autoMergeReasonClosedSuperseded, autoMergeReasonClosedEmptyDiff,
+		nativeQueueReasonRejectedRepeatedly:
 		return true
 	}
 	return isTerminalRequiredCheckHold(reason) || isPermanentMergeRefusal(reason) || classifyCIReason(reason) == ciReasonRed
@@ -1218,6 +1227,13 @@ func mergeTrainReadinessOf(reason string) int {
 		}
 	}
 	switch {
+	case reason == prstage.AutoMergeReasonReviewThreadsPending, strings.HasPrefix(reason, nativeQueueReasonEnqueue):
+		// GitHub refused the merge for unresolved conversations, or did
+		// not accept a merge-queue enqueue, and the lane is waiting to ask
+		// again: the stage stays 100 (the hive's wait, not a person's),
+		// but the head is not a ready front, so the train merges the PRs
+		// behind it meanwhile.
+		return mergeTrainReadinessUnready
 	case reason == "", strings.HasPrefix(reason, prstage.ContributorLaneReasonSoaking),
 		stageengine.MergeQueueReason(reason):
 		return mergeTrainReadinessReady
@@ -1253,32 +1269,45 @@ func mergeTrainVerdictKey(lane, owner, repo string, number int) string {
 // altogether, and its readiness tier. A verdict that says none of those
 // (a handoff, an error) clears the mark. Keyed by lane so the
 // trusted-author lane's "untrusted-author-role" for a PR the contributor
-// lane admits never touches the contributor lane's train.
+// lane admits never touches the contributor lane's train. A pass that
+// stopped on GitHub's mergeable_state "unknown" evaluated nothing, so it
+// keeps whatever verdict the lane last reached on the head: clearing it
+// let a person's merge (contributor-lane:no-linked-issue) be seated in a
+// train until the next evaluated pass (projectbluefin/utah-packages#1222).
+// So does a pass that found the PR already in GitHub's merge queue while its
+// mergeability read unknown (nativeQueueReasonAlreadyQueued): read as a
+// merge-queue wait it would make a person's merge a ready train front.
 func (c *Engine) noteMergeTrainOutcome(lane, owner, repo string, number int, sha, reason string) {
-	if c == nil || number <= 0 {
+	if c == nil || number <= 0 || reason == prstage.StageReasonMergeableUnknown || strings.HasPrefix(reason, nativeQueueReasonAlreadyQueued) {
 		return
 	}
 	key := mergeTrainVerdictKey(lane, owner, repo, number)
 	v := mergeTrainVerdict{sha: sha, blocked: mergeTrainBlockingReason(reason), humanMerge: mergeTrainHumanMergeReason(reason), readiness: mergeTrainReadinessOf(reason), reason: reason}
-	c.mergeTrainMu.Lock()
-	defer c.mergeTrainMu.Unlock()
+	m := c.memory()
+	m.mergeTrainVerdictsMu.Lock()
+	defer m.mergeTrainVerdictsMu.Unlock()
 	if (!v.humanMerge && !v.blocked && v.readiness == mergeTrainReadinessUnknown) || strings.TrimSpace(sha) == "" {
-		delete(c.mergeTrainVerdicts, key)
+		delete(m.mergeTrainVerdicts, key)
 		return
 	}
-	if c.mergeTrainVerdicts == nil {
-		c.mergeTrainVerdicts = map[string]mergeTrainVerdict{}
+	if m.mergeTrainVerdicts == nil {
+		m.mergeTrainVerdicts = map[string]mergeTrainVerdict{}
 	}
-	c.mergeTrainVerdicts[key] = v
+	m.mergeTrainVerdicts[key] = v
 }
 
+// mergeTrainVerdictFor is the lane's remembered verdict on this exact
+// head, from the sweep memory every engine over the client shares. It
+// takes only the memory's leaf lock, so a caller holding mergeTrainMu
+// (mergeTrainEjectWhyLocked) may use it.
 func (c *Engine) mergeTrainVerdictFor(lane, owner, repo string, number int, sha string) (mergeTrainVerdict, bool) {
 	if c == nil || sha == "" {
 		return mergeTrainVerdict{}, false
 	}
-	c.mergeTrainMu.Lock()
-	defer c.mergeTrainMu.Unlock()
-	v, ok := c.mergeTrainVerdicts[mergeTrainVerdictKey(lane, owner, repo, number)]
+	m := c.memory()
+	m.mergeTrainVerdictsMu.Lock()
+	defer m.mergeTrainVerdictsMu.Unlock()
+	v, ok := m.mergeTrainVerdicts[mergeTrainVerdictKey(lane, owner, repo, number)]
 	return v, ok && v.sha == sha
 }
 

@@ -104,6 +104,10 @@ type ReadyQueueItem struct {
 	Key        string `json:"key,omitempty"`
 	SourceType string `json:"source_type,omitempty"`
 	ExternalID string `json:"external_id,omitempty"`
+	// UnparkDecision carries the standing accepted un-park decision from
+	// github.Issue.UnparkDecision (hivecommons/hive#23238) so standby
+	// dispatch passes it into the contributor prompt too.
+	UnparkDecision string `json:"unpark_decision,omitempty"`
 	// MatchesInterest is set true, per VIEWER, when at least one of the issue's
 	// labels exactly matches (case-insensitive) a label the viewing contributor
 	// declared interest in (issue #2637). It is a SOFT signal the Operations tab
@@ -126,6 +130,16 @@ type ReadyQueueItem struct {
 	// Empty when the operator held with no note, so the badge falls back to its
 	// generic text. omitempty so a hold without a reason is byte-for-byte unchanged.
 	HeldReason string `json:"held_reason,omitempty"`
+	// NotOfferedReason, NotOfferedDetail and NotOfferedUntil are set per
+	// VIEWER (hivecommons/hive#23728) on a row the assigner would refuse the
+	// signed-in contributor for a hold of their own: a failure streak, a
+	// fork-push hold, a reclaim cooldown, a contributor cool-off or a yank
+	// self-exclusion. Reason is the code, Detail the plain words, Until the
+	// RFC 3339 end of the hold when known. Such rows sort behind the rows the
+	// viewer can be given. Never set on the shared/anonymous snapshot.
+	NotOfferedReason string `json:"not_offered_reason,omitempty"`
+	NotOfferedDetail string `json:"not_offered_detail,omitempty"`
+	NotOfferedUntil  string `json:"not_offered_until,omitempty"`
 }
 
 // identityKey returns the canonical identity this row is matched by. It prefers
@@ -309,18 +323,30 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 		snap.withheld = withheld.items
 		return snap
 	}
+	// candidateRawTotal is the scanner's raw population (the pre-#19078
+	// candidate_items). candidateTotal drops the umbrella and owner-only issues
+	// so it counts only contributor-workable candidates; those two are counted
+	// on their own, from the snapshot, so a disabled repository's umbrellas are
+	// still accounted for even though the per-issue ladder never reaches them.
 	for _, repo := range status.Repos {
-		snap.candidateTotal += len(repo.ActionableIssues)
+		snap.candidateRawTotal += len(repo.ActionableIssues)
+		u, ho := h.excludedCounts(repo.Full, repo.ActionableIssues)
+		snap.umbrellaTotal += u
+		snap.humanOnlyTotal += ho
 	}
+	snap.candidateTotal = snap.candidateRawTotal - snap.umbrellaTotal - snap.humanOnlyTotal
 
-	// Which issues are already being worked right now — exclude them from "ready"
-	// exactly as selectTask does (an in-flight issue is not waiting to be picked).
-	active := h.activeIssueKeys()
+	// Which issues are held right now: the same holds selectTask skips, read
+	// through the one shared definition (issueHolds, #23609), so a held issue
+	// is withheld here with its hold rather than advertised as ready work.
+	active := h.issueHolds("", status.Repos, time.Now())
 
 	var disabledRepos []string
 	var held map[string]struct{}
 	var holdReasons map[string]string
+	var cfg *config.Config
 	if h.server.deps != nil && h.server.deps.Config != nil {
+		cfg = h.server.deps.Config
 		disabledRepos = h.server.deps.Config.Hub.DisabledRepos
 		held = queueHoldSet(h.server.deps.Config.Hub.ContributeQueueHold)
 		holdReasons = h.server.deps.Config.Hub.ContributeQueueHoldReasons
@@ -357,6 +383,17 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 						continue
 					}
 					withheld.addReason(withheldCandidateFrom(repo.Full, ref, issue), withheldReasonDisabledRepo)
+				}
+			}
+			continue
+		}
+		if _, _, _, eligible := contributorRepoIdentity(cfg, repo.Full); !eligible {
+			if scope.collects() {
+				for _, raw := range repo.ActionableIssues {
+					issue, ref, ok := decodeActionableIssue(repo.Full, raw)
+					if ok {
+						withheld.addReason(withheldCandidateFrom(repo.Full, ref, issue), contributorRepoRefusal(cfg, repo.Full))
+					}
 				}
 			}
 			continue
@@ -423,8 +460,29 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 			// explanation is visible in review as a bare `continue` among
 			// annotated ones, and the shared ladder test fails it.
 			cand := withheldCandidateFrom(repo.Full, ref, issue)
+			// #19078: the same classifier selectTask uses, so a prose or marker
+			// umbrella and an owner-only issue are refused here too; the reason
+			// names which rule class excluded it. A tracker goes through the
+			// tracker rule below, which also holds a parent with open sub-issues.
+			if reason, _ := h.contributorExclusion(repo.Full, issue); reason != "" && reason != withheldReasonTracker {
+				withheld.addReason(cand, reason)
+				return
+			}
 			if hold := contributeTrackerHoldFor(issue); hold.held {
 				withheld.add(withheldTrackerItem(cand, hold))
+				return
+			}
+			// The live assign gate refused this item on a recent read and the
+			// remembered refusal is still in force: selectTask skips it
+			// without another forge read, so this projection of the same
+			// offer pool withholds it with the gate's own reason instead of
+			// advertising ready work nobody will be handed (#23488).
+			if gateReason, until, gateBlocked := h.assignBlockedRefusal(itemKey, time.Now()); gateBlocked {
+				item := withheldCooldownItem(cand, withheldReasonLiveGate, until)
+				if gateReason != "" && !until.IsZero() {
+					item.Detail = fmt.Sprintf("%s until %s — %s", withheldReasonLabel(withheldReasonLiveGate), until.UTC().Format("15:04 MST"), gateReason)
+				}
+				withheld.add(item)
 				return
 			}
 			if h.isTaskInCooldownKey(itemKey) {
@@ -451,12 +509,16 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 				withheld.add(withheldCooldownItem(cand, withheldReasonFailureCooldown, h.failureCooldownExpiryKey(itemKey)))
 				return
 			}
-			if active[itemKey] {
-				withheld.addReason(cand, withheldReasonInFlight)
+			if hold, isActive := active[itemKey]; isActive {
+				item := newWithheldItem(cand, withheldReasonInFlight)
+				item.Detail = withheldReasonLabel(withheldReasonInFlight) + ": " + hold
+				withheld.add(item)
 				return
 			}
 			labels := stringSliceFromAny(issue["labels"])
 			issueClaim, claimed := h.claimFromIssueMap(issue, time.Now())
+			reporter, reporterHuman, reporterAssociation := reporterFieldsFromIssueMap(issue)
+			closesOnNextRun, authorCommentedAt, waitForRunDecidedAt := closesOnNextRunFromIssueMap(issue)
 			decision := h.evaluateContributorNeutralAdmission(sweep, contributorAdmissionCandidate{
 				repoFull:   repo.Full,
 				repoName:   repo.Name,
@@ -466,6 +528,17 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 				dependsOn:  dependenciesFromIssueMap(issue),
 				issueClaim: issueClaim,
 				claimed:    claimed,
+				createdAt:  issueCreatedAtFromMap(issue),
+				// author_trusted rides on the enumerated envelope
+				// (github.Issue.AuthorTrusted); absent reads as untrusted.
+				authorTrusted: issueAuthorTrustedFromMap(issue),
+
+				author:              reporter,
+				authorIsHuman:       reporterHuman,
+				authorAssociation:   reporterAssociation,
+				closesOnNextRun:     closesOnNextRun,
+				authorCommentedAt:   authorCommentedAt,
+				waitForRunDecidedAt: waitForRunDecidedAt,
 			})
 			if !decision.admitted {
 				// #4246 retained the convergence Decision behind this refusal
@@ -494,7 +567,7 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 				// the refusal can name WHICH filter matched (#6902). The
 				// short-circuit order and the outcome are identical to the
 				// single expression this replaces.
-				if decision := rejectingContributorFilter(hub, repo.Full, title, author, labels); !decision.Admitted() {
+				if decision := rejectingContributorFilter(hub, repo.Full, title, author, labels, issueAuthorTrustedFromMap(issue)); !decision.Admitted() {
 					withheld.add(withheldFilterItem(cand, decision))
 					return
 				}
@@ -508,15 +581,16 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 			}
 
 			out = append(out, ReadyQueueItem{
-				Repo:       repo.Full,
-				Number:     number,
-				Key:        itemKey,
-				SourceType: ref.SourceType,
-				ExternalID: ref.ExternalID,
-				Title:      title,
-				URL:        url,
-				Labels:     labels,
-				Lane:       lane,
+				Repo:           repo.Full,
+				Number:         number,
+				Key:            itemKey,
+				SourceType:     ref.SourceType,
+				ExternalID:     ref.ExternalID,
+				Title:          title,
+				URL:            url,
+				Labels:         labels,
+				Lane:           lane,
+				UnparkDecision: stringFromAny(issue["unpark_decision"]),
 			})
 		})
 	}
@@ -680,6 +754,8 @@ func (s *Server) handleContributeEvents(w http.ResponseWriter, r *http.Request) 
 	// the hello frame's queue and withheld collections come from the same sweep.
 	scope := s.convergenceWithheldScope()
 	snap := s.contributeHub.admissionQueueSnapshot(readyQueueDefaultLimit, scope)
+	// #23728: a signed-in contributor's hello marks the rows not offered to them.
+	snap.queue = s.markQueueForViewer(r, snap.queue)
 	hello := sseEvent{
 		Type:   "hello",
 		Replay: replay,

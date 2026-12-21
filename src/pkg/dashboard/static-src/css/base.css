@@ -75,6 +75,32 @@
       --band-in-review: #facc15;
       --band-open: #a78bfa;
       --band-draft: #94a3b8;
+      /* Overview card bands the shared band palette above does not cover
+         (the approved card mock-up's palette). */
+      --card-band-unexplained: #e879f9;
+      --card-band-covered-by-pr: #cbd5e1;
+      --card-band-waiting-on-item: #94a3b8;
+      --card-band-human-hold: #7c8a9c;
+      --card-band-reporter-confirm: #5f6d7e;
+      --card-band-bot-rebase: #fca5a5;
+      --card-band-will-merge: #4ade80;
+      --card-band-not-work: #4b5a6b;
+      --card-band-draft: #3b4757;
+      --card-band-held: #c9a27a;
+      --card-band-waiting-group: #a8b3c2;
+      /* The Your turn group's bands: what the person has to do. Warm hues,
+         each at least 10 CIEDE2000 from every band on the same donut. */
+      --card-band-inspect: #e01f5d;
+      --card-band-decide: #f96906;
+      --card-band-approve: #f4e0ad;
+      --card-band-merge-by-hand: #fce224;
+      --card-band-review: #fcb532;
+      --card-band-triage: #ff46a9;
+      --card-band-admit: #eb1f1b;
+      --card-band-your-turn-other: #af7560;
+      /* Check if finished: an olive green next to Yours to close's lime,
+         at least 10 CIEDE2000 from every band on the issue donut. */
+      --card-band-check-finished: #9ca83a;
       --anim-chart-slow: 1200ms;
       --anim-band-grow: 900ms;
       --anim-kpi-count: 800ms;
@@ -109,6 +135,8 @@
     html { overflow-x: hidden; max-width: 100%; }
     body {
       font-family: var(--font-ui);
+      /* The page had no base size, so text a rule did not size (a badge, a bare div, a goal line) rendered at the 16px browser default, larger than the small section headings above it. Base content is the --fs-sm step, the size of a card title, so unsized text is never larger than the heading it sits under; components size themselves. */
+      font-size: var(--fs-sm);
       background: var(--bg); color: var(--text);
       /* Bottom clearance keeps the last rows scrollable clear of the fixed
          chat FAB (48px + 24px offset + breathing room — #7160); the phone
@@ -178,7 +206,34 @@
       --band-in-review: #a16207;
       --band-open: #6d28d9;
       --band-draft: #475569;
+      --card-band-unexplained: #c026d3;
+      --card-band-covered-by-pr: #334155;
+      --card-band-waiting-on-item: #475569;
+      --card-band-human-hold: #64748b;
+      --card-band-reporter-confirm: #94a3b8;
+      --card-band-bot-rebase: #ef4444;
+      --card-band-will-merge: var(--band-merge-eligible);
+      --card-band-not-work: #a8a29e;
+      --card-band-draft: #d6d3d1;
+      --card-band-held: #a16207;
+      --card-band-waiting-group: #57534e;
+      --card-band-inspect: #d41859;
+      --card-band-decide: #e57503;
+      --card-band-approve: #bd8900;
+      --card-band-merge-by-hand: #82740e;
+      --card-band-review: #6e4117;
+      --card-band-triage: #8e1053;
+      --card-band-admit: #8f261b;
+      --card-band-your-turn-other: #9d6653;
+      --card-band-check-finished: #556b12;
       background: var(--bg); color: var(--text);
     }
     body.light-mode .connection { display: none; }
-
+    /* Row chevron: the shared expand/collapse control of a list row that opens its details in place under the row (Customers, Meetings). A real button left of the row; the hit area grows to the tap target without growing the row. */
+    .row-chevron { position: relative; display: inline-grid; place-items: center; width: 1.25rem; height: 1.25rem; padding: var(--sp-0); border: 0; border-radius: var(--r-sm); background: transparent; color: var(--muted); font: inherit; font-size: var(--fs-md); line-height: 1; cursor: pointer; flex: none; }
+    .row-chevron::before { content: ""; position: absolute; inset: calc((100% - var(--tap-target)) / 2); }
+    .row-chevron:hover { color: var(--text); }
+    .row-chevron:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .row-chevron > span { display: inline-block; transition: transform var(--duration-fast) ease; }
+    .row-chevron[aria-expanded="true"] > span { transform: rotate(90deg); }
+    @media (prefers-reduced-motion: reduce) { .row-chevron > span { transition: none; } }

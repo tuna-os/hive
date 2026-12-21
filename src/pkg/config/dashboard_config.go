@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -67,6 +68,19 @@ type DashboardConfig struct {
 	// wrongly forced into direct-route mode (which broke their dashboard link and
 	// snapshot preview) the moment they were granted an authorized_users list.
 	HubProxied bool `yaml:"hub_proxied"`
+	// GitHubSignIn turns the GitHub device-flow sign-in on or off (#19618).
+	// Nil (the default) keeps it on. False removes the "Sign in with GitHub"
+	// button from the login page, shows a "Sign in through the hub" link in
+	// its place, and makes /api/gh-user-auth/start and /poll refuse, so
+	// `hivectl login` against this hive stops working too. Resolve with
+	// GitHubSignInEnabled, never the raw field.
+	GitHubSignIn *bool `yaml:"github_sign_in,omitempty" json:"github_sign_in,omitempty"`
+	// HubSignInURL is the browser-facing hub origin used for the "Sign in
+	// through the hub" link when GitHubSignIn is false. Empty falls back to
+	// hub.url; set it when hub.url is an in-cluster address a browser cannot
+	// reach. Only http and https URLs are used. Resolve with
+	// Config.HubSignInLink.
+	HubSignInURL string `yaml:"hub_sign_in_url,omitempty" json:"hub_sign_in_url,omitempty"`
 	// PublicURL is the externally reachable origin of THIS dashboard
 	// (scheme + host[:port], no path), used to build OAuth redirect URIs —
 	// the Linear agent install and the OpenRouter funding flow — when it
@@ -91,10 +105,31 @@ type DashboardConfig struct {
 	KioskCTAText string `yaml:"kiosk_cta_text,omitempty" json:"kiosk_cta_text,omitempty"`
 	// Theme names the built-in dashboard theme id ("hive" by default) or
 	// "custom" when theme_overrides supplies the complete operator palette.
+	// Back-compat alias of Skin: when Skin is empty this selection keeps
+	// deciding the hive's default skin (RFC #22969, ADR-0102).
 	Theme string `yaml:"theme,omitempty" json:"theme,omitempty"`
 	// ThemeOverrides are layered on the selected built-in theme and are mutable
 	// through the owner-only dashboard appearance API.
 	ThemeOverrides dashboardtheme.Overrides `yaml:"theme_overrides,omitempty" json:"theme_overrides,omitempty"`
+	// Skin names the hive's default skin: a built-in hive/<id>[@1.0.0],
+	// local/overrides (the theme_overrides operator palette) or an installed
+	// <owner>/<slug>[@version]. Empty keeps deriving the default from Theme
+	// and ThemeOverrides, so pre-skins configs mean exactly what they meant
+	// before (RFC #22969 S-05).
+	Skin string `yaml:"skin,omitempty" json:"skin,omitempty"`
+	// Skins is the skin block (RFC #22969): the owner's policy — viewer
+	// choice, allowed sources, tiers, channel and auto-update — plus the
+	// look layer's saved skin documents and the hive, per-person and
+	// per-device selections. The zero value keeps today's theme look.
+	Skins DashboardSkinsConfig `yaml:"skins,omitempty" json:"skins,omitempty"`
+	// Onboarding is the getting-started gate policy (RFC #22969 phase 5).
+	Onboarding DashboardOnboardingConfig `yaml:"onboarding,omitempty" json:"onboarding,omitempty"`
+	// PWADisplay is how the dashboard asks to be shown when installed to a
+	// home screen or desktop (RFC #22969 S-19): "browser" (the default)
+	// keeps it a normal tab, "standalone" opens it chrome-less like an app.
+	// It only rewrites the display member of the served web app manifest;
+	// the browser may still ignore it. Resolve with PWADisplayOrDefault.
+	PWADisplay string `yaml:"pwa_display,omitempty" json:"pwa_display,omitempty"`
 	// ExperimentLab exposes the experimental Nous/Experiment Lab dashboard
 	// section. It stays hidden by default while the v6 workstream remains
 	// experimental.
@@ -124,6 +159,16 @@ type DashboardConfig struct {
 	StageTracker DashboardStageTrackerConfig `yaml:"stage_tracker,omitempty" json:"stage_tracker,omitempty"`
 	// Sessions configures the interactive Sessions terminals (default off).
 	Sessions DashboardSessionsConfig `yaml:"sessions,omitempty" json:"sessions,omitempty"`
+	// EffectiveModels is the minimum sample before a model is ranked (#21606).
+	EffectiveModels DashboardEffectiveModelsConfig `yaml:"effective_models,omitempty" json:"effective_models,omitempty"`
+	// AttributeLabelActions posts one comment, kept up to date under a
+	// hidden marker, on an issue or PR whose labels the dashboard changed
+	// for a person (hold added/released, triage accepted, needs-human or
+	// sentinel label lifted by an approval), naming the signed-in user.
+	// GitHub records the Hive App as the actor of those label writes, so
+	// without it the history reads as automation overriding a person
+	// (hivecommons/hive#19852). Default true.
+	AttributeLabelActions *bool `yaml:"attribute_label_actions,omitempty" json:"attribute_label_actions,omitempty"`
 }
 
 type DashboardIssueBandsConfig struct {
@@ -326,6 +371,50 @@ func IdentityMatchKey(id string) string {
 // token, breaking the dashboard link and the snapshot preview).
 func (d DashboardConfig) IsDirectRouteAuthzEnabled() bool {
 	return !d.HubProxied && len(d.AuthorizedUsers) > 0
+}
+
+// GitHubSignInEnabled reports whether the GitHub device-flow sign-in is
+// offered and served. An unset dashboard.github_sign_in means yes.
+func (d DashboardConfig) GitHubSignInEnabled() bool {
+	return d.GitHubSignIn == nil || *d.GitHubSignIn
+}
+
+// LabelActionAttributionEnabled reports whether a dashboard label action
+// leaves its attribution comment. An unset
+// dashboard.attribute_label_actions means yes.
+func (d DashboardConfig) LabelActionAttributionEnabled() bool {
+	return d.AttributeLabelActions == nil || *d.AttributeLabelActions
+}
+
+// HubURLEnvVar overrides hub.url at runtime. Hosted spokes are provisioned
+// with it (the hub's public URL) and often leave hub.url empty in hive.yaml.
+const HubURLEnvVar = "HIVE_HUB_URL"
+
+// HubSignInLink returns the browser URL that signs a person in to this hive
+// through its hub: <hub>/api/saas/hives/<hive_id>/open, where <hub> is
+// dashboard.hub_sign_in_url, else HIVE_HUB_URL, else hub.url (the same
+// precedence the hub heartbeat uses). It returns "" when either part is
+// missing or the hub origin is not an http(s) URL.
+func (c *Config) HubSignInLink() string {
+	if c == nil {
+		return ""
+	}
+	hiveID := strings.TrimSpace(c.HiveID)
+	base := strings.TrimSpace(c.Dashboard.HubSignInURL)
+	if base == "" {
+		base = strings.TrimSpace(os.Getenv(HubURLEnvVar))
+	}
+	if base == "" {
+		base = strings.TrimSpace(c.Hub.URL)
+	}
+	if hiveID == "" || base == "" {
+		return ""
+	}
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	return strings.TrimRight(base, "/") + "/api/saas/hives/" + url.PathEscape(hiveID) + "/open"
 }
 
 // splitAuthorizedEntry parses a "username" or "username:role" allowlist entry.
@@ -639,6 +728,76 @@ func (c *Config) MergeTrainStallWarn() time.Duration {
 		return time.Duration(c.Governor.MergeTrainStallWarnS) * time.Second
 	}
 	return DefaultMergeTrainStallWarnS * time.Second
+}
+
+// DefaultMergeGateSelfSatisfySoak is how long a PR and its head must exist
+// before the Prow merge-gate self-satisfaction pass may label it.
+const DefaultMergeGateSelfSatisfySoak = 15 * time.Minute
+
+// DefaultMergeGateSelfSatisfyMaxPerPass caps the PRs one pass labels.
+const DefaultMergeGateSelfSatisfyMaxPerPass = 3
+
+// MergeGateSelfSatisfy returns the effective Prow merge-gate
+// self-satisfaction policy: whether the pass runs, its soak and its per-pass
+// cap. The pass defaults ON; an explicit
+// governor.merge_gate_self_satisfy_enabled: false or a soak of 0 disables it.
+func (c *Config) MergeGateSelfSatisfy() (enabled bool, soak time.Duration, maxPerPass int) {
+	soak = DefaultMergeGateSelfSatisfySoak
+	maxPerPass = DefaultMergeGateSelfSatisfyMaxPerPass
+	if c == nil {
+		return false, soak, maxPerPass
+	}
+	enabled = true
+	if c.Governor.MergeGateSelfSatisfyEnabled != nil {
+		enabled = *c.Governor.MergeGateSelfSatisfyEnabled
+	}
+	if c.Governor.MergeGateSelfSatisfySoak != nil {
+		soak = *c.Governor.MergeGateSelfSatisfySoak
+	}
+	if c.Governor.MergeGateSelfSatisfyMaxPerPass > 0 {
+		maxPerPass = c.Governor.MergeGateSelfSatisfyMaxPerPass
+	}
+	if soak <= 0 {
+		enabled = false
+	}
+	return enabled, soak, maxPerPass
+}
+
+// MergeGateSelfSatisfyStage050 reports whether the self-satisfaction pass
+// also labels PRs at stage/050-review-pending
+// (governor.merge_gate_self_satisfy_stage_050, default OFF;
+// hivecommons/hive#24363). It only widens the stages the pass accepts; the
+// pass itself must still be enabled.
+func (c *Config) MergeGateSelfSatisfyStage050() bool {
+	return c != nil && c.Governor.MergeGateSelfSatisfyStage050 != nil && *c.Governor.MergeGateSelfSatisfyStage050
+}
+
+// SetMergeGateSelfSatisfyEnabled records the kill switch for the self-
+// satisfaction pass, dashboard-editable since #24363 (PATCH
+// /api/config/governor).
+func (c *Config) SetMergeGateSelfSatisfyEnabled(enabled bool) {
+	v := enabled
+	c.Governor.MergeGateSelfSatisfyEnabled = &v
+}
+
+// SetMergeGateSelfSatisfyStage050 records the stage/050 opt-in
+// (hivecommons/hive#24363).
+func (c *Config) SetMergeGateSelfSatisfyStage050(on bool) {
+	v := on
+	c.Governor.MergeGateSelfSatisfyStage050 = &v
+}
+
+// SetMergeGateSelfSatisfySoak records an explicit soak, including zero to
+// disable the pass.
+func (c *Config) SetMergeGateSelfSatisfySoak(d time.Duration) {
+	v := d
+	c.Governor.MergeGateSelfSatisfySoak = &v
+}
+
+// SetMergeGateSelfSatisfyMaxPerPass records an explicit per-pass cap; zero
+// restores the default.
+func (c *Config) SetMergeGateSelfSatisfyMaxPerPass(n int) {
+	c.Governor.MergeGateSelfSatisfyMaxPerPass = n
 }
 
 // OwnerLogins returns the AuthorizedUsers entries that hold the owner role

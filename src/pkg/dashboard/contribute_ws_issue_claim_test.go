@@ -259,6 +259,10 @@ func TestIssueClaim_AllClaimedYieldsNoMatchingWork(t *testing.T) {
 func TestIssueClaim_FlagOffIsByteIdentical(t *testing.T) {
 	snapshotJSON := func(t *testing.T, claimedBy string) (queue, withheld string, assigned int, posts []claimPost) {
 		t.Helper()
+		// Each run gets its own contributors dir: the Ready-work queue reads
+		// unexpired leases (#23609), and the first run's assignment persists
+		// one the second hub would otherwise restore.
+		t.Setenv("HIVE_CONTRIBUTORS_DIR", t.TempDir())
 		hub, s := covK2Hub(t)
 		recorder := &claimRecorder{}
 		hub.claimCommenter = recorder
@@ -411,13 +415,18 @@ func TestIssueClaim_ContributorClaimCarriesTierAndVerified(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		verifiedAt   string
+		forge        string
 		wantVerified bool
 	}{
 		{name: "self-registered", wantVerified: false},
 		{name: "proven via reissue-token", verifiedAt: "2026-10-01T00:00:00Z", wantVerified: true},
+		{name: "GitHub verification does not prove Forgejo identity", verifiedAt: "2026-10-01T00:00:00Z", forge: "forgejo", wantVerified: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hub, s := covK2Hub(t)
+			if tc.forge != "" {
+				s.deps.Config.Project.Forge = tc.forge
+			}
 			l, err := claims.New(filepath.Join(t.TempDir(), "claims.json"), claims.DefaultPolicy(), claims.Hooks{})
 			if err != nil {
 				t.Fatal(err)

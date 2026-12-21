@@ -13,14 +13,35 @@ import (
 	"testing"
 )
 
-// newTestGitea builds a giteaForge pointed at a test server.
+// newTestGitea builds a giteaForge pointed at a test server. The PR review
+// listing the open change-request gate reads before a merge or an approval
+// label (hivecommons/hive#20067) is answered with no reviews here, so the
+// fakes below need not serve it; gitea_review_gate_test.go builds its forge
+// without this stub.
 func newTestGitea(t *testing.T, serverURL, org string) *giteaForge {
 	t.Helper()
 	f, err := newGiteaForge("test-token", Options{BaseURL: serverURL, Org: org})
 	if err != nil {
 		t.Fatalf("newGiteaForge: %v", err)
 	}
+	f.http.Transport = noReviewsTransport{}
 	return f
+}
+
+// noReviewsTransport answers GET .../pulls/{n}/reviews with an empty list and
+// sends every other request on.
+type noReviewsTransport struct{}
+
+func (noReviewsTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pulls/") && strings.HasSuffix(r.URL.Path, "/reviews") {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader("[]")),
+			Request:    r,
+		}, nil
+	}
+	return http.DefaultTransport.RoundTrip(r)
 }
 
 const giteaRepoJSON = `{
@@ -141,6 +162,23 @@ func TestNewGiteaForgeBaseURL(t *testing.T) {
 				t.Errorf("baseURL = %q, want %q", f.baseURL, tt.want)
 			}
 		})
+	}
+}
+
+func TestGiteaErrorsKeepGiteaPrefix(t *testing.T) {
+	_, err := newGiteaForge("test-token", Options{})
+	if err == nil || err.Error() != "gitea: BaseURL is required (no public Gitea default)" {
+		t.Errorf("missing BaseURL error = %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	f := newTestGitea(t, srv.URL, "hivecommons")
+	_, err = f.GetRepo(context.Background(), "hivecommons/hive")
+	if err == nil || !strings.HasPrefix(err.Error(), "gitea: get repo hivecommons/hive: gitea API ") {
+		t.Errorf("GetRepo error = %v", err)
 	}
 }
 
@@ -296,6 +334,41 @@ func TestGiteaListOpenChangeRequests(t *testing.T) {
 	}
 	if !crs[1].Draft {
 		t.Error("cr[1] (draft) should map to Draft=true")
+	}
+}
+
+func TestGiteaChangeRequestsForSourceIncludesClosedAcrossPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("state") != "all" {
+			t.Errorf("state = %q, want all", r.URL.Query().Get("state"))
+		}
+		switch r.URL.Query().Get("page") {
+		case "1":
+			_, _ = w.Write([]byte("[" + strings.Repeat(`{"number":1,"head":{"ref":"other"}},`, giteaPerPage-1) + `{"number":1,"head":{"ref":"other"}}]`))
+		case "2":
+			_, _ = w.Write([]byte(`[{"number":7,"state":"closed","user":{"login":"person"},"head":{"ref":"topic","repo":{"full_name":"new-owner/widgets"}},"base":{"repo":{"full_name":"New-Owner/widgets"}},"labels":[{"name":"merge-method/merge"}]},{"number":8,"head":{"ref":"topic","repo":{"full_name":"fork/widgets"}},"base":{"repo":{"full_name":"new-owner/widgets"}}}]`))
+		default:
+			t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
+		}
+	}))
+	defer srv.Close()
+	crs, err := newTestGitea(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic")
+	if err != nil || len(crs) != 1 || crs[0].Number != 7 || crs[0].Author != "person" || len(crs[0].Labels) != 1 || crs[0].Labels[0] != "merge-method/merge" {
+		t.Fatalf("change requests = %+v, error = %v", crs, err)
+	}
+}
+
+func TestGiteaChangeRequestsForSourceRejectsUnreadableListing(t *testing.T) {
+	for _, body := range []string{`null`, `[{"number":7,"user":{"login":"person"}}]`, `[{"number":7,"head":{"ref":"topic","repo":null}}]`, `[{"number":7,"head":{"ref":"topic","repo":{"full_name":"acme/widgets"}},"base":{"repo":null}}]`, `[{"number":7,"head":{"ref":"topic","repo":{"full_name":"acme/widgets"}},"base":{"repo":{"full_name":""}}}]`} {
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+			if _, err := newTestGitea(t, srv.URL, "acme").ListChangeRequestsForSource(context.Background(), "acme/widgets", "topic"); err == nil {
+				t.Fatal("unreadable listing must not establish that the branch is safe")
+			}
+		})
 	}
 }
 
@@ -502,7 +575,9 @@ func TestGiteaAddLabels(t *testing.T) {
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`[]`))
+		// Echo the requested labels back as applied, as the forge does
+		// for labels the repo has.
+		_, _ = w.Write(echoAppliedLabels(b))
 	}))
 	defer srv.Close()
 
@@ -534,6 +609,19 @@ func TestGiteaAddLabels(t *testing.T) {
 	}
 	if len(payload.Labels) != 2 || payload.Labels[0] != "kind/bug" {
 		t.Errorf("labels = %v", payload.Labels)
+	}
+}
+
+func TestGiteaAddLabelsReportsDroppedNames(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"name":"kind/bug"}]`))
+	}))
+	defer srv.Close()
+	f := newTestGitea(t, srv.URL, "hivecommons")
+
+	err := f.AddLabels(context.Background(), "hive", 7, []string{"kind/bug", "no-such-label"})
+	if err == nil || !strings.Contains(err.Error(), "no-such-label") {
+		t.Fatalf("err = %v, want it to name no-such-label", err)
 	}
 }
 
@@ -615,6 +703,7 @@ func TestGiteaRemoveLabelAttachedWithoutIDErrors(t *testing.T) {
 // TestGiteaRemoveLabelNotFoundIsOK verifies a 404 on remove is treated as
 // success (idempotent-remove contract).
 func TestGiteaRemoveLabelNotFoundIsOK(t *testing.T) {
+	var deleted bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			_, _ = w.Write([]byte(`[{"id":99,"name":"other"}]`))
@@ -626,22 +715,63 @@ func TestGiteaRemoveLabelNotFoundIsOK(t *testing.T) {
 
 	f := newTestGitea(t, srv.URL, "hivecommons")
 	if err := f.RemoveLabel(context.Background(), "hive", 7, "absent"); err != nil {
-		t.Errorf("RemoveLabel on 404 should be nil, got %v", err)
+		t.Errorf("RemoveLabel of an undefined label should be nil, got %v", err)
+	}
+	if deleted {
+		t.Error("RemoveLabel of an undefined label should not reach the DELETE")
+	}
+}
+
+// TestGiteaRemoveLabelByIDString verifies that a decimal id passed as the
+// label argument (the stage-engine labeler's spelling, taken from its fresh
+// issue read) deletes by that id directly, without the repo-labels lookup a
+// name needs.
+func TestGiteaRemoveLabelByIDString(t *testing.T) {
+	var gotMethod, gotPath string
+	var listedLabels bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/hivecommons/hive/labels"):
+			listedLabels = true
+			_, _ = w.Write([]byte(`[{"id": 42, "name": "hold"}]`))
+		default:
+			gotMethod, gotPath = r.Method, r.URL.Path
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	f := newTestGitea(t, srv.URL, "hivecommons")
+	if err := f.RemoveLabel(context.Background(), "hive", 7, "42"); err != nil {
+		t.Fatalf("RemoveLabel by id string: %v", err)
+	}
+	if gotMethod != http.MethodDelete || !strings.HasSuffix(gotPath, "/repos/hivecommons/hive/issues/7/labels/42") {
+		t.Errorf("RemoveLabel sent %s %s, want DELETE .../issues/7/labels/42", gotMethod, gotPath)
+	}
+	if listedLabels {
+		t.Error("RemoveLabel by id string should not list the repo labels")
 	}
 }
 
 func TestGiteaSetHold(t *testing.T) {
-	var lastMethod, lastBody string
+	var lastMethod, lastPath, lastBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/labels") {
 			_, _ = w.Write([]byte(`[{"id":99,"name":"hold"}]`))
 			return
 		}
-		lastMethod = r.Method
+		lastMethod, lastPath = r.Method, r.URL.Path
 		b, _ := io.ReadAll(r.Body)
 		lastBody = string(b)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`[]`))
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/hivecommons/hive/labels"):
+			_, _ = w.Write([]byte(`[{"id": 5, "name": "hold"}]`))
+		case r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(echoAppliedLabels(b))
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
 	}))
 	defer srv.Close()
 
@@ -659,6 +789,9 @@ func TestGiteaSetHold(t *testing.T) {
 	}
 	if lastMethod != http.MethodDelete {
 		t.Errorf("SetHold(false) method = %q, want DELETE", lastMethod)
+	}
+	if !strings.HasSuffix(lastPath, "/repos/hivecommons/hive/issues/7/labels/99") {
+		t.Errorf("SetHold(false) path = %q, want the hold label's id", lastPath)
 	}
 }
 

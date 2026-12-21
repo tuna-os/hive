@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/hivecommons/hive/pkg/auditchain"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/dashboard/collect"
 	"github.com/hivecommons/hive/pkg/github"
@@ -54,6 +56,12 @@ var auditSensitiveActions = map[string]bool{
 	"agent_write_refused":                     true,
 	"approval-bulk":                           true,
 	"approval-resolve":                        true,
+	"chat_config_applied":                     true,
+	"chat_config_apply_failed":                true,
+	"chat_config_declined":                    true,
+	"chat_config_proposed":                    true,
+	"chat_config_rejected":                    true,
+	"chat_config_undo":                        true,
 	"claude_auth_complete":                    true,
 	"claude_auth_logout":                      true,
 	"claude_auth_start":                       true,
@@ -72,6 +80,7 @@ var auditSensitiveActions = map[string]bool{
 	"config_agent_stats":                      true,
 	"config_agent_tools":                      true,
 	"config_auto_merge":                       true,
+	"config_chat_assist":                      true,
 	"config_code_scanning":                    true,
 	"config_compliance":                       true,
 	"config_convergence":                      true,
@@ -86,11 +95,11 @@ var auditSensitiveActions = map[string]bool{
 	"config_governor_budget":                  true,
 	"config_governor_cadence_scope":           true,
 	"config_governor_features":                true,
+	"config_governor_fleet_report":            true,
 	"config_governor_gateway_delete":          true,
 	"config_governor_gateway_upsert":          true,
 	"config_governor_general_advanced":        true,
 	"config_governor_health":                  true,
-	"config_governor_fleet_report":            true,
 	"config_governor_hub":                     true,
 	"config_governor_inference_auth":          true,
 	"config_governor_labels":                  true,
@@ -111,7 +120,9 @@ var auditSensitiveActions = map[string]bool{
 	"config_governor_work_source":             true,
 	"config_reference_repos":                  true,
 	"config_remote_write_identity":            true,
+	"config_repo_parent_autoclose":            true,
 	"config_review":                           true,
+	"config_review_feedback_rules":            true,
 	"config_write_surface":                    true,
 	"contributor-tier-changed":                true,
 	"copilot_auth_logout":                     true,
@@ -121,6 +132,13 @@ var auditSensitiveActions = map[string]bool{
 	"finding_publication_refused":             true,
 	"gh_auth_logout":                          true,
 	"gh_auth_start":                           true,
+	"github_link_refused":                     true,
+	"github_link_revoked":                     true,
+	"github_link_session":                     true,
+	"github_token_rejected":                   true,
+	"github_token_rotated":                    true,
+	"governor_boost_started":                  true,
+	"governor_boost_stopped":                  true,
 	"ioscan_classifier_daily_quota_exhausted": true,
 	"ioscan_fail_closed":                      true,
 	"lease_stage_refused":                     true,
@@ -132,10 +150,12 @@ var auditSensitiveActions = map[string]bool{
 	"relay_task_revoked":                      true,
 	"relay_token_minted":                      true,
 	"run_stage_reset":                         true,
+	"session_archived":                        true,
 	"session_autostart":                       true,
 	"session_closed":                          true,
 	"session_created":                         true,
 	"session_input":                           true,
+	"session_publish":                         true,
 	"session_renamed":                         true,
 	"session_started":                         true,
 	"session_upload":                          true,
@@ -178,6 +198,14 @@ type AuditLog struct {
 	// in the heartbeat, updated at write time rather than by scanning the log.
 	// Rebuilt from the on-disk audit log at startup, and the hub keeps the
 	// running maximum per user, so a spoke restart never regresses it there.
+	//
+	// Guarded by actMu, NOT mu: mu is held across the on-disk audit write
+	// (and its lumberjack rotation) and the PR-throughput counters rewrite,
+	// so on a slow /data volume a reader queued on mu can wait seconds. The
+	// heartbeat's user_last_actions collector reads this map and must never
+	// wait on disk I/O (#20300). actMu is a leaf lock: it may be taken while
+	// holding mu, never the other way round.
+	actMu      sync.Mutex
 	lastAction map[string]time.Time
 	// prCounters are the durable all-time PR throughput totals (opened /
 	// merged / closed), bumped at write time in Log. prCountersPath is where
@@ -192,18 +220,102 @@ type AuditLog struct {
 	owner         bool
 	leaseReleased bool
 	stopLease     chan struct{}
-	// onPRMerged, when set, is called (outside the lock) with each pr_merged
-	// entry the log accepts — the first record of a PR's merge, the
-	// duplicates having been dropped by notePRThroughput. The merged ledger
-	// (merged_ledger.go) is its consumer.
-	onPRMerged func(AuditEntry)
+	// onPRMerged holds the pr_merged observers. Each is called (outside the
+	// lock, and recovering per observer) with every pr_merged entry the log
+	// accepts — the first record of a PR's merge, the duplicates having been
+	// dropped by notePRThroughput. Slot 0 is the legacy single observer the
+	// merged ledger (merged_ledger.go) installs; AddPRMergedHook appends
+	// further observers (the hook emitter, #25212) without displacing it.
+	onPRMerged []func(AuditEntry)
+	// onPRClosed holds the pr_closed observers, with the same slot-0
+	// compatibility rule. The clanker resolution ledger counts a clanker PR
+	// closed without merging from slot 0 (hivecommons/hive#20604).
+	onPRClosed []func(AuditEntry)
+	// chain is the head of the on-disk hash chain (#19439): the seq and
+	// row_hash of the newest row written. Zero until the first chained row;
+	// only advanced when a write succeeds. Meaningless when writer is nil.
+	chain auditchain.Link
+	// spilling is true when the lease holder encountered ENOSPC/EDQUOT on
+	// the canonical audit log and temporarily switched to its spill file.
+	// The lease is still held; on the next lease tick we attempt to switch
+	// back and merge the spill.
+	spilling bool
 }
 
-// SetPRMergedHook installs the pr_merged observer; nil removes it.
+// SetPRMergedHook installs the pr_merged observer in slot 0, the position
+// the merged ledger has always used; nil clears slot 0. Observers appended
+// with AddPRMergedHook keep their places.
 func (a *AuditLog) SetPRMergedHook(fn func(AuditEntry)) {
 	a.mu.Lock()
-	a.onPRMerged = fn
+	a.onPRMerged = replaceFirstPRHook(a.onPRMerged, fn)
 	a.mu.Unlock()
+}
+
+// AddPRMergedHook appends a pr_merged observer. It never replaces the slot-0
+// observer SetPRMergedHook owns, so the merged ledger and the hook emitter
+// both see each accepted merge.
+func (a *AuditLog) AddPRMergedHook(fn func(AuditEntry)) {
+	if fn == nil {
+		return
+	}
+	a.mu.Lock()
+	a.onPRMerged = append(a.onPRMerged, fn)
+	a.mu.Unlock()
+}
+
+// SetPRClosedHook installs the pr_closed observer in slot 0; nil clears it.
+func (a *AuditLog) SetPRClosedHook(fn func(AuditEntry)) {
+	a.mu.Lock()
+	a.onPRClosed = replaceFirstPRHook(a.onPRClosed, fn)
+	a.mu.Unlock()
+}
+
+// AddPRClosedHook appends a pr_closed observer alongside the slot-0 one.
+func (a *AuditLog) AddPRClosedHook(fn func(AuditEntry)) {
+	if fn == nil {
+		return
+	}
+	a.mu.Lock()
+	a.onPRClosed = append(a.onPRClosed, fn)
+	a.mu.Unlock()
+}
+
+// replaceFirstPRHook keeps the legacy Set* contract on a hook slice: the
+// observer occupies slot 0, replacing whatever was there, and nil removes
+// slot 0 while leaving appended observers intact.
+func replaceFirstPRHook(hooks []func(AuditEntry), fn func(AuditEntry)) []func(AuditEntry) {
+	if len(hooks) == 0 {
+		if fn == nil {
+			return nil
+		}
+		return []func(AuditEntry){fn}
+	}
+	if fn == nil {
+		return hooks[1:]
+	}
+	hooks[0] = fn
+	return hooks
+}
+
+// firePRHooks calls every observer for one accepted terminal PR entry, with
+// the lock released and a recover per observer: a hook that panics is logged
+// and cannot stop the observers after it (notably the merged ledger, or the
+// operator notice emitter).
+func firePRHooks(action string, hooks []func(AuditEntry), entry AuditEntry) {
+	for i, fn := range hooks {
+		if fn == nil {
+			continue
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("audit log: pr hook panicked",
+						"action", action, "hook", i, "panic", r)
+				}
+			}()
+			fn(entry)
+		}()
+	}
 }
 
 func newAuditLog() *AuditLog {
@@ -220,6 +332,7 @@ func newAuditLog() *AuditLog {
 		a.initWriterLease(auditLogPath, auditWriterID())
 		a.loadFromDisk()
 		a.loadPRThroughputCounters(prThroughputCountersPath, auditLogPath)
+		a.startChain(auditLogPath)
 		go a.runWriterLease(a.stopLease)
 	}
 
@@ -239,6 +352,17 @@ func parseAuditLine(line []byte) (AuditEntry, bool) {
 		return AuditEntry{}, false
 	}
 	return entry, true
+}
+
+// isDiskPressureError reports whether err indicates a full disk or exceeded
+// quota (ENOSPC/EDQUOT), matching the same strings the slog feed uses to
+// classify data_disk_pressure (pkg/fleetreport/slogfeed/slogfeed.go).
+func isDiskPressureError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "no space left on device") || strings.Contains(s, "disk quota exceeded")
 }
 
 func (a *AuditLog) loadFromDiskPath(path string) {
@@ -299,28 +423,54 @@ func (a *AuditLog) logRecordAt(timestamp, user, action, detail, agent, repo stri
 		a.mu.Unlock()
 		return
 	}
+	a.reopenSpillIfRemovedLocked()
+	var data []byte
+	chained := a.shouldChainLocked()
+	if chained {
+		data = a.chainEntryLocked(&entry)
+	} else if a.writer != nil {
+		var err error
+		data, err = json.Marshal(entry)
+		if err != nil {
+			slog.Error("audit log marshal failed", "error", err)
+		}
+	}
 	a.ring = append(a.ring, entry)
 	a.noteUserAction(entry.User, entry.Timestamp)
 
-	a.reopenSpillIfRemovedLocked()
-	if a.writer != nil {
-		if data, err := json.Marshal(entry); err == nil {
-			if _, err := a.writer.Write(append(data, '\n')); err != nil {
+	if data != nil {
+		if _, err := a.writer.Write(append(data, '\n')); err != nil {
+			if a.owner && !a.spilling && isDiskPressureError(err) {
+				a.spilling = true
+				a.switchWriterLocked(auditSpillPath(a.logPath, a.writerID), false)
+				slog.Warn("audit log write failed with disk pressure; spilling to per-pod file", "error", err, "spill", a.writer.Filename)
+				// Retry the write to the spill file (unchained).
+				if _, err := a.writer.Write(append(data, '\n')); err != nil {
+					slog.Error("audit log spill write failed", "error", err)
+				}
+			} else {
 				slog.Error("audit log write failed", "error", err)
 			}
+		} else if chained && entry.RowHash != "" {
+			a.chain = auditchain.Link{Seq: entry.Seq, Hash: entry.RowHash}
 		}
 	}
-	onMerged := a.onPRMerged
+	onMerged := slices.Clone(a.onPRMerged)
+	onClosed := slices.Clone(a.onPRClosed)
 	a.mu.Unlock()
-	if onMerged != nil && entry.Action == github.AuditActionPRMerged {
-		onMerged(entry)
+	if entry.Action == github.AuditActionPRClosed {
+		firePRHooks(entry.Action, onClosed, entry)
+	}
+	if entry.Action == github.AuditActionPRMerged {
+		firePRHooks(entry.Action, onMerged, entry)
 	}
 }
 
 // noteUserAction records ts as user's most recent audited action, skipping
 // pseudo-users and never moving a user's timestamp backwards (the on-disk
 // replay in loadFromDisk feeds entries oldest-first, but ordering is not
-// guaranteed across rotated files). Callers must hold a.mu.
+// guaranteed across rotated files). It takes a.actMu itself, so callers may
+// or may not hold a.mu.
 func (a *AuditLog) noteUserAction(user, ts string) {
 	if auditPseudoUsers[user] {
 		return
@@ -329,6 +479,8 @@ func (a *AuditLog) noteUserAction(user, ts string) {
 	if err != nil {
 		return
 	}
+	a.actMu.Lock()
+	defer a.actMu.Unlock()
 	// Lazy init: several tests (and any future caller) construct AuditLog as a
 	// bare struct literal rather than through newAuditLog.
 	if a.lastAction == nil {
@@ -348,9 +500,12 @@ func (a *AuditLog) noteUserAction(user, ts string) {
 // construction: bare usernames and timestamps only — no entry details, no
 // tokens. It rides the heartbeat so the hub can tell users who DO things
 // apart from users who merely leave a tab open.
+//
+// It takes only a.actMu, never a.mu, so a concurrent audit write blocked on a
+// slow disk cannot stall the heartbeat collect (#20300).
 func (a *AuditLog) LastUserActions() map[string]string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.actMu.Lock()
+	defer a.actMu.Unlock()
 	out := make(map[string]string, len(a.lastAction))
 	for user, t := range a.lastAction {
 		out[user] = t.UTC().Format(time.RFC3339)
@@ -667,6 +822,32 @@ func (s *Server) handleAuditLog(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	summary := auditLogSummary(summaryEntries, now)
 	contributor := auditRequestContributor(r)
+	query, err := parseAuditQuery(r, now)
+	if err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if query.active() {
+		// repo, number, action or since: scan every retained audit file and
+		// filter before the cap (audit_query.go). contributor and sensitive
+		// apply on the same pass.
+		filtered, matched, scanned := s.filteredAuditEntries(query, contributor, auditRequestSensitiveOnly(r), now)
+		if summary.Last != nil {
+			summary.Last.Sensitive = auditEntryIsSensitive(*summary.Last)
+		}
+		jsonResponse(w, map[string]any{
+			"entries":                filtered,
+			"matched":                matched,
+			"truncated":              matched > len(filtered),
+			"scanned":                scanned,
+			"histogram":              summary.Histogram,
+			"sensitive_24h":          summary.Sensitive24h,
+			"sensitive_window_hours": auditSummaryHours,
+			"today":                  summary.Today,
+			"last":                   summary.Last,
+		})
+		return
+	}
 	switch {
 	case auditRequestSensitiveOnly(r):
 		entries = auditSensitiveWindowEntries(summaryEntries, now)

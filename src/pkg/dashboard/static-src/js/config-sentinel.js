@@ -130,7 +130,6 @@
       f = f || {}; platformDefaults = platformDefaults || {};
       const defMin = platformDefaults.writebackMinLevel || 5;
       const optIn = (f.writebackOptInLabels || []).join(', ') || 'hive-review';
-      const modes = f.writebackRepoModes || ['off', 'issues-only', 'labels-only', 'full'];
       const perRepo = f.writebackPerRepo || {};
       const perRepoText = Object.keys(perRepo).sort().map(r => r + '=' + perRepo[r]).join('\n');
       const matrix = f.writebackKindMatrix || [];
@@ -162,7 +161,7 @@
           </div>
           <div class="config-toggle" data-setting-key="writeback.unsolicited.require_labels"><div class="config-toggle-switch ${f.writebackRequireLabels !== false ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="writebackRequireLabels"></div><span class="config-toggle-label">Only PRs carrying the review opt-in label ${settingHelpMark('settings', 'features', 'Write-back requires opt-in label', `When on (default), unsolicited write-backs on a foreign PR also need the review opt-in label (${esc(optIn)}, from review.require_labels). Turning it off lets each kind's level floor alone decide.`)}</span></div>
           <div class="config-toggle" data-setting-key="writeback.unsolicited.backfill"><div class="config-toggle-switch ${f.writebackBackfill ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="writebackBackfill"></div><span class="config-toggle-label">Backfill pre-existing items ${settingHelpMark('settings', 'features', 'Write-back backfill', `Off (default): when hive first sees a repo, or first gains write access to one, PRs and issues created before that moment are never written to unsolicited. On: process them like new items.`)}</span></div>
-          <div class="config-field"><label>Per-repo mode ${yamlHint('writeback.per_repo')} ${settingHelpMark('settings', 'features', 'Write-back per-repo mode', `One <code>owner/name=mode</code> per line. Modes: ${esc(modes.join(', '))}. <code>off</code> writes nothing unsolicited there; <code>issues-only</code> allows only hive-filed issues (e.g. a repo listed so the deps agent can file regressions); <code>labels-only</code> allows labels but no comments; <code>full</code> skips the level and label gates for that repo. Empty lines clear.`)}</label><textarea rows="3" spellcheck="false" data-setting-key="writeback.per_repo.<key>.mode" placeholder="torch-spyre/torch-spyre=issues-only" data-change-action="markDirtyWritebackPerRepo" data-arg-types="v">${esc(perRepoText)}</textarea></div>
+          <div class="config-field"><label>Per-repo mode ${yamlHint('writeback.per_repo')} ${settingHelpMark('settings', 'features', 'Write-back per-repo mode', `One <code>owner/name=mode</code> per line. <code>default</code> uses the per-kind policy for that repo, even if it inherits a bare-name override. <code>off</code> writes nothing unsolicited there; <code>issues-only</code> allows only hive-filed issues (e.g. a repo listed so the deps agent can file regressions); <code>labels-only</code> allows labels but no comments; <code>full</code> skips the level and label gates for that repo. Empty lines clear.`)}</label><textarea rows="3" spellcheck="false" data-setting-key="writeback.per_repo.<key>.mode" placeholder="torch-spyre/torch-spyre=issues-only" data-change-action="markDirtyWritebackPerRepo" data-arg-types="v">${esc(perRepoText)}</textarea></div>
           <details class="config-field"><summary>Per-kind matrix ${yamlHint('writeback.kinds.<kind>.{min_level,require_label,unlabeled_min_level,own_only}')} ${settingHelpMark('settings', 'features', 'Write-back per-kind matrix', `What hive will say on GitHub at each ACMM level. Each kind has a minimum level, whether the opt-in label is required, the level from which it also writes on items without that label, and whether it writes on hive-authored items only. Leave a cell empty or on default to keep the value shown. Saving sends every kind's override from this table; a field you did not change is kept.`)}</summary>
             <table class="qa-table" id="wb-kind-table"><thead><tr><th>Kind</th><th>Scope</th><th>Min level</th><th>Opt-in label</th><th>Without label ${settingHelpMark('settings', 'features', 'Write-back level without the opt-in label', `<code>unlabeled_min_level</code>: from this ACMM level the kind also writes on items that do not carry the opt-in label (the sentinel's "L5 with the label, L6 without"). 0 (off) never admits an unlabelled item; default keeps the value shown. Only matters while the kind requires the label.`)}</th><th>Hive-authored only ${settingHelpMark('settings', 'features', 'Write-back hive-authored only', `<code>own_only</code>: yes means the kind writes only on PRs and issues hive opened, never on anyone else's at any level, and the level and label cells no longer apply. Default keeps the value shown.`)}</th></tr></thead><tbody>${rows}</tbody></table>
           </details>
@@ -265,6 +264,102 @@
         host.innerHTML = `<div class="qa-note">${esc(String(data.total || 0))} finding(s), ${esc(String(data.suppressed || 0))} kept off GitHub by write-back containment.</div><table class="qa-table"><thead><tr><th>When</th><th>PR</th><th>Author</th><th>Rules</th><th>Outcome</th></tr></thead><tbody>${rows}</tbody></table>`;
       } catch (e) {
         host.innerHTML = '<div class="qa-note warn">Sentinel findings unavailable: ' + esc(e.message) + '</div>';
+      }
+    }
+
+    // renderSentinelRefinementsPanel renders the Security tab's proposed
+    // sentinel rule refinements from recorded maintainer releases
+    // (hivecommons/hive#22246, #22247): each (path, shape) pair with the
+    // releases that support it, Confirm and Dismiss actions, and the
+    // confirmed refinements with Revert. Every API value (paths, shapes,
+    // logins, repo names, dates) goes through esc(); button arguments ride
+    // in data-* attributes, so nothing user-controlled reaches inline
+    // script.
+    function renderSentinelRefinementsPanel(data) {
+      data = data || {};
+      const proposals = data.proposals || [];
+      const confirmed = data.confirmed || [];
+      const releaseLine = (rel) =>
+        esc(rel.repo || '') + '#' + esc(String(rel.number || '')) +
+        (rel.released_by ? ' by @' + esc(rel.released_by) : '') +
+        (rel.at ? ' (' + esc(formatDashboardDateTime(rel.at)) + ')' : '');
+      const proposalRows = proposals.map(p => `
+          <tr>
+            <td>Do not alert on <code>${esc(p.shape)}</code> under <code>${esc(p.path)}</code></td>
+            <td>${(p.releases || []).map(releaseLine).join('<br>')}</td>
+            <td>
+              <button type="button" class="hv-btn btn-secondary btn-sm" data-action="sentinelRefinementAction" data-arg0="confirm" data-arg1="${esc(p.path)}" data-arg2="${esc(p.shape)}" data-arg-types="s,s,s">Confirm</button>
+              <button type="button" class="hv-btn btn-secondary btn-sm" data-action="sentinelRefinementAction" data-arg0="dismiss" data-arg1="${esc(p.path)}" data-arg2="${esc(p.shape)}" data-arg-types="s,s,s">Dismiss</button>
+            </td>
+          </tr>`).join('');
+      const confirmedRows = confirmed.map(c => `
+          <tr>
+            <td>Not alerting on <code>${esc(c.shape)}</code> under <code>${esc(c.path)}</code></td>
+            <td>Confirmed; reverting removes the refinement (the hunk-aware rule still applies on its own).</td>
+            <td>
+              <button type="button" class="hv-btn btn-secondary btn-sm" data-action="sentinelRefinementAction" data-arg0="revert" data-arg1="${esc(c.path)}" data-arg2="${esc(c.shape)}" data-arg-types="s,s,s">Revert</button>
+            </td>
+          </tr>`).join('');
+      const proposalTable = proposals.length === 0
+        ? '<div class="qa-note">No unconfirmed proposals. Releases a maintainer dismisses are not proposed again for the same releases.</div>'
+        : `<table class="qa-table"><thead><tr><th>Proposed refinement</th><th>Supporting releases</th><th>Actions</th></tr></thead><tbody>${proposalRows}</tbody></table>`;
+      const confirmedTable = confirmed.length === 0
+        ? ''
+        : `<div class="qa-schedule-label">Confirmed refinements ${yamlHint('sentinel.refinements[]')}</div><table class="qa-table"><thead><tr><th>Refinement</th><th>State</th><th>Actions</th></tr></thead><tbody>${confirmedRows}</tbody></table>`;
+      // Opt-in auto-refinement journal (#22248, sentinel.auto_refine):
+      // every automatic refinement with the releases at distinct heads
+      // that backed it; an active one carries Revert, a reverted one
+      // names who reverted it and when.
+      const auto = data.auto || [];
+      const autoRows = auto.map(a => `
+          <tr>
+            <td>${a.reverted_at ? 'Was not alerting' : 'Not alerting'} on <code>${esc(a.shape)}</code> under <code>${esc(a.path)}</code></td>
+            <td>Auto-refined${a.applied_at ? ' ' + esc(formatDashboardDateTime(a.applied_at)) : ''} from ${esc(String((a.releases || []).length))} release(s) at distinct heads:<br>${(a.releases || []).map(releaseLine).join('<br>')}${a.reverted_at ? '<br>Reverted' + (a.reverted_by ? ' by @' + esc(a.reverted_by) : '') + ' (' + esc(formatDashboardDateTime(a.reverted_at)) + ')' : ''}</td>
+            <td>${a.reverted_at ? '' : `<button type="button" class="hv-btn btn-secondary btn-sm" data-action="sentinelRefinementAction" data-arg0="revert" data-arg1="${esc(a.path)}" data-arg2="${esc(a.shape)}" data-arg-types="s,s,s">Revert</button>`}</td>
+          </tr>`).join('');
+      const policy = data.auto_refine || {};
+      const autoNote = policy.enabled
+        ? `<div class="qa-note">Auto-refinement is on: a pair released at ${esc(String(policy.min_releases || 3))} distinct heads is refined automatically, at most ${esc(String(policy.max_shapes || 5))} pair(s) at once.</div>`
+        : '';
+      const autoTable = auto.length === 0
+        ? autoNote
+        : `<div class="qa-schedule-label">Automatic refinements ${yamlHint('sentinel.auto_refine.enabled')}</div>${autoNote}<table class="qa-table"><thead><tr><th>Refinement</th><th>Journal</th><th>Actions</th></tr></thead><tbody>${autoRows}</tbody></table>`;
+      return proposalTable + confirmedTable + autoTable;
+    }
+
+    // loadSentinelRefinements fetches the proposals and confirmed
+    // refinements and paints them into the Security tab host, the same
+    // shape as loadSentinelFindings above.
+    async function loadSentinelRefinements() {
+      const host = document.getElementById('sentinel-refinements-host');
+      if (!host) return;
+      try {
+        const resp = await fetch('/api/sentinel/refinements');
+        const data = await resp.json();
+        if (!resp.ok) throw new Error((data && data.error) || ('HTTP ' + resp.status));
+        host.innerHTML = renderSentinelRefinementsPanel(data);
+      } catch (e) {
+        host.innerHTML = '<div class="qa-note warn">Sentinel release feedback unavailable: ' + esc(e.message) + '</div>';
+      }
+    }
+
+    // sentinelRefinementAction runs one Confirm, Dismiss or Revert from the
+    // proposals panel and repaints it from the response. The server audits
+    // every action; Revert also reverts an automatic refinement (#22248).
+    async function sentinelRefinementAction(action, path, shape) {
+      try {
+        const resp = await fetch('/api/sentinel/refinements/' + encodeURIComponent(action), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: path, shape: shape })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error((data && data.error) || ('HTTP ' + resp.status));
+        const host = document.getElementById('sentinel-refinements-host');
+        if (host) host.innerHTML = renderSentinelRefinementsPanel(data);
+      } catch (e) {
+        const host = document.getElementById('sentinel-refinements-host');
+        if (host) host.insertAdjacentHTML('afterbegin', '<div class="qa-note warn">' + esc(e.message) + '</div>');
       }
     }
 

@@ -212,6 +212,17 @@ type Record struct {
 	// identities (project.ai_author) counted as the hive's; records cached
 	// before that (hivecommons/hive#16701) lack it and are read again once.
 	DCOSplitHiveIdentity bool `json:"dco_split_hive_identity,omitempty"`
+	// DCOSignoffHead, DCOSquashUnsafeOther and DCOMismatchedSignoff cache
+	// the sign-off attribution split for one head (hivecommons/hive#24908):
+	// how many signed commits are self-signed by an author other than the
+	// PR author (a maintainer's fix on someone else's PR — merge-commit
+	// material), and how many are signed by neither the PR author nor their
+	// own author (no merge method repairs those). Carried under its own head
+	// marker so records cached before the split existed read as unknown,
+	// never as zero, and the commits are read again once.
+	DCOSignoffHead       string `json:"dco_signoff_head,omitempty"`
+	DCOSquashUnsafeOther int    `json:"dco_squash_unsafe_other,omitempty"`
+	DCOMismatchedSignoff int    `json:"dco_mismatched_signoff,omitempty"`
 	// EntryCommented records that the stage's entry comment (085 "needs a
 	// decision", 090 "ready for a human merge") was posted for the current
 	// stage visit; reset on every stage change so each transition explains
@@ -326,6 +337,15 @@ type Record struct {
 	// reasons were kept; AdoptionEscalationNoted reads it as noted for any.
 	AdoptEscalationNotedHead    string   `json:"adopt_escalation_noted_head,omitempty"`
 	AdoptEscalationNotedReasons []string `json:"adopt_escalation_noted_reasons,omitempty"`
+	// AdoptDecisionLapseHead / AdoptDecisionLapseAt are the head and the
+	// time of the person's decision whose lapse was last noted on it: a
+	// return of an escalated adopted head that had its full dwell with
+	// nothing pushed, so the same stall parked the PR again. Written only
+	// once GitHub accepted the note, so it posts once per (head, decision)
+	// and a failed post is retried; a new head or a newer decision notes
+	// again.
+	AdoptDecisionLapseHead string    `json:"adopt_decision_lapse_head,omitempty"`
+	AdoptDecisionLapseAt   time.Time `json:"adopt_decision_lapse_at,omitzero"`
 	// Hold is who set the `hold` label the item wears and why, read by the
 	// stage-label pass from the label event and the hive's notice comment
 	// (hivecommons/hive#15020); nil when the item is not held or nothing
@@ -370,6 +390,40 @@ type Record struct {
 	// makes it stale; HeadApprover checks the head.
 	ApprovedHead string `json:"approved_head,omitempty"`
 	ApprovedBy   string `json:"approved_by,omitempty"`
+	// TrustedAuthorMergesHead / TrustedAuthorHoldLabel record the head the
+	// stage pass routed as a requires_human 085 the trusted-author lane
+	// merges anyway (Route.TrustedAuthorMerges), and the label that stops
+	// it; TrustedAuthorMergesAt is the pass that last said so. Display
+	// evidence only, like ApprovedHead: the Activity monitor's decision
+	// popover and the PR's "Your move" section read it so they do not say
+	// the hive will not merge the PR (hivecommons/hive#19421). The pass
+	// clears it when its route for the head says otherwise; a new head, or
+	// no pass renewing it within TrustedAuthorMergesMaxAge, makes it stale
+	// (TrustedAuthorMergesOn).
+	TrustedAuthorMergesHead string    `json:"trusted_author_merges_head,omitempty"`
+	TrustedAuthorHoldLabel  string    `json:"trusted_author_hold_label,omitempty"`
+	TrustedAuthorMergesAt   time.Time `json:"trusted_author_merges_at,omitempty"`
+	// EntryCommentedTrustedMerges records whether the 085 entry comment
+	// was last rendered saying the trusted-author lane will still merge the
+	// PR (Route.TrustedAuthorMerges). The causes already explained do not
+	// tell the two wordings apart, so the comment is rewritten in place
+	// whenever the current route's wording differs (hivecommons/hive#19421).
+	EntryCommentedTrustedMerges bool `json:"entry_commented_trusted_merges,omitempty"`
+	// Human071TrustedMerges is the same for the trusted human's 071 note on
+	// NudgeHead: whether it was last written saying the PR will still merge.
+	// No 071 note says so any more (a requires_human verdict on a person's
+	// PR is the 085 decision, hivecommons/hive#20750); the field stays so
+	// records stored with it still read.
+	Human071TrustedMerges bool `json:"human_071_trusted_merges,omitempty"`
+	// Human071NoteRetired records that the trusted human's 071 note was
+	// taken down after the PR left 071: the status card's human-071-note
+	// section removed and any comment of its own marked superseded. A new
+	// 071 note clears it.
+	Human071NoteRetired bool `json:"human_071_note_retired,omitempty"`
+	// DecisionCommentRetired records that the 085 entry comment was edited
+	// to say it is superseded after the PR left 085. A new 085 entry
+	// rewrites the comment and clears it.
+	DecisionCommentRetired bool `json:"decision_comment_retired,omitempty"`
 	// AdoptForcedBy / AdoptForcedAt record an operator's "Adopt now": the
 	// login that forced adoption and when. The next sweep adopts by
 	// supersession at once, regardless of the author's presence and of
@@ -424,6 +478,41 @@ type Record struct {
 	// ForkRehomeRefusedHead is the head of a fork PR the hive declined to
 	// move into a branch of the base repository (supersede / re-home).
 	ForkRehomeRefusedHead string `json:"fork_rehome_refused_head,omitempty"`
+	// AuthorRepliedHead / AuthorRepliedAt record that automatic adoption
+	// came due at this head after the PR's author had replied on the PR
+	// since the nudge, and when the hive held it for that: the PR waits at
+	// 085 (AuthorRepliedReason) until a person answers. AuthorRepliedChangesBy
+	// is the person whose change request stood on the head then ("" when
+	// none). The replies are read once per head; a new head no longer
+	// matches.
+	AuthorRepliedHead      string    `json:"author_replied_head,omitempty"`
+	AuthorRepliedAt        time.Time `json:"author_replied_at,omitzero"`
+	AuthorRepliedChangesBy string    `json:"author_replied_changes_by,omitempty"`
+	// AuthorRepliedApprovedBy / AuthorRepliedApprovedAt record a trusted
+	// merger's GitHub approval of the held head submitted after the hold:
+	// the review's changes request is answered for this head, read once
+	// and kept here so every pass sees it, whichever lane noted the
+	// verdict.
+	AuthorRepliedApprovedBy string    `json:"author_replied_approved_by,omitempty"`
+	AuthorRepliedApprovedAt time.Time `json:"author_replied_approved_at,omitzero"`
+	// AuthorReplyCheckedHead / AuthorReplyCheckedAt / AuthorReplyReviewsAt
+	// record that the author-reply check read the head's replies and found
+	// none after the nudge, and when: the PR's comments and review-thread
+	// comments (re-read later only from then on) and its reviews (which
+	// cannot be listed "since", so re-read in full only after a while). A
+	// due adoption that keeps deferring further down does not re-read every
+	// list in full each sweep; a new head no longer matches.
+	AuthorReplyCheckedHead string    `json:"author_reply_checked_head,omitempty"`
+	AuthorReplyCheckedAt   time.Time `json:"author_reply_checked_at,omitzero"`
+	AuthorReplyReviewsAt   time.Time `json:"author_reply_reviews_at,omitzero"`
+	// AuthorUpdateOwedHead / AuthorUpdateOwedAt record the head of an
+	// agent author's fork PR that was sent back at 072 for a branch update
+	// the App could not push (fork-workflow-update), and when that stage was
+	// written for that head. The clock is cleared when the head leaves 072
+	// for anything else and restarts on a new head; after the 072 dwell the
+	// PR goes back to the 085 hand-off.
+	AuthorUpdateOwedHead string    `json:"author_update_owed_head,omitempty"`
+	AuthorUpdateOwedAt   time.Time `json:"author_update_owed_at,omitzero"`
 	// TrustAnnouncedAt is set on a TrustPromotionKey record when the
 	// contributor lane posted its one "now trusted for contributor-lane
 	// merging in this hive" comment for the author
@@ -502,6 +591,94 @@ type Record struct {
 	TrainEjectedWhy  string    `json:"train_ejected_why,omitempty"`
 	TrainEjectedHead string    `json:"train_ejected_head,omitempty"`
 	TrainEjectedAt   time.Time `json:"train_ejected_at,omitempty"`
+	// AbandonedAt / AbandonedBlocker / AbandonedIdleSince record that a
+	// contributor PR parked at 071 or at an adoption-stalled 085 sat idle
+	// past governor.labels.stage.abandon_after (see abandon.go): when the
+	// flag was set, the blocker the park was for (the reason without its
+	// adoption-stalled: prefix) and when the idle clock started. The stage
+	// and Reason are unchanged; the flag only changes how the row reads
+	// ("abandoned 9d: check-failing:unit") and routes it to the "close or
+	// take over" review group. Outside activity clears all three. Every
+	// abandon field is omitzero, so a hive with the setting off persists
+	// exactly the bytes it did before.
+	AbandonedAt        time.Time `json:"abandoned_at,omitzero"`
+	AbandonedBlocker   string    `json:"abandoned_blocker,omitempty"`
+	AbandonedIdleSince time.Time `json:"abandoned_idle_since,omitzero"`
+	// AbandonActivityAt is the idle clock's own outside-activity anchor:
+	// the last head push that was not the hive's, or a rise in the comment
+	// or (people's) review count. Unlike LastActivityAt it ignores the
+	// verdict / CI / label digest, which flips on every 085 <-> 074 hop, so
+	// the hive's own churn never restarts the clock. Written only while the
+	// clock runs for the PR (Activity.TrackIdle); seeded from LastActivityAt
+	// the first time.
+	AbandonActivityAt time.Time `json:"abandon_activity_at,omitzero"`
+	// AbandonMaintainerSeen is set once the stage pass saw the PR as the
+	// hive's own or its author as a maintainer (an owner, a trusted author
+	// or merger, a trusted bot, an OWNER / MEMBER / COLLABORATOR
+	// association, or write / maintain / admin on the repository when the
+	// trusted contributor timer reads it) while an idle clock was on. Sticky for the
+	// life of the record: a later pass that misses the signal never flags
+	// or closes the PR.
+	AbandonMaintainerSeen bool `json:"abandon_maintainer_seen,omitempty"`
+	// AbandonTrustedSeen is set once the stage pass saw the PR's author as
+	// trusted: role/trusted or a trusted registry tier with no maintainer
+	// signal, a trusted contributor. Sticky: the PR stays on
+	// governor.labels.stage.abandon_after_trusted (AbandonTrustedTimer)
+	// when a later pass's role falls back. Records from before
+	// abandon_after_trusted have it set for maintainers too; the pass marks
+	// AbandonMaintainerSeen from the maintainer signals before it picks a
+	// threshold, and the trusted timer reads the repository permission
+	// before it flags.
+	AbandonTrustedSeen bool `json:"abandon_trusted_seen,omitempty"`
+	// AbandonCheckedAt is when the one confirming read (comments and
+	// reviews since the idle clock started) last ran for this PR, so a
+	// failed read backs off instead of repeating every sweep.
+	AbandonCheckedAt time.Time `json:"abandon_checked_at,omitzero"`
+	// AbandonNoticeAt is when the auto-close warning was posted
+	// (governor.labels.stage.abandon_close_repos); AbandonClosedAt is when
+	// the hive closed the PR after the grace; AbandonCloseTriedAt is the
+	// last close attempt GitHub refused, so a refusal backs off.
+	// AbandonNoticeResetAt is when a hold or keep-open label last cancelled
+	// the countdown, so a notice posted before it never counts again. All
+	// clear with the flag.
+	AbandonNoticeAt      time.Time `json:"abandon_notice_at,omitzero"`
+	AbandonClosedAt      time.Time `json:"abandon_closed_at,omitzero"`
+	AbandonCloseTriedAt  time.Time `json:"abandon_close_tried_at,omitzero"`
+	AbandonNoticeResetAt time.Time `json:"abandon_notice_reset_at,omitzero"`
+	// PersonNoticeAt / PersonNoticeResetAt / PersonTakeoverAt are the
+	// opt-in timer for a person's sent-back PR (governor.labels.stage.
+	// adoption.person_after, person_takeover.go): when the hive posted its
+	// one takeover notice, when a hold, a keep-open label, activity or the
+	// PR leaving 071 / 072 last cancelled that countdown (so a notice
+	// posted before it never counts again), and when the timer handed the
+	// PR to the Adopt now path. PersonCheckedAt is when the read before
+	// the notice last found a person's change request or failed, so it
+	// backs off (AbandonRecheckEvery) instead of repeating every sweep. The
+	// timer shares the idle anchor (AbandonActivityAt) with abandon_after.
+	// All omitzero, so a hive with the timer off persists exactly the bytes
+	// it did before.
+	PersonNoticeAt      time.Time `json:"person_notice_at,omitzero"`
+	PersonNoticeResetAt time.Time `json:"person_notice_reset_at,omitzero"`
+	PersonTakeoverAt    time.Time `json:"person_takeover_at,omitzero"`
+	PersonCheckedAt     time.Time `json:"person_checked_at,omitzero"`
+	// ReworkRequeue is the hub's budget for requeueing this PR's stage-072
+	// rework after its fix-pr delivery was lost (SetReworkRequeue,
+	// hivecommons/hive#24092). omitzero, so a PR never requeued persists
+	// exactly the bytes it did before.
+	ReworkRequeue ReworkRequeue `json:"rework_requeue,omitzero"`
+	// LentPushRefusedHead is the head at which a push with a key the hub
+	// lent for this PR's rework was refused (SetLentPushRefusedHead,
+	// hivecommons/hive#25022): the hub lends no key for the PR again until
+	// its head changes. omitempty, so a PR never lent persists exactly the
+	// bytes it did before.
+	LentPushRefusedHead string `json:"lent_push_refused_head,omitempty"`
+	// AuthorDirection is the hub's budget for handing a recorded author
+	// direction to the author's relay while the PR is parked at
+	// 085-needs-decision (SetAuthorDirection, hivecommons/hive#24343). It is
+	// what stops a healthy relay from being handed the same direction twice
+	// and what bounds a relay that keeps coming back. omitzero, so a PR with
+	// no direction persists exactly the bytes it did before.
+	AuthorDirection AuthorDirection `json:"author_direction,omitzero"`
 }
 
 // Activity is what the reconciler observed this cycle that a person (or
@@ -533,6 +710,13 @@ type Activity struct {
 	// WaitingOnHive says the item is waiting on the hive (checks running,
 	// verdict pending): it must not stall.
 	WaitingOnHive bool
+	// TrackIdle keeps Record.AbandonActivityAt for the stale contributor
+	// PR idle clock (governor.labels.stage.abandon_after on, contributor
+	// PR) and for the person-PR takeover timer (adoption.person_after on
+	// for the PR's repository and kind). Off, the field is cleared (and so
+	// never written), and the next tracked pass reseeds it from
+	// LastActivityAt.
+	TrackIdle bool
 }
 
 // QuietSince is when the item's current quiet period began: the later of
@@ -591,6 +775,17 @@ func (r Record) DCOFor(head string) (total, unsigned int, ok bool) {
 		return 0, 0, false
 	}
 	return r.DCOTotal, r.DCOUnsigned, true
+}
+
+// DCOSignoffFor returns the cached sign-off attribution split for head: how
+// many signed commits are self-signed by an author other than the PR author,
+// how many are signed by neither the PR author nor their own author, and
+// whether the cache is for this head at all.
+func (r Record) DCOSignoffFor(head string) (squashUnsafeOther, mismatched int, ok bool) {
+	if head == "" || r.DCOSignoffHead != head {
+		return 0, 0, false
+	}
+	return r.DCOSquashUnsafeOther, r.DCOMismatchedSignoff, true
 }
 
 // DCOSplitKnown reports whether the cached commit check for head carries
@@ -894,6 +1089,11 @@ func (s *Store) ObserveProgressHead(key, head string, stage Stage, reason string
 	} else if ReasonClass(prev.Reason) != ReasonClass(reason) {
 		next.ReasonChangedAt = now
 	}
+	if had && NativeQueueHandBack(prev, stage) {
+		// A queue entry the lane only observed left GitHub's merge queue:
+		// the PR is handed back to a person, it did not fall back.
+		progress = true
+	}
 	switch {
 	case had && prev.Stage != None && !progress && IsRegression(prev.Stage, stage):
 		// Backwards. A second fall while still regressed keeps the ORIGINAL
@@ -1031,6 +1231,15 @@ func (s *Store) NoteActivity(key string, a Activity) (changed bool) {
 		(a.Reviews >= 0 && a.Reviews > r.ActivityReviews) ||
 		(a.Head != "" && r.ActivityHead != "" && a.Head != r.ActivityHead) {
 		s.resetDampenerLocked(key)
+	}
+	if a.TrackIdle {
+		r.noteIdleActivity(a, at)
+	} else {
+		// Not tracked this pass (setting off, or the PR not eligible): the
+		// counts below still move, so a push or comment now would never
+		// read as a rise later. Drop the anchor; the next tracked pass
+		// reseeds it from LastActivityAt, which did see that activity.
+		r.AbandonActivityAt = time.Time{}
 	}
 	if changed && at.After(r.LastActivityAt) {
 		r.LastActivityAt = at
@@ -1255,6 +1464,10 @@ func (s *Store) CountOwnComments(key string, n int) {
 // head is red, not the author losing ground (hivecommons/hive#12403 carried
 // stage/regressed through 090 → 050 → 072 churn that was never a step
 // backwards for the author).
+//
+// IsRegression sees stages only. The one move out of 100 that is not a fall
+// for the reason the record carries is NativeQueueHandBack; callers that hold
+// the record check it beside this function.
 func IsRegression(from, to Stage) bool {
 	if !to.Before(from) {
 		return false
@@ -1317,6 +1530,25 @@ func IsRegression(from, to Stage) bool {
 		return to != PreMergeSoak
 	}
 	return true
+}
+
+// LaneReasonNativeQueueAlreadyQueued starts the lane reason of a PR the
+// contributor lane found in GitHub's merge queue at its current head while
+// GitHub reported its mergeability unknown (GitHub does not compute it for a
+// queued PR). The entry may be a person's: the lane ran none of its gates on
+// that pass. The full reason adds the entry's position and state.
+const LaneReasonNativeQueueAlreadyQueued = "native-merge-queued: already queued"
+
+// NativeQueueHandBack reports a move out of 100 that hands the PR back to a
+// person instead of knocking it back: the record reads 100 only because the
+// lane found the PR in GitHub's merge queue (LaneReasonNativeQueueAlreadyQueued),
+// the entry has left the queue (a failed merge-group check, or the person
+// took it out), and the PR returns to the person's hand-off at 090 or 085.
+// Such a move books no regression and posts no regression note. Every other
+// move out of 100, the hive's own queue entries included, is unchanged.
+func NativeQueueHandBack(prev Record, to Stage) bool {
+	return prev.Stage == MergeQueue && strings.HasPrefix(strings.TrimSpace(prev.Reason), LaneReasonNativeQueueAlreadyQueued) &&
+		(to == ReadyForHumanMerge || to == NeedsDecision)
 }
 
 // MarkRegressionCommented records that the regression comment was posted.
@@ -1667,10 +1899,23 @@ func (s *Store) MarkNudgedReason(key, reason string, n int, now time.Time) {
 // an empty reason is "unknown". Every CI-failure prefix (required-,
 // optional-, plain check-failing) is the one NudgeReasonCIFailure class
 // (hivecommons/hive#17328): the lane's prefix flaps between them as checks
-// finish, and each flip used to count as a new class.
+// finish, and each flip used to count as a new class. The CI gate's bare
+// tokens (BareCIToken) are that class too (hivecommons/hive#22886): with
+// the base's required-check set unknown the gate says `check-failure`
+// where the lane says `check-failing:<name>`, and every flip between the
+// two on one unchanged head was a fresh nudge and a fresh fix-pr dispatch.
+// The reviewer's changes-requested verdict is one NudgeReasonChangesRequested
+// class whichever stage pass names it (hivecommons/hive#24357): the
+// trusted-author pass says `reviewer-verdict:changes_requested` and the
+// contributor-lane pass `contributor-lane:changes-requested`, and every
+// alternation between the two on one unchanged head was a fresh nudge that
+// queued the fix again for a relay that had already given up on it.
 func NudgeReasonSlug(reason string) string {
+	if IsReviewerChangesRequestedReason(reason) {
+		return NudgeReasonChangesRequested
+	}
 	class := strings.ToLower(MentionCauseClass(reason))
-	if class == "optional-check-failing" {
+	if class == "optional-check-failing" || BareCIToken(class) {
 		class = NudgeReasonCIFailure
 	}
 	var b strings.Builder
@@ -1691,6 +1936,45 @@ func NudgeReasonSlug(reason string) string {
 
 // NudgeReasonCIFailure is the NudgeReasonSlug of every CI-failure reason.
 const NudgeReasonCIFailure = "check-failing"
+
+// NudgeReasonChangesRequested is the NudgeReasonSlug of the reviewer's
+// changes-requested verdict, whichever lane reports it.
+const NudgeReasonChangesRequested = "reviewer-changes-requested"
+
+// contributorLaneReasonChangesRequested mirrors
+// prstage.ContributorLaneReasonChangesRequested (stagelabels cannot import
+// prstage).
+const contributorLaneReasonChangesRequested = "contributor-lane:changes-requested"
+
+// IsReviewerChangesRequestedReason reports a lane reason that is the
+// reviewer's changes-requested verdict: LaneReasonChangesRequested or the
+// contributor lane's spelling of the same verdict. A person's Request
+// changes review (`changes-requested`, `human-changes-requested`) is a
+// different ask and stays its own class.
+func IsReviewerChangesRequestedReason(reason string) bool {
+	r := strings.ToLower(ReasonClass(reason))
+	return r == LaneReasonChangesRequested || r == contributorLaneReasonChangesRequested
+}
+
+// BareCIToken reports a reason (or failing-check entry) that is the CI
+// gate's own token for a red check or status ("check-failure",
+// "status-error", "check-timed_out") rather than a check's name. The gate
+// names no check when the base branch's required-check set is unknown or
+// empty (EvaluateCommitCI). "check-pending" is not one: nothing failed.
+func BareCIToken(reason string) bool {
+	rest, ok := strings.CutPrefix(reason, "check-")
+	if !ok {
+		rest, ok = strings.CutPrefix(reason, "status-")
+	}
+	if !ok {
+		return false
+	}
+	switch rest {
+	case "failure", "error", "timed_out", "cancelled", "action_required", "startup_failure", "stale":
+		return true
+	}
+	return false
+}
 
 // MarkNudgedCIFailure records the CI-failure nudge ledger after a nudge for
 // the check-failing class: checks is the failing set the comment now lists
@@ -1909,6 +2193,159 @@ func (s *Store) MarkForkRehomeRefused(key, head string) {
 	s.dirty = true
 }
 
+// AuthorReplied reports whether the hive held head's automatic adoption
+// because the author replied on the PR after the nudge.
+func (r Record) AuthorReplied(head string) bool {
+	return head != "" && r.AuthorRepliedHead == head
+}
+
+// MarkAuthorReplied records that head's automatic adoption was held at now
+// because the author replied on the PR after the nudge; changesBy is the
+// person whose change request stood on the head ("" when none).
+func (s *Store) MarkAuthorReplied(key, head, changesBy string, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || head == "" || r.AuthorRepliedHead == head {
+		return
+	}
+	r.AuthorRepliedHead, r.AuthorRepliedAt, r.AuthorRepliedChangesBy = head, now, changesBy
+	r.AuthorRepliedApprovedBy, r.AuthorRepliedApprovedAt = "", time.Time{}
+	s.items[key] = r
+	s.dirty = true
+}
+
+// MarkAuthorRepliedApproved records by's GitHub approval of the held head,
+// submitted at at; a head that is not the held one is left alone.
+func (s *Store) MarkAuthorRepliedApproved(key, head, by string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || head == "" || by == "" || r.AuthorRepliedHead != head || (r.AuthorRepliedApprovedBy == by && r.AuthorRepliedApprovedAt.Equal(at)) {
+		return
+	}
+	r.AuthorRepliedApprovedBy, r.AuthorRepliedApprovedAt = by, at
+	s.items[key] = r
+	s.dirty = true
+}
+
+// ClearAuthorRepliedApproved forgets the GitHub approval recorded on head's
+// hold (it was dismissed or is no longer its author's latest review); the
+// hold itself stays.
+func (s *Store) ClearAuthorRepliedApproved(key, head string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || head == "" || r.AuthorRepliedHead != head || r.AuthorRepliedApprovedBy == "" {
+		return
+	}
+	r.AuthorRepliedApprovedBy, r.AuthorRepliedApprovedAt = "", time.Time{}
+	s.items[key] = r
+	s.dirty = true
+}
+
+// ClearAuthorReplied ends the author-replied hold recorded on head (the PR
+// moved to a head that does not carry it); a hold on another head stays.
+func (s *Store) ClearAuthorReplied(key, head string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || head == "" || r.AuthorRepliedHead != head {
+		return
+	}
+	r.AuthorRepliedHead, r.AuthorRepliedAt, r.AuthorRepliedChangesBy = "", time.Time{}, ""
+	r.AuthorRepliedApprovedBy, r.AuthorRepliedApprovedAt = "", time.Time{}
+	s.items[key] = r
+	s.dirty = true
+}
+
+// CarryAuthorReplied moves the author-replied hold (with its time, the
+// person whose change request stood and any approval) from head from to
+// head to: the caller has checked that to is nothing but the hive's own
+// merge of the base branch into from, so the PR's change is the one the
+// author replied about and the maintainer answered.
+func (s *Store) CarryAuthorReplied(key, from, to string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || from == "" || to == "" || from == to || r.AuthorRepliedHead != from {
+		return
+	}
+	r.AuthorRepliedHead = to
+	s.items[key] = r
+	s.dirty = true
+}
+
+// AuthorReplyChecked reports when the author-reply check last read head's
+// comments and review-thread comments, and its reviews, finding no reply;
+// ok is false when head was never read that way.
+func (r Record) AuthorReplyChecked(head string) (commentsAt, reviewsAt time.Time, ok bool) {
+	if head == "" || r.AuthorReplyCheckedHead != head || r.AuthorReplyCheckedAt.IsZero() {
+		return time.Time{}, time.Time{}, false
+	}
+	return r.AuthorReplyCheckedAt, r.AuthorReplyReviewsAt, true
+}
+
+// MarkAuthorReplyChecked records a read of head's replies at now that found
+// none; reviews says the reviews were read too (otherwise their read time
+// is kept). A new head starts a fresh record.
+func (s *Store) MarkAuthorReplyChecked(key, head string, now time.Time, reviews bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || head == "" {
+		return
+	}
+	if r.AuthorReplyCheckedHead != head {
+		r.AuthorReplyCheckedHead, r.AuthorReplyReviewsAt = head, time.Time{}
+	}
+	r.AuthorReplyCheckedAt = now
+	if reviews {
+		r.AuthorReplyReviewsAt = now
+	}
+	s.items[key] = r
+	s.dirty = true
+}
+
+// AuthorUpdateOwedSince is when head was first sent back to its agent
+// author for a branch update the App could not push, or zero when the
+// record holds no such note for head.
+func (r Record) AuthorUpdateOwedSince(head string) time.Time {
+	if head == "" || r.AuthorUpdateOwedHead != head {
+		return time.Time{}
+	}
+	return r.AuthorUpdateOwedAt
+}
+
+// NoteAuthorUpdateOwed records that head was sent back to its agent author
+// for a branch update the App could not push. The first note for a head
+// keeps its time; a new head replaces it.
+func (s *Store) NoteAuthorUpdateOwed(key, head string, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || head == "" || r.AuthorUpdateOwedHead == head {
+		return
+	}
+	r.AuthorUpdateOwedHead, r.AuthorUpdateOwedAt = head, now
+	s.items[key] = r
+	s.dirty = true
+}
+
+// ClearAuthorUpdateOwed drops the owed branch-update clock: the head left
+// 072 for that reason, so a later return starts a fresh clock.
+func (s *Store) ClearAuthorUpdateOwed(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || (r.AuthorUpdateOwedHead == "" && r.AuthorUpdateOwedAt.IsZero()) {
+		return
+	}
+	r.AuthorUpdateOwedHead, r.AuthorUpdateOwedAt = "", time.Time{}
+	s.items[key] = r
+	s.dirty = true
+}
+
 // DCORepairAttempted reports whether the in-place sign-off rewrite already
 // ran for head.
 func (r Record) DCORepairAttempted(head string) bool {
@@ -1981,6 +2418,8 @@ func (s *Store) MarkAdoptedInPlace(key, head, reason string, now time.Time) {
 	r.AdoptedIntentHead, r.AdoptedForReview = head, false
 	r.AdoptMode, r.AdoptReason = AdoptModeInPlace, reason
 	r.AdoptBlockedHead, r.AdoptBlockedBy, r.AdoptBlockedAt = "", "", time.Time{}
+	r.AuthorRepliedHead, r.AuthorRepliedAt, r.AuthorRepliedChangesBy = "", time.Time{}, ""
+	r.AuthorRepliedApprovedBy, r.AuthorRepliedApprovedAt = "", time.Time{}
 	r.AdoptedHeadAt = now
 	s.items[key] = r
 	s.dirty = true
@@ -2071,6 +2510,7 @@ func (s *Store) MarkYielded(key, head string) {
 	r.AdoptMode, r.AdoptReason, r.AdoptDiffFence = "", "", ""
 	r.AdoptedHeadAt, r.AdoptEscalatedHead, r.AdoptEscalatedReason, r.AdoptEscalationNotedHead = time.Time{}, "", "", ""
 	r.AdoptEscalationNotedReasons = nil
+	r.AdoptDecisionLapseHead, r.AdoptDecisionLapseAt = "", time.Time{}
 	r.AdoptRecoveryAttempt, r.AdoptRecoveryCount = "", 0
 	r.YieldedHead = head
 	s.items[key] = r
@@ -2090,6 +2530,8 @@ func (s *Store) MarkAdopted(key, head string, by int, now time.Time) {
 	r.AdoptMode = AdoptModeSupersede
 	r.AdoptCopyConflicting = false
 	r.AdoptBlockedHead, r.AdoptBlockedBy, r.AdoptBlockedAt = "", "", time.Time{}
+	r.AuthorRepliedHead, r.AuthorRepliedAt, r.AuthorRepliedChangesBy = "", time.Time{}, ""
+	r.AuthorRepliedApprovedBy, r.AuthorRepliedApprovedAt = "", time.Time{}
 	r.AdoptForcedBy, r.AdoptForcedAt = "", time.Time{}
 	r.RerouteTo, r.RerouteBy, r.RerouteAt, r.RerouteReason, r.RerouteHead = "", "", time.Time{}, "", ""
 	s.items[key] = r
@@ -2104,6 +2546,36 @@ const AdoptBlockedAuthorMaintainer = "author-is-maintainer"
 // supersede of the hive App's own PR: there is no contributor branch to
 // re-home, so the request is consumed with one note instead of looping.
 const AdoptBlockedSelfAuthored = "self-authored"
+
+// AdoptBlockedHumanClaim is the AdoptBlockedBy reason for a due adoption
+// held because an owner or maintainer holds a claim on an issue the PR
+// closes (assignee, `/claim` comment, hand-applied hive/claimed-by-human;
+// hivecommons/hive#18899). The PR stays the contributor's until the person
+// releases the claim, so the hive never opens a copy beside the owner's
+// work.
+const AdoptBlockedHumanClaim = "human-claim"
+
+// AdoptBlockedForkRehomeRefused names a fork PR the hive declined to adopt
+// at its head because it cannot push to the fork's own branch and never
+// moves fork code into the base repository. The engine records it as
+// ForkRehomeRefusedHead, not AdoptBlockedBy; the tracker reports it as the
+// adoption hold, and the engine uses the same word as the
+// adoption-stalled suffix when it hands the PR to a person after the 072
+// dwell.
+const AdoptBlockedForkRehomeRefused = "fork-rehome-refused"
+
+// AdoptBlockedCoveredByOpenPR is the AdoptBlockedBy reason for a contributor
+// PR the hive did not adopt because another open PR (a person's or the
+// hive's) already covers an issue it closes (hivecommons/hive#18900). The
+// hive closes it as a duplicate with a thank-you note; if the close is
+// suppressed or fails the block still keeps the adoption off.
+const AdoptBlockedCoveredByOpenPR = "covered-by-open-pr"
+
+// AdoptBlockedLegacyApprovedAsIs is an AdoptBlockedBy value an earlier
+// release wrote for an approved author-replied head. Nothing writes it now:
+// AdoptionBlocked reads it as no hold, and the stage pass clears it when it
+// sees it.
+const AdoptBlockedLegacyApprovedAsIs = "approved-as-is"
 
 // AdoptBlockedSupersedeConflict is the AdoptBlockedBy reason (and the 07x
 // lane reason) for a supersession whose head could not be replayed onto a
@@ -2206,7 +2678,7 @@ func (s *Store) ClearAdoptionBlocked(key string) {
 
 // AdoptionBlocked reports the reason a due adoption at head is held, or "".
 func (r Record) AdoptionBlocked(head string) string {
-	if head == "" || r.AdoptBlockedHead != head || r.Adopted(head) {
+	if head == "" || r.AdoptBlockedHead != head || r.Adopted(head) || r.AdoptBlockedBy == AdoptBlockedLegacyApprovedAsIs {
 		return ""
 	}
 	return r.AdoptBlockedBy
@@ -2421,6 +2893,26 @@ func (s *Store) MarkAdoptionEscalationNoted(key, head, reason string) {
 	s.dirty = true
 }
 
+// AdoptionDecisionLapseNoted reports whether the lapse of the decision made
+// at decidedAt was already noted on head.
+func (r Record) AdoptionDecisionLapseNoted(head string, decidedAt time.Time) bool {
+	return head != "" && r.AdoptDecisionLapseHead == head && r.AdoptDecisionLapseAt.Equal(decidedAt)
+}
+
+// MarkAdoptionDecisionLapseNoted records that the lapse of the decision made
+// at decidedAt was noted on head.
+func (s *Store) MarkAdoptionDecisionLapseNoted(key, head string, decidedAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || head == "" || decidedAt.IsZero() || r.AdoptionDecisionLapseNoted(head, decidedAt) {
+		return
+	}
+	r.AdoptDecisionLapseHead, r.AdoptDecisionLapseAt = head, decidedAt
+	s.items[key] = r
+	s.dirty = true
+}
+
 // MarkDCORepair records one in-place sign-off rewrite attempt for head.
 // Recorded before the API call, as every adoption path does, so a refused
 // rewrite is not retried each sweep.
@@ -2511,6 +3003,7 @@ func (s *Store) ClearAdoption(key string) {
 	r.AdoptMode, r.AdoptReason, r.AdoptDiffFence = "", "", ""
 	r.AdoptedHeadAt, r.AdoptEscalatedHead, r.AdoptEscalatedReason, r.AdoptEscalationNotedHead = time.Time{}, "", "", ""
 	r.AdoptEscalationNotedReasons = nil
+	r.AdoptDecisionLapseHead, r.AdoptDecisionLapseAt = "", time.Time{}
 	r.AdoptRecoveryAttempt, r.AdoptRecoveryCount = "", 0
 	r.AdoptOrphanedBy, r.AdoptOrphanedAt, r.AdoptOrphanCount = 0, time.Time{}, 0
 	r.SupersededBy, r.SupersededAt, r.SupersededOpen, r.SupersederMergedNotedHead = 0, time.Time{}, false, ""
@@ -3068,6 +3561,123 @@ func (r Record) HeadApprover(head string) string {
 	return r.ApprovedBy
 }
 
+// TrustedAuthorMergesMaxAge is how long a TrustedAuthorMergesHead note
+// stands without a stage pass renewing it. It matches the automerge
+// engine's stageOwnerAbsenceGrace, which bounds the trusted-author lane's
+// own note the pass reads.
+const TrustedAuthorMergesMaxAge = 30 * time.Minute
+
+// NoteTrustedAuthorMerges records on an existing record whether the stage
+// pass at `at` routed head as a requires_human 085 the trusted-author lane
+// merges anyway: holdLabel is the label that stops it, "" when the route
+// says nothing of the kind (which clears the note).
+func (s *Store) NoteTrustedAuthorMerges(key, head, holdLabel string, at time.Time) {
+	head, holdLabel = strings.TrimSpace(head), strings.TrimSpace(holdLabel)
+	if holdLabel == "" || head == "" {
+		head, holdLabel, at = "", "", time.Time{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok {
+		return
+	}
+	same := r.TrustedAuthorMergesHead == head && r.TrustedAuthorHoldLabel == holdLabel
+	// A renewal is written at most once a minute: the note only has to
+	// outlive TrustedAuthorMergesMaxAge between passes.
+	if same && (head == "" || at.Sub(r.TrustedAuthorMergesAt) < time.Minute) {
+		return
+	}
+	r.TrustedAuthorMergesHead, r.TrustedAuthorHoldLabel, r.TrustedAuthorMergesAt = head, holdLabel, at
+	s.items[key] = r
+	s.dirty = true
+}
+
+// TrustedAuthorMergesOn is the label that stops the trusted-author lane's
+// merge of head when a stage pass within TrustedAuthorMergesMaxAge of now
+// recorded head as a requires_human 085 that lane merges anyway
+// (NoteTrustedAuthorMerges), else "".
+func (r Record) TrustedAuthorMergesOn(head string, now time.Time) string {
+	head = strings.TrimSpace(head)
+	if head == "" || !strings.EqualFold(r.TrustedAuthorMergesHead, head) || now.Sub(r.TrustedAuthorMergesAt) > TrustedAuthorMergesMaxAge {
+		return ""
+	}
+	return r.TrustedAuthorHoldLabel
+}
+
+// MarkEntryCommentedTrustedMerges records whether the 085 entry comment
+// just written says the trusted-author lane will still merge the PR.
+func (s *Store) MarkEntryCommentedTrustedMerges(key string, on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || r.EntryCommentedTrustedMerges == on {
+		return
+	}
+	r.EntryCommentedTrustedMerges = on
+	s.items[key] = r
+	s.dirty = true
+}
+
+// MarkHuman071TrustedMerges records whether the trusted human's 071 note
+// just written says the trusted-author lane will still merge the PR. The
+// stage pass no longer writes that wording (hivecommons/hive#20750); the
+// method stays for records stored with the field.
+func (s *Store) MarkHuman071TrustedMerges(key string, on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || r.Human071TrustedMerges == on {
+		return
+	}
+	r.Human071TrustedMerges = on
+	s.items[key] = r
+	s.dirty = true
+}
+
+// MarkHuman071NoteRetired records whether the trusted human's 071 note has
+// been taken down since it was last written (Record.Human071NoteRetired).
+func (s *Store) MarkHuman071NoteRetired(key string, on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || r.Human071NoteRetired == on {
+		return
+	}
+	r.Human071NoteRetired = on
+	s.items[key] = r
+	s.dirty = true
+}
+
+// MarkDecisionCommentRetired records whether the 085 entry comment has been
+// marked superseded since it was last written (Record.DecisionCommentRetired).
+func (s *Store) MarkDecisionCommentRetired(key string, on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || r.DecisionCommentRetired == on {
+		return
+	}
+	r.DecisionCommentRetired = on
+	s.items[key] = r
+	s.dirty = true
+}
+
+// VisitedNeedsDecision reports whether the record shows an 085 visit: the last
+// entry comment was the 085 one, or the stage history holds an 085 hop.
+// Records from before DecisionCommentRetired only have the history.
+func (r Record) VisitedNeedsDecision() bool {
+	if r.EntryCommentedStage == NeedsDecision {
+		return true
+	}
+	for _, h := range r.History {
+		if h.Stage == NeedsDecision {
+			return true
+		}
+	}
+	return false
+}
+
 // NoteSoak records the soak the lane holds an existing record's head for:
 // head must sit unchanged from startedAt for window. A head of "" or a
 // window of 0 clears the soak (the PR is not soaking).
@@ -3162,6 +3772,28 @@ func (s *Store) NoteDCO(key, head string, total, unsigned, unsignedHive, squashU
 	s.dirty = true
 }
 
+// NoteDCOSignoff caches the sign-off attribution split for head on an
+// existing record (see Record.DCOSignoffHead): squashUnsafeOther commits
+// self-signed by an author other than the PR author, mismatched commits
+// signed by neither the PR author nor their own author. Written beside
+// NoteDCO in the same pass; the head marker keeps a record cached before
+// the split existed unknown rather than wrong.
+func (s *Store) NoteDCOSignoff(key, head string, squashUnsafeOther, mismatched int) {
+	if head == "" {
+		return
+	}
+	squashUnsafeOther, mismatched = max(0, squashUnsafeOther), max(0, mismatched)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.items[key]
+	if !ok || (r.DCOSignoffHead == head && r.DCOSquashUnsafeOther == squashUnsafeOther && r.DCOMismatchedSignoff == mismatched) {
+		return
+	}
+	r.DCOSignoffHead, r.DCOSquashUnsafeOther, r.DCOMismatchedSignoff = head, squashUnsafeOther, mismatched
+	s.items[key] = r
+	s.dirty = true
+}
+
 // AuthorItem is one stored record with its key, as ByAuthor returns it.
 type AuthorItem struct {
 	Key    string
@@ -3181,6 +3813,22 @@ func (s *Store) ByAuthor(login string, stage Stage) []AuthorItem {
 	var out []AuthorItem
 	for k, r := range s.items {
 		if r.Author != login || (stage != None && r.Stage != stage) {
+			continue
+		}
+		out = append(out, AuthorItem{Key: k, Record: r})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+// ByStage returns every record in the given stage, regardless of author,
+// sorted by key so the dashboard view is stable across polls.
+func (s *Store) ByStage(stage Stage) []AuthorItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []AuthorItem
+	for k, r := range s.items {
+		if stage != None && r.Stage != stage {
 			continue
 		}
 		out = append(out, AuthorItem{Key: k, Record: r})

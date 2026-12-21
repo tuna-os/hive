@@ -8,6 +8,7 @@ import (
 	"github.com/hivecommons/hive/pkg/stagelabels"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -239,8 +240,9 @@ type IssueClaim struct {
 	// scan (every claim before #7871). ClaimSourceVerdict marks a claim
 	// recovered from a `no_work_needed` verdict reason and verified against
 	// the API: the settling PR carried NO reference to the issue, so the scan
-	// cannot re-find it and Reconcile's authoritative path carries such
-	// claims forward instead of replacing them (see Reconcile).
+	// cannot re-find it. Reconcile carries a merged/commit one forward as
+	// settled evidence, and an open-PR one only while the scan's open
+	// listing still shows its PR (see Reconcile and openVerdictClaim).
 	Source string `json:"source,omitempty"`
 	// SourceReporter is the contributor whose verdict produced a
 	// ClaimSourceVerdict claim. Logged on suppression so an operator can see
@@ -286,6 +288,12 @@ type IssueClaim struct {
 	// repeated only once the issue's UpdatedAt moves past it, so a claim
 	// costs at most one timeline read per issue activity, not one per pass.
 	ReopenCheckedAt time.Time `json:"reopen_checked_at,omitempty"`
+	// UpstreamRef is set on a claim recovered from an upstream-watch issue's
+	// `upstream-ref` marker matching an upstream PR the open PR names
+	// (hivecommons/hive#23070), e.g. "owner/repo#186". Such a claim covers
+	// the issue but is not Closing, and no closing link or keyword is ever
+	// added for it: the hive marks the issue covered, it does not close it.
+	UpstreamRef string `json:"upstream_ref,omitempty"`
 }
 
 // ReopenedAfterMerge reports whether a person reopened the claimed issue
@@ -293,6 +301,39 @@ type IssueClaim struct {
 // issue is resolved.
 func (c IssueClaim) ReopenedAfterMerge() bool {
 	return c.MergedPR && !c.ReopenedAt.IsZero()
+}
+
+// ClosesOnNextRunBucket is the work-detail bucket of a self-closing workflow
+// issue that waits on its workflow's next run (ClosesOnNextRunWaits,
+// hivecommons/hive#21670, or ClosesOnNextRunWaitDecided,
+// hivecommons/hive#22381). The duplicate-PR guard takes it off the agent
+// queue under this bucket; the dashboard places it as waiting on another
+// item.
+const ClosesOnNextRunBucket = "closes_on_next_run"
+
+// ClosesOnNextRunReason is the plain-words reason for ClosesOnNextRunBucket.
+const ClosesOnNextRunReason = "Its workflow closes it after the next run passes."
+
+// ClosesOnNextRunWaits reports whether a self-closing workflow issue
+// (Issue.ClosesOnNextRun) waits on its workflow's next run: claim is a
+// merged pull request and the issue's author has not commented since it
+// merged. A reference-only claim (`Refs #N`, `Part of #N`) never waits: it
+// landed part of the work, so the next run has no whole fix to confirm. An
+// author comment after the merge is the workflow saying the run failed
+// again, so the issue is work again. The merge instant falls back on
+// when the claim was first seen for a claim that does not record it.
+func ClosesOnNextRunWaits(closesOnNextRun bool, authorCommentedAt time.Time, claim IssueClaim) bool {
+	if !closesOnNextRun || !claim.MergedPR || claim.Reference {
+		return false
+	}
+	at := claim.MergedAt
+	if at.IsZero() {
+		at = claim.FirstObservedAt
+	}
+	if at.IsZero() {
+		at = claim.ObservedAt
+	}
+	return !authorCommentedAt.After(at)
 }
 
 // ClaimDecisionReopenedAfterMerge is the IssueClaimContext.Decision an
@@ -313,14 +354,19 @@ const ClaimSourceVerdict = "verdict"
 
 // Settled reports whether the claim describes work that has already LANDED:
 // a strong (closing, hive-or-anyone) claim from a merged PR, or a verified
-// no_work_needed verdict. Settled claims are the ones Reconcile carries
-// forward past the scan window (#8003) — the settling PR cannot un-merge, so
-// the scan ceasing to list it is not evidence the issue reopened for work.
-// A merged WEAK claim is not settled: it never asserted it closed the issue,
-// and FilterClaimedIssues releases it with context instead.
+// no_work_needed verdict citing a merged PR or a commit on the default branch
+// (verifySettlingCommit records both as MergedPR). Settled claims are the ones
+// Reconcile carries forward past the scan window (#8003): the settling PR
+// cannot un-merge, so the scan ceasing to list it is not evidence the issue
+// reopened for work. A merged WEAK claim is not settled: it never asserted it
+// closed the issue, and FilterClaimedIssues releases it with context instead.
+// Nor is a verdict citing an OPEN PR: nothing has landed, and treating it as
+// settled kept the issue withheld (eventually as merged_claim_stale, "fixed by
+// merged PR") long after the PR closed unmerged. It is a weak external claim
+// that lives while the PR stays open (openVerdictClaim).
 func (c IssueClaim) Settled() bool {
 	if c.Source == ClaimSourceVerdict {
-		return true
+		return c.MergedPR
 	}
 	return c.MergedPR && !c.Reference && !c.ExternalAuthor
 }
@@ -355,8 +401,8 @@ func (c IssueClaim) SettledAt() time.Time {
 
 // SettledStale reports whether a settled claim has held its issue for at
 // least SettledClaimStaleAfter as of now (#8003) — the point at which the
-// contribute queue stops describing the hold as "an open pull request
-// already claims this issue" and starts asking a maintainer to close it.
+// contribute queue stops describing the hold as merged_pr_claim ("waiting for
+// the issue to be closed") and starts asking a maintainer to close it.
 func (c IssueClaim) SettledStale(now time.Time) bool {
 	at := c.SettledAt()
 	return !at.IsZero() && !now.Before(at.Add(SettledClaimStaleAfter))
@@ -433,10 +479,12 @@ func claimKey(repo string, issue int) string {
 	return fmt.Sprintf("%s#%d", repo, issue)
 }
 
-// referencesIssue reports whether refs names repo#issue.
-func referencesIssue(refs []ClaimedRef, repo string, issue int) bool {
+// referencesIssueNumber reports whether refs names issue number issue in any
+// repository. A branch name carries only the number, so a reference to that
+// number anywhere is the author saying which issue the branch is about.
+func referencesIssueNumber(refs []ClaimedRef, issue int) bool {
 	for _, ref := range refs {
-		if ref.Issue == issue && strings.EqualFold(ref.Repo, repo) {
+		if ref.Issue == issue {
 			return true
 		}
 	}
@@ -495,7 +543,11 @@ var closingKeywords = []string{
 // GitHub's "one keyword per number" rule, and that is untouched: with '#'
 // excluded from the gap a match still contains exactly one reference, and
 // referenceListTail remains reference-tier only.
-const claimKeywordGap = `(?:\s*:?\s+|[ \t][^.\n#(]{0,39}?)`
+//
+// The prose alternative must end on a character that cannot continue a repo
+// name, so an ownerless qualifier ("closed utah#1857") is never swallowed as
+// prose with its `#N` left to read as a reference in the default repo.
+const claimKeywordGap = `(?:\s*:?\s+|[ \t][^.\n#(]{0,39}?[^\w.\n#(/-])`
 
 // claimRefPattern matches a closing keyword followed by an issue reference in
 // either the same-repo (`#123`) or cross-repo (`owner/repo#123`) form.
@@ -556,10 +608,17 @@ var (
 	passiveClosePattern      = regexp.MustCompile(`(?i)\b(?:closed|fixed|resolved)\s+by\s+((?:[\w.-]+/[\w.-]+)?#\d+)`)
 )
 
+// stripMarkdownCode blanks fenced code blocks and inline code spans, where a
+// closing keyword is an example rather than an instruction. Fences go first so
+// a backtick inside one cannot pair with one outside it.
+func stripMarkdownCode(text string) string {
+	text = fencedCodeBlockPattern.ReplaceAllString(text, " ")
+	return inlineCodeSpanPattern.ReplaceAllString(text, " ")
+}
+
 func stripClosingFalsePositiveText(text string) string {
 	text = htmlNumericEntityPattern.ReplaceAllString(text, " ")
-	text = fencedCodeBlockPattern.ReplaceAllString(text, " ")
-	text = inlineCodeSpanPattern.ReplaceAllString(text, " ")
+	text = stripMarkdownCode(text)
 	text = closingURLPattern.ReplaceAllString(text, " ")
 	// "closed by #359" names the PR that already did the work, not a claim
 	// by this one (hotshot#364).
@@ -698,7 +757,44 @@ func ParseReferencedIssues(text, defaultRepo string) []ClaimedRef {
 // of string or a -/_// separator) so a version string like "bump-v2-1" or a
 // SHA-ish suffix cannot be mistaken for an issue number.
 var branchIssuePattern = regexp.MustCompile(`(?i)(?:^|[/_-])(?:issue[/_-]?|fix[/_-]|gh[/_-])?(\d+)(?:[/_-]|$)`)
+
+// webEditorBranchPattern matches GitHub's default branch name for an edit
+// made in its web editor: "<login>-patch-<N>", where N only counts that
+// person's edit branches (hivecommons/hive#21973). Such a branch names no
+// issue, so a PR on "castrojo-patch-2" must not claim issue #2.
+var webEditorBranchPattern = regexp.MustCompile(`(?i)^[^/]+-patch-\d+$`)
+
+// WebEditorBranch reports whether branch is a GitHub web-editor default
+// branch name ("<login>-patch-<N>"), whose trailing counter is not an issue.
+func WebEditorBranch(branch string) bool {
+	return webEditorBranchPattern.MatchString(strings.TrimSpace(branch))
+}
+
 var branchDatePattern = regexp.MustCompile(`(?:^|[/_-])(?:19|20)\d{2}(?:\d{4}|[/_-]\d{2}[/_-]\d{2})(?:[/_-]|$)`)
+
+// issueOrPRLinkPattern is a link to an issue or pull request on any forge
+// host: https://host/owner/repo/issues/N or https://host/owner/repo/pull/N.
+var issueOrPRLinkPattern = regexp.MustCompile(`(?i)https?://[^\s/]+/([\w.-]+)/([\w.-]+)/(?:issues|pull)/(\d+)\b`)
+
+// namesNumberInOtherRepo reports whether text carries an owner/repo#n
+// reference or an issue/PR link numbered n whose repository is not repo.
+// repo may be bare ("hive") or qualified ("hivecommons/hive").
+func namesNumberInOtherRepo(text, repo string, n int) bool {
+	if text == "" || n <= 0 {
+		return false
+	}
+	for _, m := range issueRefPattern.FindAllStringSubmatch(text, -1) {
+		if num, err := strconv.Atoi(m[2]); err == nil && num == n && m[1] != "" && !sameRepoRef(m[1], repo, "") {
+			return true
+		}
+	}
+	for _, m := range issueOrPRLinkPattern.FindAllStringSubmatch(text, -1) {
+		if num, err := strconv.Atoi(m[3]); err == nil && num == n && !sameRepoRef(m[1]+"/"+m[2], repo, "") {
+			return true
+		}
+	}
+	return false
+}
 
 // headRef returns the PR's head branch name, guarding the nested pointers.
 func headRef(pr *gh.PullRequest) string {
@@ -733,19 +829,37 @@ func observedPRState(pr *gh.PullRequest) string {
 	return PRStateOpen
 }
 
+// issueFromPRBranch is the branch-name claim for one PR: issueFromBranchName
+// on its head ref, except that a dependency bot's branch (DependencyBotBranch:
+// a `renovate/` head ref or a dependency-bot author) names no issue. Renovate
+// and Dependabot name their branches after the package and version they bump,
+// so a trailing number there is a version, never an issue:
+// `renovate/registry.fedoraproject.org-fedora-43` claimed utah#43, and the
+// supersession sweep then called the digest bump superseded by the unrelated
+// PR that had closed utah#43 (projectbluefin/utah#1494). Only the branch guess is
+// dropped: a closing keyword or reference in a bot PR's own text still counts.
+func issueFromPRBranch(pr *gh.PullRequest) (int, bool) {
+	ref := headRef(pr)
+	if DependencyBotBranch(ref, safeGetLogin(pr.GetUser())) {
+		return 0, false
+	}
+	return issueFromBranchName(ref)
+}
+
 // issueFromBranchName recovers an issue number from a branch name. It is a
 // heuristic, not a guarantee: it is only consulted when a PR carries no
-// closing-keyword reference at all, and a false positive costs at most one
-// suppressed kick for one cycle.
+// closing-keyword reference at all, and PR callers go through
+// issueFromPRBranch so a dependency bot's version-numbered branch is never
+// read as an issue.
 func issueFromBranchName(branch string) (int, bool) {
-	if branch == "" {
+	if branch == "" || WebEditorBranch(branch) {
 		return 0, false
 	}
 	m := branchIssuePattern.FindStringSubmatchIndex(branch)
 	if len(m) < 4 {
 		return 0, false
 	}
-	if branchIssueMatchOverlapsDate(branch, m[2], m[3]) {
+	if branchIssueMatchOverlapsDate(branch, m[2], m[3]) || branchIssueMatchIsTrackerKey(branch, m[2]) {
 		return 0, false
 	}
 	n, err := strconv.Atoi(branch[m[2]:m[3]])
@@ -753,6 +867,43 @@ func issueFromBranchName(branch string) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// trackerKeyPrefixes holds the project keys of the hive's Jira and Linear
+// work sources (lower case), installed by SetTrackerKeyPrefixes.
+var trackerKeyPrefixes = struct {
+	sync.RWMutex
+	keys map[string]bool
+}{}
+
+// SetTrackerKeyPrefixes installs the project keys of the configured Jira and
+// Linear work sources (jira.project_keys, linear.teams[].key). A branch named
+// after one of their items ("ceh-12725-...") then claims no GitHub issue.
+func SetTrackerKeyPrefixes(keys []string) {
+	m := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if k = strings.ToLower(strings.TrimSpace(k)); k != "" {
+			m[k] = true
+		}
+	}
+	trackerKeyPrefixes.Lock()
+	defer trackerKeyPrefixes.Unlock()
+	trackerKeyPrefixes.keys = m
+}
+
+// branchIssueMatchIsTrackerKey reports whether the number at start is the
+// numeric half of a configured Jira/Linear key, such as "CEH-12725" in
+// "ceh-12725-mcp-client". That number is not a GitHub issue in this
+// repository. Any other word (hotfix-, bug-, feat-) keeps the claim.
+func branchIssueMatchIsTrackerKey(branch string, start int) bool {
+	if start < 2 || branch[start-1] != '-' {
+		return false
+	}
+	head := branch[:start-1]
+	word := strings.ToLower(head[strings.LastIndexAny(head, "/_-")+1:])
+	trackerKeyPrefixes.RLock()
+	defer trackerKeyPrefixes.RUnlock()
+	return trackerKeyPrefixes.keys[word]
 }
 
 func branchIssueMatchOverlapsDate(branch string, start, end int) bool {
@@ -831,9 +982,18 @@ func claimsFromPR(pr *gh.PullRequest, repo string, identity HiveIdentity, now ti
 	// that into a strong claim — which is what let SyncIssuePRClaimLabels
 	// give #12025 a GitHub closing link onto #12005 and arm auto-close on
 	// merge. The issue falls through to the reference tier below instead.
+	//
+	// A reference to the same number in another repository overrules it
+	// too: `fix/common-dakota-1688` with `Refs projectbluefin/common#1688`
+	// is about common#1688, not this repo's #1688. The branch claim had
+	// pointed projectbluefin/testsuite#1262 at a testsuite issue that does
+	// not exist, and the supersession sweep stopped on the 404.
+	//
+	// A dependency bot's branch makes no branch-name claim at all
+	// (issueFromPRBranch): its trailing number is the version it bumps.
 	referencedRefs := ParseReferencedIssues(text, repo)
 	if len(refs) == 0 {
-		if n, ok := issueFromBranchName(headRef(pr)); ok && !referencesIssue(referencedRefs, repo, n) {
+		if n, ok := issueFromPRBranch(pr); ok && !referencesIssueNumber(referencedRefs, n) && !namesNumberInOtherRepo(text, repo, n) {
 			refs = []ClaimedRef{{Repo: repo, Issue: n}}
 			refsAreClosing = false
 		}
@@ -857,14 +1017,40 @@ func claimsFromPR(pr *gh.PullRequest, repo string, identity HiveIdentity, now ti
 	// re-listed here, so no claim that existed before changes target or
 	// strength — this only adds weak ones, each bounded by
 	// weakClaimDeferWindow exactly as a lone reference always was.
-	strong := make(map[string]bool, len(refs))
+	// hivecommons/hive#23769: a strong claim the text explicitly leaves
+	// open — "#838 stays open", or a partial Refs line — with no
+	// GitHub-form closing keyword downgrades to the reference tier, the
+	// same override #12144 gives an explicit non-closing reference over a
+	// branch-name claim. Without it the prose-gap match in "**Review fix
+	// — #838 stays open:** `Refs #838`" graded the PR as closing #838, the
+	// link sweep added a Development closing link, and the issue closed
+	// on merge. A genuine `Fixes #N` (GitHub form) keeps its strong claim;
+	// bodyExplicitlyLeavesIssueOpen returns false for it and the
+	// ClosingContradictions merge gate owns that contradiction.
+	var strongRefs []ClaimedRef
+	var referenced []ClaimedRef
+	seenRef := make(map[string]bool, len(refs)+len(referencedRefs))
 	for _, ref := range refs {
+		k := claimKey(ref.Repo, ref.Issue)
+		if seenRef[k] {
+			continue
+		}
+		seenRef[k] = true
+		if bodyExplicitlyLeavesIssueOpen(text, ref.Repo, ref.Issue) {
+			referenced = append(referenced, ref)
+			continue
+		}
+		strongRefs = append(strongRefs, ref)
+	}
+	strong := make(map[string]bool, len(strongRefs))
+	for _, ref := range strongRefs {
 		strong[claimKey(ref.Repo, ref.Issue)] = true
 	}
-	var referenced []ClaimedRef
 	for _, ref := range referencedRefs {
-		if !strong[claimKey(ref.Repo, ref.Issue)] {
+		k := claimKey(ref.Repo, ref.Issue)
+		if !strong[k] && !seenRef[k] {
 			referenced = append(referenced, ref)
+			seenRef[k] = true
 		}
 	}
 
@@ -886,7 +1072,7 @@ func claimsFromPR(pr *gh.PullRequest, repo string, identity HiveIdentity, now ti
 			Reference:       reference,
 		})
 	}
-	for _, ref := range refs {
+	for _, ref := range strongRefs {
 		add(ref, false, refsAreClosing)
 	}
 	for _, ref := range referenced {
@@ -992,26 +1178,48 @@ func (c *Client) FetchClaims(ctx context.Context, identity HiveIdentity) ([]Issu
 	return scan.Claims, err
 }
 
-// logMergedClaimScanFailure logs a merged-PR scan failure. A deadline or
-// cancellation is a transient API/rate condition that recurs every tick until
-// the API recovers, so it is logged at Info once per repo until a scan
-// succeeds again; any other error stays a Warn.
-func (c *Client) logMergedClaimScanFailure(repo string, err error) {
+// logClaimScanFailure logs a failed listing of the open-PR ("pr-claim") or
+// merged-PR ("merged-pr-claim") claim scan. A deadline or cancellation is a
+// transient API/rate condition that recurs every tick until the API recovers,
+// so it is logged at Info once per scan and repo until that scan succeeds
+// again (hivecommons/hive#16244, #20976). A network-level failure to reach
+// GitHub at all (DNS lookup, connection refused, transport timeout) is the
+// same kind of condition: the hive's network, not the repo, is failing, and it
+// recurs for every repo on every tick until the network recovers, so it is
+// handled the same way instead of crossing the self-report repeat threshold
+// (hivecommons/hive#22832). Any other error stays a Warn.
+func (c *Client) logClaimScanFailure(scan, repo string, err error) {
 	if c.logger == nil {
 		return
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		if _, seen := c.mergedClaimScanTransient.LoadOrStore(repo, true); !seen {
-			c.logger.Info("merged-pr-claim scan timed out (transient); retrying next tick", "repo", repo, "error", err)
+		if _, seen := c.claimScanTransient.LoadOrStore(scan+"/"+repo, true); !seen {
+			c.logger.Info(scan+" scan timed out (transient); retrying next tick", "repo", repo, "error", err)
 		}
 		return
 	}
-	c.logger.Warn("merged-pr-claim scan failed for repo", "repo", repo, "error", err)
+	switch class := ClassifyReachability(err); class {
+	case ReachClassDNS, ReachClassConnectionRefused, ReachClassTimeout:
+		if _, seen := c.claimScanTransient.LoadOrStore(scan+"/"+repo, true); !seen {
+			c.logger.Info(scan+" scan could not reach GitHub (transient); retrying next tick",
+				"repo", repo, "class", string(class), "error", err)
+		}
+		return
+	}
+	c.logger.Warn(scan+" scan failed for repo", "repo", repo, "error", err)
 }
 
 // FetchClaimScan is FetchClaims plus the churn history the same two listings
 // already contain (hivecommons/hive#7995). See ClaimScan.
 func (c *Client) FetchClaimScan(ctx context.Context, identity HiveIdentity) (ClaimScan, error) {
+	return c.FetchClaimScanFor(ctx, identity, nil)
+}
+
+// FetchClaimScanFor is FetchClaimScan over the active repos scanRepo keeps;
+// a nil scanRepo scans every active repo. A mixed hive passes its "repo is on
+// GitHub" predicate so a repo served from another forge is never listed on a
+// same-named GitHub repo (hivecommons/hive#20690).
+func (c *Client) FetchClaimScanFor(ctx context.Context, identity HiveIdentity, scanRepo func(repo string) bool) (ClaimScan, error) {
 	if c == nil || c.client == nil {
 		return ClaimScan{}, fmt.Errorf("nil github client")
 	}
@@ -1024,10 +1232,15 @@ func (c *Client) FetchClaimScan(ctx context.Context, identity HiveIdentity) (Cla
 	var claims []IssueClaim
 	var history []IssuePRRecord
 	var firstErr error
+	openPRs := &OpenPRListing{}
+	var upstreamMentions []UpstreamPortMention
 
 	// Claims are what dispatch reads to decide who is already working what; a
 	// paused repo must contribute none (#6203).
 	for _, repo := range c.activeRepos() {
+		if scanRepo != nil && !scanRepo(repo) {
+			continue
+		}
 		owner, repoName := c.splitRepo(repo)
 		opts := &gh.PullRequestListOptions{
 			State:       "open",
@@ -1039,14 +1252,17 @@ func (c *Client) FetchClaimScan(ctx context.Context, identity HiveIdentity) (Cla
 				if firstErr == nil {
 					firstErr = fmt.Errorf("listing open PRs for %s/%s: %w", owner, repoName, err)
 				}
-				if c.logger != nil {
-					c.logger.Warn("pr-claim scan failed for repo", "repo", repo, "error", err)
-				}
+				c.logClaimScanFailure("pr-claim", repo, err)
 				break
 			}
+			c.claimScanTransient.Delete("pr-claim/" + repo)
 			for _, pr := range prs {
 				if pr == nil {
 					continue
+				}
+				openPRs.addPR(owner, repoName, pr.GetNumber())
+				if m, ok := upstreamPortMentionFromPR(pr, repo, identity, now); ok {
+					upstreamMentions = append(upstreamMentions, m)
 				}
 				prClaims := claimsFromPR(pr, repo, identity, now)
 				c.canonicalizeClaimRepos(prClaims)
@@ -1057,6 +1273,10 @@ func (c *Client) FetchClaimScan(ctx context.Context, identity HiveIdentity) (Cla
 				history = append(history, prHistoryFromClaims(prClaims, PRStateOpen, now)...)
 			}
 			if resp == nil || resp.NextPage == 0 {
+				// Only a listing that reached its last page can say a PR it
+				// did not return is not open; an error or the page cap
+				// leaves the repo unknown.
+				openPRs.markComplete(owner, repoName)
 				break
 			}
 			opts.Page = resp.NextPage
@@ -1081,10 +1301,10 @@ func (c *Client) FetchClaimScan(ctx context.Context, identity HiveIdentity) (Cla
 				if firstErr == nil {
 					firstErr = fmt.Errorf("listing merged PRs for %s/%s: %w", owner, repoName, err)
 				}
-				c.logMergedClaimScanFailure(repo, err)
+				c.logClaimScanFailure("merged-pr-claim", repo, err)
 				break
 			}
-			c.mergedClaimScanTransient.Delete(repo)
+			c.claimScanTransient.Delete("merged-pr-claim/" + repo)
 			pastWindow := false
 			for _, pr := range prs {
 				if pr == nil {
@@ -1167,7 +1387,7 @@ func (c *Client) FetchClaimScan(ctx context.Context, identity HiveIdentity) (Cla
 		}
 	}
 
-	return ClaimScan{Claims: claims, History: history, StartedAt: now}, firstErr
+	return ClaimScan{Claims: claims, History: history, StartedAt: now, OpenPRs: openPRs, UpstreamMentions: upstreamMentions}, firstErr
 }
 
 func (c *Client) prTerminalMergedBy(ctx context.Context, owner, repo string, pr *gh.PullRequest) string {
@@ -1208,6 +1428,9 @@ type ClaimLedger struct {
 	// #3768 gave the contribute WS hub a read path into it, so reads now happen
 	// concurrently with the eval cycle's Reconcile/Save writes.
 	mu sync.RWMutex
+	// saveMu serializes Save so concurrent callers cannot interleave their
+	// write-temp/rename steps (hivecommons/hive#18975).
+	saveMu sync.Mutex
 	// claims is keyed by "repo#issue".
 	claims map[string]IssueClaim
 	// history is the churn record (hivecommons/hive#7995): "repo#issue" → PR
@@ -1603,6 +1826,7 @@ func (l *ClaimLedger) MarkIssueReopened(repo string, issue int, at time.Time) bo
 	if rec := issueReopenRecorder(); rec != nil {
 		rec(c, at)
 	}
+	notifyIssueReopenCooldown(c, at)
 	return true
 }
 
@@ -1707,6 +1931,106 @@ func (l *ClaimLedger) ReconcileReopenedIssues(ctx context.Context, client *Clien
 	return voided
 }
 
+// Delete removes any claim covering (repo, issue) from the ledger and reports
+// whether a claim was present. Callers persist with Save.
+func (l *ClaimLedger) Delete(repo string, issue int) bool {
+	if l == nil || issue <= 0 || repo == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	key := l.keyLocked(repo, issue)
+	if _, ok := l.claims[key]; !ok {
+		return false
+	}
+	delete(l.claims, key)
+	return true
+}
+
+// ReconcileFailingCheckVerdictClaims invalidates a merged ClaimSourceVerdict
+// claim (and drops hive/already-done if worn) when an open issue whose body
+// references a GitHub Actions run has a later failing run of that workflow
+// after the cited fix merged or the label was added (hivecommons/hive#23245).
+// Issues with neither a merged verdict claim nor the already-done label — or
+// whose body links no Actions run — cost zero API calls.
+func (l *ClaimLedger) ReconcileFailingCheckVerdictClaims(ctx context.Context, client *Client, result *ActionableResult, logger *slog.Logger) int {
+	if l == nil || client == nil || client.client == nil || result == nil {
+		return 0
+	}
+	voided := 0
+	for i := range result.Issues.Items {
+		issue := &result.Issues.Items[i]
+		if issue.Number <= 0 {
+			continue
+		}
+		claim, ok := l.Lookup(issue.Repo, issue.Number)
+		verdictClaim := ok && claim.MergedPR && claim.Source == ClaimSourceVerdict
+		alreadyDoneLabel := client.configuredAlreadyDoneLabel()
+		hasAlreadyDone := issueHasLabel(issue.Labels, alreadyDoneLabel)
+		if !hasAlreadyDone && !strings.EqualFold(alreadyDoneLabel, AlreadyDoneLabel) && issueHasLabel(issue.Labels, AlreadyDoneLabel) {
+			alreadyDoneLabel = AlreadyDoneLabel
+			hasAlreadyDone = true
+		}
+		if !verdictClaim && !hasAlreadyDone {
+			continue
+		}
+		owner, name := client.splitRepo(issue.Repo)
+		repoFull := issue.Repo
+		if owner != "" && name != "" {
+			repoFull = owner + "/" + name
+		}
+		ref, hasRun := ParseIssueCheckRunRef(issue.Body, repoFull)
+		if !hasRun {
+			continue
+		}
+		var since time.Time
+		if verdictClaim {
+			since = claim.MergedAt
+			if since.IsZero() {
+				since = claim.SettledAt()
+			}
+		} else if owner != "" && name != "" {
+			if labeledAt, _, err := client.latestLabeledAt(ctx, owner, name, issue.Number, alreadyDoneLabel, ""); err == nil && !labeledAt.IsZero() {
+				since = labeledAt
+			}
+		}
+		outcome, err := client.CheckWorkflowRunSince(ctx, ref, since)
+		if err != nil {
+			if logger != nil {
+				logger.Warn("failing check reconcile: could not read workflow runs; keeping claim this pass",
+					"repo", issue.Repo, "issue", issue.Number, "run", ref.URL, "error", err)
+			}
+			continue
+		}
+		if outcome.State != IssueCheckRunFailed {
+			continue
+		}
+		if verdictClaim && l.Delete(issue.Repo, issue.Number) {
+			voided++
+		}
+		dropped := false
+		if hasAlreadyDone {
+			d, derr := client.DropAlreadyDoneForFailingCheck(ctx, issue.Repo, issue.Number, alreadyDoneLabel, outcome)
+			if derr != nil && logger != nil {
+				logger.Warn("failing check reconcile: dropping already-done label failed",
+					"repo", issue.Repo, "issue", issue.Number, "label", alreadyDoneLabel, "run", outcome.LatestURL, "error", derr)
+			}
+			if d {
+				dropped = true
+				issue.Labels = removeIssueLabel(removeIssueLabel(issue.Labels, alreadyDoneLabel), AlreadyDoneLabel)
+				issue.Labels = removeIssueLabel(issue.Labels, LikelyDoneLabel)
+			}
+		}
+		if logger != nil {
+			logger.Info("failing check re-queued: verdict claim invalidated",
+				"repo", issue.Repo, "issue", issue.Number,
+				"claimed_by_pr", claim.PRNumber, "run", outcome.LatestURL,
+				"conclusion", outcome.Conclusion, "dropped_already_done", dropped)
+		}
+	}
+	return voided
+}
+
 // Reconcile merges a freshly-fetched claim set into the ledger.
 //
 // When live is authoritative (a complete, successful scan), claims that were
@@ -1758,7 +2082,7 @@ func OpenIssuesOf(result *ActionableResult) OpenIssueSet {
 // set — is what starts the settledClaimRetention countdown, not the merge.
 // Unsettled claims ignore the set; their lifetime is the scan's and the TTL's.
 func (l *ClaimLedger) ReconcileOpen(live []IssueClaim, authoritative bool, open OpenIssueSet) {
-	l.reconcileOpen(live, authoritative, open, time.Time{})
+	l.reconcileOpen(live, authoritative, open, time.Time{}, nil)
 }
 
 // ReconcileScan is ReconcileOpen for a complete scan: it additionally carries
@@ -1769,11 +2093,17 @@ func (l *ClaimLedger) ReconcileOpen(live []IssueClaim, authoritative bool, open 
 // the claim re-offered the issue while its PR was open — the hive then opened
 // a second PR for it. The next scan lists the PR itself and confirms or drops
 // the carried claim, so the carry-forward is bounded by one scan interval.
+//
+// The scan's open-PR listing (scan.OpenPRs) also decides the open-PR verdict
+// claims: one whose PR the listing still shows open is kept, one whose repo
+// was listed completely without it is released (the PR closed or merged).
+// Reconcile and ReconcileOpen have no listing, so such a claim there lives
+// only on the ordinary TTL from its last confirmation.
 func (l *ClaimLedger) ReconcileScan(scan ClaimScan, authoritative bool, open OpenIssueSet) {
-	l.reconcileOpen(scan.Claims, authoritative, open, scan.StartedAt)
+	l.reconcileOpen(scan.Claims, authoritative, open, scan.StartedAt, scan.OpenPRs)
 }
 
-func (l *ClaimLedger) reconcileOpen(live []IssueClaim, authoritative bool, open OpenIssueSet, listedAt time.Time) {
+func (l *ClaimLedger) reconcileOpen(live []IssueClaim, authoritative bool, open OpenIssueSet, listedAt time.Time, openPRs *OpenPRListing) {
 	if l == nil {
 		return
 	}
@@ -1802,6 +2132,23 @@ func (l *ClaimLedger) reconcileOpen(live []IssueClaim, authoritative bool, open 
 				l.insertLocked(c)
 			}
 		}
+		// Open-PR verdict claims are not settled, and the scan never re-lists
+		// them (their PR does not reference the issue), so replacing the map
+		// alone would release the issue on the very next pass while the PR is
+		// still open. The open listing the scan just paged through says
+		// whether it is: keep the claim while it is, release it once it is
+		// not. Already-stored claims of this shape from before they stopped
+		// counting as settled take the same path, so one whose PR has since
+		// closed is dropped here with no migration step.
+		now := l.now()
+		for _, c := range prev {
+			if !c.openVerdictClaim() {
+				continue
+			}
+			if kept, ok := keepOpenVerdictClaim(c, openPRs, listedAt, now, l.ttl); ok {
+				l.insertLocked(kept)
+			}
+		}
 		// Settled claims are carried forward (#7871, #8003). A verdict-
 		// recovered claim describes a settling PR (or commit) that never
 		// referenced the issue, so the scan that just ran did not and will not
@@ -1816,7 +2163,6 @@ func (l *ClaimLedger) reconcileOpen(live []IssueClaim, authoritative bool, open 
 		// An issue the enumeration still lists as open restarts the retention
 		// clock first (#11580), so the carry-forward never lapses while the
 		// issue is open.
-		now := l.now()
 		for key, c := range prev {
 			if c.FirstObservedAt.IsZero() {
 				c.FirstObservedAt = c.ObservedAt
@@ -1847,7 +2193,21 @@ func (l *ClaimLedger) reconcileOpen(live []IssueClaim, authoritative bool, open 
 		c.Repo = l.repoLocked(c.Repo)
 		l.insertLocked(l.anchorFirstObservedLocked(l.claims, c))
 	}
-	l.markOpenLocked(open, l.now())
+	// A partial scan still listed some repos completely; what those listings
+	// say about an open-PR verdict claim's PR holds, so apply it before the
+	// TTL prune (a repo that failed to list leaves its claims on the TTL).
+	now := l.now()
+	for key, c := range l.claims {
+		if !c.openVerdictClaim() {
+			continue
+		}
+		if kept, ok := keepOpenVerdictClaim(c, openPRs, listedAt, now, l.ttl); ok {
+			l.claims[key] = kept
+		} else {
+			delete(l.claims, key)
+		}
+	}
+	l.markOpenLocked(open, now)
 	l.pruneLocked()
 }
 
@@ -1905,6 +2265,9 @@ func (l *ClaimLedger) Save() error {
 	if l == nil {
 		return nil
 	}
+	// Snapshot under saveMu so an older snapshot cannot rename after a newer one.
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
 	data, err := json.MarshalIndent(ledgerFile{
 		SavedAt: l.now(),
 		Claims:  l.Claims(),
@@ -1913,11 +2276,25 @@ func (l *ClaimLedger) Save() error {
 	if err != nil {
 		return fmt.Errorf("marshaling claim ledger: %w", err)
 	}
-	tmp := l.path + ".tmp"
-	if err := os.WriteFile(tmp, data, claimLedgerFileMode); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(l.path), filepath.Base(l.path)+".*.tmp")
+	if err != nil {
 		return fmt.Errorf("writing temp claim ledger: %w", err)
 	}
+	tmp := f.Name()
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(tmp, claimLedgerFileMode)
+	}
+	if werr != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("writing temp claim ledger: %w", werr)
+	}
 	if err := os.Rename(tmp, l.path); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("renaming claim ledger: %w", err)
 	}
 	return nil
@@ -1946,6 +2323,7 @@ func claimContext(c IssueClaim, decision string) *IssueClaimContext {
 		Reference:      c.Reference,
 		MergedPR:       c.MergedPR,
 		MergedAt:       c.MergedAt,
+		UpstreamRef:    c.UpstreamRef,
 		Decision:       decision,
 	}
 }
@@ -2087,7 +2465,11 @@ func pendingReleaseOwnerSteps(ctx context.Context, client *Client, result *Actio
 		open, err := client.pendingReleaseOwnerStep(ctx, issue)
 		if err != nil {
 			if logger != nil {
-				logger.Warn("checking release owner step failed; keeping issue actionable",
+				level := slog.LevelWarn
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					level = slog.LevelInfo
+				}
+				logger.Log(ctx, level, "checking release owner step failed; keeping issue actionable",
 					"repo", issue.Repo, "issue", issue.Number, "error", err)
 			}
 			continue
@@ -2124,13 +2506,30 @@ func FilterClaimedIssues(result *ActionableResult, ledger *ClaimLedger, redStale
 }
 
 func filterClaimedIssues(result *ActionableResult, ledger *ClaimLedger, redStale RedStaleFunc, pendingReleases map[string]struct{}, logger *slog.Logger) int {
-	if result == nil || ledger == nil || ledger.Len() == 0 {
+	// An empty ledger still runs the loop: a decided wait-for-run
+	// (hivecommons/hive#22381) needs no claim.
+	if result == nil {
 		return 0
 	}
 	kept := make([]Issue, 0, len(result.Issues.Items))
 	suppressed := 0
 	annotated := false
 	for _, issue := range result.Issues.Items {
+		// A self-closing workflow issue a maintainer decided to leave for
+		// its workflow's next run waits on that run whatever claims it,
+		// unless an unanswered release owner step is parked for the owner
+		// (the merged-claim path below reports that first).
+		if ClosesOnNextRunWaitDecided(issue.ClosesOnNextRun, issue.WaitForRunDecidedAt) {
+			if _, parked := pendingReleases[claimKey(issue.Repo, issue.Number)]; !parked {
+				suppressed++
+				appendRepoWorkIssueDetail(result, issue, ClosesOnNextRunBucket, ClosesOnNextRunReason)
+				if logger != nil {
+					logger.Info("parking issue: a maintainer left it for its workflow's next run",
+						"repo", issue.Repo, "issue", issue.Number, "decided_at", issue.WaitForRunDecidedAt)
+				}
+				continue
+			}
+		}
 		claim, ok := ledger.Lookup(issue.Repo, issue.Number)
 		if !ok {
 			// A merged claim a person reopened the issue after is no claim
@@ -2181,6 +2580,19 @@ func filterClaimedIssues(result *ActionableResult, ledger *ClaimLedger, redStale
 				if logger != nil {
 					logger.Info("parking issue: unanswered release owner step",
 						"repo", issue.Repo, "issue", issue.Number, "claimed_by_pr", claim.PRNumber)
+				}
+				continue
+			}
+			// A self-closing workflow issue whose fix merged waits on the
+			// workflow's next run, not on an agent's verification
+			// (hivecommons/hive#21670). An unanswered release owner step is
+			// checked first: the next run may not pass until the owner acts.
+			if ClosesOnNextRunWaits(issue.ClosesOnNextRun, issue.AuthorCommentedAt, claim) {
+				suppressed++
+				appendRepoWorkIssueDetail(result, issue, ClosesOnNextRunBucket, ClosesOnNextRunReason)
+				if logger != nil {
+					logger.Info("parking issue: its workflow closes it after the next run passes",
+						"repo", issue.Repo, "issue", issue.Number, "claimed_by_pr", claim.PRNumber, "merged_at", claim.MergedAt)
 				}
 				continue
 			}
@@ -2262,29 +2674,32 @@ func filterClaimedIssues(result *ActionableResult, ledger *ClaimLedger, redStale
 	return suppressed
 }
 
-// logPRClaimLinkError keeps expected GitHub backoff out of repeated-error
+// logPRClaimLinkError keeps expected GitHub backoff and interrupted sweeps out of repeated-error
 // self-reports, while retaining warnings for defects and permission failures.
 // It reports whether the caller should defer all remaining link work this sweep.
 func logPRClaimLinkError(logger *slog.Logger, message, repo string, issue, pr int, err error) bool {
 	limited := isRateLimitErr(err)
+	interrupted := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 	if logger != nil {
 		if limited {
 			logger.Info("PR claim links deferred by GitHub rate limit; will retry next sweep", "repo", repo, "issue", issue, "pr", pr, "error", err)
+		} else if interrupted {
+			logger.Info("PR claim links interrupted; will retry next sweep", "repo", repo, "issue", issue, "pr", pr, "error", err)
 		} else {
 			logger.Warn(message, "repo", repo, "issue", issue, "pr", pr, "error", err)
 		}
 	}
-	return limited
+	return limited || interrupted
 }
 
-// logPRClaimLabelError treats GitHub backoff as expected while preserving
+// logPRClaimLabelError treats GitHub backoff and context interruption as expected while preserving
 // warnings for permission failures and other reconciliation errors.
 func logPRClaimLabelError(logger *slog.Logger, message string, err error, args ...any) {
 	if logger == nil {
 		return
 	}
 	args = append(args, "error", err)
-	if isRateLimitErr(err) {
+	if isRateLimitErr(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		logger.Info(message, args...)
 	} else {
 		logger.Warn(message, args...)
@@ -2298,10 +2713,10 @@ func SyncIssuePRClaimLabels(ctx context.Context, client *Client, result *Actiona
 	if result == nil || ledger == nil {
 		return
 	}
-	// A primary or secondary limit applies to the whole client, not just one
-	// PR. Keep annotating claims and reconciling labels, but defer further link
-	// lookups/writes until the next sweep instead of repeating a known refusal.
-	linksRateLimited := false
+	// Rate limits and context interruption can affect every subsequent link.
+	// Keep annotating claims and reconciling labels, but defer further link
+	// lookups/writes until the next sweep instead of repeating the failure.
+	linksDeferred := false
 	for i := range result.Issues.Items {
 		issue := &result.Issues.Items[i]
 		originalLabels := append([]string(nil), issue.Labels...)
@@ -2313,7 +2728,7 @@ func SyncIssuePRClaimLabels(ctx context.Context, client *Client, result *Actiona
 			continue
 		}
 		coveredWanted := ok && claim.PRNumber > 0 && !claim.MergedPR
-		if !linksRateLimited && coveredWanted && (claim.PRRepo == "" || strings.EqualFold(claim.PRRepo, issue.Repo)) {
+		if !linksDeferred && coveredWanted && (claim.PRRepo == "" || strings.EqualFold(claim.PRRepo, issue.Repo)) {
 			// Every claim that earns the covered-by-PR label also gets its
 			// Development-sidebar link (hivecommons/hive#11888), whether the
 			// PR was opened by the hive-open-pr relay or outside it, and
@@ -2342,17 +2757,17 @@ func SyncIssuePRClaimLabels(ctx context.Context, client *Client, result *Actiona
 					ExternalAuthor: claim.ExternalAuthor,
 					Reference:      true,
 				}); err != nil {
-					linksRateLimited = logPRClaimLinkError(logger, "retrofitting reference-only Hive PR body for issue-list link failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
+					linksDeferred = logPRClaimLinkError(logger, "retrofitting reference-only Hive PR body for issue-list link failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
 				} else if res.EditedBody {
 					if logger != nil {
 						logger.Info("retrofitted reference-only Hive PR body with closing keyword so GitHub shows the issue-list link", "repo", issue.Repo, "issue", issue.Number, "pr", claim.PRNumber, "base", res.Base)
 					}
 					continue
 				}
-				// Do not follow a rate-limited lookup with a retraction lookup.
-				if !linksRateLimited {
+				// Do not follow a deferred lookup with a retraction lookup.
+				if !linksDeferred {
 					if res, err := client.RetractHiveClosingIssueLink(ctx, issue.Repo, claim.PRNumber, issue.Number); err != nil {
-						linksRateLimited = logPRClaimLinkError(logger, "retracting hive closing link on reference-only PR failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
+						linksDeferred = logPRClaimLinkError(logger, "retracting hive closing link on reference-only PR failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
 					} else if res.Retracted && logger != nil {
 						logger.Info("retracted hive closing link: PR only references the issue, so merging it must not close the issue", "repo", issue.Repo, "issue", issue.Number, "pr", claim.PRNumber, "linked_by", res.LinkedBy)
 					} else if res.Skipped == "not-hive-linked" && logger != nil {
@@ -2361,8 +2776,16 @@ func SyncIssuePRClaimLabels(ctx context.Context, client *Client, result *Actiona
 						logger.Debug("not linking issue to reference-only PR; a closing link would auto-close the issue on merge", "repo", issue.Repo, "issue", issue.Number, "pr", claim.PRNumber)
 					}
 				}
+			} else if claim.UpstreamRef != "" {
+				// The PR names the upstream change this issue tracks but not
+				// the issue itself (hivecommons/hive#23070): a closing link
+				// would close it on merge, which nobody asked for. The
+				// covered-by-PR stage and its comment are the signal.
+				if logger != nil {
+					logger.Debug("not linking issue to PR that covers it only by upstream ref", "repo", issue.Repo, "issue", issue.Number, "pr", claim.PRNumber, "upstream_ref", claim.UpstreamRef)
+				}
 			} else if res, err := client.EnsureClosingIssueLink(ctx, issue.Repo, claim.PRNumber, issue.Number); err != nil {
-				linksRateLimited = logPRClaimLinkError(logger, "linking issue to covering PR failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
+				linksDeferred = logPRClaimLinkError(logger, "linking issue to covering PR failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
 			} else if res.Linked && logger != nil {
 				logger.Info("linked issue to covering PR so the issue list shows it", "repo", issue.Repo, "issue", issue.Number, "pr", claim.PRNumber, "base", res.Base, "closing_claim", claim.Closing)
 			}
@@ -2455,19 +2878,45 @@ func ApplyDuplicatePRGuard(
 	redStale RedStaleFunc,
 	logger *slog.Logger,
 ) int {
+	return ApplyDuplicatePRGuardScoped(ctx, client, ledger, identity, result, redStale, nil, logger)
+}
+
+// ApplyDuplicatePRGuardScoped is ApplyDuplicatePRGuard with the claim scan
+// limited to the repos scanRepo keeps (see FetchClaimScanFor); a nil scanRepo
+// is exactly ApplyDuplicatePRGuard.
+func ApplyDuplicatePRGuardScoped(
+	ctx context.Context,
+	client *Client,
+	ledger *ClaimLedger,
+	identity HiveIdentity,
+	result *ActionableResult,
+	redStale RedStaleFunc,
+	scanRepo func(repo string) bool,
+	logger *slog.Logger,
+) int {
 	if ledger == nil || result == nil {
 		return 0
 	}
 
-	scan, err := client.FetchClaimScan(ctx, identity)
+	scan, err := client.FetchClaimScanFor(ctx, identity, scanRepo)
 	authoritative := err == nil
-	if err != nil && logger != nil {
+	switch {
+	case err == nil || logger == nil:
+	case client == nil:
+		// A forge-only hive runs the eval cycle with no GitHub client, so
+		// the persisted ledger is the only path there, not a degraded one:
+		// say so at debug level rather than warning every cycle
+		// (hivecommons/hive#20515).
+		logger.Debug("duplicate-PR guard: no GitHub client, filtering with the persisted ledger",
+			"cached_claims", ledger.Len(),
+		)
+	default:
 		logger.Warn("duplicate-PR guard: claim fetch failed, falling back to persisted ledger (fail closed)",
 			"error", err,
 			"cached_claims", ledger.Len(),
 		)
 	}
-	ledger.ReconcileScan(scan, authoritative, OpenIssuesOf(result))
+	ledger.ReconcileScan(withUpstreamPortClaims(scan, result), authoritative, OpenIssuesOf(result))
 	// Churn history accumulates from whatever the scan DID return, partial or
 	// not (#7995): a record is an observation that a pull request existed in a
 	// state, which a later failure cannot falsify.
@@ -2476,6 +2925,10 @@ func ApplyDuplicatePRGuard(
 	// claim before labels are mirrored or the filter runs, so the issue
 	// comes out plain actionable this very pass.
 	ledger.ReconcileReopenedIssues(ctx, client, identity, result, logger)
+	// A later failing run of the issue's referenced check workflow voids a
+	// merged no_work_needed verdict claim and drops hive/already-done before
+	// labels are mirrored or the filter runs (hivecommons/hive#23245).
+	ledger.ReconcileFailingCheckVerdictClaims(ctx, client, result, logger)
 
 	if saveErr := ledger.Save(); saveErr != nil && logger != nil {
 		logger.Warn("duplicate-PR guard: failed to persist claim ledger", "error", saveErr)

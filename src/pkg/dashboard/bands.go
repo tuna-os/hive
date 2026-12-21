@@ -82,8 +82,15 @@ type IssueBandInfo struct {
 	Held         bool     `json:"held"`
 	HoldReason   string   `json:"hold_reason,omitempty"`
 	Stale        bool     `json:"stale"`
-	Signals      []Signal `json:"signals"`
-	Chip         string   `json:"chip,omitempty"`
+	// LabelPriority is the resolved label priority (urgent/high/medium/
+	// low) that ranks the issue inside tier 0 via
+	// governor.labels.priority (hivecommons/hive#22215); empty when the
+	// issue carries no ranked label. Named label_priority, not priority,
+	// because overviewStatusIssue embeds github.Issue too and its native
+	// worksource priority already owns the "priority" JSON key.
+	LabelPriority string   `json:"label_priority,omitempty"`
+	Signals       []Signal `json:"signals"`
+	Chip          string   `json:"chip,omitempty"`
 }
 
 type PRBandInfo struct {
@@ -93,6 +100,11 @@ type PRBandInfo struct {
 	HoldReason string   `json:"hold_reason,omitempty"`
 	Stale      bool     `json:"stale"`
 	Signals    []Signal `json:"signals"`
+	// WaitingForYou is set when a held PR already carries a trusted human
+	// approval at its current head: nothing is left for an agent, and the
+	// text names the hold label the operator removes to let it continue
+	// (hivecommons/hive#20452).
+	WaitingForYou string `json:"waiting_for_you,omitempty"`
 }
 
 type BandSpec struct {
@@ -151,10 +163,16 @@ const blockedNoReasonSignal = "labelled blocked — the label records no reason;
 // blockedReasonSignal names what a blocked row waits on from its enumeration
 // reason ("blocked on owner/repo#N", "blocked until <t>"); "" when the reason
 // is the bare label. projectbluefin/finpilot#624 and #390 carried markers and
-// still read "records no reason".
-func blockedReasonSignal(reason string) string {
+// still read "records no reason". A wait on a PR clears itself when the PR
+// merges or closes, so it reads as a wait, not as work for a person
+// (hivecommons/hive#23073); rowRepo shortens a same-repository PR to "#N".
+func blockedReasonSignal(reason, rowRepo string) string {
 	if repo, pr, ok := github.ParseBlockedOnReason(reason); ok {
-		return fmt.Sprintf("blocked on %s#%d — lifted when it merges or closes", repo, pr)
+		ref := fmt.Sprintf("%s#%d", repo, pr)
+		if strings.EqualFold(strings.TrimSpace(repo), strings.TrimSpace(rowRepo)) {
+			ref = fmt.Sprintf("#%d", pr)
+		}
+		return "waiting on " + ref + " (clears itself)"
 	}
 	if rest, ok := strings.CutPrefix(strings.TrimSpace(reason), "blocked until "); ok && rest != "" {
 		return "blocked until " + rest + " — re-checked then"
@@ -260,7 +278,7 @@ func IssueBand(issue github.Issue, held bool, cfg config.DashboardIssueBandsConf
 			chip = "hold"
 		}
 	}
-	return IssueBandInfo{Band: band, Role: role, Acknowledged: acknowledged, Held: held, HoldReason: heldReason(issue.Labels, false, "", nil), Stale: stale, Signals: signals, Chip: chip}
+	return IssueBandInfo{Band: band, Role: role, Acknowledged: acknowledged, Held: held, HoldReason: heldReason(issue.Labels, false, "", nil), Stale: stale, LabelPriority: github.ActionableIssuePriority(issue), Signals: signals, Chip: chip}
 }
 
 // issueLabelChip returns the chip word for the highest-precedence waiting
@@ -273,6 +291,7 @@ func issueLabelChip(labels map[string]bool) string {
 		}
 	}
 	return ""
+
 }
 
 type linkedPRState struct{ open, merged bool }
@@ -352,6 +371,10 @@ func prBand(pr github.PullRequest, verdict *github.MergeVerdict, held bool, cfg 
 	if held || len(holdLabels(pr.Labels, hiveID)) > 0 {
 		signals = append(signals, Signal{Glyph: "⏸", Label: "held"})
 	}
+	waitingForYou := prHeldApprovedAtHead(pr, held, hiveID)
+	if waitingForYou != "" {
+		signals = append(signals, Signal{Glyph: "🙋", Label: waitingForYou})
+	}
 	if eligible {
 		label := "merge-eligible"
 		if prQueued(labels, autoMergeLabel) {
@@ -392,7 +415,7 @@ func prBand(pr github.PullRequest, verdict *github.MergeVerdict, held bool, cfg 
 	if stale {
 		signals = append(signals, Signal{Glyph: "🕒", Label: fmt.Sprintf("stale: no activity > %dd", norm.StaleDays)})
 	}
-	return PRBandInfo{Band: band, Role: role, Held: held, HoldReason: heldReason(pr.Labels, pr.HiveAttributed, hiveID, pr.HoldSources, pr.ReporterTrustReason), Stale: stale, Signals: signals}
+	return PRBandInfo{Band: band, Role: role, Held: held, HoldReason: heldReason(pr.Labels, pr.HiveAttributed, hiveID, pr.HoldSources, pr.ReporterTrustReason), Stale: stale, Signals: signals, WaitingForYou: waitingForYou}
 }
 
 // prBandFlags reports the merge-state facts every PR band is chosen from.
@@ -410,7 +433,8 @@ func prBandFlags(pr github.PullRequest, verdict *github.MergeVerdict, labels map
 	noVerdict := verdict == nil || verdict.State == github.MergeVerdictUnknown || verdict.State == ""
 	eligible = (verdict == nil || !verdict.HandMerge) &&
 		((verdict != nil && verdict.State == github.MergeVerdictEligible) || (noVerdict && !blocked && prQueued(labels, autoMergeLabel)))
-	// A hand-merge verdict is outstanding because the repo's switch is off,
+	// A hand-merge verdict is outstanding because no Hive lane will merge it
+	// (the repo's switch is off, or the relay refuses it for good),
 	// not because anyone is reviewing it; it does not earn the in-review band.
 	inReview = (verdict != nil && verdict.State == github.MergeVerdictOutstanding && !verdict.HandMerge) || pr.ReviewURL != "" || review != nil
 	return eligible, blocked, inReview
@@ -448,6 +472,45 @@ func issueChartBand(issue github.Issue) string {
 	return "ready"
 }
 
+// prHeldApprovedAtHead returns the "waiting for you" text for a held PR whose
+// latest trusted human review is an approval submitted against the PR's
+// current head, or "" otherwise (hivecommons/hive#20452). The hold guard
+// does not read reviews, so such a PR stays held until a person removes the
+// hold label; without this the dashboard shows it only as held. The review
+// facts are trusted-human only (bots, the hive's own logins and untrusted
+// associations never set them), and an approval at an older head does not
+// count, because the hold may be guarding the commits pushed after it. A
+// standing change request from any reviewer also suppresses it: the approval
+// does not settle an open objection, so lifting the hold is not yet advised.
+func prHeldApprovedAtHead(pr github.PullRequest, held bool, hiveID string) string {
+	labels := holdLabels(pr.Labels, hiveID)
+	if !held && len(labels) == 0 {
+		return ""
+	}
+	f := pr.Protection
+	if f == nil || f.LatestHumanReviewState != github.ReviewDecisionApproved || len(f.ChangesRequestedBy) > 0 {
+		return ""
+	}
+	head := strings.TrimSpace(pr.HeadSHA)
+	commit := strings.TrimSpace(f.LatestHumanReviewCommit)
+	if head == "" || commit == "" || !strings.EqualFold(head, commit) {
+		return ""
+	}
+	who := "a maintainer"
+	if login := strings.TrimSpace(f.LatestHumanReviewBy); login != "" {
+		who = "@" + login
+	}
+	action := "release the hold from the dashboard"
+	if len(labels) > 0 {
+		quoted := make([]string, 0, len(labels))
+		for _, label := range labels {
+			quoted = append(quoted, "`"+label+"`")
+		}
+		action = "remove " + strings.Join(quoted, ", ") + " (or release the hold from the dashboard)"
+	}
+	return "waiting for you: approved by " + who + " at the current head; " + action + " to let it merge"
+}
+
 type prReviewInfo struct{ glyph, label string }
 
 func prGitHubReview(pr github.PullRequest) *prReviewInfo {
@@ -479,6 +542,9 @@ func prGitHubReview(pr github.PullRequest) *prReviewInfo {
 		}
 		return &prReviewInfo{glyph: "👍", label: label}
 	case "CHANGES_REQUESTED":
+		if addressed := stageTrackerChangesAddressedBy(pr); len(addressed) > 0 {
+			return &prReviewInfo{glyph: "🔁", label: changesAddressedWord + who}
+		}
 		return &prReviewInfo{glyph: "👎", label: "changes requested" + who}
 	case "REVIEW_REQUIRED":
 		label := "approving review required by branch protection"
@@ -535,7 +601,7 @@ func prBandSpec(key string, cfg config.DashboardIssueBandsConfig) BandSpec {
 		labels := uniqueLowerLabels(append(append([]string{}, prHumanGateLabels...), norm.WaitingLabels...))
 		return BandSpec{Key: key, Label: "Gated", Rule: "held, or labelled " + strings.Join(labels, ", ") + " — gated: automation does not continue until the hold is released or the label is removed"}
 	case "eligible":
-		return BandSpec{Key: key, Label: "Merge-eligible", Rule: "sweep verdict eligible, or queued for Hive auto-merge with nothing blocking before the sweep has a verdict — nothing needed; it merges on its own"}
+		return BandSpec{Key: key, Label: "Merge-eligible", Rule: "sweep verdict eligible, or queued for Hive auto-merge with nothing blocking (CI not failing) before the sweep has a verdict; nothing needed, it merges once CI is green"}
 	case "blocked":
 		return BandSpec{Key: key, Label: "Blocked", Rule: "blocked sweep verdict, merge conflicts, or failing CI"}
 	case "in-review":
@@ -671,7 +737,13 @@ func prQueued(labels map[string]bool, autoMergeLabel string) bool {
 	return labels[want]
 }
 
+// prCIFailing reports red CI. The GitHub client sets CIStatus to "failure"
+// (see github.PullRequest.HasFailingRequiredCheck); "failing" is still
+// accepted for older callers and fixtures (hivecommons/hive#20361).
 func prCIFailing(pr github.PullRequest) bool {
+	if pr.HasFailingRequiredCheck() {
+		return true
+	}
 	return strings.ToLower(pr.CIStatus) == "failing" && len(pr.FailingChecks) > 0
 }
 
@@ -746,8 +818,11 @@ func containsAnyHoldLabel(s string, needles []string) bool {
 // alone was told to wait "until the hold label is removed" and that its
 // (absent) generic hold was "usually the ACMM level gate"
 // (projectbluefin/homebrew-tap#60, testsuite#1108). The ACMM sentence is kept
-// for a generic hold whose recorded sources are unknown or name the level
-// gate, not for one the holdguard or another gate set (utah-packages#878).
+// for a generic hold whose recorded sources name the level gate, not for one
+// the holdguard or another gate set (utah-packages#878), and not for one with
+// no sources: those were lost on the way (the detection lists `unknown` for
+// a hold label nothing explains), and a holdguard hold that lost them was
+// called the ACMM gate.
 func heldReason(labels []string, hiveAttributed bool, hiveID string, sources []string, evidence ...string) string {
 	held := holdLabels(labels, hiveID)
 	parts := make([]string, 0, 3)
@@ -764,7 +839,7 @@ func heldReason(labels []string, hiveAttributed bool, hiveID string, sources []s
 		parts = append(parts, evidence[0]+", a maintainer must review this")
 		return strings.Join(parts, "; ")
 	}
-	if hiveAttributed && len(held) > 0 && (len(sources) == 0 || slices.Contains(sources, github.HoldSourceLevelGate)) {
+	if hiveAttributed && len(held) > 0 && slices.Contains(sources, github.HoldSourceLevelGate) {
 		parts = append(parts, "opened by a hive agent — a generic `hold` here is usually the ACMM level gate; the dashboard hive-pause hold is only removed by an operator")
 	}
 	for _, label := range labels {

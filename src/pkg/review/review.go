@@ -34,6 +34,12 @@ const (
 	// because it needs the run trailers (#8310) and a plan to compare against,
 	// and a hive without either would pay a perspective for nothing.
 	PerspectivePlanMatch Perspective = "plan_match"
+	// PerspectiveFinalReview is the opt-in last pass before merge
+	// (review.final_review, hivecommons/hive#21582). Built in but NOT in
+	// DefaultPerspectives. The swarm holds it back until every other
+	// perspective has approved the head (holdFinalReview), and an aggregate
+	// is approve only once it has approved too (finalReviewSatisfied).
+	PerspectiveFinalReview Perspective = "final_review"
 )
 
 var DefaultPerspectives = []Perspective{
@@ -139,6 +145,12 @@ type PerspectiveReport struct {
 	HiveSuperseding bool   `json:"hive_superseding,omitempty"`
 	AuthorModel     string `json:"author_model,omitempty"`
 	ReviewModel     string `json:"review_model,omitempty"`
+	// HarnessName, HarnessVersion, HiveVersion record the reviewer CLI
+	// harness, its version, and the hive build version that produced this
+	// report (#24046).
+	HarnessName    string `json:"harness_name,omitempty"`
+	HarnessVersion string `json:"harness_version,omitempty"`
+	HiveVersion    string `json:"hive_version,omitempty"`
 	// Head is the review head (agents.<name>.review_heads key, e.g.
 	// code-reviewer-sol) this report came from, set by the relay from the
 	// dispatch record. Empty for ordinary single-reviewer perspectives.
@@ -155,6 +167,10 @@ type PerspectiveReport struct {
 	// raised for this perspective: confirmed, not_reproducible or
 	// out_of_scope, with a reason.
 	Dispositions []FindingDisposition `json:"dispositions,omitempty"`
+	// BacklogRechecks is the reviewer's call on each backlog item blocked
+	// on this PR (PullRequest.BlockedBacklog): fixed or still present at
+	// this head (hivecommons/hive#23071).
+	BacklogRechecks []BacklogRecheck `json:"backlog_rechecks,omitempty"`
 	// Confidence is the optional binned self-report; it never feeds the gate.
 	Confidence    *float64 `json:"confidence,omitempty"`
 	ConfidenceRaw *float64 `json:"confidence_raw,omitempty"`
@@ -195,12 +211,36 @@ type PerspectiveReport struct {
 	// dispatch record (ModelStamps), never from the reviewer's JSON. Empty
 	// for a full review.
 	DeltaPreviousHead string `json:"delta_previous_head,omitempty"`
+	// DispatchedAt is when the planner asked for the review this report
+	// answers, set by the relay from the dispatch record, never from the
+	// reviewer's JSON. Zero for an advisory (queue-mode) review and for a
+	// binding the relay does not treat as that dispatch's own answer (a
+	// sibling reviewer's, or one recorded before the kick was delivered).
+	// KeepsPriorReport reads it: only a review asked for after a stricter
+	// verdict arrived may replace it on the same head.
+	DispatchedAt time.Time `json:"dispatched_at,omitzero"`
+	// ReceivedAt is when the relay recorded this report, stamped by the relay
+	// as it writes the file, never taken from the reviewer's JSON. It, not
+	// the file's modification time, orders a stored verdict against a later
+	// dispatch (ReportArrival): copying, rsyncing or restoring the report
+	// dir rewrites modification times. Zero on files written before it
+	// existed, which fall back to the modification time.
+	ReceivedAt time.Time `json:"received_at,omitzero"`
 }
 
 type AggregateOptions struct {
 	HumanThreshold outputschema.Severity
 	FixAttempts    int
 	MaxFixAttempts int
+	// FixAttemptsFor is the fix attempts spent on one PR, asked per
+	// aggregate with the head its reports judge (FixAttemptsFromState reads
+	// the dispatcher's own count). AggregateReports uses the larger of it
+	// and FixAttempts, so a scalar set for every PR still applies. Nil
+	// leaves FixAttempts alone. Without it the fix cycle cap never fired in
+	// production: the refresh set no FixAttempts, so a PR the dispatcher
+	// had stopped fixing kept its changes_requested verdict and no person's
+	// release could act on it.
+	FixAttemptsFor func(repo string, number int, headSHA string) int
 	// SelfAuthoredDecisionPolicy is "resolve" (default) or "escalate".
 	// Resolve lets Hive-authored PRs keep moving when the only human hold is
 	// a decision question that matches no DecisionRiskClass and carries no
@@ -223,6 +263,16 @@ type AggregateOptions struct {
 	// must be judged against what the PR was eligible to receive. Zero means
 	// "no cap": every perspective in the hive's set is required.
 	MaxPerspectivesPerPR int
+	// CombinedPerspectives mirrors DispatchOptions.CombinedPerspectives. A
+	// combined kick asks every outstanding perspective whatever
+	// MaxPerspectivesPerPR says, so every configured perspective is owed by
+	// name (reviewCoverage).
+	CombinedPerspectives bool
+	// Asked are the perspectives the planner asked for on each PR head
+	// (AskedFromState). Under split dispatch with a per-PR cap, each one is
+	// owed by name until it reports, so another perspective's report does
+	// not stand in for it. Nil falls back to the cap's count alone.
+	Asked []AskedPerspective
 	// Perspectives is the set this hive reviews with. The zero value means the
 	// built-in default set, so unanimity is judged against the perspectives
 	// actually configured rather than a hardcoded five -- a hive that reviews
@@ -243,17 +293,25 @@ type AggregateOptions struct {
 	// (MissingHeadsFromState). They count as settled: the decision proceeds
 	// without them and says so.
 	MissingHeads map[string][]string
+	// BlockAt is review.severity.block_at (P1–P3, or empty). Under P3 a low
+	// or info finding blocks, so a change request made only of them keeps
+	// its verdict (NonBlockingChangeRequest).
+	BlockAt string
 }
 
 type Aggregate struct {
-	Repo              string `json:"repo"`
-	Number            int    `json:"number"`
-	HeadSHA           string `json:"head_sha,omitempty"`
-	BodyDigest        string `json:"body_digest,omitempty"`
-	AuthorModel       string `json:"author_model,omitempty"`
-	ReviewModel       string `json:"review_model,omitempty"`
-	HiveAuthored      bool   `json:"hive_authored,omitempty"`
-	HiveAuthoredKnown bool   `json:"hive_authored_known,omitempty"`
+	Repo                 string `json:"repo"`
+	Number               int    `json:"number"`
+	HeadSHA              string `json:"head_sha,omitempty"`
+	BodyDigest           string `json:"body_digest,omitempty"`
+	AuthorModel          string `json:"author_model,omitempty"`
+	ReviewModel          string `json:"review_model,omitempty"`
+	HarnessName          string `json:"harness_name,omitempty"`
+	HarnessVersion       string `json:"harness_version,omitempty"`
+	HiveVersion          string `json:"hive_version,omitempty"`
+	ReviewDelayedByPause bool   `json:"review_delayed_by_pause,omitempty"`
+	HiveAuthored         bool   `json:"hive_authored,omitempty"`
+	HiveAuthoredKnown    bool   `json:"hive_authored_known,omitempty"`
 	// HiveSuperseding is true when any report marked the PR as the hive's
 	// superseding copy of another PR (PerspectiveReport.HiveSuperseding).
 	HiveSuperseding   bool    `json:"hive_superseding,omitempty"`
@@ -274,14 +332,21 @@ type Aggregate struct {
 	DecisionFinding string `json:"decision_finding,omitempty"`
 	// RedundantOf is the PR a reviewer named as already carrying this
 	// change, carried from the first report that set one.
-	RedundantOf    int                     `json:"redundant_of,omitempty"`
-	HumanSummaries []string                `json:"human_summaries,omitempty"`
-	FixAttempts    int                     `json:"fix_attempts,omitempty"`
-	MaxFixAttempts int                     `json:"max_fix_attempts,omitempty"`
-	Threshold      outputschema.Severity   `json:"human_threshold"`
-	Reasons        []string                `json:"reasons,omitempty"`
-	Findings       []PerspectiveFinding    `json:"findings,omitempty"`
-	Perspectives   map[Perspective]Verdict `json:"perspectives"`
+	RedundantOf    int      `json:"redundant_of,omitempty"`
+	HumanSummaries []string `json:"human_summaries,omitempty"`
+	// SecurityRoutedToPerson: the security perspective's own report
+	// returned requires_human (not a decision question the relay stamped
+	// across every perspective), so the head is routed to a person for a
+	// security read no delegate or fixer can give. Read it through
+	// SecurityRequiresPerson, which also needs the aggregate to still
+	// require a human (hivecommons/hive#19229, #19226).
+	SecurityRoutedToPerson bool                    `json:"security_routed_to_person,omitempty"`
+	FixAttempts            int                     `json:"fix_attempts,omitempty"`
+	MaxFixAttempts         int                     `json:"max_fix_attempts,omitempty"`
+	Threshold              outputschema.Severity   `json:"human_threshold"`
+	Reasons                []string                `json:"reasons,omitempty"`
+	Findings               []PerspectiveFinding    `json:"findings,omitempty"`
+	Perspectives           map[Perspective]Verdict `json:"perspectives"`
 	// BlockSummaries are the summaries of the perspectives whose own
 	// verdict is changes_requested or reject, one "<perspective>: <summary>"
 	// each. A reviewer can block with no structured finding and explain
@@ -334,6 +399,20 @@ type Aggregate struct {
 	// the diff between the two heads, or (Trivial) the earlier verdict
 	// re-stamped without a session. nil is a full review.
 	Delta *DeltaReviewInfo `json:"delta,omitempty"`
+	// Owed are the perspectives this head was owed by name when it was
+	// aggregated (reviewCoverage.owed): every configured perspective, or
+	// under split dispatch with a per-PR cap the ones the planner asked
+	// for. It outlives the dispatch rows it was read from, so a later head
+	// can tell whether this verdict holds a report from each of them
+	// (planDelta). Collects keep the union of what was recorded.
+	Owed []Perspective `json:"owed_perspectives,omitempty"`
+	// ReviewError marks an incomplete head whose ReviewErrorPerspectives
+	// failed for a hive-side reason (credential, token or quota) rather than
+	// being judged (hivecommons/hive#21213). Those perspectives count as not
+	// reviewed: the planner re-asks them after a backoff and the head is not
+	// a decision for a person.
+	ReviewError             bool          `json:"review_error,omitempty"`
+	ReviewErrorPerspectives []Perspective `json:"review_error_perspectives,omitempty"`
 }
 
 // FirstRecorded is when the verdict was first recorded: FirstRecordedAt, or
@@ -366,6 +445,10 @@ type ReportReceipt struct {
 	Head        string      `json:"head,omitempty"`
 	Decided     bool        `json:"decided,omitempty"`
 	ReceivedAt  time.Time   `json:"received_at"`
+	// DispatchedAt is the report's own DispatchedAt: when the planner asked
+	// for the review it answers. Zero when the report has none (an advisory
+	// review, or a binding that is not that dispatch's own answer).
+	DispatchedAt time.Time `json:"dispatched_at,omitzero"`
 }
 
 type CollectionStats struct {
@@ -373,7 +456,8 @@ type CollectionStats struct {
 	NewReports   int
 	MaxReportLag time.Duration
 	// UnreadableSkipped counts report files set aside because they only
-	// say a rate limit kept the reviewer from reading the PR
+	// say the hive's own plumbing (a rate limit, or a gh the agent could
+	// not use) kept the reviewer from reading the PR
 	// (UnreadableReviewReason). They are not verdicts.
 	UnreadableSkipped int
 	// unreadable are those reports, kept so the merge can withdraw a stored
@@ -427,6 +511,7 @@ func ValidateReportFor(raw []byte, set PerspectiveSet) (*PerspectiveReport, erro
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return nil, fmt.Errorf("review report must contain exactly one JSON object")
 	}
+	clampBookkeepingTitles(&report.AgentReport)
 	if _, err := outputschema.Validate(agentReportJSON(report.AgentReport)); err != nil {
 		return nil, err
 	}
@@ -456,10 +541,38 @@ func ValidateReportFor(raw []byte, set PerspectiveSet) (*PerspectiveReport, erro
 }
 
 func AggregateReports(reports []PerspectiveReport, opts AggregateOptions) Aggregate {
-	if usesReviewHeads(reports) {
-		return aggregateWithHeads(reports, opts)
+	if judged, failed := splitHiveSideFailures(reports); len(failed) > 0 {
+		return reviewErrorAggregate(judged, failed, opts, aggregateJudgedReports)
 	}
-	return aggregatePlainReports(reports, opts)
+	return aggregateJudgedReports(reports, opts)
+}
+
+func aggregateJudgedReports(reports []PerspectiveReport, opts AggregateOptions) Aggregate {
+	opts = opts.withPRFixAttempts(reports)
+	var agg Aggregate
+	if usesReviewHeads(reports) {
+		agg = aggregateWithHeads(reports, opts)
+	} else {
+		agg = aggregatePlainReports(reports, opts)
+	}
+	if len(reports) > 0 {
+		agg.Owed = opts.coverageOf(agg).owed()
+	}
+	return agg
+}
+
+// withPRFixAttempts folds FixAttemptsFor for the PR head reports judge into
+// FixAttempts; the larger count wins. Every report in one aggregate is for
+// the same PR head (the collector groups them by it).
+func (o AggregateOptions) withPRFixAttempts(reports []PerspectiveReport) AggregateOptions {
+	if o.FixAttemptsFor == nil || len(reports) == 0 {
+		return o
+	}
+	r := reports[0]
+	if n := o.FixAttemptsFor(r.Repo, r.Number, r.HeadSHA); n > o.FixAttempts {
+		o.FixAttempts = n
+	}
+	return o
 }
 
 // aggregatePlainReports is the aggregate of reports that need no
@@ -484,7 +597,7 @@ func aggregateReports(reports []PerspectiveReport, opts AggregateOptions) Aggreg
 	if maxFix <= 0 {
 		maxFix = DefaultFixCycleCap
 	}
-	effectiveReports := ScopeEffectiveReports(reports)
+	effectiveReports := ScopeEffectiveReportsAt(reports, opts.BlockAt)
 	agg := Aggregate{
 		Threshold:      threshold,
 		FixAttempts:    opts.FixAttempts,
@@ -524,6 +637,15 @@ func aggregateReports(reports []PerspectiveReport, opts AggregateOptions) Aggreg
 		}
 		if agg.ReviewModel == "" {
 			agg.ReviewModel = r.ReviewModel
+		}
+		if agg.HarnessName == "" {
+			agg.HarnessName = strings.TrimSpace(r.HarnessName)
+		}
+		if agg.HarnessVersion == "" {
+			agg.HarnessVersion = strings.TrimSpace(r.HarnessVersion)
+		}
+		if agg.HiveVersion == "" {
+			agg.HiveVersion = strings.TrimSpace(r.HiveVersion)
 		}
 		if agg.Delta == nil && strings.TrimSpace(r.DeltaPreviousHead) != "" {
 			agg.Delta = &DeltaReviewInfo{PreviousHead: strings.TrimSpace(r.DeltaPreviousHead)}
@@ -574,6 +696,9 @@ func aggregateReports(reports []PerspectiveReport, opts AggregateOptions) Aggreg
 			decisionQuestions = append(decisionQuestions, strings.TrimSpace(r.DecisionQuestion))
 			agg.Reasons = append(agg.Reasons, decisionReason(r.DecisionQuestion))
 		}
+		if effective.Verdict == VerdictRequiresHuman && r.Perspective == PerspectiveSecurity && !r.DecisionRequested {
+			agg.SecurityRoutedToPerson = true
+		}
 		if effective.Verdict == VerdictRequiresHuman {
 			if summary := humanSummaryReason(r); summary != "" {
 				agg.HumanSummaries = append(agg.HumanSummaries, summary)
@@ -587,7 +712,7 @@ func aggregateReports(reports []PerspectiveReport, opts AggregateOptions) Aggreg
 		}
 		for _, f := range r.Findings {
 			agg.Findings = append(agg.Findings, PerspectiveFinding{Perspective: r.Perspective, Finding: f})
-			if InScopeFinding(f) && severityAtLeast(f.Severity, threshold) {
+			if blockingFinding(r.HiveAuthored, r.Perspective, f) && severityAtLeast(f.Severity, threshold) {
 				agg.Reasons = append(agg.Reasons, fmt.Sprintf("%s finding %q is %s (threshold %s)", r.Perspective, f.Title, f.Severity, threshold))
 			}
 		}
@@ -668,7 +793,7 @@ func aggregateReports(reports []PerspectiveReport, opts AggregateOptions) Aggreg
 				sortReasons(agg.Reasons)
 				return agg
 			}
-			if !hasRequiredCoverage(agg.Perspectives, opts) {
+			if !hasRequiredCoverage(agg, opts) {
 				return incompleteForMissingCoverage(agg, opts)
 			}
 			agg.Verdict = VerdictApprove
@@ -743,7 +868,7 @@ func aggregateReports(reports []PerspectiveReport, opts AggregateOptions) Aggreg
 			return agg
 		}
 		if !riskEscalation && !hasChanges && selfAuthoredHumanWithoutRemediation && !selfAuthoredHumanWithConcreteRemediation && selfAuthoredResolvableRequiresHumanOnly(reports, opts) {
-			if !hasRequiredCoverage(agg.Perspectives, opts) {
+			if !hasRequiredCoverage(agg, opts) {
 				return incompleteForMissingCoverage(agg, opts)
 			}
 			agg.Verdict = VerdictApprove
@@ -764,7 +889,8 @@ func aggregateReports(reports []PerspectiveReport, opts AggregateOptions) Aggreg
 		return agg
 	}
 	if len(seenVerdicts) == 1 && seenVerdicts[VerdictApprove] {
-		if hasAllRequiredPerspectives(agg.Perspectives, opts.MaxPerspectivesPerPR, opts.Perspectives.Len()) {
+		if hasAllRequiredPerspectives(agg.Perspectives, opts.coverageOf(agg)) &&
+			finalReviewSatisfied(agg.Perspectives, opts.Perspectives) {
 			agg.Verdict = VerdictApprove
 			agg.MergeEligible = true
 			return agg
@@ -774,7 +900,7 @@ func aggregateReports(reports []PerspectiveReport, opts AggregateOptions) Aggreg
 		// it requires_human parked the PR and stopped the dispatcher from
 		// ever asking for the perspective that never reported.
 		agg.Verdict = VerdictIncomplete
-		agg.Reasons = []string{incompleteCoverageReason(agg.Perspectives, opts)}
+		agg.Reasons = []string{incompleteCoverageReason(agg, opts)}
 		return agg
 	}
 	agg.Verdict = VerdictRequiresHuman
@@ -1367,39 +1493,61 @@ func decisionReason(question string) string {
 	return "maintainer decision requested: " + question
 }
 
+// RequiresHumanSummarySeparator joins a perspective and its summary in a
+// HumanSummaries entry: "<perspective> requires human: <summary>". The
+// governor's follow-up issues quote that entry verbatim, so
+// SecurityRequiresHumanSummary can recognise one filed before the
+// structured marker existed.
+const RequiresHumanSummarySeparator = " requires human: "
+
 func humanSummaryReason(r PerspectiveReport) string {
 	summary := strings.TrimSpace(r.Summary)
 	if summary == "" {
 		return ""
 	}
-	return fmt.Sprintf("%s requires human: %s", r.Perspective, summary)
+	return string(r.Perspective) + RequiresHumanSummarySeparator + summary
 }
 
-// incompleteCoverageReason names the configured perspectives this head has
-// not yet received a report for. Under a per-PR cap the head may not be owed
-// all of them, so the reason also says how many more are needed.
-func incompleteCoverageReason(got map[Perspective]Verdict, opts AggregateOptions) string {
-	var missing []Perspective
-	for _, p := range opts.Perspectives.List() {
-		if _, ok := got[p]; !ok {
-			missing = append(missing, p)
-		}
-	}
-	if len(missing) == 0 {
-		return "review coverage incomplete"
-	}
-	required := requiredPerspectiveCount(opts.MaxPerspectivesPerPR, opts.Perspectives.Len())
-	if need := required - len(got); need > 0 && need < len(missing) {
-		return fmt.Sprintf("review coverage incomplete: %d more of %s", need, joinPerspectives(missing))
-	}
-	return "review coverage incomplete: missing " + joinPerspectives(missing)
+// SecurityRequiresPerson reports a head the security review routed to a
+// person: its own report returned requires_human and the aggregate still
+// requires a human (a policy resolution or the hive-superseding fix route
+// clears RequiresHuman, and with it this answer).
+func (a Aggregate) SecurityRequiresPerson() bool {
+	return a.SecurityRoutedToPerson && a.RequiresHuman
 }
 
-// ScopeEffectiveReports returns copies of reports with out-of-scope findings
-// removed from verdict/confidence inputs. If a report only contains
-// out-of-scope findings, its effective verdict is approve: the findings still
-// travel in the original report for backlog filing, but do not block the PR.
+// SecurityRequiresHumanSummary reports whether text carries the security
+// perspective's HumanSummaries entry ("security requires human: …"), the
+// exact form humanSummaryReason writes.
+func SecurityRequiresHumanSummary(text string) bool {
+	return strings.Contains(strings.ToLower(text), string(PerspectiveSecurity)+RequiresHumanSummarySeparator)
+}
+
+// incompleteCoverageReason names the perspectives this head is owed and has
+// not yet received a report for (reviewCoverage.reason). Under a per-PR cap
+// the head may not be owed all of them, so the reason also says how many
+// more are needed.
+func incompleteCoverageReason(agg Aggregate, opts AggregateOptions) string {
+	return opts.coverageOf(agg).reason(agg.Perspectives)
+}
+
+// ScopeEffectiveReports returns copies of reports with non-blocking findings
+// removed from verdict/confidence inputs: out-of-scope findings, and on a
+// Hive-authored PR the AI-credit trailer asks the hive is forbidden to
+// answer (aiCreditExempt). If a report only contains non-blocking
+// findings, its effective verdict is approve: the findings still travel in
+// the original report for backlog filing, but do not block the PR. So is a
+// change request whose in-scope findings are all low or info on a PR the
+// hive did not author (NonBlockingChangeRequest); its findings stay as notes.
+// It judges with no review.severity.block_at; ScopeEffectiveReportsAt takes
+// the configured line.
 func ScopeEffectiveReports(reports []PerspectiveReport) []PerspectiveReport {
+	return ScopeEffectiveReportsAt(reports, "")
+}
+
+// ScopeEffectiveReportsAt is ScopeEffectiveReports under the blocking line
+// blockAt (review.severity.block_at).
+func ScopeEffectiveReportsAt(reports []PerspectiveReport, blockAt string) []PerspectiveReport {
 	out := make([]PerspectiveReport, len(reports))
 	for i, r := range reports {
 		out[i] = r
@@ -1409,14 +1557,14 @@ func ScopeEffectiveReports(reports []PerspectiveReport) []PerspectiveReport {
 		inScope := make([]outputschema.Finding, 0, len(r.Findings))
 		outOfScope := 0
 		for _, f := range r.Findings {
-			if InScopeFinding(f) {
+			if blockingFinding(r.HiveAuthored, r.Perspective, f) {
 				inScope = append(inScope, f)
 			} else {
 				outOfScope++
 			}
 		}
 		out[i].Findings = append([]outputschema.Finding(nil), inScope...)
-		if outOfScope > 0 && len(inScope) == 0 {
+		if (outOfScope > 0 && len(inScope) == 0) || NonBlockingChangeRequest(r, blockAt) {
 			out[i].Verdict = VerdictApprove
 		}
 	}
@@ -1504,12 +1652,13 @@ func collectForPRs(dir string, opts AggregateOptions, prs []PullRequest) (Artifa
 			continue
 		}
 		if _, unread := UnreadableReviewReason(*report); unread {
-			// A rate limit kept this reviewer from reading the PR: that is
-			// no verdict. The relay no longer records such a report, but
-			// files written before it learned to skip them are still on
-			// disk, and read as a verdict they park the head at 085
-			// (projectbluefin/testsuite#1116). Set it aside as missing, so
-			// the head reads incomplete and the planner asks again.
+			// A rate limit or an undelivered token kept this reviewer from
+			// reading the PR: that is no verdict. The relay no longer
+			// records such a report, but files written before it learned
+			// to skip them are still on disk, and read as a verdict they
+			// park the head at 085 (projectbluefin/testsuite#1116). Set it
+			// aside as missing, so the head reads incomplete and the
+			// planner asks again.
 			stats.UnreadableSkipped++
 			stats.unreadable = append(stats.unreadable, unreadableReport{Repo: report.Repo, Number: report.Number,
 				HeadSHA: report.HeadSHA, Perspective: report.Perspective, HumanSummary: humanSummaryReason(*report),
@@ -1520,7 +1669,8 @@ func collectForPRs(dir string, opts AggregateOptions, prs []PullRequest) (Artifa
 		key := reviewKey(report.Repo, report.Number, report.HeadSHA, report.BodyDigest)
 		groups[key] = append(groups[key], *report)
 		receipts[key] = append(receipts[key], ReportReceipt{Perspective: report.Perspective, Agent: report.ReporterAgent,
-			Head: report.Head, Decided: report.Decided, ReceivedAt: receivedAt})
+			Head: report.Head, Decided: report.Decided, ReceivedAt: ReportArrival(*report, receivedAt),
+			DispatchedAt: report.DispatchedAt})
 		stats.FilesRead++
 	}
 	groups = foldDigestlessReports(groups)
@@ -1528,7 +1678,7 @@ func collectForPRs(dir string, opts AggregateOptions, prs []PullRequest) (Artifa
 	for _, key := range sortedKeys(groups) {
 		agg := AggregateReports(groups[key], opts)
 		if agg.Verdict == VerdictApprove && len(unreadableForHead(stats.unreadable, agg.Repo, agg.Number, agg.HeadSHA)) > 0 &&
-			!hasAllRequiredPerspectives(agg.Perspectives, opts.MaxPerspectivesPerPR, opts.Perspectives.Len()) {
+			!hasAllRequiredPerspectives(agg.Perspectives, opts.coverageOf(agg)) {
 			// A perspective set aside as unread is owed, not approved. The
 			// contributor rule resolves a requires_human with no security
 			// finding to approve whatever the coverage; with the security
@@ -1536,7 +1686,7 @@ func collectForPRs(dir string, opts AggregateOptions, prs []PullRequest) (Artifa
 			// unread head merge-eligible. Wait for the re-ask instead.
 			agg.Verdict = VerdictIncomplete
 			agg.MergeEligible = false
-			agg.Reasons = append(agg.Reasons, incompleteCoverageReason(agg.Perspectives, opts))
+			agg.Reasons = append(agg.Reasons, incompleteCoverageReason(agg, opts))
 			sortReasons(agg.Reasons)
 		}
 		agg.ReportReceipts = receipts[key]
@@ -1643,7 +1793,9 @@ func retainsOverIncomplete(v Verdict) bool {
 // Merging keeps the union. Freshly collected verdicts win for a given
 // repo/number/head-SHA/body-digest, except that incomplete coverage cannot
 // replace a settled non-approve verdict (requires_human,
-// changes_requested, reject). Previously recorded verdicts survive,
+// changes_requested, reject), unless the fresh aggregate is a review_error:
+// its reports say the head was never judged, so a requires_human stored from
+// them must not outlive the reclassification. Previously recorded verdicts survive,
 // and anything not re-confirmed within VerdictRetention is dropped.
 //
 // RecordedAt is restamped on every collect because it is the retention
@@ -1654,7 +1806,7 @@ func retainsOverIncomplete(v Verdict) bool {
 // outcome for the same key is a new verdict and starts a new first-recorded
 // time.
 func CollectAndMerge(dir, path string, opts AggregateOptions, now time.Time) (Artifact, error) {
-	fresh, err := Collect(dir, opts)
+	fresh, err := Collect(dir, withRecordedOwed(opts, path, nil))
 	if err != nil {
 		return Artifact{}, err
 	}
@@ -1667,7 +1819,7 @@ func CollectAndMergeForPRs(dir, path string, prs []PullRequest, opts AggregateOp
 	if prs == nil {
 		prs = []PullRequest{}
 	}
-	fresh, err := collectForPRs(dir, opts, prs)
+	fresh, err := collectForPRs(dir, withRecordedOwed(opts, path, prs), prs)
 	if err != nil {
 		return Artifact{}, err
 	}
@@ -1729,7 +1881,12 @@ func mergeCollected(fresh Artifact, dir, path string, now time.Time) (Artifact, 
 			continue
 		}
 		prev, seen := merged[key]
-		if seen && retainsOverIncomplete(prev.Verdict) && item.Verdict == VerdictIncomplete {
+		if seen {
+			// What a head was owed only grows: the dispatch rows a fresh
+			// collect reads it from expire, the record of the ask must not.
+			item.Owed = unionPerspectives(prev.Owed, item.Owed)
+		}
+		if seen && retainsOverIncomplete(prev.Verdict) && item.Verdict == VerdictIncomplete && !item.ReviewError {
 			// A re-review can arrive one perspective at a time. Missing
 			// reports do not withdraw a settled non-approve verdict (human
 			// decision and its question, fix cycle, or reject): doing so sends
@@ -1760,6 +1917,9 @@ func mergeCollected(fresh Artifact, dir, path string, now time.Time) (Artifact, 
 				}
 			}
 		}
+		if seen {
+			item = foldScopedDeltaCarry(prev, item)
+		}
 		merged[key] = item
 	}
 
@@ -1778,6 +1938,129 @@ func mergeCollected(fresh Artifact, dir, path string, now time.Time) (Artifact, 
 	// into a partial aggregate.
 	_, _ = PruneReports(dir, VerdictRetention, now)
 	return artifact, nil
+}
+
+// foldScopedDeltaCarry folds the perspectives a scoped delta carry recorded
+// for this head (DeltaReviewInfo.CarriedPerspectives) into the fresh aggregate
+// built from the reports that arrived for it.
+//
+// A scoped carry (deltaScopedCarry) writes an incomplete aggregate holding the
+// code perspectives' approve verdicts and owes the perspectives a docs change
+// moves. Those report on the new head, and this fold makes the head settle on
+// what was reviewed plus what the delta provably could not affect, instead of
+// asking the carried perspectives again on every later cycle.
+//
+// It is deliberately narrow: the fresh verdict must still be incomplete (a
+// settled or non-approve verdict is never changed), every perspective the
+// carry owes (Delta.OwedPerspectives) must have reported approve on THIS head,
+// only carried approve verdicts with no fresh verdict of their own are added,
+// and the result is approve and merge-eligible only when every perspective the
+// carried aggregate held is now approve, with merge eligibility taken from the
+// carried aggregate's own (a scoped carry is only planned from a
+// merge-eligible approve). Any other shape is left exactly as the collect
+// produced it.
+//
+// The OwedPerspectives check is what keeps a partial collect from settling the
+// head. The two perspectives a docs delta moves report independently, so the
+// collect after the first one is itself incomplete: folding on "the fresh
+// aggregate is incomplete" alone would mark the head approve with the second
+// perspective never asked, and every later collect would re-fold the same
+// one-report item. The item keeps the carry record while it waits, so the
+// collect that completes the set still folds.
+func foldScopedDeltaCarry(prev, item Aggregate) Aggregate {
+	if prev.Delta == nil || len(prev.Delta.CarriedPerspectives) == 0 {
+		return item
+	}
+	if item.Verdict != VerdictIncomplete {
+		return item
+	}
+	// Carry the record forward on the intermediate aggregate, so a later
+	// collect that completes the owed set can still fold it. The fresh
+	// aggregate is never Delta-nil in production: a delta-dispatched kick
+	// stamps DeltaPreviousHead on its reports and aggregateReports writes a
+	// minimal Delta from it, so the carry facts are merged into whatever
+	// record is already there rather than only filling an empty one.
+	item.Delta = mergeDeltaCarry(prev.Delta, item.Delta)
+	if item.Perspectives == nil {
+		item.Perspectives = map[Perspective]Verdict{}
+	}
+	added := false
+	for _, p := range prev.Delta.CarriedPerspectives {
+		if v, ok := prev.Perspectives[p]; ok && v == VerdictApprove && item.Perspectives[p] == "" {
+			item.Perspectives[p] = VerdictApprove
+			added = true
+		}
+	}
+	owed := prev.Delta.OwedPerspectives
+	if len(owed) == 0 {
+		// A record that does not say what it owes cannot be folded safely.
+		return item
+	}
+	for _, p := range owed {
+		if item.Perspectives[p] != VerdictApprove {
+			return item
+		}
+	}
+	if !added || !prev.Delta.CarriedFromMergeEligible {
+		return item
+	}
+	for p, v := range prev.Perspectives {
+		if got, ok := item.Perspectives[p]; !ok || got != VerdictApprove || v != VerdictApprove {
+			return item
+		}
+	}
+	item.Verdict = VerdictApprove
+	item.MergeEligible = true
+	item.RequiresHuman = false
+	item.DecisionRequested = false
+	item.DecisionQuestion = ""
+	item.DecisionFinding = ""
+	item.Owed = nil
+	// The settled aggregate carries the carry record itself, not the
+	// delta-dispatched reports' minimal one: CarriedPerspectives is what the
+	// dashboard reads to accept the carried perspectives without a bundle
+	// verdict for this head (trackerBundleApproves).
+	item.Delta = prev.Delta
+	item.Reasons = []string{scopedCarryReason(item.Delta)}
+	return item
+}
+
+// mergeDeltaCarry folds the carry facts of prev into item's delta record,
+// filling only fields item does not already carry. It never invents a record:
+// a nil item with no prev is nil.
+func mergeDeltaCarry(prev, item *DeltaReviewInfo) *DeltaReviewInfo {
+	if prev == nil {
+		return item
+	}
+	if item == nil {
+		copied := *prev
+		return &copied
+	}
+	if len(item.CarriedPerspectives) == 0 {
+		item.CarriedPerspectives = append([]Perspective(nil), prev.CarriedPerspectives...)
+	}
+	if len(item.OwedPerspectives) == 0 {
+		item.OwedPerspectives = append([]Perspective(nil), prev.OwedPerspectives...)
+	}
+	if prev.CarriedFromMergeEligible {
+		item.CarriedFromMergeEligible = true
+	}
+	return item
+}
+
+// scopedCarryReason words the aggregate's reason line for a folded scoped
+// delta carry: what was reviewed on this head and what was carried.
+func scopedCarryReason(d *DeltaReviewInfo) string {
+	carried := make([]string, 0, len(d.CarriedPerspectives))
+	for _, p := range d.CarriedPerspectives {
+		carried = append(carried, string(p))
+	}
+	sort.Strings(carried)
+	reason := "delta re-review from " + shortSHA(d.PreviousHead) + ": reviewed the perspectives the delta moves; carried " + strings.Join(carried, ", ") + " from " + shortSHA(d.PreviousHead)
+	if strings.TrimSpace(d.Note) != "" {
+		reason = "delta re-review: " + strings.TrimSpace(d.Note)
+	}
+	return reason
 }
 
 // verdictRestsOnUnreadable reports whether a stored aggregate is a
@@ -1966,20 +2249,19 @@ func severityRank(s outputschema.Severity) int {
 //
 // The bar was every perspective in DefaultPerspectives. That was right while
 // every PR received all five, but max_perspectives_per_pr caps how many a PR is
-// ever given — and a perspective that is never dispatched can never approve. At
+// ever given, and a perspective that is never dispatched can never approve. At
 // a cap of 1, "unanimous" became unreachable: every PR aggregated to
 // requires_human with the reason "review perspectives did not unanimously
 // approve", approve and merge_eligible could not occur, and a hive running
 // require_approval could never clear anything.
 //
-// The bar is therefore what the PR was eligible to receive, not the full set.
-//
-// configured is how many perspectives the hive reviews with (0 means the
-// built-in set). A hive that selected three perspectives must reach unanimity
-// on three -- holding it to five would make approve unreachable for the same
-// reason the cap did.
-func hasAllRequiredPerspectives(got map[Perspective]Verdict, maxPerPR, configured int) bool {
-	if len(got) < requiredPerspectiveCount(maxPerPR, configured) {
+// The bar is therefore what the PR is owed (reviewCoverage), not the full
+// set: every perspective that was asked, by name, and under split dispatch
+// with a cap at least the cap's count. A hive that selected three
+// perspectives must reach unanimity on three -- holding it to five would make
+// approve unreachable for the same reason the cap did.
+func hasAllRequiredPerspectives(got map[Perspective]Verdict, cov reviewCoverage) bool {
+	if !cov.met(got) {
 		return false
 	}
 	for _, v := range got {
@@ -1994,14 +2276,15 @@ func hasAllRequiredPerspectives(got map[Perspective]Verdict, maxPerPR, configure
 // reported, whatever it said. hasAllRequiredPerspectives also needs each
 // verdict to be approve; the paths that read a requires_human as advisory
 // need only this half of it.
-func hasRequiredCoverage(got map[Perspective]Verdict, opts AggregateOptions) bool {
-	return len(got) >= requiredPerspectiveCount(opts.MaxPerspectivesPerPR, opts.Perspectives.Len())
+func hasRequiredCoverage(agg Aggregate, opts AggregateOptions) bool {
+	return opts.coverageOf(agg).met(agg.Perspectives)
 }
 
 // incompleteForMissingCoverage is the verdict of a head that would resolve
 // to an advisory approve but that a perspective it is owed never reported
-// on: a reviewer kick that died, or a rate-limited security review the relay
-// did not record (hivecommons/hive#16994). That perspective judged nothing,
+// on: a reviewer kick that died, or a security review the relay did not
+// record because a rate limit or a missing token kept it from reading
+// (hivecommons/hive#16994). That perspective judged nothing,
 // so the head is still under review, as on the all-approve path: incomplete,
 // nobody is asked, and the planner re-asks only the missing perspectives
 // under pending_ttl / max_redispatch. Once they report, the same reports
@@ -2014,22 +2297,21 @@ func incompleteForMissingCoverage(agg Aggregate, opts AggregateOptions) Aggregat
 	agg.DecisionRequested = false
 	agg.DecisionQuestion = ""
 	agg.HumanSummaries = nil
-	agg.Reasons = []string{incompleteCoverageReason(agg.Perspectives, opts)}
+	agg.Reasons = []string{incompleteCoverageReason(agg, opts)}
 	return agg
 }
 
-// requiredPerspectiveCount is how many perspectives a head must hear from
-// before its approvals count as unanimous: the configured set, capped by
-// max_perspectives_per_pr.
-func requiredPerspectiveCount(maxPerPR, configured int) int {
-	required := configured
-	if required <= 0 {
-		required = len(DefaultPerspectives)
+// finalReviewSatisfied reports whether a head that would otherwise be
+// approved has also passed the final review its set requires. A set without
+// final_review is always satisfied. Coverage by name alone is not enough: a
+// stray report for another perspective must never stand in for the final
+// pass, which is the gate this check exists to make fail closed, including
+// when max_perspectives_per_pr capped which perspectives were asked.
+func finalReviewSatisfied(got map[Perspective]Verdict, set PerspectiveSet) bool {
+	if !set.Known(PerspectiveFinalReview) {
+		return true
 	}
-	if maxPerPR > 0 && maxPerPR < required {
-		required = maxPerPR
-	}
-	return required
+	return got[PerspectiveFinalReview] == VerdictApprove
 }
 
 func joinPerspectives(ps []Perspective) string {

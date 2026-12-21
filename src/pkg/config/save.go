@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/hive/crux/keystore"
+	"github.com/hivecommons/crux/keystore"
 	"gopkg.in/yaml.v3"
 )
 
@@ -39,6 +39,14 @@ func (c *Config) validateSaveGuard() error {
 	if len(c.Agents) == 0 && len(c.RemovedAgents) == 0 {
 		log.Printf("WARNING: config.Save() blocked — no agents configured and no tombstones, would corrupt hive.yaml")
 		return fmt.Errorf("no agents configured")
+	}
+	// The loader drops an agent with a reserved name, so persisting one would
+	// silently lose it at the next boot.
+	for name := range c.Agents {
+		if err := ValidateAgentNameNotReserved(name); err != nil {
+			log.Printf("WARNING: config.Save() blocked — %v", err)
+			return err
+		}
 	}
 	// A backend/launch_cmd contradiction written here is a config the loader
 	// will reject on the next boot. Refuse it now, while the caller can still
@@ -72,18 +80,78 @@ func (c *Config) Save() error {
 // under the SAME lock as every other saver eliminates both the map-mutation
 // race (two goroutines writing c.Agents) and the file-level lost-write race.
 // Returns whether a change was made (false when already at the target state).
+//
+// A resume also clears `paused: true` from the agent's per-agent file
+// (/data/agent-configs/<name>.yaml). That file is the higher layer and its
+// pause is carried over every other layer at load, so leaving it set made a
+// resume last only until the next restart: the agent came back paused as
+// "persisted pause state" with no visible cause (hivecommons/hive#20628).
+// The file is cleared even when the in-memory flag is already false, so a
+// stale file pause is repaired by the next resume.
 func (c *Config) SetAgentPausedAndSave(name string, paused bool) (bool, error) {
 	saveMu.Lock()
 	defer saveMu.Unlock()
 	ac, ok := c.Agents[name]
-	if !ok || ac.Paused == paused {
+	if !ok {
 		return false, nil
+	}
+	var fileErr error
+	if !paused && ac.ReplicaOf == "" {
+		fileErr = c.clearAgentFilePauseLocked(name)
+	}
+	if ac.Paused == paused {
+		return false, fileErr
 	}
 	ac.Paused = paused
 	c.Agents[name] = ac
 	err := c.saveLocked()
 	c.syncAgentOverlayPausedLocked(name, paused)
-	return true, err
+	return true, errors.Join(fileErr, err)
+}
+
+// ClearAgentFilePauseFor clears a `paused: true` from name's per-agent file
+// without changing the in-memory pause, under saveMu. It is the dashboard's
+// repair path for a resume of an agent that is already running: Resume is
+// not called then, but a stale file pause would still re-pause the agent at
+// the next restart (hivecommons/hive#20628).
+func (c *Config) ClearAgentFilePauseFor(name string) error {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	if ac, ok := c.Agents[name]; !ok || ac.ReplicaOf != "" {
+		return nil
+	}
+	return c.clearAgentFilePauseLocked(name)
+}
+
+// recordAgentFilePause notes that name is held paused by its per-agent file,
+// for AgentFilePauses. A tombstoned or unknown agent is not recorded.
+func (c *Config) recordAgentFilePause(name string) {
+	if _, ok := c.Agents[name]; !ok || c.IsAgentRemoved(name) || c.Data.AgentsDir == "" {
+		return
+	}
+	if c.AgentFilePauses == nil {
+		c.AgentFilePauses = map[string]string{}
+	}
+	c.AgentFilePauses[name] = filepath.Join(c.Data.AgentsDir, name+".yaml")
+}
+
+// clearAgentFilePauseLocked clears a `paused: true` from name's per-agent
+// file, if the config has an agents dir and the file sets one. Caller holds
+// saveMu.
+func (c *Config) clearAgentFilePauseLocked(name string) error {
+	dir := c.Data.AgentsDir
+	if dir == "" {
+		return nil
+	}
+	cleared, err := ClearAgentFilePause(dir, name)
+	if err != nil {
+		return fmt.Errorf("clearing paused in per-agent file for %s: %w", name, err)
+	}
+	if cleared {
+		delete(c.AgentFilePauses, name)
+		log.Printf("[config] resume of agent %s cleared paused: true from %s", name, filepath.Join(dir, name+".yaml"))
+	}
+	return nil
 }
 
 // ReconcilePausedAndSave sets each named agent's Paused field to the given
@@ -112,7 +180,18 @@ func (c *Config) ReconcilePausedAndSave(livePaused map[string]bool) error {
 }
 
 // saveLocked performs the actual marshal-and-write. Callers MUST hold saveMu.
+// A write that succeeds is reported to the after-save observer once saveMu is
+// released (saveLock.Unlock).
 func (c *Config) saveLocked() error {
+	err := c.writeLocked()
+	if err == nil {
+		saveMu.saved = true
+	}
+	return err
+}
+
+// writeLocked is saveLocked's marshal-and-write. Callers MUST hold saveMu.
+func (c *Config) writeLocked() error {
 	if c.SourcePath == "" {
 		return fmt.Errorf("config has no source path")
 	}
@@ -122,6 +201,13 @@ func (c *Config) saveLocked() error {
 	data, err := yaml.Marshal(c.redactedForPersist())
 	if err != nil {
 		return fmt.Errorf("marshaling config: %w", err)
+	}
+
+	// hivecommons/hive#19561: a layer file someone else rewrote since this
+	// config last loaded or saved it holds an edit memory does not have yet.
+	// Writing now would revert it, so write nothing and let the reload win.
+	if err := c.refuseSaveIfChangedLocked(); err != nil {
+		return err
 	}
 
 	saveSeq.Add(1)
@@ -135,7 +221,11 @@ func (c *Config) saveLocked() error {
 	// freshly reconciled in-memory config. Installing the atomic overlay first
 	// means any reload triggered by the primary write observes the same agent
 	// layer this Save is about to persist.
-	overlayErr := c.saveDashboardOverlay()
+	// The overlay records the hash of the config file content this save
+	// writes, so a later load can tell an edit of the config file from a
+	// boot-time copy of the same content (hivecommons/hive#20066).
+	dataSum := sumBytes(data)
+	overlayErr := c.saveDashboardOverlayFor(&dataSum)
 
 	// Replace the primary config atomically (temp file + fsync + rename onto
 	// the resolved target) — see writeFileAtomic for why that is safe on the
@@ -157,9 +247,15 @@ func (c *Config) saveLocked() error {
 	// K8s first-boot/reprovision merge input). Record the source failure, keep
 	// writing the runtime layer, and report success iff the state will actually
 	// survive a restart.
+	//
+	// The process write is recorded before the write so the watcher, which
+	// may see the rename before this returns, knows it for our own.
+	recordProcessWrite(c.SourcePath, dataSum)
 	var srcErr error
 	if err := writeFileAtomic(c.SourcePath, data, sourceConfigMode(c.SourcePath)); err != nil {
 		srcErr = fmt.Errorf("writing config: %w", err)
+	} else {
+		c.recordLayerSum(c.SourcePath, dataSum)
 	}
 
 	// Persist the runtime config to the PVC. In K8s this is the boot input
@@ -180,6 +276,7 @@ func (c *Config) saveLocked() error {
 	// github.token in PAT mode), and /data is world-traversable on hive
 	// hosts, so a group/world-readable runtime config hands the dashboard
 	// owner credential to every unprivileged agent user (#5331).
+	recordProcessWrite(runtimePath, dataSum)
 	if guardLivePVCPathUnderTest(runtimePath, defaultRuntimeConfigFile, "RuntimeConfigFile") {
 		runtimeErr = errLivePVCPathGuarded
 	} else if err := writeFileAtomic(runtimePath, data, 0o600); err != nil {
@@ -206,6 +303,16 @@ func (c *Config) saveLocked() error {
 	// failure mode instead of letting every caller raise a false
 	// "will be lost on restart" alert on every save.
 	if runtimeErr == nil && overlayErr == nil {
+		// The source still holds the bytes we loaded, not the bytes we tried
+		// to write. Re-anchor the overlay so a reload of a read-only seed
+		// does not discard the saved changes. A later primary edit still wins.
+		if IsKubernetesPod() && c.disk != nil {
+			if base, ok := c.disk.sums[ResolvedConfigPath(c.SourcePath)]; ok {
+				if err := c.saveDashboardOverlayFor(&base); err != nil {
+					return err
+				}
+			}
+		}
 		log.Printf("[config] primary config path %s is not writable (%v) — state persisted to the PVC layers instead and will survive restarts (see RuntimeConfigFile)", c.SourcePath, srcErr)
 		return nil
 	}
@@ -433,7 +540,7 @@ func setOverlayPausedNode(doc *yaml.Node, paused bool) (bool, error) {
 // probes. It is a var (not a const) only so tests can point it at a
 // non-existent path and stay hermetic on hosts that really are pods;
 // production always uses the fixed in-cluster path.
-var saTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+var saTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token" // #nosec G101 -- path of the Kubernetes service account token file, not a token
 
 // SetSATokenFileForTest points IsKubernetesPod's serviceaccount-token probe
 // at path and returns a restore func. Out-of-package tests that need the
@@ -479,6 +586,16 @@ func IsKubernetesPod() bool {
 // placeholder ConfigMap seed on the next restart — exactly the durability bug
 // this atomic write prevents.
 func (c *Config) saveDashboardOverlay() error {
+	return c.saveDashboardOverlayFor(nil)
+}
+
+// saveDashboardOverlayFor is saveDashboardOverlay with the hash of the config
+// file content written by the same save. When base is set, the overlay's
+// first line records it (overlayBaseHeader), and the next load lets the
+// overlay's blocks win only while the config file still has that content
+// (hivecommons/hive#20066). A nil base writes no header, so the next load
+// keeps the config file's blocks.
+func (c *Config) saveDashboardOverlayFor(base *contentSum) error {
 	if !IsKubernetesPod() {
 		// Docker/LXC mode: RuntimeConfigFile is already the boot-time
 		// source of truth there, so dashboard saves persist without an
@@ -488,10 +605,31 @@ func (c *Config) saveDashboardOverlay() error {
 	if guardLivePVCPathUnderTest(DashboardOverlayFile, defaultDashboardOverlayFile, "DashboardOverlayFile") {
 		return errLivePVCPathGuarded
 	}
+	// #19740: an overlay that was not valid YAML when this config loaded it
+	// is an operator's edit in progress. Overwriting it would erase that edit
+	// silently, so leave it until it is fixed (the fix changes its content,
+	// the #19561 guard then reloads it). The runtime config still carries
+	// this save, and it is the boot input whenever it exists.
+	if c.overlayKeptWhole() {
+		// The overlay's header goes stale while it is held, because this
+		// save still writes the config file. Remember the content so the
+		// load after the operator's fix still treats the overlay as the
+		// latest edit (hivecommons/hive#20066).
+		if base != nil {
+			recordOverlayHeldWrite(*base)
+		}
+		if data, rerr := os.ReadFile(DashboardOverlayFile); rerr == nil {
+			logOverlayOnce("file-save", data, "[config] WARNING: dashboard overlay %s is not valid YAML; this save leaves it as it is (fix or remove the file to let saves update it)", DashboardOverlayFile)
+		}
+		return nil
+	}
 	data, err := c.dashboardOverlayBytes()
 	if err != nil {
 		log.Printf("[config] warning: failed to marshal dashboard overlay: %v", err)
 		return err
+	}
+	if base != nil {
+		data = append(overlayBaseHeader(*base), data...)
 	}
 	tmpPath := DashboardOverlayFile + ".tmp"
 	// 0600, not 0644: dashboardOverlayBytes only folds the dashboard auth
@@ -522,10 +660,14 @@ func (c *Config) saveDashboardOverlay() error {
 		log.Printf("[config] warning: failed to close dashboard overlay temp file %s (dashboard saves will not survive pod restarts): %v", tmpPath, err)
 		return err
 	}
+	overlaySum := sumBytes(data)
+	recordProcessWrite(DashboardOverlayFile, overlaySum)
 	if err := os.Rename(tmpPath, DashboardOverlayFile); err != nil {
 		log.Printf("[config] warning: failed to rename dashboard overlay into place %s (dashboard saves will not survive pod restarts): %v", DashboardOverlayFile, err)
 		return err
 	}
+	c.recordLayerSum(DashboardOverlayFile, overlaySum)
+	clearOverlayHeldWrites()
 	log.Printf("[config] dashboard overlay written to %s (merged over the ConfigMap seed at next boot)", DashboardOverlayFile)
 	return nil
 }
@@ -553,8 +695,22 @@ func (c *Config) dashboardOverlayBytes() ([]byte, error) {
 			cp.Dashboard.AuthToken = ""
 		}
 	}
+	// A hosted spoke's token comes from the k8s Secret and is authoritative
+	// (applyBootstrapEnv overrides a static config value with it on every
+	// load). Never persist a static token in the overlay in that case — not
+	// even one that differs from the Secret — so a stale/hand-edited value
+	// cannot survive a restart and reintroduce the hub<->spoke proof mismatch.
+	if dashboardTokenFromSecret() != "" {
+		cp.Dashboard.AuthToken = ""
+	}
 	cp = *cp.redactedForPersist()
-	return yaml.Marshal(&cp)
+	data, err := yaml.Marshal(&cp)
+	if err != nil || c.overlayCarry == nil {
+		return data, err
+	}
+	// #19740: blocks the overlay carried that this config could not load
+	// (unknown keys, values that do not parse) go back in as written.
+	return spliceOverlayBlocks(data, c.overlayCarry.preserved)
 }
 
 func (c *Config) redactedForPersist() *Config {
@@ -600,6 +756,19 @@ func (c *Config) redactedForPersist() *Config {
 		log.Printf("[config] warning: github.token could not be sealed for persistence; it is written as it was: %v", err)
 	}
 	return &cp
+}
+
+// GitHubTokenSealable reports whether Save would persist token as a
+// keystore envelope rather than plaintext: a provider is active and sealing
+// succeeds. False means the value would be written as it is (legacy mode, or
+// a seal failure), so the caller can protect the file that carries it
+// (hivecommons/hive#19633).
+func GitHubTokenSealable(token string) bool {
+	if token == "" {
+		return false
+	}
+	sealed, err := keystore.SealActive(context.Background(), token, githubTokenAAD)
+	return err == nil && sealed != token
 }
 
 // githubTokenAAD binds the persisted github.token envelope to its slot, so an

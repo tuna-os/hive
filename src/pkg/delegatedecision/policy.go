@@ -152,6 +152,18 @@ const (
 	RuleAdvisoryInProgress = "advisory-in-progress"
 )
 
+// Mid-flight rule names (hivecommons/hive#18889): a head whose checks have
+// not finished is not a head the delegate may release.
+const (
+	// RuleCIPending: the PR's checks are still running with none failed, so
+	// no fix is owed and no approval is earned; the delegate writes nothing.
+	RuleCIPending = "ci-pending"
+	// RuleMidFlight: the dashboard's server-side guard — CI is running or
+	// the review is incomplete on the current head — answered before any
+	// decider ran.
+	RuleMidFlight = "mid-flight"
+)
+
 // AdvisoryChecklist is the progress of a hive advisory's checklist: how
 // many of its items are resolved. Total 0 is an advisory without items.
 type AdvisoryChecklist struct {
@@ -193,6 +205,11 @@ type CompetingPR struct {
 	// train as a duplicate of the item (same `Fixes #N`,
 	// hivecommons/hive#15395); the item is the PR the queue kept.
 	HeldDuplicate bool
+	// PersonAuthored: a person pushed it (author/human, or one of this
+	// hive's owners). With HiveAuthored it is the trust that lets the
+	// competitor cover a contributor PR's issue (RuleCoveredByOtherPR,
+	// hivecommons/hive#18900): a contributor copy never beats either.
+	PersonAuthored bool
 }
 
 // Input is everything the delegate reads about one parked item.
@@ -255,6 +272,12 @@ type Input struct {
 	Overlaps []int
 	// Competing lists the other open PRs for the same work.
 	Competing []CompetingPR
+	// IssueClaimHolder names a person or hive agent holding a live claim on
+	// an issue this PR closes ("" = none), IssueClaimIssue is that issue:
+	// work a person or the hive already holds is not adopted from a
+	// contributor (hivecommons/hive#18900).
+	IssueClaimHolder string
+	IssueClaimIssue  int
 	// TrainDuplicateOf is the open PR the merge queue kept for the same
 	// issue when it held this one as a duplicate (0 = not held);
 	// TrainDuplicateIssue is that issue (hivecommons/hive#15395).
@@ -275,6 +298,12 @@ type Input struct {
 	// or nothing moved). The delegate picks Adopt now
 	// (RuleAdoptNow) rather than wait any longer (hivecommons/hive#15038).
 	AdoptionGraceElapsed bool
+	// ForkRehomeRefused: the adoption engine declined this contributor
+	// PR's current head as a fork it cannot push to and never copies into
+	// the base repository (stagelabels.Record.ForkRehomeRefused). An
+	// adopt-supersede, Adopt now included, cannot take it over, so the
+	// ladder's adoption rung is skipped for it.
+	ForkRehomeRefused bool
 	// WorkflowPath: the PR edits `.github/workflows/*` (read from its file
 	// list or from an `adoption-stalled:…workflow-path` park reason). The
 	// hive's App has no `workflows` permission, so supersede-adoption is
@@ -290,9 +319,11 @@ type Input struct {
 	WorkflowsPushable bool
 	// BlockedOnPRClosed: a review-backlog item whose PR closed unmerged.
 	BlockedOnPRClosed bool
-	// SupersededBy names the merged PR that already delivered this PR's
-	// work (its issue is closed by that merge, or that PR declares
-	// `Supersedes #N`); nil when none is known (hivecommons/hive#15289).
+	// SupersededBy names the merged PR that closed this PR's closing claim
+	// (or that declares `Supersedes #N`); nil when none is known
+	// (hivecommons/hive#15289). ReferenceOnly is set when the PR only
+	// references the closed issue, and the ladder then does not treat it as
+	// already fixed (hivecommons/hive#24338).
 	SupersededBy *MergedCloser
 	// DiffEmpty: the PR's diff against its base is empty (+0/−0, no
 	// changed files) — with SupersededBy that is the already-landed case
@@ -324,6 +355,16 @@ type Input struct {
 	// The fixer cannot carry out a direction then (projectbluefin/utah#919,
 	// projectbluefin/testsuite#1037).
 	AdoptedPushRefused string
+	// ForkGuardChecks are the head's red checks that refuse the PR only
+	// because it is from a fork (hivecommons/hive#14273): a maintainer's
+	// step, never part of a fix list, since neither the author nor an
+	// in-place adoption can turn them green. A `fork-guard:<checks>` park
+	// reason in Reasons names guarded checks too. RedChecks are the checks
+	// red on this head by name: a guard counts only for a check named
+	// there (park reasons are not tied to a head, so with none named there
+	// is no guard), and a red check the guard does not name is still owed.
+	ForkGuardChecks []string
+	RedChecks       []string
 	// ReviewerRequiresHuman: the recorded park reason is the reviewer
 	// swarm's requires_human on the current head; ReviewerFinding is what
 	// the review found ("the reviewer marked this change high-risk"), and
@@ -349,7 +390,43 @@ type Input struct {
 	// anyway ("" when the park is an ordinary one the rule overrides).
 	HiveSuperseding        bool
 	HiveSupersederHardStop string
+	// Abandoned: the PR's stage record carries the idle clock's abandoned
+	// flag (governor.labels.stage.abandon_after): a contributor PR parked
+	// at 071 needs-author or at an adoption-stalled 085 with no outside
+	// activity past the threshold. AbandonedReason is the rendered reason
+	// with its age and original blocker ("abandoned 9d: check-failing:unit").
+	Abandoned       bool
+	AbandonedReason string
+	// HumanOnly names why the ask is a person's alone ("" = it is not):
+	// the structured human-only marker or label on an issue
+	// (gfi.HumanOnlyMarker, `human-only`), or a governor follow-up that
+	// carries a security review's hand-off to a person. The caller sets it;
+	// RuleHumanOnly keeps such an item parked for the owner instead of
+	// approving it for an agent that cannot act (hivecommons/hive#19229).
+	HumanOnly string
+	// SecurityRequiresPerson: the PR head's review aggregate says the
+	// security perspective itself routed it to a person
+	// (review.Aggregate.SecurityRequiresPerson), a structured field rather
+	// than the reviewer's wording.
+	SecurityRequiresPerson bool
+	// Irreversible: the ask cannot be undone (a delete, a force-push, a
+	// revocation). The delegate never auto-approves such an item; the caller
+	// may set it from the item's own framing, and the free-text guard in
+	// reversibleOption covers the common cases on its own.
+	Irreversible bool
 }
+
+// RuleHumanOnly keeps an item whose ask only a person can answer (a
+// security review routed to a person, a human-only marker) parked for the
+// owner: no default approve, no agent, needs-owner on it.
+const RuleHumanOnly = "person-only"
+
+// Human-only reasons the caller may set on Input.HumanOnly.
+const (
+	// HumanOnlySecurityReview: the security review routed the work to a
+	// person (on a PR head, or quoted by the governor follow-up it filed).
+	HumanOnlySecurityReview = "security review routed to a person"
+)
 
 // CIRed reports a head that is not green because a check failed (or none
 // ever reported), as opposed to one still waiting on running checks.
@@ -423,14 +500,31 @@ var (
 	flakyRE      = regexp.MustCompile(`(?i)\b(flak(?:y|e|iness)|intermittent(?:ly)? fail\w*|non-?deterministic test)\b`)
 	ratchetRE    = regexp.MustCompile(`(?i)\b(actionlint|ratchet|duplication (?:gate|threshold|check)|link[- ]?checker|allow-?list|lint gate|hygiene gate|shellcheck|yamllint|markdownlint)\b`)
 	proposalRE   = regexp.MustCompile(`(?i)\bacceptance criteria\b`)
-	hivePolicyRE = regexp.MustCompile(`(?i)\b(hive\.ya?ml|governance|security posture|hive (?:settings?|config(?:uration)?|policy|policies)|branch protection|CODEOWNERS|required checks?|autonomy level|acmm level|issue[_ ]filter|hive-filed|unacknowledged proposals?)\b`)
+	hivePolicyRE = regexp.MustCompile(`(?i)\b(hive\.ya?ml|governance|security posture|hive (?:settings?|config(?:uration)?|policy|policies)|CODEOWNERS|required checks?|autonomy level|acmm level|issue[_ ]filter|hive-filed|unacknowledged proposals?)\b`)
+	// ownerMarkersRE names subjects that are the owner's alone even when they
+	// read as work: a token, a secret, an RBAC/permission check, branch
+	// protection, Private Vulnerability Reporting, a repository setting, a
+	// credential or a rotation. Auto-approving one produces an "approved"
+	// label nobody can act on, so the delegate sets owner-only instead
+	// (hivecommons/hive#25600, #25271; historical #872, #3652, #621).
+	ownerMarkersRE = regexp.MustCompile(`(?i)\b(?:tokens?|secrets?|rbac|branch protection|private vulnerability reporting|repo(?:sitory)? settings?|credentials?|rotat(?:e|ed|ing|ion))\b`)
+	// ownerBodyMarkersRE is the body-side subset: bare "token" is left out
+	// because an issue body so often says "the hive's token cannot push …",
+	// which is a capability claim (CapabilityGap), not an owner ask
+	// (Danathar/goodreads-mcp#440). A token the owner must act on still names
+	// itself in the title, or as a secret/rotation/credential below.
+	ownerBodyMarkersRE = regexp.MustCompile(`(?i)\b(?:secrets?|rbac|branch protection|private vulnerability reporting|repo(?:sitory)? settings?|credentials?|rotat(?:e|ed|ing|ion))\b`)
 	// appPermissionRE preserves the park for App permissions that have no
 	// specific capability kind in the blocker ledger, and for free-text
 	// workflow headlines ("the App cannot push workflows") that name no
 	// permission or path shape the ledger's workflows rule recognises.
 	appPermissionRE = regexp.MustCompile(`(?i)\b(?:app(?: token)?|installation|github app)\b[^\n]{0,80}\b(?:cannot|can't|lacks?|missing|without|no)\b[^\n]{0,60}\b(?:workflows?|permissions?)\b`)
-	duplicateOfRE   = regexp.MustCompile(`(?i)\bduplicate of #(\d+)`)
-	blockedOnPRRE   = regexp.MustCompile(`(?i)\b(review backlog|blocked on (?:its|their|the) PR)\b`)
+	// prOwnerGrantTitleRE: a PR title that opens (after an emoji and a
+	// conventional-commit prefix) with a verb that grants or sets
+	// something, the only title shape that is an owner ask on a PR.
+	prOwnerGrantTitleRE = regexp.MustCompile(`(?i)^[^\pL\pN]*(?:[\pL\pN]+(?:\([^)]*\))?!?:\s*)?(?:add|grant|set|rotate|provision|create|regenerate|renew|re-?scope|revoke)\b`)
+	duplicateOfRE       = regexp.MustCompile(`(?i)\bduplicate of #(\d+)`)
+	blockedOnPRRE       = regexp.MustCompile(`(?i)\b(review backlog|blocked on (?:its|their|the) PR)\b`)
 )
 
 // Classifier labels.
@@ -519,12 +613,42 @@ func CapabilityGap(in Input) bool {
 		in.Kind == KindIssue && isCapability(firstLines(in.Body, 12))
 }
 
-// OwnerOnly reports a secrets / PAT / org-permission item.
+// ownerMarker reports an item whose subject is the owner's alone: a token,
+// secret, RBAC/permission check, branch protection, Private Vulnerability
+// Reporting, repository setting, credential or rotation. It is the explicit
+// owner-only short-circuit: such an item is never offered or auto-approved,
+// because only the owner can carry the change out.
+func ownerMarker(in Input) bool {
+	if in.Kind == KindPR {
+		asked := strings.Join(append([]string{in.Question}, in.Reasons...), "\n")
+		return ownerMarkersRE.MatchString(asked) ||
+			prOwnerGrantTitleRE.MatchString(in.Title) && ownerMarkersRE.MatchString(in.Title)
+	}
+	if ownerMarkersRE.MatchString(in.headline()) {
+		return true
+	}
+	return ownerBodyMarkersRE.MatchString(firstLines(in.Body, 12))
+}
+
+// OwnerOnly reports a secrets / PAT / org-permission item. On an issue the
+// title, question, park reasons and the body's opening lines are read. A PR
+// is a code change, so its title names its topic, not an ask: a PR titled
+// "credential stripping for http clients" is a code review, not "set the
+// secret named in the title" (hivecommons/hive#19226). A PR is owner-only
+// when the question or a park reason names a secret / PAT / permission, or
+// when its title leads with a grant verb ("Add org membership for bot").
 func OwnerOnly(in Input) bool {
+	if ownerMarker(in) {
+		return true
+	}
+	if in.Kind == KindPR {
+		asked := strings.Join(append([]string{in.Question}, in.Reasons...), "\n")
+		return secretsRE.MatchString(asked) || prOwnerGrantTitleRE.MatchString(in.Title) && secretsRE.MatchString(in.Title)
+	}
 	if secretsRE.MatchString(in.headline()) {
 		return true
 	}
-	return in.Kind == KindIssue && secretsRE.MatchString(firstLines(in.Body, 12))
+	return secretsRE.MatchString(firstLines(in.Body, 12))
 }
 
 func firstLines(s string, n int) string {
@@ -557,6 +681,21 @@ func ownerOnlyDecision(in Input, rationale string) Decision {
 	}
 }
 
+// humanOnlyDecision keeps an item parked for the owner: the ask is one no
+// delegate decision and no agent can answer, so approving it only sends it
+// to an agent that claims it and drops it again (hivecommons/hive#19229).
+func humanOnlyDecision(ref, why string) Decision {
+	text := "owner action required: " + ref + " needs a person (" + why + "); read it yourself, then decide it or close it"
+	return Decision{
+		Verdict: VerdictRecommendOnly, Rule: RuleHumanOnly, Text: text, KeepsPark: true,
+		Rationale: "the ask is a person's alone (" + why + "); a default approve would hand it to an agent that cannot act on it",
+		Actions: []Action{
+			{Kind: ActionLabelsAdd, Labels: []string{LabelNeedsOwner}},
+			{Kind: ActionRecommendOnly, Text: text},
+		},
+	}
+}
+
 func decideIssue(in Input) Decision {
 	ref := "#" + strconv.Itoa(in.Number)
 	if in.Advisory != nil {
@@ -579,6 +718,9 @@ func decideIssue(in Input) Decision {
 	}
 	if OwnerOnly(in) {
 		return ownerOnlyDecision(in, "secrets, PATs and org permissions are the owner's alone; the hive stops opening further failure issues for this root cause")
+	}
+	if why := strings.TrimSpace(in.HumanOnly); why != "" {
+		return humanOnlyDecision(ref, why)
 	}
 	if target := in.duplicateTarget(); target > 0 && target < in.Number {
 		text := fmt.Sprintf("Duplicate of #%d", target)
@@ -666,6 +808,17 @@ func operatorActionDecision(sr SelfReport, remedy string) Decision {
 	}
 }
 
+// ciPendingDecision declines to release a PR whose checks are still
+// running: nothing is written and the PR stays parked until they finish.
+func ciPendingDecision(ref string) Decision {
+	return Decision{
+		Verdict: VerdictRefused, Rule: RuleCIPending,
+		Text:      "wait on " + ref + ": CI is still running on the current head",
+		Rationale: "CI is still running on the current head, so there is nothing yet to approve; decide again once the checks finish",
+		KeepsPark: true,
+	}
+}
+
 // notNowDecision declines a hive-filed proposal that shows neither an
 // incident nor a recurrence: the reason is posted and the issue is closed
 // as not planned, the way a declined proposal leaves the tracker.
@@ -742,6 +895,19 @@ func decidePR(in Input) Decision {
 	if d, ok := decideHiveSuperseder(in, ref); ok {
 		return d
 	}
+	// A head the security review routed to a person is a person's to read,
+	// whatever else holds: no release, no fixer direction. The adopted-in-
+	// place branch below says the same in its own words
+	// (RuleAdoptedSecurityFinding), so it keeps that case.
+	if !in.AdoptedByHive {
+		why := strings.TrimSpace(in.HumanOnly)
+		if why == "" && in.SecurityRequiresPerson {
+			why = HumanOnlySecurityReview
+		}
+		if why != "" {
+			return humanOnlyDecision(ref, why)
+		}
+	}
 	if in.SentinelAlert {
 		if !in.TrustedAuthor {
 			return recommendOnly("sentinel-untrusted", "a sentinel alert on a PR from an author without write access is a human review", "review the sentinel finding on "+ref+" and remove the sentinel label if intended")
@@ -774,6 +940,18 @@ func decidePR(in Input) Decision {
 		if d, ok := decideCompeting(in, ref); ok {
 			return d
 		}
+	}
+	// A contributor PR the idle clock flagged abandoned: nothing the hive
+	// can do moves it, so a person closes it as stale or takes it over.
+	// Recommend-only; it never closes.
+	if d, ok := decideAbandoned(in, ref); ok {
+		return d
+	}
+	// A head whose only blocker left is a fork-guarded check: neither the
+	// fixer nor the author can turn it green, so the maintainer's step is
+	// recommended and the park kept (hivecommons/hive#14273).
+	if d, ok := decideForkGuard(in, ref); ok {
+		return d
 	}
 	// A PR the hive adopted in place is the hive's own to fix: the
 	// reviewer's finding and the head's blockers go to the fixer, never
@@ -811,7 +989,20 @@ func decidePR(in Input) Decision {
 		return d
 	}
 	if fix := fixList(in); len(fix) > 0 {
-		return fixThenMerge(fix)
+		return fixThenMerge(in, fix)
+	}
+	// CIRed is false while checks are merely pending, so fixList above names
+	// nothing for a head still running its checks; without this the two
+	// approvals below ("green head") fired on a head that was not green
+	// (hivecommons/hive#18889).
+	if in.CIPending {
+		return ciPendingDecision(ref)
+	}
+	// The approvals below are for a green head. fixList names every red
+	// check someone can fix, so a red head still here is red only on a fork
+	// guard: the maintainer's step, never an approval (hivecommons/hive#14273).
+	if in.CIRed() {
+		return forkGuardDecision(in, ref)
 	}
 	if in.IsSmall() || in.LowRiskPaths {
 		return releasePR("small-low-risk", "approve "+ref+": small, necessary, low-risk change on a green head", "small low-risk changes (CI pins, read-only RBAC, warning text, workflow hygiene) are approved once checked")
@@ -867,7 +1058,7 @@ func decideAdoptedByHive(in Input, ref string) (Decision, bool) {
 	if why := strings.TrimSpace(in.AdoptedPushRefused); why != "" {
 		return decideAdoptedPushRefused(in, ref, why, fix), true
 	}
-	text := "hive's fixer: " + strings.Join(fix, ", ") + " on " + ref + "; then it merges"
+	text := "hive's fixer: " + strings.Join(fix, ", ") + " on " + ref + "; " + in.thenMerges()
 	return Decision{
 		Verdict: VerdictDirection, Rule: RuleAdoptedFixer, Text: text,
 		Rationale: "the hive adopted " + ref + " in place and owns its branch, so the reviewer's finding is the hive's own fixer's to address — not the contributor's and not a person's (hivecommons/hive#15722)",
@@ -882,16 +1073,43 @@ func decideAdoptedByHive(in Input, ref string) (Decision, bool) {
 func decideAdoptedPushRefused(in Input, ref, why string, fix []string) Decision {
 	if in.ContributorOnline || in.ReworkPickedUp {
 		who := in.AuthorWord()
-		text := who + " is connected and the hive cannot push " + ref + " (" + why + "): " + strings.Join(fix, ", ") + " on " + ref + "; then it merges"
+		text := who + " is connected and the hive cannot push " + ref + " (" + why + "): " + strings.Join(fix, ", ") + " on " + ref + "; " + in.thenMerges()
 		return Decision{
 			Verdict: VerdictDirection, Rule: RuleReturnToContributor, Text: text,
 			Rationale: "the hive adopted " + ref + " but cannot push its branch — " + why + " — and " + who + " is connected, so the fix list goes back to them",
 			Actions:   []Action{decisionComment(text)},
 		}
 	}
+	step := ""
+	if guarded := in.ForkGuarded(); len(guarded) > 0 {
+		step = ", then acts on " + forkGuardCheckWords(guarded) + ","
+	}
 	return recommendOnly(RuleAdoptedPushRefused,
 		"the hive adopted "+ref+" but cannot push its branch — "+why+" — so its fixer cannot carry out a direction, and "+in.OfflineWording(),
-		"a maintainer pushes the fix to "+ref+" ("+strings.Join(fix, ", ")+") or closes it; the hive cannot")
+		"a maintainer pushes the fix to "+ref+" ("+strings.Join(fix, ", ")+")"+step+" or closes it; the hive cannot")
+}
+
+// RuleAbandonedStale: a contributor PR the idle clock flagged abandoned
+// (governor.labels.stage.abandon_after). The hive recommends closing it as
+// stale or a person taking it over and keeps the park; it never closes.
+const RuleAbandonedStale = "abandoned-stale"
+
+// decideAbandoned answers an abandoned contributor PR. A PR whose author's
+// relay has picked the rework up is not abandoned in fact, so it falls
+// through to the ordinary rules; so do the hive's own PRs, which never carry
+// the flag. Closing or taking over someone's work is the owner's call
+// (hivecommons/hive#17292), so the answer is always recommendOnly.
+func decideAbandoned(in Input, ref string) (Decision, bool) {
+	if in.Kind != KindPR || !in.Abandoned || in.HiveAuthored || in.ReworkPickedUp {
+		return Decision{}, false
+	}
+	why := strings.TrimSpace(in.AbandonedReason)
+	if why == "" {
+		why = "abandoned past the idle threshold"
+	}
+	return recommendOnly(RuleAbandonedStale,
+		ref+" is "+why+" — parked with no push, comment or review from anyone but the hive for longer than governor.labels.stage.abandon_after, and nothing the hive can push moves it; closing or taking over another author's work is a person's call",
+		"close "+ref+" as stale (say how to reopen), or have a person take it over; the hive does neither on its own"), true
 }
 
 // RuleHiveSuperseder is the owner's superseder rule: "if a pr is superseded
@@ -1057,12 +1275,22 @@ func decideReturnToAuthor(in Input, ref string) (Decision, bool) {
 	}
 	var parts []string
 	if len(fix) > 0 {
-		parts = append(parts, who+": "+strings.Join(fix, ", ")+" on "+ref+"; then it merges")
+		parts = append(parts, who+": "+strings.Join(fix, ", ")+" on "+ref+"; "+in.thenMerges())
 	}
 	if question != "" {
 		parts = append(parts, who+", the reviewer asked: "+question)
 	}
 	text := strings.Join(parts, " — ")
+	if len(fix) == 0 && len(in.ForkGuarded()) > 0 {
+		// Only the reviewer's question is the author's; the fork guard
+		// is a maintainer's step after it (hivecommons/hive#14273).
+		tail := in.thenMerges()
+		if strings.HasSuffix(text, "?") || strings.HasSuffix(text, ".") {
+			text += " " + strings.ToUpper(tail[:1]) + tail[1:]
+		} else {
+			text += "; " + tail
+		}
+	}
 	return Decision{
 		Verdict: VerdictDirection, Rule: RuleReturnToAuthor, Text: text,
 		Rationale: "a person pushed this PR themselves, so the hive asks that person instead of adopting the work (hivecommons/hive#15202)",
@@ -1072,8 +1300,8 @@ func decideReturnToAuthor(in Input, ref string) (Decision, bool) {
 
 // fixThenMerge is the direction for a head that is not mergeable yet: it
 // names the fix and nothing else.
-func fixThenMerge(fix []string) Decision {
-	text := strings.Join(fix, ", ") + "; keep the smallest reversible change, then it merges"
+func fixThenMerge(in Input, fix []string) Decision {
+	text := strings.Join(fix, ", ") + "; keep the smallest reversible change, " + in.thenMerges()
 	return Decision{
 		Verdict: VerdictDirection, Rule: "fix-then-merge", Text: text,
 		Rationale: "the head is not mergeable yet; the direction names the fix and nothing else",

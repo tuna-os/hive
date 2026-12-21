@@ -7,6 +7,7 @@ import (
 
 	itemblocker "github.com/hivecommons/hive/pkg/blocker"
 	"github.com/hivecommons/hive/pkg/stageengine"
+	"github.com/hivecommons/hive/pkg/stagelabels"
 )
 
 // hivecommons/hive#15099: a needs-human report that names a capability the
@@ -120,15 +121,21 @@ func TestIssueStageFactsCarryBlocker(t *testing.T) {
 	in := IssueStageInput{Repo: "hivecommons/hive", Number: 14976, Bucket: workBucketFiltered, Reason: issueNeedsHumanLabel,
 		Labels: []string{issueNeedsHumanLabel, HumanAckLabel, "stage/045-needs-decision"}}
 	f := issueFactsFrom(in, nil)
-	if f.Issue == nil || f.Issue.Blocker != string(itemblocker.CapabilityWorkflowsPermission) || f.Issue.BlockerShort != "App lacks workflows permission" {
+	if f.Issue == nil || f.Issue.Blocker != string(itemblocker.CapabilityWorkflowsPermission) || f.Issue.BlockerShort != "Workflow push permission blocked" {
 		t.Fatalf("facts = %+v", f.Issue)
 	}
 	if f.Issue.ApprovedDirectionLabel != HumanAckLabel || !f.Park.NeedsHuman {
 		t.Fatalf("facts = %+v park=%+v", f.Issue, f.Park)
 	}
 	d := stageengine.DeriveIssue(f)
-	if d.Reason != "blocked: App lacks workflows permission" || len(d.Clear) != 1 || d.Clear[0] != HumanAckLabel {
+	if d.Reason != "blocked: Workflow push permission blocked" || len(d.Clear) != 1 || d.Clear[0] != HumanAckLabel {
 		t.Fatalf("derived = %+v", d)
+	}
+	ref := f.Ref
+	ref.Source = "forgejo"
+	other := ForgeIssueStageFacts(in, ref, stagelabels.NewStore("", nil), nil, at)
+	if other.Issue.Blocker != "" || other.Issue.BlockerShort != "" {
+		t.Fatalf("same-numbered forge issue inherited GitHub blocker: %+v", other.Issue)
 	}
 }
 

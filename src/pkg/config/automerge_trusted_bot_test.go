@@ -72,6 +72,23 @@ func TestTrustedAuthorAutoMergeConfigDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+// The 085 comment names the first exclude label as what stops the tier
+// merging a PR whose reviewer question is open (hivecommons/hive#19421).
+func TestTrustedAuthorAutoMergeConfigHoldLabel(t *testing.T) {
+	for _, tc := range []struct {
+		labels []string
+		want   string
+	}{
+		{labels: nil, want: "hold"},
+		{labels: []string{" ", "do-not-merge", "hold"}, want: "do-not-merge"},
+		{labels: []string{}, want: ""},
+	} {
+		if got := (TrustedAuthorAutoMergeConfig{ExcludeLabels: tc.labels}).HoldLabel(); got != tc.want {
+			t.Fatalf("HoldLabel(%q) = %q, want %q", tc.labels, got, tc.want)
+		}
+	}
+}
+
 func TestContributorLaneAutoMergeConfigDefaultsAndValidation(t *testing.T) {
 	var cfg ContributorLaneAutoMergeConfig
 	if !cfg.IsEnabled() {
@@ -196,6 +213,41 @@ func TestDependencyBotAdoptAutoMergeConfigDefaultsOffAndRoundTrips(t *testing.T)
 		t.Fatal(err)
 	}
 	if strings.Contains(string(out), "dependency_bot_adopt") {
+		t.Fatalf("the default (off) must not be written to hive.yaml:\n%s", out)
+	}
+}
+
+func TestDependencyBotRedIssueAutoMergeConfigDefaultsOffAndRoundTrips(t *testing.T) {
+	var a AutoMergeConfig
+	if a.DependencyBotRedIssue.IsEnabled() {
+		t.Fatal("auto_merge.dependency_bot_red_issue.enabled must default off")
+	}
+	if err := yaml.Unmarshal([]byte("dependency_bot_red_issue:\n  enabled: true\n"), &a); err != nil {
+		t.Fatal(err)
+	}
+	if !a.DependencyBotRedIssue.IsEnabled() {
+		t.Fatal("explicit auto_merge.dependency_bot_red_issue.enabled: true must enable the issue filing")
+	}
+	if a.DependencyBotAdopt.IsEnabled() {
+		t.Fatal("dependency_bot_red_issue must not turn dependency_bot_adopt on")
+	}
+	out, err := yaml.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back AutoMergeConfig
+	if err := yaml.Unmarshal(out, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !back.DependencyBotRedIssue.IsEnabled() {
+		t.Fatalf("auto_merge.dependency_bot_red_issue.enabled lost on a YAML round trip:\n%s", out)
+	}
+	var off AutoMergeConfig
+	out, err = yaml.Marshal(off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "dependency_bot_red_issue") {
 		t.Fatalf("the default (off) must not be written to hive.yaml:\n%s", out)
 	}
 }

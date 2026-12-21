@@ -15,6 +15,21 @@
       return `https://github.com/${encodeURIComponent(String(username || ''))}`;
     }
 
+    /* Canonical avatar IMAGE url for a github.com login. The old form,
+       github.com/<login>.png, answered with a 302 to
+       avatars.githubusercontent.com — a cross-origin redirect Safari and
+       Chrome refuse for image loads ("Origin ... is not allowed by
+       Access-Control-Allow-Origin"), which broke every avatar — and for a
+       login with no github.com account (probe or synthetic hive identities)
+       it 404ed on every load. The CDN form serves the image directly, and
+       serves a generated identicon rather than 404 for an unknown login.
+       px, when given, requests a square render of that size (?s=). */
+    function ghAvatarURL(username, px) {
+      let u = `https://avatars.githubusercontent.com/${encodeURIComponent(String(username || ''))}`;
+      if (px) u += `?s=${px}`;
+      return u;
+    }
+
     /* Wrap avatar markup in a profile anchor.
 
        display:inline-block with line-height:0 stops the anchor contributing a
@@ -34,9 +49,10 @@
 
     /* Round avatar <img>, at the given rendered size in CSS pixels. src may be
        an explicit avatar_url from the API (GitHub's CDN URL, not derivable from
-       the login) or, when that is absent, github.com/<login>.png. onerror hides
-       a 404 rather than leaving a broken-image glyph — which would read as a
-       dead control now that the image is inside a link. */
+       the login) or, when that is absent, the canonical avatar CDN url
+       (ghAvatarURL). onerror hides a failed load rather than leaving a
+       broken-image glyph — which would read as a dead control now that the
+       image is inside a link. */
     function avatarImg(src, px, extraStyle) {
       return `<img src="${esc(src)}" alt="" width="${px}" height="${px}" ` +
         `style="width:${px}px;height:${px}px;border-radius:50%;vertical-align:middle;` +
@@ -46,8 +62,41 @@
     /* The common case: a linked, round avatar for a github.com login. avatarURL
        is optional and wins when present. */
     function linkedAvatar(username, px, label, avatarURL, extraStyle) {
-      const src = avatarURL || `${ghProfileURL(username)}.png`;
+      const src = avatarURL || ghAvatarURL(username);
       return avatarProfileLink(username, label, avatarImg(src, px, extraStyle));
+    }
+
+    /* A tracker row's clanker face: the contributor whose relay is running the
+       agent, drawn in the slot the robot glyph used to occupy. The operator
+       asked to see WHO is acting without hovering (#22383 extended).
+
+       Deliberately NOT linked. The face sits inside the row's own link (the
+       #number chip) or inside the chevron, and a second anchor inside those
+       would nest one interactive element in another. The row's title already
+       names the person; this only has to show the face.
+
+       Only a login we actually HAVE is drawn. A contributor id (c-<hex>) is a
+       relay identity, not a GitHub account, and there is no avatar URL to
+       derive from it - so a row that knows only the id keeps the existing
+       glyph. On a load error the image is swapped back to that same glyph by
+       the hamFaceFallback handler (data-face-* carries what the fallback
+       needs), never left as a hole or a broken-image icon. */
+    const CLANKER_FACE_PX = 13;
+    function clankerFace(kind, login, cls, label, px) {
+      const name = String(login || '').trim().replace(/^@/, '');
+      const size = Number(px) || CLANKER_FACE_PX;
+      const face = String(kind) === 'clanker' && name && typeof ghAvatarURL === 'function';
+      if (!face) return typeof stageTrackerIcon === 'function' ? stageTrackerIcon(kind, cls, label) : '';
+      const title = String(label || '') || `@${name}'s clanker`;
+      // 2x requested: the rendered slot is 12-13px on a retina dashboard and a
+      // 1x face is visibly soft beside the 1.5px-stroke glyphs around it.
+      // The round crop and baseline nudge live in the .ham-face rule
+      // (tracker.css), not inline: the style ratchet only goes down.
+      return `<img class="${esc(cls || '')} ham-face" src="${esc(ghAvatarURL(name, size * 2))}" ` +
+        `alt="" title="${esc(title)}" width="${size}" height="${size}" loading="lazy" decoding="async" ` +
+        `referrerpolicy="no-referrer" data-error-action="hamFaceFallback" ` +
+        `data-face-kind="${esc(String(kind))}" data-face-class="${esc(cls || '')}" ` +
+        `data-face-label="${esc(title)}">`;
     }
 
     /* identityKeyProvider classifies a raw identity key by its prefix —
@@ -94,6 +143,12 @@
     // Cache the last fetched contributor list for re-rendering on filter change
     let _cachedContributors = [];
     let _contributorFetchID = 0;
+    // Clanker grant state for the contributor cards. The server sends this
+    // block only to a verified owner; null means "no card control". The grant
+    // list is flattened into a Map once per fetch so a card costs one lookup
+    // however many grants the hive has.
+    let _clankerAgent = null;
+    let _clankerGrantsByLogin = new Map();
 
     const CONTRIBUTOR_FILTER_ALL = 'all';
     const CONTRIBUTOR_FILTER_ACTIVE = 'active';
@@ -162,6 +217,17 @@
         const data = await res.json();
         if (requestID !== _contributorFetchID) return;
         if (!Array.isArray(data.contributors)) throw new Error('Invalid contributor roster');
+        const clankerStats = (data.clanker_stats && typeof data.clanker_stats === 'object') ? data.clanker_stats : {};
+        data.contributors.forEach(c => { c.clanker_stats = clankerStats[String(c.github_username || '').toLowerCase()] || null; });
+        _clankerAgent = (data.clanker_agent && typeof data.clanker_agent === 'object') ? data.clanker_agent : null;
+        _clankerGrantsByLogin = new Map();
+        if (_clankerAgent) {
+          const grants = (_clankerAgent.grants && typeof _clankerAgent.grants === 'object') ? _clankerAgent.grants : {};
+          Object.keys(grants).forEach(login => {
+            const roles = Array.isArray(grants[login]) ? grants[login] : [];
+            _clankerGrantsByLogin.set(String(login).toLowerCase(), new Set(roles.map(r => String(r || '').toLowerCase())));
+          });
+        }
         _cachedContributors = data.contributors;
         renderContributorFilters(_cachedContributors);
         renderContributors(_cachedContributors);
@@ -284,6 +350,43 @@
       });
     }
 
+    /* Clanker MTTR and rework (hivecommons/hive#20604): all-time and the last
+       30 days, each with its sample size n. Under CLANKER_LOW_SAMPLE_N the
+       value stays and gets a "low sample" hint. */
+    const CLANKER_LOW_SAMPLE_N = 5;
+    function clankerDuration(sec) {
+      const m = Math.round((Number(sec) || 0) / 60);
+      if (m < 60) return m + 'm';
+      const h = m / 60;
+      if (h < 48) return (Math.round(h * 10) / 10) + 'h';
+      return (Math.round(h / 24 * 10) / 10) + 'd';
+    }
+    function clankerWindowText(w, kind) {
+      if (!w) return 'n/a';
+      const n = kind === 'mttr' ? (Number(w.n) || 0) : (Number(w.rework_n) || 0);
+      if (!n) return 'n/a';
+      const low = n < CLANKER_LOW_SAMPLE_N ? ' (low sample)' : '';
+      if (kind === 'mttr') return `${clankerDuration(w.mttr_median_s)} n=${n}${low}`;
+      return `mean ${Number(w.rework_mean) || 0} / median ${Number(w.rework_median) || 0} (CI ${Number(w.rework_ci) || 0}, review ${Number(w.rework_review) || 0}) n=${n}${low}`;
+    }
+    function clankerStatsCell(st, kind) {
+      if (!st || !st.all_time) return '<span class="text-muted">n/a</span>';
+      const all = clankerWindowText(st.all_time, kind);
+      const recent = clankerWindowText(st.last_30d, kind);
+      const since = (kind !== 'mttr' && st.rework_since) ? `\nRework tracked since ${st.rework_since}` : '';
+      return `<span class="contrib-clanker-stat" title="${esc('All-time: ' + all + '\nLast 30 days: ' + recent + since)}">${esc(all)}<br><span class="text-muted">30d: ${esc(recent)}</span></span>`;
+    }
+    function contributorClankerStatsBadge(c) {
+      const st = c && c.clanker_stats;
+      if (!st || !st.all_time) return '';
+      const prs = (Array.isArray(st.prs) ? st.prs : []).slice(0, 10)
+        .map(r => `${r.repo}#${r.pr} ${r.state}${r.mttr_s ? ' in ' + clankerDuration(r.mttr_s) : ''} · rework CI ${r.rework_ci || 0}, review ${r.rework_review || 0}${r.rework_tracked ? '' : ' (not tracked)'}`)
+        .join('\n');
+      const closed = Number(st.all_time.closed) || 0;
+      const tip = `MTTR all-time: ${clankerWindowText(st.all_time, 'mttr')}\nMTTR 30d: ${clankerWindowText(st.last_30d, 'mttr')}\nRework all-time: ${clankerWindowText(st.all_time, 'rework')}\nRework 30d: ${clankerWindowText(st.last_30d, 'rework')}\nClosed or abandoned: ${closed}${prs ? '\n\n' + prs : ''}`;
+      return `<span class="contrib-clanker-stats" title="${esc(tip)}">MTTR ${esc(clankerWindowText(st.all_time, 'mttr'))} · Rework ${esc(st.all_time.rework_n ? String(Number(st.all_time.rework_mean) || 0) + '/PR' : 'n/a')}${closed ? ' · Closed ' + closed : ''}</span>`;
+    }
+
     function contributorAbandonedBadge(c) {
       const count = Number(c.abandoned) || 0;
       if (count <= 0) return '';
@@ -291,6 +394,238 @@
         .sort((a, b) => String(b.at || '').localeCompare(String(a.at || ''))).slice(0, 5);
       const tooltip = recent.map(r => `${r.repo}#${r.pr} → ${r.adopted_into_pr ? '#' + r.adopted_into_pr : 'in-place'} · ${r.reason || 'unknown'} · ${r.at || 'unknown time'}`).join('\n') || 'PRs adopted by the hive';
       return `<span class="contrib-abandoned" title="${esc(tooltip)}">Abandoned ${count}</span>`;
+    }
+
+    // The repositories this contributor is not offered tasks from right now,
+    // because their agent could not push to their fork there (repo_push_holds
+    // on GET /api/contributors). One row per hold; the reported reason and the
+    // fix are in the tooltip.
+    function contributorPushHolds(c) {
+      const holds = Array.isArray(c.repo_push_holds) ? c.repo_push_holds : [];
+      return holds.map(h => {
+        const until = h.until ? formatDashboardDateTime(h.until, undefined, h.until) : 'it is lifted';
+        const count = Number(h.count) || 0;
+        const pr = Number(h.pr_number) || 0;
+        const tooltip = (h.reason ? 'Reported: ' + h.reason + '\n' : '') + (pr > 0 ?
+          'Rework on this PR is held until the hold ends. Check the contributor’s write access to the PR branch.' :
+          'Not offered tasks from this repository until the hold ends: the agent could not push to the fork. ' +
+          'The contributor fixes it by syncing the fork (Sync fork on the fork\'s GitHub page) or by giving the token the workflow scope: gh auth refresh -h github.com -s workflow');
+        return `<div class="contrib-push-hold" title="${esc(tooltip)}">Push hold: ${esc(String(h.repo || ''))}${pr > 0 ? '#' + pr : ''} until ${esc(String(until))}${count > 1 ? ' (hold ' + count + ')' : ''}</div>`;
+      }).join('');
+    }
+
+    // A live relay whose GitHub token lacks the workflow scope (#23930): it
+    // cannot push a branch that carries upstream workflow changes, and the
+    // hive cannot sync its fork when the fork is behind on one.
+    function contributorWorkflowScope(c) {
+      if (c.can_update_workflows !== false) return '';
+      const tooltip = 'The relay reported at start that its GitHub token has no workflow scope. ' +
+        'Pushes and fork syncs that touch .github/workflows/ are refused until the contributor runs: gh auth refresh -h github.com -s workflow';
+      return `<div class="contrib-push-hold" title="${esc(tooltip)}">Token lacks the workflow scope</div>`;
+    }
+
+    // The holds that keep this contributor from being offered any task right
+    // now because their provider account is out of quota (quota_holds on
+    // GET /api/contributors), one row per relay session; the reported reason
+    // is in the tooltip.
+    function contributorQuotaHolds(c) {
+      const holds = Array.isArray(c.quota_holds) ? c.quota_holds : [];
+      return holds.map(h => {
+        const until = h.until ? formatDashboardDateTime(h.until, undefined, h.until) : 'it is lifted';
+        const count = Number(h.count) || 0;
+        const tooltip = (h.reason ? 'Reported: ' + h.reason + '\n' : '') +
+          'Not offered any task until then: the provider says the account is out of quota. ' +
+          (h.reset_stated ? 'The time is the reset the provider gave. ' : 'The provider gave no reset time the hive could read, so this is when the hive tries again. ') +
+          'A task that completes with something to show for it lifts the hold. Tasks that failed this way were not counted as failures of their issues.';
+        return `<div class="contrib-quota-hold" title="${esc(tooltip)}">Out of provider quota until ${esc(String(until))}${count > 1 ? ' (hold ' + count + ')' : ''}${h.session ? ' · session ' + esc(String(h.session)) : ''}</div>`;
+      }).join('');
+    }
+
+    /* ---- Clanker role grants on a contributor card -----------------------
+       An owner grants a Clanker role to one identity here, without leaving
+       the Contributors section. The data comes from the owner-only
+       clanker_agent block of /api/contributors, and every write goes through
+       the settings panel's own PUT /api/config/governor/hub, which is
+       owner-only on the server. A role that hub.clanker_agent_roles does not
+       permit is shown disabled with the reason; ticking it there is refused
+       and nothing else is offered, so the card points at Settings -> Hub
+       instead of failing silently. The trust floor is stated up front: a tick
+       for a below-floor identity saves (the grant is real) but admission
+       still refuses the claim until the tier reaches the floor. */
+    const CONTRIB_CLANKER_TIER_RANK = { newcomer: 0, advisor: 0, contributor: 1, trusted: 2, merger: 3 };
+
+    function contributorCanGrantClankerRole() {
+      return _clankerAgent !== null &&
+        typeof dashboardRoleAtLeast === 'function' &&
+        dashboardRoleAtLeast(window._hiveRole || 'read', 'owner');
+    }
+
+    function contributorClankerGranted(login) {
+      return _clankerGrantsByLogin.get(String(login || '').toLowerCase()) || new Set();
+    }
+
+    function contributorClankerSection(c, login) {
+      if (!login || !contributorCanGrantClankerRole()) return '';
+      const available = Array.isArray(_clankerAgent.roles_available) ? _clankerAgent.roles_available : [];
+      const permitted = new Set((Array.isArray(_clankerAgent.roles_permitted) ? _clankerAgent.roles_permitted : [])
+        .map(r => String(r || '').toLowerCase()));
+      const floors = (_clankerAgent.role_floors && typeof _clankerAgent.role_floors === 'object') ? _clankerAgent.role_floors : {};
+      const granted = contributorClankerGranted(login);
+      // With no configured role and no grant there is nothing to show. A
+      // stale grant for a role that is no longer available still renders, so
+      // the owner can remove it from the card.
+      if (!available.length && !granted.size) return '';
+      const tier = String(c.trust_tier || '').toLowerCase();
+      const tierRank = CONTRIB_CLANKER_TIER_RANK[tier] === undefined ? 0 : CONTRIB_CLANKER_TIER_RANK[tier];
+      const rows = available.map(rawRole => {
+        const role = String(rawRole || '').toLowerCase();
+        if (!role) return '';
+        const roleEsc = esc(role);
+        const isPermitted = permitted.has(role);
+        const isGranted = granted.has(role);
+        const floor = String(floors[role] || 'trusted').toLowerCase();
+        const belowFloor = tierRank < (CONTRIB_CLANKER_TIER_RANK[floor] === undefined ? 2 : CONTRIB_CLANKER_TIER_RANK[floor]);
+        let note;
+        if (!isPermitted) {
+          note = 'not permitted yet: enable it in Settings > Hub > ClankeR-run hive agent roles';
+        } else if (belowFloor) {
+          note = 'needs trust tier ' + esc(floor) + '; this identity is ' + esc(tier || 'newcomer') +
+            ', so the grant is saved but admission refuses the claim until the tier reaches ' + esc(floor);
+        } else {
+          note = 'may run this role in a ClankeR';
+        }
+        const inputId = esc(contributorClankerInputID(login, role));
+        return '<div class="clanker-role-option contrib-clanker-row">' +
+          '<input type="checkbox" data-ux-tier="advanced" id="' + inputId + '"' +
+          (isGranted ? ' checked' : '') +
+          (isPermitted ? '' : ' disabled') +
+          ' data-change-action="setContributorClankerGrant" data-arg0="' + esc(login) + '" data-arg1="' + roleEsc + '" data-arg-types="s,s,c"' +
+          ' aria-describedby="' + inputId + '-note">' +
+          '<label for="' + inputId + '">' + roleEsc + '</label>' +
+          '<span class="clanker-role-note" id="' + inputId + '-note">' + note + '</span>' +
+          '</div>';
+      }).join('');
+      const chips = Array.from(granted).sort()
+        .map(role => {
+          const roleEsc = esc(role);
+          return '<span class="clanker-grant-chip">' + roleEsc +
+            '<button type="button" data-ux-tier="advanced" class="clanker-grant-remove" data-action="removeContributorClankerGrant"' +
+            ' data-arg0="' + esc(login) + '" data-arg1="' + roleEsc + '" data-arg-types="s,s"' +
+            ' aria-label="Remove grant for ' + esc(login) + ' to run ' + roleEsc + '">✕</button></span>';
+        }).join('');
+      // Collapsed on every first render (the open set is session-only, never
+      // persisted), and kept open across the re-render a grant or revoke
+      // triggers, so an edit does not eject the operator from the section.
+      const bodyID = contributorClankerRolesBodyID(login);
+      const open = _clankerRolesOpen.has(String(login || '').toLowerCase());
+      // The summary is what a collapsed operator decides on: how many grants
+      // exist out of how many roles, and any grant that is saved but cannot be
+      // admitted yet, which must not read as "all fine".
+      const notPermitted = Array.from(granted).filter(r => !permitted.has(r)).length;
+      const summary = granted.size + ' granted of ' + available.length +
+        (notPermitted ? ' · ' + notPermitted + ' not permitted yet' : '');
+      return '<div class="contrib-clanker" data-contrib-clanker-login="' + esc(login) + '">' +
+        '<button type="button" class="contrib-clanker-toggle" data-ux-tier="advanced"' +
+        ' data-action="toggleContributorClankerRoles" data-arg0="' + esc(login) + '"' +
+        ' aria-expanded="' + (open ? 'true' : 'false') + '" aria-controls="' + esc(bodyID) + '">' +
+        '<span class="contrib-clanker-caret" aria-hidden="true">' + (open ? '▾' : '▸') + '</span>' +
+        '<span class="contrib-clanker-title">ClankeR agent roles</span>' +
+        '<span class="contrib-clanker-summary">' + esc(summary) + '</span>' +
+        '</button>' +
+        '<div class="contrib-clanker-body" id="' + esc(bodyID) + '"' + (open ? '' : ' hidden') + '>' +
+        (chips
+          ? '<div class="clanker-grants">' + chips + '</div>'
+          : '<div class="clanker-help">No role granted. Ticking one lets this identity run that hive agent inside its ClankeR.</div>') +
+        '<div class="clanker-settings">' + rows + '</div>' +
+        '</div></div>';
+    }
+
+    // contributorClankerWrite PUTs the whole grant list through the settings
+    // endpoint (there is no third endpoint). The list is rebuilt from the
+    // server's flattened map, so a save never drops another identity's grant.
+    async function contributorClankerWrite(login, role, granted) {
+      login = String(login || '').trim().toLowerCase();
+      role = String(role || '').trim().toLowerCase();
+      if (!login || !role || !_clankerAgent) return;
+      const grants = [];
+      _clankerGrantsByLogin.forEach((roles, otherLogin) => {
+        roles.forEach(r => {
+          if (otherLogin === login && r === role) return;
+          grants.push({ login: otherLogin, role: r });
+        });
+      });
+      if (granted) grants.push({ login: login, role: role });
+      grants.sort((a, b) => (a.role === b.role ? (a.login < b.login ? -1 : a.login > b.login ? 1 : 0) : (a.role < b.role ? -1 : 1)));
+      try {
+        const res = await fetch('/api/config/governor/hub', {
+          method: 'PUT',
+          headers: _inceptionAuthHeaders(),
+          body: JSON.stringify({ clanker_agent_grants: grants }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          await hiveAlert('Failed to save the ClankeR grant: ' + (err.error || res.statusText));
+          return;
+        }
+        const roles = _clankerGrantsByLogin.get(login) || new Set();
+        if (granted) roles.add(role); else roles.delete(role);
+        if (roles.size) _clankerGrantsByLogin.set(login, roles); else _clankerGrantsByLogin.delete(login);
+        renderContributors(_cachedContributors);
+        restoreContributorClankerFocus(login, role);
+      } catch (e) {
+        await hiveAlert('Error saving the ClankeR grant: ' + e.message);
+      }
+    }
+
+    function setContributorClankerGrant(login, role, granted) {
+      contributorClankerWrite(login, role, granted === true);
+    }
+
+    function removeContributorClankerGrant(login, role) {
+      contributorClankerWrite(login, role, false);
+    }
+
+    // Which identities' role list the operator has opened in THIS page. It is
+    // deliberately not persisted: a reload starts collapsed. It exists so the
+    // re-render after a grant or revoke can keep the section open.
+    const _clankerRolesOpen = new Set();
+
+    function contributorClankerRolesBodyID(login) {
+      return 'contrib-clanker-roles-' + String(login || '').toLowerCase();
+    }
+
+    // toggleContributorClankerRoles flips the disclosure. The button carries
+    // aria-expanded and the body carries hidden, so a screen reader and the
+    // keyboard get the same answer as the eye; Enter and Space work because it
+    // is a real <button>.
+    function toggleContributorClankerRoles(login) {
+      login = String(login || '').trim().toLowerCase();
+      if (!login) return;
+      const bodyID = contributorClankerRolesBodyID(login);
+      const body = document.getElementById(bodyID);
+      const btn = document.querySelector('.contrib-clanker-toggle[aria-controls="' + bodyID + '"]');
+      const open = !(btn && btn.getAttribute('aria-expanded') === 'true');
+      if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      const caret = btn && btn.querySelector ? btn.querySelector('.contrib-clanker-caret') : null;
+      if (caret) caret.textContent = open ? '▾' : '▸';
+      if (body) body.hidden = !open;
+      if (open) _clankerRolesOpen.add(login);
+      else _clankerRolesOpen.delete(login);
+    }
+
+    // contributorClankerInputID names one role's checkbox. The id is derived
+    // here and used both in the markup and in the focus restore, so the
+    // restore never has to search the document by a quoted attribute.
+    function contributorClankerInputID(login, role) {
+      return 'contrib-clanker-' + String(login || '').toLowerCase() + '-' + String(role || '').toLowerCase();
+    }
+
+    // restoreContributorClankerFocus puts keyboard focus back on the role's
+    // checkbox after the re-render (both a toggle and a removal re-render the
+    // grid, and losing focus would send a keyboard user back to the top).
+    function restoreContributorClankerFocus(login, role) {
+      const el = document.getElementById(contributorClankerInputID(login, role));
+      if (el && typeof el.focus === 'function') el.focus();
     }
 
     function renderContributors(contributors) {
@@ -369,14 +704,19 @@
             <div style="display:flex;flex-wrap:wrap;gap:var(--sp-6);margin-bottom:var(--sp-3);font-size:0.8rem;color:var(--muted)">
               <span>Completed: <strong class="text-default">${c.total_tasks_completed || 0}</strong></span>
               ${contributorAbandonedBadge(c)}
+              ${contributorClankerStatsBadge(c)}
               <span>Failed: <strong style="color:${(c.total_tasks_failed || 0) > 0 ? 'var(--red)' : 'var(--fg)'}">${c.total_tasks_failed || 0}</strong></span>
             </div>
+            ${contributorQuotaHolds(c)}
+            ${contributorPushHolds(c)}
+            ${contributorWorkflowScope(c)}
             ${(c.active_tasks && c.active_tasks.length > 0) ? '<div style="font-size:0.65rem;color:var(--muted);margin-bottom:var(--sp-1);font-weight:600">Current tasks</div>' + c.active_tasks.map(t => `<div style="font-size:var(--fs-sm);color:var(--muted);margin-bottom:var(--sp-2);padding:6px 10px;background:rgba(56,139,253,0.08);border:1px solid rgba(56,139,253,0.2);border-radius:var(--r-sm);word-wrap:break-word;overflow-wrap:break-word"><span class="text-info">${esc(t.kind)}</span> <a href="https://github.com/${esc(t.repo)}/issues/${t.number}" target="_blank" rel="noopener" style="color:var(--blue);text-decoration:underline;font-weight:600">${esc(t.repo)}#${t.number} ↗</a> — ${esc(t.title)}</div>`).join('') : (c.current_task ? `<div style="font-size:0.65rem;color:var(--muted);margin-bottom:var(--sp-1);font-weight:600">Current task</div><div style="font-size:var(--fs-sm);color:var(--muted);margin-bottom:10px;padding:8px 10px;background:rgba(56,139,253,0.08);border:1px solid rgba(56,139,253,0.2);border-radius:var(--r-sm);word-wrap:break-word;overflow-wrap:break-word"><span class="text-info">${esc(c.current_task.kind)}</span> <a href="https://github.com/${esc(c.current_task.repo)}/issues/${c.current_task.number}" target="_blank" rel="noopener" style="color:var(--blue);text-decoration:underline;font-weight:600">${esc(c.current_task.repo)}#${c.current_task.number} ↗</a> — ${esc(c.current_task.title)}</div>` : (c.last_completed_task ? `<div style="font-size:0.65rem;color:var(--muted);margin-bottom:var(--sp-1);font-weight:600">Last completed</div><div style="font-size:var(--fs-sm);color:var(--muted);margin-bottom:10px;padding:6px 10px;background:rgba(34,197,94,0.08);border:1px solid rgba(34,197,94,0.2);border-radius:var(--r-sm);word-wrap:break-word;overflow-wrap:break-word"><span class="text-success">${esc(c.last_completed_task.kind)}</span> <a href="https://github.com/${esc(c.last_completed_task.repo)}/issues/${c.last_completed_task.number}" target="_blank" rel="noopener" style="color:var(--green);text-decoration:underline">${esc(c.last_completed_task.repo)}#${c.last_completed_task.number} ↗</a> — ${esc(c.last_completed_task.title)}</div>` : (c.active ? '<div style="font-size:var(--fs-sm);color:var(--green);margin-bottom:10px">Idle — waiting for task</div>' : '')))}
             ${c.sessions > 1 ? `<div style="font-size:0.7rem;color:var(--muted);margin-bottom:var(--sp-3)">${c.sessions} active sessions</div>` : ''}
             <div style="display:flex;gap:var(--sp-4);align-items:center;font-size:var(--fs-sm)">
               <select data-change-action="changeContributorTier" data-arg0="${esc(c.contributor_id)}" data-arg-types="s,v" style="background:var(--card-bg);color:var(--fg);border:1px solid var(--border);border-radius:var(--r-sm);padding:var(--sp-1) var(--sp-3);font-size:var(--fs-sm)">${tierOptions}</select>
               <button class="hv-btn btn-danger btn-sm" data-action="revokeContributor" data-arg0="${esc(c.contributor_id)}">Revoke</button>
             </div>
+            ${contributorClankerSection(c, login)}
           </div>`;
         }).join('');
         // min(500px,100%) so the track can collapse below 500px. Plain
@@ -460,10 +800,10 @@
       const rows = entries.map(e => {
         /* The face links to the profile; the @username beside it is plain text
            now that the avatar carries the same destination. An entry with no
-           avatar_url still falls back to github.com/<login>.png, so the grey
-           circle is only for entries with no username at all — and that one is
-           deliberately NOT wrapped in an anchor, since there is no profile to
-           point at. */
+           avatar_url still falls back to the canonical avatar CDN url, so the
+           grey circle is only for entries with no username at all — and that
+           one is deliberately NOT wrapped in an anchor, since there is no
+           profile to point at. */
         const avatarHtml = e.github_username
           ? linkedAvatar(e.github_username, CONTRIBUTOR_AVATAR_PX, `@${e.github_username}`, e.avatar_url)
           : `<span style="display:inline-block;width:${CONTRIBUTOR_AVATAR_PX}px;height:${CONTRIBUTOR_AVATAR_PX}px;border-radius:50%;background:var(--border)"></span>`;
@@ -476,6 +816,8 @@
           <td class="contrib-lb-num" title="Run stage completions credited to this contributor (#8349)">${leaderboardStagesText(e)}</td>
           <td class="contrib-lb-num contrib-lb-failed${(e.tasks_failed || 0) > 0 ? ' has-failures' : ''}">${e.tasks_failed || 0}</td>
           <td class="contrib-lb-num">${e.abandoned || 0}</td>
+          <td class="contrib-lb-stat">${clankerStatsCell(e.clanker_stats, 'mttr')}</td>
+          <td class="contrib-lb-stat">${clankerStatsCell(e.clanker_stats, 'rework')}</td>
         </tr>`;
       }).join('');
       setIfChanged(panel, `<div style="background:var(--card-bg);border:1px solid var(--border);border-radius:8px;overflow:hidden">
@@ -489,6 +831,8 @@
             <th class="contrib-lb-num">Stages</th>
             <th class="contrib-lb-num">Failed</th>
             <th class="contrib-lb-num">Abandoned</th>
+            <th title="Median time from grabbing an issue to the merge of its PR">MTTR</th>
+            <th title="Pushes after a red CI or a review kickback, per merged PR">Rework</th>
           </tr></thead>
           <tbody>${rows}</tbody>
         </table>
@@ -567,8 +911,49 @@
         return summary + '<div>Online contributor names unavailable</div>';
       }
       if (!logins.length) return summary + '<div>No contributors online</div>';
+      // Guarded: test harnesses lift this function by name without the row
+      // renderer, and a plain login line is the correct degraded output.
+      const row = typeof contributorsOnlineRow === 'function'
+        ? (login) => contributorsOnlineRow(login, pool)
+        : (login) => '<li>@' + esc(login) + '</li>';
       return summary + '<div>Online contributors</div><ul class="contributor-online-ids">' +
-        logins.map(login => '<li>@' + esc(login) + '</li>').join('') + '</ul>';
+        logins.map(row).join('') + '</ul>';
+    }
+
+    // One online contributor in the left menu's hover: face, login, relay id,
+    // then the two numbers the operator asked for - what they are working on
+    // right now and how much they have completed. The counts come from the
+    // pool status map (api_contribute.go), so no extra request is made.
+    //
+    // A count the server does not report is omitted rather than rendered as
+    // 0: "unknown" and "none" are different answers, and a contributor who
+    // has completed nothing is simply absent from completed_by_login.
+    const CONTRIBUTORS_ONLINE_AVATAR_PX = 16;
+    function contributorsOnlineRow(login, pool) {
+      const key = String(login || '').toLowerCase();
+      const pickInt = (field) => {
+        const m = pool && pool[field];
+        const v = m && typeof m === 'object' ? m[key] : undefined;
+        const n = Number(v);
+        return v !== undefined && v !== null && Number.isFinite(n) ? n : NaN;
+      };
+      const ids = pool && pool.id_by_login;
+      const id = ids && typeof ids === 'object' && ids[key] ? String(ids[key]) : '';
+      const work = pickInt('working_by_login');
+      const done = pickInt('completed_by_login');
+      // A login is always known here, so the CDN identicon is the fallback
+      // rather than a missing URL: ghAvatarURL serves one for any login.
+      const face = typeof avatarImg === 'function' && typeof ghAvatarURL === 'function'
+        ? avatarImg(ghAvatarURL(key, CONTRIBUTORS_ONLINE_AVATAR_PX * 2), CONTRIBUTORS_ONLINE_AVATAR_PX, 'margin-right:var(--sp-1)')
+        : '';
+      const facts = [];
+      if (Number.isFinite(work)) facts.push(work + ' working');
+      if (Number.isFinite(done)) facts.push(done + ' completed');
+      return '<li>' + face +
+        '<span class="contributor-online-login">@' + esc(login) + '</span>' +
+        (id ? ' <span class="contributor-online-id">' + esc(id) + '</span>' : '') +
+        (facts.length ? ' <span class="contributor-online-counts">' + esc(facts.join(' · ')) + '</span>' : '') +
+        '</li>';
     }
 
     // contributorsOnlineTitle is the presence summary: "3 online · 12 registered

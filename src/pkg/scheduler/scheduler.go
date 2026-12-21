@@ -10,6 +10,7 @@ import (
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/ioscan"
+	"github.com/hivecommons/hive/pkg/issuewriting"
 	"github.com/hivecommons/hive/pkg/knowledge"
 	"github.com/hivecommons/hive/pkg/promptsrc"
 	"github.com/hivecommons/hive/pkg/resolve"
@@ -17,7 +18,22 @@ import (
 )
 
 type Scheduler struct {
-	surgeDuration   func() (time.Duration, bool)
+	surgeDuration func() (time.Duration, bool)
+	// nativeStacks reports whether GitHub native stacks are available
+	// (SetNativeStacksAvailable); nil means unavailable, so dependent work
+	// is held as before (hivecommons/hive#22846).
+	nativeStacks func() bool
+	// relayOpened reports whether the relay's ownership record says the
+	// relay opened repo#number (SetRelayOpenedPRLookup); nil means no
+	// record, so only App-authored PRs are stack prerequisites
+	// (hivecommons/hive#22907).
+	relayOpened func(repo string, number int) bool
+	// issueWriting serves the contributor model list the filing kicks ask
+	// agents to write for when issues.write_for_floor_tier is on
+	// (SetIssueWritingResolver).
+	issueWriting atomic.Pointer[issuewriting.Resolver]
+	// issueWriters memoises IssueWritingAgents (issue_writing.go).
+	issueWriters    issueWritersMemo
 	cfg             *config.Config
 	primer          *knowledge.Primer
 	lastActionable  *github.ActionableResult
@@ -25,36 +41,80 @@ type Scheduler struct {
 	primerCapLogged sync.Map // agent|cap_bytes -> omitted fact count last logged at INFO
 	primedSlugs     sync.Map // agent -> []string slugs the last kick's knowledge block rendered (#17052)
 	kickSummaries   sync.Map // agent -> KickSummary of the last primed kick (#17155)
-	kickSeq         atomic.Uint64
-	promptResolver  *promptsrc.Resolver
-	agentsMdFetcher AgentsMdFetcher
+	// heldFixSkipLogged is "kind repo#number" -> head last logged by
+	// logHeldFixSkip, so a held PR's skipped fix is logged once per head.
+	heldFixSkipLogged sync.Map
+	kickSeq           atomic.Uint64
+	promptResolver    *promptsrc.Resolver
+	agentsMdFetcher   AgentsMdFetcher
 	// remoteAgents caches the materialised AGENTS.md root per "owner/repo"
 	// for the GitHub fallback in remoteAgentsRepoRoot (#17090).
 	remoteAgents   map[string]remoteAgentsMd
 	remoteAgentsMu sync.Mutex
+	// remoteAgentsHeld is cache key -> the hash of the last fetched AGENTS.md
+	// that was held back because it differed from the accepted copy, so the
+	// change is logged and audited once per distinct hash, not per TTL
+	// (#24005). Guarded by remoteAgentsMu.
+	remoteAgentsHeld map[string]string
+	// remoteSkills is "owner/repo/<skill>" -> when skills/<skill>.md was last
+	// fetched for the same fallback (#20009); guarded by remoteAgentsMu.
+	remoteSkills map[string]time.Time
+	// checkoutMissingWarned is local root -> struct{}{} once a configured
+	// checkout root with no AGENTS.md or skills/ has been reported, so the
+	// fallback to the forge is logged once, not per kick.
+	checkoutMissingWarned sync.Map
 	// agentsMdWarned is root -> "<sha256 of AGENTS.md>|<cap>" last warned
 	// about, so a truncated file is logged once per change, not per kick.
 	agentsMdWarned            sync.Map
 	auditFunc                 AuditFunc
 	advisoryFunc              AdvisoryFunc
+	classifierAdvisoryFunc    ClassifierAdvisoryFunc
+	classifierVerdicts        classifierVerdictCache
 	classifierUnavailableFunc func(error)
+	// classifierBlockedKickFunc is told the agent whose kick fail-closed
+	// withheld while the classifier was failing, so the dashboard alert can
+	// name it (#20523).
+	classifierBlockedKickFunc func(agent string)
 	classifier                ioscan.Classifier
 	classifierThresholds      ioscan.Thresholds
 	classifierBudget          int
 	// classifierBudgetPerEval is what resetClassifierBudget refills to each
 	// pass: DefaultClassifierBudgetPerEval, or the lower CLI budget.
 	classifierBudgetPerEval int
+	// classifierPassErr is the timeout or no_endpoint error that stopped
+	// classifier calls for the rest of this pass; resetClassifierBudget
+	// clears it. Later strings reuse it instead of waiting on a hung
+	// endpoint once per string.
+	classifierPassErr error
+	// classifierPassTimeouts counts timeouts in a row this pass; at
+	// classifierPassStopTimeouts it sets classifierPassErr.
+	classifierPassTimeouts int
+	// classifierBudgetWarned is set once this pass logged the WARN for a spent
+	// per-pass call limit; resetClassifierBudget clears it (#23722).
+	classifierBudgetWarned bool
 	// classifierQuotaWarnedDay is the UTC day the daily-quota WARN was last
 	// logged, so it is logged once per day.
 	classifierQuotaWarnedDay string
 	inflight                 InflightLookup
 	prLease                  PRLeaseLookup
 	maintainerNotes          MaintainerNotesLookup
+	mergePolicyHistory       MergePolicyHistoryLookup
 	customerContext          CustomerContextLookup
 	topicClaims              TopicClaimLookup
+	// reviewDispatch is the review planner's pending rows from the latest
+	// eval cycle, for the ${PR_LIST} dispatched mark (pr_annotations.go);
+	// atomic for the same reason as newReleases.
+	reviewDispatch atomic.Pointer[reviewDispatchHolder]
+	prAuthors      PRAuthorLookup
+	// timeoutLookup feeds the recent-timed-out-runs postmortem
+	// (kick_timeouts.go). Nil disables the section.
+	timeoutLookup TimeoutLookup
 	// newReleases feeds ${NEW_RELEASES} (new_releases.go); atomic because
 	// template substitution may run with s.mu held.
-	newReleases        atomic.Pointer[newReleasesHolder]
+	newReleases atomic.Pointer[newReleasesHolder]
+	// upstreamPresence feeds the upstream-port kick's presence line
+	// (upstream_port_presence.go); atomic for the same reason.
+	upstreamPresence   atomic.Pointer[upstreamPresenceHolder]
 	runAdmitter        RunAdmitter
 	triageCommenter    TriageCommenter
 	clarity            clarityGateState
@@ -69,8 +129,24 @@ type Scheduler struct {
 	deferredKicks      map[string]func(string)
 	firstScanDeferred  map[string]bool
 	ioscanWarned       sync.Map
-	lastClassifierErr  atomic.Value // string: latest fail-closed classifier error
-	mu                 sync.RWMutex
+	lastClassifierErr  atomic.Value // classifierErrState: latest fail-closed classifier error
+
+	// supervisorLastKicks is keyed by cadence target and guarded by mu.
+	supervisorLastKicks map[string]supervisorKick
+
+	// sourceMemory flags untrusted authors and threads whose text tripped a
+	// High/Critical injection block (#19440); built lazily from cfg.
+	sourceMemory     *ioscan.SourceMemory
+	sourceMemoryOnce sync.Once
+	mu               sync.RWMutex
+
+	// bundleLedger holds the living work bundles renewed at each kick
+	// (workbundle_lease.go, #22411); it guards itself, never with mu.
+	bundleLedger bundleLedger
+	// familyStacks remembers the family sibling offered as the next stack
+	// layer until its PR is open (stack_family.go, #22848); it guards
+	// itself, never with mu.
+	familyStacks familyStackLedger
 }
 
 // SetRunTriageDeps attaches the narrow surfaces the scheduler needs for the

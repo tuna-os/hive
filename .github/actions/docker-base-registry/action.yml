@@ -10,6 +10,11 @@ description: >-
   linux/arm64 layer blob, not just the manifest list.
   The manifest-list digests are identical on both registries. Pass the result
   to builds as --build-arg BASE_REGISTRY=$BASE_REGISTRY.
+  This probe runs once, before the build, so it cannot see a 429 that starts
+  during the build itself (#20622). Every build that uses BASE_REGISTRY goes
+  through .github/scripts/docker_base_registry_retry.py, which rebuilds once
+  on docker.io/library when, and only when, the build failed on a
+  mirror.gcr.io 429.
 runs:
   using: composite
   steps:
@@ -17,10 +22,11 @@ runs:
       shell: bash
       env:
         PROBE_IMAGES: |
-          golang:1.27-alpine@sha256:f2c872bcee949b7be9c490efd02b48a8a2fbf947cdf533f1c58525ec9d8170fd
-          node:26-slim@sha256:0d1e33586362bb9e608c4e751e7a9e7edb55c9ac11461ed5666af696cc461dd4
+          golang:1.27-alpine@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d
+          node:26-slim@sha256:733cc443cf6497f7bbaa3e522c0367f36a806b53713eae68cbc28bfbc5e8849b
           debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
           alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+          node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
         PROBE_PLATFORMS: linux/amd64 linux/arm64
       run: |
         set -uo pipefail

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/hub/clusterconfig"
 	"github.com/hivecommons/hive/pkg/hub/spoke"
 )
 
@@ -118,7 +119,7 @@ var provisionPollInterval = 30 * time.Second
 
 // defaultClusterID is the cluster ID assigned to hives that predate
 // multi-cluster support.
-const defaultClusterID = "hive-oke"
+const defaultClusterID = clusterconfig.DefaultID
 
 // gpuClusterID is the cluster ID of the GPU pool. It is heartbeat-only: the
 // hub cannot reach it over kubectl, so all config for its hives (access lists,
@@ -176,168 +177,10 @@ const (
 // so tests can point it at a temp file; production never reassigns it.
 var clustersConfigPath = "/data/saas/clusters.json"
 
-// ClusterConfig describes a Kubernetes cluster that the hub can provision
-// hive spokes onto. Each cluster has its own kubeconfig, storage backend,
-// ingress style, and optional platform-specific settings (OCI, OpenShift).
-type ClusterConfig struct {
-	ID             string `json:"id" yaml:"id"`
-	Name           string `json:"name" yaml:"name"`
-	KubeconfigPath string `json:"kubeconfig_path,omitempty" yaml:"kubeconfig_path,omitempty"`
-	Context        string `json:"context" yaml:"context"`
-	InCluster      bool   `json:"in_cluster" yaml:"in_cluster"`
-	StorageClass   string `json:"storage_class" yaml:"storage_class"`
-	StorageType    string `json:"storage_type" yaml:"storage_type"`
-	NFSMountIP     string `json:"nfs_mount_ip,omitempty" yaml:"nfs_mount_ip,omitempty"`
-	IngressType    string `json:"ingress_type" yaml:"ingress_type"`
-	IngressClass   string `json:"ingress_class,omitempty" yaml:"ingress_class,omitempty"`
-	CertIssuer     string `json:"cert_issuer,omitempty" yaml:"cert_issuer,omitempty"`
-	Domain         string `json:"domain" yaml:"domain"`
-	DomainPrefix   string `json:"domain_prefix,omitempty" yaml:"domain_prefix,omitempty"`
-	OCICompartment string `json:"oci_compartment,omitempty" yaml:"oci_compartment,omitempty"`
-	OCIAvailDomain string `json:"oci_avail_domain,omitempty" yaml:"oci_avail_domain,omitempty"`
-	OCIMountTarget string `json:"oci_mount_target,omitempty" yaml:"oci_mount_target,omitempty"`
-	OCIExportSet   string `json:"oci_export_set,omitempty" yaml:"oci_export_set,omitempty"`
-	RequiresSCC    bool   `json:"requires_scc" yaml:"requires_scc"`
-	SCCName        string `json:"scc_name,omitempty" yaml:"scc_name,omitempty"`
-	HasGPU         bool   `json:"has_gpu" yaml:"has_gpu"`
+// ClusterConfig is the persisted cluster configuration with hub-specific behavior.
+type ClusterConfig clusterconfig.ClusterConfig
 
-	// WildcardTLSSecret names the wildcard certificate this cluster's
-	// ingress-nginx controller already serves as its --default-ssl-certificate,
-	// in "<namespace>/<secret>" form (e.g. "hive-hub/hive-wildcard-tls"). When
-	// set, provisioned spoke Ingresses OMIT their per-host tls: block and the
-	// cert-manager issuer annotation for every host the wildcard covers, so one
-	// certificate serves the cluster instead of one per hive (#5977).
-	//
-	// This is an operator ASSERTION about cluster state, not something the hub
-	// verifies, and setting it wrongly is not a soft failure: with no
-	// --default-ssl-certificate actually configured, ingress-nginx serves its
-	// built-in SELF-SIGNED certificate and every spoke dashboard on the cluster
-	// fails TLS validation at once. Set it only after BOTH prerequisites hold —
-	// the wildcard secret exists on the cluster, and the controller's
-	// --default-ssl-certificate names it. Empty (the default) keeps the
-	// historical per-host behaviour, which always works.
-	//
-	// See src/docs/spoke-wildcard-tls.md and wildcard_tls.go.
-	WildcardTLSSecret string `json:"wildcard_tls_secret,omitempty" yaml:"wildcard_tls_secret,omitempty"`
-
-	// MaxHives caps how many hosted hives (SaaS records, assigned or pooled)
-	// may exist on this cluster. 0 = unlimited. This is the HARD per-cluster
-	// gate: the bin-packed capacity estimate (hiveSlotsForNode) is advisory
-	// and can be optimistic, but routes/PVCs/namespaces and image-pull
-	// bandwidth all scale with hive COUNT, so operators need an explicit
-	// ceiling they can set per cluster as the fleet grows.
-	MaxHives int `json:"max_hives,omitempty" yaml:"max_hives,omitempty"`
-	// PoolMin/PoolTarget drive the watermark pool replenisher
-	// (pool_replenisher.go): when clean available placeholders on this
-	// cluster drop below pool_min, the hub provisions up to pool_target.
-	// pool_target 0 (the default) disables auto-replenish for the cluster;
-	// pool_min 0 with a target treats the target itself as the floor.
-	PoolMin           int    `json:"pool_min,omitempty" yaml:"pool_min,omitempty"`
-	PoolTarget        int    `json:"pool_target,omitempty" yaml:"pool_target,omitempty"`
-	Arch              string `json:"arch" yaml:"arch"`
-	ImageTag          string `json:"image_tag" yaml:"image_tag"`
-	ImagePullPolicy   string `json:"image_pull_policy,omitempty" yaml:"image_pull_policy,omitempty"`
-	InferenceEndpoint string `json:"inference_endpoint,omitempty" yaml:"inference_endpoint,omitempty"`
-	GitHubBaseURL     string `json:"github_base_url,omitempty" yaml:"github_base_url,omitempty"`
-	GitHubAPIURL      string `json:"github_api_url,omitempty" yaml:"github_api_url,omitempty"`
-	// UpstreamProxy names a corporate HTTP forward proxy the hives on THIS
-	// cluster must chain selected hosts through (e.g. an enterprise GitHub
-	// reachable only via the proxy). Injected into new pool slots as
-	// HIVE_UPSTREAM_PROXY_URL / HIVE_UPSTREAM_PROXY_HOSTS / HIVE_NO_PROXY.
-	UpstreamProxy *ClusterUpstreamProxy `json:"upstream_proxy,omitempty" yaml:"upstream_proxy,omitempty"`
-	// HostAliases are Pod hostAliases entries rendered into every hive
-	// Deployment on THIS cluster, for GitHub Enterprise hosts reachable only
-	// through a TLS reverse proxy pinned to a fixed IP (no CONNECT proxy, so
-	// upstream_proxy cannot express it). Validated at load by
-	// normalizeClusterHostAliases; existing hives are converged by the
-	// host_aliases reconcile sweep (cluster_host_aliases.go, #17801).
-	HostAliases []ClusterHostAlias `json:"host_aliases,omitempty" yaml:"host_aliases,omitempty"`
-	// GitHubAppSlug is the GitHub App's URL slug on THIS cluster's GitHub
-	// host. A GitHub Enterprise instance hosts its own App registration,
-	// which is rarely named "kubestellar-hive" — without this the spoke's
-	// install link points at an app that does not exist on that GHE host.
-	// Empty falls back to config.DefaultGitHubAppSlug.
-	GitHubAppSlug string `json:"github_app_slug,omitempty" yaml:"github_app_slug,omitempty"`
-	// GitHubAppID is the numeric App ID registered on THIS cluster's GitHub
-	// host. It is the non-secret half of the cluster's App identity — the
-	// matching PRIVATE KEY is deliberately NOT a field here, because this struct
-	// is parsed from clusters.json and flows along operator-facing paths. The
-	// key lives in its own 0600 file keyed by cluster ID (see
-	// cluster_app_key.go); this field is what tells the hub such a key is
-	// expected and which App it belongs to.
-	//
-	// Zero means "this cluster has no hub-managed App identity" — the hub then
-	// changes nothing about its spokes' credentials.
-	GitHubAppID int64 `json:"github_app_id,omitempty" yaml:"github_app_id,omitempty"`
-	// PullOnly marks a push-reported cluster the hub CANNOT reach: its
-	// spokes connect outbound over the heartbeat and nothing here can kubectl
-	// into them. The yaml/json key remains pull_only for compatibility, but
-	// operator-facing text should describe these clusters as push-reported.
-	//
-	// WHY THIS FIELD EXISTS. Registration used to require a kubeconfig_path,
-	// so a push-reported pool could not be registered AT ALL — the loader dropped
-	// the entry ("skipping remote cluster with no kubeconfig_path"). Everything
-	// keyed off the cluster registry then silently misfired for its hives:
-	// appIdentityForHive returned nil, so spokes sat on the placeholder app_id
-	// logging "cluster names no github app — cannot repair", naming a remedy
-	// for a cluster entry that could not exist; and clusterForHive fell back
-	// to the DEFAULT cluster, so vanity repair ran kubectl against the hub's
-	// own cluster looking for a namespace that lives elsewhere.
-	//
-	// Registering such a cluster makes its identity (App, forge URLs, domain)
-	// available to the heartbeat paths that do work, while every kubectl path
-	// must first ask KubectlReachable and skip rather than aim at the wrong
-	// cluster.
-	PullOnly      bool   `json:"pull_only,omitempty" yaml:"pull_only,omitempty"`
-	OAuthClientID string `json:"oauth_client_id,omitempty" yaml:"oauth_client_id,omitempty"`
-	// Forges carries App identity for EVERY forge this cluster can serve, keyed
-	// by bare forge host ("github.com", "github.ibm.com").
-	//
-	// WHY THIS FIELD EXISTS. The flat github_app_id/github_app_slug/github_*_url
-	// fields above give a cluster exactly ONE identity slot, which made a
-	// cluster's forge a PIN rather than a DEFAULT. On 2026-07-31 that cost seven
-	// hives their identity: adding github_app_slug: kubestellar-hive-ghe to the
-	// the heartbeat-only cluster's entry handed a GHE App to every public-GitHub hive on the cluster,
-	// because there was nowhere else for a public identity to live. Those hives
-	// had already ELECTED github.com in their meta.json github_host — the hub
-	// knew the right answer and had no field in which to act on it.
-	//
-	// Per the platform owner: "the heartbeat-only cluster is used for GHE, but gh can be elected."
-	// A cluster's forge is a DEFAULT with per-hive election. This map is what
-	// makes a public election on a GHE-default cluster RESOLVABLE instead of
-	// 409-ing as "incomplete".
-	//
-	// BACKWARD COMPATIBILITY: an entry that omits this map still works. The flat
-	// fields are read as the DEFAULT forge's identity (see forgesForCluster), so
-	// today's single-identity clusters.json parses and behaves unchanged. This
-	// field is purely additive.
-	Forges map[string]ClusterForgeIdentity `json:"forges,omitempty" yaml:"forges,omitempty"`
-	// DefaultForge names which forge a hive on this cluster gets when it has not
-	// elected one, as a bare host. Empty means "infer from the flat fields" —
-	// github_base_url/github_api_url if set, else public github.com — which is
-	// exactly today's behaviour.
-	DefaultForge                string `json:"default_forge,omitempty" yaml:"default_forge,omitempty"`
-	ClusterHealthTimeoutSeconds int    `json:"cluster_health_timeout_seconds,omitempty" yaml:"cluster_health_timeout_seconds,omitempty"`
-}
-
-// ClusterForgeIdentity is one forge's App registration on one cluster. It is
-// the non-secret half only: as with the flat GitHubAppID field, the matching
-// PRIVATE KEY lives in its own 0600 file keyed by cluster ID, never here.
-//
-// AppID and AppSlug are BOTH required for an identity to count as complete —
-// see forgeIdentityForTarget, which refuses a switch rather than let an empty
-// slug fall back to the public default and build an install link that 404s on
-// GHE.
-type ClusterForgeIdentity struct {
-	AppID   int64  `json:"app_id,omitempty" yaml:"app_id,omitempty"`
-	AppSlug string `json:"app_slug,omitempty" yaml:"app_slug,omitempty"`
-	// APIURL and BaseURL are optional. For a forge in config.forgeIdentities
-	// they are derivable from the host, so a cluster entry need only name the
-	// App. They exist for a third GHE instance the derivation table does not
-	// know, where the URLs cannot be inferred.
-	APIURL  string `json:"api_url,omitempty" yaml:"api_url,omitempty"`
-	BaseURL string `json:"base_url,omitempty" yaml:"base_url,omitempty"`
-}
+type ClusterForgeIdentity = clusterconfig.ClusterForgeIdentity
 
 // forgeHostKey reduces any spelling of a forge — bare host, web URL, or API
 // URL — to the canonical bare-host key used by ClusterConfig.Forges.
@@ -404,15 +247,18 @@ func clusterDefaultForge(c *ClusterConfig) string {
 	return publicForgeHost
 }
 
-// kubectlForCluster builds a bounded kubectl command that targets a specific
+// kubectlForCluster builds a kubectl command bounded by kubectlDefaultTimeout that targets a specific
 // cluster. For in-cluster configs (InCluster == true) it runs plain kubectl;
 // for remote clusters it injects --kubeconfig and --context flags. Execution
 // (Output/CombinedOutput/Run) acquires a per-cluster concurrency slot — see
 // kubectl_executor.go.
 func kubectlForCluster(cluster *ClusterConfig, args ...string) *kubectlCmd {
+	ctx, cancel := context.WithTimeout(context.Background(), kubectlDefaultTimeout)
 	return &kubectlCmd{
-		Cmd:       exec.Command("kubectl", kubectlArgsForCluster(cluster, args...)...),
+		Cmd:       exec.CommandContext(ctx, "kubectl", kubectlArgsForCluster(cluster, args...)...),
 		clusterID: cluster.ID,
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 }
 
@@ -422,6 +268,7 @@ func kubectlForClusterContext(ctx context.Context, cluster *ClusterConfig, args 
 	return &kubectlCmd{
 		Cmd:       exec.CommandContext(ctx, "kubectl", kubectlArgsForCluster(cluster, args...)...),
 		clusterID: cluster.ID,
+		ctx:       ctx,
 	}
 }
 
@@ -593,9 +440,14 @@ type SaaSHive struct {
 	// authoritative and is never blanked by the reconcile.
 	IssueFilter *config.IssueFilterConfig `json:"issue_filter,omitempty"`
 	ACMMLevel   int                       `json:"acmm_level"`
-	Status      string                    `json:"status"`
-	CreatedAt   string                    `json:"created_at"`
-	Subdomain   string                    `json:"subdomain"`
+	// Description is the owner's answer to "what does this hive work on?" from
+	// the Request-a-Hive wizard (#24810). It is delivered to the spoke with the
+	// claim push and becomes project.description there; after that the spoke's
+	// Settings field owns it. Empty = the requester left it blank.
+	Description string `json:"description,omitempty"`
+	Status      string `json:"status"`
+	CreatedAt   string `json:"created_at"`
+	Subdomain   string `json:"subdomain"`
 	// VanityURL is the friendly dashboard URL derived from the claimed project
 	// (e.g. hosted-<org>-<repo>-*.hive.hivecommons.dev), set at ASSIGN time. Its
 	// presence is the explicit marker that a placeholder has been claimed —
@@ -749,29 +601,29 @@ type SaaSHive struct {
 
 	// Forge names the forge FAMILY this hive is recorded as running against:
 	// "" / "github" / "github-enterprise" (the GitHub App path), or "gitlab" /
-	// "gitea". Empty means GitHub, preserving every existing hive. GitLab/Gitea
-	// carry no PendingAppConfig (no App).
+	// "gitea" / "forgejo". Empty means GitHub, preserving every existing hive.
+	// GitLab, Gitea and Forgejo carry no PendingAppConfig (no App).
 	//
 	// WHAT THIS FIELD ACTUALLY DOES TODAY: it is hub-side bookkeeping only. It
-	// is written by handleForgeSwitch (forge.go) and read by hub code to
-	// classify a hive — e.g. saas.go excludes non-"github" hives from
-	// github.com-scoped sweeps. It is NOT delivered to any spoke: no heartbeat
-	// struct carries a forge field, and HeartbeatResponse has no way to convey
-	// one, so the value never reaches a spoke at all.
+	// is written by handleSwitchForge (forge.go) and read by hub code to
+	// classify a hive — e.g. saas_hives_api.go excludes non-"github" hives
+	// from github.com-scoped sweeps. It is NOT delivered to any spoke: no
+	// heartbeat struct carries a forge field, and HeartbeatResponse has no way
+	// to convey one, so the value never reaches a spoke at all.
 	//
-	// NO SPOKE SELECTS AN ADAPTER FROM THIS. The pkg/forge adapter package has
-	// zero non-test importers anywhere in the tree — nothing constructs a
-	// GitLab or Gitea adapter in any running code path. Setting this to
-	// "gitlab" or "gitea" changes hub classification and what the dashboard
-	// displays; it does not change what any agent executes against. See
-	// src/docs/forge-app-setup.md for the verified support matrix.
+	// A SPOKE SELECTS ITS ADAPTER FROM ITS OWN CONFIG, NOT FROM THIS FIELD.
+	// src/cmd/hive/forgewire.go builds the gitlab, gitea or forgejo pkg/forge
+	// adapter from the spoke's project.forge (or a repo_policies[].forge
+	// override) for the governor's comment, label and hold writes; the forge
+	// request relay builds the same adapter to file issues and PRs, and
+	// Forgejo repos get their own automerge and close-on-merge sweeps. Setting
+	// this field changes hub classification and dashboard display only; what
+	// agents execute against comes from the spoke's hive.yaml.
+	// See src/docs/forge-app-setup.md for the verified support matrix.
 	//
-	// FOR THE ADAPTER-SELECTION PATH TO EXIST, three things would have to be
-	// built: (1) a forge field on HeartbeatResponse (and the hub code to
-	// populate it), (2) a spoke-side consumer that reads it and constructs the
-	// matching pkg/forge adapter, and (3) CreateIssue/CreatePR on the
-	// pkg/forge.Forge interface — it has neither today, so even a fully wired
-	// adapter could comment and label but could not file the work.
+	// FOR THE HUB TO DRIVE ADAPTER SELECTION, a forge field would have to be
+	// added to HeartbeatResponse (and the hub code to populate it), and a
+	// spoke-side consumer would have to apply it to project.forge.
 	Forge string `json:"forge,omitempty"`
 
 	// PendingAppConfig is a GitHub App identity queued for delivery to the
@@ -822,13 +674,27 @@ type SaaSHive struct {
 	PendingBreaker   string `json:"pending_breaker,omitempty"`
 	PendingBreakerBy string `json:"pending_breaker_by,omitempty"`
 
-	Error           string                 `json:"error,omitempty"`
-	AutoUpgrade     bool                   `json:"auto_upgrade"`
-	IsPublic        bool                   `json:"is_public"`
-	PendingRequests []PendingAccessRequest `json:"pending_requests,omitempty"`
-	OCIFileSystemID string                 `json:"oci_file_system_id,omitempty"`
-	OCIExportID     string                 `json:"oci_export_id,omitempty"`
-	ClusterID       string                 `json:"cluster_id,omitempty"`
+	Error string `json:"error,omitempty"`
+	// ProvisionAttemptAt is when a queued provision job actually STARTED for
+	// this hive, recorded in RFC3339 form. It is the durable distinction the
+	// provision watcher needs between "queued but never ran" (an in-memory job
+	// lost to a hub restart) and "ran and is still converging" (the 5-minute
+	// timeout applies). Empty means no attempt has run; such a record is
+	// requeued rather than timed out. See provision_recovery.go.
+	ProvisionAttemptAt string `json:"provision_attempt_at,omitempty"`
+	// ProvisionRequeues counts how many times a provisioning record whose job
+	// never started has been requeued (at startup or by the watcher). Bounded
+	// by maxProvisionRequeues so a record that can never be applied — an
+	// unknown cluster, or an apply that keeps failing before the attempt marker
+	// is written — is not requeued forever. The last requeue attempt records a
+	// "requeue failed: ..." error instead.
+	ProvisionRequeues int                    `json:"provision_requeues,omitempty"`
+	AutoUpgrade       bool                   `json:"auto_upgrade"`
+	IsPublic          bool                   `json:"is_public"`
+	PendingRequests   []PendingAccessRequest `json:"pending_requests,omitempty"`
+	OCIFileSystemID   string                 `json:"oci_file_system_id,omitempty"`
+	OCIExportID       string                 `json:"oci_export_id,omitempty"`
+	ClusterID         string                 `json:"cluster_id,omitempty"`
 
 	// AutoUpgradeMode gates WHEN an enabled auto-upgrade may fire:
 	// AutoUpgradeModeInstant (or empty) upgrades as soon as the hive is seen
@@ -847,7 +713,8 @@ type SaaSHive struct {
 	// preferences, and persisting it means a hub restart at 17:03 cannot re-fire
 	// an upgrade that already went out at 17:01. Empty for instant-mode hives,
 	// which are never gated and never record a date.
-	AutoUpgradeLastFired string `json:"auto_upgrade_last_fired,omitempty"`
+	AutoUpgradeLastFired  string             `json:"auto_upgrade_last_fired,omitempty"`
+	AutoUpgradeReschedule *upgradeReschedule `json:"auto_upgrade_reschedule,omitempty"`
 	// AutoUpgradeLastAt is when an automatic upgrade last went out for this
 	// hive (any mode). Instant-mode hives are held until it is older than
 	// autoUpgradeCooldown() (#11825); persisted so a hub restart cannot reset
@@ -1505,22 +1372,21 @@ func (s *HubServer) repairVanityURLForHive(hiveID string) bool {
 // hosted-<name>-qcd0.apps... — same hive, same display name, different random
 // suffix, and nothing in the hub ever compared the two.
 //
-// Reality wins. The Route is what actually serves traffic, so when the live host
-// disagrees with the stored one the stored one is what is wrong, and we adopt
-// the live host rather than trying to make the cluster match the registry.
+// Reality wins. When none of the live hosts matches the stored one, we adopt
+// the first live host rather than trying to make the cluster match the registry.
 //
 // Conservative by design, mirroring the mint paths it sits beside:
 //   - A cluster that cannot be read (unreachable, kubectl error, no vanity
-//     route) yields "" from existingVanityHost, which is NOT evidence of drift.
+//     route) yields no existingVanityHosts, which is NOT evidence of drift.
 //     We return early and keep the stored value; a heartbeat-only cluster must
 //     never have its working URL blanked by an inability to look.
-//   - A live host that already matches the stored one is the overwhelmingly
-//     common case and writes nothing.
+//   - Any live host that matches the stored one writes nothing, even when an
+//     ingress also serves aliases before it in rule order.
 //   - No makeVanityHostServable call: the host we are adopting is, by
 //     construction, the one an existing Route already serves, so it needs no
 //     ingress work. That also keeps this path free of any cluster WRITE.
 //   - The record is RE-LOADED before writing, for the same reason every other
-//     path in this file does it: existingVanityHost can block for minutes in
+//     path in this file does it: existingVanityHosts can block for minutes in
 //     kubectl while the heartbeat path keeps load-modify-writing this hive
 //     (ClaimDelivered/ACMMDelivered latches, forge handshakes), and saving
 //     through a pre-window copy would silently revert them.
@@ -1529,18 +1395,20 @@ func (s *HubServer) reconcileStaleVanityURL(hiveID string, h *SaaSHive, cluster 
 	if stored == "" {
 		return false
 	}
-	liveHost := s.existingVanityHost(hiveID, cluster)
-	if liveHost == "" {
+	liveHosts := s.existingVanityHosts(hiveID, cluster)
+	if len(liveHosts) == 0 {
 		// Could not read the cluster, or there is no vanity route to compare
 		// against. Absence of evidence is not evidence of drift — keep what we
 		// have, since it is the only link the dashboard can offer.
 		s.recordVanityRepairFailure(hiveID, "could not read existing vanity route")
 		return false
 	}
-	liveURL := "https://" + liveHost
-	if stored == liveURL {
-		return false // already tracking the live route
+	for _, host := range liveHosts {
+		if stored == "https://"+host {
+			return false // already tracking a live route, not necessarily the first
+		}
 	}
+	liveURL := "https://" + liveHosts[0]
 	// Re-load before writing so we do not clobber fields written while the
 	// kubectl read above was blocked.
 	h = loadSaaSHive(hiveID)
@@ -1941,8 +1809,18 @@ func (s *HubServer) mintClaimVanityURL(hiveID string) {
 // Best-effort by design: on any error it returns "" and the caller mints a
 // fresh host exactly as before, so an unreachable cluster is no worse off.
 func (s *HubServer) existingVanityHost(hiveID string, cluster *ClusterConfig) string {
-	if cluster == nil {
+	hosts := s.existingVanityHosts(hiveID, cluster)
+	if len(hosts) == 0 {
 		return ""
+	}
+	return hosts[0]
+}
+
+// existingVanityHosts returns every non-placeholder host served by the live
+// vanity Route/Ingress, in rule order. An empty result is not evidence of drift.
+func (s *HubServer) existingVanityHosts(hiveID string, cluster *ClusterConfig) []string {
+	if cluster == nil {
+		return nil
 	}
 	ns := "hive-hosted-" + hiveID
 	placeholderHost := hiveID + "." + cluster.Domain
@@ -1951,23 +1829,28 @@ func (s *HubServer) existingVanityHost(hiveID string, cluster *ClusterConfig) st
 		out, err := kubectlForCluster(cluster, "-n", ns, "get", "route",
 			routeBaseDashboard+"-vanity", "-o", "jsonpath={.spec.host}").Output()
 		if err != nil {
-			return ""
+			return nil
 		}
-		return strings.TrimSpace(string(out))
+		host := strings.TrimSpace(string(out))
+		if host == "" || host == placeholderHost {
+			return nil
+		}
+		return []string{host}
 	}
 
-	// nginx: the vanity host is the rule whose host is not the placeholder.
+	// nginx: multiple rules may serve vanity hosts alongside the placeholder.
 	out, err := kubectlForCluster(cluster, "-n", ns, "get", "ingress", "hive",
 		"-o", "jsonpath={.spec.rules[*].host}").Output()
 	if err != nil {
-		return ""
+		return nil
 	}
+	var hosts []string
 	for _, host := range strings.Fields(string(out)) {
-		if host != placeholderHost && host != "" {
-			return host
+		if host != placeholderHost {
+			hosts = append(hosts, host)
 		}
 	}
-	return ""
+	return hosts
 }
 
 // makeVanityHostServable creates the ingress/route that makes vanityHost resolve,
@@ -2482,6 +2365,21 @@ func provisionTemplateUseApp(req *CreateHiveRequest, cluster *ClusterConfig) boo
 // app_id, so a freshly provisioned spoke starts life holding ALL of them rather
 // than waiting for the heartbeat's additional-key delivery to catch up. Pass nil
 // to provision with only the primary key (the pre-existing behaviour).
+// firstRunSince is the RFC3339 instant a hub-provisioned hive's first-run
+// window starts: the last claim time when the hive has one, else its creation
+// time. Empty for a record with neither, so the spoke renders no countdown
+// rather than inventing one. Pure so the derivation is testable without a
+// cluster.
+func firstRunSince(h *SaaSHive) string {
+	if h == nil {
+		return ""
+	}
+	if claimedAt := strings.TrimSpace(h.AssignedAt); claimedAt != "" {
+		return claimedAt
+	}
+	return strings.TrimSpace(h.CreatedAt)
+}
+
 func provisionHive(h *SaaSHive, req *CreateHiveRequest, cluster *ClusterConfig, fleetKeys map[int64]fleetAppKey, logger *slog.Logger) error {
 	dir := filepath.Join(saasHivesDir, h.ID, "manifests")
 	// Best-effort: a failed mkdir surfaces via the os.Create error below.
@@ -2653,9 +2551,18 @@ func provisionHive(h *SaaSHive, req *CreateHiveRequest, cluster *ClusterConfig, 
 		// injected it no longer does. Minted and verified on the same spoke, so
 		// symmetric; per-hive so an invite link cannot travel between tenants.
 		"InviteKey": provisionInviteKey(h.ID),
+		// Per-hive customers hub import match key (HIVE_CUSTOMER_MATCH_KEY).
+		"CustomerMatchKey": provisionCustomerMatchKey(h.ID),
 		// Cluster-aware fields.
-		"HubPublicURL":       hubPublicURL(),
-		"ClusterID":          cluster.ID,
+		"HubPublicURL": hubPublicURL(),
+		"ClusterID":    cluster.ID,
+		// ProvisionedAt starts the spoke's first-run reclaim countdown. It is
+		// the claim time when the hive has one, else its creation time: a pool
+		// placeholder may sit unclaimed for days, and the owner's 24 hours must
+		// begin when the hive is handed to them, not when the slot was made.
+		// Read-only on the spoke (HIVE_PROVISIONED_AT); a hand-seeded record
+		// with no timestamp simply renders no countdown.
+		"ProvisionedAt":      firstRunSince(h),
 		"DashboardHost":      dashboardHost,
 		"DashboardURL":       dashboardURL,
 		"DashboardPort":      dashboardPort,
@@ -2683,10 +2590,10 @@ func provisionHive(h *SaaSHive, req *CreateHiveRequest, cluster *ClusterConfig, 
 		"InitContainerGID":     initContainerGID,
 		"InferenceEndpoint":    cluster.InferenceEndpoint,
 		"HasInference":         cluster.InferenceEndpoint != "",
-		"HasUpstreamProxy":     cluster.UpstreamProxy.enabled(),
-		"UpstreamProxyURL":     cluster.UpstreamProxy.url(),
-		"UpstreamProxyHosts":   cluster.UpstreamProxy.hosts(),
-		"UpstreamProxyNoProxy": cluster.UpstreamProxy.noProxy(),
+		"HasUpstreamProxy":     cluster.UpstreamProxy.Enabled(),
+		"UpstreamProxyURL":     cluster.UpstreamProxy.EnvURL(),
+		"UpstreamProxyHosts":   cluster.UpstreamProxy.EnvHosts(),
+		"UpstreamProxyNoProxy": cluster.UpstreamProxy.EnvNoProxy(),
 		"HostAliases":          cluster.HostAliases,
 		"IsPublic":             h.IsPublic,
 		"HiveType":             "hosted",
@@ -2854,8 +2761,13 @@ func deprovisionHive(h *SaaSHive, cluster *ClusterConfig, logger *slog.Logger) {
 	hiveID := h.ID
 
 	// Step 1: Delete K8s namespace. Cascading delete removes deployment, service,
-	// ingress/route, configmap, secret, PVC, and (for OpenShift) routes.
+	// ingress/route, configmap, secret, PVC, and (for OpenShift) routes. A
+	// dynamic PVC is released first so a Retain PV does not keep its CephFS
+	// subvolume (storage_hygiene.go, #20927).
 	ns := "hive-hosted-" + hiveID
+	if cluster.StorageType == storageTypeDynamic {
+		releaseDynamicPVC(cluster, ns, logger)
+	}
 	logger.Info("deprovision: deleting namespace", "namespace", ns, "cluster", cluster.ID)
 	cmd := kubectlForCluster(cluster, "delete", "namespace", ns, "--ignore-not-found")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -2980,8 +2892,35 @@ func (s *HubServer) startProvisionWatcher(ctx context.Context) {
 			if h.Status != "provisioning" {
 				continue
 			}
-			created, _ := time.Parse(time.RFC3339, h.CreatedAt)
-			if time.Since(created) > provisionTimeout {
+			h := h
+			cluster := s.clusterForHive(&h)
+			attempt, attempted := s.provisionAttemptFor(&h)
+			if !attempted && h.DashboardTokenHash != "" {
+				// Legacy record: the apply ran before attempt markers existed.
+				// Its creation time is the best available attempt baseline.
+				if created, err := time.Parse(time.RFC3339, h.CreatedAt); err == nil {
+					attempt, attempted = created, true
+				}
+			}
+			if !attempted {
+				// The job never started. The in-memory queue lost it (hub
+				// restart), so requeue it instead of stamping a timeout the
+				// hive never caused. A deployment that is already serving means
+				// the apply actually completed: mark it ready, never re-apply.
+				if provisionedHiveReady(cluster, h.ID) {
+					h.Status = "running"
+					h.Error = ""
+					if err := saveSaaSHive(&h); err != nil {
+						s.logger.Warn("failed to persist hive running status", "hive_id", h.ID, "error", err)
+						continue
+					}
+					s.logger.Info("audit: saas hive running", "hive_id", h.ID, "cluster", cluster.ID)
+					continue
+				}
+				s.requeueLostProvision(&h, cluster)
+				continue
+			}
+			if time.Since(attempt) > provisionTimeout {
 				h.Status = "error"
 				h.Error = "provisioning timed out"
 				if err := saveSaaSHive(&h); err != nil {
@@ -2991,18 +2930,11 @@ func (s *HubServer) startProvisionWatcher(ctx context.Context) {
 				continue
 			}
 
-			cluster := s.clusterForHive(&h)
 			if cluster == nil {
 				s.logger.Warn("no cluster config for hive", "hive_id", h.ID, "cluster_id", h.ClusterID)
 				continue
 			}
-			ns := "hive-hosted-" + h.ID
-			cmd := kubectlForCluster(cluster, "get", "deployment", "hive", "-n", ns, "-o", "jsonpath={.status.availableReplicas}")
-			out, err := cmd.Output()
-			if err != nil {
-				continue
-			}
-			if strings.TrimSpace(string(out)) == "1" {
+			if provisionedHiveReady(cluster, h.ID) {
 				h.Status = "running"
 				if err := saveSaaSHive(&h); err != nil {
 					s.logger.Warn("failed to persist hive running status", "hive_id", h.ID, "error", err)
@@ -3060,6 +2992,15 @@ rules:
   resources: ["deployments"]
   resourceNames: ["hive"]
   verbs: ["get", "patch"]
+# The scale subresource is a SEPARATE resource in RBAC: a grant on
+# "deployments" does not cover /scale. Break-glass config surgery
+# ('hive config-surgery') and its watchdog patch deployments/scale to drain and
+# restore the hive (#21167); without this rule every restore on a
+# hub-provisioned spoke returns 403.
+- apiGroups: ["apps"]
+  resources: ["deployments/scale"]
+  resourceNames: ["hive"]
+  verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -3082,10 +3023,30 @@ subjects:
 # hive-sandbox-jobs lets a spoke run a sandboxed agent kick as a Kubernetes
 # Job in its OWN namespace (sandbox.runtime: job, #6311; pkg/kubejob). The
 # spoke creates the Job, polls it, reads the pod's log and exit code, and
-# deletes it. Namespace-scoped and nothing more: no exec, no secrets read —
-# the Job's own secrets are referenced by name in the pod template and
-# resolved by Kubernetes, never read by hive. Unconditional like
-# hive-self-upgrade: the Job runtime is a spoke feature on every cluster.
+# deletes it. Namespace-scoped: no exec, no secrets, no NetworkPolicies in
+# this Role (the bound hive-sandbox-jobs-claim-netnone Role below adds create
+# on networkpolicies and patch on jobs) — the
+# Job's own secrets are referenced by name in the pod template and resolved
+# by Kubernetes, never read by hive. Unconditional like hive-self-upgrade:
+# the Job runtime is a spoke feature on every cluster. Note that "jobs"
+# create is a strong grant where Pod Security is "privileged".
+#
+# workspace_transport: copy needs more, in the SEPARATE Role
+# hive-sandbox-jobs-copy below. The hub does not know a spoke's sandbox
+# config, so it cannot grant it only to spokes that use the copy transport;
+# it emits the Role and binds nothing, and the operator binds it on a spoke
+# that does (kubectl create rolebinding). It grants only create on secrets
+# and networkpolicies (no delete: both are owned by their Job and garbage-
+# collected with it) and patch on jobs. RBAC cannot scope create by name, so
+# bind it only with the enforcing admission policy in
+# deploy/k8s/sandbox-job-copy-admission.yaml: see docs/sandbox-isolation.md.
+#
+# The claim transport with network: none needs patch on jobs and create on
+# networkpolicies (#19971), in the SEPARATE Role
+# hive-sandbox-jobs-claim-netnone below: no Secret grant, so a claim spoke
+# never binds the copy Role. Unlike the copy Role it is bound here, like
+# hive-sandbox-jobs, so an upgraded spoke needs no manual step; a spoke
+# without it falls back to an unowned, deleted-by-name policy.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -3099,8 +3060,40 @@ rules:
   resources: ["pods", "pods/log"]
   verbs: ["get", "list"]
 - apiGroups: [""]
+  resources: ["events"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
   resources: ["serviceaccounts"]
   verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hive-sandbox-jobs-copy
+  namespace: {{.Namespace}}
+rules:
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["patch"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hive-sandbox-jobs-claim-netnone
+  namespace: {{.Namespace}}
+rules:
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["patch"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -3111,6 +3104,24 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: hive-sandbox-jobs
+subjects:
+- kind: ServiceAccount
+{{- if .RequiresSCC}}
+  name: hive-sa
+{{- else}}
+  name: default
+{{- end}}
+  namespace: {{.Namespace}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hive-sandbox-jobs-claim-netnone
+  namespace: {{.Namespace}}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: hive-sandbox-jobs-claim-netnone
 subjects:
 - kind: ServiceAccount
 {{- if .RequiresSCC}}
@@ -3465,6 +3476,14 @@ spec:
       # the 0440 mode is doing the right thing there on its own.
       securityContext:
         fsGroup: 1002
+        # #20162: OnRootMismatch, matching src/deploy/k8s/deployment.yaml. The
+        # default (Always) makes kubelet re-group the WHOLE /data PVC to 1002 on
+        # EVERY mount, which undoes the entrypoint's regroup of the agent trees
+        # to node and makes it drop every agent's isolation marker and hold the
+        # agents behind a full background chgrp walk on each restart.
+        # OnRootMismatch re-groups only when the volume root's group is wrong
+        # (first mount); the 0440 secrets projection still gets gid 1002.
+        fsGroupChangePolicy: OnRootMismatch
 {{- end}}
       initContainers:
       - name: copy-config
@@ -3544,8 +3563,15 @@ spec:
             add:
             - NET_ADMIN
         readinessProbe:
+          # /api/readyz, NOT /api/health: health answers as soon as the Go
+          # server is wired, which is mid-boot (the remaining boot phases and
+          # the governor start still have to run). With maxSurge=1/
+          # maxUnavailable=0 that early 200 retires the old pod for one that
+          # cannot serve yet, and the route answers 503. /api/readyz gates on
+          # boot completion plus a bound listener. See
+          # pkg/dashboard/readiness.go.
           httpGet:
-            path: /api/health
+            path: /api/readyz
             port: {{.DashboardPort}}
           initialDelaySeconds: 5
           periodSeconds: 5
@@ -3609,6 +3635,14 @@ spec:
               fieldPath: metadata.namespace
         - name: HIVE_LEVEL
           value: "{{.ACMMLevel}}"
+        # First-run window start (RFC #22969 first-time skin). The spoke derives
+        # its countdown deadline as this plus its own 24h TTL — the browser
+        # never guesses. Emitted only when the hub has a timestamp, so an
+        # unclaimed or hand-seeded slot shows no timer.
+        {{- if .ProvisionedAt}}
+        - name: HIVE_PROVISIONED_AT
+          value: "{{.ProvisionedAt}}"
+        {{- end}}
         - name: HIVE_HUB_URL
           value: {{.HubPublicURL}}
         # The spoke must know the hub registry cluster it belongs to before it
@@ -3666,6 +3700,10 @@ spec:
         # in-flight invite links. Nothing else is affected.
         - name: HIVE_INVITE_KEY
           value: "{{.InviteKey}}"
+        # The per-hive customers hub import match key. Spokes never hold the
+        # master, so the hub hands them this derived key instead.
+        - name: HIVE_CUSTOMER_MATCH_KEY
+          value: "{{.CustomerMatchKey}}"
 {{- if .IsNginxIngress}}
         # HIVE_INGRESS_AUTHZ tells the Node proxy that an nginx ingress
         # auth-proxy sits IN FRONT of this pod and per-hive-authorizes every
@@ -3765,6 +3803,49 @@ spec:
     port: {{.DashboardPort}}
     targetPort: {{.DashboardPort}}
   type: ClusterIP
+---
+# Surgery watchdog (#21167). Break-glass config surgery drains the hive
+# Deployment to 0 replicas; the process that drained it (a temporary pod or the
+# hub itself) cannot be trusted to scale it back -- a defer dies with its pod,
+# and a hive at 0 replicas has no process to recover. This CronJob is NOT part
+# of the Deployment: it survives the hive being down, reads the restore target
+# from the Deployment annotations that 'hive config-surgery begin' writes before
+# the drain, and scales back only after the recorded surgery window. It needs
+# no data volume, so it runs alongside the hive on any storage class. The
+# hive-self-upgrade Role (same ServiceAccount) carries the deployments/scale
+# grant. A non-zero exit (a hive at 0 replicas with no restore target) fails the
+# Job, which is the alert.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: hive-surgery-watchdog
+  namespace: {{.Namespace}}
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 300
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+{{- if .RequiresSCC}}
+          serviceAccountName: hive-sa
+{{- end}}
+          containers:
+          - name: watchdog
+            image: ghcr.io/hivecommons/hive:{{.ImageTag}}
+            imagePullPolicy: {{.ImagePullPolicy}}
+            command: ["hive", "config-surgery", "watch", "-once"]
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
+              limits:
+                memory: 256Mi
 {{- if .IsNginxIngress}}
 ---
 apiVersion: networking.k8s.io/v1
@@ -3777,7 +3858,15 @@ metadata:
     cert-manager.io/cluster-issuer: {{.CertIssuer}}
 {{- end}}
     nginx.ingress.kubernetes.io/auth-url: "{{.HubPublicURL}}/api/saas/auth-check?hive={{.ID}}&uri=$request_uri"
-    nginx.ingress.kubernetes.io/custom-http-errors: "502,503"
+    # The page Ingress hands "the hive is not there to answer" to the shared
+    # error backend's branded starting page (#20912): 502 (pod refused or
+    # reset), 503 (no ready endpoint, the upgrade/restart window) and 504 (pod
+    # accepted but never answered). Nothing on this Ingress answers one of
+    # those on purpose: /api lives on hive-api-xhr and hive-contribute, which
+    # keep their own narrower lists because the spoke does answer 504 with a
+    # JSON body there, and /sso fails with 4xx precisely so it is never
+    # intercepted (#16652). 500 and every 4xx pass through untouched.
+    nginx.ingress.kubernetes.io/custom-http-errors: "502,503,504"
     nginx.ingress.kubernetes.io/default-backend: hive-error-pages
     nginx.ingress.kubernetes.io/auth-signin: "{{.HubPublicURL}}/login?redirect=$scheme://$http_host$request_uri"
     nginx.ingress.kubernetes.io/auth-response-headers: "X-Hive-User,X-Hive-Role,X-Hive-Proxy-Auth"
@@ -3814,8 +3903,12 @@ spec:
 # Machine callers that can never hold a hub session but still land on a gated
 # Ingress are waved through by the auth-check itself, not by a separate
 # Ingress: see publicExactPaths in saas_auth.go (/api/knowledge/export,
-# /api/widget/summary, /mcp/knowledge, /sso, and the hub's own webhook relay
-# target /api/webhook/github — the spoke verifies each of those on its own).
+# /mcp/knowledge, /sso, and the hub's own webhook relay target
+# /api/webhook/github — the spoke verifies each of those on its own). The
+# widget read paths used to rely on the same wave-through; they now sit on
+# their own ungated hive-widget Ingress below, so a hub rollout window (which
+# turns the auth-check into a 503 and the request into a bare 500) cannot
+# take the polling widgets down with it.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -3865,6 +3958,118 @@ spec:
     http:
       paths:
       - path: /api/v1
+        pathType: Prefix
+        backend:
+          service:
+            name: hive
+            port:
+              number: {{.DashboardPort}}
+{{- if not .UseWildcardTLS}}
+  tls:
+  - hosts:
+    - {{.DashboardHost}}
+    secretName: hive-tls
+{{- end}}
+---
+# The widget read surface (#12147 phone summary, RFC #22969 skin + focused
+# desktop panels, and the per-widget self-update source tree). Every path
+# here authenticates at the SPOKE with the owner-minted widget token (or a
+# Linux widget key) in X-Hive-Widget-Token — the dashboard's closed
+# widgetReadPaths set — so the hub's auth gate adds nothing for them.
+#
+# They must NOT sit behind the auth-url gate: the hub Deployment is Recreate
+# with one replica (colony.db has a single writer, #20103), so every hub
+# rollout has a window with no ready hub pod. During that window the
+# auth-check subrequest answers 503 and nginx's auth_request module fails the
+# CLIENT request with a bare 500 HTML page — the request never reaches the
+# spoke. The desktop widgets poll every 10-30 s, so each rollout window
+# visibly degraded them (the governor panel was the loudest victim purely
+# because it polls fastest) while the hub's own logs showed nothing. Serving
+# the closed widget path set from this ungated Ingress keeps the panels
+# answering through hub rollouts; a spoke without the token still 401s them
+# itself, so nothing opens up.
+#
+# Exact paths win over the gated /api Prefix on hive-api-xhr; the source
+# tree is a Prefix like the hub's publicTreePaths entry. Keep the list in
+# sync with widgetIngressPaths (widget_ingress_reconcile.go), which
+# backfills this Ingress on spokes provisioned before it existed.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hive-widget
+  namespace: {{.Namespace}}
+  annotations:
+{{- if not .UseWildcardTLS}}
+    cert-manager.io/cluster-issuer: {{.CertIssuer}}
+{{- end}}
+    # Like hive-contribute: only the two statuses that mean "the hive is not
+    # there to answer" are intercepted. 401 must NOT be — the spoke answers
+    # an invalid widget token with a JSON 401 the widgets read by status.
+    nginx.ingress.kubernetes.io/custom-http-errors: "502,503"
+    nginx.ingress.kubernetes.io/default-backend: hive-error-pages
+spec:
+  ingressClassName: {{.IngressClass}}
+  rules:
+  - host: {{.DashboardHost}}
+    http:
+      paths:
+      - path: /api/widget/summary
+        pathType: Exact
+        backend:
+          service:
+            name: hive
+            port:
+              number: {{.DashboardPort}}
+      - path: /api/widget/skin
+        pathType: Exact
+        backend:
+          service:
+            name: hive
+            port:
+              number: {{.DashboardPort}}
+      - path: /api/widget/activity
+        pathType: Exact
+        backend:
+          service:
+            name: hive
+            port:
+              number: {{.DashboardPort}}
+      - path: /api/widget/cost
+        pathType: Exact
+        backend:
+          service:
+            name: hive
+            port:
+              number: {{.DashboardPort}}
+      - path: /api/widget/governor
+        pathType: Exact
+        backend:
+          service:
+            name: hive
+            port:
+              number: {{.DashboardPort}}
+      - path: /api/widget/contributors
+        pathType: Exact
+        backend:
+          service:
+            name: hive
+            port:
+              number: {{.DashboardPort}}
+      - path: /api/widget/customers
+        pathType: Exact
+        backend:
+          service:
+            name: hive
+            port:
+              number: {{.DashboardPort}}
+      - path: /api/widget/activity-detail
+        pathType: Exact
+        backend:
+          service:
+            name: hive
+            port:
+              number: {{.DashboardPort}}
+      - path: /api/widget/source
         pathType: Prefix
         backend:
           service:

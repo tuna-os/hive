@@ -53,6 +53,7 @@ func mixedForgeConfig() *config.Config {
 	cfg := &config.Config{}
 	cfg.Project.Org = "acme"
 	cfg.Project.Repos = []string{"app", "lab", "tea"}
+	cfg.GitLab.URL = "https://gitlab.example.com"
 	cfg.Project.RepoPolicies = []config.RepoPolicy{
 		{Repo: "lab", Forge: config.ForgeGitLab, ForgeURL: "https://gitlab.example.com"},
 		{Repo: "tea", Forge: config.ForgeGitea, ForgeURL: "https://codeberg.org"},
@@ -101,7 +102,7 @@ func TestForgeMergeThroughMergeEligibilityOnGitea(t *testing.T) {
 		{Repo: "acme/tea", Number: 7, Title: "green", Author: "agent", CIStatus: "success", Mergeable: github.MergeableYes, HeadSHA: head},
 		{Repo: "acme/tea", Number: 8, Title: "red", Author: "agent", CIStatus: "failure", FailingChecks: []string{"test"}, HeadSHA: "bad"},
 	}}}
-	writeMergeEligible(actionable, github.HoldResult{}, "acme", nil, false, nil, false, nil, nil, nil, discardLogger())
+	writeMergeEligible(t.Context(), actionable, github.HoldResult{}, "acme", nil, false, nil, false, nil, nil, nil, discardLogger())
 
 	authz := bindMergeAuthz(func(string, int, string) error { return nil })
 	sel := forgeMergeSelector(func() *config.Config { return cfg }, discardLogger())

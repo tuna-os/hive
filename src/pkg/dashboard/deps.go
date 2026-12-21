@@ -2,7 +2,6 @@ package dashboard
 
 import (
 	"context"
-	wfstore "github.com/hivecommons/hive/pkg/workflowmodel/store"
 	"log/slog"
 	"net/http"
 	"os"
@@ -10,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/taskmcp"
-	"github.com/hivecommons/hive/crux/toolapprove"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/taskmcp"
+	"github.com/hivecommons/crux/toolapprove"
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/celtrigger"
 	"github.com/hivecommons/hive/pkg/claims"
@@ -32,16 +31,19 @@ import (
 	"github.com/hivecommons/hive/pkg/knowledge"
 	"github.com/hivecommons/hive/pkg/mention"
 	"github.com/hivecommons/hive/pkg/nous"
+	"github.com/hivecommons/hive/pkg/prnotice"
 	"github.com/hivecommons/hive/pkg/repoagents"
 	"github.com/hivecommons/hive/pkg/review/autoscale"
 	"github.com/hivecommons/hive/pkg/review/eventdispatch"
 	"github.com/hivecommons/hive/pkg/rotation"
 	"github.com/hivecommons/hive/pkg/scheduler"
+	"github.com/hivecommons/hive/pkg/skinlib"
 	"github.com/hivecommons/hive/pkg/stageengine"
 	"github.com/hivecommons/hive/pkg/tokens"
 	"github.com/hivecommons/hive/pkg/workflowmodel"
 	"github.com/hivecommons/hive/pkg/workflowmodel/checksfile"
 	"github.com/hivecommons/hive/pkg/workflowmodel/ingest/cluster"
+	wfstore "github.com/hivecommons/hive/pkg/workflowmodel/store"
 )
 
 type ChatOutbound struct {
@@ -63,9 +65,18 @@ type ChatPoll struct {
 
 type Dependencies struct {
 	Config *config.Config
+	// OwnerLogin reports whether a login is one of this hive's owners for the
+	// delegated-decision PR context (Input.OwnerAuthor). The composition root
+	// wires the same grace-aware check the stage-label policy uses, so a login
+	// the hub's list dropped moments ago still counts as an owner
+	// (hivecommons/hive#25018). Nil falls back to dashboard.authorized_users.
+	OwnerLogin func(login string) bool
 	// WorkflowStore serves the workflow-model library (hivecommons/hive#17620).
 	// Nil disables the /api/workflows endpoints.
 	WorkflowStore *wfstore.Store
+	// SkinLibrary is the installed-skin store behind the marketplace install,
+	// rollback and auto-update routes (RFC #22969 S-38). Nil disables them.
+	SkinLibrary *skinlib.Store
 	// WorkflowRepoFiles fetches a repository's default-branch CI definition
 	// files (repo-relative slash path -> contents) and the ref read, for
 	// POST /api/workflows/ingest. Nil disables ingest from a repository.
@@ -123,6 +134,12 @@ type Dependencies struct {
 	Governor              *governor.Governor
 	GHClient              *ghpkg.Client
 	GHAppAuth             *ghpkg.AppAuth
+	// PRNoticeStore returns the durable operator-notice store the delivery
+	// engine owns, for the PR notification preference and follow routes
+	// (hivecommons/hive#25216). A func, not a pointer: the engine is built
+	// after the dashboard's dependencies are assembled, and a config reload
+	// rewrites it. Nil, or a nil return, answers those routes 503.
+	PRNoticeStore func() *prnotice.Store
 	// Sessions is the interactive-session runtime behind /api/sessions
 	// (dashboard.sessions.enabled). Nil keeps the feature unavailable.
 	Sessions SessionRuntime
@@ -130,6 +147,22 @@ type Dependencies struct {
 	// /api/health (hivecommons/hive#14138 stage 4). nil (in-process, or a
 	// test without a runtime) leaves the field out of the body.
 	CruxRuntimeHealth func() CruxRuntimeHealth
+	// KickOutcomes is the durable per-kick outcome record behind
+	// GET /api/kick-outcomes (hivecommons/hive#18916). Nil answers 503.
+	KickOutcomes KickOutcomeSource
+	// ContributeIssueGate reads and classifies a live issue on its own forge.
+	ContributeIssueGate func(ctx context.Context, repo string, number int) (ghpkg.IssueAssignGate, error)
+	// ForgejoHiveLogin resolves the hive's own Forgejo login for repo through
+	// the forgejo login binding (GET /user with the hive's token, #20059). A
+	// Forgejo contributor credential acting as that login is refused. Nil
+	// falls back to the forgejo login setting; with neither, no credential is handed out.
+	ForgejoHiveLogin func(ctx context.Context, repo string) (string, error)
+	// ForgejoContributorCheck verifies a Forgejo contributor credential's
+	// identity and scope before it is handed out (the composition root wires
+	// forge.VerifyForgejoContributorCredential). Nil refuses every Forgejo
+	// contributor credential.
+	ForgejoContributorCheck func(context.Context, ForgejoContributorCredentialCheck) error
+	RepoHoldForge           func(repo string) RepoHoldForge
 	// GHTokenScopes is the boot-time PAT scope probe result (see
 	// ghpkg.CheckTokenScopes). It is set only on the token-auth path; the App
 	// path leaves it at ScopeStatusSkipped because Apps carry permissions, not
@@ -145,11 +178,15 @@ type Dependencies struct {
 	// (hivecommons/hive#14685) for /api/status.reviewerAutoscale. nil, or a
 	// Status with Enabled=false, leaves the block out.
 	ReviewerAutoscaleStatus func() autoscale.Status
-	Tokens                  *tokens.Collector
-	Knowledge               *knowledge.KnowledgeAPI
-	Nous                    *NousState
-	Scheduler               SchedulerControl
-	MetricsCollector        *MetricsCollector
+	// ScannerAutoscaleStatus reports the scanner-lane autoscaler
+	// (hivecommons/hive#21236) for /api/status.scannerAutoscale. nil, or a
+	// Status with Enabled=false, leaves the block out.
+	ScannerAutoscaleStatus func() autoscale.Status
+	Tokens                 *tokens.Collector
+	Knowledge              *knowledge.KnowledgeAPI
+	Nous                   *NousState
+	Scheduler              SchedulerControl
+	MetricsCollector       *MetricsCollector
 	// KnowledgePrimer builds, publishes and reports the scheduler's kick
 	// primer — the one thing knowledge.enabled actually gates (#9231). Nil
 	// (bare test deps) means the toggle can only persist the flag, so it
@@ -280,6 +317,18 @@ type Dependencies struct {
 	// disconnects their account, so the reference-repo policies re-resolve
 	// without a restart. Nil skips.
 	OwnerIdentityChanged func()
+	// VerifyGitHubToken checks a candidate PAT for PUT /api/github-token
+	// (hivecommons/hive#19633) against the configured api_url before anything
+	// changes: GET /user, read access to every project repo, and the boot
+	// scope check for the current ACMM level. It returns the token's login,
+	// or an error that names the failed step (never token material). Nil
+	// answers 503 on that route.
+	VerifyGitHubToken func(ctx context.Context, token string) (login string, err error)
+	// ApplyGitHubToken is called after a verified PAT has been persisted: it
+	// builds a PAT client for it and adopts it the way a config reload does
+	// (adoptGitHubClient, then the agent token refresh), so agents and relays
+	// use the new token without a restart. Nil answers 503 on that route.
+	ApplyGitHubToken func(token string)
 	// RepoAgents holds the agent definitions discovered under managed repos'
 	// .hive/agents/ that wait for an owner's approval (hivecommons/hive#18491).
 	// Nil (most tests, a hive without a GitHub client) reports the feature
@@ -327,6 +376,20 @@ type Dependencies struct {
 	// repo is tried in the same spelling the ledger keys on (the config repo
 	// form); a nil func means "no claim data" and disables the check.
 	IssueClaimed func(repo string, number int) (ghpkg.IssueClaim, bool)
+	// IssueStateLabels reads one issue's CURRENT labels and whether it is
+	// still open, for the release rule that must not act on a stale
+	// enumeration (hivecommons/hive#24247). A PR-held claim is released only
+	// when the issue closed or every covering PR merged and the issue is not
+	// hive/partially-addressed, so the sweep needs the labels as they are
+	// now. ok=false means the read failed or no client is wired: unknown is
+	// not a verdict, and the claim is kept. Nil disables the release sweep
+	// (claims then run to their own TTL).
+	IssueStateLabels func(repo string, number int) (labels []string, open, ok bool)
+	// IssueReopenedAt reports the post-merge reopen instant that voided the
+	// merged PR claim on (repo, number), if any (hivecommons/hive#24084).
+	// Used as a restart/crash-window backstop so a persisted completion
+	// cooldown from before the reopen cannot survive across a hub restart.
+	IssueReopenedAt func(repo string, number int) (time.Time, bool)
 	// OpenPRLinkingIssue is the live companion to IssueClaimed
 	// (hivecommons/hive#14799): it asks the forge — one cached open-PR
 	// listing per repo per sweep — whether an OPEN pull request already
@@ -340,6 +403,15 @@ type Dependencies struct {
 	// link.RateLimitedUntil. Nil disables the live check; the
 	// client honours the scanner open-PR switch itself.
 	OpenPRLinkingIssue func(repo string, number int, labels []string) (ghpkg.OpenPRLink, bool)
+	// ContributorHold asks the forge whether the contributor lane must hold
+	// off an issue for a reason that lives on GitHub rather than in the
+	// enumerated envelope: today the owner grace window
+	// (governor.claims.contributor_grace_s, hivecommons/hive#18898), an issue
+	// an owner, maintainer or this hive filed moments ago. createdAt is the
+	// enumerated issue's creation time so the hook can answer "" for an old
+	// issue without a forge read. A non-empty return is the refusal reason.
+	// Nil disables the check.
+	ContributorHold func(repo string, number int, createdAt time.Time) string
 
 	// Watsonx / OpenRouter are the LLM-provider gateway views (#5565 slice 3):
 	// narrow consumer-defined interfaces over pkg/watsonx and pkg/openrouter,
@@ -355,6 +427,12 @@ type Dependencies struct {
 	// MentionWebhook is the public GitHub mention webhook accelerator. It is
 	// HMAC-verified by pkg/mention and only triggers a poll cycle.
 	MentionWebhook http.Handler
+	// MentionEvent receives every delivery to the main GitHub App webhook
+	// that passed signature verification and names a managed repo, so one
+	// App webhook also drives the mention pipeline (hivecommons/hive#21459).
+	// It reports whether a mention poll was scheduled. Never called with an
+	// unverified payload. Nil installs no receiver.
+	MentionEvent func(event string, body []byte) bool
 	// MentionStore is shared by GitHub mention polling and Actions dispatch so
 	// run_id/run_attempt dedupe is transport-independent.
 	MentionStore *mention.Store
@@ -404,7 +482,10 @@ type Dependencies struct {
 	// disables recording, enforcement and the /api/claims routes.
 	IssueClaims *claims.Ledger
 	HookFire    func(context.Context, hooks.Payload)
-	CELTrigger  func(context.Context, celtrigger.NormalizedEvent, string)
+	// OnReposUpdated runs after the repo list is saved from the dashboard so
+	// the reconciler re-syncs and re-checks the new list.
+	OnReposUpdated func()
+	CELTrigger     func(context.Context, celtrigger.NormalizedEvent, string)
 	// RunBurndown optionally projects cheap convergence progress for one run
 	// detail page. It is intentionally absent from the list path; sources may
 	// need to inspect a graph or in-memory campaign state for the requested key.
@@ -464,6 +545,13 @@ type Dependencies struct {
 	// repo is the configured slug. It must not block the webhook response.
 	// Nil leaves PRs to the sentinel's reconcile cadence.
 	SentinelPREvent func(repo string, number int)
+	// ClankerPREvent evaluates one PR with the clanker-requested policy after
+	// a verified `pull_request` opened/reopened delivery named it
+	// (hivecommons/hive#23935); repo is the repository slug and sender the
+	// delivery actor. It must not block the webhook response and reports
+	// whether the PR was queued (false: already pending or queue full). Nil
+	// leaves PRs to the governor poll's backstop.
+	ClankerPREvent func(repo string, number int, event, sender string) bool
 	// CIFailureKick reacts to one webhook CI-failure signal on a
 	// hive-authored PR: attributes it to the owning agent and, when the
 	// agent is enabled, unpaused, governor-eligible and outside the per-head
@@ -793,6 +881,11 @@ type SchedulerControl interface {
 	// the prompt editor and the general-settings guard (#7390).
 	ResolveTemplate(agentName string) scheduler.TemplateResolution
 	TemplateExists(templateName string) (source string, ok bool)
+	// ForContributor drops in-pod-only PR commands from a rendered kick
+	// (#21713).
+	ForContributor(kick string) string
+	// ForContributorGuidance is ForContributor for a role-guidance prompt.
+	ForContributorGuidance(kick string) string
 }
 
 // KnowledgePrimerStatus reports whether kicks are primed with knowledge
@@ -822,4 +915,21 @@ type KnowledgePrimerControl interface {
 	SetKnowledgePrimer(enabled bool) KnowledgePrimerStatus
 	// KnowledgePrimerStatus reports the current primer registration.
 	KnowledgePrimerStatus() KnowledgePrimerStatus
+}
+
+// ForgejoContributorCredentialCheck is what the hub asks the Forgejo
+// contributor credential check about one freshly minted credential.
+type ForgejoContributorCredentialCheck struct {
+	// BaseURL is the Forgejo instance root the credential is for.
+	BaseURL string
+	// Token is the minted credential.
+	Token string
+	// Repo is the owner/repo it was minted for.
+	Repo string
+	// HiveLogin is the hive's own Forgejo login.
+	HiveLogin string
+	// ContributorLogin is the integration contributor_login.
+	ContributorLogin string
+	// ProbeRepos are repositories the credential must not be able to write.
+	ProbeRepos []string
 }

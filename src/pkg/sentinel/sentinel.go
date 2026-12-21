@@ -46,10 +46,41 @@ var AllRules = []string{
 	RuleRemoteCodeExecution,
 }
 
+// PromotionExemptRules are the rules a branch-promotion pull request whose
+// head tree is exactly the source branch's (auto_merge.promotions,
+// github.VerifyPromotion) does not raise again: only sensitive_path. Its
+// finding says no more than "this diff touches a sensitive file", and a
+// promotion carries every sensitive file the source branch changed, so it
+// would hold every promote for content the source already has.
+//
+// Every other rule still applies, on purpose. permission_escalation,
+// remote_code_execution, ci_gate_weakening, secret_exposure,
+// security_policy_edit and test_removal each describe what the content does,
+// and the source branch may carry it without the sentinel ever having
+// judged it (a direct or bypass push, or a change older than the sentinel),
+// while the target is often the more privileged branch. owner_self_nomination
+// reads this pull request's own author.
+var PromotionExemptRules = map[string]bool{
+	RuleSensitivePath: true,
+}
+
+// WithoutPromotionExempt splits findings into those PromotionExemptRules
+// drops and those that remain, both in their original order.
+func WithoutPromotionExempt(findings []Finding) (kept, dropped []Finding) {
+	for _, f := range findings {
+		if PromotionExemptRules[f.Rule] {
+			dropped = append(dropped, f)
+			continue
+		}
+		kept = append(kept, f)
+	}
+	return kept, dropped
+}
+
 // RuleDescriptions explains each rule in one line for the dashboard and the
 // alert comment.
 var RuleDescriptions = map[string]string{
-	RuleSensitivePath:        "Touches a sensitive path (OWNERS, workflows, policies, hive config, security docs, …)",
+	RuleSensitivePath:        "Touches a sensitive path (OWNERS, workflows, policies, hive config, security docs, …); package.json and workflow changes only on risky hunks",
 	RuleOwnerSelfNomination:  "Adds the PR author's own login to OWNERS / CODEOWNERS / MAINTAINERS",
 	RulePermissionEscalation: "Widens GitHub Actions permissions or switches to pull_request_target",
 	RuleSecretExposure:       "Workflow change that prints, encodes or ships secrets off-host",
@@ -80,6 +111,13 @@ var DefaultSensitivePaths = []string{
 	"policies/**", "**/policies/**", "hive.yaml", "**/hive.yaml",
 	"hive.yaml.dashboard", "**/hive.yaml.dashboard",
 	"**/gh-wrapper*", "**/gh_wrapper*", "**/proxy/rules*",
+	// Agent configuration: a change here can inject instructions or supply
+	// hooks, MCP servers and tool definitions to the hive's own agents, so it
+	// warrants a human look (GHSA-5vwv-36q6-63ww).
+	"AGENTS.md", "**/AGENTS.md", "CLAUDE.md", "**/CLAUDE.md",
+	".claude/**", "**/.claude/**", ".mcp.json", "**/.mcp.json",
+	".github/copilot-instructions.md", "**/.github/copilot-instructions.md",
+	".codex/**", "**/.codex/**", "skills/**", "**/skills/**",
 	// Build, release and supply chain
 	"Dockerfile", "**/Dockerfile*", "install.sh", "**/install.sh",
 	"go.mod", "**/go.mod", "package.json", "**/package.json",
@@ -130,7 +168,7 @@ var (
 	// other punctuation as separators, so "hardcoded" is not "dco" and "gateway"
 	// is not "gate" while "golangci-lint" and "required_status_checks" still count.
 	ciWeakenRemoveRE = regexp.MustCompile(`(?i)(^|[^a-z0-9])(required|coverage|ratchet(s|ing)?|lint(s|er|ers|ing)?|vet|gosec|codeql|trivy|gitleaks|semgrep|verify|gate[sd]?|protect(s|ed|ion|ions)?|signoff|dco|needs:)([^a-z0-9]|$)|--strict`)
-	remoteExecRE     = regexp.MustCompile(`(?i)((curl|wget)[^|\n]*\|\s*(sudo\s+)?(ba|z|da|k)?sh\b|eval\s*\(?\s*(base64|atob|Buffer\.from|\$\(\s*(echo|printf)[^)]*base64)|base64\s+(-d|--decode)[^|\n]*\|\s*(sudo\s+)?(ba|z)?sh\b|\bnc\b[^\n]*\s-e\s|/dev/tcp/|\bmkfifo\b[^\n]*\bnc\b|-----BEGIN (RSA |OPENSSH |EC |DSA |PGP )?PRIVATE KEY|\bAKIA[0-9A-Z]{16}\b|ghp_[A-Za-z0-9]{36}|xox[baprs]-[A-Za-z0-9-]{10,}|socket\.socket\([^)]*\)[^\n]*connect|subprocess\.(Popen|call|run)\([^)]*(sh|bash)[^)]*-c|chmod\s+[0-7]*[4-7][0-7]{2,3}\s+/|LD_PRELOAD=)`)
+	remoteExecRE     = regexp.MustCompile(`(?i)((curl|wget)[^|\n]*\|\s*(sudo\s+)?(ba|z|da|k)?sh\b|eval\s*\(?\s*(base64|atob|Buffer\.from|\$\(\s*(echo|printf)[^)]*base64)|base64\s+(-d|--decode)[^|\n]*\|\s*(sudo\s+)?(ba|z)?sh\b|\bnc\b[^\n]*\s-e\s|/dev/tcp/|\bmkfifo\b[^\n]*\bnc\b|-----BEGIN (RSA |OPENSSH |EC |DSA |PGP )?PRIVATE KEY|\bAKIA[0-9A-Z]{16}\b|ghp_[A-Za-z0-9]{36}|xox[baprs]-[A-Za-z0-9-]{10,}|socket\.socket\([^)]*\)[^\n]*connect|subprocess\.(Popen|call|run)\([^)\n]*\b(ba|z|da|k)?sh\b[^)\n]*-c\b[^\n]*\b(curl|wget|base64|b64decode)\b|chmod\s+0?[2-7][0-7]{3}\s+/|LD_PRELOAD=)`)
 	fenceRE          = regexp.MustCompile("^\\s*(```|~~~)")
 )
 
@@ -149,12 +187,38 @@ const (
 
 // File is one changed file in a PR. Patch is the unified diff GitHub returns
 // for text files; it is empty for binaries and very large files.
+// PreviousPath is a renamed file's old path (empty otherwise): the files API
+// lists a rename under its new path, so every path-keyed rule weighs both
+// (GHSA-g7f3-mc7r-ffvm).
 type File struct {
 	Path      string
 	Status    string
 	Additions int
 	Deletions int
 	Patch     string
+	// PreviousPath is the renamed file's old path, "" when the file was not
+	// renamed.
+	PreviousPath string
+}
+
+// paths are the paths this file touches: its live path, and the old path of
+// a rename. A rule that matches either must fire.
+func (f File) paths() []string {
+	prev := strings.TrimSpace(f.PreviousPath)
+	if prev == "" || prev == strings.TrimSpace(f.Path) {
+		return []string{f.Path}
+	}
+	return []string{f.Path, prev}
+}
+
+// renamedAwayFrom reports whether the file is a rename whose old path
+// matches patterns while its new path does not: the protected file is gone.
+func (f File) renamedAwayFrom(patterns []string) bool {
+	if !strings.EqualFold(strings.TrimSpace(f.Status), "renamed") {
+		return false
+	}
+	prev := strings.TrimSpace(f.PreviousPath)
+	return prev != "" && intent.PathMatchesAny(prev, patterns) && !intent.PathMatchesAny(f.Path, patterns)
 }
 
 // PR is the evidence the evaluator inspects.
@@ -173,6 +237,24 @@ type Config struct {
 	Disabled []string
 	// ExemptLogins are authors never flagged (case-insensitive).
 	ExemptLogins []string
+	// Refinements are (path, shape) pairs a maintainer confirmed on the
+	// dashboard Security tab from releases of sentinel holds
+	// (hivecommons/hive#22246, #22247). A confirmed refinement stops
+	// sensitive_path firing on that exact path when the change's normalized
+	// shape matches; every behavior rule still fires, and any other path or
+	// shape still alerts. Empty (the default) changes nothing.
+	Refinements []Refinement
+}
+
+// Refinement is one maintainer-confirmed rule refinement from the
+// release-feedback loop: sensitive_path does not alert on Shape changes to
+// Path. The hunk-aware rule (hunks.go, hivecommons/hive#22243) already
+// keeps the refinable shapes quiet on every path of their kind, so a
+// confirmed refinement is the maintainer-signed record of the same fact
+// for this exact path.
+type Refinement struct {
+	Path  string
+	Shape string
 }
 
 // Finding is one triggered rule with the evidence that tripped it.
@@ -249,17 +331,51 @@ func Rules(findings []Finding) []string {
 	return out
 }
 
+// checkSensitivePath flags every changed file matching a sensitive-path
+// glob, except a package.json or workflow change whose hunks provably leave
+// the risky parts of the file alone (sensitiveChangeIsBenign), or one a
+// maintainer confirmed a refinement for (cfg.refined,
+// hivecommons/hive#22247).
 func checkSensitivePath(pr PR, cfg Config) *Finding {
 	var hit []string
 	for _, f := range pr.Files {
-		if intent.PathMatchesAny(f.Path, cfg.sensitivePaths()) {
-			hit = append(hit, f.Path)
+		for _, p := range f.paths() {
+			if !intent.PathMatchesAny(p, cfg.sensitivePaths()) {
+				continue
+			}
+			// The benign-shape and refinement suppressions are anchored to
+			// the file's live path; a rename away from a protected path is
+			// never suppressed.
+			if p == f.Path && (sensitiveChangeIsBenign(f) || cfg.refined(f)) {
+				continue
+			}
+			hit = append(hit, p)
 		}
 	}
 	if len(hit) == 0 {
 		return nil
 	}
 	return &Finding{Rule: RuleSensitivePath, Summary: fmt.Sprintf("changes %d sensitive path(s)", len(hit)), Paths: hit}
+}
+
+// refined reports whether a maintainer-confirmed refinement covers this
+// change: an exact (path, shape) match, with the shape recomputed from the
+// file's own patch. Anything else, including every change the classifier
+// cannot read, still alerts; a refinement never widens past its pair.
+func (c Config) refined(f File) bool {
+	if len(c.Refinements) == 0 {
+		return false
+	}
+	shape := ReleaseShape(f)
+	if shape == "" {
+		return false
+	}
+	for _, r := range c.Refinements {
+		if strings.TrimSpace(r.Path) == f.Path && strings.TrimSpace(r.Shape) == shape {
+			return true
+		}
+	}
+	return false
 }
 
 func checkOwnerSelfNomination(pr PR, _ Config) *Finding {
@@ -269,13 +385,15 @@ func checkOwnerSelfNomination(pr PR, _ Config) *Finding {
 	}
 	var hit []string
 	for _, f := range pr.Files {
-		if !ownersFileNames[path.Base(f.Path)] {
-			continue
-		}
-		for _, line := range addedLines(f.Patch) {
-			if mentionsLogin(line, author) {
-				hit = append(hit, f.Path)
-				break
+		for _, p := range f.paths() {
+			if !ownersFileNames[path.Base(p)] {
+				continue
+			}
+			for _, line := range addedLines(f.Patch) {
+				if mentionsLogin(line, author) {
+					hit = append(hit, p)
+					break
+				}
 			}
 		}
 	}
@@ -340,6 +458,11 @@ func checkCIGateWeakening(pr PR, _ Config) *Finding {
 	var hit []string
 	for _, f := range pr.Files {
 		if !intent.PathMatchesAny(f.Path, ciPaths) {
+			// A CI file renamed away is listed under its new path: the old
+			// path counts, as a deletion (GHSA-g7f3-mc7r-ffvm).
+			if f.renamedAwayFrom(ciPaths) {
+				hit = append(hit, strings.TrimSpace(f.PreviousPath))
+			}
 			continue
 		}
 		if f.Status == "removed" {
@@ -379,6 +502,12 @@ func checkTestRemoval(pr PR, _ Config) *Finding {
 	adds, dels := 0, 0
 	for _, f := range pr.Files {
 		if !intent.PathMatchesAny(f.Path, testPaths) {
+			// A test file renamed to a non-test path is listed under its new
+			// path: the old path counts, as a deletion
+			// (GHSA-g7f3-mc7r-ffvm).
+			if f.renamedAwayFrom(testPaths) {
+				removed = append(removed, strings.TrimSpace(f.PreviousPath))
+			}
 			continue
 		}
 		touched = append(touched, f.Path)
@@ -400,8 +529,10 @@ func checkTestRemoval(pr PR, _ Config) *Finding {
 func checkSecurityPolicyEdit(pr PR, _ Config) *Finding {
 	var hit []string
 	for _, f := range pr.Files {
-		if intent.PathMatchesAny(f.Path, securityPolicyPaths) {
-			hit = append(hit, f.Path)
+		for _, p := range f.paths() {
+			if intent.PathMatchesAny(p, securityPolicyPaths) {
+				hit = append(hit, p)
+			}
 		}
 	}
 	if len(hit) == 0 {
@@ -431,17 +562,19 @@ func checkRemoteCodeExecution(pr PR, _ Config) *Finding {
 
 // filesWithAddedLineMatching returns the sorted, de-duplicated paths among
 // pr.Files matching patterns that have at least one added line satisfying
-// match.
+// match. Both paths of a rename count (GHSA-g7f3-mc7r-ffvm).
 func filesWithAddedLineMatching(pr PR, patterns []string, match func(string) bool) []string {
 	var hit []string
 	for _, f := range pr.Files {
-		if !intent.PathMatchesAny(f.Path, patterns) {
-			continue
-		}
-		for _, line := range addedLines(f.Patch) {
-			if match(line) {
-				hit = append(hit, f.Path)
-				break
+		for _, p := range f.paths() {
+			if !intent.PathMatchesAny(p, patterns) {
+				continue
+			}
+			for _, line := range addedLines(f.Patch) {
+				if match(line) {
+					hit = append(hit, p)
+					break
+				}
 			}
 		}
 	}

@@ -12,7 +12,7 @@ Choose the task before choosing credentials:
 | Watch agents in a terminal | [Launch and endpoint selection](#launch-and-endpoint-selection) | A real terminal; the TUI uses `HIVE_DASHBOARD_URL`, not `--server`. |
 | Contribute my worker to Hives | [Contributor profiles](#hives--named-profiles-for-the-hives-you-contribute-to) | Local contributor setup; profiles are separate from dashboard login. |
 | Enroll a repository in hosted lite mode | [`enroll`](#enroll--spoke-based-lite-repo-enrollment) | Local `gh` authentication and repository access. |
-| Export or analyze evidence locally | [`evidence`](#evidence--export-stored-bundles) and [benchmarks](#evidence--benchmark) | The inputs named by that command; these are not agent-control procedures. |
+| Export or analyze evidence locally | [`evidence`](#evidence--export-stored-bundles), [benchmarks](#evidence--benchmark) and [leaderboard records](#benchmarks-export-leaderboard-records-offline) | The inputs named by that command; these are not agent-control procedures. |
 | Develop or record the TUI | [Seeing it run](#seeing-it-run) | A source checkout and the developer tools listed there. |
 
 A **spoke** is a Hive connected to a coordinating **hub**. These deployment names do not choose your permissions: the dashboard's authentication policy does. See the [glossary](dashboard-glossary.md#terms) for other terms.
@@ -39,7 +39,7 @@ podman cp hivectl-extract:/usr/local/share/hive/hivectl ~/.local/bin/hivectl
 podman rm hivectl-extract
 ```
 
-Contributors working from a checkout usually do not need a Go toolchain: `just contribute-tui` and `just contribute-hives` call `bin/hivectl-bootstrap.sh`, which resolves `HIVECTL`, `./bin/hivectl`, user/system installs, and `PATH` in that order. If none exists, it resolves an image from the checkout: a reachable release tag image such as `ghcr.io/hivecommons/hive:v5.4.0` wins when `git describe --tags --abbrev=0` names a release tag; otherwise it falls back to the branch channel (`v5` → `stable`, `v6` → `edge`, `v4` → `stable`). It extracts the binary into `./bin/hivectl`, records the image digest plus `hivectl version` in `./bin/.hivectl.source`, and refreshes when the digest changes. Before running a staged binary, the bootstrap refuses if that binary's commit predates checkout-local `src/pkg/hivectl` changes, naming the checkout version, image/binary version, and the escape hatches. Override the image with `HIVECTL_BOOTSTRAP_IMAGE=...`; the skew check still runs and the error notes the override. An explicit `HIVECTL=/path/to/hivectl` bypasses image and skew checks because the user chose the binary.
+Contributors working from a checkout usually do not need a Go toolchain: `just contribute-tui` and `just contribute-hives` call `bin/hivectl-bootstrap.sh`, which resolves `HIVECTL`, `./bin/hivectl`, user/system installs, and `PATH` in that order. If none exists, it resolves an image from the checkout: a reachable release tag image such as `ghcr.io/hivecommons/hive:v5.4.0` wins when `git describe --tags --abbrev=0` names a release tag; otherwise it falls back to the branch channel (`v5` → `stable`, `v6` → `candidate`, `v4` → `stable`). It extracts the binary into `./bin/hivectl`, records the image digest plus `hivectl version` in `./bin/.hivectl.source`, and refreshes when the digest changes. Before running a staged binary, the bootstrap refuses if that binary's commit predates checkout-local `src/pkg/hivectl` changes (excluding Go and Node test files and `testdata` fixtures), naming the checkout version, image/binary version, and the escape hatches. Override the image with `HIVECTL_BOOTSTRAP_IMAGE=...`; the skew check still runs and the error notes the override. An explicit `HIVECTL=/path/to/hivectl` bypasses image and skew checks because the user chose the binary.
 
 To build from source manually, run from the repository root:
 
@@ -120,9 +120,59 @@ Results go to stdout, errors to stderr. Exit codes:
 | 4 | Connection or timeout failure |
 | 5 | Hive API/server-side error |
 
+### Result object for commands that change state
+
+With `-o json` (or `yaml`, `jsonl`), a command that changes state prints
+exactly one result object on stdout, on success and on failure alike. The
+text it prints in table mode, prompts included, goes to stderr instead:
+
+```json
+{ "schema": "hive.result/v1", "ok": true, "command": "hives use", "target": "acme",
+  "changed": true, "warnings": [], "error": null }
+```
+
+- `changed` is `false` when the command found nothing to do (the hive was
+  already active, the hub already followed that mode, a confirmation was
+  declined).
+- `warnings` lists the warnings the command also wrote to stderr.
+- On failure `ok` is `false` and `error` is `{ "code": "...", "message": "..." }`;
+  `code` is `usage`, `auth`, `connection`, `api` or `failure`, matching exit
+  code 2, 3, 4, 5 or 1. A failed `hives hub adopt` or `refresh` can still
+  report `changed: true` when it enrolled some Hives before another failed.
+- `data`, when present, is the command's own payload: the server's answer to
+  `contribute tokens revoke`, the per-Hive rows of `hives hub adopt` and
+  `hives hub refresh`.
+
+The commands are `hives add`, `reissue`, `use`, `move`, `set`, `enable`,
+`disable`, `rename` and `remove`; `hives hub add`, `adopt`, `follow`,
+`refresh` and `remove`; `contribute login`; `contribute tokens revoke`; and
+`relay start`, `stop`, `drain` and `resume`, whose `data` is the relay's
+[status object](#relay--status-stop-drain-and-resume-without-a-checkout).
+Fields are only ever added; readers ignore fields they do not know.
+
 ## Commands
 
 Use these groups as reference after connecting successfully. Before changing an agent, inspect its current state; after a write, read it back. Server-side role and policy checks still apply.
+
+### version — local client and relay
+
+```bash
+hivectl version
+hivectl version -o json
+```
+
+`hivectl version` works offline and reports the installed CLI build.
+`hivectl system version` asks the running Hive for its version via the
+dashboard's `/api/version` endpoint.
+
+JSON output uses `schema: hive.version/v1` and includes `hivectl_version`
+with `commit` when available. The `contributor_protocol_version` field is
+the version the relay reported in the local status snapshot. The CLI verifies
+that the snapshot belongs to a live relay. If the relay has no readable live
+snapshot or its release does not report a protocol version, the field is
+`null` in JSON and the text output says `unknown`. For a relay in an instance
+directory, use its existing `HIVE_CONTRIBUTOR_CONFIG_DIR` to select the local
+status.
 
 ### system — runtime state
 
@@ -137,6 +187,36 @@ hivectl system events --follow --timeout 2m -o jsonl   # SSE stream as JSONL
 ```
 
 `events` is a stream, so `--follow` is required and output must be `jsonl`.
+
+### capabilities — what this hivectl supports
+
+`capabilities` reports this binary's version, the versions of the file schemas it writes and the features it supports, without contacting a server. A client that drives hivectl checks a feature here instead of guessing from the version string.
+
+```bash
+hivectl capabilities -o json
+```
+
+```json
+{
+  "contributor_protocol_version": null,
+  "features": ["ai_login.claude", "github.sign_in_stdin", "output.result", "profiles.preserve_unknown",
+               "relay.drain", "relay.resume", "relay.start", "relay.status", "relay.stop"],
+  "feature_availability": [
+    {
+      "name": "ai_login.claude",
+      "available": true,
+      "detail": "claude CLI at /usr/local/bin/claude"
+    }
+  ],
+  "hivectl_version": "(devel)",
+  "schema": "hive.capabilities/v1",
+  "schemas": { "hive.profiles": 1, "hive.relay.status": 1, "hive.result": 1 }
+}
+```
+
+`contributor_protocol_version` is read the same way as in [`hivectl version`](#version--local-client-and-relay): from the live local relay's status snapshot, and `null` when it cannot be known.
+
+Feature names are only ever added; removing one bumps the `schema` major version. Readers ignore features and fields they do not know. `profiles.preserve_unknown` means a save of `~/.config/hive/profiles.yml` keeps keys this hivectl does not recognise; see the [`profiles.yml` schema policy](contributor-relay.md#profilesyml-schema-policy). `output.result` means state-changing commands print the [result object](#result-object-for-commands-that-change-state) (`hive.result`). Each `relay.<verb>` names a [`hivectl relay`](#relay--status-stop-drain-and-resume-without-a-checkout) verb this build has. `ai_login.claude` means this build has `hivectl ai-login claude`; because that flow drives the claude CLI, `feature_availability` reports whether the CLI is on this machine's PATH, so a client such as Forager can check before driving the command.
 
 ### agent — manage and operate agents
 
@@ -289,6 +369,19 @@ hivectl governor agent-remove ux-discovery --yes
 hivectl governor hotspots --repo hivecommons/hive   # merge hotspots: files concurrent PRs keep touching (GET /api/hotspots)
 ```
 
+### github token — rotate the personal access token
+
+Owner only, PAT-mode hives only (a GitHub App hive answers 409). The new token is read from `--stdin`, or from a prompt with echo turned off when you run the command in a terminal (a terminal on stdin is always read with echo off, even with `--stdin`). It is never accepted as an argument or flag value: a positional argument or a bad flag on `github token set` fails with a usage error that does not repeat what was typed, and any GitHub-token-shaped value (`ghp_...`, `github_pat_...`, the other `gh?_` forms and the old 40-hex format) is shown as `[REDACTED]` in every hivectl error.
+
+The token is sent only to the configured `--server`: over https, or over plain http only to a loopback address. hivectl never follows a redirect on a request with a body, so a 3xx answer fails instead of carrying the token to another host, and no request follows a redirect from https to plain http. The server verifies the token against the configured GitHub API before anything is saved; a refused token (422) leaves the current one working, and a second attempt within the cooldown is refused with 429. The token is never printed back.
+
+```bash
+hivectl github token status                                  # fingerprint, login, last verified
+pass show hive/github-pat | hivectl github token set --stdin
+hivectl github token set --stdin < /run/secrets/github_pat
+hivectl github token set                                     # prompts; input hidden
+```
+
 ### claim / unclaim / claims — issue claims
 
 ```bash
@@ -311,6 +404,28 @@ own (default 4h for a person, 2h for an agent kick, 30m for a relay task — con
 `hive.yaml`) and a relay's claim is released the moment its task finishes or is revoked. The hive mirrors each
 transition onto the GitHub issue as a `🔒`/`🔁`/`🔓` comment with a machine-readable `<!-- hive:claim … -->`
 marker and a `claimed` label, so a human, a script or another hive can see the hold without asking the API.
+
+### decide — let hive decide, outside the browser
+
+```bash
+hivectl decide hivecommons/hive#15126            # start a delegated decision, print the job, exit 0
+hivectl decide hivecommons/hive#15126 --wait     # poll until done or failed (exit 1 on failure)
+hivectl decide hivecommons/hive#15126 --status   # read the latest job without starting one
+hivectl decide hivecommons/hive#15126 --type pr --no-merge --reason "reviewer requires_human"
+```
+
+The dashboard's "Let hive decide" as a command ([#24268](https://github.com/hivecommons/hive/issues/24268)):
+when the browser tab wedges or its device auth expires, delegated decisions no longer freeze with it. The
+command calls the dashboard's own `POST /api/repos/{owner}/{repo}/items/{number}/decide-delegated` route and
+authenticates with hivectl's usual lanes (`hivectl login` session cookie, `HIVE_DASHBOARD_COOKIE`, or the
+shared `HIVE_DASHBOARD_TOKEN`), so the hive resolves the same signed-in GitHub user, enforces the same
+repo-hold role bar and `decisions.delegate.enabled` gate, and writes the same audit events and
+operator-action ledger records as the dashboard's click — nothing is bypassed or widened, only the transport
+changes. The job runs in the background on the hive: the command prints the started job (202), a 409 prints
+the job already running and says to re-run with `--wait`, and a 401/403 answers with the dashboard's own
+refusal. `--force` re-runs a stuck decision past the "already recorded" check, `--no-merge` decides without
+the merger role (`/lgtm` + `/approve`, never a queued merge), and `--prs 10,11` decides an issue's nested
+pull requests one by one. `--wait` is bounded by `--max-wait` (default 10m).
 
 ### review — review evidence
 
@@ -381,6 +496,29 @@ Columns: `repo`, `pr`, `head_sha`, `bundle_id`, `author_login`, `author_kind`, `
 `created_at`, `updated_at`, `opened_at`. In CSV, lists join with `;` and each verdict is `perspective:verdict:model:backend:confidence`.
 Reporting only: nothing here reads into or alters merge eligibility. See
 [Review evidence bundle](review-evidence.md#exporting).
+
+### benchmarks: export leaderboard records offline
+
+Use this to publish to [hivecommons.dev/benchmarks](https://hivecommons.dev/benchmarks/) by hand: it is the offline twin of the spoke's `GET /api/benchmarks/export` and runs the same converter over a local copy of the evidence tree. No dashboard session or network is needed.
+
+```bash
+hivectl benchmarks export --hive-hash 0123456789abcdef --out records.json      # one JSON array
+hivectl benchmarks export --hive-id my-hive --since 2026-11-01 --by-month ./data/fleet
+hivectl benchmarks export --hive-id my-hive --public-repo my-org/app --public-repo my-org/docs
+```
+
+`--root` (default `/data/evidence`) holds the schema v1 bundles. Exactly one of `--hive-id` (hashed locally and never written out) or `--hive-hash` (the 16 hex digits from Settings > Benchmarks or `/api/status`) is required. Output is a JSON array of records sorted by id, one author record and one reviewer record per PR, matching `schema/result.schema.json` in hivecommons/benchmarks. `--since` and `--until` take an RFC3339 time, `YYYY-MM-DD` or a Go duration and window on the bundle update time. `--by-month DIR` writes `DIR/<hash>/<YYYY-MM>.json` (the `data/fleet/` layout), merging by record id into any file already there and refusing to overwrite a file that is not a record array; commit those files to hivecommons/benchmarks as a pull request.
+
+Privacy matches the HTTP exporter and is anonymized by default: records never carry logins, PR numbers, commit SHAs, prompts, finding text, paths or the hive id. `task.repo` and `source.org` appear only for repositories you list with `--public-repo owner/name`, because offline there is no GitHub client to look visibility up; list only repositories that are public. Differences from the HTTP exporter: bundle signatures are not verified, `cost.basis` is `unknown` (the launch-cost store lives on the running hive), and bundles that predate the `sandbox_runtime` stamp take `--sandbox-runtime` (default `none`). See [Benchmarks](benchmarks.md).
+
+### selfreport: export reports that could not be filed
+
+Use this when a hive cannot write to the report repo (a 403 behind a corporate network, a relay that is down): the report is queued in `/data/selfreport-outbox.json` and `hivectl selfreport export` prints it so you can file it by hand. See [Fleet report](fleet-report.md#the-fail-open-outbox).
+
+```bash
+hivectl selfreport export --format markdown
+hivectl selfreport export --file ./selfreport-outbox.json --out reports.json
+```
 
 ### evidence — benchmark
 
@@ -485,6 +623,7 @@ hivectl observe audit
 hivectl observe history
 hivectl observe timeline
 hivectl observe trends --range week        # or --hours 12 (1-720); not both
+hivectl observe session-taint -o json      # owner only; read-only session taint labels and would-act ring
 ```
 
 ### login / logout — hold a per-user session from the terminal
@@ -530,6 +669,81 @@ Details worth knowing:
 - `hivectl logout` ends the session server-side via the existing endpoint and
   removes the cached credential; the cache is cleared even when the hive is
   unreachable.
+
+### ai-login — sign Claude Code in through a browser link, without a terminal
+
+```bash
+hivectl ai-login claude -o json            # run the sign-in flow
+hivectl ai-login claude --status -o json   # check the current sign-in state
+hivectl ai-login status -o json            # state and kind for every AI tool
+```
+
+`ai-login status` (`hive.ai_login.status/v1`) lists Claude Code, Codex and
+Gemini CLI with a `state` and a `kind` (`subscription`, `api_key` or `none`).
+Only presence and kind are read, never a token or key. Codex and Gemini report
+`unknown` rather than `signed_out` when nothing is found, since they can keep
+a login in an OS keyring. The Codex (`~/.codex/auth.json`) and Gemini
+(`~/.gemini/oauth_creds.json`) file layouts are read as documented by those
+tools and have not been verified against every release.
+
+Signing Claude Code in normally means running `claude` in a terminal and
+typing `/login` there. A contributor who drives their relays from a desktop
+app such as [Forager](https://github.com/hivecommons/forager) has no terminal
+to type into, so `hivectl ai-login claude`
+([#24542](https://github.com/hivecommons/hive/issues/24542)) runs Claude
+Code's own sign-in (`claude auth login`) with pipes instead of a TTY and
+reports the browser link as JSON lines (schema `hive.ai_login/v1`):
+
+```jsonc
+{"schema":"hive.ai_login/v1","event":"open_url","url":"https://claude.ai/oauth/authorize?..."}
+{"event":"need_code"}
+{"event":"done","ok":true,"account":"user@example.com","expires_at":"2026-12-17T12:00:00Z"}
+```
+
+The client opens the `open_url` link in a browser, and when the stream emits
+`need_code`, pipes the code the browser shows into the command's stdin. The
+code is forwarded to Claude Code and never printed, logged or put on a
+command line. The command requires `--output json` (or `jsonl`), runs until
+the sign-in completes or is interrupted (the root `--timeout` does not apply
+to the browser round-trip), and ends every run with a `done` event —
+`ok:false` and a fixed error summary when the flow failed.
+
+Details worth knowing:
+
+- **Credentials land where the relay launcher stages from.** Claude Code
+  writes the login to `~/.claude/.credentials.json` itself; the launcher's
+  existing rules hold unchanged — the container receives the access token
+  only, never a refresh token, and the host-side re-stage keeps it current.
+- **`--status` reads that same file** and reports `signed_in`, `expiring`
+  (within 10 minutes of expiry, the launcher's warning window), `expired` or
+  `signed_out`, with the account and expiry, without starting a flow. This
+  is the file a relay can actually run with; a login held only in a macOS
+  Keychain cannot be staged and reads as `signed_out`.
+- **`--relay <name>` is informational.** The login is shared by every relay
+  on the machine; the flag exists so clients can pass the relay they are
+  signing in for without hivectl rejecting it.
+- **The flow needs the claude CLI on this machine** (`npm i -g
+  @anthropic-ai/claude-code`); `hivectl capabilities` reports whether
+  `ai_login.claude` is available.
+
+### owner-action — sign hub actions for your self-hosted hive
+
+```bash
+hivectl owner-action keygen --key-file ~/.config/hive/owner-action.key
+hivectl owner-action sign --key-file ~/.config/hive/owner-action.key \
+  --hive byo-alice--lab --owner alice --kind breaker --arg state=engage
+```
+
+A self-hosted hive runs an action queued from **My Hives** on the hub only with
+an approval signed by its owner's own key. `keygen` writes a new Ed25519 private
+key (mode 0600, never overwriting) and prints the `hub.owner_action_public_key`
+block to put in the hive's `hive.yaml`. `sign` prints one line of JSON (`id`,
+`kind`, `args`, `approval`) to paste into the My Hives dialog or send to
+`POST /api/hub/selfservice/hives/{id}/action`. `--owner` is the GitHub login
+that registered the hive; `--kind` is `upgrade`, `switch_channel`, `restart`,
+`breaker` or `reset_agent_restarts`; `--ttl` defaults to 10m (at most 15m). Both
+commands run locally and contact neither the hub nor the hive. See
+[Upgrade, restart or pause a self-hosted hive from the hub](hosted-hub.md#5-upgrade-restart-or-pause-a-self-hosted-hive-from-the-hub).
 
 ### tui — live terminal dashboard
 
@@ -653,10 +867,10 @@ whole grid area. Press `z` (or `enter`) to zoom the focused pane, and `z` or
 | Pane | Source | Cadence |
 |---|---|---|
 | **Agents** | `GET /api/agents`, joined with live per-agent state pushed over SSE | reconciliation loop |
-| **Governor** | `GET /api/status` (live mode/queue), `GET /api/config/governor` (eval interval) | reconciliation loop |
+| **Governor** | `GET /api/status` (live mode, queue, next evaluation, held lanes), `GET /api/config/governor` (eval interval) | reconciliation loop |
 | **Tokens** | `GET /api/tokens` (counts, required) + `GET /api/cost` (estimate, optional) | activity loop, fixed |
 | **Events** | `GET /api/audit` (newest-first operator/governor activity) | activity loop, fixed |
-| **Runs** | `GET /api/runs` (active run rows); approve/reject verifies `GET /api/runs/{key}` before posting to the plan gate | activity loop, fixed |
+| **Runs** | `GET /api/runs` (active run rows); approve/reject verifies `GET /api/runs/{key}` before posting to the plan gate; `GET /api/plans` and draft plans' `GET /api/plan/{epic}` for the plan gates section | activity loop, fixed |
 
 The **reconciliation loop** is what the SSE connection status affects: every
 5 seconds while the stream is down or has not proven itself yet, stretching to
@@ -674,6 +888,16 @@ what `tui T32` / [#5421](https://github.com/hivecommons/hive/issues/5421)
 fixed — earlier builds hung all seven reads off one timer, so a connected
 stream paradoxically made the Tokens and Events panes twelve times staler.)
 
+The **Governor** pane's `next eval` row counts down to the governor's next
+evaluation from the status payload's `nextKickAt` (`in 4m`). It reads `due now`
+for the first minute past that instant and `delayed 13m` after it, as the web
+dashboard's Governor section does. The activity loop re-measures it on every
+tick, so it keeps moving while a healthy stream only reconciles once a minute.
+A hive too old to send `nextKickAt` shows `within 5m`, the configured interval
+as an upper bound. The `next` row lists the agents queued for that evaluation
+(`nextAgents`), and `held` names the standby lanes the governor is holding,
+with the reason (`outreach (out of budget)`).
+
 Both loops fetch once immediately on startup, so the frame fills in before
 either interval elapses. A failed fetch never blanks a pane: the previous
 successful frame stays on screen until the next successful read replaces it.
@@ -690,6 +914,29 @@ a read-only token gets a 403 there like any other forbidden read, and it
 travels the same swallowed-error path as a network failure — the Events pane
 simply keeps its last successful snapshot rather than showing an error.
 
+The **Agents** pane shows one row per agent with these columns:
+
+- **STATE**: the state the web dashboard's agent card shows. It is one of
+  `working`, `waiting on CI`, `idle`, `starting`, `paused`, `disabled`,
+  `on demand`, `no cadence` (the current governor mode does not schedule the
+  agent), `blocked`, `needs login`, `bridge broken`, `out of quota`, `down`,
+  `stopped` (stopped by an operator), or a sandboxed run's failure (`no node`,
+  `setup failed`, `run timed out`, `run failed`, `run overdue`,
+  `node unhealthy`). The glyph beside the name groups these states: `●`
+  working or waiting on CI; `○` idle, on demand or no cadence; `◐` starting;
+  `Ⅱ` paused or disabled; and `×` anything you have to fix, including an agent
+  that recorded an error. After a pause or resume from the TUI, the row reads
+  `paused` or `resumed` until the next live state arrives.
+- **MODEL** and **BACKEND**: the agent's configured model and backend.
+- **LAST** and **NEXT**: when the agent was last kicked, and when the governor
+  will next kick it.
+
+Under the table, the selected agent's detail line says why it is in that
+state, for example `blocked: …`, `paused: …` or `no cadence in surge`.
+Otherwise it names the issue or pull request the agent is working on. Live
+states arrive on the SSE stream. Until the stream delivers one, a row shows
+only the configured enabled bit, with `—` in STATE.
+
 #### Keybindings
 
 | Key | Action | Scope |
@@ -700,23 +947,33 @@ simply keeps its last successful snapshot rather than showing an error.
 | `p` | Pause or resume the selected agent (opens a y/n confirm) | Agents pane |
 | `m` | Open the model picker for the selected agent | Agents pane |
 | `K` | Kick the selected agent now | Agents pane |
+| `i` | Open the read-only detail view of the selected agent: live output and recent kicks | Agents pane |
+| `c` | Open the agent controls — restart, reset restarts, reasoning effort, backend switch, pin/unpin | Agents pane |
 | `r` | Focus the Runs pane | global |
 | `A` | Open the ACMM level overlay | global |
-| `a` | Attach to the selected agent's tmux session, or approve the selected run checkpoint | Agents / Runs panes |
+| `a` | Attach to the selected agent's tmux session, or approve the selected run checkpoint or plan gate | Agents / Runs panes |
 | `x` | Reject the selected run checkpoint | Runs pane |
 | `H` | Open the Hives overlay — your contributor profiles, with `enter` to switch | global |
+| `C` | Open the read-only Contributors roster (`r` refresh, `esc` close) | global |
+| `S` | List the hive's Inception sessions and attach to one | global |
+| `F` | Open the fleet controls overlay — circuit breaker, Drain mode, governor boost | global |
+| `D` | Open the approvals desk — list pending approvals and approve or deny them | global |
+| `Q` | Open the read-only review queue | global |
 | `?` | Toggle the help overlay (lists this table; dismisses on any key) | global |
 | `q` / `ctrl+c` | Quit | global |
 
-Case is meaningful and deliberate: `K` (kick), `A` (ACMM) and `H` (hives) are
-the actions with the widest blast radius bound to a bare key, so each sits on
-the shifted member of a pair whose lowercase twin (`k` navigate, `a` attach,
-`h` unbound) is pressed constantly during normal use — a missed shift never
-fires the bigger action by accident. Actions apply to the selection in the
-**focused** pane only; pressing `p`/`m`/`K` while a pane other than Agents
-is focused, or `a`/`x` while they do not apply to the focused pane, is a no-op, never a guess at "the current agent". `A` and `H` are
-the exceptions and are global: an ACMM level is a property of the whole hive,
-and the hives list is not a property of this hive at all.
+Case is meaningful and deliberate: `K` (kick), `A` (ACMM), `H` (hives), `F`
+(fleet controls) and `D` (approvals) are the actions with the widest blast
+radius bound to a bare key, so each sits on the shifted member of a pair whose
+lowercase twin (`k` navigate, `a` attach, `h`, `f` and `d` unbound) is pressed
+constantly during normal use — a missed shift never fires the bigger action by
+accident. Actions apply to the selection in the **focused** pane only; pressing
+`p`/`m`/`K`/`i`/`c` while a pane other than Agents is focused, or `a`/`x` while they do
+not apply to the focused pane, is a no-op, never a guess at "the current
+agent". `A`, `C`, `H`, `S`, `F`, `D` and `Q` are the exceptions and are global: an ACMM
+level, the contributors, the Inception sessions, the fleet controls, the approval inbox
+and the review queue are properties of the whole hive, and the hives list is not a property of this hive
+at all.
 
 **Every overlay below is modal**: while one is open it consumes *every* key,
 including `q`, `tab`, and the other action letters — closing or resolving the
@@ -724,6 +981,27 @@ overlay is the only way those reach the frame underneath again. The ACMM
 overlay is the one exception to "letters are bindings": once its typed
 confirmation is open, ordinary letters (including `p`, `a`, `A`, `K`) are
 literal text being typed into the confirmation phrase, not actions.
+
+#### Contributors
+
+`C` opens a read-only overlay listing the hive's contributors from
+`GET /api/contributors`: id, GitHub login, connection status (`connected` for a
+live relay connection, `online` for a recent heartbeat, otherwise `offline`),
+trust tier, session count and current task. Rows are keyed by contributor id,
+so two registrations under the same login stay two rows. `j`/`k` move the
+selection, `r` refreshes, and the roster also refreshes on the activity poll
+while the overlay is open. A failed read says so; it is never shown as an
+empty roster, and a failed refresh keeps the last good rows with a notice.
+
+#### Header health
+
+After `hive:`, `governor:` and `ws:`, the header shows `alerts:` (the system
+alerts from `GET /api/status`, with the count, worst severity and the most
+severe message) and `version:` (the running release or commit from
+`GET /api/version`, with `upgrade available` only when the server reports
+it). When either read fails or has not happened yet the field reads
+`unknown`, never `none`. Fields that do not fit the terminal width are shortened or
+dropped whole, after the original three fields, so the header never wraps.
 
 #### Runs
 
@@ -734,6 +1012,24 @@ checkpoint; `x` rejects it. Before either write the TUI checks `/api/role`,
 refetches the selected row via `GET /api/runs/{key}`, and then posts to the
 plan approve/reject route named by `plan_epic_id`. Non-human waits are no-ops
 with a footer explanation, and a 403 reads `owner access required`.
+
+Below the runs, a **PLAN GATES** section lists the plan gates waiting on the
+owner, read from `GET /api/plans` (and `GET /api/plan/{epic}` for draft plans).
+A `design` row is a plan whose design is `requested` or `needs_human`; a
+`child` row is an open `human_required` task in a draft plan. Each row names
+the plan, and a child row also names the child. `a` on a gate row opens a
+confirmation (`y` confirm, `n` / `esc` cancel) that shows the gate kind, the
+target plan and, for a child gate, the child. On `y` the TUI checks
+`/api/role`, re-reads `GET /api/plan/{epic}`, and sends only the selected
+gate's action: `POST /api/plan/{epic}/design/approve` for a design gate, or
+`POST /api/plan/{epic}/child/{child}` with
+`{"action":"retag","execution":"agent_suitable"}` for a child gate, which hands
+the task to the agent fleet as the web dashboard's plan review does. If the
+gate changed since it was listed, nothing is sent. Either way, the footer shows
+the server's result (a 403 reads `owner access required`) and the panes
+refresh; a gate leaves the list only when the next read says it is no longer
+pending. `x` on a gate row does nothing: there is no reject route for these
+gates.
 
 #### Pause / resume
 
@@ -764,6 +1060,54 @@ a preview; choosing a model takes effect and interrupts in-flight work.
 Applying is refused while a previous apply is still pending, so repeated
 `enter` presses cannot queue a second restart. A 403 here renders as `Model
 change failed: owner access required`.
+
+#### Agent controls
+
+`c` opens the controls the web dashboard's agent card offers beyond pause,
+model and kick, for the selected agent, over the same owner-only endpoints:
+
+| Row | Write | Effect |
+|---|---|---|
+| Restart | `POST /api/restart/{agent}` | Kills the session; the supervisor starts a fresh one. A kick still being delivered is cancelled, not replayed. |
+| Reset restarts | `POST /api/reset-restarts/{agent}` | Zeroes the restart count the crash-loop breaker escalates on. |
+| Reasoning effort | `POST /api/effort/{agent}/{effort}` | Saves the level (`default` clears it) and restarts the session. |
+| Backend | `POST /api/switch/{agent}/{backend}` | Saves the backend and restarts the session; an agent that is not running picks it up when it starts. |
+| Backend pin / Model pin | `POST /api/pin/{agent}/{cli,model}` or `/api/unpin/…` | Pins the current value, or releases the pin, so the governor stops (or resumes) changing it. |
+
+The overlay reads the agent's current backend, model, effort, pins and restart
+count from `GET /api/status`. The effort levels and backend choices are the
+web card's: one level list per backend for `claude`, `codex` and `agy`, per
+model from `GET /api/config/backends` for `omp`, `copilot` and `litellm`, and
+the known backends plus every gateway `GET /api/config/governor/gateways`
+lists. A backend with no effort control shows none, and a pin row offers pin or
+unpin from the state the hive last reported, never a guess.
+
+`enter` on effort or backend opens the choice list; on any other row, and on a
+chosen value, it opens a y/n question naming the agent and the change. Nothing
+is sent until `y`; `n` or `esc` sends nothing. The overlay stays bound to the
+agent it was opened for, so a roster refresh that moves the Agents pane's
+selection cannot retarget the write. A refused or failed write shows the
+server's answer in the overlay (`… failed: owner access required` for a 403).
+After a write the overlay re-reads the agent, and a successful write also
+refreshes the Agents pane and puts the receipt in the footer. `r` re-reads the
+agent and `esc` closes the overlay.
+
+#### Agent detail
+
+`i` on a selected agent opens a read-only view of it: the agent's live terminal
+output (`GET /api/pane/{agent}`) and its recent kick outcomes
+(`GET /api/kick-outcomes?agent=`). A read that is denied or unavailable says so
+instead of showing an empty view.
+
+| Key | Effect |
+|---|---|
+| `j` / `k`, `↓` / `↑` | Move the Agents pane selection and show the agent now under it |
+| `r` | Re-read the output and kicks |
+| `esc` / `i` | Close the view, back on the same row |
+
+Every read is tied to the agent it was issued for, so output from one agent is
+never shown under another's name after the selection moves. To act on the
+agent, close the view and use `p`, `m`, `K` or `c`.
 
 #### Kick
 
@@ -797,6 +1141,85 @@ partial failure (the level persisted server-side but the fleet has not yet
 reconciled to it — a 500 after the write took effect), the overlay still
 shows an apply error, but the app also triggers an immediate refresh anyway,
 because the panes underneath may already describe a hive that has moved.
+
+#### Fleet controls
+
+`F` opens the fleet controls overlay from anywhere. It reads the three
+fleet-wide controls the web dashboard offers and shows each one as the hive
+reports it:
+
+| Row | Read | Actions |
+|---|---|---|
+| Circuit breaker | `GET /api/breaker` | engage (`POST /api/breaker/engage`), release (`POST /api/breaker/release`) |
+| Drain mode | `GET /api/producers/hold` | enable or disable (`POST /api/producers/hold` with `action` `hold` or `release`) |
+| Governor boost | `GET /api/governor/boost` | set (`POST /api/governor/boost`), clear (`DELETE /api/governor/boost`) |
+
+`j` / `k` select a row, and the footer names the one action the row's
+current state allows: release an engaged breaker, engage a released one, and so
+on. A row whose state could not be read — for example `unavailable: owner
+access required`, because the Drain mode and boost reads are owner-only —
+offers no action. `enter` opens a y/n confirmation that states the effect; `y`
+sends that single request, and `n` or `esc` sends nothing. While the request is
+in flight the overlay ignores every key. Afterwards it re-reads all three
+controls, so the rows show what the server now reports, and the footer shows
+the receipt, for example `Circuit breaker engaged`. A refused or failed request
+is shown as a failure in the overlay, such as `Engage the circuit breaker
+failed: owner access required`, with no receipt.
+
+Drain mode is enabled without a deadline, so it lasts until it is disabled.
+The boost is set with the server defaults: 24 hours, every scanner-role agent.
+Use the web dashboard for a custom Drain deadline or boost duration. `esc`
+closes the overlay.
+
+#### Approvals desk
+
+`D` opens the approvals desk from anywhere. It lists the requests waiting in
+the hive's approval inbox (`GET /api/approvals`), one per entry: the agent, the
+tool and the repository or issue it targets, with the request's title, then
+when it was queued, when it expires, the operator rule that would resolve it
+and the policy's rationale. A request queued while the hive was at ACMM L6 or
+above is marked `POLICY BUG`, as on the web dashboard.
+
+| Key | Action |
+|---|---|
+| `j` / `k` | Move the cursor |
+| `space` | Select or unselect the request under the cursor |
+| `*` | Select every request, or clear the selection when all are selected |
+| `a` / `x` | Approve / deny the selection, or the request under the cursor when nothing is selected |
+| `r` | Re-read the list |
+| `esc` | Close the desk |
+
+`a` and `x` open a y/n confirmation that states the decision, its effect and
+the requests it applies to; `y` sends it and `n` or `esc` sends nothing. One
+request is resolved with `POST /api/approvals/resolve` and a selected group with
+one `POST /api/approvals/bulk` of at most 200 requests. While the request is in
+flight the desk ignores every key. Afterwards it re-reads the list and reports
+only what the server confirmed: `Approved 3 requests` when every request was
+resolved, otherwise a failure naming each request that was not, for example one
+another operator resolved first (`a3: already resolved`). A refused request is
+shown as a failure with no receipt.
+
+The list and both resolutions are owner-only. A non-owner sees `unavailable:
+owner access required` and is offered no decision. A hive without the approval
+desk configured says so. To attach a rationale to a decision, use the web
+dashboard.
+
+#### Review queue
+
+`Q` opens the **review queue** from anywhere. It lists `GET /api/review/queue`
+in the server's order, each item with its reference, the action it needs and
+why. It is read-only: resolving an item stays in the web dashboard and the
+approvals desk. An empty queue and one that could not be read are shown
+differently.
+
+| Key | Effect |
+|---|---|
+| `j` / `k`, `↓` / `↑` | Move the cursor |
+| `r` | Re-read the queue |
+| `esc` | Close the overlay |
+
+The cursor follows the item across re-reads, because the queue is re-ranked
+between reads. When the item has left the queue the cursor goes back to the top.
 
 #### Attach: local tmux, or the dashboard's terminal proxy
 
@@ -835,6 +1258,44 @@ immediately refreshes the fleet, since the agent's state may have moved while
 attached. If the connection drops mid-session rather than closing cleanly,
 the footer says so — your last keystrokes may not have arrived.
 
+#### Inception sessions: list and attach
+
+`S` opens the **Inception sessions** overlay from anywhere. It lists the
+sessions `GET /api/sessions` returns — only the ones you may see: your own,
+shared ones, or all of them for an owner — with each row's name, **id**,
+status, vendor, creator, how many terminals are attached and who holds the
+keyboard. It discovers and attaches only; starting, renaming, closing or
+publishing a session stays in the web dashboard.
+
+| Key | Effect |
+|---|---|
+| `j` / `k`, `↓` / `↑` | Move the cursor |
+| `enter` | Attach to the selected running session |
+| `r` | Re-read the list |
+| `esc` | Close the overlay |
+
+The attach is addressed by the session's **id**, never its name: names are
+free text and two sessions can share one. The cursor follows the id across
+re-reads, the handoff code the TUI mints is bound to that id, and the
+websocket opens `hive-sess-<id>` through the dashboard's `/terminal` proxy —
+the same remote-terminal path, credentials and suspend/resume as a remote `a`
+attach above, and the same one-line banner naming the session before its
+first byte. Sessions are always attached through the dashboard, never a local
+`tmux`, because they run inside the hive. Only the keyboard holder's terminal
+is writable; anyone else attaches read-only, as in the web dashboard.
+
+The overlay keeps these outcomes apart:
+
+- **Sessions off** — `Inception sessions are not enabled on this hive.`
+- **Empty** — `No Inception sessions are visible to you on this hive.`
+- **Denied** — a 401 names `HIVE_DASHBOARD_TOKEN` and `HIVE_DASHBOARD_COOKIE`;
+  a 403 reads `access denied for this credential`.
+- **Gone before attach** — a session removed (404) or stopped (409) between
+  the list and `enter` says so by name and id, and the list is re-read.
+
+Detaching (`prefix + d`) returns to the overlay, which re-reads the list; the
+fleet panes refresh as after any attach.
+
 #### Hives: switching the hive you contribute to
 
 `H` opens the **Hives** overlay from anywhere. It is the one view in the TUI
@@ -855,9 +1316,19 @@ implementation of the profiles file here.
 | `s` | Cycle the relay routing strategy: `ranked` → `spread` → `neediest` |
 | `e` | Enable/disable new work for the selected hive, retaining its credentials |
 | `a` | Add a hive: a two-field form (name, hub URL), then the registration POST |
-| `d` | Remove the selected hive — asks you to type its name, as the CLI does |
+| `d` | Remove the selected hive or relay — asks you to type its name |
 | `r` | Rename the selected hive |
+| `n` | Add a named relay to the selected hive |
+| `m` | Edit a stopped relay's backend, model and reasoning effort |
+| `o` | Start or stop the selected relay |
+| `w` | Open the selected relay's watch view |
 | `esc` | Close the overlay, or back out of an open form |
+
+Named relays appear beneath their hive and reuse its registration and
+repository selection. `n` asks for a name, a locally checked backend, a model
+and optional effort. Stop a running relay before editing or removing it.
+Starts run in the background and write `relay-launch.log` to the relay's
+instance directory. See [Several relays on one Hive](contributor-relay.md#several-relays-on-one-hive).
 
 The **REACHABLE** column is the same probe `hivectl hives list --check` runs,
 issued per distinct hub once the list is on screen. Nothing waits on it: the
@@ -987,13 +1458,41 @@ commands `hivectl contribute tokens list`, `tokens revoke <contributor>`, and
 trust tiers. See [token expiry and incident response](contributor-token-policy.md)
 for policy settings, API equivalents, migration and relay restart instructions.
 
+#### GitHub sign-in without the gh CLI
+
+The contributor commands take your GitHub identity and token from the `gh` CLI. A client that runs GitHub's browser sign-in itself, such as a desktop app, can hand the result to hivectl instead, so the machine does not need `gh`:
+
+```bash
+printf '%s' "$TOKEN" | hivectl contribute github-sign-in --stdin -o json
+hivectl contribute github-sign-out
+```
+
+`github-sign-in` reads one GitHub user access token from stdin (on a terminal it prompts with echo off, with or without `--stdin`). The token needs the scopes `gh auth login` asks for: `repo` and `read:org`. hivectl checks it with `GET https://api.github.com/user` and saves it only when GitHub accepts it with those scopes; a refused token exits with code 3 and leaves any earlier sign-in in place. It never takes the token as an argument or flag value, and never prints it:
+
+```json
+{ "ok": true, "login": "octocat", "scopes": ["read:org", "repo"], "expires_at": null }
+```
+
+The sign-in is stored owner-only (0600 files in a 0700 directory) in the contributor config directory (`~/.config/hive`, or `HIVE_CONTRIBUTOR_CONFIG_DIR`):
+
+| File | Used by |
+| --- | --- |
+| `gh/hosts.yml` | `just contribute-hive` mounts a read-only copy as the container's `~/.config/gh` instead of the host's, so `gh` in the container uses this sign-in. |
+| `gh-auth.env` | `GH_TOKEN` for the relay launchers, the same file `just contribute-setup` writes from `gh`. |
+
+While a sign-in is stored, `hives add`, `hives reissue`, `contribute login` and the TUI use it instead of `gh`. `hives add` asks GitHub who you are each time, so an expired or revoked token stops it with a `GitHub login hold` error that names both fixes: sign in again, or run `github-sign-out` to go back to `gh`.
+
+`github-sign-out` deletes `gh/hosts.yml`. If `gh-auth.env` still holds the stored sign-in, sign-out restores the previous launcher credentials when available; otherwise it removes the file. Sign-out leaves a newer `gh-auth.env` written by `just contribute-setup` alone. If no launcher credentials remain, run `just contribute-setup <cli>` or sign in again before launching a relay.
+
+`just contribute-hive-instance <profile>` copies `gh-auth.env` and any stored `gh/hosts.yml` into that profile's private instance directory. Signing out changes the main config only: a running relay keeps its credentials, and the next successful instance launch refreshes its copy and removes the old `gh/hosts.yml` if no sign-in is stored. To invalidate the token itself, revoke it on GitHub.
+
 ### hives — named profiles for the hives you contribute to
 
 `hives` manages your local contributor profiles: one saved identity and credential per Hive. It does not use a dashboard API client, so `--server` and `--token-env` do not select a profile. Discovery and registration can still contact a hub.
 
 #### First use: inspect, choose and check
 
-On a new contributor machine, complete `just contribute-setup <backend>` first. `hives add` performs only registration; it does not replace GitHub login or the backend CLI preflight.
+On a new contributor machine, complete `just contribute-setup <backend>` first. `hives add` performs only registration; it does not replace GitHub login or the backend CLI preflight. On a machine without `gh`, store a GitHub sign-in with [`hivectl contribute github-sign-in`](#github-sign-in-without-the-gh-cli) before `hives add`.
 
 ```bash
 hivectl hives list
@@ -1002,11 +1501,13 @@ hivectl hives use acme
 hivectl hives repos acme
 ```
 
-Use the exact saved name from `list` in place of `acme`. The active Hive is marked `*`. `use` saves the choice and signals a managed running relay; the current task keeps its original Hive and lease, and the next solicitation uses the new choice. If no managed relay is found, the change applies on next start. A saved change or reload signal is not remote acknowledgement.
+Use the exact saved name from `list` in place of `acme`. The active Hive is marked `*`. With `-o json`, each Hive row carries `relays`: the hive's named relays as `{name, backend, model, effort}`, empty when it has none; the table lists them below the rows. `use` saves the choice and signals a managed running relay; the current task keeps its original Hive and lease, and the next solicitation uses the new choice. If no managed relay is found, the change applies on next start. A saved change or reload signal is not remote acknowledgement.
 
 | Your task | Next step |
 | --- | --- |
 | Add one Hive | `hivectl hives add acme --hub URL`; for an identity already registered elsewhere, use the [recovery tasks](#contributor-tasks-and-recovery). |
+| Run two Hives concurrently with different models (v6) | [Isolated relay setup and controls](contributor-relay.md#concurrent-isolated-relays); launch an instance for each hive profile. |
+| Run several models on one Hive (v6) | Add named relays to one profile with `hivectl hives add acme --relay NAME --backend BACKEND --model MODEL`. Launch each by its relay name; no new registration. |
 | Pause new work without losing credentials | `hivectl hives disable acme`; later `enable acme`. Selecting a disabled profile does not re-enable it. |
 | Limit repositories | [Editing repository selections](#editing-repository-selections); saved consent is not proof of runtime enforcement on old relays. |
 | Review changes visually | `hivectl tui --hives` or `hivectl hives web`; stage changes, review the diff, then Apply. |
@@ -1022,22 +1523,35 @@ The commands below are independent examples, not a script to run from top to bot
 hivectl hives list                                            # active hive marked *
 hivectl hives list --check -o json                            # also probe each hub
 hivectl hives add acme --hub wss://acme.hive.hivecommons.dev/contribute
-hivectl hives reissue acme                                    # rotate one saved profile
+hivectl hives reissue acme                                    # rotate a contributor token
 hivectl hives reissue acme --hub wss://acme.hive.hivecommons.dev/contribute
 hivectl hives use acme
+hivectl hives instance acme                                  # v6: refresh isolated config, do not launch
+just contribute-check claude                                 # preflight the backend if not already configured
+hivectl hives add acme --relay acme-opus --backend claude --model claude-opus-4-6 --effort high --quota-reserve 10
+hivectl hives instance acme-opus                              # optional: project the named relay without launching
+just contribute-hive-instance acme-opus                      # project and launch the named relay
+just contribute-watch acme-opus
+just contribute-stop acme-opus
+hivectl hives remove acme-opus                                # stopped relay only; keep the hive profile
 hivectl hives export acme --out acme.hive-profile
 hivectl hives import acme.hive-profile --name acme-laptop
 hivectl hives session acme --label review
 hivectl hives move acme up                                    # rank order
-hivectl hives strategy spread                                 # ranked|spread|neediest
+hivectl hives strategy shares                                 # ranked|spread|neediest|shares
 hivectl hives disable acme                                    # pause new work, keep credentials
 hivectl hives enable acme                                     # resume without registering again
 hivectl hives web                                             # loopback web UI for The Commons
 hivectl hives activity                                        # local completed-task history
 hivectl hives activity --clear                                # forget it; profiles untouched
 hivectl hives set acme --audit-level commands                 # off|lifecycle|commands|reasoning
+hivectl hives set acme --shares 3                             # weight under the shares strategy
+hivectl hives relay edit acme-opus --model claude-opus-4-6 --effort high
 hivectl hives audit --task 1234                               # local audit story for one task
 hivectl hives audit --clear --level reasoning                 # drop stored reasons, keep rows
+hivectl hives stats acme                                      # your tasks, PRs, tier and rank on the hive
+hivectl hives stats acme -o json                              # the hive.contributor.stats/v1 object
+hivectl hives waiting [acme] [-o json]                        # questions and reviews waiting on you, per hive
 hivectl hives rename acme acme-prod
 hivectl hives remove acme                                     # confirm, or --yes
 hivectl hives hub add commons --url https://hub.example.org   # track a hub
@@ -1047,6 +1561,38 @@ hivectl hives hub follow commons --mode current-and-future-repos # future enroll
 hivectl hives hub refresh commons --yes                        # refresh additions/removals
 hivectl hives hub remove commons                              # keep enrolled Hive profiles
 ```
+
+`hivectl hives instance <name>` is a v6 local projection command, not a relay
+launcher. It accepts either a hive profile name or a named relay and prints the
+directory it creates or refreshes under `~/.config/hive/instances/<name>`.
+Profile and relay names share one case-insensitive namespace; directory names
+are lowercased. A named relay uses its hive's credentials and repository
+selection, with the relay's own backend, model, effort and session name.
+Instances also inherit the base LiteLLM endpoint and optional
+`claude-config.json` saved by setup. Stop the instance before regenerating its
+configuration.
+`just contribute-hive-instance <name>` also copies the base GitHub auth file
+and launches the relay. Management commands honor `HIVE_CONTRIBUTOR_CONFIG_DIR`
+to select an instance store; `--server` does not select one. See the
+[concurrent-relay guide](contributor-relay.md#concurrent-isolated-relays) for
+setup, scoped controls, restart behavior, and runtime limitations.
+
+Pass `--quota-reserve`, `--quota-reserve-short`, or `--quota-reserve-weekly`
+when adding a profile or relay to set its quota guard thresholds. Use whole
+percentages from 0 to 100. In the contributor TUI, select a stopped relay and
+press `m` to edit its reserves. To change an existing profile, edit its
+`quota_reserve` in `~/.config/hive/profiles.yml` using the keys
+`min_remaining_pct`, `short_min_remaining_pct`, and
+`weekly_min_remaining_pct`. Clear a field to use the launch environment or
+relay default on the next start.
+
+A named instance uses its own saved values over shell exports of
+`HIVE_CONTRIBUTOR_QUOTA_MIN_REMAINING_PCT`,
+`HIVE_CONTRIBUTOR_QUOTA_SHORT_MIN_REMAINING_PCT`, and
+`HIVE_CONTRIBUTOR_QUOTA_WEEKLY_MIN_REMAINING_PCT` in both local and container
+mode. Each named relay sets its reserves independently of its parent profile.
+With no saved value or shell export, the base reserve defaults to 20% and the
+short and weekly windows use the base reserve.
 
 #### Hub adoption and refresh reference
 
@@ -1099,6 +1645,65 @@ leveled stream in the same file — lifecycle events, GitHub-touching `gh`/`git`
 commands and, at `reasoning`, the assistant turn behind each command (see
 [contributor-relay.md](contributor-relay.md#local-audit-levels-hivectl-hives-audit)).
 `--clear --level reasoning` removes only the stored reasons. Nothing is uploaded.
+
+`hivectl hives set <name> --shares <1-1000>` sets a hive's weight for
+`hivectl hives strategy shares` (default 1) and projects `HIVE_HUB_SHARES`
+aligned with `HIVE_HUB`; a relay serving several hives then takes tasks from
+them in proportion to their shares. The relay reports the strategy as
+`commons_strategy` and each hive's `share` in its status file.
+`hivectl hives relay edit <relay> [--backend <b>] [--model <m>] [--effort <e>]` changes a saved
+relay's backend, model or effort; a running relay applies it on restart. A new
+`--backend` must be a checked backend (feature `hives.relay_backend`, #24846 H24).
+`hivectl hives relay edit <relay> --model-server <url> [--model-server-key-env NAME]` points one relay
+at a model server on this machine or a private network (Ollama, vLLM, llama.cpp), stored as
+`model_server` on the relay entry (`url`, `key_env`, the name of a host variable holding the key,
+never the key). A public host is refused, and so is a backend without a base-URL route (only `claude`,
+`codex` and `opencode` have one). `--model-server ""` removes it. The launcher gives the container one
+endpoint, `HIVE_LOCAL_MODEL_ENDPOINT`, and the entrypoint maps it to `ANTHROPIC_BASE_URL` for `claude`
+and `OPENAI_BASE_URL` for `codex` and `opencode`; a loopback host is rewritten to `host.docker.internal`
+(`host.containers.internal` on podman) without host networking. On Linux Docker a server bound only to
+loopback is not reachable that way; bind it to a private address. Setting a model server implies budget
+kind `local` unless `--budget-kind` says otherwise, and the relay's audit rows are priced `local`
+(cost 0, `cost_price_source: local`) rather than at a tier estimate. `hives list` shows both. Feature:
+`hives.model_server` (#25051 H19).
+`hivectl hives relay edit <relay> --budget-kind subscription|pay_per_use|local [--monthly-cap <usd>]`
+declares what the relay's work costs, stored as `budget` on the relay entry in `profiles.yml`
+(`kind`, `monthly_cap_usd`; keys this hivectl does not know are kept). A `local` or `pay_per_use`
+relay is not held by `quota_unmeasurable` when no quota reading exists: this is the per-relay form of
+`HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED=admit`, and a real reading still decides. A `pay_per_use`
+relay with `--monthly-cap` (0 removes it) holds new tasks as `budget_hold` once the calendar month's
+estimated spend (the cost on terminal audit rows, rows with no cost flagged `estimated`) reaches the cap;
+the hold lifts next month or when the cap is raised. `relay status` reports a `budget` block (`kind`,
+`monthly_cap_usd`, `spend_usd`, `estimated`). hivectl writes the spend to `budget-state.json` in the
+relay's config directory whenever it reads `relay status`, because the price table is here and not in
+the relay, so a hold follows the last status read. The declaration never leaves the machine. Feature:
+`relay.budget_declaration` (#25051 H20).
+`hivectl backends check <name>` looks for the backend's CLI on PATH and records it in
+`checked-backends`, with no repository checkout; its `scope` field says it checks the
+executable only, not the model call or sandbox that `just contribute-check` runs.
+`hivectl backends list` shows every known backend as installed and/or checked
+(feature `backends.check`). `hives repos`
+edits, `hives strategy` and `hives set` print one `hive.result` object with
+`-o json`, and `hives list -o json` includes each hive's relays. Clients detect
+these through the `hives.shares`, `hives.json` and `hives.relay_edit` features of
+`hivectl capabilities` (#24846 H7, H8, H11).
+
+`hivectl hives audit --json` (or `-o json`) prints a versioned object:
+`{"schema": "hive.audit/v1", "available", "path", "retention", "rows"}`. Fields
+are only ever added within a schema major version, so readers ignore the ones
+they do not know. The `hives.audit_json` feature and the `hive.audit` entry in
+`schemas` of `hivectl capabilities` advertise it (#24846 H16).
+
+`hivectl hives stats <name> [-o json]` shows your own standing on a hive: tasks
+completed, pull requests opened and merged, trust tier with what it allows and
+what the next tier needs, and leaderboard rank (`not listed` when you opted out).
+It reads the registration token from the profile as the relay does and sends it
+to the hive's `GET /api/v1/contributor/me/stats`, which answers only for the
+token's owner and caches for 60 seconds. `-o json` prints the versioned
+`hive.contributor.stats/v1` object; readers ignore fields they do not know. A
+hive without the endpoint reports "this hive does not offer stats" and the
+command exits non-zero. The `hives.stats` feature of `hivectl capabilities`
+advertises it (#25051, Forager H15).
 
 `~/.config/hive/contributor.env` becomes a **generated projection** of that
 file. The relay, `src/compose-contributor.yaml` and `just contribute-k8s` keep
@@ -1365,7 +1970,7 @@ It POSTs to
 
 The register endpoint is unauthenticated,
 so the hub will never hand an existing contributor's token back. On a
-profile-store machine, rotate and save only that one profile with
+profile-store machine, rotate and save the contributor credential with
 `hivectl hives reissue acme --hub <url>` (or omit `--hub` when `acme`
 already exists locally). If you want to keep the old machine working, use
 `hivectl hives export` on the holding machine and `hivectl hives import` on
@@ -1380,8 +1985,11 @@ regenerates `contributor.env` from `profiles.yml`.
 
 It calls the hub's
 authenticated `/api/contribute/reissue-token` endpoint using your local `gh`
-token, replaces only the named profile's registration token in
+token, updates local profiles for that contributor on the same hive in
 `profiles.yml`, and regenerates `contributor.env` through the profile store.
+If the active profile is on the same hive and its credential cannot be matched,
+the command prints a warning and shows how to switch to the refreshed profile.
+Restart the relay to load the active profile's credential and session settings.
 If the hub says this GitHub account is not registered, run
 `hivectl hives add <name> --hub <url>` instead.
 
@@ -1642,6 +2250,82 @@ hivectl hives hub remove commons       # stop tracking; Hive profiles are kept
 - A `profiles.yml` without `hubs:` loads and saves exactly as before.
 
 See the [adoption and refresh reference](#hub-adoption-and-refresh-reference) for repository snapshots, partial failures and how previously reviewed Hives are retained.
+
+<a id="relay--status-stop-drain-and-resume-without-a-checkout"></a>
+
+### relay — status, stop, drain, pause, hand-back and resume without a checkout
+
+`hivectl relay` reads and controls the relay of a saved hive profile or named relay ([#24535](https://github.com/hivecommons/hive/issues/24535)) with only the installed `hivectl`: no hive checkout and no `just`. A name resolves to its instance directory, `~/.config/hive/instances/<name>` — the one `just contribute-hive-instance <name>` runs in — and every verb reads the PID record and `relay-status.json` there, asking docker or podman only for the container that record names.
+
+```bash
+hivectl relay start acme-opus               # launch under a detached supervisor; returns at the first status
+hivectl relay start acme-opus --quota-reserve 25   # this run's quota reserve, over the saved one
+hivectl relay status acme-opus              # one line: state, task, isolation, hive
+hivectl relay status acme-opus -o json      # the versioned status object
+hivectl relay status acme-opus -o json --watch   # one JSON object per line, on every change
+hivectl relay stop acme-opus                # returns once the relay and its container have exited
+hivectl relay drain acme-opus               # finish the current task, then take no new work
+hivectl relay pause acme-opus               # freeze the current task's agent; take no new work
+hivectl relay hand-back acme-opus           # give the current task back to the hive; stay connected
+hivectl relay resume acme-opus              # undo a drain, pause or hand-back
+hivectl relay permit acme-opus              # let a capped relay take one more new task
+```
+
+`relay start` launches the relay in the background under a detached `hivectl relay supervise <name>` process and returns once the relay has written its first status, with that status ([#24866](https://github.com/hivecommons/hive/issues/24866)). The supervisor owns the launch for the whole run, as a foreground `just contribute-hive-instance` does: the launcher's staging dirs, credential re-staging and sync-back, and container cleanup all run under it, and it exits only when the launcher has. It holds `relay-supervisor.lock` for its whole run (`start` takes the lock before it spawns the supervisor and hands it over, so two concurrent starts never launch one instance twice), records itself in `relay-supervisor.json` before it starts the launcher, and writes its own and the launcher's output to `relay-launch.log`, both in the instance directory. If the supervisor exits before the first status, or `--wait` (default 10m) runs out, `start` fails and prints the end of that log. Starting a relay that is already running, or already starting, waits for it and reports `changed: false`. `--quota-reserve N` (a whole percentage from 0 to 100) overrides the saved reserve for this run only; `relay status` reports it as `quota.reserve_percent`.
+
+The supervisor launches the relay with the launcher of a hive checkout when one resolves — the Justfile named by `$HIVE_JUSTFILE`, or the nearest one above the working directory, with `just` on `PATH` — and otherwise with hivectl's own built-in launcher, the hidden `hivectl relay launch <name>` ([#24866](https://github.com/hivecommons/hive/issues/24866)): a machine with only `hivectl` and a container runtime (docker or podman) starts a container relay with no checkout, no `just` and no node. The built-in launcher is the Go twin of the Justfile recipe's container branch: it projects the instance (`hivectl hives instance`), stages the backend's CLI config into ephemeral directories under `${XDG_CACHE_HOME:-$HOME/.cache}/hive/relay-stage` — a path under the home directory, so the bind mounts also exist for Docker Desktop's, podman machine's and Lima's VM on macOS — runs the contributor container from `$HIVE_CONTRIBUTOR_IMAGE` (default `ghcr.io/hivecommons/hive-contributor:candidate`) with the same mounts, env narrowing and resource limits, streams its logs, and on exit runs the credential sync-backs and deletes every staging dir, the H6/CWE-668 boundary. The omp, agy and pi staging rules are not reimplemented in Go: the helper that owns each (`omp-backend.js`, `agy-backend.js`, `pi-backend.js`) ships in the contributor image and runs from it, as a one-shot `"$RUNTIME" run --rm <image> <helper>` against the host directories, with no network, no new privileges and every capability dropped; an image that predates the helper the selected backend needs fails the launch with a message naming the image and the helper, before anything is staged. The Claude login is the exception: the launcher itself writes the refresh-less copy (the `claudeAiOauth` block without `refreshToken`, atomically at mode 0600) and re-stages a newer host access token on its timer (#22412), in Go on the host, so the host's `.credentials.json`, and the refresh token it carries (#22403), is never mounted into any image. The omp credential sync-back (#7922) does run from the image, every `HIVE_OMP_CREDENTIAL_SYNC_SECONDS` and once at exit, and is the one helper that writes a host store: it mounts the host's `~/.omp` read-write and writes the selected provider's credential row back when the container's is newer, so the contributor image is trusted with the host's omp credential store on this path exactly as the contributor container already is with the staged copy. Under podman the timer pass runs with SELinux label separation disabled and unlabelled mounts, so it never relabels the staging tree the running container has mounted. krun and native (local) relays still need a hive checkout's launcher; the built-in one says so instead of approximating their preflights.
+
+`relay stop` stops a relay started by `relay start` through its supervisor: it sends the supervisor SIGTERM, which passes it to the launcher, and returns once the supervisor has exited, so the launcher's cleanup has finished. A supervisor that has not exited after 60 seconds is killed with its launcher. `relay stop` then stops any relay still recorded, as below. It stops a container relay with its recorded runtime (a krun container is removed, since the stop signal never reaches the guest) and sends a native relay SIGTERM, then SIGKILL after 10 seconds, ending its tmux session. A native PID that no longer runs `contributor-relay` is never signaled. The relay's own shutdown drops its hub connection, which releases a task it held. Stopping a relay that is not running succeeds and reports `stopped`. No verb prints or takes a token.
+
+The Hives overlay of `hivectl tui --hives` stops a relay through this same control (in-process, the code `relay stop` runs), so the overlay's stop path needs no checkout and no `just` either. Starting a relay from the overlay still runs `just contribute-hive-instance <name>`; `relay start` is the checkout-free way to start one (#24535, #24866).
+
+`relay drain` asks the running relay to stop asking for new work: its current task runs to completion, then it stays connected and idle until `relay resume`. The request is `relay-control.json` in the instance directory, which the relay checks every 2 seconds, so it reaches native, container and krun relays alike without a new signal. It names the run it is meant for (the `pid` and `started_at` the relay wrote to `relay-status.json`), so a restarted relay is never drained by a request left for an earlier one. A work request the relay sent before the drain arrived can still be answered with one task. Draining a drained relay and resuming a relay that is not drained both succeed with `changed: false`; draining a relay that is not running fails.
+
+`relay pause` writes a `pause` request to the same file and returns once the relay reports its agent frozen (within 15 seconds). The relay stops the agent's processes (SIGSTOP on the pane's or headless child's process tree, not the pane's shell), stops its own progress lease and stall clocks, and takes no new work. It sends `task_paused`, so the hive keeps the lease, claim and issue hold up to its maximum hold (`contribute.pause_max_hold_s`, reported as the task's `hold_deadline`) and then releases the task as a hand-back; a reconnect re-states the pause. Time spent paused does not count against the relay's own task budgets (the absolute task deadline, and a headless run's ceiling and startup deadline). `relay resume` thaws the agent, sends `task_resumed` and the same task continues. A relay with no task is paused too and takes no new work. Pausing a paused relay succeeds with `changed: false`. A hive that does not advertise `task_pause_v1` (`contribute.pause_max_hold_s: 0`, or an older hub) would reclaim a frozen task as wedged and book a failure, so the relay refuses: the verb fails and the task keeps running, with reason `pause_unsupported`. A relay that cannot find its agent to freeze (the herdr pane host, or a CLI that already exited) fails the verb the same way, with reason `pause_agent_not_found`. A pause or hand-back that fails is withdrawn before the verb returns, so the relay takes work again and never acts on it later.
+
+`relay status -o json` lists `hives`: each hive the relay serves with `pause_max_hold_s`, the longest that hive holds a paused task for the relay (`0` means it refuses pauses or is not connected). The hive sets it with `contribute.pause_max_hold_s` (default 3600, up to 4 hours), so an operator who needs a hold of 65 minutes or more raises that setting on the hive; a relay reads the value it advertises and never assumes 60 minutes. A relay that does not report the field is left out of the list. Clients detect this with the `relay.status_holds` feature (#24846 H12).
+
+`relay status -o json` also lists `tasks`: every task the relay holds, keyed by `id`, each with `role` (`primary`, or `parallel_fix` for a parallel fix session), `hive`, `repo`, `number`, `started_at`, `state` (`running` or `paused`) and, while frozen, `paused_at` and `hold_deadline`. `task` stays the primary task, so existing readers are unaffected. A relay that does not report the table is shown with no `tasks`. Clients detect this with the `relay.status_tasks` feature (#24846 H13).
+
+`relay hand-back` writes a `hand_back` request: the relay sends `task_release` (reason `contributor_hand_back`, capability `task_release_v1`), stops its agent as a revoke does, and stays connected without taking new work until `relay resume`. The hive books no failure and can offer the issue to someone else at once. The verb returns once the hive acknowledges with `task_released`, or after 15 seconds without failing; the status's `hand_back.state` says where it stands. A hive that is not connected or does not take the frame fails the verb and the relay keeps the task (reason `hand_back_unsupported`). Handing back again before a resume succeeds with `changed: false`.
+
+With `-o json` (or `yaml`, `jsonl`), `start`, `stop`, `drain`, `pause`, `hand-back`, `resume` and `permit` print one [result object](#result-object-for-commands-that-change-state) whose `data` is the status below; `status` prints the status object itself.
+
+`relay permit` (`relay.permit`) lets a relay started with `HIVE_MAX_NEW_TASKS` or `HIVE_FIX_ONLY` take one more new task without a restart. It writes `relay-permit.json` beside the control file (a file of its own, so it never replaces a drain, pause or hand-back), and returns once the relay reports the permit in the status's `batch.permit_id` (within 15 seconds). Each permit allows one task and permits do not outlive the run. A relay with no cap, or one older than this hivectl, has nothing to permit and the verb says so. A relay that is already waiting on a `ready` it sent while capped answers that first, so the new task can take a moment to arrive.
+
+`relay intake <name> --stop|--resume [--hive <host>]...` (`relay.intake`, #24846 H9) stops the running relay taking new tasks without a restart and without touching `profiles.yml`. While stopped it asks the hive for nothing and declines whatever the hive pushes anyway, fix-pr rework included, for every hive or only the named ones (`--hive` takes a host or hive URL the relay serves and may repeat); a task already running continues. `--resume` lifts it and a restart also takes work again. The request is `relay-intake.json` beside `relay-control.json`, a file of its own, so it never replaces a drain, pause or hand-back; `relay status` reports it as `intake` while a stop is in force. Unlike `relay drain` it can be limited to one hive and it refuses rework. Resuming one hive while the whole relay is stopped is refused.
+
+`relay task pause|resume|hand-back <name> <task-id>` (`relay.task_control`, #24846 H13) acts on one task by its id (the `task_id` of a row in `relay status -o json` `tasks`), leaving the relay's other tasks and its asking for work alone; the task is the relay's primary task or one of its parallel fix sessions. `pause` freezes that task's agent and sends `task_paused`, `resume` thaws it, and `hand-back` sends `task_release` so the hive can offer the task to another contributor. pause needs the hive to advertise `task_pause_v1` and hand-back `task_release_v1`; a hive without it is refused rather than left half-paused. The request is `relay-task-control.json` beside `relay-control.json` and the outcome is `task_control` in the status (`applied`, `sent`, `released`, `task_not_found`, `unsupported`, `agent_not_found`, `relay_pause_holds`). A pause set with `relay pause` is lifted with `relay resume`, not with `relay task resume`. A relay older than this hivectl ignores the request, and the verb says so after 15 seconds.
+
+`relay task park|unpark <name> <task-id>` (`relay.task_park`, #24846 H14) lets a headless relay run a second task while the first waits. `park` freezes the primary task's agent, sends `task_park` (the hive must advertise `task_park_v1`), and on `task_parked` moves the task's per-task state into a parked record, frees the relay's one task slot and asks for work again; the new task works in its own checkout directory (`.hive-slot-N` under the workspace) so the parked agent's files are untouched. `unpark` needs a free slot: it sends `task_unpark`, and on `task_unparked` the relay thaws the agent and the task is the current task again. The verb waits up to 15 seconds for the hive's answer (outcomes `parked`, `unparked`, `slot_busy`, `task_not_found`, `unsupported`). Parked tasks appear in `relay status -o json` `tasks` with `state: parked`. Limits: headless mode only (an interactive pane is one session); the parked task stays on the hive's pause clock (`contribute.pause_max_hold_s`) and is released as a hand-back when it runs out; parked agents live in the relay's memory, so a relay restart or a hive reconnect ends them and the hive reassigns the task; `hand-back` on a parked task releases it. A hive or relay without `task_park_v1` is refused, never half-parked.
+
+`relay status -o json` (and `yaml`) prints this object. Readers must ignore fields they do not know; fields are only ever added within a `schema` major version.
+
+```json
+{
+  "schema": "hive.relay.status/v1",
+  "name": "acme-opus",
+  "hive": "https://acme.example",
+  "state": "working",
+  "isolation": { "runtime": "podman", "mode": "krun" },
+  "task": { "id": "ct-1", "repo": "owner/repo", "number": 123, "started_at": "2026-12-16T10:05:00Z" },
+  "updated_at": "2026-12-16T10:05:01Z"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `working` (holds a task), `draining` (holds a task its saved scope no longer covers, or one it finishes after `relay drain`, and takes no new one), `paused` (after `relay pause`: its task's agent is frozen, or it holds no task, and it takes no new work), `held` (the quota guard or provider quota is holding new work), `idle`, `stopped` (no live relay), or `error` (a live relay whose status cannot be read). |
+| `reason` | Why, when the state has one: `no_work`, `quota_held`, `quota_unmeasurable` (held because no quota reading is available), `budget_hold` (the relay's monthly cap is reached, see `hives relay edit --monthly-cap`), `login_expired` (the AI tool's or GitHub's login expired; `login` says which), `cli_not_ready`, `drained` (idle after `relay drain`), `drain_requested` (draining after `relay drain`), `pause_requested` (paused after `relay pause`), `pause_pending`, `pause_agent_not_found` or `pause_unsupported` (working: not frozen yet, not freezable, or the hive does not take a paused task), `handed_back` (idle after `relay hand-back`), `hand_back_pending` or `hand_back_unsupported` (still holding the task), `all_subscriptions_disabled`, `no_repositories_selected`; for `error`, `pid_record_unreadable`, `status_unavailable` (not written yet, or written to a rootless-Docker staging copy), `status_unreadable` or `status_stale` (left by an earlier run); `supervisor_dead` for a relay whose `relay start` supervisor died. |
+| `isolation` | `runtime` is `docker`, `podman` or `native`; `mode` is the launcher's recorded mode (`krun`, `headless`, …) when it recorded one. |
+| `login` | Which sign-in to renew, `ai_tool` or `github`, while `reason` is `login_expired`. Advertised as `relay.login_hold`; `github` appears only where `relay.login_hold_github` is also advertised; `quota_unmeasurable` is advertised as `relay.quota_unmeasurable`. |
+| `supervisor` | For a relay started by `relay start`: the supervisor's `pid` and `state`, `running` or `dead`. A dead supervisor makes a live relay `error` and a stopped one `stopped`, both with reason `supervisor_dead`: the relay ran, or runs, without the supervisor's credential re-staging and cleanup. Omitted for any other launch. |
+| `quota` | The reading behind quota holds: `source` (`automatic`, `file` or `unprovisioned`), `left_percent` (the tightest remaining window) and `reserve_percent` (the reserve that triggers a hold). The percentages are `null` when there is no fresh reading. Omitted by relays that predate it; advertised as `relay.status_quota`. |
+| `task` | The current task, or `null`: `id`, `repo` (`owner/repo` on GitHub, else the relay's canonical repository ID), `number` and `started_at`, each omitted when the relay did not report it; `paused_at` and `hold_deadline` while it is paused (`hold_deadline` only when the hive said its maximum hold). |
+| `hand_back` | While a `relay hand-back` request stands: `task_id`, `state` (`sent`, `released` once the hive acknowledged, `no_task`, or `unsupported`) and `released_at`. Omitted otherwise. |
+| `batch` | The relay's task cap, omitted when it has none: `max_new_tasks` (`HIVE_MAX_NEW_TASKS`, 0 with only `HIVE_FIX_ONLY`), `effective_max_new_tasks` (with permits), `new_tasks` taken, `permits` granted and `fix_only` (true while it asks for no new work). |
+
+`relay pause` and `relay hand-back` need a relay at least as new as this hivectl; an older relay ignores the request, and `pause` then fails after 15 seconds while the request stands until `relay resume`.
 
 ### Contributor storage and adapter reference
 

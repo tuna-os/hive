@@ -13,10 +13,13 @@ import (
 	"time"
 
 	gh "github.com/google/go-github/v72/github"
+	"github.com/hivecommons/crux/sessiontaint"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/effects"
+	"github.com/hivecommons/hive/pkg/factcheck"
 	"github.com/hivecommons/hive/pkg/prstatus"
 	"github.com/hivecommons/hive/pkg/review"
+	"github.com/hivecommons/hive/pkg/reviewgate"
 )
 
 // ReviewRequestDir is where agents drop PR-review requests. An agent that wants
@@ -140,6 +143,13 @@ func reviewEventToAPI(event string) (apiEvent, state string, ok bool) {
 	}
 }
 
+// ReviewEventToAPI is reviewEventToAPI for the relays outside this package
+// (the forge request relay, hivecommons/hive#22074), so a forge review event
+// maps onto the same audit state strings a GitHub review does.
+func ReviewEventToAPI(event string) (apiEvent, state string, ok bool) {
+	return reviewEventToAPI(event)
+}
+
 // StartReviewRequestWatcher runs the loop that submits PR reviews for request
 // files dropped in ReviewRequestDir. Same contract as StartPRRequestWatcher:
 // returns immediately, runs until ctx cancel, nil client is a no-op (requests
@@ -233,6 +243,7 @@ func (c *Client) reviewRequestTick(ctx context.Context, nowFn func() time.Time) 
 // processReviewRequests drains the pod-local drop box, then every sandbox
 // review spool (review_request_sandbox_spool.go).
 func (c *Client) processReviewRequests(ctx context.Context, nowFn func() time.Time) {
+	SweepSettledRequestFiles(c.logger, reviewRequestDir(), SettledRequestTTL, nowFn())
 	c.processReviewRequestDir(ctx, reviewRequestDir(), reviewRequestSource{}, nowFn)
 	c.processSandboxReviewSpools(ctx, nowFn)
 }
@@ -430,6 +441,30 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 		return
 	}
 
+	// A review the relay will treat as no verdict is not posted either
+	// (hivecommons/hive#22721). When the reviewer could not read the head (a
+	// rate limit, the agent's own GitHub cap refusing its reads), its
+	// requires_human is not a judgement: the relay records nothing and the
+	// perspective is asked again after review.pending_ttl. Posted, the same
+	// report reached the PR as HUMAN DECISION NEEDED with @-mentions, took
+	// the head's one review slot (perHeadReviewRefusal below), folded the
+	// real verdicts that followed into the status comment, and stayed on the
+	// PR after they landed. Nothing is posted, nothing is folded into the
+	// status comment, and the head's review count is unchanged, so the
+	// re-asked review posts as on a head with no earlier review.
+	if !recordOnly {
+		if reasons, unread := c.unreadableReviewRequest(req, nowFn().UTC()); unread {
+			c.writeReviewResult(path, ReviewResponse{OK: true, Number: req.Number, State: ReviewEventRecordVerdict,
+				Note: unreadableReviewNotPostedNote, At: nowFn().UTC().Format(time.RFC3339)})
+			_ = os.Remove(path)
+			c.reviewRetries.clear(path)
+			c.logger.Warn("review-request watcher: review not posted: the reviewer could not read this head, so it is no verdict; the perspective is re-asked after the pending TTL",
+				slog.String("agent", req.Agent), slog.String("repo", req.Repo),
+				slog.Int("number", req.Number), slog.String("reason", strings.Join(reasons, "; ")))
+			return
+		}
+	}
+
 	sentinelBlockNote := ""
 	if apiEvent == "APPROVE" {
 		if blocked, err := c.sentinelReviewBlockReason(ctx, req.Repo, req.Number); err != nil {
@@ -464,17 +499,138 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 				slog.Int("number", req.Number), slog.String("label", blocked))
 		}
 	}
+	// The review swarm's approval is gated like every other approval path
+	// (hivecommons/hive#20067): an open change request from a writer turns
+	// it into the same suppressed verdict or COMMENT a sentinel label does.
+	if apiEvent == "APPROVE" {
+		if gateErr := c.gateChangesRequested(ctx, req.Repo, req.Number, ChangesRequestedGateActionApprove, PRAuditPathRelay,
+			changesRequestedGateOptions{supersedesOwn: true, supersedesReviewer: c.HasPostingReviewer()}); gateErr != nil {
+			if errors.Is(gateErr, reviewgate.ErrUnreadable) {
+				// A failed review read is transient: retry the request
+				// rather than downgrade the verdict for good.
+				c.retryOrQuarantineReview(path, req, gateErr, nowFn)
+				return
+			}
+			if strings.TrimSpace(req.Body) == "" {
+				c.recordReviewEvidence(ctx, req, nil, nil, nowFn())
+				c.writeReviewResult(path, ReviewResponse{
+					OK:     true,
+					Number: req.Number,
+					State:  ReviewEventRecordVerdict,
+					Note:   "approval suppressed: " + gateErr.Error(),
+					At:     nowFn().UTC().Format(time.RFC3339),
+				})
+				_ = os.Remove(path)
+				c.reviewRetries.clear(path)
+				return
+			}
+			apiEvent, state, _ = reviewEventToAPI("comment")
+			req.Report = ""
+			sentinelBlockNote = "approval downgraded to COMMENT: " + gateErr.Error()
+		}
+	}
 
 	// COMMENT-only on contributor PRs (hivecommons/hive#9590). The hive
 	// reviews everyone's work but adjudicates only its own: an APPROVE or
 	// REQUEST_CHANGES aimed at a PR this hive did not open becomes a COMMENT
 	// here, whatever the reviewer asked for. See review_contributor_guard.go.
+	//
+	// A repo that set review_event: request_changes (hivecommons/hive#20137)
+	// gets a blocking verdict on the PR's current head as REQUEST_CHANGES,
+	// pinned to that head, on any author's PR: the relay chose it from the
+	// validated report, so the guard is lifted for it alone. APPROVE is never
+	// chosen here and stays guarded. See review_request_changes.go.
+	requestChangesCommit, requestChangesBy := "", []string(nil)
+	if !recordOnly && !req.Revise {
+		if commit, by := c.requestChangesCommit(ctx, req, apiEvent); commit != "" {
+			apiEvent, state, _ = reviewEventToAPI("request_changes")
+			requestChangesCommit, requestChangesBy = commit, by
+		}
+	}
 	commentOnlyNote := ""
-	apiEvent, state, commentOnlyNote = c.enforceCommentOnlyForContributorPR(ctx, req, apiEvent, state)
+	if requestChangesCommit == "" {
+		apiEvent, state, commentOnlyNote = c.enforceCommentOnlyForContributorPR(ctx, req, apiEvent, state)
+	}
 	if commentOnlyNote != "" {
 		// COMMENT is the one review event GitHub refuses with an empty body,
 		// and a downgraded APPROVE may have had none.
 		req.Body = contributorCommentBody(req.Body)
+	}
+
+	// A stricter verdict for this head stands, and the relay will not record
+	// this review's less strict one for that perspective
+	// (review.KeepsPriorReport): an automatic second review of the head, not
+	// one the planner asked for in view of that verdict. Posting it as
+	// written would put, say, an approve on GitHub over the hive's own "needs
+	// a person" review and mark the head approved in review-links.json
+	// (projectbluefin/dakota-iso#376). When the perspectives the relay does
+	// accept carry findings, they are posted as a COMMENT (never an approve)
+	// that says the stricter verdict still stands; otherwise nothing is
+	// posted. The accepted perspectives are recorded either way.
+	sameHeadNote := ""
+	// verdictReq is the request as the reviewer wrote it: the verdict and the
+	// backlog are recorded from it, whatever body is posted, so a decision
+	// marker or remediation in the original body still counts.
+	verdictReq := req
+	if !recordOnly {
+		if kept := c.sameHeadStricterVerdicts(ctx, req, ""); len(kept) > 0 {
+			standing := make([]string, 0, len(kept))
+			for _, k := range kept {
+				standing = append(standing, k.String())
+			}
+			body, ok := sameHeadAcceptedFindingsBody(req, kept, c.perspectives)
+			if ok {
+				// The composed body is reviewer text too: it gets the same
+				// masked-quote refusal the original body got above. A
+				// refused one is not posted.
+				if refusal := redactedQuoteRefusal(body); refusal != "" {
+					c.logger.Warn("review-request watcher: accepted findings not posted: "+refusal,
+						slog.String("agent", req.Agent), slog.String("repo", req.Repo), slog.Int("number", req.Number))
+					ok = false
+				}
+			}
+			// A refused --revise posts nothing: the downgrade would edit the
+			// App's standing review in place (reviseReview) and could wipe
+			// the "needs a person" question it carries.
+			if ok && !req.Revise {
+				apiEvent, state, _ = reviewEventToAPI("comment")
+				req.Body = body
+				// Inline threads may anchor the refused perspectives'
+				// text; the body carries the accepted findings instead.
+				req.Comments = nil
+				sameHeadNote = sameHeadStricterVerdictCommentNote + " (" + strings.Join(standing, ", ") + ")"
+				c.logger.Warn("review-request watcher: review downgraded to COMMENT: a stricter verdict on this head stands",
+					slog.String("agent", req.Agent), slog.String("repo", req.Repo),
+					slog.Int("number", req.Number), slog.String("kept", strings.Join(standing, ", ")))
+			} else {
+				// Quiet mode folds only the accepted perspectives' findings,
+				// never the refused review's own text; none, nothing.
+				if c.notificationsQuiet() && ok {
+					if _, ferr := c.UpsertPRStatusSection(ctx, req.Repo, req.Number, prstatus.KeyReviewFindingsPrefix+verdictSlug(req.Agent), sameHeadFindingsSection(req.Agent, body)); ferr != nil {
+						c.logger.Warn("review-request watcher: could not fold findings into the status comment",
+							slog.String("repo", req.Repo), slog.Int("number", req.Number), slog.String("error", ferr.Error()))
+					}
+				}
+				verdicts := c.recordReviewVerdict(ctx, verdictReq, "")
+				c.recordReviewEvidence(ctx, verdictReq, verdicts, nil, nowFn())
+				if len(verdicts) > 0 {
+					c.notifyReviewAction(req, nowFn())
+				}
+				if err := c.fileOutOfScopeReviewBacklog(ctx, verdictReq, nowFn().UTC()); err != nil {
+					c.logger.Warn("review-request watcher: could not file out-of-scope backlog",
+						slog.String("repo", req.Repo), slog.Int("number", req.Number),
+						slog.String("error", err.Error()))
+				}
+				c.writeReviewResult(path, ReviewResponse{OK: true, Number: req.Number, State: ReviewEventRecordVerdict,
+					Note: sameHeadStricterVerdictNote + " (" + strings.Join(standing, ", ") + ")", At: nowFn().UTC().Format(time.RFC3339)})
+				_ = os.Remove(path)
+				c.reviewRetries.clear(path)
+				c.logger.Warn("review-request watcher: review not posted: a stricter verdict on this head stands",
+					slog.String("agent", req.Agent), slog.String("repo", req.Repo),
+					slog.Int("number", req.Number), slog.String("kept", strings.Join(standing, ", ")))
+				return
+			}
+		}
 	}
 
 	// Per-head backstop. Everything above depends on the agent doing the
@@ -490,7 +646,10 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 	// pending entries); dropping it with the comment would leave the PR
 	// pending forever with nothing left to post. The result is ok:true with
 	// state record_verdict and a note, so the agent's own loop is done.
-	if !recordOnly && !req.Revise && apiEvent != "APPROVE" {
+	// An analysis fact-check round (review.analysis_factcheck) is exempt: it
+	// is the one review that pass is asked to post, often on a head the swarm
+	// already covered, and the pass bounds its own rounds per PR.
+	if !recordOnly && !req.Revise && apiEvent != "APPROVE" && !factcheck.IsMarkedReview(req.Body) {
 		if reason := c.perHeadReviewRefusal(ctx, req); reason != "" {
 			if c.notificationsQuiet() && strings.TrimSpace(req.Body) != "" {
 				// The head already carries its one hive review. The
@@ -503,8 +662,13 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 						slog.String("repo", req.Repo), slog.Int("number", req.Number), slog.String("error", ferr.Error()))
 				}
 			}
-			c.recordReviewEvidence(ctx, req, c.recordReviewVerdict(ctx, req, ""), nil, nowFn())
-			if err := c.fileOutOfScopeReviewBacklog(ctx, req, nowFn().UTC()); err != nil {
+			verdicts := c.recordReviewVerdict(ctx, verdictReq, "")
+			c.recordReviewEvidence(ctx, verdictReq, verdicts, nil, nowFn())
+			if len(verdicts) > 0 {
+				c.notifyReviewAction(req, nowFn())
+			}
+			c.dismissOwnStaleChangeRequests(ctx, verdictReq, verdicts)
+			if err := c.fileOutOfScopeReviewBacklog(ctx, verdictReq, nowFn().UTC()); err != nil {
 				c.logger.Warn("review-request watcher: could not file out-of-scope backlog",
 					slog.String("repo", req.Repo), slog.Int("number", req.Number),
 					slog.String("error", err.Error()))
@@ -519,10 +683,50 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 		}
 	}
 
+	// The reviewer App identity (#20562) posts every review it writes, and
+	// never approves: an APPROVE that survived the gates above becomes a
+	// COMMENT, recorded as asked, the same way the contributor guard
+	// downgrades one. That approval, or any verdict whose report is clean,
+	// lifts the reviewer's own earlier change request on the PR.
+	postClient, postLogin, viaReviewer := c.reviewPoster()
+	if !viaReviewer {
+		// The author path reconciles exactly as before, on the body alone.
+		postLogin = ""
+	}
+	reviewerNote := ""
+	clearsReviewerChange := false
+	if viaReviewer {
+		requestedChanges := apiEvent == "REQUEST_CHANGES"
+		if apiEvent == "APPROVE" {
+			apiEvent, state, _ = reviewEventToAPI("comment")
+			req.Body = contributorCommentBody(req.Body)
+			reviewerNote = reviewerApproveAsCommentNote
+		}
+		// Only a verdict that is clean for every perspective on the PR's
+		// current head clears the reviewer's change request: one
+		// perspective's clean verdict says nothing of another's request,
+		// and a late verdict on an older head says nothing of a newer one.
+		// A repo that set review_event: request_changes clears the
+		// reviewer's change requests through dismissOwnStaleChangeRequests
+		// instead: per perspective, from recorded verdicts, and audited.
+		clearsReviewerChange = !requestedChanges && !resolveThread && !threadReply &&
+			!c.reviewRequestChangesOn(req.Repo) &&
+			c.verdictClearsOnCurrentHead(ctx, req.Repo, req.Number, req.Report)
+	}
+
 	// Authorized and well-formed, but nothing to post: record and finish
-	// without touching the GitHub API.
+	// without touching the GitHub API. A forge-only hive serves the same
+	// event through ServeRecordVerdict (review_verdict_forge_relay.go,
+	// hivecommons/hive#20292); keep the two admission paths in step.
 	if recordOnly {
-		if noFindingsSuppressed {
+		if clearsReviewerChange {
+			ro, rn := c.splitRepo(req.Repo)
+			c.clearReviewerChangesRequested(ctx, ro, rn, req.Number)
+		}
+		// A clean review over a stricter verdict on the same head is refused
+		// by the relay (review.KeepsPriorReport): no "Reviewed — no findings"
+		// line goes into the status comment for it either.
+		if noFindingsSuppressed && len(c.sameHeadStricterVerdicts(ctx, req, "")) == 0 {
 			// The clean verdict lands in the status comment, edited in
 			// place, instead of a review submission of its own.
 			if _, ferr := c.UpsertPRStatusSection(ctx, req.Repo, req.Number, prstatus.KeyReviewFindingsPrefix+verdictSlug(req.Agent), reviewNoFindingsSection(req)); ferr != nil {
@@ -530,8 +734,13 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 					slog.String("repo", req.Repo), slog.Int("number", req.Number), slog.String("error", ferr.Error()))
 			}
 		}
-		c.recordReviewEvidence(ctx, req, c.recordReviewVerdict(ctx, req, ""), nil, nowFn())
-		if err := c.fileOutOfScopeReviewBacklog(ctx, req, nowFn().UTC()); err != nil {
+		verdicts := c.recordReviewVerdict(ctx, verdictReq, "")
+		c.recordReviewEvidence(ctx, verdictReq, verdicts, nil, nowFn())
+		if len(verdicts) > 0 {
+			c.notifyReviewAction(req, nowFn())
+		}
+		c.dismissOwnStaleChangeRequests(ctx, verdictReq, verdicts)
+		if err := c.fileOutOfScopeReviewBacklog(ctx, verdictReq, nowFn().UTC()); err != nil {
 			c.logger.Warn("review-request watcher: could not file out-of-scope backlog",
 				slog.String("repo", req.Repo), slog.Int("number", req.Number),
 				slog.String("error", err.Error()))
@@ -552,8 +761,10 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 	meta := c.attributionMeta(req.Agent)
 	buildBody := func(text string) string {
 		b := leadWithDecisionQuestion(c.relayBody(req.Agent, text))
-		if c.confidenceScoreOn() {
-			b = appendConfidenceLine(b, req.Report, c.perspectives)
+		// Not on a same-head COMMENT downgrade: the score would count the
+		// refused perspectives' verdicts the body leaves out.
+		if c.confidenceScoreOn() && sameHeadNote == "" {
+			b = appendConfidenceLine(b, req.Report, c.perspectives, c.reviewBlockAt())
 		}
 		if c.attributionTrailerOn() {
 			b = AppendTrailer(b, meta)
@@ -581,10 +792,25 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 	}
 	body := buildBody(bodyText)
 	reviewReq := &gh.PullRequestReviewRequest{Event: gh.Ptr(apiEvent)}
+	if requestChangesCommit != "" {
+		// Pin the change request to the head the verdict judged, not
+		// whatever is current when GitHub receives it, and name the
+		// perspectives that blocked so only they can clear it.
+		reviewReq.CommitID = gh.Ptr(requestChangesCommit)
+		body = withRequestChangesMarker(body, requestChangesBy)
+	}
 	if strings.TrimSpace(body) != "" {
 		reviewReq.Body = gh.Ptr(body)
 	}
 	reviewReq.Comments = draftReviewComments(anchored, func(text string) string { return c.relayBody(req.Agent, text) })
+	if len(reviewReq.Comments) > 0 {
+		// Mark each thread with its finding's severity, so a merge lane
+		// refused for unresolved conversations can tell the hive's own
+		// non-blocking notes from blocking findings without reading prose
+		// (review_own_threads.go).
+		reports, _ := review.ValidateReportsFor([]byte(strings.TrimSpace(req.Report)), c.perspectives)
+		stampInlineCommentSeverity(reviewReq.Comments, anchored, reports)
+	}
 	resp := ReviewResponse{At: nowFn().UTC().Format(time.RFC3339)}
 	// Canary-gated like CreateIssue/CreatePR/CreateIssueComment
 	// (kubestellar/hive#4960): a PR review body is agent-supplied text posted
@@ -595,6 +821,7 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 	decisionDeduped := false
 	ownPRNote := ""
 	reviewSubmitted := false
+	reviewWritten := false
 	if leak, ok := c.scanCanaryText(req.Body+"\n"+inlineCommentsText(req.Comments), "hive-review:"+req.Repo); ok && c.canaryFailClosed {
 		err = fmt.Errorf("ioscan canary leak detected: agent=%s source=%s", leak.Agent, leak.Source)
 	} else if req.Revise {
@@ -603,9 +830,11 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 		// normally: a first review is not a revision.
 		var revised bool
 		created, revised, err = c.reviseReview(ctx, req, body)
+		reviewWritten = revised && err == nil
 		if err == nil && created == nil && !revised {
 			reviewSubmitted = true
-			created, _, err = c.client.PullRequests.CreateReview(ctx, owner, repoName, req.Number, reviewReq)
+			created, _, err = postClient.PullRequests.CreateReview(ctx, owner, repoName, req.Number, reviewReq)
+			reviewWritten = err == nil
 		}
 	} else if existing := c.findOwnOpenDecisionReview(ctx, owner, repoName, req.Number, req.Body); existing != nil && apiEvent == "COMMENT" {
 		// The same decision question is already standing on this PR from
@@ -617,8 +846,10 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 			body = buildBody(foldInlineComments(req.Body, req.Comments))
 			c.logInlineFold(req, len(req.Comments), "decision review refreshed in place")
 		}
+		changed := reviseBodyDigest(existing.GetBody()) != reviseBodyDigest(body)
 		created, err = c.refreshDecisionReview(ctx, owner, repoName, req.Number, existing, body)
 		if err == nil {
+			reviewWritten = changed
 			decisionDeduped = true
 		}
 	} else {
@@ -637,12 +868,13 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 				// already applied and the request retried until quarantine.
 				Inputs: map[string]string{"event": apiEvent, "body": effects.StableDigest(body), "request": filepath.Base(path)},
 			}, func(ctx context.Context) (effects.ExternalState, error) {
-				return c.observeReviewSubmit(ctx, owner, repoName, req.Number, body, "", provenance)
+				return c.observeReviewSubmit(ctx, owner, repoName, req.Number, body, "", postLogin, provenance)
 			}, effects.DefaultUnresolvedTTL, func(ctx context.Context) (effects.Result, error) {
 				var apiErr error
 				for {
-					created, _, apiErr = c.client.PullRequests.CreateReview(ctx, owner, repoName, req.Number, reviewReq)
+					created, _, apiErr = postClient.PullRequests.CreateReview(ctx, owner, repoName, req.Number, reviewReq)
 					if !IsOwnPullRequestReviewRefusal(apiErr) || ownPRNote != "" {
+						reviewWritten = apiErr == nil
 						return effects.Result{Provenance: provenance}, apiErr
 					}
 					// GitHub never lets the App approve or request changes on
@@ -667,6 +899,11 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 			}
 			c.logInlineFold(req, len(anchored), "GitHub refused an inline anchor: "+err.Error())
 			body = buildBody(foldInlineComments(req.Body, req.Comments))
+			if requestChangesCommit != "" {
+				// The resubmission is still a change request: it keeps the
+				// marker so a later clearing verdict can dismiss it.
+				body = withRequestChangesMarker(body, requestChangesBy)
+			}
 			reviewReq.Body = gh.Ptr(body)
 			reviewReq.Comments = nil
 		}
@@ -705,6 +942,10 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 			slog.String("repo", req.Repo), slog.Int("number", req.Number), slog.String("error", err.Error()))
 		return
 	}
+	// Session taint (#18987), observe only. Recorded once per review the hive
+	// completed, after every gate and retry. The enforcement phases move this
+	// check before the write.
+	c.observeSessionTaint(ctx, req.Agent, sessiontaint.SinkRelayReview, req.Repo)
 	resp.OK = true
 	resp.Number = req.Number
 	resp.State = state
@@ -717,8 +958,17 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 	if sentinelBlockNote != "" {
 		resp.Note = sentinelBlockNote
 	}
+	if reviewerNote != "" {
+		resp.Note = reviewerNote
+	}
 	if decisionDeduped {
 		resp.Note = decisionDedupedNote
+	}
+	if sameHeadNote != "" {
+		resp.Note = sameHeadNote
+	}
+	if clearsReviewerChange {
+		c.clearReviewerChangesRequested(ctx, owner, repoName, req.Number)
 	}
 
 	// Record where the review landed so the queue views can link to it. A
@@ -746,8 +996,13 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 	// artifacts are recorded together so a verdict can never be attributed to a
 	// review that never actually landed. The evidence bundle for the head
 	// records the same two things (review_evidence.go).
-	c.recordReviewEvidence(ctx, req, c.recordReviewVerdict(ctx, req, ""), created, nowFn())
-	if err := c.fileReviewBacklog(ctx, req, nowFn().UTC(), created); err != nil {
+	verdicts := c.recordReviewVerdict(ctx, verdictReq, "")
+	if reviewWritten || len(verdicts) > 0 {
+		c.notifyReviewAction(req, nowFn())
+	}
+	c.recordReviewEvidence(ctx, verdictReq, verdicts, created, nowFn())
+	c.dismissOwnStaleChangeRequests(ctx, verdictReq, verdicts)
+	if err := c.fileReviewBacklog(ctx, verdictReq, nowFn().UTC(), created); err != nil {
 		c.logger.Warn("review-request watcher: could not file out-of-scope backlog",
 			slog.String("repo", req.Repo), slog.Int("number", req.Number),
 			slog.String("error", err.Error()))
@@ -762,6 +1017,10 @@ func (c *Client) handleOneReviewRequest(ctx context.Context, path string, src re
 	c.logger.Info("review-request watcher: review submitted by App bot",
 		slog.String("repo", req.Repo), slog.Int("number", req.Number),
 		slog.String("state", state), slog.String("agent", req.Agent))
+}
+
+func (c *Client) notifyReviewAction(req ReviewRequest, at time.Time) {
+	c.notifyAgentAction(AgentAction{Agent: req.Agent, Kind: AgentActionReview, Repo: req.Repo, Number: req.Number, At: at})
 }
 
 func (c *Client) denyReviewRequest(path string, req ReviewRequest, reason string, nowFn func() time.Time) {
@@ -843,7 +1102,7 @@ func (c *Client) handleReviewThreadRequest(ctx context.Context, path string, req
 		if leak, ok := c.scanCanaryText(req.Body, "hive-review:"+req.Repo); ok && c.canaryFailClosed {
 			err = fmt.Errorf("ioscan canary leak detected: agent=%s source=%s", leak.Agent, leak.Source)
 		} else {
-			err = c.replyToReviewThread(ctx, threadID, body)
+			err = c.replyToReviewThread(ctx, threadID, body, true)
 		}
 	}
 	if err != nil {
@@ -851,6 +1110,9 @@ func (c *Client) handleReviewThreadRequest(ctx context.Context, path string, req
 		return
 	}
 
+	if !resolve {
+		c.notifyReviewAction(req, nowFn())
+	}
 	c.recordWriteAudit(AuditActionPRReviewed, meta,
 		WriteTarget{Repo: req.Repo, Number: req.Number},
 		"state", state,
@@ -930,7 +1192,9 @@ func WriteReviewRequest(dir string, req ReviewRequest) (string, error) {
 // disagree. A request without a parseable verdict gets no line: the score is
 // a function of the verdict, and a guess would be worse than silence. The
 // line goes above the attribution trailer so it reads as part of the review.
-func appendConfidenceLine(body, rawReport string, set review.PerspectiveSet) string {
+// blockAt is review.severity.block_at, the line the aggregation judges with,
+// so a low-only change request scores as one under P3 here too.
+func appendConfidenceLine(body, rawReport string, set review.PerspectiveSet, blockAt string) string {
 	raw := strings.TrimSpace(rawReport)
 	if raw == "" {
 		return body
@@ -939,7 +1203,7 @@ func appendConfidenceLine(body, rawReport string, set review.PerspectiveSet) str
 	if err != nil || len(reports) == 0 {
 		return body
 	}
-	conf := review.ScoreConfidence(review.ScopeEffectiveReports(reports), set.Len())
+	conf := review.ScoreConfidence(review.ScopeEffectiveReportsAt(reports, blockAt), set.Len())
 	line := conf.Render()
 	// A redundant PR is not bad code: name the reason instead of a 0/5.
 	if of := redundantOfFromBody(body); of != "" && conf.Score < review.ConfidenceSafeFloor {
@@ -977,7 +1241,7 @@ func leadWithDecisionQuestion(body string) string {
 func malformedVerdictRefusal(err error) string {
 	return "verdict rejected, nothing posted: " + err.Error() +
 		". Fix the JSON and resubmit the same comment with it. One object per perspective, or an array of them, shaped exactly like: " +
-		review.VerdictSchemaExample
+		review.VerdictSchemaExample + ". " + review.VerdictListItemShapes + "."
 }
 
 // perHeadReviewRefusal returns a denial reason when the PR's current head has
@@ -1031,6 +1295,20 @@ func (c *Client) maxReviewsPerHead() int {
 	return c.perspectives.Len()
 }
 
+// unreadableReviewNotPostedNote is the result note for a review the watcher
+// did not post because the reviewer could not read the head
+// (hivecommons/hive#22721).
+const unreadableReviewNotPostedNote = "review not posted: the reviewer could not read this head (rate limit or the agent's GitHub cap), so it is no verdict; the perspective is asked again after review.pending_ttl"
+
+// sameHeadStricterVerdictNote is the result note for a review the watcher
+// did not post because a stricter verdict on the head stands.
+const sameHeadStricterVerdictNote = "review not posted: a stricter verdict on this head stands, and only a re-review the hive asks for after it, or a new head, replaces it"
+
+// sameHeadStricterVerdictCommentNote is the result note for a review the
+// watcher posted as a COMMENT carrying only the accepted perspectives'
+// findings, because a stricter verdict on the head stands for the others.
+const sameHeadStricterVerdictCommentNote = "posted as COMMENT: a stricter verdict on this head stands for some perspectives; the review carries the others' findings"
+
 // reviewNoFindingsSuppressedNote is the result-file note for a clean
 // acknowledgement the quiet mode recorded instead of submitting.
 const reviewNoFindingsSuppressedNote = "comment suppressed: no-findings acknowledgement recorded as a verdict (github.notifications.mode: quiet)"
@@ -1043,10 +1321,17 @@ func reviewNoFindingsSection(req ReviewRequest) string {
 	body := strings.TrimSpace(req.Body)
 	if body != "" && !review.NoFindingsAcknowledgement(body) {
 		b.WriteString("\n\n<details><summary>Reviewer notes</summary>\n\n")
-		b.WriteString(body)
+		b.WriteString(NeutralizeSlashCommands(body))
 		b.WriteString("\n\n</details>")
 	}
 	return b.String()
+}
+
+// sameHeadFindingsSection renders, for the status comment, the accepted
+// perspectives' findings of a review the watcher did not post because a
+// stricter verdict on the head stands (sameHeadAcceptedFindingsBody).
+func sameHeadFindingsSection(agent, body string) string {
+	return fmt.Sprintf("**Review findings** from `%s` (folded here because a stricter verdict on this head stands):\n\n%s", strings.TrimSpace(agent), strings.TrimSpace(body))
 }
 
 // reviewFindingsSection renders a perspective's findings for the status
@@ -1055,6 +1340,12 @@ func reviewFindingsSection(req ReviewRequest) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "**Review findings** from `%s`", strings.TrimSpace(req.Agent))
 	b.WriteString(" (folded here because this head already carries its hive review):\n\n")
-	b.WriteString(foldInlineComments(strings.TrimSpace(req.Body), req.Comments))
+	b.WriteString(NeutralizeSlashCommands(foldInlineComments(strings.TrimSpace(req.Body), req.Comments)))
 	return b.String()
+}
+
+// IsResolveThreadEvent is isResolveThreadEvent for the relays outside this
+// package (the forge request relay, hivecommons/hive#22074).
+func IsResolveThreadEvent(event string) bool {
+	return isResolveThreadEvent(event)
 }

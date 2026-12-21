@@ -15,9 +15,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hivecommons/hive/crux/logscrub"
+	"github.com/hivecommons/crux/logscrub"
 	"github.com/hivecommons/hive/pkg/chat"
 	"github.com/hivecommons/hive/pkg/ioscan"
+	"github.com/hivecommons/hive/pkg/prosefilter"
 )
 
 const (
@@ -454,6 +455,9 @@ func (b *Bot) do(method, url string, payload, out any) error {
 		if data, err = json.Marshal(payload); err != nil {
 			return err
 		}
+		// Every bot message, embed, edit, thread and channel name goes
+		// through here: apply the shared outbound dash rule (#19103).
+		data, _ = prosefilter.SanitizeJSON(data, discordProseKeys)
 	}
 	for attempt := 0; ; attempt++ {
 		var body io.Reader
@@ -513,7 +517,18 @@ func (b *discordBackend) SetTopic(topic string) error {
 	return b.setChannelTopic(topic)
 }
 
+// discordProseKeys are the Discord payload fields people read.
+var discordProseKeys = prosefilter.Keys{
+	"content":     prosefilter.Prose,
+	"description": prosefilter.Prose,
+	"value":       prosefilter.Prose,
+	"title":       prosefilter.Title,
+	"name":        prosefilter.Title,
+	"topic":       prosefilter.Title,
+}
+
 func (b *discordBackend) setChannelTopic(topic string) error {
+	topic = prosefilter.SanitizeTitle(topic)
 	payload, err := json.Marshal(map[string]string{"topic": topic})
 	if err != nil {
 		return fmt.Errorf("marshal topic payload: %w", err)
@@ -680,7 +695,7 @@ func backoffDelay(interval time.Duration, failures int) time.Duration {
 	if delay > max || delay <= 0 {
 		delay = max
 	}
-	jitter := time.Duration(rand.Int63n(int64(float64(delay) * pollBackoffJitterFrac)))
+	jitter := time.Duration(rand.Int63n(int64(float64(delay) * pollBackoffJitterFrac))) // #nosec G404 -- poll backoff jitter; not a security value
 	return delay + jitter
 }
 

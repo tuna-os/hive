@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -52,7 +53,9 @@ func TestReplyLongerThanDiscordLimitIsSplitAndDelivered(t *testing.T) {
 
 	var lines []string
 	for i := 0; i < 30; i++ {
-		lines = append(lines, "• run-"+strings.Repeat("x", 60)+" — waiting on checkpoint")
+		// A plain hyphen: the outbound dash filter (#19103) would rewrite an
+		// em-dash, and the chunks would no longer reassemble the fixture.
+		lines = append(lines, "• run-"+strings.Repeat("x", 60)+" - waiting on checkpoint")
 	}
 	reply := strings.Join(lines, "\n")
 	if n := utf8.RuneCountInString(reply); n <= discordCreateMessageLimit {
@@ -66,11 +69,19 @@ func TestReplyLongerThanDiscordLimitIsSplitAndDelivered(t *testing.T) {
 	go b.service.DrainLoop(ctx)
 	b.service.Deliver(ctx, chat.Message{ID: "1", Text: "!runs", AuthorID: "u1"})
 
-	testutil.Eventually(t, 10*time.Second, func() bool {
+	// The failure message is rendered lazily: passing contents as a printf
+	// argument reads the slice header here, outside mu, while the fake's
+	// handler appends to it — a data race the race detector reports even when
+	// the reply reassembles correctly.
+	testutil.EventuallyEveryFunc(t, 10*time.Second, 10*time.Millisecond, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return strings.Join(contents, "\n") == reply
-	}, "reply never reassembled from the posted chunks: %q", contents)
+	}, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return fmt.Sprintf("reply never reassembled from the posted chunks: %q", contents)
+	})
 	mu.Lock()
 	defer mu.Unlock()
 	for i, st := range statuses {

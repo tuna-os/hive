@@ -5,12 +5,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/hub/spoke"
 	"github.com/hivecommons/hive/pkg/hubactivity"
 	"github.com/hivecommons/hive/pkg/inferencehealth"
 	"github.com/hivecommons/hive/pkg/nous"
+	spokesig "github.com/hivecommons/hive/pkg/spoke"
 	"github.com/hivecommons/hive/pkg/tracing"
 )
 
@@ -37,6 +38,7 @@ type AgentSummary struct {
 	CanOpenPR            bool                  `json:"canOpenPR,omitempty"`
 	CanMerge             bool                  `json:"canMerge,omitempty"`
 	Backend              string                `json:"backend,omitempty"`
+	Model                string                `json:"model,omitempty"`
 	Enabled              bool                  `json:"enabled,omitempty"`
 	StartBlockedReason   string                `json:"startBlockedReason,omitempty"`
 	StartFailureReason   string                `json:"startFailureReason,omitempty"`
@@ -81,6 +83,7 @@ type AgentActivity struct {
 	CanOpenPR            bool
 	CanMerge             bool
 	Backend              string
+	Model                string
 	Enabled              bool
 	StartBlockedReason   string
 	StartFailureReason   string
@@ -114,6 +117,7 @@ func NewAgentSummary(name, state, mode string, act AgentActivity) AgentSummary {
 		CanOpenPR:            act.CanOpenPR,
 		CanMerge:             act.CanMerge,
 		Backend:              act.Backend,
+		Model:                act.Model,
 		Enabled:              act.Enabled,
 		Restarts:             act.Restarts,
 		StartBlockedReason:   act.StartBlockedReason,
@@ -187,6 +191,9 @@ type LeaderboardEntry struct {
 	// LeaderboardStageCreditWeight after cross-hive merge (#8349). nil when no
 	// hive reported stage counts for this contributor (unknown, never zero).
 	StageCredit *int `json:"stage_credit,omitempty"`
+	// ClankerStats is the clanker's MTTR and rework; mergeLeaderboards
+	// combines it across public hives (hivecommons/hive#20604).
+	ClankerStats *spoke.ClankerStats `json:"clanker_stats,omitempty"`
 }
 
 // UpgradeDrainReport mirrors spoke.UpgradeDrainReport: the spoke is holding an
@@ -266,6 +273,8 @@ type HeartbeatPayload struct {
 	Org                          string                          `json:"org"`
 	Repos                        []string                        `json:"repos"`
 	PrimaryRepo                  string                          `json:"primary_repo"`
+	ProjectName                  *string                         `json:"project_name"`
+	Description                  *string                         `json:"description,omitempty"`
 	AIAuthor                     string                          `json:"ai_author,omitempty"`
 	AIAuthorEffective            string                          `json:"ai_author_effective,omitempty"`
 	GitHubAPIURL                 string                          `json:"github_api_url,omitempty"`
@@ -280,9 +289,13 @@ type HeartbeatPayload struct {
 	EngagedSessionUsers          []string                        `json:"engaged_session_users,omitempty"`
 	DashboardTokenHash           string                          `json:"dashboard_token_hash,omitempty"`
 	UserLastActions              map[string]string               `json:"user_last_actions,omitempty"`
+	AuditChainSeq                int64                           `json:"audit_chain_seq,omitempty"`
+	AuditChainHead               string                          `json:"audit_chain_head,omitempty"`
 	StartedAt                    string                          `json:"started_at,omitempty"`
 	OpenFDs                      int                             `json:"open_fds,omitempty"`
 	FDSoftLimit                  uint64                          `json:"fd_soft_limit,omitempty"`
+	DataVolume                   *spoke.DataVolumeReport         `json:"data_volume,omitempty"`
+	HubTunnel                    *spoke.HubTunnelReport          `json:"hub_tunnel,omitempty"`
 	Reporter                     string                          `json:"reporter,omitempty"`
 	AdvisoryLastPostedAt         string                          `json:"advisory_last_posted_at,omitempty"`
 	AdvisoryError                string                          `json:"advisory_error,omitempty"`
@@ -312,6 +325,9 @@ type HeartbeatPayload struct {
 	GitBranch                    string                          `json:"git_branch,omitempty"`
 	ImageRef                     string                          `json:"image_ref,omitempty"`
 	GitHubHost                   string                          `json:"github_host,omitempty"`
+	ForgeKind                    string                          `json:"forge_kind,omitempty"`
+	ForgeBaseURL                 string                          `json:"forge_base_url,omitempty"`
+	ForgeLogin                   string                          `json:"forge_login,omitempty"`
 	ForgeUnreachable             bool                            `json:"forge_unreachable,omitempty"`
 	Timestamp                    string                          `json:"timestamp"`
 	GitHubAppRequired            bool                            `json:"github_app_required,omitempty"`
@@ -324,6 +340,8 @@ type HeartbeatPayload struct {
 	RepoTargetMisconfigured      bool                            `json:"repo_target_misconfigured,omitempty"`
 	RepoTargetIssue              string                          `json:"repo_target_issue,omitempty"`
 	GitHubAppState               string                          `json:"github_app_state,omitempty"`
+	PRGateCause                  string                          `json:"pr_gate_cause,omitempty"`
+	PRGateDependsOn              bool                            `json:"pr_gate_depends_on,omitempty"`
 	AutoUpgrade                  bool                            `json:"auto_upgrade,omitempty"`
 	Upgrading                    bool                            `json:"upgrading,omitempty"`
 	UpgradeTargetSHA             string                          `json:"upgrade_target_sha,omitempty"`
@@ -332,6 +350,7 @@ type HeartbeatPayload struct {
 	UpgradeError                 string                          `json:"upgrade_error,omitempty"`
 	UpgradePendingRestart        bool                            `json:"upgrade_pending_restart,omitempty"`
 	UpgradeDrain                 *UpgradeDrainReport             `json:"upgrade_drain,omitempty"`
+	SelfServiceUpgrade           *spoke.SelfServiceUpgradeReport `json:"self_service_upgrade,omitempty"`
 	PendingGitHubAppInstall      bool                            `json:"pending_github_app_install,omitempty"`
 	ClusterHealth                *HeartbeatClusterHealthReport   `json:"cluster_health,omitempty"`
 	PRsMerged90d                 *int                            `json:"prs_merged_90d,omitempty"`
@@ -366,17 +385,67 @@ type HeartbeatPayload struct {
 	GitHubInstallationID         int64                           `json:"github_installation_id,omitempty"`
 	GitHubBaseURL                string                          `json:"github_base_url,omitempty"`
 	GitHubAppKeysHeld            map[string]string               `json:"github_app_keys_held,omitempty"`
-	ComponentReach               *tracing.ReachReport            `json:"component_reach,omitempty"`
-	StatsStale                   bool                            `json:"stats_stale,omitempty"`
-	FreshAgentStats              bool                            `json:"fresh_agent_stats,omitempty"`
-	Compliance                   *HeartbeatCompliance            `json:"compliance,omitempty"`
-	Evidence                     *HeartbeatEvidence              `json:"evidence,omitempty"`
+	// OwnerActionAck acknowledges an owner action delivered via the previous
+	// heartbeat response. The spoke sends this on the next beat so the hub
+	// knows the action was received and processed.
+	OwnerActionAck string `json:"owner_action_ack,omitempty"`
+	// OwnerActionResult is the spoke's outcome for OwnerActionAck: "ok",
+	// "rejected" or "failed: <reason>". Advisory; shown on My Hives.
+	OwnerActionResult string               `json:"owner_action_result,omitempty"`
+	ComponentReach    *tracing.ReachReport `json:"component_reach,omitempty"`
+	StatsStale        bool                 `json:"stats_stale,omitempty"`
+	FreshAgentStats   bool                 `json:"fresh_agent_stats,omitempty"`
+	Compliance        *HeartbeatCompliance `json:"compliance,omitempty"`
+	Evidence          *HeartbeatEvidence   `json:"evidence,omitempty"`
+	// Improve is the optional Betty improvement summary; absent from older
+	// spokes and from hives whose loop is off.
+	Improve *HeartbeatImprove `json:"improve,omitempty"`
 	// SelfExperimentsOptIn is local consent; absent or false means opted out.
 	SelfExperimentsOptIn bool `json:"self_experiments_opt_in,omitempty"`
 	// Activity is the optional bounded activity digest (#15861/#15951).
 	// Absent from older or non-participating spokes; the hub re-sanitizes it
 	// and keeps it in memory only (activityStore).
 	Activity *hubactivity.Digest `json:"activity,omitempty"`
+	// Protocol is the optional feature negotiation offer (#19237). Absent
+	// from older spokes; answered only while HIVE_HUB_HEARTBEAT_PROTOCOL is
+	// on (heartbeat_protocol.go).
+	Protocol *HeartbeatProtocol `json:"protocol,omitempty"`
+	// Skins is the spoke's installed marketplace skin report (RFC #22969
+	// S-35): id, version and channel per skin, at most 32 entries, so the
+	// hub can answer skin_updates on the same beat. Absent from older or
+	// skinless spokes; entries are re-sanitized here whatever the spoke sent.
+	Skins []HeartbeatSkinReport `json:"skins,omitempty"`
+	// SkinApplies are the skin apply results the spoke reports on this beat:
+	// {id@version, ok, reason}. Failures block channel promotion and notify
+	// authors; successes just confirm. Absent from older spokes.
+	SkinApplies []HeartbeatSkinApply `json:"skin_applies,omitempty"`
+}
+
+// validatedHeartbeatDescription leaves the field empty when a spoke reports
+// invalid text, so the rest of its heartbeat can still be processed.
+func validatedHeartbeatDescription(description *string) string {
+	if description == nil || config.ValidateHiveDescription(*description) != nil {
+		return ""
+	}
+	return strings.TrimSpace(*description)
+}
+
+// HeartbeatSkinApply is one skin apply result a spoke reports.
+type HeartbeatSkinApply struct {
+	ID      string `json:"id"`
+	Version string `json:"version"`
+	OK      bool   `json:"ok"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// HeartbeatSkinReport is one installed marketplace skin a spoke reports.
+type HeartbeatSkinReport struct {
+	ID      string `json:"id"`
+	Version string `json:"version"`
+	Channel string `json:"channel,omitempty"`
+	// ActiveHives is the number of viewers using this skin on the spoke
+	// (report_usage aggregates; 0 = not reported).
+	ActiveHives int `json:"active_hives,omitempty"`
 }
 
 const (
@@ -450,6 +519,24 @@ type HeartbeatProjectConfig struct {
 	DashboardURL string                    `json:"dashboard_url,omitempty"`
 	GitHubAPIURL string                    `json:"github_api_url,omitempty"`
 	IssueFilter  *config.IssueFilterConfig `json:"issue_filter,omitempty"`
+	// Forge names the forge family of the claimed project when it is not
+	// GitHub: "forgejo" today (#22076, phase 1 of the forge-parity epic
+	// #22066). Empty means GitHub or "the hub is not speaking to this field",
+	// so the every-beat echo can never flip a GitHub hive's project.forge.
+	// Keep the JSON tags in step with spoke.HeartbeatProjectConfig, which is
+	// what actually decodes the wire body.
+	Forge string `json:"forge,omitempty"`
+	// ForgejoURL is the Forgejo instance root ("https://codeberg.org") a
+	// Forgejo claim adopts as forgejo.forgejo_url. It travels with Forge and
+	// is only meaningful when Forge is "forgejo"; empty = leave the spoke's
+	// forgejo.forgejo_url unchanged.
+	ForgejoURL string `json:"forgejo_url,omitempty"`
+	// Description is the requester's project.description from the
+	// Request-a-Hive wizard (#24810). Sent only with an undelivered claim; the
+	// spoke adopts it only while its own description is blank. Empty = leave
+	// the spoke's description unchanged. Keep in step with
+	// spoke.HeartbeatProjectConfig.
+	Description string `json:"description,omitempty"`
 }
 
 type HeartbeatGatewayConfig struct {
@@ -513,6 +600,54 @@ type HeartbeatResponse struct {
 	// converges its own Deployment, which is the only path on a push-reported
 	// cluster. Decoded by spoke.HeartbeatResponse.HostAliases.
 	HostAliases []ClusterHostAlias `json:"host_aliases,omitempty"`
+	// Protocol answers the payload's protocol offer with the accepted and
+	// ignored features (#19237). Nil (absent) when the spoke made no offer
+	// or HIVE_HUB_HEARTBEAT_PROTOCOL is off.
+	Protocol *HeartbeatProtocolAck `json:"protocol,omitempty"`
+	// PermissionsManifestVersion is the version of the hub's
+	// desired-permissions manifest (#22483); the full manifest is at GET
+	// /api/hub/permissions-manifest. 0/absent = no manifest configured.
+	PermissionsManifestVersion int `json:"permissions_manifest_version,omitempty"`
+	// PermissionRecheck is set when the hub's recorded grant for this hive's
+	// installation is below the manifest: the hive should re-run its App
+	// permission preflight now instead of waiting for its poll.
+	PermissionRecheck *PermissionRecheck `json:"permission_recheck,omitempty"`
+	// SkinUpdates is the skin_updates callback (RFC #22969 S-35): for each
+	// skin the spoke reported, the newest version published on the spoke's
+	// channel (or better) that the spoke does not have yet. The spoke
+	// verifies the bundle signature and digest before applying anything.
+	SkinUpdates []HeartbeatSkinUpdate `json:"skin_updates,omitempty"`
+	// OwnerAction carries a self-service management request. The hub reply
+	// authenticates transport; only a separate owner approval can authorize it.
+	OwnerAction *OwnerAction `json:"owner_action,omitempty"`
+}
+
+// OwnerAction is a management action queued by the owner of a self-service hive.
+type OwnerAction struct {
+	// ID is picked by the owner for a signed approval.
+	ID string `json:"id"`
+	// Kind is the action type: "upgrade", "switch_channel", "restart",
+	// "breaker", or "reset_agent_restarts".
+	Kind string `json:"kind"`
+	// Args carries action-specific arguments (e.g., target SHA for upgrade,
+	// channel name for switch_channel, "engage"/"release" for breaker).
+	Args map[string]string `json:"args,omitempty"`
+	// RequestedBy is the GitHub login of the owner who queued the action.
+	// It must match the hive's registered owner for the action to be
+	// delivered to a self-service hive.
+	RequestedBy string `json:"requested_by"`
+	// RequestedAt is the RFC3339 timestamp when the owner queued the action.
+	RequestedAt string                        `json:"requested_at"`
+	Approval    *spokesig.OwnerActionApproval `json:"approval,omitempty"`
+}
+
+// HeartbeatSkinUpdate is one available skin update riding a heartbeat.
+type HeartbeatSkinUpdate struct {
+	ID      string `json:"id"`
+	Version string `json:"version"`
+	Channel string `json:"channel"`
+	Digest  string `json:"digest"`
+	Tier    string `json:"tier,omitempty"`
 }
 
 // HubBanner is a message from the hub admin displayed on spoke dashboards.

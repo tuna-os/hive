@@ -35,6 +35,9 @@ type sentinelFixture struct {
 	// comments[num][i]; absent entries render a comment with no user, which
 	// is how the fixture started and what the any-author fallback tests use.
 	commentUsers map[int][]string
+	// commentUpdated[num][i] is the RFC3339 updated_at the fixture reports
+	// for comments[num][i]; absent entries render no timestamps.
+	commentUpdated map[int][]string
 	// timeline[num] is the PR's issue timeline as GitHub would render it
 	// (label events with actor and created_at, committed events with a
 	// committer date, head_ref_force_pushed events); absent means empty.
@@ -64,6 +67,12 @@ func (f *sentinelFixture) prByNumber(num int) map[string]any {
 
 func newSentinelServer(t *testing.T, f *sentinelFixture) *httptest.Server {
 	t.Helper()
+	// The sentinel clients go through the process-wide slow-start pacer. A
+	// caution window an earlier test in this binary engaged (any fake 403/429)
+	// queues or sheds these requests, so a sweep silently drops a PR and the
+	// counts below go wrong (hivecommons/hive#24855). Start from a clear pacer.
+	ResetRateLimitPacingForTest()
+	t.Cleanup(ResetRateLimitPacingForTest)
 	if f.labels == nil {
 		f.labels = map[int][]string{}
 	}
@@ -109,6 +118,10 @@ func newSentinelServer(t *testing.T, f *sentinelFixture) *httptest.Server {
 					entry := map[string]any{"id": num*1000 + i + 1, "body": body}
 					if users := f.commentUsers[num]; i < len(users) && users[i] != "" {
 						entry["user"] = map[string]string{"login": users[i]}
+					}
+					if times := f.commentUpdated[num]; i < len(times) && times[i] != "" {
+						entry["created_at"] = times[i]
+						entry["updated_at"] = times[i]
 					}
 					out = append(out, entry)
 				}
@@ -413,8 +426,8 @@ func TestSweepSentinelMaintainerClearanceSurvivesRestart(t *testing.T) {
 	for pass := 0; pass < 2; pass++ {
 		c := newTestClient(t, srv, "o", []string{"o/r"}) // fresh sentinelHeads each time
 		res, err := c.SweepSentinel(context.Background(), defaultSentinelOpts(nil))
-		if err != nil || len(res.Flagged) != 0 || res.Skipped != 1 {
-			t.Fatalf("pass %d: cleared alert must stay quiet: res=%+v err=%v", pass, res, err)
+		if err != nil || len(res.Flagged) != 0 || res.Skipped != 0 || len(res.Released) != 1 {
+			t.Fatalf("pass %d: cleared alert must stay quiet and be observed as a release: res=%+v err=%v", pass, res, err)
 		}
 		if got := f.labels[9]; len(got) != 0 {
 			t.Fatalf("pass %d: label re-applied after maintainer removed it: %v", pass, got)
@@ -523,8 +536,8 @@ func TestSweepSentinelClearanceOnNewerHeadIsHonoured(t *testing.T) {
 				c := newTestClient(t, srv, "o", []string{"o/r"})
 				c.SetAppBotLogin("hive[bot]")
 				res, err := c.SweepSentinel(context.Background(), defaultSentinelOpts(nil))
-				if err != nil || len(res.Flagged) != 0 || res.Skipped != 1 {
-					t.Fatalf("pass %d: clearance on newer head must stay quiet: res=%+v err=%v", pass, res, err)
+				if err != nil || len(res.Flagged) != 0 || res.Skipped != 0 || len(res.Released) != 1 {
+					t.Fatalf("pass %d: clearance on newer head must stay quiet and be observed as a release: res=%+v err=%v", pass, res, err)
 				}
 				if got := f.labels[9]; len(got) != 0 {
 					t.Fatalf("pass %d: label re-applied after maintainer removed it on the current head: %v", pass, got)
@@ -596,8 +609,8 @@ func TestSweepSentinelDashboardApprovalReleasesHead(t *testing.T) {
 		c := newTestClient(t, srv, "o", []string{"o/r"})
 		c.SetAppBotLogin("hive[bot]")
 		res, err := c.SweepSentinel(context.Background(), defaultSentinelOpts(nil))
-		if err != nil || len(res.Flagged) != 0 || res.Skipped != 1 {
-			t.Fatalf("pass %d: dashboard-approved head must stay quiet: res=%+v err=%v", pass, res, err)
+		if err != nil || len(res.Flagged) != 0 || res.Skipped != 0 || len(res.Released) != 1 {
+			t.Fatalf("pass %d: dashboard-approved head must stay quiet and be observed as a release: res=%+v err=%v", pass, res, err)
 		}
 		if got := f.labels[9]; len(got) != 0 {
 			t.Fatalf("pass %d: label re-applied after the owner approved this head: %v", pass, got)
@@ -866,8 +879,8 @@ func TestSweepSentinelClearanceCarriesOverUnchangedFlaggedChanges(t *testing.T) 
 	f, client := sentinelClearedFixture(t, "danathar", filesB)
 	for pass := 0; pass < 2; pass++ {
 		res, err := client().SweepSentinel(context.Background(), defaultSentinelOpts(nil))
-		if err != nil || len(res.Flagged) != 0 || res.Skipped != 1 {
-			t.Fatalf("pass %d: unchanged flagged changes must stay cleared: res=%+v err=%v", pass, res, err)
+		if err != nil || len(res.Flagged) != 0 || len(res.Released) != 1 {
+			t.Fatalf("pass %d: unchanged flagged changes must stay cleared (recorded as a release): res=%+v err=%v", pass, res, err)
 		}
 		if got := f.labels[9]; len(got) != 1 {
 			t.Fatalf("pass %d: label must not be re-applied (only hA's alert labelled): %v", pass, got)

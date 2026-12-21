@@ -6,7 +6,7 @@ raw pkg/github/advisory_forgestate.go 1
 raw pkg/github/attribution.go 1
 raw pkg/github/automerge/automerge_adoption_orphan.go 3
 raw pkg/github/automerge/automerge_bot_takeover.go 2
-raw pkg/github/automerge/automerge_contributor_adopt.go 15
+raw pkg/github/automerge/automerge_contributor_adopt.go 14
 raw pkg/github/automerge/automerge_contributor_held_runs.go 1
 raw pkg/github/automerge/automerge_contributor_lane.go 3
 raw pkg/github/automerge/automerge_contributor_nudge.go 1
@@ -30,6 +30,7 @@ raw pkg/github/gfi_forge.go 1
 raw pkg/github/hard_suppress_reconcile.go 2
 raw pkg/github/human_decision_label.go 1
 raw pkg/github/human_merge_paths.go 2
+raw pkg/github/issue_bundle_stamp.go 1
 raw pkg/github/issue_close.go 5
 raw pkg/github/issue_recheck_soak.go 1
 raw pkg/github/issue_request_review.go 1
@@ -55,14 +56,15 @@ raw pkg/github/task_list_sweep.go 7
 raw pkg/upstreamwatch/github_filer.go 1
 wrap cmd/hive/claimescalation.go 2
 wrap cmd/hive/claimswire.go 3
+wrap cmd/hive/forge_enumerate.go 1
 wrap cmd/hive/forgewire.go 2
 wrap cmd/hive/github_client_provider.go 2
-wrap cmd/hive/main_sweeps.go 6
+wrap cmd/hive/main_sweeps.go 5
 wrap cmd/hive/review_queue.go 1
 wrap cmd/hive/rfccoverage_wire.go 1
 wrap pkg/convergence/publish/channel.go 1
 wrap pkg/convergence/publish/publisher.go 1
-wrap pkg/dashboard/api_acmm_eval.go 2
+wrap pkg/dashboard/acmm_issue_filing.go 2
 wrap pkg/dashboard/api_repo_hold.go 2
 wrap pkg/dashboard/api_repo_item_accept_triage.go 2
 wrap pkg/dashboard/api_repo_item_decide_delegated.go 8
@@ -80,12 +82,12 @@ wrap pkg/dashboard/plan_mirror.go 1
 wrap pkg/dashboard/rebase_merge_followthrough.go 2
 wrap pkg/forge/gitea_forge.go 2
 wrap pkg/forge/github_forge.go 3
-wrap pkg/forge/gitlab_forge.go 2
 wrap pkg/gfi/gfi.go 3
 wrap pkg/github/automerge/automerge_stage_labels.go 1
 wrap pkg/github/claimed_by_human_migration.go 2
 wrap pkg/github/claimed_by_label.go 5
 wrap pkg/github/clarity_gate_resume.go 1
+wrap pkg/github/clanker_executor.go 8
 wrap pkg/github/close_on_merge.go 6
 wrap pkg/github/decomposed_parents.go 1
 wrap pkg/github/fleet_report.go 5
@@ -95,7 +97,7 @@ wrap pkg/github/hive_hold_migration.go 1
 wrap pkg/github/hive_id_label_retire.go 1
 wrap pkg/github/issue_blocked.go 1
 wrap pkg/github/issue_comment_budget.go 1
-wrap pkg/github/issue_request_watcher.go 7
+wrap pkg/github/issue_request_watcher.go 6
 wrap pkg/github/issue_stage_labels.go 5
 wrap pkg/github/issue_unpark_command.go 1
 wrap pkg/github/item_refresh_hook.go 1
@@ -103,7 +105,6 @@ wrap pkg/github/legacy_decision_labels.go 1
 wrap pkg/github/linked_prs.go 2
 wrap pkg/github/open_pr_links.go 1
 wrap pkg/github/origin_labels.go 6
-wrap pkg/github/pr_clanker_requested.go 3
 wrap pkg/github/pr_decision_operator.go 3
 wrap pkg/github/pr_duplicate_guard.go 1
 wrap pkg/github/pr_level_hold.go 1
@@ -120,7 +121,9 @@ wrap pkg/github/review_backlog_routing.go 1
 wrap pkg/github/review_backlog_selfcheck.go 1
 wrap pkg/github/review_request_watcher.go 2
 wrap pkg/github/stage_labeler.go 2
+wrap pkg/github/tracker_autoclose.go 1
 wrap pkg/github/tracking_issue.go 1
+wrap pkg/github/verified_close.go 4
 wrap pkg/prfollowup/prfollowup.go 2
 wrap pkg/questionclose/questionclose.go 2
 wrap pkg/scheduler/clarity_gate.go 2

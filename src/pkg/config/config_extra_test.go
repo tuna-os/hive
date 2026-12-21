@@ -623,14 +623,16 @@ func TestAgentByID_NotFound(t *testing.T) {
 	}
 }
 
-func TestWatcherSkipNext(t *testing.T) {
+// SkipNext is a no-op since hivecommons/hive#19561: it must not arm
+// anything that could swallow the next operator edit.
+func TestWatcherSkipNextIsNoOp(t *testing.T) {
 	w := NewWatcher("/tmp/test.yaml", func(c *Config) {}, nil)
 	w.SkipNext()
 	w.mu.Lock()
-	if !w.skipNext {
-		t.Error("skipNext should be true after SkipNext()")
+	defer w.mu.Unlock()
+	if w.timer != nil || w.stopped {
+		t.Error("SkipNext changed watcher state")
 	}
-	w.mu.Unlock()
 }
 
 func TestEnabledExplicitlySet_Default(t *testing.T) {
@@ -1049,8 +1051,16 @@ func TestHostLabel_PrefersGHEFromAPIURLWhenBaseEmpty(t *testing.T) {
 // A hive with no USABLE App (placeholder app_id, or a real app_id that was never
 // installed) has no bot and must yield an empty author, so the UI shows "—".
 func TestBotLogin_RequiresUsableApp(t *testing.T) {
-	// Real, installed App → bot login.
-	real := GitHubConfig{AppID: 5686, InstallationID: 42980, AppSlug: LegacyEnterpriseGitHubAppSlug}
+	// Real, installed App → bot login. The forge URLs are stated because an
+	// App ID alone does not name a registry — the slug migration follows the
+	// resolved forge, exactly as normalizePublicSlug does.
+	real := GitHubConfig{
+		AppID:          5686,
+		InstallationID: 42980,
+		AppSlug:        LegacyEnterpriseGitHubAppSlug,
+		APIURL:         EnterpriseGitHubAPIURL,
+		BaseURL:        EnterpriseGitHubBaseURL,
+	}
 	if got := real.BotLogin(); got != "hivecommons-hive-ghe[bot]" {
 		t.Errorf("installed App BotLogin() = %q, want hivecommons-hive-ghe[bot]", got)
 	}

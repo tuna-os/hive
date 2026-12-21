@@ -25,6 +25,11 @@ By default agents still have their direct write paths (`gh`, the API through
 the proxy, `git push`). An operator removes them lane by lane; see
 [Enforcing the write surface](#enforcing-the-write-surface).
 
+Whichever path a write takes, its text gets the same outbound dash rule:
+relay bodies are filtered by the relay, and direct agent writes through the
+GitHub proxy have their JSON text fields filtered before they are forwarded.
+See [Outbound text: no em-dashes](outbound-prose.md).
+
 ## Relay operations
 
 Each relay authorizes a request in this order. It stops at the first refusal.
@@ -38,13 +43,14 @@ Each relay authorizes a request in this order. It stops at the first refusal.
 | Operation (`op`) | Entry point | Agent script | Audit action on success | Audited? | Typed `repo` / `target`? |
 | --- | --- | --- | --- | :---: | :---: |
 | `open_pr` | `pr_request_watcher.go` (`/var/run/hive-metrics/pr-requests`) | `hive-open-pr` | `agent_pr_created` | yes | yes / PR number |
-| `create_issue` | `issue_request_watcher.go` kind `issue` (`.../issue-requests`) | `hive-open-issue` | `agent_issue_created` (or `agent_issue_rejected_duplicate` / `agent_issue_prior_art_refused`). With `--claim` the create is followed by a `claim` of the new issue, gated separately on `claim` (lane allowlist, `refuseWrite`), audited as `agent_issue_claimed`, and removing `help wanted`; the create stands when the claim is refused and the result reports `claim_error` | yes | yes / issue number |
+| `create_issue` | `issue_request_watcher.go` kind `issue` (`.../issue-requests`) | `hive-open-issue` | `agent_issue_created` (or `agent_issue_rejected_duplicate` / `agent_issue_prior_art_refused`); a finding folded into an open twin as a comment also records `agent_issue_folded` (target the twin, `folded_title`, `reason`); a new work item filed with the `issues.write_for_floor_tier` missing-parts note also records `agent_issue_floor_tier_incomplete`. With `--claim` the create is followed by a `claim` of the new issue, gated separately on `claim` (lane allowlist, `refuseWrite`), audited as `agent_issue_claimed`, and removing `help wanted`; the create stands when the claim is refused and the result reports `claim_error` | yes | yes / issue number |
 | `comment` | `issue_request_watcher.go` kind `comment` | `hive-open-issue comment` | `agent_comment_created`; a comment that defers an open PR is also audited as `agent_pr_deferred` with the PR head, successors and reason (no extra write) | yes | yes / issue or PR number |
 | `claim` | `issue_request_watcher.go` kind `claim` | `hive-open-issue claim` | `agent_issue_claimed` (adds `hive/claimed-by-<agent>` + `hive/in-progress` and one timestamped `hive:claim` marker comment; the pr-request watcher and enumeration sweep remove `hive/in-progress`) | yes | yes / issue number |
-| `close_issue` | `issue_request_watcher.go` kind `close` | `hive-open-issue close` | `agent_issue_closed` (`pr_closed` when the number is a PR) | yes | yes / issue or PR number |
+| `close_issue` | `issue_request_watcher.go` kind `close` | `hive-open-issue close` | `agent_issue_closed` (`pr_closed` when the number is a PR); an issue close also strips stale `has-open-pr`, `hive/partially-addressed`, `hive/verified-open`, `hive/verify-close`, `stage/stalled` and other `stage/*` labels, keeping provenance labels (`agent/*`, `kind/*`), so a verified-complete close never leaves contradictory state (hivecommons/crux#175) | yes | yes / issue or PR number |
 | `label` | `issue_request_watcher.go` kind `label` (`.../issue-requests`) | `hive-open-issue label` (also reached by `gh issue edit --add-label`/`--remove-label` and `gh pr edit --add-label`/`--remove-label`, which the `gh` wrapper translates into this relay) | `agent_label_applied` | yes | yes / issue or PR number |
 | `request_review` | `issue_request_watcher.go` kind `request_review` (`.../issue-requests`) | `hive-open-issue request-review` (also reached by `gh pr edit --add-reviewer`, which the `gh` wrapper translates into this relay) | `agent_review_requested` | yes | yes / PR number |
-| `review` | `review_request_watcher.go` events `approve`, `request_changes`, `comment`, `record_verdict`, and thread replies (`.../review-requests`, plus sandbox review spools via `review_request_sandbox_spool.go`, #14986) | `hive-review` | `agent_pr_reviewed` | yes | yes / PR number |
+| `edit_pr` | `issue_request_watcher.go` kind `edit_pr` (`.../issue-requests`), gated in `issue_request_edit_pr.go` | `hive-open-issue edit-pr` (also reached by `gh pr edit --title`/`--body`/`--body-file` from a lane under `write_surface.enforce`, which the `gh` wrapper translates into this relay) | `agent_pr_edited` (the detail names the fields edited and the written body's digest) | yes | yes / PR number |
+| `review` | `review_request_watcher.go` events `approve`, `request_changes`, `comment`, `record_verdict`, and thread replies (`.../review-requests`, plus sandbox review spools via `review_request_sandbox_spool.go`, #14986) | `hive-review` | `agent_pr_reviewed`; `pr_review_dismissed` when the relay clears the hive's own change request (`review_event: request_changes`, below) | yes | yes / PR number |
 | `resolve_thread` | `review_request_watcher.go` event `resolve_thread` | `hive-review` | `agent_pr_reviewed` (`state=thread_resolved`) | yes | yes / PR number |
 | `merge_pr` | `merge_request_watcher.go` (`.../merge-requests`) | `hive-merge` | `pr_merged` (`path=relay`, via `MergePR`) | yes | yes / PR number |
 | `push_branch` | `push_branch_request_watcher.go` (`.../push-requests`) | `hive-push-branch` | `agent_branch_pushed` (branch and commit in the detail) | yes | yes / none (a branch push has no number) |
@@ -69,9 +75,80 @@ GitHub, and says so in the request's `.result.json` `note`
 approval counts and gates merge queues — and belongs to the humans who own the
 repository. A PR whose author cannot be read is treated as a contributor's: the
 relay never resolves "we could not tell" into approving someone else's work.
-There is no setting to turn this off. Every PR is reviewed regardless of
+The only setting that relaxes this is the per-repo opt-in below, and it never
+lifts the guard for `APPROVE`. Every PR is reviewed regardless of
 author ([#12974](https://github.com/hivecommons/hive/issues/12974)); being
 reviewed never widens what may be approved.
+
+### `review_event: request_changes` posts blocking verdicts as change requests
+
+By default every review the swarm posts is a `COMMENT`, whatever the verdict,
+so the PR header and the merge box show nothing and branch protection cannot
+act on it. A repo that sets `project.repo_policies[].review_event:
+request_changes` (default `comment`) opts in to blocking reviews
+(`review_request_changes.go`, [#20137](https://github.com/hivecommons/hive/issues/20137)):
+
+- The relay picks the event from the validated `--verdict-file` report, not
+  from the agent's flag; the reviewer still calls `hive-review --comment`.
+  The report must pass the same checks a recorded verdict does: it names the
+  reviewed PR, and binds to a dispatch row or comes from a reviewer-role
+  agent, never the author judging their own work. A report from any other
+  agent stays a `COMMENT`.
+  When the report's verdict is `changes_requested` or `reject`, no report
+  asks for a maintainer decision, and its `head_sha` is the PR's current
+  head, the review is submitted as `REQUEST_CHANGES` with `commit_id` set to
+  that head. Every other verdict (`approve`, `requires_human`, a decision
+  request, a verdict on a stale head) stays a `COMMENT`.
+- On that repo the contributor guard above is lifted for that verdict-backed
+  `REQUEST_CHANGES` only. An `approve` is still a `COMMENT` on a PR by a
+  person, and the hive never posts `APPROVE` because of this setting.
+- With the reviewer App identity installed (`identities.reviewer`,
+  [#20562](https://github.com/hivecommons/hive/issues/20562)) the relay
+  posts the change request as the reviewer App, which GitHub also accepts on
+  the author App's own pull request. Without it, GitHub refuses a change
+  request on the App's own pull request (422) and the existing fallback
+  posts the same text as a `COMMENT`.
+- The relay clears its own block. A push does not dismiss a change request
+  (`dismiss_stale_reviews_on_push` covers approvals only), so the relay calls
+  `PUT /repos/{o}/{r}/pulls/{n}/reviews/{id}/dismissals` on the hive's own
+  standing `CHANGES_REQUESTED` reviews on an older head (the reviewer App's
+  and the author App's, each dismissed through the identity that posted it) when a verdict on the
+  current head is neither `changes_requested` nor `reject`. A change request
+  on the current head is not dismissed by a re-review of that same head.
+  Each change request carries a hidden
+  `<!-- hive:request-changes perspectives=... -->` line naming the
+  perspectives that blocked, and the relay dismisses it only when the
+  clearing verdict covers every one of them: one perspective's `approve`
+  never clears another perspective's change request. GitHub counts only an
+  identity's latest review, so the relay dismisses one identity's change
+  requests together, once every one of them is clearable. A change request
+  with no such line is left for a trusted person to clear. On an opted-in
+  repo this path, not the reviewer App's whole-verdict clear, dismisses the
+  reviewer App's change requests. The marker rides
+  every change request, including the resubmission without inline threads
+  when GitHub refuses an inline anchor.
+- At the start of every automerge sweep pass, on every opted-in repo and
+  whether or not `auto_merge` is on for it, the hive dismisses its own
+  change request (reviewer App or author App) when a trusted merger submits
+  `APPROVED` on the current head after it
+  (`automerge_request_changes_clear.go`). A trusted merger is a login with
+  the `merger` or `owner` role in `dashboard.authorized_users`. When no
+  automerge lane runs at all (ACMM self-merge, the trusted-author lane and
+  the contributor lane all off) the hive runs this clear on its own loop at
+  the sweep's cadence. A PR whose `updated_at` has not moved since its last
+  read is skipped for up to 30 minutes, so a pass does not re-read every
+  open PR's reviews; a dismissal GitHub refuses is retried on the same
+  schedule. Without this, Hive's own lanes and required-review
+  branch protection, which both count the hive's standing change request,
+  would hold the PR forever.
+- Every dismissal is recorded in the audit log as `pr_review_dismissed`
+  (detail `review_id`, `head`, and `approver` for a trusted approval).
+- The setting has no effect on merging unless a ruleset or classic branch
+  protection rule requires pull request reviews. Where a protected branch
+  restricts who may dismiss reviews, add the App (and the reviewer App,
+  when installed) to that list.
+
+A repo that does not set `review_event` keeps today's behaviour exactly.
 
 ### `label` refuses hive-controlled labels
 
@@ -113,6 +190,41 @@ not exist. The refusal is a policy denial like any other:
 `.denied`, a result file naming the labels, and an audit entry. A lane
 allowlist can narrow `label` further but can never widen it to these.
 
+### `edit_pr` edits the hive's own pull requests only
+
+The `edit_pr` operation replaces the title and/or body of an existing pull
+request (`hive-open-issue edit-pr --repo <owner/repo> <number> [--title <t>]
+[--body <b> | --body-file <f>]`, hivecommons/hive#19399). It exists so a PR's
+description can stay true after review changes it, whichever lane answers
+the review: the lane that pushes the follow-up is often not the lane that
+opened the PR, and a lane under `write_surface.enforce` has no direct
+`PATCH /pulls/{n}`. A field left out is left as it is on GitHub; the body
+replaces the whole description. Its own gates, before any write:
+
+- the PR's author must be **one of this hive's accounts** (the App bot login,
+  any additional configured bot login, the hive's own `GET /user` login, or
+  `project.ai_author`). A person's PR, another bot's PR, and a PR whose
+  author cannot be read are refused: the hive never edits a human-authored PR
+  body. A hive with neither identity configured refuses every edit, because
+  it cannot tell its own PRs from anyone else's;
+- a **merged** PR is refused: its description is the record of what landed;
+- the ACMM tier is that of the direct `PATCH /pulls/{n}`, `ISSUES_AND_PRS`.
+  An `ISSUES_ONLY` lane is refused by the authorizer, as its direct edit is at
+  the proxy.
+
+The body gets the outbound prose filter, the lane's mention sanitizing and,
+when the agent dropped it, the attribution trailer, like every relay body.
+A body rewrite never drops a `<!-- hive:carried-fence … -->` marker: that
+marker is what keeps an adopted contributor PR out of unattended merge, so
+the relay re-appends every marker the current body carries and the new body
+lacks. Only the hive's adoption path writes these markers, so a new body that
+carries one the current body does not (a decoy such as `reason=none`, or any
+unterminated `<!-- hive:carried-fence` text) is refused. The merge lanes read
+every marker in a body, not only the first, so an unrecognized marker ahead of
+the real one never lifts the fence. The `agent_pr_edited` audit entry names the fields edited and, for a
+body edit, `body_sha256` (a short digest of the body written, not its text).
+A refusal is a policy denial (`.denied`, a result file with the reason).
+
 ### `push_branch` publishes topic branches only
 
 The `push_branch` operation pushes a branch from the agent's own checkout to
@@ -131,7 +243,25 @@ gates are its own:
   the merge relay's CI gate in one move.
 
 A rework push uses `--force-with-lease`; there is deliberately no plain
-`--force`.
+`--force`. Git reports `(stale info)` when the checkout's view of the remote
+branch is out of date, because the agent has not fetched since the branch moved, and
+the lease refuses before the push reaches GitHub. The relay treats that as
+recoverable rather than final ([#21225](https://github.com/hivecommons/hive/issues/21225)): it
+fetches the remote branch into a hive-owned scratch repo (the fetch never
+writes into the agent's object store), then
+
+- retries with a lease naming the fetched head when that head is the local
+  commit, an ancestor of it, or a commit every one of whose authors is this
+  same lane, the lane's own newer work, which a rework may replace;
+- refuses with a named `lease rejected: remote branch <b> moved to <sha>,
+  authored by <author> … fetch and rebase` result when the remote holds a
+  commit the lane did not author, or when its commits cannot be read. It never
+  retries blind and never falls back to a plain force.
+
+A recovered retry is logged at INFO and is not a fleet report. A refusal, or a
+refresh that keeps failing to its retry budget, is logged under the
+`push_branch_lease_rejected` fleet-report class instead of
+`unclassified_error_repeated`.
 
 ## Hive-internal writes (not agent requests)
 
@@ -157,14 +287,15 @@ writes no entry.
 | Pinned advisory issue, advisory comments | `advisory.go` | yes (`hive_issue_created`, `advisory_commented`) | yes |
 | Auto-merge self-approval | `client.go` (`QueuePRAutoMerge`) | yes (`agent_pr_reviewed`, agent `governor`) | yes |
 | Auto-merge sweep merges | `pkg/github/automerge/automerge_sweep.go` | yes (`pr_merged`, `automerge-sweep-merged`) | yes |
+| Auto-merge request-changes clear (dismisses the hive's own change request, reviewer App or author App, after a trusted approval of the current head, `review_event: request_changes` repos only; runs on its own loop when no lane is on) | `pkg/github/automerge/automerge_request_changes_clear.go` | yes (`pr_review_dismissed`, with `review_id`, `head`, `approver`) | yes |
 | Attribution trailer reconcile | `attribution.go` (`ReconcilePRAttribution`) | yes (`pr_attribution_reconciled`) | yes |
 | Task-list sweep closes | `task_list_sweep.go` | yes (`task-list-sweep-closed`) | yes |
 | Supersession sweep (notice, `hive/superseded` close, own-PR update-branch + body `Closes`→`Refs` rewrite, `needs-human` + `Parked` fact on escalation) | `pr_supersession_sweep.go`, `pr_supersession_autoclose.go`, `pr_supersession_resolve.go` | yes (`supersession-sweep-*`) | yes |
 | Shared-CI rerun (`rerun-failed-jobs`, or `rerun` for a `cancelled` run; `hive-shared-ci-rerun-<n>` + `hive-shared-ci-lifted-<n>` comment) | `shared_ci_rerun.go` | yes (`shared-ci-rerun`) | yes |
 | Transient-CI rerun (`rerun-failed-jobs` on a hive or trusted-bot PR whose failing runs carry `hive-ci-transient`, once per head, no comment) | `transient_ci_rerun.go` | yes (`transient-ci-rerun`) | yes |
-| Stale-red base refresh (`update-branch` on a red PR behind its base whose failing checks are green on the base tip, once per head and base tip, no comment) | `stale_red_base_refresh.go` | yes (`stale-red-base-refresh`) | yes |
+| Stale-red base refresh (`update-branch` on a red PR behind its base whose failing checks are green on the base tip, once per head and base tip, no comment; never on a dependency bot's branch, whose bot is asked to rebase instead through the request below) | `stale_red_base_refresh.go` | yes (`stale-red-base-refresh`) | yes |
 | Missing-check base refresh (`update-branch` on a PR behind its base whose head never ran a required check that runs on the base tip or another open PR, once per head and base tip and once per set of missing checks, never while GitHub holds the head's runs for approval, no comment) | `missing_check_base_refresh.go` | yes (`missing-check-base-refresh`) | yes |
-| Dependency-bot rebase request (ticks only Renovate's rebase/retry checkbox line in the PR description, once per head, on a bot PR the bot stopped rebasing; write-back kind `bot_rebase_request`; Dependabot is never asked, because it refuses commands from apps) | `dependency_bot_rebase.go` | yes (`dependency_bot_rebase_requested`) | yes |
+| Dependency-bot rebase request (ticks only Renovate's rebase/retry checkbox line in the PR description, once per head, on a bot PR the bot stopped rebasing, and from the stale-red base refresh once per head and base tip on a red bot PR the base fixed (once per head for a PR-only check, and not again when the bot's next head fails the same checks), and once per head on a bot PR whose head GitHub's merge queue rejected for being behind its base; write-back kind `bot_rebase_request`; Dependabot is never asked, because it refuses commands from apps) | `dependency_bot_rebase.go` | yes (`dependency_bot_rebase_requested`) | yes |
 | Open-PR dispatch guard (`has-open-pr` label on a refused issue) and duplicate-fix sweep (one `hive:duplicate-fix` comment; `hive/superseded` close of the later hive PR, or `needs-human` + `Parked` fact on escalation) | `open_pr_links.go`, `pr_duplicate_fix_sweep.go` | yes (`duplicate-fix-*`) | yes |
 | Duplicate-PR sweep suggestions | `duplicate_sweep.go` | yes (`duplicate-sweep-suggested`) | yes (target = surviving PR) |
 | Shared-CI tracking issues (one `[shared-ci] <check> failing across <owner/repo>` issue per check failing across a repo; body edits of its own issue only) | `shared_ci_issues.go` | yes (`shared-ci-issue-filed`, `shared-ci-issue-updated`) | yes / issue number |
@@ -184,6 +315,10 @@ writes no entry.
 | Legacy standalone `Fleet report:` close (hourly sweep in the hive watching the report repo, #13470) | `fleet_report_legacy_sweep.go` | yes (`fleet_report_recovered`, `reason=legacy_standalone`) | yes / issue number |
 | Reporter-trust wait notice/comment and owned label cleanup | `client.go` / `reporter_trust_wait.go` (`fetchIssues` reporter-trust reject/admit paths) | yes (`reporter_trust_wait_noticed`, `reporter_trust_wait_cleared`; label adds also record `hive_label_applied` with `reason=reporter_trust_wait`) | yes / issue number |
 | Derived reference repos read-only notice (one `hive:reference-repos-read-only` comment per request issue and repo set, #18158) | `reference_repo_request.go` (`CommentDerivedReadOnly`) | yes (`reference_repos_read_only_noticed`, with `repos`) | yes / issue number |
+| Clanker-requested park, close and re-close (label, one notice per kind, gated close; #23935) | `clanker_executor.go` (`parkClankerPR`, `closeClankerPR`), decided in `clanker_decision.go` | yes (`clanker_requested_parked`, `clanker_requested_closed`, `clanker_requested_reclosed`; park label adds also record `hive_label_applied` with `reason=clanker_requested`; report-only and deferrals record `clanker_requested_would_close`, `clanker_requested_safety_deferred`; an approval check that could not complete records `clanker_requested_skipped` (at most once an hour per PR); label cleanup on release records `clanker_requested_released` with `via=label_removed|reopen|approved_reopen`; an operator-run backlog close records `clanker_requested_backlog_run` naming the operator) | yes / PR number |
+| Stale gate-proposal note (one `hive:gate-proposal-stale` comment, edited in place, on a "Gate proposal" issue parked past `decisions.gate_proposal.stale_after` with no `Risk: owner-only` rationale and no implementing pull request; default off; #24267) | `issue_gate_proposal_stale.go` | yes (`gate_proposal_stale_noted`, with `outcome`, `parked_since`) | yes / issue number |
+| Filed-for-help close release (marker strip from the body of a closed issue plus one `hive:filed-for-help-released-on-close` comment; default off; #24307) | `issue_filed_for_help_close_release.go` | yes (`filed_for_help_close_released`, with `filer`) | yes / issue number |
+| Transient-CI /retest comment (one `/retest` on a transient-triaged head whose every red is external CI, `decisions.infra_retest.enabled`; #24307) | `transient_ci_retest_comment.go` | yes (`transient-ci-rerun`, with `retest=posted`) | yes / PR number |
 
 The open-time signed rewrite in `pr_request_signed.go` is part of `open_pr`
 and is covered by that operation's `agent_pr_created` entry. Creating a
@@ -286,12 +421,92 @@ push a topic branch to the owner's fork, open a PR from that fork, comment on
 the hive's own issue or PR — sent as the hive owner's own GitHub account
 (connected once in Settings, [#18197](https://github.com/hivecommons/hive/issues/18197))
 or, on a hand-written entry, a `write_token_file`; never as the hive's App.
+Replying in a review thread on the hive's own PR and retracting the hive's
+own recent comment are allowed under the
+[review-thread gate](#review-thread-replies-on-the-hives-own-prs).
 Merge, default-branch push, labels, assignees, reviews, closing others'
 items and anything on the fork other than a push stay refused. The relays
 never act on a reference repo, so a lane under `write_surface.enforce` cannot
 write to one. See the
 [operator reference](operator-reference/README.md#configuration-blocks) and
 [Writing to repos you do not manage](agent-configuration.md#writing-to-repos-you-do-not-manage-the-two-lanes).
+
+## Review re-requests on the hive's own PRs
+
+When the hive has addressed every point of a person's standing
+CHANGES_REQUESTED review on a PR its own agent opened, the review-feedback
+sweep re-requests that reviewer's review
+(`POST /repos/{o}/{r}/pulls/{n}/requested_reviewers`, one reviewer, once per
+reviewer and head) and posts one note listing what changed
+([#19538](https://github.com/hivecommons/hive/issues/19538),
+`src/pkg/github/pr_feedback_rerequest.go`). Both writes are solicited by the
+reviewer's own change request. The note names the reviewer in code rather than
+@-mentioning them, since the re-request is the notification. The sweep never
+dismisses a human review.
+
+## Review-thread replies on the hive's own PRs
+
+When a person reviews a PR the hive's own agent opened, the review-feedback
+sweep ([#19027](https://github.com/hivecommons/hive/issues/19027)) kicks that
+agent to answer. The proxy lets it answer in place, and nothing wider
+([#19096](https://github.com/hivecommons/hive/issues/19096),
+`src/crux/proxy/review_thread.go`):
+
+| Route | Allowed when |
+| --- | --- |
+| `POST /repos/{o}/{r}/pulls/{n}/comments/{id}/replies` (also without `{n}`) | the comment's PR was opened by the hive's own agent (audit trail `agent_pr_created`, reuses and duplicate redirects excluded) and the caller is the agent that opened it, or the agent the sweep last routed the PR's review to while that kick is younger than `RoutedReplyWindow` (24 hours) |
+| `POST /repos/{o}/{r}/pulls/{n}/comments` | the same: hive-opened PR, the opening agent or the agent the review was routed to |
+| `DELETE /repos/{o}/{r}/issues/comments/{id}`, `DELETE /repos/{o}/{r}/pulls/comments/{id}` | GitHub reports the comment was written by the hive's own identity (the App bot, or a reference repo's write login), it is younger than `OwnCommentDeleteWindow` (15 minutes), and it sits on a PR the calling agent opened (read from the comment's own `pull_request_url` or `issue_url`, never the request path, and checked against the audit trail as for replies) |
+
+Every agent posts as the same App bot, so the author check alone would let one
+agent delete another agent's or a reviewer's comment; the PR-owner check is
+what limits a delete to the caller's own PR (maintainer decision on
+[#19102](https://github.com/hivecommons/hive/pull/19102)).
+The sweep kicks the agent this gate credits with opening the PR. A later
+relay request that was answered with the existing PR (`reused=true` or a
+duplicate redirect) does not make the PR that agent's, so feedback is not
+routed to an agent whose every reply the gate would refuse (on
+Danathar/zfs-kinoite-complex#678 the agent that reused the PR was kicked and
+all four of its replies were handed to a person).
+When the opener is not available (paused, or paused in every governor mode,
+like `operations` in the level-5 pack), the sweep falls back to the review
+fixer (`review.fixer_agent`, else `scanner`). It records which agent it kicked
+for the PR, and the gate lets that one agent reply on that one PR as well, so
+the fallback's replies are posted rather than all handed to a person
+([#22880](https://github.com/hivecommons/hive/issues/22880)). The record is
+replaced by the next kick and lapses after `RoutedReplyWindow`; it never
+allows a delete.
+Any other PR, any other agent, anyone else's comment, an older comment, and
+any lookup that fails are refused with the `review_thread` reason, and the
+agent is told to stop rather than probe another route. The exception is a
+lookup GitHub refused for quota or failed with an outage: a 429; a 403 with
+`Retry-After`, `X-RateLimit-Remaining: 0` or a rate-limit message (primary or
+secondary limit); a 5xx; or a timeout or network error (a lookup that panics is
+a hive bug and is refused). The gate then decided
+nothing about the write, so the agent gets a `503` with `Retry-After` (GitHub's
+own `Retry-After` or rate-limit reset, else 60 seconds, at most an hour) and the
+`review_thread_retry` reason, and is told to retry the same request then. No
+violation is counted, but the draft is still kept, fail-safe (maintainer
+decision on [#20855](https://github.com/hivecommons/hive/pull/20855)): since the
+lookup could not name the PR, the hive files it under the PR whose kick routed
+the replied-to comment, if that PR is the replying agent's, once however often
+the agent retries, and the needs-human note marks it as possibly posted by the
+agent itself (`src/crux/proxy/review_thread_transient.go`,
+`src/cmd/hive/review_feedback_wire.go`). A plain 403, a 404 or an unreadable
+answer is still refused. The mode tier still
+applies on top (replies and PR review comments at `ISSUES_AND_PRS` or with
+`converse`, deletes at `ISSUES_ONLY`). On a reference repo the same gate runs
+after the reference-repo rules. When a reply on a hive-opened PR is refused by
+any gate, the proxy keeps the drafted text and the sweep posts it in its
+needs-human note, at most once per `HIVE_REVIEW_FEEDBACK_WINDOW`, so a person
+can place it. The note and its `cannot route to an agent, asking a person` log
+line (field `refusal_reason`) say why the proxy refused it, for example "the
+hive's proxy refused the reply (o/r#678 was opened by agent scanner, not by
+sec-check), so it was not posted"; distinct reasons are listed once each, as
+one line with credentials masked (`src/pkg/reviewfeedback/refusal.go`). A
+draft kept without a reason gets the note without the parenthesis. The GraphQL `addPullRequestReviewThreadReply` mutation carries
+only node ids and stays on the mode ladder (conversation bucket); this gate is
+REST-only.
 
 ## Enforcing the write surface
 
@@ -365,9 +580,14 @@ makes the same decision one layer earlier, before the write is sent:
   `label create`) on the paths where they would reach GitHub directly. The
   refusal names the relay that performs the same write under audit;
 - **the relay redirects are unaffected**: `gh issue comment`, `gh issue close`,
-  `gh pr review`, `gh pr create` and a pure `gh issue edit --add-label` are
-  already translated into relay requests before this gate, so an enforced lane
-  keeps working through them. Only the direct fall-through is refused.
+  `gh pr review`, `gh pr create`, a pure `gh issue edit --add-label` and,
+  for an enforced lane only, a `gh pr edit` of labels, reviewers, `--title`
+  and `--body`/`--body-file` are already translated into relay requests
+  before this gate, so an enforced lane keeps working through them. Only the
+  direct fall-through is refused. An unenforced lane's `gh pr edit --title`
+  or `--body` keeps its direct path: the `edit_pr` relay refuses PRs the hive
+  did not open, and a description touch-up on a contributor's PR is a direct
+  write such a lane may make.
 - **every read still works**, including `gh issue view`, `gh pr list` and
   `gh api` GETs.
 
@@ -397,7 +617,7 @@ write_surface:
   Names are matched without regard to case or surrounding spaces, and the list
   is read live from config on every relay request.
 - **What is rewritten:** the agent-supplied body of `comment`, `create_issue`,
-  `open_pr`, `review` and review-thread replies. The rewrite is
+  `open_pr`, `edit_pr`, `review` and review-thread replies. The rewrite is
   `advisory.NeutralizeMentions`, the same sanitizer the advisory digest,
   recommendations and duplicate-sweep posts use: outside code `@user` becomes
   `` `user` ``; inside inline code and fenced blocks only the `@` is dropped.
@@ -470,5 +690,8 @@ of them may reduce what an L6 hive can do by default.
 - **Routing the `gh` wrapper's label and reviewer edits through the relays**
   has landed (hivecommons/hive#9773): the wrapper translates a pure
   `gh issue edit --add-label`/`--remove-label` or `gh pr edit --add-reviewer`
-  into a `label` / `request_review` relay request; edits the relays cannot
-  express still fall through to the direct path. See the inventory above.
+  into a `label` / `request_review` relay request, and, for a lane under
+  `write_surface.enforce`, a `gh pr edit --title`/`--body`/`--body-file` into
+  an `edit_pr` relay request (hivecommons/hive#19399). On an unenforced lane,
+  edits the relays cannot express still fall through to the direct path; on
+  an enforced lane that fall-through is refused. See the inventory above.

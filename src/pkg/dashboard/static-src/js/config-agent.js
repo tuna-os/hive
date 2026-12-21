@@ -54,6 +54,7 @@
     function renderAgentGeneral(g) {
       const agentName = _configState.agent || '';
       const isCreate = _configState.isCreate === true;
+      const onDemand = (_configState.dirty?.general?.onDemand ?? g.onDemand) === true;
       // Model options must come from live discovery for THIS agent's backend, not
       // the frozen KNOWN_MODELS placeholder (#3319). Resolve the agent's actual
       // backend from the live agent list; fall back to its pinned backend or an
@@ -143,7 +144,7 @@
           <div class="config-field-row">
             <div class="config-field">
               <label style="font-size:0.7rem">Owner</label>
-              <input type="text" id="cfg-agent-ps-owner" value="${esc((g.promptSource && g.promptSource.owner) || '')}" placeholder="e.g. kubestellar" data-input-action="markPromptSourceDirty">
+              <input type="text" id="cfg-agent-ps-owner" value="${esc((g.promptSource && g.promptSource.owner) || '')}" placeholder="e.g. hivecommons" data-input-action="markPromptSourceDirty">
             </div>
             <div class="config-field">
               <label style="font-size:0.7rem">Repo</label>
@@ -195,7 +196,21 @@
           <span class="config-toggle-label">Clear on Kick ${settingHelpMark('agent-configuration', 'anatomy-of-an-agent', 'Clear on Kick', `Send /clear before each governor kick to reset conversation context. Prevents stale context buildup across runs. On by default for all agents.`)}</span>
         </div>
         <div class="config-toggle">
-          <div class="config-toggle-switch ${g.onDemand === true ? 'on' : ''}" id="cfg-on-demand" data-action="toggleConfigSwitch" data-section="general" data-key="onDemand"></div>
+          <div class="config-toggle-switch ${g.headlessTurns ? 'on' : ''}" id="cfg-headless-turns" data-action="toggleConfigSwitch" data-section="general" data-key="headlessTurns"></div>
+          <span class="config-toggle-label">Headless turns ${settingHelpMark('agent-configuration', '', 'Headless turns', `agents.<key>.headless_turns: run one claude -p per kick instead of a resident interactive Claude CLI. Applies only to translator-routed agents (vllm, llm-d, litellm, watsonx or a named gateway) without a launch_cmd. Saving a change restarts the agent.`)}</span>
+        </div>
+        <div class="config-field-row">
+          <div class="config-field">
+            <label>Context window (tokens) ${settingHelpMark('agent-configuration', 'context-window-for-inference-routed-agents', 'Context window (tokens)', `agents.<key>.max_context_tokens: the model's context window, passed to the Claude CLI as CLAUDE_CODE_MAX_CONTEXT_TOKENS on a translator-routed agent. Set it when the gateway reports no window (LiteLLM's /v1/models does not), or the CLI assumes its own default and compacts too late. 0 or empty discovers the window from the gateway. Ignored for Claude models and while the governor runs the agent on a different model. Saving a change restarts the agent.`)}</label>
+            <input type="number" id="cfg-max-context-tokens" min="0" step="1" value="${g.maxContextTokens || ''}" placeholder="0 = discover" data-change-action="markDirty" data-arg0="general" data-arg1="maxContextTokens" data-arg-types="s,s,N">
+          </div>
+          <div class="config-field">
+            <label>Auto-compact window (tokens) ${settingHelpMark('agent-configuration', 'context-window-for-inference-routed-agents', 'Auto-compact window (tokens)', `agents.<key>.auto_compact_window_tokens: the window the Claude CLI auto-compacts against, passed as CLAUDE_CODE_AUTO_COMPACT_WINDOW. 0 or empty leaves it unset; any other value must be at least 100000. Ignored while the governor runs the agent on a different model. Saving a change restarts the agent.`)}</label>
+            <input type="number" id="cfg-auto-compact-window-tokens" min="0" step="1" value="${g.autoCompactWindowTokens || ''}" placeholder="0 = unset" data-change-action="markDirty" data-arg0="general" data-arg1="autoCompactWindowTokens" data-arg-types="s,s,N">
+          </div>
+        </div>
+        <div class="config-toggle">
+          <div class="config-toggle-switch ${onDemand ? 'on' : ''}" id="cfg-on-demand" data-action="toggleConfigSwitch" data-section="general" data-key="onDemand"></div>
           <span class="config-toggle-label">On Demand ${settingHelpMark('agent-configuration', 'anatomy-of-an-agent', 'On Demand', `When on, this agent is never started at boot and never kicked by the governor or by event (CEL) triggers — it only runs when something summons it explicitly. Turn it OFF to make the agent run on its cadence like a normal agent. Note: an agent also needs a cadence entry in the ACTIVE governor mode before it will actually be kicked. On-demand agents are also excluded from review fan-out, so a reviewer left on-demand cannot be dispatched.`)}${g.onDemand === true ? ' ' + statusBadgeHTML('on_demand', 'on demand', '', '') : ''}</span>
         </div>
         ${isCreate ? '' : agentContributorFirstControlsHtml(g, agentName)}
@@ -1062,7 +1077,7 @@
           <summary style="font-size:0.72rem;font-weight:600;color:var(--text);cursor:pointer">Import from repo</summary>
           <p style="font-size:0.65rem;color:var(--muted);margin:var(--sp-3) var(--sp-0)">Pull this agent's kick prompt from a file in a GitHub repo. The repo must be on the operator's allowlist. Owner, repo, and path are all required.</p>
           <div class="config-field-row">
-            <div class="config-field"><label style="font-size:0.7rem">Owner</label><input type="text" id="pt-ps-owner" value="${esc(ps.owner || '')}" placeholder="e.g. kubestellar"></div>
+            <div class="config-field"><label style="font-size:0.7rem">Owner</label><input type="text" id="pt-ps-owner" value="${esc(ps.owner || '')}" placeholder="e.g. hivecommons"></div>
             <div class="config-field"><label style="font-size:0.7rem">Repo</label><input type="text" id="pt-ps-repo" value="${esc(ps.repo || '')}" placeholder="e.g. hive"></div>
           </div>
           <div class="config-field-row">

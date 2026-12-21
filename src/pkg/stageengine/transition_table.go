@@ -58,11 +58,13 @@ var diagramEdges = map[Edge]bool{
 	{stagelabels.PreMergeSoak, stagelabels.ReturnedToContributor}:       true, // contributor head red during the soak (backward hop, commented)
 	{stagelabels.MergeQueue, stagelabels.Fixing}:                        true, // new head red (backward hop, commented)
 	{stagelabels.MergeQueue, stagelabels.ReturnedToContributor}:         true, // contributor head red (backward hop, commented)
+	{stagelabels.MergeQueue, stagelabels.NeedsDecision}:                 true, // merge queue failed the same head twice on the same base tip, or a slow retry failed (native-merge-queue-rejected-repeatedly)
 	{stagelabels.Fixing, stagelabels.ReviewPending}:                     true, // fixed head pushed
 	{stagelabels.Fixing, stagelabels.NeedsDecision}:                     true, // hive adoption copy still conflicting after two fixer rebase attempts (rebase-failed-twice)
 	{stagelabels.NeedsAuthor, stagelabels.ReviewPending}:                true, // author pushes a new head
 	{stagelabels.ReturnedToContributor, stagelabels.ReviewPending}:      true, // author pushes a new head
 	{stagelabels.ReturnedToContributor, stagelabels.AdoptedByHive}:      true, // clanker unavailable, adopted
+	{stagelabels.ReturnedToContributor, stagelabels.NeedsDecision}:      true, // adoption due but the author replied after the nudge (author-replied-after-nudge)
 	{stagelabels.AdoptedByHive, stagelabels.AwaitingMergeAdmission}:     true, // in-place fix green and approved
 	{stagelabels.AdoptedByHive, stagelabels.PreMergeSoak}:               true, // lane admits the hive's head, soak running
 	{stagelabels.AdoptedByHive, stagelabels.MergeQueue}:                 true, // lane admits the hive's head, soak complete

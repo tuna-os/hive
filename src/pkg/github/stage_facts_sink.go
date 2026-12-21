@@ -193,7 +193,20 @@ func (c *Client) enrichStageFacts(ctx context.Context, f stageengine.Facts) (sta
 			f.Issue.Bucket = stageengine.BucketHiveAdvisory
 		}
 	}
+	// A tracker whose every item is delivered keeps its covered rest out of
+	// cycle too (hivecommons/hive#22571): a claim released under a cover
+	// that merged must not drop the issue to 010 for the one pass until the
+	// sweep re-derives it. The verdict is the one the sweep's evidence read
+	// cached; no API call of its own.
+	if f.Issue != nil && f.Issue.Bucket == stageengine.BucketActionable {
+		f.Issue.RemainderCovered = trackerCoveredVerdict(f.Ref.Key())
+	}
 	if f.Issue != nil {
+		// Who filed it, from the same fresh read: an out-of-cycle fact
+		// carries no author, and a trusted author's issue a triage bot
+		// labelled must re-derive 010, not 015, exactly as the sweep does
+		// (issueAuthorTrusted, hivecommons/hive#13298).
+		f.Issue.AuthorTrusted = c.issueAuthorTrusted(issue)
 		resolveIssueLabelFacts(issueInputFrom(f), &f)
 		f.Issue.Stalled = issueHasLabel(f.Labels, stagelabels.StalledLabel)
 	}
@@ -201,8 +214,8 @@ func (c *Client) enrichStageFacts(ctx context.Context, f stageengine.Facts) (sta
 		f.Author.Login = issue.GetUser().GetLogin()
 	}
 	// An out-of-cycle fact (claim release, un-park) carries no author
-	// kind; without it a hive-filed issue would re-derive 010 instead of
-	// 015-triage-needed until the next sweep.
+	// kind; resolve it from the fresh read so the Facts the reconciler
+	// books name who filed the issue as the sweep's do.
 	if f.Author.Kind == authorkind.Unknown && f.Issue != nil {
 		switch {
 		case c.isHumanAuthor(issue.GetUser()):

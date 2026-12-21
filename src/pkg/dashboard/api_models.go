@@ -29,6 +29,7 @@ func (s *Server) handleBackends(w http.ResponseWriter, r *http.Request) {
 	codexCLI := s.queryCLIModelsForBoot("codex")
 	agyCLI := s.queryCLIModelsForBoot(agyBackendID)
 	ompCLI := s.queryCLIModelsForBoot(ompBackendID)
+	opencodeCLI := s.queryCLIModelsForBoot(opencodeBackendID)
 	// bob has no discovery source and no usable --model flag: it selects its
 	// own model. Served explicitly so the client never falls through to the
 	// copilot catalog and offers models bob cannot honor (see bobStaticModels).
@@ -52,12 +53,24 @@ func (s *Server) handleBackends(w http.ResponseWriter, r *http.Request) {
 			// so authoritative for validation — but the client labels it and
 			// auto-heal sits it out until a fresh probe confirms it.
 			"stale": r.stale,
+			// refreshing: the list (last-good catalog when stale, else the
+			// static list) is a boot-time stand-in served while the first
+			// background discovery runs. Not a failure, so no discovery
+			// block rides with it; the client labels it "refreshing" and
+			// re-fetches shortly. Auto-heal still sits it out (stale or
+			// fallback is always set with it).
+			"refreshing": r.refreshing,
 		}
 		if r.stale && !r.staleAt.IsZero() {
 			entry["stale_at"] = r.staleAt.UTC().Format(time.RFC3339)
 		}
 		if len(r.reasoningEfforts) > 0 {
 			entry["reasoning_efforts"] = r.reasoningEfforts
+		}
+		// The model's own advertised default, so the picker can say what
+		// "default" means without claiming the hive applied it (#23087).
+		if len(r.defaultReasoningEfforts) > 0 {
+			entry["default_reasoning_efforts"] = r.defaultReasoningEfforts
 		}
 		if r.notice != nil {
 			entry["notice"] = r.notice
@@ -79,6 +92,14 @@ func (s *Server) handleBackends(w http.ResponseWriter, r *http.Request) {
 		return entry
 	}
 
+	// litellm models that advertise reasoning-effort support carry their
+	// levels, so the dashboard offers an effort picker for exactly those
+	// models (hivecommons/hive#21416).
+	litellmEntry := map[string]interface{}{"id": "litellm", "name": "LiteLLM (proxy)", "models": litellmModels, "inference": true}
+	if efforts := s.liteLLMReasoningEfforts(); len(efforts) > 0 {
+		litellmEntry["reasoning_efforts"] = efforts
+	}
+
 	w.Header().Add("Server-Timing", fmt.Sprintf("dashboard_config_backends;dur=%.1f, dashboard_lock_wait;dur=0", float64(time.Since(start).Microseconds())/1000))
 	jsonResponse(w, []map[string]interface{}{
 		cliBackendEntry("claude", "Claude Code", claudeCLI),
@@ -87,13 +108,33 @@ func (s *Server) handleBackends(w http.ResponseWriter, r *http.Request) {
 		cliBackendEntry("gemini", "Gemini", geminiCLI),
 		cliBackendEntry("goose", "Goose", gooseCLI),
 		cliBackendEntry("codex", "OpenAI Codex", codexCLI),
-		cliBackendEntry("cline", "Cline (provider/model)", cliModelResult{fallback: true, discoveryErr: "Cline has no CLI model-catalog command; enter an authenticated provider/model explicitly"}),
+		// Cline has no CLI model-catalog command, so its list is necessarily
+		// manual. That is a property of the backend, not a probe failure of
+		// this hive: carrying it as a discovery error made the dashboard log
+		// "Cline has no CLI model-catalog command" as a console warning on
+		// every load. As an EXPECTED notice the dropdown still labels the
+		// list unverified, and the console logs it once at info.
+		cliBackendEntry("cline", "Cline (provider/model)", cliModelResult{fallback: true, notice: &cliModelNotice{
+			Class: "nocatalog", Label: "no CLI catalog",
+			Detail:   "Cline has no CLI model-catalog command; enter an authenticated provider/model explicitly",
+			Expected: true,
+		}}),
 		cliBackendEntry(agyBackendID, "Google Antigravity (agy)", agyCLI),
 		cliBackendEntry(ompBackendID, "Oh My Pi (omp)", ompCLI),
+		cliBackendEntry(opencodeBackendID, "OpenCode", opencodeCLI),
 		{"id": "vllm", "name": "vLLM (self-hosted)", "models": vllmModels, "inference": true},
 		{"id": "llm-d", "name": "llm-d (self-hosted)", "models": llmdModels, "inference": true},
-		{"id": "litellm", "name": "LiteLLM (proxy)", "models": litellmModels, "inference": true},
+		litellmEntry,
 	})
+}
+
+// knownInferenceBackendName reports whether backend names a built-in inference
+// backend id or model-gateway kind the dashboard may legitimately probe before
+// any gateway is configured (the SPA probes all of them on load). Unknown
+// names stay 404.
+func knownInferenceBackendName(backend string) bool {
+	b := strings.ToLower(strings.TrimSpace(backend))
+	return config.IsInferenceBackend(b) || validGatewayKinds[b]
 }
 
 func (s *Server) handleInferenceModels(w http.ResponseWriter, r *http.Request) {
@@ -104,6 +145,22 @@ func (s *Server) handleInferenceModels(w http.ResponseWriter, r *http.Request) {
 	}
 	endpoints, ok := s.getInferenceEndpoints(backend)
 	if !ok {
+		// A KNOWN inference backend with no registered endpoint is the normal
+		// unconfigured case, not an error: the dashboard probes every built-in
+		// backend on load, and on a hive with no gateway configured a 404 here
+		// was logged by the browser as a console error on every load. Answer
+		// 200 with configured:false so the probe is quiet; the SPA reads that
+		// exactly like the old 404 (not a discovery result, #2778 guard
+		// preserved). A name that is neither a backend id nor a gateway kind
+		// is still a 404: nothing legitimate probes it.
+		if knownInferenceBackendName(backend) {
+			jsonResponse(w, map[string]interface{}{
+				"backend":    backend,
+				"models":     []string{},
+				"configured": false,
+			})
+			return
+		}
 		jsonError(w, "unknown inference backend: "+backend, http.StatusNotFound)
 		return
 	}
@@ -453,7 +510,7 @@ func fetchModelsFromEndpoint(baseURL, apiKey string) ([]string, error) {
 // headers (e.g. watsonx's X-IBM-Project-ID). apiKey, when non-empty, is sent as
 // the Bearer; for watsonx the caller passes the minted IAM token as apiKey.
 func fetchModelsWithHeaders(baseURL, apiKey string, extraHeaders map[string]string) ([]string, error) {
-	modelsURL := openAIModelsURL(baseURL)
+	modelsURL := config.OpenAIURL(baseURL, "/models")
 	client := &http.Client{
 		Timeout: inferenceModelQueryTimeout,
 		// SECURITY (audit F13): Go's default redirect policy PRESERVES the
@@ -492,22 +549,6 @@ func fetchModelsWithHeaders(baseURL, apiKey string, extraHeaders map[string]stri
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
 	return models, nil
-}
-
-// openAIModelsURL builds the OpenAI-compatible model-list URL for a gateway
-// endpoint. Most endpoints are stored as the server root (vLLM's
-// http://host:8000, watsonx's .../ml/gateway) and get "/v1/models"; an
-// endpoint that already ends in "/v1" (OpenRouter's https://openrouter.ai/api/v1,
-// which is the URL the OpenRouter preset and scan-to-fund store) gets
-// "/models", mirroring how the inference proxy builds /chat/completions.
-// Without this an OpenRouter gateway probed /api/v1/v1/models, got a 404, and
-// its model dropdown fell back to unrelated static aliases.
-func openAIModelsURL(endpoint string) string {
-	base := strings.TrimRight(endpoint, "/")
-	if strings.HasSuffix(base, "/v1") {
-		return base + "/models"
-	}
-	return base + "/v1/models"
 }
 
 // parseModelsResponse decodes an OpenAI-style GET /v1/models body into the

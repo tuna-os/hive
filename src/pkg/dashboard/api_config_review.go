@@ -63,6 +63,26 @@ type reviewSection struct {
 	// linked means the resolver will refuse to fetch it, so the dialog says so
 	// and points at Settings, Security, Prompt sources (#18797).
 	PerspectivesSourceApproved bool `json:"perspectives_source_approved"`
+	// ExternalVerdicts shadows the embedded review.external_verdicts block so
+	// the Features tab always receives it. The embedded field carries
+	// omitzero, which would drop the block while it is off and empty and left
+	// the dialog with no switch to turn it on. The view carries an explicit
+	// off shape: the config fields themselves are omitempty, so marshalling
+	// them directly would render {} rather than enabled:false plus an empty
+	// grant list, and a client could not tell off from absent.
+	ExternalVerdicts externalVerdictsSection `json:"external_verdicts"`
+}
+
+// externalVerdictsSection is the review.external_verdicts block as the
+// dashboard always sees it. Every key is always present so "off" is explicit.
+// The two limits carry their effective values (the default when unset), so the
+// settings form shows the number a verdict is actually held to rather than an
+// empty box.
+type externalVerdictsSection struct {
+	Enabled              bool                          `json:"enabled"`
+	Grants               []config.ExternalVerdictGrant `json:"grants"`
+	ReviewerLimitPerHour int                           `json:"reviewer_limit_per_hour"`
+	PRLimitPerHour       int                           `json:"pr_limit_per_hour"`
 }
 
 // perspectivesSourceStatusUnresolved marks a set source with no resolved set.
@@ -120,6 +140,18 @@ func reviewSectionResponse(cfg *config.Config) reviewSection {
 		rc = cfg.Review
 	}
 	out := reviewSection{ReviewConfig: rc, BuiltinPerspectives: builtin, ReviewerCandidates: reviewerCandidates(cfg), ReviewerAutoscale: reviewerAutoscaleResolution(cfg)}
+	// The embedded block carries omitzero, so copy it to the always-rendered
+	// shadow field the Features dialog reads (see reviewSection.ExternalVerdicts).
+	reviewerLimit, prLimit := rc.ExternalVerdicts.LimitsPerHour()
+	out.ExternalVerdicts = externalVerdictsSection{
+		Enabled:              rc.ExternalVerdicts.Enabled,
+		Grants:               rc.ExternalVerdicts.Grants,
+		ReviewerLimitPerHour: reviewerLimit,
+		PRLimitPerHour:       prLimit,
+	}
+	if out.ExternalVerdicts.Grants == nil {
+		out.ExternalVerdicts.Grants = []config.ExternalVerdictGrant{}
+	}
 	out.LinkedPerspectiveNames, out.LinkedPerspectivePrompts = rc.EffectivePerspectives()
 	if src := rc.PerspectivesSource; src.IsSet() {
 		out.PerspectivesLinked = true
@@ -174,8 +206,13 @@ func perspectivesSourceLabel(src config.DefinitionSourceConfig) string {
 // refuses a field this body does not have, and a test fails when this body
 // gains a field the op does not know (admin_mcp_review_settings_test.go).
 type reviewConfigPutBody struct {
-	RequireApproval                 *bool     `json:"require_approval"`
-	Shadow                          *bool     `json:"shadow"` // hive.yaml review.shadow
+	RequireApproval *bool `json:"require_approval"`
+	Shadow          *bool `json:"shadow"` // hive.yaml review.shadow
+	// TrustedApprovalSatisfies is review.trusted_approval_satisfies
+	// (hivecommons/hive#24888): with require_approval on, a trusted
+	// merger's APPROVED review on a PR's current head stands in for the
+	// swarm verdict while the swarm has none for that head. Off by default.
+	TrustedApprovalSatisfies        *bool     `json:"trusted_approval_satisfies"`
 	FanOut                          *bool     `json:"fan_out"`
 	MaxParallelReviews              *int      `json:"max_parallel_reviews"`
 	MaxPerspectives                 *int      `json:"max_perspectives_per_pr"`
@@ -188,6 +225,10 @@ type reviewConfigPutBody struct {
 	ContributorPRs                  *struct {
 		BaseSync *bool `json:"base_sync"`
 	} `json:"contributor_prs"`
+	// OwnThreads is review.own_threads (hivecommons/hive#21666).
+	OwnThreads *struct {
+		ResolveFixedBlocking *bool `json:"resolve_fixed_blocking"`
+	} `json:"own_threads"`
 	AcknowledgeNoFind  *bool   `json:"acknowledge_no_findings"`
 	HumanDecisionLabel *string `json:"human_decision_label"`
 	SelfDecisionPolicy *string `json:"self_authored_decision_policy"`
@@ -209,7 +250,10 @@ type reviewConfigPutBody struct {
 	EventDebounceS  *int    `json:"event_debounce_s"`
 	// PendingTTL is a Go duration; empty or "0" uses the default and a
 	// negative value disables expiry, exactly as the loader reads it.
-	PendingTTL                 *string `json:"pending_ttl"`
+	PendingTTL *string `json:"pending_ttl"`
+	// SpareCIPending is review.spare_ci_pending (hivecommons/hive#21829):
+	// always | never | when_headroom_above:<pct>.
+	SpareCIPending             *string `json:"spare_ci_pending"`
 	MaxRedispatch              *int    `json:"max_redispatch"`
 	HeadMaxRetries             *int    `json:"head_max_retries"`
 	OutOfScopeBacklogDisabled  *bool   `json:"out_of_scope_backlog_disabled"`
@@ -239,6 +283,11 @@ type reviewConfigPutBody struct {
 	// dialog always sends the full sub-object it rendered. Absent key
 	// still leaves the block untouched, matching the contract above.
 	Recommendations *config.RecommendationsConfig `json:"recommendations"`
+	// ExternalVerdicts replaces review.external_verdicts whole: the enable
+	// switch and the grant list only mean something together, so a per-key
+	// write could leave an enabled block that admits nobody. An absent key
+	// leaves the block untouched (hivecommons/hive#24977).
+	ExternalVerdicts *config.ExternalVerdictsConfig `json:"external_verdicts"`
 	// ReviewBots carries the one editable classification.review_bots
 	// field (#10481). Logins are deliberately not accepted: adding one
 	// grants thread-resolution rights and stays a config-file edit.
@@ -298,6 +347,18 @@ func (s *Server) handleReviewConfigPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// external_verdicts is validated before anything is mutated, so a bad
+	// grant rejects the whole request rather than saving a partial block.
+	var externalVerdicts *config.ExternalVerdictsConfig
+	if body.ExternalVerdicts != nil {
+		normalized, err := normalizeExternalVerdictsBody(*body.ExternalVerdicts, reviewPerspectiveCountForLimits(s.deps.Config, body.Perspectives))
+		if err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		externalVerdicts = &normalized
+	}
+
 	// perspectives_source is parsed and gated before anything is mutated.
 	newSource, sourceChange, srcErr := s.parsePerspectivesSourceBody(body.PerspectivesSource)
 	if srcErr != nil {
@@ -344,6 +405,11 @@ func (s *Server) handleReviewConfigPut(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, f.name+" must be >= 0", http.StatusBadRequest)
 			return
 		}
+	}
+
+	if body.MaxPerspectives != nil && *body.MaxPerspectives > 0 && s.deps.Config.Review.FinalReview.Enabled {
+		jsonError(w, "max_perspectives_per_pr cannot be set while review.final_review is on: the cap would stop the final pass from ever being asked", http.StatusBadRequest)
+		return
 	}
 
 	if body.VerdictLabels != nil {
@@ -511,6 +577,14 @@ func (s *Server) handleReviewConfigPut(w http.ResponseWriter, r *http.Request) {
 	if body.PendingTTL != nil {
 		dispatch.PendingTTL = strings.TrimSpace(*body.PendingTTL)
 	}
+	if body.SpareCIPending != nil {
+		spare, err := config.ParseSpareCIPending(*body.SpareCIPending)
+		if err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		dispatch.SpareCIPending = spare
+	}
 	if err := dispatch.ValidateReviewEventDispatch(); err != nil {
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
@@ -593,6 +667,9 @@ func (s *Server) handleReviewConfigPut(w http.ResponseWriter, r *http.Request) {
 	if body.Shadow != nil {
 		cfg.Review.Shadow = *body.Shadow
 	}
+	if body.TrustedApprovalSatisfies != nil {
+		cfg.Review.TrustedApprovalSatisfies = *body.TrustedApprovalSatisfies
+	}
 	if body.FanOut != nil {
 		cfg.Review.FanOut = *body.FanOut
 	}
@@ -632,6 +709,9 @@ func (s *Server) handleReviewConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.ContributorPRs != nil && body.ContributorPRs.BaseSync != nil {
 		cfg.Review.ContributorPRs.BaseSync = *body.ContributorPRs.BaseSync
+	}
+	if body.OwnThreads != nil && body.OwnThreads.ResolveFixedBlocking != nil {
+		cfg.Review.OwnThreads.ResolveFixedBlocking = *body.OwnThreads.ResolveFixedBlocking
 	}
 	if body.AcknowledgeNoFind != nil {
 		cfg.Review.AcknowledgeNoFindings = *body.AcknowledgeNoFind
@@ -684,6 +764,7 @@ func (s *Server) handleReviewConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg.Review.EventDebounceS = dispatch.EventDebounceS
 	cfg.Review.PendingTTL = dispatch.PendingTTL
+	cfg.Review.SpareCIPending = dispatch.SpareCIPending
 	if body.MaxRedispatch != nil {
 		cfg.Review.MaxRedispatch = *body.MaxRedispatch
 	}
@@ -721,6 +802,9 @@ func (s *Server) handleReviewConfigPut(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg.Review.Recommendations = rec
 	}
+	if externalVerdicts != nil {
+		cfg.Review.ExternalVerdicts = *externalVerdicts
+	}
 
 	cfg.Review.Severity = severity
 	cfg.Review.Backlog = backlog
@@ -746,6 +830,126 @@ func (s *Server) handleReviewConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	s.refreshAndPersist()
 	okResponse(w, map[string]string{"status": "updated"})
+}
+
+// reviewPerspectiveCountForLimits returns how many review perspectives the
+// external verdict limits are checked against: the set this same PUT is
+// writing when it carries one, otherwise the hive's effective set. An empty
+// selection, incoming or stored, is not zero perspectives: the swarm reviews
+// with the built-in set then (review.NewPerspectiveSet), so the count falls
+// back to config.DefaultReviewPerspectiveCount the same way
+// ReviewConfig.EffectivePerspectiveCount does. Otherwise a default hive could
+// save reviewer_limit_per_hour: 2 and never fully review a PR again.
+func reviewPerspectiveCountForLimits(cfg *config.Config, incoming *[]string) int {
+	if incoming != nil {
+		return config.ReviewConfig{Perspectives: *incoming}.EffectivePerspectiveCount()
+	}
+	if cfg == nil {
+		return config.DefaultReviewPerspectiveCount
+	}
+	return cfg.Review.EffectivePerspectiveCount()
+}
+
+// normalizeExternalVerdictsBody validates a review.external_verdicts value
+// with the config package's own rules and returns the trimmed, normalized
+// copy to store. Login and role are lower-cased the way the loader and
+// ExternalVerdictsConfig.Allowed compare them, so a grant stored as OctoCat or
+// Reviewer remains editable and can still be switched off from the dashboard;
+// rejecting the case instead would strand a hand-edited hive.yaml value behind
+// a 400. Enabled with no grants is refused outright: it would admit nobody
+// while looking like a grant.
+func normalizeExternalVerdictsBody(in config.ExternalVerdictsConfig, perspectiveCount int) (config.ExternalVerdictsConfig, error) {
+	out := config.ExternalVerdictsConfig{
+		Enabled:              in.Enabled,
+		ReviewerLimitPerHour: in.ReviewerLimitPerHour,
+		PRLimitPerHour:       in.PRLimitPerHour,
+	}
+	// The limits are validated whatever the switch says, so a typo is
+	// reported when it is saved rather than when the route later refuses a
+	// verdict for a reason that looks like the rate-limit failures it is
+	// meant to prevent.
+	if err := out.ValidateLimits(perspectiveCount); err != nil {
+		return out, err
+	}
+	out.Grants = make([]config.ExternalVerdictGrant, 0, len(in.Grants))
+	// Turning the switch off must always be possible from the dashboard, even
+	// when the stored grants use shapes the stricter enabled-path checks below
+	// would refuse (the YAML loader accepts more than they do). A disabled
+	// block authorizes nothing, so it is normalized and stored without those
+	// checks; the structural checks apply only to the enabled state they
+	// govern.
+	if !in.Enabled {
+		for _, grant := range in.Grants {
+			out.Grants = append(out.Grants, config.ExternalVerdictGrant{
+				Login: strings.ToLower(strings.TrimSpace(grant.Login)),
+				Role:  strings.ToLower(strings.TrimSpace(grant.Role)),
+				Repos: trimmedExternalVerdictRepos(grant.Repos),
+			})
+		}
+		return out, nil
+	}
+	if len(in.Grants) == 0 {
+		return out, fmt.Errorf("review.external_verdicts.enabled is on but no grants are listed; an empty grant list admits nobody, so add a grant or turn the switch off")
+	}
+	seenLogin := map[string]int{}
+	for i, grant := range in.Grants {
+		login := strings.ToLower(strings.TrimSpace(grant.Login))
+		if login == "" {
+			return out, fmt.Errorf("review.external_verdicts.grants[%d].login is required", i)
+		}
+		// Allowed stops at the first grant for a login and refuses when the
+		// repository is not on it, so a second grant for the same login is
+		// dead at runtime. Refuse it by name instead of saving a grant the
+		// route will ignore; the operator merges the repositories onto one.
+		if first, dup := seenLogin[login]; dup {
+			return out, fmt.Errorf("review.external_verdicts.grants[%d].login %q duplicates grants[%d]; a login may have only one grant, so put every repository on that grant", i, login, first)
+		}
+		seenLogin[login] = i
+		role := strings.ToLower(strings.TrimSpace(grant.Role))
+		if role != config.ExternalVerdictRoleReviewer {
+			return out, fmt.Errorf("review.external_verdicts.grants[%d].role %q must be %q", i, grant.Role, config.ExternalVerdictRoleReviewer)
+		}
+		repos := trimmedExternalVerdictRepos(grant.Repos)
+		if len(repos) == 0 {
+			return out, fmt.Errorf("review.external_verdicts.grants[%d].repos is required; a grant must name the repositories it covers", i)
+		}
+		for j, repo := range repos {
+			if !externalVerdictRepoShape(repo) {
+				return out, fmt.Errorf("review.external_verdicts.grants[%d].repos[%d] %q must be owner/name", i, j, repo)
+			}
+		}
+		out.Grants = append(out.Grants, config.ExternalVerdictGrant{Login: login, Role: role, Repos: repos})
+	}
+	// The loader's validators catch duplicate grants and anything else the
+	// config package must agree on.
+	if err := out.Validate(); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+// trimmedExternalVerdictRepos trims the repository names without changing
+// their shape, so an off block saves whatever the loader accepted.
+func trimmedExternalVerdictRepos(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, repo := range in {
+		if repo = strings.TrimSpace(repo); repo != "" {
+			out = append(out, repo)
+		}
+	}
+	return out
+}
+
+// externalVerdictRepoShape reports whether repo is exactly owner/name: one
+// slash with a non-empty segment on each side. The loader accepts any value
+// containing a slash, which also lets owner/name/extra through; the API names
+// that as not owner/name instead of storing it.
+func externalVerdictRepoShape(repo string) bool {
+	if strings.Count(repo, "/") != 1 {
+		return false
+	}
+	owner, name, _ := strings.Cut(repo, "/")
+	return owner != "" && name != ""
 }
 
 // perspectivesSourceError is a refusal from parsePerspectivesSourceBody.

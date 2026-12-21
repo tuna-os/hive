@@ -7,7 +7,7 @@
     // Beginner-friendly defaults (#12014): a browser with NO prior dashboard
     // state starts with these non-critical cards collapsed so a new operator
     // first sees the cards that say whether the hive is alive and merging
-    // (Overview, Governor, Projects, Review, Approvals, Agents, Agent activity).
+    // (Overview, Governor, Projects, Review, Approvals, Control panel, Activity).
     // The per-card value under SECTION_LS_PREFIX is '1' (collapsed) or '0'
     // (explicitly expanded); a missing key falls back to this default. The
     // marker key records whether the browser predates the defaults ('legacy',
@@ -94,12 +94,18 @@
     const STAGE_TRACKER_HEADER_TOOLS_HTML = '<button type="button" class="config-info section-settings-gear ham-header-tool ham-popout-btn" id="activity-monitor-popout" data-action="openStageTrackerPopout" data-stop="1" title="Pop out — open the activity monitor in its own window, for another monitor" aria-label="Pop out the Hive activity monitor into its own window">⧉</button>'
       + '<button type="button" class="config-info section-settings-gear ham-header-tool ham-fullscreen-btn" id="activity-monitor-fullscreen" data-action="toggleStageTrackerFullscreen" data-stop="1" aria-pressed="false" title="Full screen — fill the screen with the activity monitor (f, Esc exits)" aria-label="Full screen — fill the screen with the activity monitor (f, Esc exits)">⛶</button>'
       + '<button type="button" class="config-info section-settings-gear ham-header-tool ham-display-btn" id="activity-monitor-display" data-action="toggleStageTrackerDisplay" data-stop="1" aria-pressed="false" title="Display — show the activity monitor as a wall view with no row actions (d; Esc or d leaves)" aria-label="Display — show the activity monitor as a wall view with no row actions (d; Esc or d leaves)">📺</button>'
-      + '<button type="button" class="ham-popout-return" id="activity-monitor-return" data-action="stageTrackerReturnToDashboard" data-stop="1" title="Focus the main dashboard window and close this pop-out">⤶ Return to dashboard</button>';
+      + '<button type="button" class="ham-popout-return" id="activity-monitor-return" data-action="stageTrackerReturnToDashboard" data-stop="1" title="Focus the main dashboard window and close this pop-out">⤶ Return to dashboard</button>'
+      // One overflow control replaces the five tools in the phone tier. It is
+      // in the header at every width but paints only where tracker.css shows
+      // it, so desktop markup and measurements do not move.
+      + '<button type="button" class="config-info section-settings-gear ham-header-tool ham-header-more" id="activity-monitor-header-more" data-action="openStageTrackerHeaderTools" data-ux-tier="beginner" data-stop="1" aria-haspopup="dialog" aria-expanded="false" title="More activity monitor tools — help, settings, pop out, full screen, display" aria-label="More activity monitor tools">⋯</button>';
     // The monitor's own item count (hivecommons/hive#16243): the sidebar
     // badge's twin, written by the same navCountBind call in
     // renderStageTracker so kiosk, pop-out, display and full screen — which
     // hide the sidebar — still show the count and its ↑/↓ cue.
-    const STAGE_TRACKER_HEADER_COUNT_HTML = '<span id="activity-monitor-header-badge" class="badge-count ham-header-count" data-zero title="Open items in the hive activity monitor" aria-label="0 items">0</span>';
+    // A cold load has no count yet: the pill starts as a skeleton (no "0"),
+    // and navCountBind clears data-ham-skeleton on the first real payload.
+    const STAGE_TRACKER_HEADER_COUNT_HTML = '<span id="activity-monitor-header-badge" class="badge-count ham-header-count" data-zero data-ham-skeleton="1" title="Open items in the hive activity monitor" aria-label="Loading open items"></span>';
     // Display controls (hivecommons/hive#15929): the overlay
     // stageTrackerDisplayControlsInit() appends to the body in display mode
     // only. Full screen and Keep awake are explicit clicks; their disabled /
@@ -113,6 +119,21 @@
       + '<button type="button" class="ham-display-control" data-display-control="fullscreen" data-action="toggleStageTrackerFullscreen" aria-label="Full screen" aria-pressed="false">⛶ Full screen</button>'
       + '<button type="button" class="ham-display-control" data-display-control="wakelock" data-action="stageTrackerToggleWakeLock" aria-label="Keep screen awake" aria-pressed="false">☀ Keep awake</button>'
       + '<input type="text" class="ham-input ham-display-link" id="activity-monitor-display-link" readonly aria-label="Display link" hidden>';
+    // "Powered by" credits (#20675): the project behind a dashboard surface,
+    // shown as a header badge that opens the project's repo in a new tab.
+    // Spektacular backs Inception (spek), Colony the Customers records, and
+    // Quorum the meetings surfaces (Meetings with its live panel, Calendar,
+    // and the Meetings and Meeting attendee settings tabs).
+    const POWERED_BY_PROJECTS = Object.freeze({
+      spektacular: Object.freeze({ name: 'Spektacular', url: 'https://github.com/jumppad-labs/spektacular' }),
+      colony: Object.freeze({ name: 'Colony', url: 'https://github.com/hivecommons/colony' }),
+      quorum: Object.freeze({ name: 'Quorum', url: 'https://github.com/hivecommons/quorum' }),
+    });
+    function poweredByBadgeHtml(key) {
+      const p = Object.prototype.hasOwnProperty.call(POWERED_BY_PROJECTS, key) ? POWERED_BY_PROJECTS[key] : null;
+      if (!p) return '';
+      return '<a class="dash-card-badge" href="' + p.url + '" target="_blank" rel="noopener noreferrer" data-stop="1" title="' + p.name + ' project">⚡ Powered by ' + p.name + '</a>';
+    }
     const DASHBOARD_SECTION_CARD_CONFIG = Object.freeze({
       'runs-section': { title: '🏃 Runs', summary: '0 active' },
       'overview-section': { title: '🍩 Overview', summary: 'overview', actionIds: ['overview-chart-settings'], settingsHtml: sectionSettingsGear('Overview', 'toggleOverviewChartSettings', 'Configure Overview chart types, carousel timing, and transitions', ' aria-haspopup="true" aria-expanded="false" aria-controls="overview-chart-settings"') },
@@ -122,31 +143,31 @@
       'hive-advice-section': { title: '🧭 Hive Advice', summary: '0 recommendations', badgeHtml: '<span class="dash-card-badge" title="Hive picks this list once a week so it does not jump around. The numbers in it update every few minutes.">picked weekly</span>' },
       'fleet-report-section': { title: '📡 Fleet Report Preview', summary: '0 reports', badgeHtml: '<span class="dash-card-badge">dry-run</span>' },
       'acmm-reco-section': { title: '⬆️ Ready to level up?', summary: 'L— · stay', badgeHtml: '<span class="dash-card-badge">advisory</span>' },
-      'lifecycle-section': { title: '🔀 Lifecycle Timeline', summary: '0 in flight · 0 merged' },
+      'lifecycle-section': { title: '🔀 PR timeline', summary: '0 in flight · 0 merged' },
       'pr-throughput-section': { title: '📈 Throughput', summary: '0 merged · 0 opened (24h)', subtitleHtml: 'pull/merge requests across tracked forges' },
       'token-panel': { title: '🪙 Tokens', summary: '0 sessions' },
       'cost-panel': { title: '💵 Cost', summary: '$0' },
       'repos-section': { title: '📦 Projects', summary: '0 repos', settingsHtml: sectionSettingsGear('Projects', 'gh1', 'Manage monitored projects') },
       'acmm-eval-section': { title: '🎯 ACMM Eval', summary: 'L—' },
       'approvals-section': { title: '✋ Approvals', summary: '0 pending' },
-      'audit-section': { title: '📜 Audit Log', summary: '0 events today' },
+      'audit-section': { title: '📜 Audit log', summary: '0 events today' },
       'review-queue-section': { title: '🔎 Review', summary: '0 PRs' },
       'nous-section': { title: '🧪 Experiment Lab (nous)', summary: '—' },
       'review-pipeline-subsection': { title: 'Pipeline', summary: '—' },
       'review-queue-subsection': { title: 'Queue', summary: '—' },
       'nous-section': { title: '🧪 Experiment Lab (nous)', summary: '—', settingsHtml: sectionSettingsGear('Experiment Lab', 'openNousConfig', 'Experiment Lab Configuration') },
-      'sessions-section': { title: '💡 Inception (spek)', summary: '0 running · 0 total', badgeHtml: '<a class="dash-card-badge" href="https://github.com/jumppad-labs/spektacular" target="_blank" rel="noopener noreferrer" data-stop="1" title="Spektacular project">⚡ Powered by Spektacular</a>' },
+      'sessions-section': { title: '💡 Inception (spek)', summary: '0 running · 0 total', badgeHtml: poweredByBadgeHtml('spektacular') },
       'knowledge-section': { title: '📚 Knowledge', summary: '0 facts' },
       'search-section': { title: '🔍 Search', summary: 'search' },
       'inbox-section': { title: '📥 Inbox', summary: '0 to triage' },
-      'calendar-section': { title: '📅 Calendar', summary: 'nothing scheduled' },
-      'meetings-section': { title: '🎙 Meetings', summary: 'no live meetings' },
-      'customers-section': { title: '🪪 Customers', summary: 'your profile' },
+      'calendar-section': { title: '📅 Calendar', summary: 'nothing scheduled', badgeHtml: poweredByBadgeHtml('quorum') },
+      'meetings-section': { title: '🎙 Meetings', summary: 'no live meetings', badgeHtml: poweredByBadgeHtml('quorum') },
+      'customers-section': { title: '🪪 Customers', summary: 'your profile', badgeHtml: poweredByBadgeHtml('colony') },
       'contributors-section': { title: '👥 Contributors', summary: '0 online / 0 registered' },
       'debug-section': { title: '🩺 Diagnostics', summary: 'health' },
       'logs-section': { title: '📋 Agent Logs', summary: 'logs' },
-      'agents-section': { title: '🤖 Agents', summary: '0 running / 0 total' },
-      'agent-activity-section': { title: '📡 Agent activity', summary: '0 working / 0 total' },
+      'agents-section': { title: '🎛 Control panel', summary: '0 running / 0 total' },
+      'agent-activity-section': { title: '📡 Activity', summary: '0 working / 0 total' },
       'activity-monitor-section': { title: '📍 Hive activity monitor', summary: '0 items', actionIds: ['activity-monitor-settings'], settingsHtml: sectionSettingsGear('Hive activity monitor', 'toggleStageTrackerSettings', 'Configure Hive activity monitor sounds — open buzz, merge zap, your own WAV files, volume', ' aria-haspopup="true" aria-expanded="false" aria-controls="activity-monitor-settings"') + STAGE_TRACKER_HEADER_TOOLS_HTML, countHtml: STAGE_TRACKER_HEADER_COUNT_HTML },
       'faq-section': { title: '❓ FAQ', summary: 'questions' },
     });
@@ -165,14 +186,14 @@
       'hive-advice-section': { heading: 'Hive Advice', help: 'A short weekly list of things Hive recommends you do to keep work moving on your projects.' },
       'fleet-report-section': { heading: 'Fleet Report Preview', help: 'Problems Hive has noticed in itself that it would report to the Hive maintainers, and problems that have since gone away.' },
       'acmm-reco-section': { heading: 'Ready to level up?', help: 'Whether Hive thinks you could safely let it do more on its own, and what still has to be true first.' },
-      'lifecycle-section': { heading: 'Lifecycle Timeline', help: 'A timeline of recent pull requests, from when they were opened to when they were merged or got stuck.' },
+      'lifecycle-section': { heading: 'PR timeline', help: 'A timeline of recent pull requests, from when they were opened to when they were merged or got stuck.' },
       'pr-throughput-section': { heading: 'Throughput', help: 'How many pull requests were opened, merged and closed over a chosen time window, and who did the work.' },
       'token-panel': { heading: 'Tokens', help: 'How much text the AI models read and wrote for Hive recently, broken down by model and by worker.' },
       'cost-panel': { heading: 'Cost', help: "What Hive's use of AI models would cost at public per-token list prices; an estimate, not a bill." },
       'repos-section': { heading: 'Projects', help: 'One card per repository Hive looks after, listing its open issues and pull requests grouped by what each one needs next.' },
       'acmm-eval-section': { heading: 'ACMM Eval', help: 'How ready your repositories are for Hive to work on them alone, scored against a published checklist.' },
       'approvals-section': { heading: 'Approvals', help: 'Actions Hive wants to take that are waiting for you to approve or reject them.' },
-      'audit-section': { heading: 'Audit Log', help: 'A searchable record of everything Hive has done, newest first. The collapsed “sensitive” badge opens a 24h sensitive-only view, matching the server-side risk count.' },
+      'audit-section': { heading: 'Audit log', help: 'A searchable record of everything Hive has done, newest first. The collapsed “sensitive” badge opens a 24h sensitive-only view, matching the server-side risk count.' },
       'review-queue-section': { heading: 'Review', help: "Review Pipeline shows pull requests by stage first; Review Queue lists the same open pull requests in Hive's suggested review order." },
       'review-pipeline-subsection': { heading: 'Review Pipeline', help: 'Each open PR in the stage the review pipeline derived for it (GET /api/review/pipeline), with reviewers, P0–P3 findings, the fix-loop counter and the next action.' },
       'review-queue-subsection': { heading: 'Queue', help: 'Every open PR across the governed repos in one deterministic rank order (GET /api/review/queue), regardless of author type, with the reasons for each position.' },
@@ -187,19 +208,30 @@
       'contributors-section': { heading: 'Contributors', help: 'The people who lend their computers or AI helpers to your projects, and how far Hive trusts each of them.' },
       'debug-section': { heading: 'Diagnostics', help: 'Health checks for Hive itself, such as its connections, credentials and safety switches, to help you find out why something is not working.' },
       'logs-section': { heading: 'Agent Logs', help: 'The raw text output of each worker, for following what it is doing line by line.' },
-      'agents-section': { heading: 'Agents', help: 'Each worker Hive runs, what it is doing now, and buttons to pause, restart or configure it.' },
-      'agent-activity-section': { heading: 'Agent activity', help: 'One line per worker showing what it is doing now, how long since it last acted, and which issues it has reserved.' },
+      'agents-section': { heading: 'Control panel', help: 'One card per worker with its status and buttons to pause, restart or configure it.' },
+      'agent-activity-section': { heading: 'Activity', help: 'One line per worker showing what it is doing now, how long since it last acted, and which issues it has reserved.' },
       'activity-monitor-section': { heading: 'Hive activity monitor', help: 'A progress strip per open issue and pull request showing which step of the pipeline it is on and who must act next.' },
       'faq-section': { heading: 'FAQ', help: 'Short answers to the questions people ask once a hive is running, each linking to the guide that explains it fully.' },
       'runs-section': { heading: 'Runs', help: 'Longer pieces of work Hive is carrying out in stages, and which ones are waiting for you.' },
     });
     // The one place that decides where dashboard help lives: every help mark and
-    // Overview "Learn more" link is built here, so moving them (for example to
-    // docs.hivecommons.dev) is a single change. Builds that are not on a known
+    // Overview "Learn more" link is built here. Builds that are not on a known
     // release line (forks, feature branches, unknown versions) open v5's help.
+    // docs.hivecommons.dev publishes the v5 line from a curated list
+    // (hivecommons/docs scripts/sync-hive-docs.files.json), so on v5 a page that
+    // is on that list opens on the docs site, where the help search and Ask AI
+    // answers cite it (#19182). Every other page, and every other line, opens
+    // the Markdown on GitHub. Add a page here only once the docs site serves it
+    // at /docs/hive/<page>; the constants live inside the function because tests
+    // evaluate it on its own.
     function dashboardDocsHref(page, anchor) {
+      const docsSiteLine = 'v5';
+      const docsSiteBase = 'https://docs.hivecommons.dev/docs/hive/';
+      const docsSitePages = ['dashboard-sections', 'dashboard-sections/overview-and-metrics', 'dashboard-sections/workflow-and-agents', 'dashboard-sections/activity-monitor', 'dashboard-glossary', 'getting-started', 'agent-configuration', 'acmm-policy-matrix', 'contributor-relay', 'running-at-level-6', 'release-channels', 'stable-soak-policy', 'work-sources', 'webhooks', 'troubleshooting', 'kick-refusals', 'labels-and-control-signals', 'meetings', 'inbox-voice-sources', 'inbox-uploads', 'inbox-recording', 'inbox-input-methods', 'env-vars', 'register-self-hosted-hive'];
       const line = (typeof window !== 'undefined' && window._hiveDocsLine) || 'v5';
-      return `https://github.com/hivecommons/hive/blob/${line}/src/docs/${page}.md${anchor ? '#' + anchor : ''}`;
+      const hash = anchor ? '#' + anchor : '';
+      if (line === docsSiteLine && docsSitePages.includes(page)) return `${docsSiteBase}${page}${hash}`;
+      return `https://github.com/hivecommons/hive/blob/${line}/src/docs/${page}.md${hash}`;
     }
     function dashboardDocsHrefFromPath(path) {
       const m = /^\/docs\/([\w-]+(?:\/[\w-]+)*)\.md(?:#([\w-]+))?$/.exec(String(path || ''));
@@ -258,7 +290,7 @@
       // so a re-render never inserts an expanded body that is collapsed a
       // moment later (#12512).
       const chevronCls = 'section-chevron ' + [opts.chevronClass || '', opts.collapsed ? 'collapsed' : ''].filter(Boolean).join(' ');
-      return `<div class="${cls}" data-section-card-header="1" role="button" tabindex="0" aria-expanded="${opts.collapsed ? 'false' : 'true'}" aria-controls="${esc(bodyId)}" ${actionAttrs} title="${esc(opts.toggleTitle || 'Collapse / expand this section')}">${grip}<span class="${chevronCls}" aria-hidden="true">▼</span><span class="dash-card-title">${title}${dashboardSectionHelpMark(id)}${settings}${subtitle}</span>${badges}${actions}${summary}</div>`;
+      return `<div class="${cls}" data-section-card-header="1" role="button" tabindex="0" aria-expanded="${opts.collapsed ? 'false' : 'true'}" aria-controls="${esc(bodyId)}" ${actionAttrs} title="${esc(opts.toggleTitle || 'Collapse / expand this section')}">${grip}<span class="${chevronCls}" aria-hidden="true">▼</span><span class="dash-card-title"><span class="dash-card-title-text">${title}</span>${dashboardSectionHelpMark(id)}${settings}${subtitle}</span>${badges}${actions}${summary}</div>`;
     }
     function sectionCardShell(opts, bodyHtml) {
       opts = opts || {};
@@ -1036,9 +1068,12 @@
         `last kick: ${agentCollapsedTimestampDetail(Number.isFinite(lastMs) ? lastMs : null, a && a.lastKick)}`,
       ].join('\n');
     }
-    function agentCollapsedStateLabel(disabled, isDown, auth) {
+    function agentCollapsedStateLabel(disabled, isDown, auth, isStarting) {
       if (disabled) return 'disabled';
       if (auth && auth.needsLogin) return auth.label;
+      // A launch in flight is not a stopped session (agent-cards.js renders the
+      // same "starting" window); the tile must not read "stopped" there.
+      if (isStarting) return 'starting';
       if (isDown) return 'stopped';
       if (auth && auth.quota) return auth.label;
       return '';
@@ -1093,16 +1128,24 @@
       const key = (a && a.name) || name;
       const replica = agentTileReplicaInfo(a);
       const disabled = agentIsDisabled(a);
-      const isDown = a && a.state !== 'running';
-      const active = tileState.running === true || agentTileIsRunning(a);
+      // Same derivation as the agent card (agent-cards.js): a launch in flight
+      // (a.starting) is a "starting" tile, never a down-red one. The boot
+      // stagger sets it for every queued agent, so this is what keeps a
+      // normal restart from painting the fleet stopped.
+      const isOnDemand = a && a.onDemand === true;
+      const isPaused = a && a.paused === true && !isOnDemand;
+      const isOff = a && agentHeldByMode(a) && !isPaused && !isOnDemand;
+      const isStarting = !!(a && a.starting) && a.state !== 'running' && !isPaused && !isOff;
+      const isDown = a && a.state !== 'running' && !isStarting;
+      const active = !isStarting && (tileState.running === true || agentTileIsRunning(a));
       const auth = agentCollapsedAuthInfo(a || {}, isDown);
-      const power = disabled ? 'disabled' : (isDown ? 'stopped' : 'running');
+      const power = disabled ? 'disabled' : (isStarting ? 'starting' : (isDown ? 'stopped' : 'running'));
       const nextMs = Number.isFinite(tileState.nextMs) ? tileState.nextMs : agentCollapsedNextKickMs(a, nowMs);
       const countdown = tileState.countdown || (active ? agentTileRunningLabel(a, nowMs) : agentTileCadenceLabel(a, nowMs));
-      const state = agentCollapsedStateLabel(disabled, isDown, auth);
+      const state = agentCollapsedStateLabel(disabled, isDown, auth, isStarting);
       const sortKey = tileState.sortKey || agentCollapsedSortKey(a, 0, nowMs);
       const label = tileState.label || null;
-      const classes = ['agent-collapsed-tile', active ? 'active' : '', label === 'running' ? 'running-now' : '', disabled ? 'disabled' : '', isDown && !disabled ? 'stopped' : '', auth.needsLogin ? 'needs-login' : '', auth.quota ? 'out-of-quota' : '', label === 'next' ? 'up-next' : ''].filter(Boolean).join(' ');
+      const classes = ['agent-collapsed-tile', active ? 'active' : '', label === 'running' ? 'running-now' : '', disabled ? 'disabled' : '', isStarting && !disabled ? 'starting' : '', isDown && !disabled ? 'stopped' : '', auth.needsLogin ? 'needs-login' : '', auth.quota ? 'out-of-quota' : '', label === 'next' ? 'up-next' : ''].filter(Boolean).join(' ');
       const title = agentCollapsedTileTitle(a || {}, agentTileTitleName(name, replica), power, auth, nextMs);
       const labelHtml = agentTileLabelHtml(label);
       const stateHtml = state ? `<span class="agent-tile-state"> · ${esc(state)}</span>` : '<span class="agent-tile-state"></span>';
@@ -1161,13 +1204,19 @@
       const name = (a && (a.displayName || a.name)) || 'agent';
       const key = (a && a.name) || name;
       const disabled = agentIsDisabled(a);
-      const isDown = a && a.state !== 'running';
-      const active = tileState.running === true || agentTileIsRunning(a);
+      // Starting is not stopped here either; the navbar tile follows the same
+      // rule as the card and the collapsed tile.
+      const isOnDemand = a && a.onDemand === true;
+      const isPaused = a && a.paused === true && !isOnDemand;
+      const isOff = a && agentHeldByMode(a) && !isPaused && !isOnDemand;
+      const isStarting = !!(a && a.starting) && a.state !== 'running' && !isPaused && !isOff;
+      const isDown = a && a.state !== 'running' && !isStarting;
+      const active = !isStarting && (tileState.running === true || agentTileIsRunning(a));
       const auth = agentCollapsedAuthInfo(a || {}, isDown);
       const nextMs = Number.isFinite(tileState.nextMs) ? tileState.nextMs : agentCollapsedNextKickMs(a, nowMs);
       const countdown = tileState.countdown || (active ? agentTileRunningLabel(a, nowMs) : agentTileCadenceLabel(a, nowMs));
       const label = tileState.label || null;
-      const classes = ['agent-navbar-tile', active ? 'active' : '', label === 'running' ? 'running-now' : '', isDown && !disabled ? 'stopped' : '', auth.needsLogin ? 'needs-login' : '', auth.quota ? 'out-of-quota' : '', label === 'next' ? 'up-next' : ''].filter(Boolean).join(' ');
+      const classes = ['agent-navbar-tile', active ? 'active' : '', label === 'running' ? 'running-now' : '', disabled ? 'disabled' : '', isStarting && !disabled ? 'starting' : '', isDown && !disabled ? 'stopped' : '', auth.needsLogin ? 'needs-login' : '', auth.quota ? 'out-of-quota' : '', label === 'next' ? 'up-next' : ''].filter(Boolean).join(' ');
       const replica = agentTileReplicaInfo(a);
       const title = `${agentTileTitleName(name, replica)}${auth.quota ? '\nprovider: out of quota' : ''}
 next kick: ${agentCollapsedTimestampDetail(nextMs, a && (a.nextKickAt || a.nextKick))}`;

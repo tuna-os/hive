@@ -32,7 +32,8 @@ type Boundary struct {
 	Mode     func() string
 	// OnStuck, when set, is called each time Execute refuses an effect because
 	// its journaled operation has been unresolved for at least StuckAfter
-	// (DefaultStuckAfter when zero). The caller keeps retrying the same
+	// (DefaultStuckAfter when zero), or for at least its kind's UnresolvedTTL
+	// when that is longer, since such an op expires on its own. The caller keeps retrying the same
 	// logical ID forever otherwise (observed on a live hive: one Unknown op,
 	// 175 refused retries over six hours), so this is the queue-health hook.
 	OnStuck func(op Operation, age time.Duration)
@@ -52,14 +53,36 @@ type Boundary struct {
 }
 
 // DefaultUnresolvedTTLs returns the per-kind unresolved TTLs a Boundary uses
-// when UnresolvedTTL is nil. Only issue creates are listed: every issue
+// when UnresolvedTTL is nil. Issue creates are listed because every issue
 // create caller searches for an existing twin before it reaches Execute, so
 // an Unknown create that is still refused an hour later was never found and
 // a fresh attempt cannot duplicate a visible issue. Without this an advisory
 // issue create left Unknown by an ambiguous response stayed refused and
 // reported stuck forever (hivecommons/hive#17693).
+//
+// Issue comments are listed for the same reason: Client.CreateIssueComment
+// already expires its Unknown op after effects.DefaultUnresolvedTTL through
+// ExecuteReconciling, but the automerge and forge-sweep comment paths call
+// plain Execute, and each of them checks for its per-head marker comment
+// before posting. An Unknown comment from one of those paths was refused,
+// never posted and reported stuck forever (hivecommons/hive#22440). Listing
+// the kind also holds the stuck report until that TTL, so a comment the
+// caller's own reconciliation resolves on its next attempt is not reported.
+//
+// Label mutations are listed because they are idempotent: adding a label the
+// item already carries, or removing one it does not, leaves the same end
+// state, so the worst a retry after expiry can do is repeat a no-op. The
+// Client label paths already expire through reconcileLabelMutation, but only
+// after the boundary had refused the retry and reported it stuck at
+// DefaultStuckAfter, and the automerge fork ok-to-test label calls plain
+// Execute with no expiry of its own, so its Unknown op stayed refused and
+// reported forever (hivecommons/hive#22958).
 func DefaultUnresolvedTTLs() map[string]time.Duration {
-	return map[string]time.Duration{effects.KindIssueCreate: effects.DefaultUnresolvedTTL}
+	return map[string]time.Duration{
+		effects.KindIssueCreate:   effects.DefaultUnresolvedTTL,
+		effects.KindIssueComment:  effects.DefaultUnresolvedTTL,
+		effects.KindLabelMutation: effects.DefaultUnresolvedTTL,
+	}
 }
 
 func (b *Boundary) unresolvedTTL(kind string) time.Duration {
@@ -235,7 +258,8 @@ func (b *Boundary) Execute(ctx context.Context, claim effects.Claim, effect func
 }
 
 // noteStuck reports the unresolved operation behind a refused retry through
-// OnStuck once it has been unresolved for StuckAfter.
+// OnStuck once it has been unresolved for StuckAfter, or for its kind's
+// unresolved TTL when that is longer.
 func (b *Boundary) noteStuck(executor Executor, logicalID string) {
 	if b.OnStuck == nil || executor.Journal == nil {
 		return
@@ -247,6 +271,15 @@ func (b *Boundary) noteStuck(executor Executor, logicalID string) {
 	after := b.StuckAfter
 	if after <= 0 {
 		after = DefaultStuckAfter
+	}
+	// A kind with an unresolved TTL is not stuck while it is inside that TTL:
+	// the first refused retry past it expires the op (expireRefused runs
+	// before this), so only an op still refused after its TTL - the expiry
+	// itself failed - needs an operator. Reporting it earlier filed a fleet
+	// issue for every issue create whose caller retried between StuckAfter
+	// and the TTL, a condition the boundary clears on its own.
+	if ttl := b.unresolvedTTL(op.Effect.Kind); ttl > after {
+		after = ttl
 	}
 	age := executor.now().Sub(op.UpdatedAt)
 	if age < after {

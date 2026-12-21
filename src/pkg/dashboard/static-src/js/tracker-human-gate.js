@@ -26,6 +26,8 @@
     const STAGE_TRACKER_GATE_SETTLING = 'settling…';
     const STAGE_TRACKER_GATE_VISIBLE = 3;
     const STAGE_TRACKER_GATE_FOLD_QUERY = '(max-width: 1100px)';
+    // The phone sheet's title for the folded verbs, before the row's ref.
+    const STAGE_TRACKER_GATE_SHEET_TITLE = 'More ways to settle';
     // Reason → verbs, in the order they stand on the pill. The same reason
     // always offers the same verbs (the maintainer's "consistent way").
     const STAGE_TRACKER_GATE_VERBS = {
@@ -135,7 +137,33 @@
       const onPR = item == null || stageTrackerGateIsPR(item);
       (reasons || []).forEach(r => (STAGE_TRACKER_GATE_VERBS[r.key] || []).forEach(id => { if (ids.indexOf(id) < 0 && (onPR || STAGE_TRACKER_GATE_PR_ONLY.indexOf(id) < 0)) ids.push(id); }));
       const onlyDecision = (reasons || []).length && reasons.every(r => r.key === 'decision');
-      const out = ids.map(id => ({ id, label: id === 'decide:approve' && onlyDecision ? STAGE_TRACKER_GATE_APPROVE_AS_IS : STAGE_TRACKER_GATE_LABELS[id] || id, posts: STAGE_TRACKER_GATE_POSTS[id] || '' }));
+      // A red or inconclusive head offers no approval or merge. Only a
+      // failing blocking check turns the delegate verb into the author
+      // nudge; a head with no verdict keeps it as a plain decision. A
+      // sentinel hold is a maintainer confirmation, not a repair, so it
+      // keeps "Let hive decide" even on a red head (hivecommons/hive#24344).
+      const ciBlocked = typeof stageTrackerCIBlocksHead === 'function' && stageTrackerCIBlocksHead(item);
+      // Only a failing blocking check warrants the author nudge; a head with
+      // no verdict keeps its plain delegate label (the CI reason still says
+      // why approve and merge are gone). A sentinel hold also keeps it.
+      const ciNudge = ciBlocked && typeof stageTrackerCINudgeOffered === 'function' && stageTrackerCINudgeOffered(item);
+      const ciReason = ciNudge && typeof stageTrackerCIBlockReason === 'function' ? stageTrackerCIBlockReason(item) : '';
+      // A sentinel hold on a red head keeps the verb, not the warning: the
+      // delegate verb's hover still says why approve and merge are gone.
+      const ciRed = typeof stageTrackerCIGateState === 'function' && stageTrackerCIGateState(item) === 'red';
+      const ciWhyRed = ciRed && !ciNudge && typeof stageTrackerCIWhyRed === 'function' ? stageTrackerCIWhyRed(item) : '';
+      // A harness that lifts this module alone may not carry the CI tables;
+      // no table, no narrowing (the shipped bundle always has them).
+      const ciBlockedVerbs = typeof STAGE_TRACKER_CI_BLOCKED_VERBS !== 'undefined' ? STAGE_TRACKER_CI_BLOCKED_VERBS : [];
+      const ciNudgeLabel = typeof STAGE_TRACKER_CI_NUDGE_LABEL === 'string' ? STAGE_TRACKER_CI_NUDGE_LABEL : 'Ask author to fix CI';
+      const out = ids.map(id => ({ id, label: id === 'decide:approve' && onlyDecision ? STAGE_TRACKER_GATE_APPROVE_AS_IS : STAGE_TRACKER_GATE_LABELS[id] || id, posts: STAGE_TRACKER_GATE_POSTS[id] || '' }))
+        .filter(v => !(ciBlocked && ciBlockedVerbs.indexOf(v.id) >= 0))
+        .map(v => {
+          if (v.id !== 'decide:delegate') return v;
+          if (ciNudge) return Object.assign({}, v, { label: ciNudgeLabel, posts: ciReason || v.posts });
+          if (ciWhyRed) return Object.assign({}, v, { posts: ciWhyRed + (v.posts || '') });
+          return v;
+        });
       const taken = out.map(v => String(v.label).replace(/…$/, '').toLowerCase());
       (Array.isArray(modelVerbs) ? modelVerbs : []).forEach(verb => {
         const v = String(verb || '').trim();
@@ -158,6 +186,18 @@
     // row's own lead actions (server-judged delegate, approve) are trusted
     // first; the rest follow the hold permission the endpoints share.
     function stageTrackerHumanGateVerbState(id, item, ctx, leads) {
+      // A head whose CI or review is still running is not decided on yet
+      // (hivecommons/hive#18889): the verb stays, disabled, with the reason.
+      const flight = typeof stageTrackerMidFlightOf === 'function' && STAGE_TRACKER_MIDFLIGHT_VERBS.indexOf(id) >= 0 && stageTrackerMidFlightOf(item) ? stageTrackerMidFlightWhy(item) : '';
+      if (flight) return { enabled: false, why: flight };
+      // The server marks an option it will not run (decision_needed.options,
+      // enabled: false): the verb stays, disabled, with the server's reason
+      // (hivecommons/hive#23670). The server's refusal outranks the row's
+      // own lead actions, which only judge the viewer's write access.
+      const dec = typeof stageTrackerDecisionOf === 'function' ? stageTrackerDecisionOf(item) : (item && item.decision_needed ? { item } : null);
+      const dn = dec && dec.item && dec.item.decision_needed;
+      const off = dn && Array.isArray(dn.options) ? dn.options.find(o => o && o.action === id && o.enabled === false) : null;
+      if (off) return { enabled: false, why: String(off.reason_if_disabled || 'Not available on this row') };
       const lead = (leads || []).find(a => a && a.id === id);
       if (lead) return { enabled: lead.enabled !== false, why: lead.enabled === false ? String(lead.why || '') : '' };
       return typeof stageTrackerActionAllowed === 'function' ? stageTrackerActionAllowed(id, ctx) : { enabled: true, why: '' };
@@ -219,9 +259,14 @@
       const tip = stageTrackerHumanGateTip(reasons);
       const ico = typeof stageTrackerIcon === 'function' ? stageTrackerIcon('human', 'ham-ico ham-mod-ico') : '';
       const inner = `${ico}<span class="ham-mod-word">${esc(text)}</span>`;
-      const decision = typeof stageTrackerDecisionOf === 'function' ? stageTrackerDecisionOf(item) : null;
-      const status = decision && typeof stageTrackerDecisionTriggerHtml === 'function'
-        ? stageTrackerDecisionTriggerHtml(decision, inner, tip, 'ham-gate-status ham-mod-ask')
+      // Every needs-human row opens the one popover (hivecommons/hive#24141
+      // P1-1): the server's needs_human_why is enough, so a row with no
+      // decision question is not left with a hover-only explanation. On the
+      // stacked head (≤1100px) the status folds to its icon alone, so this
+      // trigger is also the way to every action when the pill shows one verb.
+      const ask = typeof stageTrackerHumanAskOf === 'function' ? stageTrackerHumanAskOf(shown) : null;
+      const status = ask && typeof stageTrackerDecisionTriggerHtml === 'function'
+        ? stageTrackerDecisionTriggerHtml(ask, inner, tip, 'ham-gate-status ham-mod-ask')
         : `<span class="ham-gate-status ham-mod-ask" title="${esc(tip)}" aria-label="${esc(text + ' — ' + tip)}">${inner}</span>`;
       const visibleCount = stageTrackerHumanGateVisible();
       const shownVerbs = offered.slice(0, visibleCount);
@@ -232,7 +277,13 @@
       // stamped into the wrap the first time the … opens.
       const more = moreVerbs.length ? `<span class="ham-gate-more-wrap"><button type="button" class="ham-lead-act ham-gate-act ham-gate-more" data-ham-gate-more aria-haspopup="menu" aria-expanded="false" aria-label="More ways to settle this gate" title="${esc(moreVerbs.map(v => v.label).join(' · '))}">…</button><template class="ham-gate-menu-tpl"><div class="ham-menu ham-gate-menu" role="menu" aria-label="More ways to settle this gate" hidden>${moreVerbs.map(v => stageTrackerHumanGateVerbHtml(item, v, stageTrackerHumanGateVerbState(v.id, shown, ctx, leads), true)).join('')}</div></template></span>` : '';
       const key = typeof stageTrackerItemKey === 'function' ? stageTrackerItemKey(item) : '';
-      return `<span class="ham-human-gate" data-ham-gate="${esc(key)}" data-ham-gate-reasons="${esc(reasons.map(r => r.key).join(' '))}" role="group" aria-label="${esc(text)}">${status}${acts}${more}</span>`;
+      // The real reason the verbs are not live yet: the head's CI or review
+      // is still running (hivecommons/hive#18889). The pill still names what
+      // parked the row; this says why nothing can be decided on it now.
+      const flightWhy = typeof stageTrackerMidFlightWhy === 'function' ? stageTrackerMidFlightWhy(shown) : '';
+      const flightWord = flightWhy ? String(stageTrackerMidFlightOf(shown).text).trim() : '';
+      const wait = flightWhy ? `<span class="ham-gate-wait" data-ham-gate-wait="${esc(String(stageTrackerMidFlightOf(shown).kind || ''))}" title="${esc(flightWhy)}" role="status">waiting on ${esc(flightWord)}</span>` : '';
+      return `<span class="ham-human-gate" data-ham-gate="${esc(key)}" data-ham-gate-reasons="${esc(reasons.map(r => r.key).join(' '))}" role="group" aria-label="${esc(text + (flightWord ? ' — waiting on ' + flightWord : ''))}">${status}${wait}${acts}${more}</span>`;
     }
     // The pill's optimistic state after one of its verbs ran: the status
     // reads "settling…" until the next snapshot re-renders the row.
@@ -244,21 +295,109 @@
       if (word) word.textContent = STAGE_TRACKER_GATE_SETTLING;
       gate.querySelectorAll('.ham-gate-act').forEach(b => b.setAttribute('aria-disabled', 'true'));
     }
-    // The `…` menu: open / close on its button, close on outside click or
-    // Escape, the same popover pattern the row's ⋯ menu uses.
+    // Whether the `…` menu opens as the phone sheet: the same query the
+    // row's ⋯ menu uses (STAGE_TRACKER_SHEET_QUERY, tracker-actions.js).
+    function stageTrackerHumanGateSheetOn() {
+      return typeof stageTrackerIsPhoneSheet === 'function' && stageTrackerIsPhoneSheet();
+    }
+    // Pure: one folded verb as a sheet item. The pill classes go (the sheet
+    // is not the row, so its taps are handled here, not by the row's lead
+    // listener) and the verb's hover text is written out under the label:
+    // what it posts, or why it is disabled. A phone has no hover, so a
+    // greyed verb otherwise never says why.
+    function stageTrackerHumanGateSheetItem(b) {
+      if (!b || !b.classList) return b;
+      b.classList.remove('ham-lead-act', 'ham-gate-act');
+      b.removeAttribute('tabindex');
+      const note = String(b.getAttribute('title') || '').trim();
+      if (note && typeof document !== 'undefined') {
+        const hint = document.createElement('span');
+        hint.className = 'ham-menu-hint';
+        hint.textContent = note;
+        b.classList.add('ham-menu-item-hinted');
+        b.appendChild(hint);
+      }
+      return b;
+    }
+    // Open the folded verbs as a full-screen sheet (phone tier,
+    // hivecommons/hive#19655): tap-sized items, ✕ / backdrop / Esc close,
+    // and a tap runs the verb on the row the `…` sits on, the same
+    // runRowAction path an inline verb takes.
+    function stageTrackerOpenHumanGateSheet(b, menu) {
+      if (typeof stageTrackerOpenSheet !== 'function') return false;
+      const sub = b.closest('[data-ham-sub-key]');
+      const row = b.closest('.ham-row[data-ham-key]');
+      const key = sub ? sub.dataset.hamSubKey : (row ? row.dataset.hamKey : '');
+      const find = () => key && typeof stageTrackerItemByKey === 'function' && typeof _stageTracker !== 'undefined' ? stageTrackerItemByKey(_stageTracker, key) : null;
+      const shown = find();
+      const ref = shown && typeof stageTrackerRefOf === 'function' ? stageTrackerRefOf(shown) : '';
+      const list = menu.cloneNode(true);
+      list.hidden = false;
+      list.classList.add('ham-menu-sheet');
+      list.querySelectorAll('[data-ham-act]').forEach(stageTrackerHumanGateSheetItem);
+      let host = null;
+      list.addEventListener('click', e => {
+        const i = e.target.closest ? e.target.closest('[data-ham-act]') : null;
+        if (!i) return;
+        e.preventDefault(); e.stopPropagation();
+        if (i.getAttribute('aria-disabled') === 'true') return;
+        const item = find();
+        if (host && host.hiveDialogClose) host.hiveDialogClose();
+        if (!item || typeof stageTrackerDecisionRun !== 'function') return;
+        const run = stageTrackerDecisionRun(item, i.dataset.hamAct);
+        if (run && typeof run.then === 'function') {
+          run.then(r => { if (r && !r.cancelled && Array.isArray(r.results) && r.results.length && r.results.every(x => x && x.ok) && document.contains(b)) stageTrackerHumanGateSettling(b); }, () => {});
+        }
+      });
+      b.setAttribute('aria-expanded', 'true');
+      host = stageTrackerOpenSheet(STAGE_TRACKER_GATE_SHEET_TITLE + (ref ? ' ' + ref : ''), list, 'ham-menu-dialog ham-gate-sheet', () => {
+        b.setAttribute('aria-expanded', 'false');
+        if (document.contains(b) && typeof b.focus === 'function') b.focus();
+      }, () => {
+        const f = document.activeElement && document.activeElement.closest ? document.activeElement.closest('[data-ham-act]') : null;
+        if (f && list.contains(f)) f.click();
+      });
+      const first = list.querySelector('[role="menuitem"]:not([aria-disabled="true"])') || list.querySelector('[role="menuitem"]');
+      if (first) setTimeout(() => first.focus(), 0);
+      return true;
+    }
+    // Anchor the popover under its button, clamped into the viewport. The
+    // menu is position: fixed; left unplaced it fell to its static spot,
+    // shifted by the page scroll, and opened off-screen (#19655).
+    function stageTrackerPlaceHumanGateMenu(b, menu) {
+      if (typeof stageTrackerMenuPosition !== 'function' || typeof b.getBoundingClientRect !== 'function') return;
+      const r = b.getBoundingClientRect();
+      const pos = stageTrackerMenuPosition(r.left, r.bottom, menu.offsetWidth, menu.offsetHeight, window.innerWidth, window.innerHeight);
+      menu.style.setProperty('left', pos.left + 'px');
+      menu.style.setProperty('top', pos.top + 'px');
+    }
+    // The `…` menu: open / close on its button, close on outside click,
+    // scroll, resize or Escape. On a phone it opens as the row menu's sheet;
+    // elsewhere as a popover anchored to the button.
     function stageTrackerWireHumanGate(el) {
       if (!el || el._hamGateWired) return;
       el._hamGateWired = true;
       const closeAll = () => el.querySelectorAll('.ham-gate-menu:not([hidden])').forEach(m => { m.hidden = true; const b = m.previousElementSibling; if (b) b.setAttribute('aria-expanded', 'false'); });
       el.addEventListener('click', e => {
         const b = e.target.closest ? e.target.closest('[data-ham-gate-more]') : null;
-        if (!b) { if (!(e.target.closest && e.target.closest('.ham-gate-menu'))) closeAll(); return; }
+        // Outside the menu, or a live verb picked in it: close.
+        if (!b) { if (!(e.target.closest && e.target.closest('.ham-gate-menu')) || e.target.closest('[data-ham-act]:not([aria-disabled="true"])')) closeAll(); return; }
         e.preventDefault(); e.stopPropagation();
         let menu = b.nextElementSibling;
         if (menu && menu.tagName === 'TEMPLATE') { const stamped = menu.content.firstElementChild.cloneNode(true); menu.replaceWith(stamped); menu = stamped; }
         const open = menu && menu.hidden;
         closeAll();
-        if (menu && open) { menu.hidden = false; b.setAttribute('aria-expanded', 'true'); const first = menu.querySelector('[role="menuitem"]'); if (first) first.focus(); }
+        if (!menu || !open) return;
+        if (stageTrackerHumanGateSheetOn() && stageTrackerOpenHumanGateSheet(b, menu)) return;
+        menu.hidden = false;
+        b.setAttribute('aria-expanded', 'true');
+        stageTrackerPlaceHumanGateMenu(b, menu);
+        const first = menu.querySelector('[role="menuitem"]');
+        if (first) first.focus({ preventScroll: true });
       });
       el.addEventListener('keydown', e => { if (e.key === 'Escape') closeAll(); });
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('scroll', closeAll, true);
+        window.addEventListener('resize', closeAll);
+      }
     }

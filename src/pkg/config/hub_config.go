@@ -2,6 +2,7 @@ package config
 
 import (
 	"path"
+	"slices"
 	"strings"
 	"time"
 )
@@ -55,6 +56,8 @@ type ContributeAnnouncement struct {
 	Text      string `yaml:"text,omitempty" json:"text,omitempty"`
 	Level     string `yaml:"level,omitempty" json:"level,omitempty"`
 	ExpiresAt string `yaml:"expires_at,omitempty" json:"expires_at,omitempty"`
+	// SetBy is the GitHub login of the person who last changed the text.
+	SetBy string `yaml:"set_by,omitempty" json:"set_by,omitempty"`
 }
 
 // ContributeConfig groups operator-facing settings for contributor surfaces that
@@ -74,6 +77,36 @@ type ContributeConfig struct {
 	// task runs after resuming before the hive may preempt it again
 	// (default 30m). Only applies to relays without parallel sessions.
 	MinFocusWindow string `yaml:"min_focus_window,omitempty" json:"min_focus_window,omitempty"`
+	// PauseMaxHoldS is the longest, in seconds, a contributor relay may hold
+	// a paused task (capability task_pause_v1, hivecommons/hive#24537). While
+	// paused the hub keeps the task's lease, claim and issue hold; once the
+	// hold passes it releases the task as a hand-back, booking no failure.
+	// Unset = DefaultPauseMaxHold; 0 refuses pauses (the hub then does not
+	// advertise task_pause_v1); values above MaxPauseMaxHold are clamped.
+	PauseMaxHoldS *int `yaml:"pause_max_hold_s,omitempty" json:"pause_max_hold_s,omitempty"`
+}
+
+// DefaultPauseMaxHold is contribute.pause_max_hold_s's default.
+const DefaultPauseMaxHold = 60 * time.Minute
+
+// MaxPauseMaxHold bounds contribute.pause_max_hold_s (#24614): a paused relay
+// holds its issue no longer than a person's claim lasts by default (4h).
+const MaxPauseMaxHold = 4 * time.Hour
+
+// EffectivePauseMaxHold returns the longest hold a paused task keeps its
+// lease, or 0 when the hive refuses pauses.
+func (c ContributeConfig) EffectivePauseMaxHold() time.Duration {
+	if c.PauseMaxHoldS == nil {
+		return DefaultPauseMaxHold
+	}
+	if *c.PauseMaxHoldS <= 0 {
+		return 0
+	}
+	d := time.Duration(*c.PauseMaxHoldS) * time.Second
+	if d > MaxPauseMaxHold {
+		return MaxPauseMaxHold
+	}
+	return d
 }
 
 // DefaultMaxParallelFixes is contribute.max_parallel_fixes's default.
@@ -113,6 +146,13 @@ type HubConfig struct {
 	AutoUpgrade         bool   `yaml:"auto_upgrade"`
 	AutoUpgradeMode     string `yaml:"auto_upgrade_mode,omitempty"`
 	ContributeSuspended bool   `yaml:"contribute_suspended"`
+	// Tunnel opens one outbound, authenticated WebSocket to the hub so a
+	// self-hosted hive that is not publicly reachable (tailnet, NAT) still
+	// serves contributor relays. Off by default. See docs/register-self-hosted-hive.md.
+	Tunnel bool `yaml:"tunnel,omitempty" json:"tunnel,omitempty"`
+	// TunnelDashboard additionally lets the hub proxy the owner's dashboard
+	// over the tunnel. Needs Tunnel; off by default.
+	TunnelDashboard bool `yaml:"tunnel_dashboard,omitempty" json:"tunnel_dashboard,omitempty"`
 	// UpgradeDrainTimeoutS bounds how long a hub-instructed self-upgrade waits
 	// for in-flight agent kicks to finish. 0/unset uses the default; negative
 	// disables draining. Resolve with EffectiveUpgradeDrainTimeout.
@@ -133,6 +173,24 @@ type HubConfig struct {
 	// /contribute. Default false so no deployment gets a public posting surface
 	// without an operator decision.
 	ContributeWallEnabled bool `yaml:"contribute_wall_enabled,omitempty"`
+	// ContributeEvalEnabled opts this hive into the head-to-head evaluation
+	// mode (hivecommons/hive#22316): the operator may enqueue `eval` tasks and
+	// opted-in relays may be handed them when no real work is assignable.
+	// Default false - no relay is ever handed an eval task, and no eval
+	// dispatch code path fires, until an operator turns this on.
+	ContributeEvalEnabled bool `yaml:"contribute_eval_enabled,omitempty"`
+	// EvalJudgeModel is the model the hub's own blinded pairwise LLM-judge
+	// comparison runs on (#22316 / #22359). Empty (the default) keeps the
+	// judge fully disabled - no judge call is ever made. HIVE_EVAL_JUDGE_MODEL
+	// overrides it. Resolve with EffectiveEvalJudgeModel(), never the raw
+	// field.
+	EvalJudgeModel string `yaml:"eval_judge_model,omitempty"`
+	// EvalJudgeMaxPerDay caps how many judge comparisons the hub runs per UTC
+	// day when the judge is enabled (#22359); 0 disables judging even when a
+	// model is set, so enabling the judge always takes an explicit positive
+	// cap. HIVE_EVAL_JUDGE_MAX_PER_DAY overrides it. Resolve with
+	// EffectiveEvalJudgeMaxPerDay(), never the raw field.
+	EvalJudgeMaxPerDay int `yaml:"eval_judge_max_per_day,omitempty"`
 	// ContributeWallRetentionDays bounds persisted contributor-wall posts on the
 	// hub data volume. 0/unset resolves to the dashboard's 90-day default.
 	ContributeWallRetentionDays int `yaml:"contribute_wall_retention_days,omitempty"`
@@ -198,6 +256,18 @@ type HubConfig struct {
 	ContributeDenyAuthors         []string `yaml:"contribute_deny_authors"`
 	ContributeAllowModels         []string `yaml:"contribute_allow_models"`
 	ContributeRejectUnknownModels bool     `yaml:"contribute_reject_unknown_models"`
+	// ContributeAcceptedModelNames is the readable list of accepted models
+	// shown to contributors on /contribute and in the relay's rejection
+	// message, e.g. "Claude Opus 5" (hivecommons/hive#24110). Patterns cannot
+	// always be turned into names, so the owner enters them; when empty the
+	// notice lists the patterns, with regexes spelled out as names, and points
+	// to a maintainer for the rest. Display only: admission is decided by
+	// ContributeAllowModels alone.
+	ContributeAcceptedModelNames []string `yaml:"contribute_accepted_model_names,omitempty"`
+	// ContributeModelRequestURL is where a contributor asks a maintainer to
+	// accept another model. Empty defaults to a new issue on the hive's
+	// primary repository (DefaultContributeModelRequestURL).
+	ContributeModelRequestURL string `yaml:"contribute_model_request_url,omitempty"`
 	// ContributeMinReasoningEffort is the contributor reasoning-effort floor:
 	// a relay whose reported reasoning_effort ranks below it on
 	// ReasoningEffortLadder (minimal < low < medium < high < xhigh < max) is
@@ -205,14 +275,37 @@ type HubConfig struct {
 	// per-backend (ReasoningEffortMeetsFloor), so a floor above a backend's
 	// highest level is satisfied by that backend's highest level.
 	ContributeMinReasoningEffort string `yaml:"contribute_min_reasoning_effort,omitempty"`
+	// ContributeMinRelayVersion is the minimum hive release version a
+	// contributor relay must run to be admitted without warning. When set
+	// (e.g. "v6.242.0"), a relay that reports an older version at handshake
+	// is told it is below the floor, in plain language naming the floor and
+	// the relay's version. The connection is still admitted (not hard-rejected);
+	// the condition is visible in the contributor listing and fleet view.
+	// Empty (default) means no floor.
+	ContributeMinRelayVersion string `yaml:"contribute_min_relay_version,omitempty"`
 	// ContributeRejectUnknownEffort decides how a relay whose effort cannot be
 	// ranked (empty, unrecognised, or invalid for its backend) is treated when
 	// a floor is set: rejected when true, admitted when false — the effort
 	// analogue of ContributeRejectUnknownModels.
 	ContributeRejectUnknownEffort bool `yaml:"contribute_reject_unknown_effort,omitempty"`
+	// ContributeFixLentPush decides whether the hub may give a PR's rework to
+	// a relay whose contributor cannot push to the PR's branch, lending that
+	// one task a short-lived push key for the PR's repository
+	// (hivecommons/hive#25022): off (default), fallback (only when no
+	// connected relay can push with its own login, or after the PR has
+	// waited an hour) or always. Resolved by FixLentPushMode.
+	ContributeFixLentPush string `yaml:"contribute_fix_lent_push,omitempty"`
+	// ContributeFixLentPushMinTier is the lowest trust tier a relay needs to
+	// be lent a push key: contributor (default), trusted or merger. Resolved
+	// by FixLentPushMinTier.
+	ContributeFixLentPushMinTier string `yaml:"contribute_fix_lent_push_min_tier,omitempty"`
 	// ContributeRepoFilters are optional, full owner/name keyed admission
 	// filters layered on top of the hive-wide title/author/label filters.
 	ContributeRepoFilters map[string]ContributeRepoFilter `yaml:"contribute_repo_filters,omitempty" json:"contribute_repo_filters,omitempty"`
+	// ContributeUmbrella decides which issues are umbrella, tracker or
+	// owner-only work that a contributor relay is never handed, with a
+	// per-repo override map (hivecommons/hive#19078). See ContributeUmbrella.
+	ContributeUmbrella ContributeUmbrella `yaml:"contribute_umbrella,omitempty" json:"contribute_umbrella,omitempty"`
 	// ContributeSkipAssignedToOthers, when true, makes the /contribute queue
 	// skip any issue that is already assigned to someone OTHER than the
 	// contributor requesting work. An issue assigned to the contributor
@@ -306,6 +399,17 @@ type HubConfig struct {
 	// authenticated POST /api/contribute/queue/hold endpoint that maintains the set,
 	// and pruned to the held keys on every write so it never leaks stale reasons.
 	ContributeQueueHoldReasons map[string]string `yaml:"contribute_queue_hold_reasons,omitempty"`
+	// OwnerActions is the opt-in list of management actions the owner of a
+	// self-service (byo-) hive allows the hub to deliver via the heartbeat
+	// response. When empty (default), no owner actions are ever acted on.
+	// Valid values: "upgrade", "switch_channel", "restart", "breaker",
+	// "reset_agent_restarts". The spoke runs an action only with an approval
+	// signed by OwnerActionPublicKey's private key (hivectl owner-action sign).
+	OwnerActions []string `yaml:"owner_actions,omitempty" json:"owner_actions,omitempty"`
+	// OwnerActionPublicKey is the hex Ed25519 public key enrolled locally by
+	// the owner to approve actions (hivectl owner-action keygen prints it). It
+	// must not be a hub signing key. Unset means no owner action ever runs.
+	OwnerActionPublicKey string `yaml:"owner_action_public_key,omitempty" json:"owner_action_public_key,omitempty"`
 	// ContributeRequireExplicitAccept gates HOW a contributor's scoped GitHub
 	// credential is delivered relative to task acceptance (kubestellar/hive#2537).
 	// The credential is ALWAYS delivered only AFTER an acceptance decision — it no
@@ -333,6 +437,27 @@ type HubConfig struct {
 	// (ci-maintainer, sec-check, architect) must be explicitly listed here AND
 	// granted on the contributor profile; supervisor is never delegatable.
 	ContributeDelegatableRoles []string `yaml:"contribute_delegatable_roles,omitempty"`
+	// ClankerAgentRoles lists which hive agent roles a contributor's Clanker
+	// may RUN, that is, take over as the hive agent itself rather than merely
+	// working a contributor task under the contributor's identity. It is a
+	// SEPARATE and STRICTER path than ContributeDelegatableRoles: being
+	// delegatable to a contributor relay never implies being runnable by a
+	// Clanker, and scanner is refused here even though it is delegatable
+	// there. EMPTY IS THE DEFAULT AND MEANS NONE: with no entry no role may
+	// be run by a Clanker. And a role being listed is necessary but not
+	// sufficient: the contributor also needs an explicit grant in
+	// ClankerAgentGrants for that same role. supervisor is never runnable by
+	// a Clanker and is dropped if listed. Resolve through
+	// ClankerAgentRoleSet/ClankerAgentAllowed.
+	ClankerAgentRoles []string `yaml:"clanker_agent_roles,omitempty" json:"clanker_agent_roles,omitempty"`
+	// ClankerAgentGrants names the contributor identities allowed to run a
+	// given hive agent role in their Clanker. EACH GRANT IS ONE IDENTITY AND
+	// ONE ROLE: a grant for scanner does not admit reviewer, and a grant for
+	// one login says nothing about another. EMPTY IS THE DEFAULT AND MEANS
+	// NOBODY. A grant for a role that ClankerAgentRoles does not list is
+	// refused at load, because it could never take effect. Resolve through
+	// HasClankerAgentGrant/ClankerAgentAllowed.
+	ClankerAgentGrants []ClankerAgentGrant `yaml:"clanker_agent_grants,omitempty" json:"clanker_agent_grants,omitempty"`
 	// StandbyContributors is the hive-wide approved list for standby
 	// (RFC #7629): the GitHub logins whose relays may be offered work from a
 	// lane paused for budget. Approval is durable and lives here; a relay
@@ -439,6 +564,45 @@ func (h HubConfig) ContributeAlreadyDoneLabelOrDefault() string {
 // is withheld until the client accepts the assigned task.
 func (h HubConfig) IsContributeRequireExplicitAccept() bool {
 	return h.ContributeRequireExplicitAccept != nil && *h.ContributeRequireExplicitAccept
+}
+
+// Lent push key modes and tiers (hivecommons/hive#25022).
+const (
+	FixLentPushOff      = "off"
+	FixLentPushFallback = "fallback"
+	FixLentPushAlways   = "always"
+
+	DefaultFixLentPushMode = FixLentPushOff
+	// trusted by default: a lent installation key covers the whole repository
+	// (only the relay's push command keeps it to the PR's branch), so it goes
+	// only to tiers a maintainer grants unless an owner lowers this.
+	DefaultFixLentPushMinTier = "trusted"
+)
+
+// FixLentPushModes and FixLentPushMinTiers are the accepted values of
+// hub.contribute_fix_lent_push and hub.contribute_fix_lent_push_min_tier,
+// in order.
+var (
+	FixLentPushModes    = []string{FixLentPushOff, FixLentPushFallback, FixLentPushAlways}
+	FixLentPushMinTiers = []string{"contributor", "trusted", "merger"}
+)
+
+// FixLentPushMode resolves hub.contribute_fix_lent_push: trimmed and
+// lower-cased; empty or unknown is off.
+func (h HubConfig) FixLentPushMode() string {
+	if v := strings.ToLower(strings.TrimSpace(h.ContributeFixLentPush)); slices.Contains(FixLentPushModes, v) {
+		return v
+	}
+	return DefaultFixLentPushMode
+}
+
+// FixLentPushMinTier resolves hub.contribute_fix_lent_push_min_tier:
+// trimmed and lower-cased; empty or unknown is trusted.
+func (h HubConfig) FixLentPushMinTier() string {
+	if v := strings.ToLower(strings.TrimSpace(h.ContributeFixLentPushMinTier)); slices.Contains(FixLentPushMinTiers, v) {
+		return v
+	}
+	return DefaultFixLentPushMinTier
 }
 
 func (h HubConfig) TaskMCPRelatedWorkRecencyDaysOrDefault() int {
@@ -584,11 +748,32 @@ func (h HubConfig) ContributeSkipLabelPatterns() []string {
 // contributor-skip set. Patterns are case-insensitive and use path.Match-style
 // glob syntax; invalid patterns fall back to exact case-insensitive matching so
 // a typo cannot broaden the skip set.
+//
+// It does not know who filed the issue, so it treats the author as untrusted
+// (the reporter-trust awaiting label skips). Callers that know the author use
+// MatchContributeSkipLabelFor.
 func (h HubConfig) MatchContributeSkipLabel(labels []string) (string, bool) {
+	return h.MatchContributeSkipLabelFor(labels, false)
+}
+
+// MatchContributeSkipLabelFor is MatchContributeSkipLabel for an issue whose
+// author the caller knows. The reporter-trust awaiting label
+// (DefaultReporterTrustAwaitingLabel, `needs-triage`) means "awaiting a
+// person's first look" only on an untrusted author's issue: a triage bot such
+// as Prow puts it on every new issue, including the hive's own and a
+// maintainer's, and the owner decided triage is not a step for those
+// (hivecommons/hive#13298). So when authorTrusted is true that one label is
+// passed over and every other skip label still matches; with no other match
+// the issue is not skipped. authorTrusted is false for an unknown author, so
+// the label keeps withholding the issue exactly as before.
+func (h HubConfig) MatchContributeSkipLabelFor(labels []string, authorTrusted bool) (string, bool) {
 	patterns := h.ContributeSkipLabelPatterns()
 	for _, label := range labels {
 		trimmed := strings.TrimSpace(label)
 		if trimmed == "" {
+			continue
+		}
+		if authorTrusted && strings.EqualFold(trimmed, DefaultReporterTrustAwaitingLabel) {
 			continue
 		}
 		candidate := strings.ToLower(trimmed)
@@ -673,4 +858,34 @@ type TierRate struct {
 	MaxPerHour    int `yaml:"max_per_hour" json:"max_per_hour"`
 	MaxPerDay     int `yaml:"max_per_day" json:"max_per_day"`
 	MaxConcurrent int `yaml:"max_concurrent" json:"max_concurrent"`
+}
+
+// WithEnv applies the HubURLEnvVar (HIVE_HUB_URL) override the way boot does:
+// a non-empty value both enables the hub AND replaces the URL, because hosted
+// and BYO spokes are pointed at their hub by environment, not hive.yaml. Pass
+// os.Getenv(HubURLEnvVar). cmd/hive's resolveHubTarget uses it, so anything
+// asking "is this hive on a hub" must ask WithEnv(...).HeartbeatsToHub() to
+// see what boot saw.
+func (h HubConfig) WithEnv(envHubURL string) HubConfig {
+	if envHubURL != "" {
+		h.URL = envHubURL
+		h.Enabled = true
+	}
+	return h
+}
+
+// HeartbeatsToHub reports whether this hive heartbeats to a hub: the hub must
+// be enabled AND have a URL. defaults.go fills an empty URL with the public
+// hub and sets IsPublic, so URL and IsPublic alone do not mean the hive is
+// connected. cmd/hive's boot starts the heartbeat on this same predicate, so
+// callers asking "is this hive on a hub" cannot drift from what boot does.
+// Call it on WithEnv's result; the raw yaml view misses HIVE_HUB_URL.
+func (h HubConfig) HeartbeatsToHub() bool {
+	return h.Enabled && h.URL != ""
+}
+
+// ListedPubliclyOnHub reports whether a hub lists this hive publicly: it
+// heartbeats to the hub and is marked public (#24810).
+func (h HubConfig) ListedPubliclyOnHub() bool {
+	return h.HeartbeatsToHub() && h.IsPublic
 }

@@ -55,6 +55,12 @@ type RefRecord struct {
 	FiledAt time.Time `json:"filed_at"`
 	// Reason explains a skip or a dismissal; empty otherwise.
 	Reason string `json:"reason,omitempty"`
+	// UpstreamCommit is the upstream PR's merge commit SHA the presence
+	// check compares, kept so a later pass can check a filed ref again.
+	UpstreamCommit string `json:"upstream_commit,omitempty"`
+	// Presence is the presence check's latest verdict for a filed ref, nil
+	// when none is known.
+	Presence *PresenceVerdict `json:"presence,omitempty"`
 }
 
 // RepoState is the durable state for one watched repo.
@@ -63,12 +69,42 @@ type RepoState struct {
 	Upstream string `json:"upstream,omitempty"`
 	// Watermark is the upstream timestamp every item at or before which has
 	// already been handled. It only ever moves forward, and only past an
-	// item that was filed, skipped or ported.
+	// item that was filed, skipped or ported. It covers the PR and release
+	// sources only; the commits source keeps a watermark per branch.
 	Watermark time.Time `json:"watermark"`
 	// LastRunAt is when the watch last polled this repo.
 	LastRunAt time.Time `json:"last_run_at"`
 	// Refs is keyed by upstream ref.
 	Refs map[string]*RefRecord `json:"refs,omitempty"`
+	// Branches is the commits-source state, keyed by the watched upstream
+	// branch. It is separate from Watermark because commits on a branch are
+	// listed by their own cadence and must not move the PR/release window.
+	Branches map[string]*BranchState `json:"branches,omitempty"`
+	// Candidates is the upstream-candidates pass state, nil until the pass
+	// first runs for this repo.
+	Candidates *CandidateState `json:"candidates,omitempty"`
+}
+
+// BranchState is the durable commits-source state for one watched branch.
+type BranchState struct {
+	// Watermark is the newest upstream commit timestamp the watch has
+	// considered. Listings start one second before it so commits sharing a
+	// timestamp are not skipped; Listed dedupes the overlap.
+	Watermark time.Time `json:"watermark"`
+	// IssueNumber is the open rolling sync issue, zero when none is open.
+	IssueNumber int `json:"issue_number,omitempty"`
+	// Listed are the commit SHAs already listed on IssueNumber.
+	Listed []string `json:"listed,omitempty"`
+	// ListedThrough is the newest listed commit's upstream timestamp.
+	ListedThrough time.Time `json:"listed_through,omitempty"`
+	// LastSHA is the newest listed commit, the ancestor the watch probes to
+	// decide the fork now carries the whole listed range.
+	LastSHA string `json:"last_sha,omitempty"`
+	// FinishedIssue is the last rolling issue this branch closed as ported
+	// or dismissed. A marker search that finds it again is ignored, so the
+	// next new commit opens a fresh issue instead of reopening or updating
+	// the finished one.
+	FinishedIssue int `json:"finished_issue,omitempty"`
 }
 
 // State is the whole watch state, keyed by the configured repo key.
@@ -88,6 +124,9 @@ type Outcome struct {
 	IssueNumber int
 	// Reason explains a skip or dismissal.
 	Reason string
+	// UpstreamCommit and Presence are recorded as given; see RefRecord.
+	UpstreamCommit string
+	Presence       *PresenceVerdict
 }
 
 // Store persists the upstream watch state. Load returns an empty (non-nil)
@@ -106,6 +145,20 @@ func (s State) Repo(key string) *RepoState {
 	r := &RepoState{}
 	s[key] = r
 	return r
+}
+
+// Branch returns the commits-source state for branch, creating an empty entry
+// when the branch has never been synced.
+func (r *RepoState) Branch(branch string) *BranchState {
+	if b := r.Branches[branch]; b != nil {
+		return b
+	}
+	b := &BranchState{}
+	if r.Branches == nil {
+		r.Branches = map[string]*BranchState{}
+	}
+	r.Branches[branch] = b
+	return b
 }
 
 // firstPass reports whether the repo has no upstream-watch history yet: no
@@ -157,11 +210,13 @@ func (r *RepoState) Put(o Outcome, now time.Time) {
 		issue = r.IssueFor(o.Ref)
 	}
 	r.Refs[o.Ref] = &RefRecord{
-		Ref:         o.Ref,
-		Status:      o.Status,
-		IssueNumber: issue,
-		FiledAt:     now,
-		Reason:      o.Reason,
+		Ref:            o.Ref,
+		Status:         o.Status,
+		IssueNumber:    issue,
+		FiledAt:        now,
+		Reason:         o.Reason,
+		UpstreamCommit: o.UpstreamCommit,
+		Presence:       o.Presence,
 	}
 	if advancesWatermark(o.Status) {
 		r.AdvanceWatermark(o.ItemTime)
@@ -320,6 +375,18 @@ func (f *FileStore) Load() (State, error) {
 		for ref, rec := range r.Refs {
 			if rec == nil {
 				delete(r.Refs, ref)
+			}
+		}
+		for branch, bs := range r.Branches {
+			if bs == nil {
+				delete(r.Branches, branch)
+			}
+		}
+		if r.Candidates != nil {
+			for pr, rec := range r.Candidates.Records {
+				if rec == nil {
+					delete(r.Candidates.Records, pr)
+				}
 			}
 		}
 		out[key] = r

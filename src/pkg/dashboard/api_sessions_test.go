@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/internal/testutil"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/terminalassert"
@@ -51,6 +51,8 @@ type fakeSessionRuntime struct {
 	detached []string
 	// inboxFiles records each StoreInboxFile call (Inbox seeds).
 	inboxFiles []fakeInboxFile
+	// plukAttaches records each AttachPluk call (jam sessions).
+	plukAttaches []jamAttach
 	// swept records the ids each SweepWorktrees call found gone, given the
 	// ids in worktreeIDs (sessions with a worktree on disk).
 	worktreeIDs []string
@@ -425,7 +427,23 @@ func (e *sessionTestEnv) createWith(t *testing.T, c sessionCaller, name string, 
 	if got := e.waitSettled(t, id); got.Status != sessionStatusRunning {
 		t.Fatalf("session %s settled as %s (%s), want running", id, got.Status, got.Error)
 	}
+	e.waitStartWorkerDone(t, id)
 	return id
+}
+
+// waitStartWorkerDone waits until the background start of id has returned.
+// The record says running while that worker still holds sessionsMu and reads
+// the shared config (beginSessionAutostart), so a test that mutates
+// e.s.deps.Config afterwards raced it under -race (#19748). The worker clears
+// its in-flight mark and returns under one hold of sessionsMu, so observing
+// the mark gone under that lock orders the caller after the worker's reads.
+func (e *sessionTestEnv) waitStartWorkerDone(t *testing.T, id string) {
+	t.Helper()
+	waitSessionsFor(t, "session "+id+" start worker to return", func() bool {
+		e.s.sessionsMu.Lock()
+		defer e.s.sessionsMu.Unlock()
+		return !e.s.sessionsPreparing[id]
+	})
 }
 
 // sessionTestSettleTimeout bounds the wait for a background start in tests.
@@ -549,7 +567,35 @@ func TestSessionsListShapeVendorsAndLimits(t *testing.T) {
 }
 
 func TestSessionsRoleMatrix(t *testing.T) {
+	// Authorization, not CLI onboarding, is under test. An idle pane lets
+	// accepted inputs drain; cleanup joins the workers before TempDir removal.
+	t.Setenv(config.EnvSessionsAutostart, "false")
 	e := newSessionTestEnv(t, true)
+	fastSessionQueue(t, e)
+	e.rt.setCapture(claudeIdlePane)
+	// Open the store now so its directory is fixed to this test's TempDir
+	// before any background worker can resolve it from the environment.
+	e.s.sessionStoreOrNil()
+	drain := func() {
+		waitSessionsFor(t, "session starts to finish", func() bool {
+			e.s.sessionsMu.Lock()
+			defer e.s.sessionsMu.Unlock()
+			return len(e.s.sessionsPreparing) == 0
+		})
+		waitSessionsFor(t, "session input workers to stop", func() bool {
+			e.s.sessionQueuesMu.Lock()
+			defer e.s.sessionQueuesMu.Unlock()
+			for _, q := range e.s.sessionQueues {
+				if q.running {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	// Also runs on t.Fatal paths; the body calls it too, so no worker is
+	// still writing the store while the last assertions run.
+	t.Cleanup(drain)
 	id := e.createShared(t, callerOwner, "owner session")
 	post := map[string]string{"name": "n", "group": "g", "vendor": "claude"}
 
@@ -577,6 +623,7 @@ func TestSessionsRoleMatrix(t *testing.T) {
 			t.Errorf("%s patch = %d, want %d", r.who.role, rec.Code, r.patch)
 		}
 	}
+	drain()
 	// A SHARED session is readable by every role, including read.
 	for _, who := range []sessionCaller{callerOwner, callerRW, callerMerger, callerRead} {
 		if rec := e.do(t, who, "GET", "/api/sessions", nil); rec.Code != http.StatusOK {
@@ -882,20 +929,26 @@ func TestSessionsInputCapsAndAudit(t *testing.T) {
 	if rec := e.do(t, callerRW, "POST", "/api/sessions/nope/input", map[string]any{"text": "x"}); rec.Code != http.StatusNotFound {
 		t.Errorf("unknown session input = %d", rec.Code)
 	}
-	var found bool
-	for _, a := range e.auditActions() {
+	// SendText returns before the worker records its audit entry.
+	var actions []AuditEntry
+	waitSessionsFor(t, "the session_input audit", func() bool {
+		actions = e.auditActions()
+		for _, a := range actions {
+			if a.Action == auditSessionInput {
+				return true
+			}
+		}
+		return false
+	})
+	for _, a := range actions {
 		if strings.Contains(a.Detail, secret) {
 			t.Errorf("audit entry leaked input text: %+v", a)
 		}
 		if a.Action == auditSessionInput {
-			found = true
 			if a.User != "rita" || !strings.Contains(a.Detail, "session="+id) || !strings.Contains(a.Detail, "bytes=20") {
 				t.Errorf("input audit = %+v", a)
 			}
 		}
-	}
-	if !found {
-		t.Error("no session_input audit entry")
 	}
 	// An ended session refuses input.
 	if rec := e.do(t, callerOwner, "DELETE", "/api/sessions/"+id, nil); rec.Code != http.StatusOK {
@@ -1131,6 +1184,36 @@ func TestSessionsResume(t *testing.T) {
 	}
 }
 
+func TestSessionsResumeSaveFailureLeavesSessionEnded(t *testing.T) {
+	e := newSessionTestEnv(t, true)
+	st := e.s.sessionStoreOrNil()
+	before := sessionRecord{ID: "abcdef012345", Vendor: "claude", Creator: callerRW.user,
+		Status: sessionStatusEnded, UIDSlot: 1, ResumeCommand: "claude --resume abc"}
+	if err := st.put(before); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/sessions/" + before.ID + "/resume"
+	storePath := st.path
+	st.path = t.TempDir() // rename over a directory fails even with elevated privileges
+	res := e.do(t, callerRW, "POST", path, nil)
+	st.path = storePath
+	if res.Code != http.StatusInternalServerError {
+		t.Fatalf("resume with an unwritable store = %d: %s", res.Code, res.Body.String())
+	}
+	if got, ok := st.get(before.ID); !ok || got != before {
+		t.Fatalf("record after failed save = %+v (exists: %v), want %+v", got, ok, before)
+	}
+	if e.s.sessionStartInFlight(before.ID) || len(e.rt.startedSpecs()) != 0 {
+		t.Fatal("resume launched without a saved start")
+	}
+	if res := e.do(t, callerRW, "POST", path, nil); res.Code != http.StatusAccepted {
+		t.Fatalf("resume retry = %d: %s", res.Code, res.Body.String())
+	}
+	if got := e.waitSettled(t, before.ID); got.Status != sessionStatusRunning {
+		t.Fatalf("record after retry = %+v, want running", got)
+	}
+}
+
 func TestSessionsStoreRoundTripAndPermissions(t *testing.T) {
 	dir := t.TempDir()
 	st, err := openSessionStore(dir)
@@ -1355,5 +1438,40 @@ func TestTerminalHandoffWithSession(t *testing.T) {
 	e.s.deps.Config.Dashboard.Sessions.Enabled = &off
 	if rec := post(callerRW, map[string]string{"session": id}); rec.Code != http.StatusNotFound {
 		t.Errorf("disabled handoff = %d, want 404", rec.Code)
+	}
+}
+
+// A new session saves the output the person chose and shows it; a record from
+// before the choice, or a request without one, reads as rfc, and an unknown
+// output is refused (hivecommons/hive#23574).
+func TestSessionCreateStoresOutput(t *testing.T) {
+	e := newSessionTestEnv(t, true)
+	for _, tc := range []struct {
+		name   string
+		body   map[string]any
+		want   string
+		status int
+	}{
+		{"feature", map[string]any{"name": "spec", "vendor": "claude", "output": "feature"}, "feature", http.StatusAccepted},
+		{"absent", map[string]any{"name": "spec", "vendor": "claude"}, "rfc", http.StatusAccepted},
+		{"empty", map[string]any{"name": "spec", "vendor": "claude", "output": "  "}, "rfc", http.StatusAccepted},
+		{"invalid", map[string]any{"name": "spec", "vendor": "claude", "output": "proposal"}, "", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := e.do(t, callerRW, "POST", "/api/sessions", tc.body)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d %s, want %d", rec.Code, rec.Body.String(), tc.status)
+			}
+			if tc.status != http.StatusAccepted {
+				return
+			}
+			sess, _ := decodeSessionJSON(t, rec)["session"].(map[string]any)
+			if sess["output"] != tc.want {
+				t.Errorf("output = %v, want %q", sess["output"], tc.want)
+			}
+			id, _ := sess["id"].(string)
+			e.waitSettled(t, id)
+			e.waitStartWorkerDone(t, id)
+		})
 	}
 }

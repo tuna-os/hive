@@ -2,10 +2,13 @@ package dashboard
 
 import (
 	"context"
+	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/hivecommons/hive/pkg/agentaudit"
 	"github.com/hivecommons/hive/pkg/fixqueue"
 	"github.com/hivecommons/hive/pkg/github/automerge"
 )
@@ -59,8 +62,10 @@ func TestFixQueueNudgeOnlinePreemptAndSpawn(t *testing.T) {
 	hub, srv := covK2Hub(t)
 	got := captureFixDispatch(hub)
 
-	// Relay understands fix-pr but has no parallel sessions → preempt.
+	// Relay understands fix-pr but has no parallel sessions, and is running
+	// a primary task → preempt.
 	c := fixConn(hub, "alice", fixCaps(capFixPRInterrupt), time.Now())
+	c.currentTask = &WSTaskAssign{TaskID: "alice-primary", Kind: "issue", Repo: "org/r", Number: 100}
 	out := hub.Nudge(context.Background(), fixNudge("r", 1, "build"))
 	if !out.Online || out.Mode != string(fixqueue.ModePreempt) {
 		t.Fatalf("preempt expected: %+v", out)
@@ -87,7 +92,7 @@ func TestFixQueueNudgeOnlinePreemptAndSpawn(t *testing.T) {
 	if !tracked {
 		t.Fatal("fix task should be tracked on the connection")
 	}
-	if c.currentTask != nil {
+	if c.currentTask == nil || c.currentTask.TaskID != "alice-primary" {
 		t.Fatal("fix task must not replace currentTask")
 	}
 
@@ -101,7 +106,7 @@ func TestFixQueueNudgeOnlinePreemptAndSpawn(t *testing.T) {
 	// relay advertises 2 fix sub-sessions beside its primary (capacity 3).
 	srv.deps.Config.Contribute.MaxParallelFixes = 4
 	bob := fixConn(hub, "bob", &ContributorCapabilities{RelayCapabilities: []string{capFixPRInterrupt, capParallelSessions}, MaxParallelFixes: 2}, time.Now())
-	_ = bob
+	bob.currentTask = &WSTaskAssign{TaskID: "bob-primary", Kind: "issue", Repo: "org/r", Number: 101}
 	for i := 10; i < 15; i++ {
 		n := fixNudge("r", i, "lint")
 		n.Author = "bob"
@@ -109,8 +114,10 @@ func TestFixQueueNudgeOnlinePreemptAndSpawn(t *testing.T) {
 		hub.Nudge(context.Background(), n)
 	}
 	st := hub.FixQueueStatus("bob")
-	if st.InFlight != 2 || st.Queued != 3 || st.Mode != string(fixqueue.ModeSpawn) {
-		t.Fatalf("capacity 3 with 5 red PRs: want 2 in flight / 3 queued, got %+v", st)
+	// Global queue, per-contributor slots (#24841): alice's preempt (#1) does
+	// not fill bob's two spawn slots (#10, #11); #2 and #12-14 stay queued.
+	if st.InFlight != 3 || st.Queued != 4 || st.Mode != string(fixqueue.ModeSpawn) {
+		t.Fatalf("capacity 3 with 5 red PRs for bob: want 2 in flight / 5 queued (global), got %+v", st)
 	}
 	spawned := 0
 	for _, m := range *got {
@@ -118,8 +125,65 @@ func TestFixQueueNudgeOnlinePreemptAndSpawn(t *testing.T) {
 			spawned++
 		}
 	}
+	// Slots are per contributor: alice's preempt does not use bob's two spawn slots.
 	if spawned != 2 {
 		t.Fatalf("spawned=%d", spawned)
+	}
+}
+
+// hivecommons/hive#22732: a fix pushed to a relay that runs nothing (no
+// `ready` involved: the nudge path) interrupts nothing. It goes out as a
+// boundary dispatch, its prompt says neither "park ... resume" nor
+// "parallel fix session", and no preemption is booked, so the next fix is
+// not held behind a focus window.
+func TestFixQueueNudgeIdleRelayDispatchesAtBoundary(t *testing.T) {
+	hub, srv := covK2Hub(t)
+	srv.deps.Config.Contribute.MaxParallelFixes = 4
+	got := captureFixDispatch(hub)
+	alice := fixConn(hub, "alice", fixCaps(capFixPRInterrupt), time.Now())
+	fixConn(hub, "bob", &ContributorCapabilities{RelayCapabilities: []string{capFixPRInterrupt, capParallelSessions}, MaxParallelFixes: 2}, time.Now())
+
+	var first string
+	// Use different PR numbers for each contributor since the queue is global.
+	for i, user := range []string{"alice", "bob"} {
+		prNum := i + 1 // alice=1, bob=2
+		n := fixNudge("r", prNum, "build")
+		n.Author = user
+		out := hub.Nudge(context.Background(), n)
+		if !out.Online || out.Mode != string(fixqueue.ModeBoundary) {
+			t.Fatalf("%s: idle relay nudge = %+v, want boundary", user, out)
+		}
+		m := (*got)[len(*got)-1]
+		if user == "alice" {
+			first = m.TaskID
+		}
+		if m.Mode != string(fixqueue.ModeBoundary) || m.Priority != taskPriorityQueued {
+			t.Fatalf("%s: task_assign mode=%q priority=%q, want boundary/queued", user, m.Mode, m.Priority)
+		}
+		for _, banned := range []string{"preempts your current work", "then resume", "parallel fix session"} {
+			if strings.Contains(m.Prompt, banned) {
+				t.Errorf("%s: idle relay prompt says %q:\n%s", user, banned, m.Prompt)
+			}
+		}
+		inFlight := hub.fixQueue().InFlight("")
+		// Each nudge should add one in-flight dispatch.
+		if len(inFlight) != i+1 || inFlight[i].Mode != fixqueue.ModeBoundary {
+			t.Fatalf("%s: scheduler dispatch = %+v, want %d boundary dispatches", user, inFlight, i+1)
+		}
+	}
+
+	// alice's fix completes with no primary task running: the next queued
+	// fix goes out at once, again at the boundary (no focus window).
+	n := fixNudge("r", 2, "lint")
+	n.Reason = "check-failing:lint"
+	if out := hub.Nudge(context.Background(), n); out.Mode != "queued" {
+		t.Fatalf("second nudge while the first fix runs = %+v, want queued", out)
+	}
+	if !hub.completeFixTask(alice, first, "") {
+		t.Fatal("completeFixTask should settle alice's fix")
+	}
+	if m := (*got)[len(*got)-1]; m.FixPRs[0].Number != 2 || m.Mode != string(fixqueue.ModeBoundary) {
+		t.Fatalf("refill = %+v, want #2 as a boundary dispatch", m)
 	}
 }
 
@@ -146,7 +210,7 @@ func TestFixQueueCompleteRefillsAndResolveRemoves(t *testing.T) {
 		t.Fatalf("refill dispatch expected, got %d", len(*got))
 	}
 	// An unknown task id is not a fix task.
-	if hub.completeFixTask(c, "nope") {
+	if hub.completeFixTask(c, "nope", "") {
 		t.Fatal("unknown task must not be treated as a fix task")
 	}
 	// Resolve (PR left 072) removes the queued one without a dispatch.
@@ -163,6 +227,30 @@ func TestFixQueueCompleteRefillsAndResolveRemoves(t *testing.T) {
 	s.handleTaskFailed(WSMessage{Type: "task_failed", TaskID: second.TaskID})
 	if st := hub.FixQueueStatus("alice"); st.InFlight != 0 {
 		t.Fatalf("after failed: %+v", st)
+	}
+}
+
+// Resolve must clear every fixOwners entry for the PR, not just the global
+// queue's "" key: Nudge records ownership under the author, and the stale
+// entry kept the PR looking owned after it left stage 072.
+func TestFixQueueResolveForgetsEveryOwner(t *testing.T) {
+	hub, _ := covK2Hub(t)
+	fixConn(hub, "alice", fixCaps(capFixPRInterrupt), time.Now())
+	key := fixqueue.Key("org/r", 5)
+	hub.fixQueue().Enqueue("", fixqueue.Item{Repo: "org/r", Number: 5, Title: "red"})
+	hub.rememberFixOwner("alice", key)
+
+	hub.Resolve(context.Background(), "org", "r", 5)
+
+	hub.fixQueueMu.Lock()
+	for user, owned := range hub.fixOwners {
+		if owned[key] {
+			t.Errorf("fixOwners[%q] still holds the resolved PR", user)
+		}
+	}
+	hub.fixQueueMu.Unlock()
+	if st := hub.FixQueueStatus("alice"); st.Queued != 0 {
+		t.Fatalf("status = %+v, want the resolved PR out of the queue", st)
 	}
 }
 
@@ -210,7 +298,7 @@ func TestFixQueueBoundaryServesFixesBeforeIssues(t *testing.T) {
 		id = k
 	}
 	c.mu.Unlock()
-	if !hub.completeFixTask(c, id) {
+	if !hub.completeFixTask(c, id, "") {
 		t.Fatal("boundary fix should settle")
 	}
 	if st := hub.FixQueueStatus("carol"); st.InFlight != 1 || st.Queued != 0 {
@@ -377,5 +465,300 @@ func TestFixQueuePollingSlotRefusalIsNotAnAttempt(t *testing.T) {
 	s.handleTaskFailed(WSMessage{Type: "task_failed", TaskID: msg.TaskID, Message: "codex: session busy"})
 	if q := hub.FixQueueItems("alice"); len(q) != 1 || q[0].Attempts != 1 {
 		t.Fatalf("a real failure after refusals: queued = %+v, want 1 attempt", q)
+	}
+}
+
+// fixGiveUpLevels records the level of every fix-pr give-up log line.
+type fixGiveUpLevels struct {
+	mu     sync.Mutex
+	levels []slog.Level
+}
+
+func (r *fixGiveUpLevels) Enabled(context.Context, slog.Level) bool { return true }
+func (r *fixGiveUpLevels) WithAttrs([]slog.Attr) slog.Handler       { return r }
+func (r *fixGiveUpLevels) WithGroup(string) slog.Handler            { return r }
+func (r *fixGiveUpLevels) Handle(_ context.Context, rec slog.Record) error {
+	if strings.Contains(rec.Message, "giving up on relay delivery") {
+		r.mu.Lock()
+		r.levels = append(r.levels, rec.Level)
+		r.mu.Unlock()
+	}
+	return nil
+}
+
+// A relay whose agent CLI cannot authenticate fails every fix-pr it is
+// handed until its contributor logs in again. The give-up after
+// fixTaskMaxAttempts is then the contributor's to fix, so it must stay below
+// WARN, where the fleet self-report feed would file it against the hive
+// (hivecommons/hive#19816). Any other relay failure still warns.
+func TestFixQueueGiveUpLevelFollowsFailureCause(t *testing.T) {
+	cases := []struct {
+		name string
+		fail WSMessage
+		want slog.Level
+	}{
+		{"expired CLI OAuth session", WSMessage{Reason: "headless CLI exited with error: code 1: Failed to authenticate: OAuth session expired and could not be refreshed"}, slog.LevelInfo},
+		{"declared environment failure", WSMessage{Reason: "headless CLI exited with error: code 1", FailureKind: TaskFailureKindEnvironment}, slog.LevelInfo},
+		{"CLI organization spend limit", WSMessage{Reason: "headless CLI exited with error: code 1: You've hit your org's monthly spend limit · ask your admin to raise it at https://claude.ai/admin-settings/usage · your weekly limit resets Dec 8, 3pm (UTC)"}, slog.LevelInfo},
+		{"task mentioning spend limit", WSMessage{Reason: "tests failed: monthly spend limit calculation incorrect"}, slog.LevelWarn},
+		{"CLI model unavailable", WSMessage{Reason: "headless CLI exited with error: code 1: agent loop failed: model failed: model `muse-ember` does not exist or you lack access [request_id=9b92dbb3-7cab-48b2-a87a-6f77308971c4]"}, slog.LevelInfo},
+		{"task mentioning missing model", WSMessage{Reason: "tests failed: model `x` does not exist or you lack access"}, slog.LevelWarn},
+		{"work failure", WSMessage{Reason: "headless CLI exited with error: code 1: tests still failing"}, slog.LevelWarn},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hub, _ := covK2Hub(t)
+			rec := &fixGiveUpLevels{}
+			hub.logger = slog.New(rec)
+			hub.fixAckGrace = time.Millisecond
+			c := fixConn(hub, "alice", fixCaps(capFixPRInterrupt), time.Now())
+			s := &wsSession{h: hub, contributor: c}
+			got := captureFixDispatch(hub)
+			hub.Nudge(context.Background(), fixNudge("r", 1, "build"))
+			if len(*got) != 1 {
+				t.Fatalf("dispatches = %d, want 1", len(*got))
+			}
+			fail := func(taskID string) {
+				m := tc.fail
+				m.Type, m.TaskID = "task_failed", taskID
+				s.handleTaskFailed(m)
+			}
+			fail((*got)[0].TaskID)
+			for attempt := 2; attempt <= fixTaskMaxAttempts; attempt++ {
+				msg := hub.selectFixTask(c)
+				if msg == nil {
+					t.Fatalf("attempt %d: queued fix not served", attempt)
+				}
+				fail(msg.TaskID)
+			}
+			rec.mu.Lock()
+			levels := append([]slog.Level(nil), rec.levels...)
+			rec.mu.Unlock()
+			if len(levels) != 1 || levels[0] != tc.want {
+				t.Fatalf("give-up log levels = %v, want [%v]", levels, tc.want)
+			}
+		})
+	}
+}
+
+// hivecommons/hive#22622: the fix-pr prompt must never invite an empty
+// "retrigger CI" commit for a runner shutdown or cancelled run - the hub
+// re-runs the failed jobs itself through the Actions API, and a push would
+// re-arm review fences, discard the run's cache and start every workflow
+// from scratch.
+func TestFixPRInstructionForbidsEmptyRetriggerCommits(t *testing.T) {
+	s := fixPRInstruction([]WSFixPR{{Repo: "o/r", Number: 1, HeadSHA: "0123456789abcdef", FailingChecks: []string{"ci (cancelled)"}}}, fixqueue.ModeSpawn)
+	for _, want := range []string{
+		"do NOT push an empty or \"retrigger CI\" commit",
+		"the hive re-runs the failed jobs itself",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in %q", want, s)
+		}
+	}
+}
+
+// hivecommons/hive#23086: a fix-pr task_complete freed the fix slot but left
+// nothing in the activity feed or the audit log, so finished rework looked
+// stuck. A fix pushed proactively and one handed out on `ready` each book
+// exactly one fix-attempt row in both, with the task and PR, and never a
+// "completed" row, a relay_task_completed or a cleared primary task.
+func TestFixTaskCompleteRecordsActivityAndAuditOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ready bool
+	}{{"proactive", false}, {"ready", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub, _ := covK2Hub(t)
+			if err := saveContributorProfile(&ContributorProfile{GitHubUsername: "alice", TrustTier: "contributor"}); err != nil {
+				t.Fatal(err)
+			}
+			got := captureFixDispatch(hub)
+			fixPRStates(hub, nil)
+			var c *ContributorConnection
+			var taskID string
+			if tc.ready {
+				hub.Nudge(context.Background(), bareNudge(20))
+				c = fixConn(hub, "alice", fixCaps(capFixPRInterrupt), time.Now())
+				msg := hub.selectFixTask(c)
+				if msg == nil || msg.Kind != taskKindFixPR {
+					t.Fatalf("selectFixTask = %+v, want a fix-pr task", msg)
+				}
+				taskID = msg.TaskID
+			} else {
+				c = fixConn(hub, "alice", fixCaps(capFixPRInterrupt), time.Now())
+				hub.Nudge(context.Background(), bareNudge(20))
+				if len(*got) != 1 {
+					t.Fatalf("proactive dispatches = %d, want 1", len(*got))
+				}
+				taskID = (*got)[0].TaskID
+			}
+			primary := &WSTaskAssign{TaskID: "alice-primary", Kind: "issue", Repo: "hivecommons/hive", Number: 7}
+			c.mu.Lock()
+			c.cliBackend, c.model = "codex", "gpt-5-codex"
+			c.currentTask = primary
+			c.mu.Unlock()
+
+			s := &wsSession{h: hub, contributor: c}
+			s.handleTaskComplete(WSMessage{Type: "task_complete", TaskID: taskID})
+			if hub.completeFixTask(c, taskID, "") {
+				t.Fatal("a settled fix task must not settle again")
+			}
+
+			if st := hub.FixQueueStatus("alice"); st.InFlight != 0 {
+				t.Fatalf("fix slot not released: %+v", st)
+			}
+			c.mu.Lock()
+			_, held := c.fixTasks[taskID]
+			cur := c.currentTask
+			c.mu.Unlock()
+			if held || cur != primary {
+				t.Fatalf("held=%v currentTask=%+v, want fix dropped and primary kept", held, cur)
+			}
+
+			var rows []ActivityEntry
+			hub.activityMu.RLock()
+			for _, e := range hub.activity {
+				if e.Action == "completed" {
+					t.Errorf("fix attempt booked as completed: %+v", e)
+				}
+				if e.Action == activityFixAttemptFinished {
+					rows = append(rows, e)
+				}
+			}
+			hub.activityMu.RUnlock()
+			if len(rows) != 1 {
+				t.Fatalf("fix-attempt activity rows = %d, want 1", len(rows))
+			}
+			if e := rows[0]; e.Username != "alice" || !strings.Contains(e.Task, taskID) ||
+				!strings.Contains(e.Task, "hivecommons/hive#20") || e.CLI != "codex" || e.Model != "gpt-5-codex" {
+				t.Errorf("activity row = %+v", e)
+			}
+
+			if n := len(relayAuditEntries(t, hub, agentaudit.AuditRelayTaskCompleted)); n != 0 {
+				t.Errorf("relay_task_completed rows = %d, want 0", n)
+			}
+			audit := relayAuditEntries(t, hub, agentaudit.AuditRelayFixTaskFinished)
+			if len(audit) != 1 {
+				t.Fatalf("%s rows = %d, want 1", agentaudit.AuditRelayFixTaskFinished, len(audit))
+			}
+			if a := audit[0]; a.User != "alice" || a.Repo != "hivecommons/hive" || a.Target != 20 {
+				t.Errorf("audit row = %+v", a)
+			}
+			for _, want := range []string{"task=" + taskID, "kind=fix-pr", "prs=hivecommons/hive#20", "backend=codex", "model=gpt-5-codex"} {
+				if !strings.Contains(audit[0].Detail, want) {
+					t.Errorf("audit detail %q missing %q", audit[0].Detail, want)
+				}
+			}
+		})
+	}
+}
+
+// Follow-up to hivecommons/hive#23837 discussion r4911100988: a fix handed
+// out on an earlier socket (the 1006 flap) is scheduler-only on the new
+// connection — not in its fixTasks — yet fixTaskHeldForComplete must peek
+// it and completeFixTask must settle it with the PRs (in dispatch order)
+// and dispatch time rebuilt from the scheduler entry, exactly once.
+func TestFixTaskSchedulerOnlySettlesWithDispatchPRs(t *testing.T) {
+	hub, _ := covK2Hub(t)
+	if err := saveContributorProfile(&ContributorProfile{GitHubUsername: "alice", TrustTier: "contributor"}); err != nil {
+		t.Fatal(err)
+	}
+	fixPRStates(hub, nil)
+	got := captureFixDispatch(hub)
+	c1 := fixConn(hub, "alice", fixCaps(capFixPRInterrupt), time.Now())
+	cause := fixqueue.Cause{Check: "build", Signature: "boom"}
+	opened := time.Now().Add(-time.Hour)
+	hub.fixQueue().Enqueue("alice", fixqueue.Item{Repo: "org/r", Number: 20, OpenedAt: opened, Cause: cause})
+	hub.fixQueue().Enqueue("alice", fixqueue.Item{Repo: "org/r", Number: 21, OpenedAt: opened, Cause: cause})
+	hub.dispatchFixes([]*ContributorConnection{c1}, false)
+	if len(*got) != 1 {
+		t.Fatalf("dispatches = %d, want one coalesced fix", len(*got))
+	}
+	taskID := (*got)[0].TaskID
+	if len((*got)[0].FixPRs) != 2 || (*got)[0].FixPRs[0].Number != 20 || (*got)[0].FixPRs[1].Number != 21 {
+		t.Fatalf("dispatch FixPRs = %+v, want org/r#20 then org/r#21", (*got)[0].FixPRs)
+	}
+
+	// The relay reconnects on a new socket that never saw the assignment.
+	hub.mu.Lock()
+	delete(hub.connections, c1.connID)
+	hub.mu.Unlock()
+	c2 := fixConn(hub, "alice", fixCaps(capFixPRInterrupt), time.Now())
+	if hub.fixTaskOnConnection(c2, taskID) {
+		t.Fatal("scheduler-only fix must not read as held on the new connection")
+	}
+	if !hub.fixTaskHeldForComplete(c2, taskID) {
+		t.Fatal("fixTaskHeldForComplete must peek the scheduler-only fix")
+	}
+	if hub.fixTaskHeldForComplete(c2, "fix-alice-999") {
+		t.Fatal("unknown task must not read as held for complete")
+	}
+
+	if !hub.completeFixTask(c2, taskID, "") {
+		t.Fatal("completeFixTask must settle the scheduler-only fix")
+	}
+	if hub.completeFixTask(c2, taskID, "") {
+		t.Fatal("a settled scheduler-only fix must not settle again")
+	}
+	if st := hub.FixQueueStatus("alice"); st.InFlight != 0 || st.Queued != 0 {
+		t.Fatalf("dispatch should be settled: %+v", st)
+	}
+
+	var rows []ActivityEntry
+	hub.activityMu.RLock()
+	for _, e := range hub.activity {
+		if e.Action == activityFixAttemptFinished {
+			rows = append(rows, e)
+		}
+	}
+	hub.activityMu.RUnlock()
+	if len(rows) != 1 {
+		t.Fatalf("fix-attempt activity rows = %d, want 1", len(rows))
+	}
+	if want := "org/r#20, org/r#21"; !strings.Contains(rows[0].Task, want) {
+		t.Errorf("activity task %q missing prs in dispatch order %q", rows[0].Task, want)
+	}
+	audit := relayAuditEntries(t, hub, agentaudit.AuditRelayFixTaskFinished)
+	if len(audit) != 1 {
+		t.Fatalf("%s rows = %d, want 1", agentaudit.AuditRelayFixTaskFinished, len(audit))
+	}
+	if a := audit[0]; a.User != "alice" || a.Repo != "org/r" || a.Target != 20 {
+		t.Errorf("audit row = %+v, want alice org/r#20 (first dispatch item)", a)
+	}
+	for _, want := range []string{"task=" + taskID, "kind=fix-pr", "prs=org/r#20 org/r#21"} {
+		if !strings.Contains(audit[0].Detail, want) {
+			t.Errorf("audit detail %q missing %q", audit[0].Detail, want)
+		}
+	}
+}
+
+// hivecommons/hive#24841: the queue is global but the slots are per relay. A
+// fix held by one relay must not fill another single-slot relay's slot.
+func TestFixQueueOtherContributorsFixDoesNotFillMySlot(t *testing.T) {
+	hub, _ := covK2Hub(t)
+	now := time.Now()
+	a := fixConn(hub, "alice", fixCaps(capFixPRInterrupt), now)
+	b := fixConn(hub, "bob", fixCaps(capFixPRInterrupt), now)
+	hub.fixQueue().Enqueue("", fixqueue.Item{Repo: "org/r", Number: 1, Title: "one", Cause: fixqueue.Cause{Signature: "check-failing:a"}})
+	if msg := hub.selectFixTask(a); msg == nil || msg.Kind != taskKindFixPR {
+		t.Fatalf("alice should take the first fix: %+v", msg)
+	}
+
+	// Empty queue: bob takes ordinary work, not fix_pr_in_flight.
+	if msg := hub.selectFixTask(b); msg != nil {
+		t.Fatalf("bob with nothing queued should fall through to issues: %+v", msg)
+	}
+
+	hub.fixQueue().Enqueue("", fixqueue.Item{Repo: "org/r", Number: 2, Title: "two", Cause: fixqueue.Cause{Signature: "check-failing:b"}})
+	msg := hub.selectFixTask(b)
+	if msg == nil || msg.Kind != taskKindFixPR || msg.Number != 2 {
+		t.Fatalf("bob should be assigned the queued fix: %+v", msg)
+	}
+
+	// A relay that holds a fix in its only slot still waits (#22181).
+	hub.fixQueue().Enqueue("", fixqueue.Item{Repo: "org/r", Number: 3, Title: "three", Cause: fixqueue.Cause{Signature: "check-failing:c"}})
+	if msg := hub.selectFixTask(a); msg == nil || msg.Reason != taskUnavailableFixInFlight {
+		t.Fatalf("alice holds her slot, new work must wait: %+v", msg)
 	}
 }

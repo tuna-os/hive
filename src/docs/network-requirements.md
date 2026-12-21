@@ -39,13 +39,30 @@ Reverse proxies, Routes, and Ingresses must preserve HTTP upgrade headers and lo
 | Notification endpoints | Optional | `ntfy`, Slack webhooks, and Discord webhooks/bot API only when configured. |
 | `discord.com` / Discord webhook hosts | Optional | Required when `notifications.discord.webhook`, `notifications.discord.factory_webhook`, or the Discord bot integration is configured. |
 | Container/image registries | Deployment/auto-update | Pull hive images, watchtower updates, and any inference backend images. |
-| npm/GitHub for caveman mode | Optional | `npx github:JuliusBrussee/caveman#...` runs when `caveman_mode` is enabled for supported backends. |
+| `codeload.github.com`, GitHub, npm | Optional | Caveman mode uses a pinned HTTPS archive for the Claude, Copilot, and Gemini installer. Goose, Codex, and Aider use npm's `skills` CLI to fetch a GitHub tag. |
 | Kubernetes API | In-cluster spokes/hub | Used for health/provisioning/route discovery when those features are configured. |
 | Login provider issuers | Hub with multi-provider login | GitHub OAuth endpoints, plus the OIDC issuer/JWKS hosts for each configured provider (e.g. `accounts.google.com`, `login.microsoftonline.com`, `sso.redhat.com`, or your IBMid/custom issuer). |
 | OCI Object Storage (`objectstorage.<region>.oraclecloud.com`) | Hub running DR backups | Only when the opt-in backup CronJob is deployed; see [backup-restore.md](backup-restore.md). |
 | `api.deepgram.com:443` | Spokes with Inbox transcription via Deepgram | Only when `inbox.transcription.enabled` is true and the provider is (or `auto` resolves to) `deepgram`. The hive process itself (not an agent) uploads recording audio to Deepgram under the owner's own key, so it does not go through the agent MITM proxy; the hive also downloads the audio from the source's audio host (for Plaud, its presigned CDN link). See [inbox-transcription.md](inbox-transcription.md). |
 | `generativelanguage.googleapis.com:443` | Spokes with Inbox transcription via Gemini | Only when `inbox.transcription.enabled` is true and the provider is (or `auto` resolves to) `gemini`. The hive process sends the recording to the Gemini API under the hive's own Gemini key (inline, or through the Files API for large recordings, deleted after the run). See [inbox-transcription.md](inbox-transcription.md). |
 | `huggingface.co:443`, `*.hf.co:443` | Spokes with Inbox transcription via the built-in whisper | Only on the first whisper run, to download the pinned ggml model (about 148 MB for `base.en`) into `/data/models/whisper`. Nothing afterwards: decoding and transcription run on the hive with no network. Air-gapped hives pre-seed the model and set `HIVE_WHISPER_MODEL_DOWNLOAD=false`. See [inbox-transcription.md](inbox-transcription.md). |
+
+## Hub outbound hosts
+
+A hub (`HIVE_MODE=hub`) calls these hosts itself. An operator who denies the hub's egress by default can use this list to decide what to allow and what to switch off.
+
+| Destination | Hub feature | Can it be turned off? |
+| --- | --- | --- |
+| `api.github.com` | Release tracking: the branch-tip SHA poll (every 2 minutes per tracked branch), the repository branch list, commit messages, commit dates and compare counts for the channel rows and "behind" badges, and the stable-promotion workflow runs. | Yes: `HIVE_HUB_RELEASE_TRACKING_DISABLED=true` stops the SHA poll, image-branch discovery, the release-channel resolver (including its commit messages, dates and compare counts) and the stable-promotion status reads. |
+| `ghcr.io` | Release tracking: release-channel resolution (`stable`, `candidate`, `edge`), image-branch discovery from the `<branch>-latest` tags, and image checks before an upgrade rollout. | Yes, the release-tracking reads stop with `HIVE_HUB_RELEASE_TRACKING_DISABLED=true`. After a failed channel resolve or image-branch lookup the hub waits about 60 seconds before it asks again ([#19725](https://github.com/hivecommons/hive/issues/19725)). |
+| `github.com` | The image-pulls snapshot (the `hivecommons/hive` package page), taken when a release line's SHA advances. GitHub OAuth login when GitHub sign-in is configured. | The snapshot stops with `HIVE_HUB_RELEASE_TRACKING_DISABLED=true`, because it only runs when release tracking finds a new SHA. Login is needed only for GitHub sign-in. |
+| `raw.githubusercontent.com` | Release notes shown on the dashboard. | Fetched on demand when the release notes are opened. |
+| `api.github.com` (workflow marketplace) | The nightly marketplace refresh and its first-boot seed. | Yes: `HIVE_HUB_MARKETPLACE_DISABLED=true`. |
+| `api.github.com` (`hivecommons/benchmarks`) | The hourly commit of spoke benchmark records. | Only runs when spokes send benchmark records. |
+| Login provider issuers | OpenID Connect and GitHub sign-in. | Needed for the providers you configure. |
+| Kubernetes API, OCI Object Storage, NPS relay | Provisioning, DR backups and the NPS relay pull. | Each only when configured. |
+
+With `HIVE_HUB_RELEASE_TRACKING_DISABLED=true` the dashboard shows "Release tracking is off" in place of the latest-image and channel rows, hides the image-pulls chart, the hub's `auto` upgrade checkbox, the `hub upgrades` kill switch, and the Upgrade buttons and spinners that would otherwise wait for a latest version, and neither the hub nor its spokes get an auto-upgrade target from the hub. Leave it unset if you rely on hub-driven upgrades. The `spoke upgrades` kill switch stays on a hosted hub, where it still refuses branch switches and digest unpins on provisioned hives; it is hidden on a hub with `HIVE_HUB_MODE=self-hosted`, which provisions no hives. A switch that is already paused stays visible either way, so it can be resumed ([#20253](https://github.com/hivecommons/hive/issues/20253)).
 
 ## Egress through a corporate forward proxy
 
@@ -77,7 +94,11 @@ network:
 or via environment (`HIVE_UPSTREAM_PROXY_URL`, comma-separated
 `HIVE_UPSTREAM_PROXY_HOSTS`, `HIVE_NO_PROXY`), which overrides the file block.
 When neither is set, standard `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` apply to
-every host. `hosts` patterns: exact host, `*.domain` (subdomains only),
+every host. If the proxy re-signs traffic with its own CA (a TLS-bridging
+proxy such as rossoctl's cortex), set `ca_file` (or
+`HIVE_UPSTREAM_PROXY_CA_FILE`) to a PEM bundle; the MITM proxy then trusts it,
+in addition to the system roots, on chained TLS legs. An unreadable bundle is
+logged at boot and the whole block is ignored. `hosts` patterns: exact host, `*.domain` (subdomains only),
 `.domain` (domain and subdomains), IP literal, CIDR, or `*`; empty means every
 host not listed in `no_proxy`. Hosts outside the rules keep the direct path.
 Limitation: for `git`, only exact-host patterns can be expressed as per-URL
@@ -138,6 +159,27 @@ is never touched. A spoke that cannot patch itself (missing get/patch on
 `deployments/hive`) logs a WARN, as does the hub sweep when it cannot read or
 patch a Deployment. Non-hub (standalone) deployments add the same
 `hostAliases` block to their own pod spec.
+
+## Restricting tunnelled agent egress (opt-in)
+
+Agent traffic to hosts the proxy does not inspect is tunnelled to any globally
+routable address by default. To narrow that, set allow and deny patterns (the
+`hosts` grammar above) under `network.tunnel_egress` in `hive.yaml`:
+
+```yaml
+network:
+  tunnel_egress:
+    allow: [".pypi.org", "files.pythonhosted.org"]
+    deny: ["203.0.113.0/24"]
+```
+
+Unset is today's behaviour. Patterns match the host the agent named or the
+address it resolved to; `deny` wins, and a non-empty `allow` refuses every
+other tunnelled destination. Refusals are answered `403`, logged, counted and
+audited. When `network.upstream_proxy` chains the tunnel, the corporate proxy
+resolves the name, so only the host the agent named is matched; an IP or CIDR
+`deny` cannot catch a hostname that resolves into it. See [security-model.md](security-model.md#5-network-and-credentials)
+("Operator egress policy for uninspected tunnels") for the full semantics.
 
 ## Firewall recommendations
 

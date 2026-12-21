@@ -236,10 +236,36 @@
       }
       return affected;
     }
+    function ocExplainRevealedSection(section, bySkin) {
+      const navText = document.querySelector(`.oc-nav-item[data-section="${section}"] .oc-nav-text`);
+      const label = (navText && navText.textContent.trim()) || section;
+      let source = '';
+      if (bySkin) {
+        const eff = (window.hiveSkinState && window.hiveSkinState.payload && window.hiveSkinState.payload.effective) || {};
+        source = eff.name || eff.id || 'This skin';
+      } else {
+        source = 'Your current view';
+      }
+      if (typeof showToast !== 'function') return;
+      const opts = typeof openSkinCoach === 'function'
+        ? { actionLabel: 'Change skin', onAction: openSkinCoach }
+        : undefined;
+      showToast(`${source} hides ${label}. Showing it for this session.`, 'info', opts);
+    }
     function ocNavigate(section, skipScroll) {
       section = dashboardAliasSectionId(section);
+      if (typeof hiveSkinCoachRecordSection === 'function') hiveSkinCoachRecordSection(section);
       if (dashboardFeatureSectionHidden(section)) return;
       if (dashboardSectionHidden(section)) dashboardSetSectionHidden(section,false);
+      // A skin (basic-view's only-view) or the experience layer may hide this
+      // destination. The sidebar entry is still shown, so a click is an explicit
+      // request: reveal the section for the session and say why it was hidden.
+      // Without this the click scrolled to a display:none card and looked broken.
+      const hiddenBySkin = typeof hiveSkinSectionHidden === 'function' && hiveSkinSectionHidden(section);
+      const hiddenByLayer = typeof hiveExperienceSectionHidden === 'function' && hiveExperienceSectionHidden(section);
+      if (hiddenBySkin && typeof hiveSkinRevealSection === 'function') hiveSkinRevealSection(section);
+      if (hiddenByLayer && typeof hiveExperienceRevealSection === 'function') hiveExperienceRevealSection(section);
+      if (hiddenBySkin || hiddenByLayer) ocExplainRevealedSection(section, hiddenBySkin);
       _ocSelectedAgent = null;
       history.replaceState(null, '', window.hiveURLWithHash ? window.hiveURLWithHash('#section-' + section) : '#section-' + section);
       ocStopPanePoll();
@@ -423,7 +449,20 @@
       if (!detail) return;
       const mode = behavior || 'smooth';
       const targetY = () => Math.max(0, detail.getBoundingClientRect().top + window.scrollY - OC_TOPBAR_HEIGHT);
-      ocSettleScroll(targetY, () => window.scrollTo({ top: targetY(), behavior: mode }), OC_SCROLL_SETTLE_MS, null);
+      // Hand the detail to the settle helper as its anchor. captureScrollAnchor
+      // pins it for the whole hold, so a repaint that lands mid-flight measures
+      // the target's own offset instead of whichever section (or #24050 tracker
+      // row) happens to be under the viewport — the latter would read the
+      // in-flight scroll as anchor drift and drag the reader backwards.
+      ocSettleScroll(targetY, () => window.scrollTo({ top: targetY(), behavior: mode }), OC_SCROLL_SETTLE_MS, detail);
+    }
+
+    // True while ocSettleScroll owns the scroll position. Every render-time
+    // anchor restore must stand down for the duration: the settle loop already
+    // recomputes the target's document Y each frame and re-issues the scroll,
+    // so an anchor captured before the click only competes with it.
+    function ocScrollSettleActive() {
+      return !!_ocScrollSettleCancel;
     }
 
     function ocSelectAgent(name) {
@@ -575,7 +614,7 @@
       return `
         <div class="oc-detail-fields">
           <div class="oc-detail-field"><div class="label" title="${isInferenceBackendName(a.cli) ? 'Inference backend (self-hosted model server)' : 'The CLI backend running this agent (e.g. claude, copilot, gemini)'}">${isInferenceBackendName(a.cli) ? 'Method' : 'CLI'}</div><div class="value">${isInferenceBackendName(a.cli) ? backendLabel(a.cli) : esc(a.cli || '—')}${(a.pinnedBoth || a.pinnedCli) ? ` <span data-action="togglePin" data-agent="${esc(a.name)}" data-pin-type="cli" data-unpin="true" style="cursor:pointer" title="Unpin CLI">📌</span>` : ` <span data-action="togglePin" data-agent="${esc(a.name)}" data-pin-type="cli" data-unpin="false" style="cursor:pointer;opacity:0.3" title="Pin CLI">📌</span>`}</div></div>
-          <div class="oc-detail-field"><div class="label" title="The LLM model powering this agent. Governor may change it based on budget.">Model</div><div class="value">${esc(a.model || '—')}${(a.pinnedBoth || a.pinnedModel) ? ` <span data-action="togglePin" data-agent="${esc(a.name)}" data-pin-type="model" data-unpin="true" style="cursor:pointer" title="Unpin model">📌</span>` : ` <span data-action="togglePin" data-agent="${esc(a.name)}" data-pin-type="model" data-unpin="false" style="cursor:pointer;opacity:0.3" title="Pin model">📌</span>`}</div></div>
+          <div class="oc-detail-field"><div class="label" title="The LLM model powering this agent. Governor may change it based on budget.">Model</div><div class="value">${esc(modelDisplayName(a.cli, a.model) || '—')}${(a.pinnedBoth || a.pinnedModel) ? ` <span data-action="togglePin" data-agent="${esc(a.name)}" data-pin-type="model" data-unpin="true" style="cursor:pointer" title="Unpin model">📌</span>` : ` <span data-action="togglePin" data-agent="${esc(a.name)}" data-pin-type="model" data-unpin="false" style="cursor:pointer;opacity:0.3" title="Pin model">📌</span>`}</div></div>
           <div class="oc-detail-field"><div class="label" title="Time between governor kicks in the current mode. Configured per mode (idle/quiet/busy/surge).">Interval</div><div class="value">${isOnDemand ? 'on demand' : isPaused ? 'paused' : isOff ? esc(agentCadenceOffLabel()) : esc(agentCadenceDisplay(a))}</div></div>
           <div class="oc-detail-field"><div class="label" title="When the governor last kicked (sent a work prompt to) this agent. A kicked work pass often keeps running long after this time — terminal activity between kicks is normally the previous pass still working, not an off-schedule run.">Last Kick</div><div class="value">${esc(agentKickDisplay(a.lastKick, a.lastKickAt))}</div></div>
           <div class="oc-detail-field"><div class="label" title="Which house style the last kick carried: repo (HIVE_STYLE.md in the managed repo), hive (project.style / style_file) or built-in.">Style</div><div class="value">${styleSourceHtml(a)}</div></div>
@@ -675,6 +714,7 @@
       // The fingerprint guards the fields only the full template renders
       // (method/model/pins): without it a CLI or model switch stayed stale
       // in the focused panel until a hard refresh.
+      refreshKickOutcomes(a.name);
       const cfgSig = [a.cli || '', a.model || '', a.pinnedCli ? 1 : 0, a.pinnedModel ? 1 : 0, a.pinnedBoth ? 1 : 0, a.displayName || '', a.emoji || '', a.color || '', JSON.stringify(a.subAgentModels || []), agentToggleGateReason()].join('|');
       if (existingSummary && detail.dataset.agent === a.name && detail.dataset.cfgSig === cfgSig) {
         if (a.detailSummary) {
@@ -873,10 +913,14 @@
         </div>
         ${agentNowHtml(a)}
         <div class="oc-detail-blockers">${agentBlockerLineHtml(a)}${neverScheduledChipHtml(a, a.name)}${repeatFailureLineHtml(a)}</div>
-        ${credentialBridgeHintHtml(a)}${terminalCopyHintHtml(needsLoginDown, agentSessionUnavailable(a), a.name, a.loginURL, a.backendAuthStatus, a.backendAuthLastError, a.statusEvidence, a.inferenceLastError)}
+        ${credentialBridgeHintHtml(a)}${terminalCopyHintHtml(needsLoginDown, agentSessionUnavailable(a), a.name, a.loginURL, a.backendAuthStatus, a.backendAuthLastError, a.statusEvidence, a.inferenceLastError, agentProviderFleetLoggedIn(a, (window._lastStatus && Array.isArray(window._lastStatus.ownerProviderLogins)) ? window._lastStatus.ownerProviderLogins : []))}
         ${ocDetailFieldsHtml(a, isPaused, isOff, isOnDemand)}
         ${subAgentModelsHtml(a)}
         <div class="oc-detail-indicators">${agentIndicators(a.name)}</div>
+        <section class="kick-outcomes" data-agent="${esc(a.name)}" aria-label="Recent kick outcomes">
+          <h3>Recent kick outcomes</h3>
+          <div class="kick-outcomes-body"><p class="text-muted">Loading kick outcomes…</p></div>
+        </section>
         <div class="oc-detail-summary-wrap">
           <div class="oc-detail-summary" id="oc-summary-scroll">${(a.detailSummary || a.liveSummary) ? escBlock(a.detailSummary || a.liveSummary) : '<span class="text-muted">No activity summary</span>'}</div>
           <button class="oc-summary-follow-btn" id="oc-summary-follow" title="Follow new output" data-action="ocSummaryResumeTail">⬇</button>
@@ -887,6 +931,7 @@
         </div>
       `;
 
+      refreshKickOutcomes(a.name);
       const summaryEl = document.getElementById('oc-summary-scroll');
       const followBtn = document.getElementById('oc-summary-follow');
       if (summaryEl) {

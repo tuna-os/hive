@@ -140,9 +140,11 @@ func TestDecisionCarrierRefusesOtherHeadChanges(t *testing.T) {
 		compares map[string]*gh.CommitsComparison
 	}{
 		{
+			// The walk reaches the content commit and reads it: only
+			// definite answers are memoised, so the fixture serves it.
 			name:     "content commit pushed, then base merged",
-			commits:  map[string]*gh.RepositoryCommit{newHead: refreshCommit(newHead, app, content, baseTip)},
-			compares: map[string]*gh.CommitsComparison{"v5..." + oldHead: refreshCompare("0ld", same...), "v5..." + newHead: refreshCompare(baseTip, changed...)},
+			commits:  map[string]*gh.RepositoryCommit{newHead: refreshCommit(newHead, app, content, baseTip), content: refreshCommit(content, app, oldHead)},
+			compares: map[string]*gh.CommitsComparison{"v5..." + oldHead: refreshCompare("0ld", same...), "v5..." + newHead: refreshCompare(baseTip, changed...), "v5..." + content: refreshCompare("0ld", changed...)},
 		},
 		{
 			name:     "base merged but the diff changed with it",
@@ -444,6 +446,44 @@ func TestSameChangedFilesToleratesShiftedHunksOutsideDotGitHub(t *testing.T) {
 	} {
 		if sameChangedFiles(tc[0], tc[1]) {
 			t.Errorf("%s: a different blob must not compare equal here", name)
+		}
+	}
+}
+
+// A failed commit or compare read is not an answer: it is asked again on the
+// next call instead of standing as "not a refresh" for that head pair.
+func TestHeadIsBaseRefreshOfDoesNotMemoiseAFailedRead(t *testing.T) {
+	const oldHead, newHead, app = "aaaa", "bbbb", "kubestellar-hive[bot]"
+	api := &fakeBaseRefreshRepos{}
+	checker := &BaseRefreshChecker{}
+	if ok, definite := checker.CheckBaseRefresh(context.Background(), api, "hivecommons", "hive", 15649, "v5", oldHead, newHead, app); ok || definite {
+		t.Fatalf("CheckBaseRefresh = (%v, %v) on a failed read, want (false, false)", ok, definite)
+	}
+	if _, seen := checker.Known("hivecommons", "hive", 15649, oldHead, newHead); seen {
+		t.Fatal("a failed read was memoised")
+	}
+	calls := api.calls
+	checker.HeadIsBaseRefreshOf(context.Background(), api, "hivecommons", "hive", 15649, "v5", oldHead, newHead, app)
+	if api.calls == calls {
+		t.Fatal("the failed read was not asked again")
+	}
+}
+
+// hivecommons/hive#23353: a decision carried over one refresh and then
+// over the next keeps naming the head the person decided on, so the review
+// gate can still read the swarm verdict that decision answered.
+func TestDecisionCarrierSequentialCarriesKeepDecidedHead(t *testing.T) {
+	const app = "kubestellar-hive[bot]"
+	api, _ := refreshChain(2, 0, app)
+	store := review.NewHumanChangeRequests("")
+	if err := store.Record(review.HumanChangeRequest{Repo: "hivecommons/hive", Number: 23353, HeadSHA: "aaaa", Source: review.HumanChangeRequestSourceDecision, SourceID: 1, Actor: "clubanderson", Body: "approve", Kind: review.HumanChangeRequestKindApprove}); err != nil {
+		t.Fatal(err)
+	}
+	carrier := &DecisionCarrier{Store: store, API: api, AppBotLogin: app, Checker: &BaseRefreshChecker{}}
+	for _, head := range []string{"h1", "h2"} {
+		got, ok := carrier.Carry(context.Background(), "hivecommons", "hive", 23353, "v5", head)
+		if !ok || got.HeadSHA != head || got.CarriedFromHead != "aaaa" || !got.IsApproval() {
+			t.Fatalf("carry to %s = %+v, %v; want the approval carried, still naming aaaa", head, got, ok)
 		}
 	}
 }

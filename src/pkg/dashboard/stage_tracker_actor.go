@@ -125,8 +125,13 @@ func stageTrackerAuthorActorKind(author, authorKind string) string {
 
 // stageTrackerBotWhy says why nobody in the hive fixes a bot's PR.
 func stageTrackerBotWhy(author string) string {
-	return "bot-authored PR (@" + author + ") — the hive does not fix bot PRs; it waits for the bot's next run to replace it"
+	return "bot-authored PR (@" + author + ") — " + stageTrackerBotWaitWords
 }
+
+// stageTrackerBotWaitWords is what a foreign bot's PR waits on, shared by
+// the caption (stageTrackerBotWhy) and the 070 finisher reason
+// (stageTrackerSetFinisher) so the two cannot drift.
+const stageTrackerBotWaitWords = "the hive does not fix bot PRs; it waits for the bot's next run to replace it"
 
 // stageTrackerStageActor derives the row's actor from its finished fields.
 // Issues at 030/040 and mirrored issues inherit their covering PR's actor
@@ -180,6 +185,14 @@ func stageTrackerStageActorOf(it StageTrackerItem, workers map[string]stageTrack
 	case stagelabels.Actionable:
 		if it.OpenChildren > 0 {
 			return set(StageActorNone, "", stageTrackerTrackingWhy(it.OpenChildren))
+		}
+		if reason := stageTrackerFiledForHelpStuckReason(it); reason != "" {
+			return set(StageActorHuman, "", reason)
+		}
+		if it.FiledForHelp != "" {
+			// The filer-only claim block (#17299): other agents may still
+			// claim it, so the next move stays the hive's.
+			return set(StageActorHive, "", stageTrackerFiledForHelpWaitWhy(it, now))
 		}
 		return set(StageActorHive, "", "waiting for the scanner to pick it up")
 	case stagelabels.TriageNeeded:
@@ -235,6 +248,11 @@ func stageTrackerStageActorOf(it StageTrackerItem, workers map[string]stageTrack
 	case stagelabels.PreMergeSoak:
 		return set(StageActorHive, "", "automerge lane — the pre-merge soak window is running")
 	case stagelabels.MergeQueue:
+		if nativeQueuedReason(it.Reason) {
+			// GitHub's merge queue (it acts as a GitHub bot) merges it, not
+			// the hive, whoever queued it.
+			return set(StageActorBot, "", stageTrackerNativeQueuedWhy)
+		}
 		return set(StageActorHive, "", "in the merge queue — tide or the merge window takes it")
 	}
 	return set(StageActorNone, "", "no stage recorded yet")
@@ -249,6 +267,10 @@ func stageTrackerHumanReason(it StageTrackerItem, a *StageTrackerActor) string {
 	}
 	stage := stageByNumber(it.Stage)
 	switch stage {
+	case stagelabels.Actionable:
+		if stageTrackerFiledForHelpStuckReason(it) != "" {
+			return stageTrackerClipReason(stageTrackerFiledForHelpHumanReason(it))
+		}
 	case stagelabels.NeedsDecision, stagelabels.IssueNeedsDecision:
 		if step, _ := stageTrackerUnauthorized(it.Reason); step != "" {
 			return stageTrackerClipReason("hive may not " + step)
@@ -261,6 +283,9 @@ func stageTrackerHumanReason(it StageTrackerItem, a *StageTrackerActor) string {
 			return w
 		}
 	case stagelabels.Fixing, stagelabels.NeedsAuthor, stagelabels.ReturnedToContributor:
+		if stage == stagelabels.Fixing && stageTrackerHiveFixStalledReason(it) != "" {
+			return stageTrackerHiveFixStalledAsk
+		}
 		if a != nil && a.Login != "" {
 			if stage == stagelabels.Fixing {
 				return stageTrackerClipReason("@" + a.Login + " must push a fix")
@@ -313,6 +338,9 @@ func stageTrackerClipReason(s string) string {
 // stageTrackerDecisionWhy: the clause after "a human decision is owed" —
 // the lane reason humanized ("workflow path"), else the asker's question.
 func stageTrackerDecisionWhy(it StageTrackerItem) string {
+	if len(it.ChangesAddressedBy) > 0 {
+		return changesAddressedWord
+	}
 	if it.SentinelNotice && it.DecisionNeeded != nil && it.DecisionNeeded.AskedBy == decisionAskedByReviewer {
 		if question := strings.TrimSpace(it.DecisionNeeded.Question); question != "" {
 			return "reviewer question: " + question
@@ -343,6 +371,19 @@ func stageTrackerAuthorStageActor(a *StageTrackerActor, it StageTrackerItem, sta
 	case StageActorHive:
 		if w, ok := stageTrackerWorkerOn(workers, it.Repo, it.Number); ok {
 			a.Login, a.Why = w.Agent, stageTrackerWorkerWhy(w, now)
+			return a
+		}
+		if reason := stageTrackerHiveFixStalledReason(it); reason != "" {
+			// Stalled at 070 with no hive repair path open: the your-turn
+			// decision put it on a person (ownership_hive_fix_stalled.go).
+			a.Kind, a.Login, a.Why = StageActorHuman, "", reason
+			return a
+		}
+		if reason := stageTrackerHiveFixDeferredReason(it); reason != "" {
+			// Stalled at 070 with its red deferred to an open shared-CI
+			// incident or to external CI: nobody re-kicks it until that
+			// lifts (ownership_hive_fix_stalled.go).
+			a.Kind, a.Login, a.Why = StageActorNone, "", reason
 			return a
 		}
 		if stage == stagelabels.Fixing {
@@ -470,6 +511,9 @@ func stageTrackerResolveActors(items []StageTrackerItem) {
 				lead = lp
 				break
 			}
+		}
+		if lead.StageActor == nil && it.Actor == "its PR" && it.Stage == stagelabels.Actionable.Number() && prs[it.Repo+"#"+strconv.Itoa(lead.Number)] == nil {
+			it.StageActor = &StageTrackerActor{Kind: StageActorNone, Since: it.StageSince, Why: "covered by PR #" + strconv.Itoa(lead.Number) + ", which is not in this snapshot"}
 		}
 		if lead.StageActor != nil {
 			cp := *lead.StageActor

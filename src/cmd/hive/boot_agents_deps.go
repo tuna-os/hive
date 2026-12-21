@@ -5,11 +5,12 @@ import (
 	"log/slog"
 	"os"
 
-	"github.com/hivecommons/hive/crux/api/callback"
+	"github.com/hivecommons/crux/api/callback"
 
-	"github.com/hivecommons/hive/crux"
-	cruxconfig "github.com/hivecommons/hive/crux/config"
-	cruxruntime "github.com/hivecommons/hive/crux/runtime"
+	"github.com/hivecommons/crux"
+	cruxconfig "github.com/hivecommons/crux/config"
+	"github.com/hivecommons/crux/rossoctl"
+	cruxruntime "github.com/hivecommons/crux/runtime"
 
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
@@ -53,6 +54,8 @@ type bootAgentsDeps struct {
 	// Fakes keep the real in-process runtime (construction is pure) and
 	// substitute only when asserting the unavailable-mode exit.
 	newRuntime func(cfg cruxconfig.RuntimeConfig, opts ...cruxruntime.Option) (hostedRuntime, error)
+	// registerRossoctl is registerRossoctl; called only when rossoctl.enabled.
+	registerRossoctl func(rossoctl.Endpoints)
 	// startHiveCallback serves the hive capabilities to a sidecar runtime
 	// over the callback endpoint (crux/api/callback). Only called when
 	// CRUX_MODE=sidecar; fakes record the capability set.
@@ -64,6 +67,9 @@ type bootAgentsDeps struct {
 	// exit terminates the process when no runtime can be built. os.Exit in
 	// production; fakes record it.
 	exit func(code int)
+	// startForgeRequestRelay runs the forge-only hive's request relay
+	// (hivecommons/hive#19670). nil starts none, which is what fakes get.
+	startForgeRequestRelay func(ctx context.Context, r *forgeRequestRelay) <-chan struct{}
 }
 
 // requestRelays is the authorization the five request watchers are started
@@ -79,6 +85,11 @@ type requestRelays struct {
 	// the relays run on (the auto-merge engine's RelayMergeRefusal). nil
 	// installs no gate.
 	mergePolicy func(*github.Client) github.MergeRequestPolicyGate
+	// nativeQueueOptedIn builds the auto_merge.native_merge_queue opt-in
+	// check (repo and base) for that client (the auto-merge engine's
+	// NativeQueueOptedIn). nil raises the merge-queue-required banner on
+	// every repo.
+	nativeQueueOptedIn func(*github.Client) func(repo, base string) bool
 	// forgeMerge routes a relayed merge for a repo on GitLab/Gitea through
 	// that forge's merger. nil keeps every repo on the GitHub path.
 	forgeMerge github.ForgeMergeSelector
@@ -86,6 +97,7 @@ type requestRelays struct {
 	// topic applies a sandboxed kick's spooled topic request to its agent's
 	// bead store (hivecommons/hive#18572). nil refuses topic requests.
 	topic  github.SandboxTopicHandler
+	step   func(path, agent string)
 	logger *slog.Logger
 }
 
@@ -107,6 +119,9 @@ func defaultBootAgentsDeps() bootAgentsDeps {
 			if r.mergePolicy != nil {
 				c.SetMergeRequestPolicyGate(r.mergePolicy(c))
 			}
+			if r.nativeQueueOptedIn != nil {
+				c.SetNativeQueueOptedIn(r.nativeQueueOptedIn(c))
+			}
 			if r.forgeMerge != nil {
 				c.SetForgeMergeSelector(r.forgeMerge)
 			}
@@ -114,6 +129,7 @@ func defaultBootAgentsDeps() bootAgentsDeps {
 			// the same issue gate the issue relay uses, installed before
 			// any watcher reads it.
 			c.SetSandboxSpoolRelays(r.issueOpen, r.topic)
+			c.SetSandboxStepHandler(r.step)
 			return joinDone(
 				startRequestWatchers(ctx, requestwatch.New(c, r.prOpen, r.issueOpen, r.holdLabel, nil), r.logger),
 				c.StartReviewRequestWatcher(ctx, r.review, nil),
@@ -133,8 +149,10 @@ func defaultBootAgentsDeps() bootAgentsDeps {
 		},
 		startPermissionsWatcher: func(logger *slog.Logger) { go cruxruntime.StartPermissionsWatcher(logger) },
 		newRuntime:              newHostedRuntime,
+		registerRossoctl:        registerRossoctl,
 		startHiveCallback:       startHiveCallback,
 		superviseRuntime:        func(ctx context.Context, s *cruxRuntimeSupervision) { s.start(ctx) },
 		exit:                    os.Exit,
+		startForgeRequestRelay:  startForgeRequestRelay,
 	}
 }

@@ -18,6 +18,11 @@
       // pill and Overview filters.
       const inboxItems = yourTurnInboxItems(visibleRepos, pillFilter, overviewFilter);
       const inboxCounts = yourTurnCounts(inboxItems);
+      // Items the filters hide: the unfiltered set on every repository, or the
+      // server's own count when that is larger. Never claim "nothing waiting"
+      // while either is above zero.
+      const serverYourTurn = ((window._lastStatus || {}).yourTurn) || {};
+      const inboxHidden = inboxItems.length ? 0 : Math.max(yourTurnInboxItems(repos, null, null).length, (Number(serverYourTurn.prs) || 0) + (Number(serverYourTurn.issues) || 0));
       renderRepoLegend();
       renderOverviewCharts(repos);
       const activeSwarmRepo = ((status.swarm || {}).active || {}).repo || '';
@@ -33,7 +38,7 @@
       const isPublic = hostLabel === 'github.com';
       // Each card carries its own forge (#14115), and repo_policies[].forge can
       // put one repo on a different forge from the rest. The badge names the
-      // hive's forge only when every card agrees; a GitLab or Gitea/Forgejo
+      // hive's forge only when every card agrees; a GitLab, Gitea or Forgejo
       // hive gets its own host here instead of the GitHub host the badge would
       // otherwise claim, and a mixed hive says so instead of claiming one host.
       const repoForges = (repos || []).map(r => repoForgeWeb(r, hostLabel));
@@ -69,7 +74,7 @@
         nhEl.style.display = counterText ? 'inline' : 'none';
       }
       const inboxEl = document.getElementById('repos-inbox');
-      if (inboxEl) setIfChanged(inboxEl, yourTurnInboxHTML(inboxItems, visibleRepos.map(repoEffectiveLevel)));
+      if (inboxEl) setIfChanged(inboxEl, yourTurnInboxHTML(inboxItems, visibleRepos.map(repoEffectiveLevel), inboxHidden));
       // "Reset layout" only appears once there is a layout to reset (#8000) —
       // a hive whose cards are all at the default has nothing for it to do.
       const resetBtn = document.getElementById('repos-reset-layout-btn');
@@ -148,7 +153,10 @@
           const issueUrl = i.url || (repoUrl + cardForge.issuesPath + '/' + i.number);
           const rowKinds = repoIssueFilterKinds(i, info, isHeldIssue);
           const statusKind = isHeldIssue ? 'issue:held' : (info.chip ? repoIssueChipKind(info.chip) : ('issue:' + info.band));
-          return `<span class="repo-issue-pill-wrap repo-pill-row${repoPillFilterHiddenClass(rowKinds, pillFilter)}"${repoPillKindAttr(rowKinds)}>${yourTurnLead(yourTurnMarkerHTML(repoFull, 'issue', i), `<button type="button" class="repo-pill-status repo-issue-pill${bandClass}${heldClass}${staleClass} repo-pill-filter-toggle" title="${esc(statusTip)}"${repoPillFilterAttrs(statusKind)}>${esc(isHeldIssue ? 'held' : (info.chip || issueBandShortLabel(info.band)))}</button>`)}<a class="repo-issue-pill repo-pill-main${bandClass}${heldClass}${staleClass}" href="${esc(issueUrl)}" target="_blank" rel="noopener" title="${esc(issueTip(i, info) + (isHeldIssue ? ' — ' + heldTip : ''))}"><span class="pill-num">#${i.number}</span><span class="pill-title">${esc(title)}</span>${issueSignalHTML(info)}${cpChipsHTML(i)}</a>${repoPillActionCluster([prBadge + cpActionHTML(i), planBtn, designBtn, holdBtn])}</span>`;
+          // Resolved label priority (#22215): shown on the pill and in the
+          // tooltip so "what gets picked first" is visible without the kick.
+          const priorityChip = info.label_priority ? `<span class="pill-priority" title="priority: ${esc(info.label_priority)} (label mapping)">${esc(info.label_priority)}</span>` : '';
+          return `<span class="repo-issue-pill-wrap repo-pill-row${repoPillFilterHiddenClass(rowKinds, pillFilter)}"${repoPillKindAttr(rowKinds)}>${yourTurnLead(yourTurnMarkerHTML(repoFull, 'issue', i), `<button type="button" class="repo-pill-status repo-issue-pill${bandClass}${heldClass}${staleClass} repo-pill-filter-toggle" title="${esc(statusTip)}"${repoPillFilterAttrs(statusKind)}>${esc(isHeldIssue ? 'held' : (info.chip || issueBandShortLabel(info.band)))}</button>`)}<a class="repo-issue-pill repo-pill-main${bandClass}${heldClass}${staleClass}" href="${esc(issueUrl)}" target="_blank" rel="noopener" title="${esc(issueTip(i, info) + (isHeldIssue ? ' — ' + heldTip : ''))}"><span class="pill-num">#${i.number}</span><span class="pill-title">${esc(title)}</span>${priorityChip}${issueSignalHTML(info)}${cpChipsHTML(i)}</a>${repoPillActionCluster([prBadge + cpActionHTML(i), planBtn, designBtn, holdBtn])}</span>${issueChurnPRsHTML(i, repoFull, cardForge, repoPillFilterHiddenClass(rowKinds, pillFilter))}`;
         };
         // Critical path (#13646): within a band the rows that unblock the
         // most come first, and a row waiting on another row of the same
@@ -224,7 +232,7 @@
           const linkedIssueText = linkedIssues.map(i => (i.repo && i.repo !== cardRepo ? i.repo : '') + '#' + i.number + (i.state ? ' ' + i.state : '')).join(', ');
           const linkedTip = linkedIssueText ? ' [closes: ' + linkedIssueText + ']' : '';
           const prTip = (p.title || '') + (p.author ? ' — @' + p.author : '') + (prAge ? ' (' + prAge + ')' : '') + bandTip + activityTip + (reviewClass ? ' [review class: ' + reviewClass + ']' : '') + reviewDecisionTip + requestedTip + convoTip + linkedTip + prMergeNote(p) + (queued ? ' (queued for auto-merge)' : '') + (needsHuman ? ' (labelled needs-human)' : '') + (sentinelFlagged ? ' (sentinel flagged — not merged while the sentinel label is on)' : '') + (held ? ' (' + heldReason(p) + ')' : '') + waitingElsewhereTip(p);
-          const canQueue = dashboardRoleAtLeast(window._hiveRole || 'read', 'merger') && (window._hiveUser || dashboardRoleAtLeast(window._hiveRole || 'read', 'owner')) && !(p.author && window._hiveUser && p.author.toLowerCase() === window._hiveUser.toLowerCase());
+          const canQueue = String(r.forge || 'github').toLowerCase() === 'github' && dashboardRoleAtLeast(window._hiveRole || 'read', 'merger') && (window._hiveUser || dashboardRoleAtLeast(window._hiveRole || 'read', 'owner')) && !(p.author && window._hiveUser && p.author.toLowerCase() === window._hiveUser.toLowerCase());
           const parts = (r.full || r.name || '').split('/');
           const owner = parts.length > 1 ? parts[0] : '';
           const repoName = parts.length > 1 ? parts.slice(1).join('/') : (r.name || '');
@@ -305,7 +313,12 @@
             + (r.pauseReason ? ' — ' + r.pauseReason : '')
             + '. No agent writes to it and none is handed work on it; it is still watched, scored and counted here.'
           : '';
+        const inactiveBadge = r.inactive
+          ? '<span class="repo-paused-pill" title="Repository is archived on GitHub — polling paused automatically">inactive (archived)</span>'
+          : '';
         const pausedPill = r.paused ? `<span class="repo-paused-pill" title="${esc(pauseTip)}">⏸ paused</span>` : '';
+        const ciPressurePill = r.ciPressure && r.ciPressure.level && r.ciPressure.level !== 'normal'
+          ? `<span class="repo-ci-pressure-pill" data-level="${esc(r.ciPressure.level)}" title="${esc('CI queue: ' + r.ciPressure.queued + ' queued, ' + r.ciPressure.inProgress + ' running, oldest queued ' + Math.round(r.ciPressure.oldestQueuedAgeS / 60) + 'm')}">CI ${esc(r.ciPressure.level)}</span>` : '';
         // Red-main circuit breaker (#13630): a required check red on the
         // default branch past the repo's threshold pauses new PRs here.
         const redMainHtml = r.redMainLine ? (() => {
@@ -317,7 +330,7 @@
           // The your-turn summary says when the fix PR waits on you (#13646).
           const mr = (r.yourTurn || {}).main_red;
           const line = mr && mr.fix && mr.fix_your_turn
-            ? 'main red since ' + formatDashboardDateTime(mr.since) + ' on ' + mr.check + '; fix #' + mr.fix + ' is waiting on you'
+            ? 'main red since ' + formatDashboardDateTime(mr.since) + ' on ' + mr.check + (rm.settled_sha ? ' (settled at ' + String(rm.settled_sha).slice(0, 7) + ')' : '') + '; fix #' + mr.fix + ' is waiting on you'
             : r.redMainLine;
           return `<div class="repo-red-main" title="${esc(tip)}">🚨 ${esc(line)}${run}${fixLink}</div>`;
         })() : '';
@@ -345,7 +358,7 @@
           : (canSetAutoMerge
               ? (autoMergeOn ? 'Disable Hive auto-merge for this repo' : 'Enable Hive auto-merge for this repo')
               : (autoMergeOn ? 'Requires repo write or owner role to disable Hive auto-merge' : 'Requires owner role to enable Hive auto-merge'));
-        const autoMergeBtn = `<label class="config-toggle repo-automerge-toggle" title="${esc(autoMergeTip)}"><span class="config-toggle-label">auto-merge</span><span class="config-toggle-switch repo-automerge-switch ${autoMergeOn ? 'on' : ''} ${canSetAutoMerge ? '' : 'disabled'}" role="switch" tabindex="0" aria-checked="${autoMergeOn ? 'true' : 'false'}" aria-label="${esc('auto-merge for ' + cardRepo)}" data-disabled="${canSetAutoMerge ? 'false' : 'true'}" ${canSetAutoMerge ? `data-action="toggleRepoAutoMerge" data-keydown-action="toggleRepoAutoMerge" data-keys="Enter, " data-arg0="${esc(cardRepo)}" data-arg1="${autoMergeOn ? 'true' : 'false'}" data-arg-types="s,j,t" data-stop="1" data-prevent="1"` : ''}></span></label>`;
+        const autoMergeBtn = `<label class="config-toggle repo-automerge-toggle" data-experience-control="repo-auto-merge" data-acmm-min="6" title="${esc(autoMergeTip)}"><span class="config-toggle-label">auto-merge</span><span class="config-toggle-switch repo-automerge-switch ${autoMergeOn ? 'on' : ''} ${canSetAutoMerge ? '' : 'disabled'}" role="switch" tabindex="0" aria-checked="${autoMergeOn ? 'true' : 'false'}" aria-label="${esc('auto-merge for ' + cardRepo)}" data-disabled="${canSetAutoMerge ? 'false' : 'true'}" ${canSetAutoMerge ? `data-action="toggleRepoAutoMerge" data-keydown-action="toggleRepoAutoMerge" data-keys="Enter, " data-arg0="${esc(cardRepo)}" data-arg1="${autoMergeOn ? 'true' : 'false'}" data-arg-types="s,j,t" data-stop="1" data-prevent="1"` : ''}></span></label>`;
         // Merge strategy (#10886): repo-write may switch to hive-serialized;
         // only an owner may switch back to direct — mirror the server.
         const mergeStrategy = r.mergeStrategy || 'direct';
@@ -362,6 +375,10 @@
           : `<span class="repo-strategy-btn${serialized ? ' serialized' : ''}" title="${esc(strategyTip)}">${esc(mergeStrategy)}</span>`;
         if (serialized) ensureRepoMergeLane(cardRepo);
         const laneHtml = serialized ? repoLanePanelHTML(cardRepo, repoUrl, cardForge.changePath) : '';
+        // Per-repo open-PRs mode (repo_policies[].open_prs), next to the
+        // auto-merge switch and shown at every level.
+        const openPrsSetting = r.openPrsMode || 'on';
+        const openPrsCtl = repoOpenPRsSelectHtml(cardRepo, openPrsSetting, r.openPrsModeEffective === 'off' && openPrsSetting !== 'off', canPauseRepo, 'repo-open-prs-card');
         const writebackCtl = repoWritebackControlHtml(cardRepo, status);
         const pauseBtn = canPauseRepo
           ? `<button class="repo-pause-btn" data-action="toggleRepoPause" data-arg0="${esc(cardRepo)}" data-arg1="${r.paused ? 'true' : 'false'}" data-arg-types="s,j,t" data-stop="1" data-prevent="1" title="${r.paused ? 'Resume agent activity on this repo' : 'Quiet this repo — agents stop writing to it and stop being handed work on it — without stopping the rest of the hive'}">${r.paused ? '▶ resume' : '⏸ pause'}</button>`
@@ -390,7 +407,7 @@
           ${cardForge.kind === 'github'
             ? `<div class="repo-provider-label" style="color:${isPublic ? 'var(--muted)' : 'var(--indigo)'}" title="This repo lives on ${esc(hostLabel)}${isPublic ? '' : ' (GitHub Enterprise), not public github.com'}">${esc(hostLabel)}${isPublic ? '' : ' · Enterprise'}</div>`
             : `<div class="repo-provider-label" data-forge="${esc(cardForge.kind)}" style="color:var(--indigo)" title="This repo lives on ${esc(cardForge.name)} at ${esc(cardForge.host)}">${cardForge.icon} ${esc(cardForge.name)} · ${esc(cardForge.host)}</div>`}
-          <div class="repo-name">${orderHandle}<a href="${esc(repoUrl)}" target="_blank" rel="noopener" title="${esc(r.full || r.name)}" style="color:inherit;text-decoration:none">${esc(r.full || r.name)}</a><span class="repo-header-badges">${overviewFilter && overviewRepoMatches ? `<span class="repo-filtered-chip">${overviewRepoMatches.count} matching</span>` : ''}${pillFilterIsActive ? repoPillFilterClearChip(repoFilterCounts) : ''}${swarmPill}${currentBasePill}${forkPill}${pausedPill}${repoHealthSlotHTML(cardRepo)}</span>${autoMergeBtn}${strategyBtn}<span class="repo-header-spacer"></span><span class="repo-header-actions">${writebackCtl}${swarmBtn}${pauseBtn}</span></div>${redMainHtml}
+          <div class="repo-name">${orderHandle}<a href="${esc(repoUrl)}" target="_blank" rel="noopener" title="${esc(r.full || r.name)}" style="color:inherit;text-decoration:none">${esc(r.full || r.name)}</a><span class="repo-header-badges">${overviewFilter && overviewRepoMatches ? `<span class="repo-filtered-chip">${overviewRepoMatches.count} matching</span>` : ''}${pillFilterIsActive ? repoPillFilterClearChip(repoFilterCounts) : ''}${swarmPill}${currentBasePill}${forkPill}${ciPressurePill}${pausedPill}${inactiveBadge}${repoHealthSlotHTML(cardRepo)}</span>${autoMergeBtn}${openPrsCtl}${strategyBtn}<span class="repo-header-spacer"></span><span class="repo-header-actions">${writebackCtl}${swarmBtn}${pauseBtn}</span></div>${redMainHtml}
           <div class="repo-stats">
             <div class="repo-stat"><a href="${esc(repoUrl + cardForge.issuesPath)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none"><div class="spark-row"><span class="num">${r.issues >= 0 ? r.issues : '?'}</span>${iSpark}</div><div class="label">issues</div></a>${issueBreakdown}</div>
             <div class="repo-stat"><a href="${esc(repoUrl + cardForge.changesPath)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none"><div class="spark-row"><span class="num">${r.prs >= 0 ? r.prs : '?'}</span>${pSpark}</div><div class="label">PRs</div></a>${prBreakdown}</div>
@@ -465,7 +482,7 @@
      * Where a repo card points and what it calls its host (#14115). r.forge is
      * the repo's forge kind from /api/status; GitHub (and an older hive that
      * reports no kind) keeps the GitHub host from /api/config, while GitLab and
-     * Gitea/Forgejo use r.forgeUrl and their own issue and change-request paths.
+     * Gitea and Forgejo use r.forgeUrl and their own issue and change-request paths.
      */
     function repoForgeWeb(r, githubHost) {
       const kind = String((r && r.forge) || 'github').toLowerCase();
@@ -473,8 +490,11 @@
       if (kind === 'gitlab' && base) {
         return { kind, icon: '🦊', name: 'GitLab', host: base.replace(/^https?:\/\//, ''), base, issuesPath: '/-/issues', changesPath: '/-/merge_requests', changePath: '/-/merge_requests' };
       }
+      if (kind === 'forgejo' && base) {
+        return { kind, icon: '🍵', name: 'Forgejo', host: base.replace(/^https?:\/\//, ''), base, issuesPath: '/issues', changesPath: '/pulls', changePath: '/pulls' };
+      }
       if (kind === 'gitea' && base) {
-        return { kind, icon: '🍵', name: 'Gitea/Forgejo', host: base.replace(/^https?:\/\//, ''), base, issuesPath: '/issues', changesPath: '/pulls', changePath: '/pulls' };
+        return { kind, icon: '🍵', name: 'Gitea', host: base.replace(/^https?:\/\//, ''), base, issuesPath: '/issues', changesPath: '/pulls', changePath: '/pulls' };
       }
       return { kind: 'github', icon: '🐙', name: 'GitHub', host: githubHost, base: window._githubBaseUrl || 'https://github.com', issuesPath: '/issues', changesPath: '/pulls', changePath: '/pull' };
     }

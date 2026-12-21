@@ -68,6 +68,46 @@ func TestGFISweepOptionsWireRepoAutoMerge(t *testing.T) {
 	}
 }
 
+// The sweep worker's invite pass runs on a configuration snapshot (cfg)
+// that can lag the hive's config (live) until the next publish. Its
+// auto-merge promise is on only while both say on, as the governor's
+// contributor lane reads the switch, so a repository an owner just switched
+// off is never promised a merge, and one just switched on is promised one
+// only once the snapshot catches up.
+func TestGFIInviteSweepOptionsReadTheSwitchFromBothConfigs(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	build := func(on bool) *config.Config {
+		cfg := gfiTestConfig()
+		level := config.SelfMergeMinACMMLevel
+		cfg.ACMMLevel = &level
+		cfg.Project.RepoPolicies = []config.RepoPolicy{{Repo: "acme/common", AutoMerge: &on}}
+		return cfg
+	}
+	for _, tc := range []struct {
+		snapshot, live, want bool
+	}{
+		{snapshot: true, live: true, want: true},
+		{snapshot: true, live: false, want: false},
+		{snapshot: false, live: true, want: false},
+		{snapshot: false, live: false, want: false},
+	} {
+		opts := gfiInviteSweepOptions(build(tc.snapshot), build(tc.live), nil, logger)
+		if opts.RepoAutoMerge == nil {
+			t.Fatal("RepoAutoMerge not wired")
+		}
+		if got := opts.RepoAutoMerge("acme/common"); got != tc.want {
+			t.Errorf("snapshot on=%v, live on=%v: the invite promises an automatic merge = %v, want %v", tc.snapshot, tc.live, got, tc.want)
+		}
+		if !opts.RepoAutoMerge("acme/widgets") {
+			t.Errorf("snapshot on=%v, live on=%v: acme/widgets has no override at L6 in either config; the contributor lane merges there", tc.snapshot, tc.live)
+		}
+	}
+	// A nil live reads the snapshot alone.
+	if !gfiInviteSweepOptions(build(true), nil, nil, logger).RepoAutoMerge("acme/common") {
+		t.Error("nil live, snapshot on: the invite must promise the merge the snapshot allows")
+	}
+}
+
 func TestGFICandidatesProjection(t *testing.T) {
 	now := time.Now()
 	res := &github.ActionableResult{Issues: github.IssueResult{Items: []github.Issue{
@@ -175,11 +215,19 @@ func TestGFISweepOptionsCarryRelaySkip(t *testing.T) {
 	if opts.Policy.RelaySkip == nil {
 		t.Fatal("RelaySkip not wired")
 	}
-	if l, ok := opts.Policy.RelaySkip([]string{"kind/bug", "needs-triage"}); !ok || l != "needs-triage" {
+	if l, ok := opts.Policy.RelaySkip([]string{"kind/bug", "needs-triage"}, false); !ok || l != "needs-triage" {
 		t.Fatalf("needs-triage not matched: %q %v", l, ok)
 	}
-	if _, ok := opts.Policy.RelaySkip([]string{"kind/bug", "size/S"}); ok {
+	if _, ok := opts.Policy.RelaySkip([]string{"kind/bug", "size/S"}, false); ok {
 		t.Fatal("plain labels matched")
+	}
+	// A trusted author's issue is not skipped for needs-triage alone
+	// (hivecommons/hive#13298); any other skip label still matches.
+	if l, ok := opts.Policy.RelaySkip([]string{"kind/bug", "needs-triage"}, true); ok {
+		t.Fatalf("trusted author's needs-triage matched: %q", l)
+	}
+	if l, ok := opts.Policy.RelaySkip([]string{"needs-triage", "question"}, true); !ok || l != "question" {
+		t.Fatalf("trusted author's question not matched: %q %v", l, ok)
 	}
 }
 
@@ -263,7 +311,7 @@ func TestGFISweepReleaseAndConvertWiring(t *testing.T) {
 	off := false
 	cfg.GoodFirstIssue.Enabled = &off
 	var lastRun time.Time
-	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, state, last, &lastRun, logger)
+	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, nil, state, last, &lastRun, logger)
 	if len(fake.added) != 0 || !lastRun.IsZero() {
 		t.Fatal("disabled sweep acted")
 	}
@@ -271,7 +319,7 @@ func TestGFISweepReleaseAndConvertWiring(t *testing.T) {
 
 	// No public URL: skipped, but the interval is still armed.
 	cfg.Dashboard.PublicURL = ""
-	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, state, last, &lastRun, logger)
+	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, nil, state, last, &lastRun, logger)
 	if len(fake.added) != 0 || lastRun.IsZero() {
 		t.Fatal("no-public-url sweep acted or did not arm")
 	}
@@ -279,19 +327,19 @@ func TestGFISweepReleaseAndConvertWiring(t *testing.T) {
 
 	// Due → labels + comment, AGENTS.md link detected.
 	lastRun = time.Time{}
-	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, state, last, &lastRun, logger)
+	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, nil, state, last, &lastRun, logger)
 	if strings.Join(fake.added, ",") != gfi.Label+","+gfi.HelpWantedLabel || len(fake.comments) != 1 {
 		t.Fatalf("added=%v comments=%d", fake.added, len(fake.comments))
 	}
 	c := fake.comments[0]["body"].(string)
-	if !strings.Contains(c, "https://acme.hive.example/contribute?issue=acme%2Fwidgets%237") || !strings.Contains(c, "AGENTS.md") || !strings.Contains(c, "acme-hive picked") {
+	if !strings.Contains(c, "https://acme.hive.example/contribute?issue=acme%2Fwidgets%237") || !strings.Contains(c, "AGENTS.md") || !strings.Contains(c, "**Good first issue**") || !strings.Contains(c, "concrete, reproducible bug report") {
 		t.Fatalf("comment: %s", c)
 	}
 	if !state.known("acme/widgets#7") || state.sweeper.Stats().Selected != 1 {
 		t.Fatalf("state: known=%v stats=%+v", state.known("acme/widgets#7"), state.sweeper.Stats())
 	}
 	// Not due again within the interval.
-	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, state, last, &lastRun, logger)
+	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, nil, state, last, &lastRun, logger)
 	if len(fake.comments) != 1 {
 		t.Fatal("second comment within interval")
 	}
@@ -350,14 +398,14 @@ func TestGFILabelledSetRefreshesEveryCycle(t *testing.T) {
 	plain := &github.ActionableResult{Issues: github.IssueResult{Items: []github.Issue{
 		{Repo: "widgets", Number: 9, Title: "Typo in README", Body: "short", CreatedAt: time.Now().Add(-48 * time.Hour)},
 	}}}
-	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, state, plain, &lastRun, logger)
+	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, nil, state, plain, &lastRun, logger)
 	if state.known("acme/widgets#9") {
 		t.Fatal("unlabelled issue reported as labelled")
 	}
 	handLabelled := &github.ActionableResult{Issues: github.IssueResult{Items: []github.Issue{
 		{Repo: "widgets", Number: 9, Title: "Typo in README", Body: "short", Labels: []string{gfi.Label}, CreatedAt: time.Now().Add(-48 * time.Hour)},
 	}}}
-	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, state, handLabelled, &lastRun, logger)
+	runGoodFirstIssueSweepIfDue(context.Background(), gh, cfg, nil, nil, state, handLabelled, &lastRun, logger)
 	if !state.known("acme/widgets#9") {
 		t.Fatal("hand-labelled issue not tracked between sweeps")
 	}

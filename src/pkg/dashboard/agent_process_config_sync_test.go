@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/cruxtest"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/cruxtest"
 	"github.com/hivecommons/hive/pkg/config"
 )
 
@@ -55,6 +55,7 @@ func TestUpdateAgentProcessConfig(t *testing.T) {
 // reconciliation has deliberately left it out of the enabled runtime roster.
 func TestGeneralConfigDisabledAgentDoesNotWarnAboutMissingProcess(t *testing.T) {
 	s, deps := apiServer(t)
+	writableConfig(t, deps.Config)
 	deps.AgentMgr = cruxtest.NewRecorder()
 	deps.Config.Agents["strategist"] = config.AgentConfig{Backend: "claude", Enabled: false}
 	var logs bytes.Buffer

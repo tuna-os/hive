@@ -89,13 +89,10 @@ func (s *HubServer) registerBulkRoutes() {
 	s.mux.HandleFunc("POST /api/saas/hives/bulk", s.requireAuth(s.handleBulkHiveAction))
 }
 
-// authorizeBulkHive re-derives authorization for one hive from the hub's own
-// store, mirroring the owner check every single-hive handler performs
-// (!canonicalEqual(h.Owner, username) && !isHubAdmin(username)). It returns the loaded
-// hive on success, or a reason string on refusal. The client's list is never
-// trusted: an ID that does not resolve, or resolves to someone else's hive, is
-// refused here rather than acted on.
-func authorizeBulkHive(id, username string) (*SaaSHive, string) {
+// authorizeBulkHive checks each hive against the hub's own store. Preference
+// changes honor owner grants just like the single-hive auto-upgrade endpoint.
+// Operational actions require the recorded hive owner or a hub admin.
+func authorizeBulkHive(id, username, action string) (*SaaSHive, string) {
 	if username == "" {
 		return nil, "not authenticated"
 	}
@@ -103,7 +100,14 @@ func authorizeBulkHive(id, username string) (*SaaSHive, string) {
 	if h == nil {
 		return nil, "hive not found"
 	}
-	if !canonicalEqual(h.Owner, username) && !isHubAdmin(username) {
+	var authorized bool
+	switch action {
+	case bulkActionEnableAutoUpgrade, bulkActionDisableAutoUpgrade, bulkActionDailyAutoUpgrade, bulkActionWeeklyAutoUpgrade:
+		authorized = userIsHiveOwner(username, h)
+	default:
+		authorized = canonicalEqual(h.Owner, username) || isHubAdmin(username)
+	}
+	if !authorized {
 		return nil, "not authorized for this hive"
 	}
 	return h, ""
@@ -137,7 +141,8 @@ func (s *HubServer) handleBulkHiveAction(w http.ResponseWriter, r *http.Request)
 
 	switch body.Action {
 	case bulkActionRestart, bulkActionUpgrade, bulkActionEnableAutoUpgrade,
-		bulkActionDisableAutoUpgrade, bulkActionDailyAutoUpgrade, bulkActionSwitchBranch:
+		bulkActionDisableAutoUpgrade, bulkActionDailyAutoUpgrade, bulkActionWeeklyAutoUpgrade,
+		bulkActionSwitchBranch:
 	default:
 		writeBulkError(w, http.StatusBadRequest, "unknown bulk action")
 		return
@@ -256,7 +261,7 @@ func (s *HubServer) runBulkAction(action, branch string, ids []string, username 
 // applyBulkAction authorizes ONE hive and applies the action, reusing the exact
 // mechanics of the corresponding single-hive handler.
 func (s *HubServer) applyBulkAction(action, branch, id, username string) BulkHiveResult {
-	h, reason := authorizeBulkHive(id, username)
+	h, reason := authorizeBulkHive(id, username, action)
 	if h == nil {
 		return BulkHiveResult{HiveID: id, Ok: false, Error: reason}
 	}
@@ -326,6 +331,33 @@ func (s *HubServer) bulkRestartOrUpgrade(h *SaaSHive, id, username, action strin
 	}
 	latestSHA := reach.SHA
 
+	if action == bulkActionUpgrade && latestSHA != "" {
+		// Resolve the target before locking: GHCR must not serialize bulk workers.
+		// Hold the schedule lock through arming so a sweep cannot spend the same window.
+		s.upgradeScheduleMu.Lock()
+		defer s.upgradeScheduleMu.Unlock()
+		stored := loadSaaSHive(id)
+		if stored == nil {
+			return BulkHiveResult{HiveID: id, Error: "hive not found"}
+		}
+		s.mu.RLock()
+		atTarget := false
+		for i := range s.registry.Hives {
+			reg := &s.registry.Hives[i]
+			if reg.ID == id {
+				atTarget = sameCommit(reg.GitHash, latestSHA)
+				break
+			}
+		}
+		s.mu.RUnlock()
+		if !atTarget {
+			if err := s.consumeManualUpgradeWindow(stored, reach.Channel, username); err != nil {
+				s.logger.Warn("bulk upgrade not armed — could not consume scheduled window", "hive_id", id, "error", err)
+				return BulkHiveResult{HiveID: id, Error: "could not record the scheduled upgrade"}
+			}
+		}
+	}
+
 	// Heartbeat-delivered — no hub kubectl push. An upgrade is delivered by arming
 	// heartbeatUpgrade below; a plain restart is delivered by arming the
 	// durable RequestedRestartAt, which the heartbeat path turns into
@@ -333,6 +365,9 @@ func (s *HubServer) bulkRestartOrUpgrade(h *SaaSHive, id, username, action strin
 	// to hold write access into the spoke's cluster.
 	delivered := false
 	if action == bulkActionRestart {
+		// The restart rewrites the whole record, including schedule fields.
+		// Serialize that write with schedule updates, but not the rest of delivery.
+		s.upgradeScheduleMu.Lock()
 		if rh := loadSaaSHive(id); rh != nil {
 			rh.RequestedRestartAt = time.Now().UTC().Format(time.RFC3339)
 			if err := saveSaaSHive(rh); err != nil {
@@ -341,6 +376,7 @@ func (s *HubServer) bulkRestartOrUpgrade(h *SaaSHive, id, username, action strin
 				delivered = true
 			}
 		}
+		s.upgradeScheduleMu.Unlock()
 	}
 
 	s.mu.Lock()
@@ -387,14 +423,22 @@ func (s *HubServer) bulkRestartOrUpgrade(h *SaaSHive, id, username, action strin
 // preference reaches the spoke on its next heartbeat. No kubectl is involved,
 // so this works identically for firewalled clusters.
 func (s *HubServer) bulkSetAutoUpgrade(h *SaaSHive, id, username string, enabled bool, mode string) BulkHiveResult {
+	s.upgradeScheduleMu.Lock()
+	defer s.upgradeScheduleMu.Unlock()
+	if stored := loadSaaSHive(id); stored != nil {
+		h = stored
+	}
+	// Saving the same setting must preserve the current schedule's fire date.
+	if h.AutoUpgrade == enabled && normalizeAutoUpgradeMode(h.AutoUpgradeMode) == normalizeAutoUpgradeMode(mode) {
+		return BulkHiveResult{HiveID: id, Ok: true, Via: bulkViaStore}
+	}
 	h.AutoUpgrade = enabled
 	h.AutoUpgradeMode = mode
 	// Mode changes clear the day's fire record for the same reason the
 	// single-hive handler does — see handleToggleAutoUpgrade.
 	h.AutoUpgradeLastFired = ""
-	// A hold recorded under the old setting no longer explains anything.
-	h.AutoUpgradeHoldReason = ""
-	h.AutoUpgradeHoldAt = time.Time{}
+	h.AutoUpgradeReschedule = nil
+	h.clearUpgradeHold()
 	if err := saveSaaSHive(h); err != nil {
 		return BulkHiveResult{HiveID: id, Ok: false, Error: "failed to save"}
 	}

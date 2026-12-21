@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 )
 
@@ -71,6 +71,9 @@ const (
 	auditSessionRenamed = "session_renamed"
 	auditSessionInput   = "session_input"
 	auditSessionUpload  = "session_upload"
+	// auditSessionArchived records an archive or unarchive (detail
+	// archived=true|false), so a session hidden from the strip is traceable.
+	auditSessionArchived = "session_archived"
 
 	// sessionTmuxPrefix is the tmux session name prefix of a user session
 	// (crux/agent.UserSessionTmuxPrefix).
@@ -161,6 +164,9 @@ type sessionView struct {
 	// it runs in its own empty work dir.
 	WorkspaceRepo string `json:"workspace_repo"`
 	Workspace     string `json:"workspace"`
+	// Output (additive) is the kind of output the person chose for this spek
+	// session: "rfc" (the default) or "feature" (hivecommons/hive#23574).
+	Output string `json:"output"`
 	// Message (additive) says what a `preparing` session is waiting on; Error
 	// (additive) is why a `failed` session, or a resume that fell back to
 	// `ended`, did not start.
@@ -182,6 +188,10 @@ type sessionView struct {
 	Startup *sessionStartupView `json:"startup,omitempty"`
 	// DeleteError (additive) is why the last delete of the session failed.
 	DeleteError string `json:"delete_error"`
+	// ArchivedAt (additive) is when the session was archived ("" = not
+	// archived); the dashboard lists an archived session under Archived
+	// instead of in the strip.
+	ArchivedAt string `json:"archived_at"`
 }
 
 func (s *Server) registerSessionRoutes() {
@@ -196,6 +206,11 @@ func (s *Server) registerSessionRoutes() {
 	s.mux.HandleFunc("POST /api/sessions/{id}/keyboard", s.handleSessionKeyboard)
 	s.mux.HandleFunc("DELETE /api/sessions/{id}/input/{queue_id}", s.handleSessionInputCancel)
 	s.mux.HandleFunc("POST /api/sessions/{id}/seed", s.handleSessionSeed)
+	s.mux.HandleFunc("POST /api/sessions/{id}/publish", s.handleSessionPublish)
+	s.mux.HandleFunc("GET /api/sessions/{id}/publish-requests", s.handleSessionPublishRequests)
+	s.mux.HandleFunc("POST /api/sessions/{id}/publish-request", s.handleSessionPublishRequest)
+	s.mux.HandleFunc("POST /api/sessions/{id}/publish-guidance", s.handleSessionPublishGuidance)
+	s.mux.HandleFunc("GET /api/sessions/{id}/publish-attempts/{attempt}", s.handleSessionPublishAttempt)
 }
 
 // sessionsRuntime returns the runtime when the feature is enabled and wired.
@@ -292,13 +307,25 @@ func (s *Server) auditSession(user, action, detail string) {
 	}
 }
 
+// sessionOutput reads a session's chosen publish kind, defaulting a record
+// from before the choice existed to rfc.
+func sessionOutput(output string) string {
+	kind, err := crux.NormaliseUserSessionPublishKind(output)
+	if err != nil {
+		return crux.UserSessionPublishKindRFC
+	}
+	return kind
+}
+
 func (st sessionRecord) view(p *crux.UserSessionProbe, rt SessionRuntime) sessionView {
 	v := sessionView{
 		ID: st.ID, Name: st.Name, Group: st.Group, Vendor: st.Vendor, Creator: st.Creator,
 		CreatedAt: st.CreatedAt, LastActivity: st.LastActivity, Status: st.Status,
 		TmuxName: sessionTmuxPrefix + st.ID, Shared: st.Shared,
 		WorkspaceRepo: st.WorkspaceRepo, Workspace: st.Workspace,
+		Output:  sessionOutput(st.Output),
 		Message: st.Message, Error: st.Error, DeleteError: st.DeleteError,
+		ArchivedAt: st.ArchivedAt,
 	}
 	if st.Status == sessionStatusRunning && p != nil {
 		v.Attached = p.Attached
@@ -329,9 +356,9 @@ func (s *Server) sessionViewFor(rec sessionRecord, p *crux.UserSessionProbe, rt 
 	return v
 }
 
-// reconcileSessions probes every running session once, marks those whose tmux
-// session is gone (pod restart, CLI exit) as ended and returns the probes of
-// the survivors. A restart of the hive process alone leaves tmux running, so
+// reconcileSessions probes running sessions, marks those whose tmux session
+// is gone (pod restart, CLI exit) as ended and returns the probes of the
+// survivors. A restart of the hive process alone leaves tmux running, so
 // those sessions stay running and reattach.
 func (s *Server) reconcileSessions(rt SessionRuntime, st *sessionStore) map[string]crux.UserSessionProbe {
 	probes := map[string]crux.UserSessionProbe{}
@@ -351,32 +378,79 @@ func (s *Server) reconcileSessions(rt SessionRuntime, st *sessionStore) map[stri
 			s.reconcileSessionRemoval(rt, st, rec)
 			continue
 		}
-		p := rt.Probe(rec.ID)
+		p := s.settleProbe(rec.ID, rt.Probe(rec.ID), time.Now())
+		// An unknown probe (timeout, busy server) says nothing about the
+		// session: keep it running and retry on the next poll, until the
+		// failure has lasted sessionUnknownGrace.
+		if !p.Unknown && (!p.Exists || p.Dead) {
+			cur, claimed := s.claimSessionClose(st, rec.ID)
+			if !claimed {
+				continue
+			}
+			// Close and Resume may have replaced the session since the first probe.
+			p = s.settleProbe(cur.ID, rt.Probe(cur.ID), time.Now())
+			if !p.Unknown && (!p.Exists || p.Dead) {
+				s.markSessionEnded(st, cur.ID, now, sessionResumeCommand(rt, cur))
+			}
+			s.releaseSessionClose(st, cur.ID)
+		}
 		if p.Exists && !p.Dead {
 			probes[rec.ID] = p
-			continue
 		}
-		s.markSessionEnded(rt, st, rec, now)
 	}
 	return probes
 }
 
-func (s *Server) markSessionEnded(rt SessionRuntime, st *sessionStore, rec sessionRecord, now string) {
-	resume := ""
-	if info, ok := rt.ResumeInfo(rec.ID, rec.Vendor, rec.Workspace); ok {
-		resume = info.Command
+// sessionUnknownGrace bounds how long a running session whose probe keeps
+// failing stays running. A deleted user or a permanently broken su-exec would
+// otherwise hold the session running forever.
+const sessionUnknownGrace = 10 * time.Minute
+
+// settleProbe tracks how long id's probe has been unknown. A known probe
+// clears the tracking; an unknown one within the grace stays unknown, and one
+// past it is reported as the session being gone.
+func (s *Server) settleProbe(id string, p crux.UserSessionProbe, at time.Time) crux.UserSessionProbe {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	if !p.Unknown {
+		delete(s.sessionUnknownSince, id)
+		return p
 	}
-	if _, _, err := st.update(rec.ID, func(r *sessionRecord) {
+	if s.sessionUnknownSince == nil {
+		s.sessionUnknownSince = map[string]time.Time{}
+	}
+	since, ok := s.sessionUnknownSince[id]
+	if !ok {
+		s.sessionUnknownSince[id] = at
+		return p
+	}
+	if at.Sub(since) < sessionUnknownGrace {
+		return p
+	}
+	delete(s.sessionUnknownSince, id)
+	return crux.UserSessionProbe{}
+}
+
+func sessionResumeCommand(rt SessionRuntime, rec sessionRecord) string {
+	if info, ok := rt.ResumeInfo(rec.ID, rec.Vendor, rec.Workspace); ok {
+		return info.Command
+	}
+	return ""
+}
+
+// markSessionEnded records the stopped terminal while its close claim is held.
+func (s *Server) markSessionEnded(st *sessionStore, id, now, resume string) {
+	if _, _, err := st.update(id, func(r *sessionRecord) {
 		r.Status = sessionStatusEnded
 		r.EndedAt = now
 		if resume != "" {
 			r.ResumeCommand = resume
 		}
 	}); err != nil && s.logger != nil {
-		s.logger.Warn("sessions: persisting ended state failed", "id", rec.ID, "error", err)
+		s.logger.Warn("sessions: persisting ended state failed", "id", id, "error", err)
 	}
 	// Nothing queued can be delivered to an ended session.
-	s.dropSessionQueue(rec.ID)
+	s.dropSessionQueue(id)
 }
 
 func (s *Server) handleSessionsList(w http.ResponseWriter, r *http.Request) {
@@ -408,8 +482,17 @@ func (s *Server) handleSessionsList(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	repo := s.sessionsWorkspaceRepo(rt)
+	// repos (additive) lists every repository a new session may open in
+	// (the configured default plus the hive's managed project repos), so
+	// the New session form can offer the choice (#23446).
+	repos := s.deps.Config.SessionsWorkspaceRepos()
+	if repos == nil {
+		repos = []string{}
+	}
+	// publish (additive) is dashboard.sessions.publish, so the dashboard
+	// offers its Publish action only when the hive would accept it (#22045).
 	jsonResponse(w, map[string]any{"enabled": true, "sessions": views, "vendors": vendors, "limits": s.sessionLimits(),
-		"workspace": map[string]string{"repo": repo, "path": rt.WorkspaceDir(repo)}})
+		"workspace": map[string]any{"repo": repo, "path": rt.WorkspaceDir(repo), "repos": repos}, "publish": s.sessionPublishEnabled()})
 }
 
 // sessionsWorkspaceRepo is the "org/repo" new sessions open in: the
@@ -472,17 +555,25 @@ func (s *Server) liveSessionCounts(st *sessionStore, user string) (total, mine i
 
 // checkSessionCapacity answers 429 when a new live session would exceed a cap.
 func (s *Server) checkSessionCapacity(w http.ResponseWriter, st *sessionStore, user string) bool {
+	if err := s.sessionCapacity(st, user); err != nil {
+		jsonError(w, err.Error(), http.StatusTooManyRequests)
+		return false
+	}
+	return true
+}
+
+// sessionCapacity is checkSessionCapacity's error form, for server-side
+// creation with no request to answer (the jam session, api_sessions_jam.go).
+func (s *Server) sessionCapacity(st *sessionStore, user string) error {
 	lim := s.sessionLimits()
 	total, mine := s.liveSessionCounts(st, user)
 	switch {
 	case total >= lim.MaxSessions:
-		jsonError(w, fmt.Sprintf("this hive already has the maximum of %d live sessions", lim.MaxSessions), http.StatusTooManyRequests)
-		return false
+		return fmt.Errorf("this hive already has the maximum of %d live sessions", lim.MaxSessions)
 	case mine >= lim.MaxPerUser:
-		jsonError(w, fmt.Sprintf("you already have the maximum of %d live sessions", lim.MaxPerUser), http.StatusTooManyRequests)
-		return false
+		return fmt.Errorf("%s already has the maximum of %d live sessions", user, lim.MaxPerUser)
 	}
-	return true
+	return nil
 }
 
 func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
@@ -500,6 +591,15 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		Group  string `json:"group"`
 		Vendor string `json:"vendor"`
 		Shared bool   `json:"shared"`
+		// Output (additive, hivecommons/hive#23574) is the kind of output the
+		// person wants from this spek session: "rfc" (the default) or
+		// "feature". It is saved on the session and put in its guidance.
+		Output string `json:"output"`
+		// Repo (additive, #23446) picks the managed repository the session
+		// opens in. Empty keeps the default (an Inbox seed's repository, or
+		// the hive's configured workspace repo); a value must be one of
+		// Config.SessionsWorkspaceRepos — never a free-form repository.
+		Repo string `json:"repo"`
 		// SeedItems (additive) sends Inbox items into the new session once it
 		// is running (api_sessions_seed.go).
 		SeedItems []sessionSeedItemRef `json:"seed_items"`
@@ -508,6 +608,11 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.Name, body.Group, body.Vendor = strings.TrimSpace(body.Name), strings.TrimSpace(body.Group), strings.TrimSpace(body.Vendor)
+	output, outputErr := crux.NormaliseUserSessionPublishKind(body.Output)
+	if outputErr != nil {
+		jsonError(w, outputErr.Error(), http.StatusBadRequest)
+		return
+	}
 	if err := validateSessionLabel("name", body.Name, sessionNameMaxRunes, true); err != nil {
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
@@ -534,6 +639,18 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	if !vendor.Available {
 		jsonError(w, vendor.Label+" is not installed on this hive", http.StatusConflict)
 		return
+	}
+	// An explicit repository is validated before anything is created: only
+	// a repository the hive offers sessions in is accepted, and it is
+	// stored in the hive's canonical spelling (#23446).
+	explicitRepo := ""
+	if strings.TrimSpace(body.Repo) != "" {
+		canonical, ok := s.deps.Config.NormalizeSessionsWorkspaceRepo(body.Repo)
+		if !ok {
+			jsonError(w, "repo is not one of this hive's managed repositories", http.StatusBadRequest)
+			return
+		}
+		explicitRepo = canonical
 	}
 	// Seed items are read and rendered BEFORE anything is created, so an item
 	// without text (409) or an unknown one (404) never leaves a session behind.
@@ -567,7 +684,20 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	repo := s.sessionsWorkspaceRepo(rt)
+	// Repository precedence (#23446): the caller's explicit managed pick,
+	// then the seeded items' repository, then the hive's configured
+	// workspace repo. An explicit or seeded pick the runtime cannot lay
+	// out is refused rather than silently opening somewhere else.
+	repo := explicitRepo
+	if repo == "" && seed != nil {
+		repo = seed.repo
+	}
+	if repo == "" {
+		repo = s.sessionsWorkspaceRepo(rt)
+	} else if rt.WorkspaceDir(repo) == "" {
+		jsonError(w, "repo cannot be opened as a session workspace on this hive", http.StatusBadRequest)
+		return
+	}
 	// The record is saved (and answered) as `preparing` BEFORE anything is
 	// started: the first session on a hive clones the whole project
 	// repository, hands it to the sessions group and runs spek init, which
@@ -576,7 +706,7 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	// in the background and moves the record to running or failed.
 	// The creator holds the keyboard from the start (api_sessions_keyboard.go).
 	rec := sessionRecord{ID: id, Name: body.Name, Group: body.Group, Vendor: vendor.ID, Creator: actor.user, CreatedAt: now, LastActivity: now, Status: sessionStatusPreparing, UIDSlot: st.freeSlot(), Shared: body.Shared,
-		WorkspaceRepo: repo, Workspace: rt.SessionWorkspaceDir(id, repo), Message: s.sessionPreparingMessage(rt, repo, vendor.Label),
+		WorkspaceRepo: repo, Workspace: rt.SessionWorkspaceDir(id, repo), Output: output, Message: s.sessionPreparingMessage(rt, repo, vendor.Label),
 		KeyboardHolder: actor.user, KeyboardSince: now}
 	s.setSessionStartInFlightLocked(id, true)
 	if err := st.put(rec); err != nil {
@@ -586,11 +716,17 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditSession(actor.user, auditSessionCreated, auditDetail("session", id, "vendor", vendor.ID, "status", sessionStatusPreparing))
 	resp := map[string]any{"ok": true, "session": rec.view(&crux.UserSessionProbe{}, rt)}
+	guidanceInSeed := false
 	if seed != nil {
 		// Parked under sessionsMu before the start goroutine exists, which
 		// takes it under the same lock once the session is running.
 		if len(seed.files) > 0 {
-			s.setPendingSessionSeedLocked(id, &sessionSeed{user: seed.user, files: seed.files})
+			// The spek guidance travels in the seed's own Send: queued on its
+			// own it reached the agent first, alone, and the agent asked the
+			// person what to spec before the Inbox item arrived (#21996).
+			guidance := sessionGuidance(repo, id, s.sessionPublishEnabled(), output)
+			s.setPendingSessionSeedLocked(id, &sessionSeed{user: seed.user, files: seed.files, guidance: guidance})
+			guidanceInSeed = guidance != ""
 		}
 		resp["seed"] = map[string]any{"items": len(seed.files) + len(seed.waiting), "files": seed.rels(), "waiting": seed.waitingKeys(), "status": "pending"}
 		if len(seed.waiting) > 0 {
@@ -606,6 +742,12 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 		}
+	}
+	// The spek guidance Send is queued before the start, so it is delivered
+	// ahead of an Inbox seed (api_sessions_guidance.go), unless it travels in
+	// the seed's own Send.
+	if !guidanceInSeed {
+		s.queueSessionGuidance(id, actor.user, repo, output)
 	}
 	spec := crux.UserSessionSpec{ID: id, Vendor: vendor.ID, UIDSlot: rec.UIDSlot, WorkspaceRepo: repo, SpektacularBinary: s.sessionsSpektacularBinary()}
 	go s.startSessionInBackground(rt, st, spec, actor.user, sessionStatusFailed)
@@ -662,6 +804,10 @@ func (s *Server) startSessionInBackground(rt SessionRuntime, st *sessionStore, s
 	// first-run screens altogether.
 	spec.SeedOnboarding = s.deps.Config.SessionsAutostart()
 	err := rt.Start(spec)
+	// Anything queued while the session was preparing (the spek guidance)
+	// is delivered once it runs, or dropped by the worker if it never does.
+	// Deferred first so it runs after sessionsMu is released.
+	defer s.ensureSessionQueueWorker(rt, st, spec.ID)
 	now := time.Now().UTC().Format(time.RFC3339)
 	s.sessionsMu.Lock()
 	defer s.sessionsMu.Unlock()
@@ -716,6 +862,10 @@ var sessionsAfterReconcileSnapshot atomic.Pointer[func(*Server)]
 func (s *Server) failOrphanedPreparingSession(st *sessionStore, id, now string) {
 	s.sessionsMu.Lock()
 	defer s.sessionsMu.Unlock()
+	s.failOrphanedPreparingSessionLocked(st, id, now)
+}
+
+func (s *Server) failOrphanedPreparingSessionLocked(st *sessionStore, id, now string) {
 	if s.sessionsPreparing[id] {
 		return
 	}
@@ -764,6 +914,34 @@ func (s *Server) sessionForMutation(w http.ResponseWriter, r *http.Request, st *
 	return rec, actor, true
 }
 
+const sessionArchiveLiveMsg = "only an ended or failed session can be archived; close it first"
+
+// sessionFinished reports whether a session status is terminal (archivable).
+func sessionFinished(status string) bool {
+	return status == sessionStatusEnded || status == sessionStatusFailed
+}
+
+// resolveArchivedAt returns the archived_at a PATCH leaves on a record whose
+// current value is cur: unchanged when archived is nil, cleared for false, and
+// stamped now (kept if already set) for true.
+func resolveArchivedAt(archived *bool, cur string) string {
+	switch {
+	case archived == nil:
+		return cur
+	case !*archived:
+		return ""
+	case cur == "":
+		return time.Now().UTC().Format(time.RFC3339)
+	}
+	return cur
+}
+
+// archiveBlocked reports whether setting archivedAt on x would archive a live
+// session: only a finished session may newly become archived.
+func archiveBlocked(archivedAt string, x sessionRecord) bool {
+	return archivedAt != "" && x.ArchivedAt == "" && !sessionFinished(x.Status)
+}
+
 func (s *Server) handleSessionPatch(w http.ResponseWriter, r *http.Request) {
 	rt, st, ok := s.sessionsGate(w)
 	if !ok {
@@ -777,12 +955,21 @@ func (s *Server) handleSessionPatch(w http.ResponseWriter, r *http.Request) {
 		Name   *string `json:"name"`
 		Group  *string `json:"group"`
 		Shared *bool   `json:"shared"`
+		// Archived sets (true) or clears (false) the record's archived_at.
+		Archived *bool `json:"archived"`
 	}
 	if !readSmallJSON(w, r, &body) {
 		return
 	}
-	if body.Name == nil && body.Group == nil && body.Shared == nil {
+	if body.Name == nil && body.Group == nil && body.Shared == nil && body.Archived == nil {
 		jsonError(w, "nothing to change", http.StatusBadRequest)
+		return
+	}
+	// Only a finished session is archived: a live one still holds a slot and
+	// people may be typing into it, so it is closed first.
+	archivedAt := resolveArchivedAt(body.Archived, rec.ArchivedAt)
+	if archiveBlocked(archivedAt, rec) {
+		jsonError(w, sessionArchiveLiveMsg, http.StatusConflict)
 		return
 	}
 	name, group := rec.Name, rec.Group
@@ -804,12 +991,30 @@ func (s *Server) handleSessionPatch(w http.ResponseWriter, r *http.Request) {
 	if body.Shared != nil {
 		shared = *body.Shared
 	}
-	updated, _, err := st.update(rec.ID, func(x *sessionRecord) { x.Name, x.Group, x.Shared = name, group, shared })
+	notFinished := false
+	updated, _, err := st.update(rec.ID, func(x *sessionRecord) {
+		// Re-check against the live record: a resume may have landed since rec
+		// was read, and a live session must never be left archived.
+		if archiveBlocked(archivedAt, *x) {
+			notFinished = true
+			return
+		}
+		x.Name, x.Group, x.Shared, x.ArchivedAt = name, group, shared, archivedAt
+	})
 	if err != nil {
 		jsonError(w, "could not save the session", http.StatusInternalServerError)
 		return
 	}
-	s.auditSession(actor.user, auditSessionRenamed, auditDetail("session", rec.ID))
+	if notFinished {
+		jsonError(w, sessionArchiveLiveMsg, http.StatusConflict)
+		return
+	}
+	if body.Name != nil || body.Group != nil || body.Shared != nil {
+		s.auditSession(actor.user, auditSessionRenamed, auditDetail("session", rec.ID))
+	}
+	if (archivedAt == "") != (rec.ArchivedAt == "") {
+		s.auditSession(actor.user, auditSessionArchived, auditDetail("session", rec.ID, "archived", strconv.FormatBool(archivedAt != "")))
+	}
 	p := rt.Probe(rec.ID)
 	jsonResponse(w, map[string]any{"ok": true, "session": updated.view(&p, rt)})
 }
@@ -864,8 +1069,8 @@ func (s *Server) handleSessionInput(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "sending input requires owner or read-write role", http.StatusForbidden)
 		return
 	}
-	rec, ok := s.sessionForUse(w, st, r.PathValue("id"), actor)
-	if !ok {
+	id := r.PathValue("id")
+	if _, ok := s.sessionForUse(w, st, id, actor); !ok {
 		return
 	}
 	lim := s.sessionLimits()
@@ -899,14 +1104,27 @@ func (s *Server) handleSessionInput(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	item, pos, ok := s.enqueueSessionInput(rec.ID, sessionQueueItem{User: actor.user, Text: clean, Submit: body.Submit})
+	// The body may have arrived while shutdown was claiming this session.
+	// Check and queue the input under the same lock as that claim.
+	s.sessionsMu.Lock()
+	if _, ok := s.sessionForUse(w, st, id, actor); !ok {
+		s.sessionsMu.Unlock()
+		return
+	}
+	if st.closing[id] {
+		s.sessionsMu.Unlock()
+		jsonError(w, "the session is already closing; try again", http.StatusConflict)
+		return
+	}
+	item, pos, ok := s.enqueueSessionInput(id, sessionQueueItem{User: actor.user, Text: clean, Submit: body.Submit})
+	s.sessionsMu.Unlock()
 	if !ok {
 		jsonError(w, fmt.Sprintf("this session already has %d queued sends; wait for some to be delivered", sessionQueueMaxItems), http.StatusTooManyRequests)
 		return
 	}
-	s.ensureSessionQueueWorker(rt, st, rec.ID)
+	s.ensureSessionQueueWorker(rt, st, id)
 	jsonStatusResponse(w, http.StatusAccepted, map[string]any{"ok": true, "queued": map[string]any{"id": item.ID, "position": pos},
-		"queue": s.sessionQueueSnapshot(rec.ID, actor.user)})
+		"queue": s.sessionQueueSnapshot(id, actor.user)})
 }
 
 // sessionForUse loads a running session the actor may type into, writing the
@@ -973,9 +1191,7 @@ func (s *Server) handleSessionResume(w http.ResponseWriter, r *http.Request) {
 	}
 	cmd := rec.ResumeCommand
 	if cmd == "" {
-		if info, ok := rt.ResumeInfo(rec.ID, rec.Vendor, rec.Workspace); ok {
-			cmd = info.Command
-		}
+		cmd = sessionResumeCommand(rt, rec)
 	}
 	if cmd == "" {
 		jsonError(w, "no conversation to resume was found", http.StatusConflict)
@@ -987,6 +1203,20 @@ func (s *Server) handleSessionResume(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sessionsMu.Lock()
 	defer s.sessionsMu.Unlock()
+	// ResumeInfo can take time. Delete and other starts may have won while
+	// it ran, so claim only a session that is still ended under their lock.
+	rec, found = st.get(rec.ID)
+	if !found {
+		jsonError(w, "session not found", http.StatusNotFound)
+		return
+	}
+	if rec.Status != sessionStatusEnded || st.closing[rec.ID] || st.deleteInFlight(rec.ID) || s.sessionsPreparing[rec.ID] {
+		jsonError(w, "session is not ended", http.StatusConflict)
+		return
+	}
+	if rec.ResumeCommand != "" {
+		cmd = rec.ResumeCommand
+	}
 	if !s.checkSessionCapacity(w, st, actor.user) {
 		return
 	}
@@ -1005,20 +1235,25 @@ func (s *Server) handleSessionResume(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	message := s.sessionPreparingMessage(rt, rec.WorkspaceRepo, vendorLabel)
-	s.setSessionStartInFlightLocked(rec.ID, true)
 	// Whoever resumes the session holds its keyboard.
-	updated, _, err := st.update(rec.ID, func(x *sessionRecord) {
+	updated, found, err := st.updatePersisted(rec.ID, func(x *sessionRecord) {
 		x.Status, x.LastActivity, x.Message, x.Error = sessionStatusPreparing, now, message, ""
 		x.KeyboardHolder, x.KeyboardSince = actor.user, now
+		// A resumed session is live again, so it returns to its group.
+		x.ArchivedAt = ""
 		if x.WorkspaceRepo != "" {
 			x.Workspace = rt.SessionWorkspaceDir(x.ID, x.WorkspaceRepo)
 		}
 	})
+	if !found {
+		jsonError(w, "session not found", http.StatusNotFound)
+		return
+	}
 	if err != nil {
-		s.setSessionStartInFlightLocked(rec.ID, false)
 		jsonError(w, "could not save the session", http.StatusInternalServerError)
 		return
 	}
+	s.setSessionStartInFlightLocked(rec.ID, true)
 	s.auditSession(actor.user, auditSessionCreated, auditDetail("session", rec.ID, "vendor", rec.Vendor, "resumed", "true", "status", sessionStatusPreparing))
 	spec := crux.UserSessionSpec{ID: rec.ID, Vendor: rec.Vendor, UIDSlot: rec.UIDSlot, ResumeCommand: cmd,
 		WorkspaceRepo: rec.WorkspaceRepo, SpektacularBinary: s.sessionsSpektacularBinary()}
@@ -1064,25 +1299,9 @@ func (s *Server) sweepSessions(now time.Time) {
 	for _, rec := range st.list() {
 		switch rec.Status {
 		case sessionStatusRunning:
-			p, alive := probes[rec.ID]
-			if !alive || p.Attached > 0 {
-				continue
+			if p, alive := probes[rec.ID]; alive && sessionIdle(rec, p, now, ttl) {
+				s.closeIdleSession(rt, st, rec.ID, now, ttl)
 			}
-			last, err := time.Parse(time.RFC3339, rec.LastActivity)
-			if err != nil {
-				continue
-			}
-			if p.Activity.After(last) {
-				last = p.Activity
-			}
-			if now.Sub(last) < ttl {
-				continue
-			}
-			s.markSessionEnded(rt, st, rec, now.UTC().Format(time.RFC3339))
-			if err := rt.Kill(rec.ID); err != nil && s.logger != nil {
-				s.logger.Warn("sessions: idle kill failed", "id", rec.ID, "error", err)
-			}
-			s.auditSession("system", auditSessionClosed, auditDetail("session", rec.ID, "reason", "idle"))
 		case sessionStatusEnded, sessionStatusFailed:
 			if ended, err := time.Parse(time.RFC3339, rec.EndedAt); err == nil && now.Sub(ended) > sessionEndedRetention {
 				// The same job a person's delete runs: files first, the
@@ -1104,6 +1323,39 @@ func (s *Server) sweepSessions(now time.Time) {
 		_, found := st.get(id)
 		return found
 	})
+}
+
+func sessionIdle(rec sessionRecord, p crux.UserSessionProbe, now time.Time, ttl time.Duration) bool {
+	if !p.Exists || p.Dead || p.Attached > 0 {
+		return false
+	}
+	last, err := time.Parse(time.RFC3339, rec.LastActivity)
+	if err != nil {
+		return false
+	}
+	if p.Activity.After(last) {
+		last = p.Activity
+	}
+	return now.Sub(last) >= ttl
+}
+
+func (s *Server) closeIdleSession(rt SessionRuntime, st *sessionStore, id string, now time.Time, ttl time.Duration) {
+	rec, claimed := s.claimSessionClose(st, id)
+	if !claimed {
+		return
+	}
+	defer s.releaseSessionClose(st, id)
+	// An idle probe from before the claim may describe a different terminal.
+	if !sessionIdle(rec, rt.Probe(id), now, ttl) {
+		return
+	}
+	if err := s.stopSession(rt, st, rec, now.UTC().Format(time.RFC3339)); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("sessions: idle kill failed", "id", id, "error", err)
+		}
+		return
+	}
+	s.auditSession("system", auditSessionClosed, auditDetail("session", id, "reason", "idle"))
 }
 
 // sessionForWatch loads a running session the actor may at least watch (the

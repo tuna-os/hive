@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/cruxtest"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/cruxtest"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/governor"
 )
@@ -20,6 +20,7 @@ func agentConfigLaunchCmdServer(t *testing.T, cfg *config.Config) *Server {
 	s := NewServer(0, logger)
 	gov := governor.New(cfg.Governor, cfg.Agents, logger)
 	mgr := cruxtest.NewRuntime(cfg.Agents, logger, crux.ProjectContext{})
+	writableConfig(t, cfg)
 	s.RegisterAPI(&Dependencies{
 		Config:      cfg,
 		AgentMgr:    mgr,

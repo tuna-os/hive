@@ -151,7 +151,7 @@ Spektacular does not call an LLM: you draft the spec by driving its workflow, th
 Steps:
 1. {{if .Installed}}The spektacular CLI is installed in this hive ("{{.Binary}}"); check it with "{{.Binary}} version".{{else}}Install the spektacular CLI ("go install github.com/hivecommons/spektacular@latest" or a release binary); "{{.Binary}}" is not on this hive's PATH.{{end}}
 2. In a clone of {{.Repo}}, run "spektacular init <your agent kind, e.g. claude>" if .spektacular/ is missing.
-3. Fetch the workflow with "spektacular skill spek-new" and follow it to create a spec named "{{.Name}}" ("spektacular spec new --data '{"name":"{{.Name}}"}'", then each "spektacular spec goto" step until the CLI says the workflow is finished). Seed the interview from the envelope below.
+3. Follow the spek-new skill that "spektacular init" installed in the clone (for Claude, .claude/skills/spek-new/SKILL.md; "spektacular skill" only serves helper skills) to create a spec named "{{.Name}}" ("spektacular spec new --data '{"name":"{{.Name}}"}'", then each "spektacular spec goto" step until the CLI says the workflow is finished). Seed the interview from the envelope below.
 4. Run: spektacular publish {{.Name}} --repo {{.Repo}} --allow-draft --format json
 5. Reply with the rfc_url and the child issue URLs from the JSON output.
 
@@ -212,7 +212,7 @@ func renderAgentPrompt(it Item, c Content, o AgentPromptOptions) string {
 	var buf bytes.Buffer
 	_ = agentPromptTmpl.Execute(&buf, map[string]any{
 		"Repo":       o.Repo,
-		"Name":       specName(o.Title),
+		"Name":       SpecName(o.Title),
 		"Binary":     firstNonEmpty(o.Binary, defaultSpekBinary),
 		"Installed":  o.Installed,
 		"Source":     it.Source,
@@ -225,8 +225,11 @@ func renderAgentPrompt(it Item, c Content, o AgentPromptOptions) string {
 	return buf.String()
 }
 
-// specName derives a kebab-case spec name from a title.
-func specName(title string) string {
+// SpecName derives a kebab-case spec name from a title. It is also the name
+// of the shared jam session a meeting's Spek draft opens (the Betty ↔ Spek
+// relay), so the session, the spec it drafts and the RFC it may publish all
+// carry the same name.
+func SpecName(title string) string {
 	var b strings.Builder
 	dash := false
 	for _, r := range strings.ToLower(title) {

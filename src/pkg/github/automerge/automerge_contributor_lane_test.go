@@ -134,6 +134,9 @@ type contributorLaneFixture struct {
 	baseRef  string
 	behindBy int // behind_by reported by compare/<baseRef>...sha7
 	compares int
+	// compareBaseSHA, when set, is the base_commit (the base branch tip)
+	// compare/<baseRef>...sha7 reports; empty omits it.
+	compareBaseSHA string
 	// headCommit, when set, is what GET commits/sha7 serves — the parents
 	// and GitHub author the workflow-fence base-refresh carry reads; nil
 	// serves a one-parent commit by the PR author.
@@ -172,6 +175,8 @@ type contributorLaneFixture struct {
 	// commitMessages are the branch commits GET pulls/7/commits serves;
 	// nil serves one signed commit.
 	commitMessages []string
+	commitStatus   int
+	commitHead     string
 	commitLists    int
 	// mergeBody is the JSON body of the last PUT pulls/7/merge.
 	mergeBody map[string]any
@@ -185,6 +190,16 @@ type contributorLaneFixture struct {
 	// answers with, carrying updateMessage.
 	updateStatus  int
 	updateMessage string
+	// refsCreated records POST git/refs bodies (adoption branches);
+	// prsCreated records POST pulls bodies (superseding PRs); closed counts
+	// PATCH pulls/7 close requests.
+	refsCreated []map[string]any
+	prsCreated  []map[string]any
+	closed      int
+	// checkRuns overrides the default single green build run; when set,
+	// annotationsByRun serves GET check-runs/<id>/annotations.
+	checkRuns        []map[string]any
+	annotationsByRun map[int64][]map[string]any
 }
 
 func newContributorLaneAPI(t *testing.T, fx *contributorLaneFixture) *httptest.Server {
@@ -339,13 +354,32 @@ func newContributorLaneAPI(t *testing.T, fx *contributorLaneFixture) *httptest.S
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/commits":
 			fx.commitLists++
+			if fx.commitStatus != 0 {
+				http.Error(w, "commit list error", fx.commitStatus)
+				return
+			}
 			msgs := fx.commitMessages
 			if msgs == nil {
 				msgs = []string{"Fix the widget\n\nSigned-off-by: " + author + " <" + author + "@example.com>"}
 			}
 			commits := make([]map[string]any, 0, len(msgs))
 			for i, msg := range msgs {
-				commits = append(commits, map[string]any{"sha": fmt.Sprintf("c%d", i), "commit": map[string]any{"message": msg}, "parents": []map[string]any{{"sha": "p"}}})
+				sha := fmt.Sprintf("c%d", i)
+				if i == len(msgs)-1 {
+					sha = "sha7"
+					if fetches > 2 && fx.recheckHeadSHA != "" {
+						sha = fx.recheckHeadSHA
+					}
+					if fx.commitHead != "" {
+						sha = fx.commitHead
+					}
+				}
+				commits = append(commits, map[string]any{
+					"sha":     sha,
+					"author":  map[string]string{"login": author},
+					"commit":  map[string]any{"message": msg, "author": map[string]string{"email": author + "@example.com"}},
+					"parents": []map[string]any{{"sha": "p"}},
+				})
 			}
 			json.NewEncoder(w).Encode(commits)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/issues/42/comments":
@@ -402,6 +436,12 @@ func newContributorLaneAPI(t *testing.T, fx *contributorLaneFixture) *httptest.S
 				statuses = []map[string]any{}
 			}
 			json.NewEncoder(w).Encode(statuses)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/check-runs" && fx.checkRuns != nil:
+			json.NewEncoder(w).Encode(map[string]any{"total_count": len(fx.checkRuns), "check_runs": fx.checkRuns})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/check-runs/") && strings.HasSuffix(r.URL.Path, "/annotations"):
+			idText := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/acme/widget/check-runs/"), "/annotations")
+			id, _ := strconv.ParseInt(idText, 10, 64)
+			json.NewEncoder(w).Encode(fx.annotationsByRun[id])
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/commits/") && strings.HasSuffix(r.URL.Path, "/statuses"):
 			statuses := fx.earlierStatuses[strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/acme/widget/commits/"), "/statuses")]
 			if statuses == nil {
@@ -480,6 +520,9 @@ func newContributorLaneAPI(t *testing.T, fx *contributorLaneFixture) *httptest.S
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/compare/"+baseRef+"...sha7":
 			fx.compares++
 			cmp := map[string]any{"behind_by": fx.behindBy, "ahead_by": 1}
+			if fx.compareBaseSHA != "" {
+				cmp["base_commit"] = map[string]string{"sha": fx.compareBaseSHA}
+			}
 			if files, ok := fx.compareFiles["sha7"]; ok {
 				cmp["files"] = files
 				cmp["merge_base_commit"] = map[string]string{"sha": fx.compareMergeBase["sha7"]}
@@ -556,6 +599,30 @@ func newContributorLaneAPI(t *testing.T, fx *contributorLaneFixture) *httptest.S
 			}
 			fx.commentEdits = append(fx.commentEdits, payload.Body)
 			json.NewEncoder(w).Encode(map[string]any{"id": id, "body": payload.Body})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/widget/git/refs":
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			fx.refsCreated = append(fx.refsCreated, payload)
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{"ref": payload["ref"], "object": map[string]any{"sha": payload["sha"]}})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/widget/pulls":
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			fx.prsCreated = append(fx.prsCreated, payload)
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{
+				"number":   99,
+				"html_url": "https://github.com/acme/widget/pull/99",
+				"head":     map[string]string{"sha": "sha7"},
+				"state":    "open",
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/widget/pulls/7":
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			if payload["state"] == "closed" {
+				fx.closed++
+			}
+			json.NewEncoder(w).Encode(pull("sha7"))
 		case r.Method == http.MethodGet && otherPRCommentsNumber(r.URL.Path) > 0:
 			comments := fx.otherPRComments[otherPRCommentsNumber(r.URL.Path)]
 			if comments == nil {
@@ -639,6 +706,66 @@ func approvedVerdict(string, int, string) ContributorLaneVerdict {
 	return ContributorLaneVerdict{Configured: true, Approved: true, Verdict: "approve"}
 }
 
+func TestContributorLaneRefusesNoDCO(t *testing.T) {
+	signed := "Fix the widget\n\nSigned-off-by: Alice <" + contributorLaneTestAuthor + "@example.com>"
+	dcoCheck := []map[string]any{
+		{"name": "build", "status": "completed", "conclusion": "success"},
+		{"name": "DCO", "status": "completed", "conclusion": "success"},
+	}
+	for _, tc := range []struct {
+		name   string
+		labels []string
+		msgs   []string
+		head   string
+		status int
+		detect bool
+		checks []map[string]any
+		want   string
+	}{
+		{name: "hive label overrides signed commits", labels: []string{"no-dco", "dco-signoff: yes"}, msgs: []string{signed}, want: "contributor-lane:no_dco"},
+		{name: "unsigned head on a repo with a DCO check", msgs: []string{"Unsigned fix"}, detect: true, checks: dcoCheck, want: "contributor-lane:no_dco"},
+		{name: "unsigned head on a repo without DCO", msgs: []string{"Unsigned fix"}, detect: true},
+		{name: "no-dco label on a repo without DCO", labels: []string{"no-dco"}, msgs: []string{"Unsigned fix"}, detect: true},
+		{name: "unsigned commit after signed commit", msgs: []string{signed, "Unsigned fix"}, want: "contributor-lane:no_dco"},
+		{name: "wrong signer", msgs: []string{"Fix\n\nSigned-off-by: Someone else <other@users.noreply.github.com>"}, want: "contributor-lane:no_dco"},
+		{name: "commit list cannot be read", status: http.StatusInternalServerError, want: "contributor-lane:dco-check"},
+		{name: "commit list is for another head", head: "old", want: "contributor-lane:dco-check"},
+		{name: "signed-off by commit author", msgs: []string{signed}},
+		{name: "signed-off with author noreply", msgs: []string{"Fix\n\nSigned-off-by: Alice <123+" + contributorLaneTestAuthor + "@users.noreply.github.com>"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := validContributorFixture()
+			fx.labels, fx.commitMessages, fx.issueComments = tc.labels, tc.msgs, nil
+			fx.commitHead, fx.commitStatus, fx.checkRuns = tc.head, tc.status, tc.checks
+			api := newContributorLaneAPI(t, &fx)
+			defer api.Close()
+			policy := defaultContributorLanePolicy()
+			policy.RegistryTiersSufficient = true
+			clock := &contributorLaneClock{at: time.Date(2026, 10, 15, 13, 0, 0, 0, time.UTC)}
+			// The repo is configured to require DCO unless the case relies
+			// on what the CI walk detects (hivecommons/hive#24229).
+			dcoRequired := func(string) (bool, bool) { return true, true }
+			if tc.detect {
+				dcoRequired = func(string) (bool, bool) { return false, false }
+			}
+			engine := newContributorLaneEngine(api.URL, policy, clock, Options{
+				ContributorRegistryTier: registryTiers(map[string]string{contributorLaneTestAuthor: "trusted"}),
+				ContributorSoak:         soakedTracker(clock),
+				StageLabelPolicy:        func() StageLabelPolicy { return StageLabelPolicy{DCORequired: dcoRequired} },
+			})
+			_, reason, err := engine.trySweepContributorLanePR(context.Background(), "widget", "acme", "widget", 7, policy)
+			wantMerges := 0
+			if tc.want == "" {
+				wantMerges = 1
+			}
+			wantErr := tc.status != 0 || tc.head != ""
+			if (err != nil) != wantErr || reason != tc.want || fx.merges != wantMerges {
+				t.Fatalf("reason=%q err=%v merges=%d; want %q, error=%v, merges=%d", reason, err, fx.merges, tc.want, wantErr, wantMerges)
+			}
+		})
+	}
+}
+
 func newContributorLaneEngine(apiURL string, policy ContributorLanePolicy, clock *contributorLaneClock, opts Options) *Engine {
 	return newContributorLaneEngineRepos(apiURL, []string{"widget"}, policy, clock, opts)
 }
@@ -646,6 +773,13 @@ func newContributorLaneEngine(apiURL string, policy ContributorLanePolicy, clock
 // newContributorLaneEngineRepos is newContributorLaneEngine for a hive that
 // manages repos (acme/<name>…); the PR under test still lives in acme/widget.
 func newContributorLaneEngineRepos(apiURL string, repos []string, policy ContributorLanePolicy, clock *contributorLaneClock, opts Options) *Engine {
+	// Every client here shares one token, and the process-wide REST 404
+	// negative cache keys entries by token and host:port: the kernel hands a
+	// closed test server's port to a later one, so an earlier test's 404
+	// (e.g. the "pr gone" case) would answer the new server's requests and
+	// report "gone" spuriously (hivecommons/hive#23712). Empty it like
+	// NewClientForTest does.
+	hgithub.ResetREST404NegativeCacheForTest()
 	client := hgithub.NewClient("token", "acme", repos, nil, apiURL)
 	client.SetAppBotLogin(testHiveAppBotLogin)
 	opts.ContributorLanePolicy = func() ContributorLanePolicy { return policy }
@@ -720,7 +854,14 @@ func TestTrySweepContributorLanePRSkipReasons(t *testing.T) {
 		{name: "sentinel label blocks", mutate: func(fx *contributorLaneFixture) { fx.labels = []string{"hive-sentinel"} }, wantReason: contributorLaneReasonSentinelBlocked},
 		{name: "hold label", mutate: func(fx *contributorLaneFixture) { fx.labels = []string{"hold"} }, wantReason: "label:hold"},
 		{name: "do-not-merge slash label", mutate: func(fx *contributorLaneFixture) { fx.labels = []string{"do-not-merge/wip"} }, wantReason: "label:do-not-merge/wip"},
-		{name: "needs-rebase label returns author fix", mutate: func(fx *contributorLaneFixture) { fx.labels = []string{"needs-rebase"} }, wantReason: "label:needs-rebase"},
+		// The label speaks for the head only while GitHub still reads a
+		// conflict: a stale needs-rebase on a mergeable head is ignored
+		// (automerge_needs_rebase_stale.go, hivecommons/hive#21903).
+		{name: "needs-rebase label on a conflicting head returns author fix", mutate: func(fx *contributorLaneFixture) {
+			fx.labels = []string{"needs-rebase"}
+			fx.mergeableState = "dirty"
+		}, wantReason: "label:needs-rebase"},
+		{name: "stale needs-rebase label on a mergeable head is ignored", mutate: func(fx *contributorLaneFixture) { fx.labels = []string{"needs-rebase"} }, wantMerges: 1},
 		{name: "blocked label (shared merge gate)", mutate: func(fx *contributorLaneFixture) { fx.labels = []string{"blocked"} }, wantReason: autoMergeReasonLabelBlocked},
 		{name: "conflict outranks untrusted claim tier", mutate: func(fx *contributorLaneFixture) {
 			fx.mergeableState = "dirty"
@@ -852,6 +993,17 @@ func TestTrySweepContributorLanePRSkipReasons(t *testing.T) {
 		{name: "behind updates branch", mutate: func(fx *contributorLaneFixture) { fx.mergeableState = "behind" }, wantReason: "check-pending", wantUpdate: 1},
 		{name: "conflicting", mutate: func(fx *contributorLaneFixture) { fx.mergeableState = "dirty" }, wantReason: "conflicting"},
 		{name: "unknown mergeability waits", mutate: func(fx *contributorLaneFixture) { fx.mergeableState = "unknown" }, wantReason: "mergeable-unknown"},
+		// The lane reads mergeability before admission: a real conflict
+		// outranks a standing refusal, and an unknown state stops the pass
+		// with no stage opinion (TestMergeableUnknownPassKeeps*).
+		{name: "unknown mergeability stops before admission", mutate: func(fx *contributorLaneFixture) {
+			fx.body = "No issue here."
+			fx.mergeableState = "unknown"
+		}, wantReason: prstage.StageReasonMergeableUnknown},
+		{name: "conflict outranks no linked issue", mutate: func(fx *contributorLaneFixture) {
+			fx.body = "No issue here."
+			fx.mergeableState = "dirty"
+		}, wantReason: "conflicting"},
 		{
 			name:       "reviewer configured without approval",
 			verdict:    func(string, int, string) ContributorLaneVerdict { return ContributorLaneVerdict{Configured: true} },
@@ -958,15 +1110,15 @@ func TestTrySweepContributorLanePRMergeCommentText(t *testing.T) {
 	if fx.comments != 1 || fx.lastComment != want {
 		t.Fatalf("comment = %q (n=%d), want %q", fx.lastComment, fx.comments, want)
 	}
-	noReviewer := contributorLaneMergeComment("@bob", contributorClaimMatch{Issue: 5}, 30*time.Minute, ContributorLaneVerdict{})
+	noReviewer := contributorLaneMergeComment("@bob", contributorClaimMatch{Issue: 5}, contributorLaneSoak{Soak: 30 * time.Minute}, ContributorLaneVerdict{})
 	if !strings.Contains(noReviewer, "≥30m, no reviewer agent configured, claim by @bob on #5") {
 		t.Fatalf("no-reviewer comment = %q", noReviewer)
 	}
-	notRequired := contributorLaneMergeComment("bob", contributorClaimMatch{Issue: 5}, 30*time.Minute, ContributorLaneVerdict{Configured: true})
+	notRequired := contributorLaneMergeComment("bob", contributorClaimMatch{Issue: 5}, contributorLaneSoak{Soak: 30 * time.Minute}, ContributorLaneVerdict{Configured: true})
 	if !strings.Contains(notRequired, "≥30m, reviewer verdict not required, claim by @bob on #5") {
 		t.Fatalf("verdict-not-required comment = %q", notRequired)
 	}
-	registry := contributorLaneMergeComment("@bob", contributorClaimMatch{RegistryTier: "trusted"}, 30*time.Minute, ContributorLaneVerdict{Configured: true, Approved: true})
+	registry := contributorLaneMergeComment("@bob", contributorClaimMatch{RegistryTier: "trusted"}, contributorLaneSoak{Soak: 30 * time.Minute}, ContributorLaneVerdict{Configured: true, Approved: true})
 	if !strings.Contains(registry, "≥30m, reviewer verdict approve, @bob holds the trusted tier in this hive's contributor registry.") {
 		t.Fatalf("registry comment = %q", registry)
 	}
@@ -1744,7 +1896,7 @@ func TestContributorLaneAdmitPathAndRegistryTierHelpers(t *testing.T) {
 	if got := contributorLaneAdmitPath(operator); got != contributorLaneReasonOperatorApproval || contributorLaneReasonOperatorApproval != "contributor-lane:operator-approval" {
 		t.Fatalf("operator admit path = %q", got)
 	}
-	if c := contributorLaneMergeComment("mallory", operator, 30*time.Minute, ContributorLaneVerdict{}); !strings.Contains(c, "@octo") || !strings.Contains(c, "operator-approval:octo") {
+	if c := contributorLaneMergeComment("mallory", operator, contributorLaneSoak{Soak: 30 * time.Minute}, ContributorLaneVerdict{}); !strings.Contains(c, "@octo") || !strings.Contains(c, "operator-approval:octo") {
 		t.Fatalf("operator merge comment = %q", c)
 	}
 	if contributorLaneReasonRegistryTrusted != "contributor-lane:registry-trusted" {
@@ -1811,6 +1963,18 @@ func TestContributorLaneDiffReason(t *testing.T) {
 		{name: "small test trim", files: []intent.ChangedFile{cf("a/b_test.go", "modified", 0, 10)}, want: ""},
 		{name: "gutted tests", files: []intent.ChangedFile{cf("a/b_test.go", "modified", 5, 30)}, want: contributorLaneReasonTestsRemoved},
 		{name: "rewritten tests", files: []intent.ChangedFile{cf("a/b_test.go", "modified", 20, 30)}, want: ""},
+		// The files API lists a rename under its new path, so a workflow or
+		// test file renamed away reads as an unrelated path: both fences
+		// must match the old path too (GHSA-g7f3-mc7r-ffvm).
+		{name: "workflow renamed away", files: []intent.ChangedFile{
+			{Filename: "docs/ci.yml", PreviousFilename: ".github/workflows/ci.yml", Status: "renamed", Additions: 1, Deletions: 1},
+		}, want: contributorLaneReasonWorkflowPath},
+		{name: "test renamed away", files: []intent.ChangedFile{
+			{Filename: "docs/b.go", PreviousFilename: "a/b_test.go", Status: "renamed", Additions: 1, Deletions: 1},
+		}, want: contributorLaneReasonTestsRemoved},
+		{name: "unrelated rename", files: []intent.ChangedFile{
+			{Filename: "docs/b.md", PreviousFilename: "a/b.md", Status: "renamed", Additions: 1, Deletions: 1},
+		}, want: ""},
 	} {
 		if got := contributorLaneDiffReason(tc.files); got != tc.want {
 			t.Fatalf("%s: got %q want %q", tc.name, got, tc.want)
@@ -2084,6 +2248,20 @@ func TestContributorLanePolicyHelpers(t *testing.T) {
 	}
 }
 
+func TestE2EProofLabelsAreNotContributorAdmissionExcludes(t *testing.T) {
+	client := hgithub.NewClient("token", "acme", []string{"widget"}, nil, "")
+	engine := New(client, Options{
+		ContributorLanePolicy: func() ContributorLanePolicy {
+			return ContributorLanePolicy{Enabled: true}
+		},
+	})
+	for _, label := range []string{"needs-e2e", "e2e-proof-required"} {
+		if engine.currentContributorLanePolicy().ExcludeLabels[label] {
+			t.Errorf("contributor-lane fallback excludes %s before the proof gate", label)
+		}
+	}
+}
+
 func TestPrefilterContributorLanePR(t *testing.T) {
 	client := hgithub.NewClient("token", "acme", []string{"widget"}, nil, "")
 	client.SetAppBotLogin(testHiveAppBotLogin)
@@ -2333,6 +2511,59 @@ func TestContributorTrustedChangeRequestAnswersRequiresHuman(t *testing.T) {
 	o := stageObservation{AuthorKind: authorkind.Clanker, Lane: stageLaneContributor, HeadSHA: "sha7", Reason: reason, Detail: detail}
 	if v := classifyStage(o); v.Stage != stagelabels.ReturnedToContributor {
 		t.Fatalf("stage=%+v, want returned to contributor", v)
+	}
+}
+
+// TestContributorTrustedChangeRequestAnswersEveryReader pins
+// hivecommons/hive#22404: a fork PR whose head carries a requires_human
+// verdict and a later trusted CHANGES_REQUESTED review. The lane noted the
+// request on the stage (072) but never wrote it to the durable store, so
+// the dashboard card (answeredChangeRequest, which reads the store) still
+// said "Hive's review needs a human decision", and a later pass whose lane
+// stopped at the workflow-path fence without reading reviews derived 085.
+func TestContributorTrustedChangeRequestAnswersEveryReader(t *testing.T) {
+	fx := validContributorFixture()
+	fx.headRepo = "contributor/widget"
+	fx.reviews = []map[string]any{humanReview(6204532736, "clubanderson", "CHANGES_REQUESTED", "sha7", "drop the workflow change")}
+	api := newContributorLaneAPI(t, &fx)
+	defer api.Close()
+	policy := defaultContributorLanePolicy()
+	clock := &contributorLaneClock{at: time.Date(2026, 10, 28, 3, 0, 0, 0, time.UTC)}
+	store := hreview.NewHumanChangeRequests("")
+	requiresHuman := ContributorLaneVerdict{Configured: true, Verdict: "requires_human"}
+	engine := newContributorLaneEngine(api.URL, policy, clock, Options{
+		HumanChangeRequests:    store,
+		ContributorLaneVerdict: func(string, int, string) ContributorLaneVerdict { return requiresHuman },
+	})
+	engine.SetMergerAuthorizer(func(login string) bool { return login == "clubanderson" })
+	engine.stageTracker = NewStageTracker()
+	engine.stageLabelPolicy = func() StageLabelPolicy { return StageLabelPolicy{Enabled: true} }
+
+	_, reason, err := engine.trySweepContributorLanePR(context.Background(), "widget", "acme", "widget", 7, policy)
+	if err != nil || reason != contributorLaneReasonChangesRequested || fx.merges != 0 {
+		t.Fatalf("reason=%s err=%v merges=%d", reason, err, fx.merges)
+	}
+	// The card's read: the person's instruction recorded on the head, at
+	// the review's submission time (after the verdict hold began).
+	req, ok := hreview.DecisionAnswerFor(store, "acme/widget", 7, "sha7")
+	if !ok || req.IsApproval() || req.Actor != "clubanderson" || req.Source != hreview.HumanChangeRequestSourceReview || req.SourceID != 6204532736 {
+		t.Fatalf("store answer = %+v, %v; want clubanderson's review recorded on sha7", req, ok)
+	}
+	if want := time.Date(2026, 10, 9, 17, 29, 0, 0, time.UTC); !req.RecordedAt.Equal(want) {
+		t.Fatalf("recorded at %v, want the review's submission %v", req.RecordedAt, want)
+	}
+
+	// A second stage pass after the drain cleared the tracker: the lane
+	// stopped at the workflow-path fence and noted no requester. The
+	// recorded request still answers the park.
+	list := []stageObservation{{
+		AuthorKind: authorkind.Clanker, Owner: "acme", Repo: "widget", Number: 7,
+		Lane: stageLaneContributor, HeadSHA: "sha7", Reason: contributorLaneReasonWorkflowPath,
+		Detail: stageDetail{Verdict: requiresHuman, VerdictKnown: true},
+	}}
+	engine.foldRecordedDecision(context.Background(), list)
+	if v := classifyStage(list[0]); v.Stage != stagelabels.ReturnedToContributor {
+		t.Fatalf("workflow-path pass stage = %+v, want returned to contributor (not 085)", v)
 	}
 }
 

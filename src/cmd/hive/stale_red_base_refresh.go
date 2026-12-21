@@ -56,9 +56,15 @@ var staleRedRefresh = &staleRedRefreshState{}
 // auto-merge off.
 //
 // It leaves alone a PR that is a draft, held or exempt, still running CI,
-// deferred to an open shared-CI incident, red on the base as well, a fork
-// with "allow edits by maintainers" off, a dependency bot's branch (the bot
-// rebases it) or adopted by the hive (074, whose recovery owns it). A PR
+// one whose every required check passed and only non-required checks are
+// red (not a dependency bot's), deferred to an open shared-CI incident, red
+// on the base as well, red only on fork guards (a maintainer's run proves
+// the exact head), a fork
+// with "allow edits by maintainers" off, or adopted by the hive (074, whose
+// recovery owns it). A dependency bot's branch is never updated: where the
+// pass would update it, it asks the bot to rebase instead, and also once per
+// head for a PR-only check that failed before the base moved
+// (stale_red_bot_rebase.go); those requests count against the same caps. A PR
 // returned to its contributor (072) is a candidate: the red is the base's,
 // not the contributor's, and nobody tells the contributor to merge the base
 // (see staleRedRefreshSkip). Each update goes
@@ -81,6 +87,20 @@ func refreshStaleRedBehindPRs(
 	if cfg == nil || refresher == nil || actionable == nil {
 		return nil
 	}
+	// CI pressure (#22650): enforce parks the stale-red refresh on each repo
+	// whose queue is busy or worse: every refresh merges the base into a
+	// red PR, a full CI run. A parked PR spends no memo. When every PR's
+	// repo is parked the pass returns before spending the pass clock, so
+	// the refresh runs on the first cycle after the level drops; otherwise
+	// the parked repos wait for the next pass.
+	gate := newCIPressureGate(cfg, "stale_red_base_refresh", logger)
+	prRepos := make([]string, 0, len(actionable.PRs.Items))
+	for _, pr := range actionable.PRs.Items {
+		prRepos = append(prRepos, fullRepoName(pr.Repo, cfg.Project.Org))
+	}
+	if gate.allParked(prRepos) {
+		return nil
+	}
 	st := staleRedRefresh
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -101,14 +121,44 @@ func refreshStaleRedBehindPRs(
 	perRepo := map[string]int{}
 	total := 0
 	var updated map[string]bool
+	var bots *staleRedBotPass
 	for _, pr := range actionable.PRs.Items {
 		if total >= staleRedRefreshMaxPerPass {
 			break
 		}
-		if staleRedRefreshSkip(pr) != "" {
+		repo := fullRepoName(pr.Repo, cfg.Project.Org)
+		if promotionBranchPR(cfg, pr) {
+			// The hive never updates a promotion branch.
 			continue
 		}
-		repo := fullRepoName(pr.Repo, cfg.Project.Org)
+		if github.DependencyBotBranch(pr.HeadRef, pr.Author) && strings.EqualFold(pr.CIStatus, "success") {
+			// A green bot PR: its next red is a new failure
+			// (stale_red_bot_rebase.go).
+			if bots == nil {
+				bots = newStaleRedBotPass(cfg, refresher, logger, now)
+			}
+			bots.noteGreen(repo, pr)
+		}
+		if gate.parked(repo) {
+			continue
+		}
+		skip := staleRedRefreshSkip(pr)
+		botBranch := skip == "dependency-bot-branch"
+		if skip != "" && !botBranch {
+			continue
+		}
+		if baseRefreshSupersededSkip(repo, pr.Number) != "" {
+			continue
+		}
+		if botBranch {
+			// Decided without an API call, before the base tip is read.
+			if bots == nil {
+				bots = newStaleRedBotPass(cfg, refresher, logger, now)
+			}
+			if !bots.possible(repo, pr) {
+				continue
+			}
+		}
 		if perRepo[repo] >= staleRedRefreshMaxPerRepo {
 			continue
 		}
@@ -130,12 +180,43 @@ func refreshStaleRedBehindPRs(
 		if st.settled[memoKey] == pair {
 			continue
 		}
-		if verdict, _ := github.StaleRedBaseVerdictFor(pr.FailingChecks, base.state); verdict != github.StaleRedBaseClears {
+		verdict, _ := github.StaleRedBaseVerdictFor(pr.FailingChecks, base.state)
+		pr.Repo = repo
+		if botBranch {
+			// Never update a bot's branch: ask the bot to rebase it
+			// (stale_red_bot_rebase.go).
+			if bots == nil {
+				bots = newStaleRedBotPass(cfg, refresher, logger, now)
+			}
+			out := bots.consider(ctx, repo, pr, base.state, verdict)
+			if out.Settled {
+				st.settled[memoKey] = pair
+			}
+			if !out.Asked {
+				continue
+			}
+			perRepo[repo]++
+			total++
+			if logger != nil {
+				logger.Info("stale-red refresh: asked dependency bot to rebase",
+					"repo", repo, "pr", pr.Number, "head", pr.HeadSHA, "base", pr.BaseRef, "base_sha", base.state.SHA, "behind_by", out.BehindBy,
+					"failing_checks", out.Checks, "trigger", out.Trigger, "via", out.Via)
+			}
+			if audit != nil {
+				audit(repo, pr.Number, fmt.Sprintf("repo=%s, pr=%d, head=%s, base_sha=%s, behind_by=%d, checks=%s, action=bot_rebase_request, via=%s, reason=%s",
+					repo, pr.Number, pr.HeadSHA, base.state.SHA, out.BehindBy, strings.Join(out.Checks, ","), out.Via, staleRedBotAuditReason(out.Trigger)))
+			}
+			if updated == nil {
+				updated = map[string]bool{}
+			}
+			updated[escalation.Key(repo, pr.Number)] = true
+			continue
+		}
+		if verdict != github.StaleRedBaseClears {
 			// Nothing is spent on a PR the base does not clear, and the
 			// base tip's checks may still complete: read again next pass.
 			continue
 		}
-		pr.Repo = repo
 		outcome, err := refresher.RefreshStaleRedPR(ctx, pr, base.state)
 		if err != nil {
 			if logger != nil {
@@ -175,6 +256,19 @@ func refreshStaleRedBehindPRs(
 // checks that are not red on the base, with nothing that owns its branch
 // sync elsewhere.
 //
+// A head is skipped as only-non-required-checks-red when every required
+// check passed and only non-required checks are red
+// (staleRedOnlyNonRequiredRed): GitHub reports it unstable, not blocked,
+// and a base merge cannot clear a check that judges the PR's own diff, so an
+// update only restarts CI and review. Danathar/tududi#658 had main merged in
+// twice while every required check was green and only `Mutation check on
+// changed lines (advisory)` was red. A required check that timed out, was
+// cancelled or is still pending is not a pass, and a head whose required set
+// is unknown, empty or not fully reported keeps today's handling, as does a
+// dependency bot's branch (stale_red_bot_rebase.go). The base-tip proof
+// (github.StaleRedBaseVerdictFor) still covers every failing check, required
+// or not, so this only ever removes candidates.
+//
 // Unlike the missing-check refresh it does not skip a PR at 072. The pass
 // only updates a PR whose every failing check is green on the base tip, so
 // the red it clears is the base's: the 072 nudge asked the contributor to
@@ -194,13 +288,79 @@ func staleRedRefreshSkip(pr github.PullRequest) string {
 		return "not-red"
 	case pr.CIChecksRunning:
 		return "ci-running"
+	case staleRedOnlyNonRequiredRed(pr):
+		return "only-non-required-checks-red"
 	case pr.SharedCIIncident > 0:
 		return "shared-ci-incident-open"
 	case len(pr.BaseRedChecks) > 0:
 		return "base-red"
+	case len(pr.ForkGuardChecks()) > 0:
+		// Every failing check refuses the PR only because it is from a
+		// fork: the check is green on the base because the base is not a
+		// fork, not because the base fixed anything. A maintainer's run
+		// proves one exact head, and a merge of the base discards it
+		// (projectbluefin/utah-packages#1258: Canary, merged over at
+		// 6:55 AM EST on 2026-11-21).
+		return "fork-guard"
 	}
 	if skip := baseRefreshBranchOwnerSkip(pr); skip != "returned-to-contributor" {
 		return skip
+	}
+	return ""
+}
+
+// staleRedOnlyNonRequiredRed reports that every required check on pr's head
+// passed and only non-required checks are red, from facts the enumeration
+// already read (no API call). The protection facts must show the base's
+// required set known, every required check reported on the head and none
+// of them red (PullRequest.OnlyNonRequiredChecksFailing), and the head's CI
+// activity must show each required check with at least one observation,
+// every one completed with conclusion success, neutral or skipped. A run
+// that timed out, was cancelled, failed to start or is still pending, a
+// pending commit status, or a producer the activity cannot attribute is not
+// a pass: such a head keeps today's handling, which re-runs the required
+// check with the refresh. A dependency bot's branch is never skipped here:
+// its rebase request keeps today's handling (stale_red_bot_rebase.go).
+func staleRedOnlyNonRequiredRed(pr github.PullRequest) bool {
+	if github.DependencyBotBranch(pr.HeadRef, pr.Author) || !pr.OnlyNonRequiredChecksFailing() {
+		return false
+	}
+	a := pr.CIActivity
+	if a == nil || len(a.Required) == 0 || !strings.EqualFold(a.Head, pr.HeadSHA) {
+		return false
+	}
+	for _, name := range a.Required {
+		checks := a.ChecksForRequired(name)
+		if len(checks) == 0 {
+			return false
+		}
+		for _, c := range checks {
+			if c.State != "completed" {
+				return false
+			}
+			switch c.Conclusion {
+			case "success", "neutral", "skipped":
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// baseRefreshStageStore is where the base refresh reads the hive's
+// adoption records; tests inject their own.
+var baseRefreshStageStore = stagelabels.Shared
+
+// baseRefreshSupersededSkip names why the hive must not update repo#number's
+// branch because an open hive adoption copy supersedes it, or "" when none
+// does (stagelabels.Store.BaseSyncSupersededBy, hivecommons/hive#23328). It
+// is read from the stage record, not the labels: the original may sit at
+// 072, which the stale-red refresh otherwise lets through. The stale-red
+// and the missing-check base refresh share it.
+func baseRefreshSupersededSkip(repo string, number int) string {
+	if baseRefreshStageStore().BaseSyncSupersededBy(repo, number) > 0 {
+		return "superseded-by-adoption-copy"
 	}
 	return ""
 }
@@ -211,7 +371,8 @@ func staleRedRefreshSkip(pr github.PullRequest) string {
 // branch sync (a dependency bot rebases its own branch, 072's contributor
 // hive pushes there, 074's adoption recovery owns it). The stale-red and the
 // missing-check base refresh share it; the stale-red refresh lets 072
-// through (staleRedRefreshSkip).
+// through (staleRedRefreshSkip), and asks a dependency bot to rebase its
+// branch instead of updating it (stale_red_bot_rebase.go).
 func baseRefreshBranchOwnerSkip(pr github.PullRequest) string {
 	switch {
 	case strings.TrimSpace(pr.HeadSHA) == "" || strings.TrimSpace(pr.BaseRef) == "":

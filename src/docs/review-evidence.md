@@ -36,6 +36,7 @@ The machine-readable schema is [`pkg/evidence/schema/v1.json`](../pkg/evidence/s
 | `issue_closures` | Confirmed closing-keyword issue closures captured at hive merge: issue `repo`, `issue`, closure `at`, and `clarity_gate` (marker present in the issue body or comments). Missing closure records mean unknown clarity status, not ungated. |
 | `issue_reopens` | Issues this PR closed that a person reopened (legacy bundles capture only within 14 days of the merge): `issue`, `repo` (only when it differs from the PR's), `at`, `source` (`claim-ledger`). A change-failure signal for the Outcome card ([#13241](https://github.com/hivecommons/hive/issues/13241)). |
 | `shadow` | Optional. What shadow-mode gates would have done, recorded only: `review_gate` (`would_have_held`, plus `lane` — `self-merge`, `trusted-bot` or `trusted-author` when the [self-merge review gate](hive-merge.md#self-merge-review-gate) recorded it on that sweep lane, absent for the merge-eligible lane) and `intent` (`would_have_blocked`), each with `reason`, `tier`, `confidence` and `evaluated_at`. Absent unless a shadow gate ran; it never affects a merge ([#12103](https://github.com/hivecommons/hive/issues/12103)). |
+| `complexity_delta` | Optional. Base vs head change over the PR's touched non-test Go files, measured with the same go/ast cyclomatic count as the monthly complexity snapshot: `threshold`, `files` (and `truncated` when more were touched than measured), `base_max_cyclomatic`, `head_max_cyclomatic`, `max_cyclomatic_delta`, `functions_over_threshold_delta`, `crossed_threshold[]` (`file`, `name`, `cyclomatic` of head functions newly over the threshold) and, only when `evidence.complexity.static_analysis` is on, `static_warnings_delta` with `static_warnings_delta_by_tool` (go vet, staticcheck findings in the touched files). The same numbers are shown to the reviewer and author kicks. Advisory only: nothing gates on it ([#21516](https://github.com/hivecommons/hive/issues/21516)). |
 | `control_window` | Optional prospective dispatch assignment at PR open time: `on` or `off`. Absent means unknown/unassigned, not `on`. Reporting foundation only; runtime collection is not yet enabled. See [Control arm](evidence.md#control-arm). |
 | `backfilled`, `backfill` | Optional. Present only on bundles reconstructed from forge history by `hivectl evidence backfill` rather than recorded live: `backfilled: true` and a `backfill` block with `source`, `at`, `state` (`open`, `closed`, `merged`), `closed_at`, `author_kind_rule` and the pre-registration exclusion `flags` (`placeholder_hive`, `hive_on_hive`, `under_min_merged`). Such a bundle has no `verdicts`, `ci`, `sentinel` or `shadow`; see [Backfilled bundles](#backfilled-bundles) ([#12371](https://github.com/hivecommons/hive/issues/12371)). |
 | `outcome` | Optional. What the forge said became of a PR this hive reviewed but did not merge, stamped by the governor's review-outcome ledger (see [Where outcomes come from](#where-outcomes-come-from)): `source` (`review-outcome-ledger`), `state` (`merged` or `closed`), `at`, and `merged_by` / `merged_at` or `closed_at`. A `merged` outcome comes with a `merge` block whose `actor` is the merger GitHub reported and whose `method` is `unrecorded`. |
@@ -67,6 +68,11 @@ Bundles are written under the hive data directory, not `/var/run`, so they survi
 ```
 /data/evidence/<owner>/<repo>/<number>/<head_sha>.json
 ```
+
+If another writer's permissions block the PR directory, Hive can write under
+`<repo>/<number>.uid<uid>/` instead. If the repo directory itself blocks
+creation, Hive can write under `<repo>~.uid<uid>/<number>/` beside it. Both
+fallbacks stay under the evidence root and are included in evidence lookups.
 
 The review relay writes them whenever it records a validated verdict (with or without posting a comment) or posts a review:
 
@@ -180,7 +186,7 @@ The two opt-in experimental arms of the study (RFC [#12062](https://github.com/h
 
 `hivectl evidence backfill --repo <owner/repo> --since <date> [--until <date>] [--root <dir>] [--dry-run]` reconstructs bundles for PRs that predate Hive's recorder, so the study in [`research/preregistration-2026-10.md`](research/preregistration-2026-10.md) has a baseline ([#12371](https://github.com/hivecommons/hive/issues/12371); run plan in [`research/backfill.md`](research/backfill.md)). It writes what GitHub history still knows and nothing else:
 
-- `author.login` and `author.kind` by a documented heuristic, recorded in `backfill.author_kind_rule`: Hive's `— hive:` attribution trailer in the body (`attribution_trailer`, carrying `agent`/`backend`/`model`), a login passed with `--agent-login` (`agent_login`), Hive's 🐝 identity footer (`identity_footer`), a GitHub `Bot` account or `[bot]` suffix (`bot_account`), else `default_human`.
+- `author.login` and `author.kind` by a documented heuristic, recorded in `backfill.author_kind_rule`: Hive's `-- hive:` attribution trailer in the body (`attribution_trailer`, carrying `agent`/`backend`/`model`), a login passed with `--agent-login` (`agent_login`), Hive's 🐝 identity footer (`identity_footer`), a GitHub `Bot` account or `[bot]` suffix (`bot_account`), else `default_human`.
 - `merge` (`actor` from the merger GitHub reports, else `unrecorded`; `method` always `unrecorded`), or `backfill.state: closed` with `closed_at`, or `open`.
 - `created_at` is the PR's creation time, so backfilled bundles fall into the right historical window; `updated_at` and `backfill.at` are when the backfill ran.
 - `revert_of` / `followup_of` and the reverse links, under exactly the [change-failure link rules](#change-failure-links) (`pkg/evidence.ChangeRefs`, 14-day window), against bundles built in the same run and bundles already on disk.
@@ -266,9 +272,13 @@ Go users can call `evidence.Verify(&b, pub)` from `pkg/evidence`. The Python ske
 
 ## How to read the Evidence card
 
+The card's own header (🔬 Evidence · window) carries the same **?** help mark as every dashboard section header: hover or focus it for a one-line summary, click it to open this section.
+
 Every panel on the Throughput section's Evidence card shares one layout ([#13204](https://github.com/hivecommons/hive/issues/13204)): a header row — title · ⓘ · `n=…` · **letter grade** — then one plain-English sentence, then the chart and a compact legend. The letter grade and the sentence are computed on the server (`pkg/evidence/grade.go`) from the same `/api/evidence/summary` numbers the chart draws, and shipped as `cards[<panel>] = {grade: {letter, band, reason, enough_data, rubric}, plain_summary}`. Nothing inside a panel renders larger than the header row, and nothing in it is read by anything that decides a merge.
 
 The ⓘ button opens a popover over the chart (never inline) with the plain-language explainer — **What is measured**, **Why it matters**, **How it is measured**, **What good looks like**, **What ours shows**, **Details** (the denominators, policy and coverage text that used to sit under the chart), **What this does not show** — followed by the grade line: the letter, the one-line reason, and the rubric it was computed by. The "ours" and "details" sections are computed from the summary for the selected window, so they change with the 24h / 7d / 30d / custom pills. The button is keyboard reachable (`aria-expanded`, `aria-controls`); Esc closes an open explainer.
+
+While `/api/evidence/summary` is loading, the card shows "Loading evidence for this window…" and no panels. If the request fails or times out (for example an ingress `504`), the card shows "Could not load evidence" with the reason and a **Retry** button, and hides the panels rather than drawing them at `n=0` ([#19310](https://github.com/hivecommons/hive/issues/19310)). A panel's "no … in this window" line therefore always means the request succeeded and the window really is empty. A refresh keeps the current cards and adds a "Refreshing evidence…" line. If the refresh fails, the cards stay and an error line with **Retry** says they are the last data that loaded.
 
 ### Grades and what they mean
 
@@ -498,7 +508,8 @@ panel and the study.
   `evidence.complexity.static_analysis` is off because `go vet` / `staticcheck`
   compile the repo and download its modules; turn it on where that cost is
   acceptable. Analyzer failures are logged and the snapshot is still written
-  without that tool's count.
+  without that tool's count. The same switch covers the per-PR
+  `complexity_delta`. On PR heads (forks included) the analyzers run with an allowlisted environment and an empty `HOME`, but this is not a sandbox: they run as hive's user on the host with its Go caches, and the PR's `go.mod` chooses which modules are downloaded and can `replace` them with host paths.
 - **Retention:** the newest 24 monthly files are kept per repo; older ones are
   removed after a new month is written. `GET /api/evidence/summary` returns
   the newest 12 per repo as `complexity_by_repo` (hotspot lists are left on

@@ -83,6 +83,18 @@ keys a driver's operator will touch:
 | `default_max_output_bytes`, `max_output_bytes_cap` | S2 | bounds on `max_output_bytes`; the full output is kept as an artifact regardless |
 | `network_restricted` | S2 | operator's assertion that a podman network named `restricted` exists |
 
+With `backend: job` and `job_network` `none` (the default when unset), each
+run's Job is created suspended, its deny-all NetworkPolicy is owned by the
+Job, and the Job is then resumed. The service account the runs launch under
+needs `create` on `networkpolicies` and `patch` on `jobs` in the Job
+namespace, as in `src/deploy/k8s/sandbox-job-claim-netnone-rbac.yaml`, on top
+of the Job grants. **Upgrading:** no step is required. Before such a run the
+launcher asks the API server (a SelfSubjectAccessReview) whether it may
+patch Jobs; when it may not, it uses the earlier path, an unowned policy
+created before the Job and deleted by name (which needs `delete` on
+`networkpolicies`, as earlier releases did), and logs one WARN naming the
+Role to bind (#19971).
+
 Server flags and env the slices read:
 
 | Flag / env | Slice | Meaning |
@@ -375,7 +387,7 @@ The code of every slice lives in hive `src/crux` and reaches
 which the crux repository is the source of truth and hive pins a tagged
 release.
 
-| Concern | Hive today (`v5`) | After the cutover |
+| Concern | Hive today (`v5`/`v6`) | After the cutover |
 |---|---|---|
 | Where the code lives | `src/crux`, same module as hive; the crux repo is a generated copy | `hivecommons/crux` at a tag; hive depends on it like any consumer |
 | Running agents | in-process `crux.Runtime` behind `cmd/hive` (`agent_runtime.go`); no `crux serve` between hive and its agents | unchanged for hive's own agents — the work services are for *work*, not for hosting hive's agents |

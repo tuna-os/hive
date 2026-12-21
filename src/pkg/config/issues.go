@@ -45,15 +45,16 @@ type IssuesConfig struct {
 	// needs reporter verification.
 	ReporterConfirmation *bool `yaml:"reporter_confirmation,omitempty" json:"reporter_confirmation,omitempty"`
 	// SHAHoldTrustedLabel is the soft label the SHA-hold sweep applies to a
-	// bug filed by a reporter in issue_filter.reporter_trust's trusted
-	// associations (OWNER/MEMBER/COLLABORATOR by default) when no commit SHA
-	// is present. Unset uses DefaultSHAHoldTrustedLabel. Since
-	// hivecommons/hive#18468 the sweep applies this label to every reporter
-	// and never applies `hold`; "hold" is treated as unset.
+	// bug without a commit SHA. Unset uses DefaultSHAHoldTrustedLabel. Since
+	// hivecommons/hive#18468 the sweep never applies `hold` ("hold" is
+	// treated as unset); since #18866 it exempts the hive's own accounts,
+	// reporters in issue_filter.reporter_trust's trusted associations
+	// (OWNER/MEMBER/COLLABORATOR by default), issues whose body names a repo
+	// file path, and issues carrying sha-waived.
 	SHAHoldTrustedLabel *string `yaml:"sha_hold_trusted_label,omitempty" json:"sha_hold_trusted_label,omitempty"`
 	// LiftHiveHardSuppress enables the reconcile that lifts a `hold`/`blocked`
-	// label hive itself applied once a PR referencing the issue has merged
-	// since. Default true; a human-applied label is never lifted.
+	// label hive itself applied once the reason for the park lapses. Named
+	// blockers must settle. Default true; a human-applied label is never lifted.
 	LiftHiveHardSuppress *bool `yaml:"lift_hive_hard_suppress,omitempty" json:"lift_hive_hard_suppress,omitempty"`
 	// HardSuppressReconcileInterval is the reconcile cadence; see
 	// DefaultHardSuppressReconcileInterval.
@@ -62,6 +63,19 @@ type IssuesConfig struct {
 	// existing settings that may already cover the request
 	// (hivecommons/hive#13575). Default off.
 	RFCExistingCheck RFCExistingCheckConfig `yaml:"rfc_existing_check,omitempty" json:"rfc_existing_check,omitempty"`
+	// WriteForFloorTier asks the agents that file work items for contributors
+	// to write each one so the weakest model contributors use can finish it
+	// on the first try. The filing kicks get the models contributors ran in
+	// the last 30 days (backend, model and effort, with run counts and
+	// rates) and a writing checklist; the agent judges the weakest from the
+	// names. The issue relay adds a marker naming those models to each new
+	// work item and a note naming missing parts; the relay always files the
+	// issue. Default off. The key keeps its first name so a hive that
+	// already set it keeps working.
+	//
+	// It only changes how issues are WRITTEN. It never changes who may take
+	// an issue, and it reads no standby setting.
+	WriteForFloorTier bool `yaml:"write_for_floor_tier,omitempty" json:"write_for_floor_tier,omitempty"`
 }
 
 // EffectiveSHAHoldTrustedLabel returns the trusted-reporter SHA label.
@@ -121,6 +135,11 @@ func (i IssuesConfig) EffectiveCloseOnMergeRecheck() time.Duration {
 
 func (i IssuesConfig) ReporterConfirmationEnabled() bool {
 	return i.ReporterConfirmation != nil && *i.ReporterConfirmation
+}
+
+// WriteForFloorTierEnabled reports whether issues.write_for_floor_tier is on.
+func (i IssuesConfig) WriteForFloorTierEnabled() bool {
+	return i.WriteForFloorTier
 }
 
 // applyEnv applies the close-on-merge environment overrides. getenv is

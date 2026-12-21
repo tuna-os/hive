@@ -84,28 +84,70 @@ func blockedIssueOwnership(in issueOwnershipInput, env ownershipEnv) (Ownership,
 
 // decidePROwnershipGated is decidePROwnership with the rules for a pull
 // request that waits on a person although nothing earlier says so: a gate
-// label, a person's review decision, or a merge no Hive lane will make. Held
+// label, a person's review decision, a merge no Hive lane will make, a hive
+// PR stalled at 070 that nothing in the hive will fix, or a required check
+// GitHub still reports unfinished after its job finished (a confirmed CI
+// reporting stall). Held
 // PRs keep their hold-source decision.
 func decidePROwnershipGated(pr github.PullRequest, verdict *github.MergeVerdict, held bool, cfg config.DashboardIssueBandsConfig, env ownershipEnv) Ownership {
 	out := decidePROwnership(pr, held, env)
 	if held || !ownershipGateMayDecide(out) {
 		return out
 	}
-	if gated, ok := prGateLabelOwnership(pr, cfg, env); ok {
-		return gated
+	if parked, ok := prParkGateOwnership(pr, cfg, env); ok {
+		return parked
 	}
 	if reason, blocks := pr.HumanReviewBlocksMerge(); blocks && !pr.Draft {
-		return yourTurn(OwnershipReasonReviewDecision, "Waiting on a person's review: "+reason)
+		// A person's change request against the current head hands the next
+		// move to the author, who must push before any review can approve
+		// (hivecommons/hive#23981). The review rule is for a verdict still
+		// outstanding (an approval needed, or a review of a newer head).
+		if !prChangeRequestOnCurrentHead(pr) {
+			return reviewDecisionOwnership(reason)
+		}
 	}
 	if verdict != nil && verdict.HandMerge && !pr.Draft {
-		// The classifier's Reason already explains the repo switch; reuse it
-		// so the two never drift.
-		return yourTurn(OwnershipReasonHandMerge, "Hive will not merge this PR: "+verdict.Reason)
+		// The classifier's Reason already explains the repo switch, or the
+		// relay refusal no Hive lane will clear; reuse it so the two never
+		// drift.
+		// GitHub's own block (runs awaiting approval, a conflict) is
+		// named first (ownership_hand_merge_blocked.go).
+		return handMergeOwnership(pr, "Hive will not merge this PR: "+verdict.Reason)
 	}
 	if prNeedsHandMerge(pr, verdict, env) {
-		return yourTurn(OwnershipReasonHandMerge, "Hive will not merge this PR; merge it by hand")
+		return handMergeOwnership(pr, "Hive will not merge this PR; merge it by hand")
+	}
+	// Only where nothing made it your turn (the safety net
+	// included), so no existing decision changes: a confirmed CI reporting
+	// stall, GitHub still showing a required check unfinished after its job
+	// finished, which a person re-runs (ownership_ci_reporting.go).
+	if stalled, ok := prCIReportingStalledOwnership(pr, verdict); ok && !out.YourTurn {
+		return stalled
+	}
+	// Last: a hive PR stalled at 070 that nothing in the hive is moving
+	// (ownership_hive_fix_stalled.go), or one waiting on the shared-CI
+	// incident or external CI its red is deferred to. It never meets the
+	// CI reporting stall above (that one is for contributor-lane PRs), and
+	// it replaces the stale safety net, which explains such a PR less well,
+	// except on an external-CI wait, which nothing ends by itself.
+	if stalled, ok := env.hivePRFixStalledOwnership(pr, out); ok {
+		return stalled
 	}
 	return out
+}
+
+func prParkGateOwnership(pr github.PullRequest, cfg config.DashboardIssueBandsConfig, env ownershipEnv) (Ownership, bool) {
+	// A PR parked at 085 only because GitHub refused its merge for a
+	// missing approval waits on the same review as one the hive has not
+	// tried to merge, so it takes the review rule's decision ahead of the
+	// parking label (ownership_review_refusal.go).
+	if refused, ok := prRefusedReviewOwnership(pr, cfg, env); ok {
+		return refused, true
+	}
+	if parked, ok := restageableParkOwnership(pr, env); ok {
+		return parked, true
+	}
+	return prGateLabelOwnership(pr, cfg, env)
 }
 
 // prGateLabelOwnership decides a PR carrying a label that puts it in the

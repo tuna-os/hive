@@ -38,11 +38,13 @@ memory.
  │ 3. Primer.PrimeScoped (pkg/knowledge/primer.go)                              │
  │      search every layer/store → merge by layer precedence →                  │
  │      FilterByLifecycle (approved only) → scope.Filter →                      │
- │      Fisher-Rao rerank → type priority → cap at max_facts (25) →             │
+ │      Fisher-Rao rerank → type priority → collapse near-duplicates →          │
+ │      MMR diversify → cap at max_facts (25) →                                 │
  │      expandWithGraph (never past the scope) → Context7 hints                 │
  │ 4. PrimedKnowledge.Render (primer_render.go): "# Relevant Knowledge",        │
  │    grouped by type, whole facts dropped past max_bytes (8192),               │
- │    "_… truncated: N facts / M bytes omitted (size cap)._" marker             │
+ │    "_… truncated: N facts / M bytes omitted (size cap); K near-duplicates    │
+ │    collapsed._" marker                                                       │
  └──────────────────────────────────────────────────────────────────────────────┘
                               │
    templates.go: skills section + AGENTS.md section + knowledge section
@@ -61,16 +63,18 @@ organic source on a running hive), plus any HTTP wiki layers in
 `knowledge.layers`. The repo's own docs are *not* a source unless you index
 them through a git source, connector or code map
 ([knowledge-curator.md](knowledge-curator.md)) — with one seeded default:
-a hive whose `knowledge.git_sources` key is absent gets one entry for its
+a hive whose `knowledge.git_sources` list is absent or empty gets one entry for its
 primary repo's knowledge directory at boot
 (`seedKnowledgeGitSource`, `src/cmd/hive/boot_knowledge_seed.go`). The
 probe asks GitHub for the repo's default branch, then for
 `knowledge.bead_synthesizer.publish.path` if set, else `docs/knowledge/`
 then `src/docs/knowledge/`; the first that exists becomes
 `<repo>-knowledge` at the `project` layer. Nothing is written to
-`hive.yaml`; an operator list — including an explicit `git_sources: []`,
-which is what a dashboard disconnect saves — is never touched, and a
-missing dir, non-GitHub forge or absent client skips with a DEBUG line.
+`hive.yaml`; a non-empty operator list is never touched. A dashboard
+disconnect sets `knowledge.git_sources_disconnected: true`, which keeps the
+seed off even once the list is empty; `git_sources` is omitted from a save
+when unset, so an empty list means "never configured", not "disconnected".
+A missing dir, non-GitHub forge or absent client skips with a DEBUG line.
 
 **How it is scoped.**
 
@@ -97,11 +101,27 @@ missing dir, non-GitHub forge or absent client skips with a DEBUG line.
   `TOCScope.DraftAuthors`). Drafts by anyone else, and drafts with no author,
   are still excluded.
 
+**Diversity, not five restatements (the local primer only).** Bead-synth
+facts, retro lessons and reviewer rules restate each other, and a pure
+confidence ranking spends the budget on those restatements. Before the cap,
+the primer folds a fact whose title+body is at or above 0.85 TF cosine
+similarity to an already-kept, higher-ranked fact into that representative
+(`primerDuplicateSimilarity`), reporting the folded count as
+`K near-duplicates collapsed` on the omission marker. The survivors are then
+ordered by maximal marginal relevance: each next fact maximizes
+`λ·rank relevance − (1−λ)·max similarity to the facts already picked`, so a
+lower-ranked but dissimilar source beats a restated higher-ranked one
+(`mmrSelect` in `primer.go`). λ is `knowledge.primer.mmr_lambda`, default
+**0.7** (`DefaultPrimerMMRLambda`): 1 is pure relevance, lower values favor
+diversity. Selection is deterministic — ties break toward the earlier
+candidate in rank order. This path is local primer only; the remote wiki
+(BM25) ranking is unchanged.
+
 **Size caps** (all drop whole units, never clip, and leave a visible marker):
 
 | Block | Cap | Config |
 |---|---|---|
-| `# Relevant Knowledge` | 25 facts, 8192 bytes (floor 512) | `knowledge.primer.max_facts`, `knowledge.primer.max_bytes` |
+| `# Relevant Knowledge` | 25 facts, 8192 bytes (floor 512) | `knowledge.primer.max_facts`, `knowledge.primer.max_bytes`, `knowledge.primer.mmr_lambda` (diversity weight, default 0.7) |
 | Repo `AGENTS.md` | 32768 bytes (floor 2048, ceiling 262144), whole sections | `repos.<repo>.agents_md_max_bytes`, `project.agents_md_max_bytes`, env `HIVE_AGENTS_MD_MAX_BYTES` (`agentsmd.DefaultMaxInjectionBytes`) |
 | Declared skills | 8192 bytes, whole skills | `maxSkillsInjectionBytes` in `kick_priming.go` (fixed) |
 
@@ -126,8 +146,12 @@ Agents (and external tools) can fetch what the primer did not push:
 `GET /api/knowledge/toc` and `/api/knowledge/entry/{id}` (pass `agent=` to
 apply that agent's scope), `GET /api/knowledge/effective?agent=` to see what
 a given agent is allowed to see and why entries are excluded, the public
-`POST /mcp/knowledge` MCP (`knowledge_toc`, `knowledge_get`), `hivectl
-knowledge search|list`, and `bd kb search` inside the pod. See
+`POST /mcp/knowledge` MCP (`knowledge_toc`, `knowledge_get`), and `bd kb
+search` inside the pod. Operators and external tools can also use `hivectl
+knowledge search|list`; `hivectl` is not installed in agent sandboxes, so
+agent-facing prompts do not name it. An agent records a reviewer-stated rule
+with the `hive:review-rules` reply block instead (see
+[review-feedback-rules.md](review-feedback-rules.md#the-agents-structured-block)). See
 [knowledge-toc.md](knowledge-toc.md) and
 [public-knowledge-mcp.md](public-knowledge-mcp.md).
 
@@ -193,7 +217,31 @@ flowchart LR
   counter (`max_calls_per_day`, default and ceiling 300). An exhausted budget
   makes no request and is handled like an error. A call the endpoint answered
   with 429 is handed back to both budgets: a throttled hour must not also
-  become an over-budget hour.
+  become an over-budget hour. A call the endpoint refused without running a
+  completion (any other non-200 status, or no HTTP response at all) is also
+  handed back, and charged instead to a separate error ledger with the same
+  shape: at most 6 refused calls per agent per hour and 300 per UTC day
+  (never more, even with `budget_override`, and never more than the
+  configured call budget). When the error ledger is full the decision is
+  `over-budget` with `budget=error-agent-hour` or `budget=error-fleet-day`
+  and no request is made, so a broken endpoint is still asked only a bounded
+  number of times. A timeout and a 200 that does not decode stay charged:
+  the upstream may have run the completion.
+- **Errors.** An `error` decision carries `error_class` (`auth` for 401/403,
+  `rejected` for any other 4xx, `upstream` for 5xx, `transport` when no HTTP
+  response came back, `config` when nothing was sent, `decode` for a 200
+  that was not a completion) and `error_reason`: the HTTP status, the
+  provider's error code and its message, scrubbed of credential-shaped text
+  and capped at 160 characters. Both are on the decision log line, in the
+  decision store and in the summary route's `errors` block.
+- **Key files.** `api_key_file` is read through the keystore, so a file
+  sealed at rest (`/data/copilot-user-token` once `HIVE_SECRETS_KEY` is set)
+  yields the token, not the envelope. Before this, the advisor sent the
+  sealed envelope as its bearer token and every call was refused with a 400.
+  When shadow or rank cannot make a call (no model, endpoint or key, or a key
+  file that cannot be read or opened), boot logs `knowledge advisor: ranking
+  pass is misconfigured` at WARN and the summary route returns the reason as
+  `settings.problem`.
 - **Pacing (429s).** The advisor usually shares its upstream quota with the
   agents (on the Copilot API, the same user token every `copilot` agent
   spends), and holdout kicks make the call too, so N agents entering scopes
@@ -223,12 +271,15 @@ flowchart LR
   `timeout`, `over-budget`, `rate-limited`, `error`); `outcome` is what
   happened to delivery (`delivered`, `held-out`, `gated` when the kick moved
   during the call, `fallback-matcher`, or the verdict when nothing was typed).
-  Over-budget lines also carry `budget=agent-hour|fleet-day`; rate-limited
-  lines carry `retry_after_s` and `retried`. Delivered lines still land in
+  Over-budget lines also carry
+  `budget=agent-hour|fleet-day|error-agent-hour|error-fleet-day`; rate-limited
+  lines carry `retry_after_s` and `retried`; error lines carry `error_class`
+  and `error_reason`. Delivered lines still land in
   the prompt history under trigger `knowledge-advisor`.
 - **Decision store.** Each decision, held-out ones included, also appends one
   compact record (agent, kick id, the kick's primed issue/PR refs, mode, arm
-  `shadow|deliver|holdout`, outcome, slug; never the reason or pane text) to
+  `shadow|deliver|holdout`, outcome, slug, and the verdict, exhausted budget
+  and redacted error class and reason; never the model's reason or pane text) to
   `/data/knowledge-advisor-decisions.jsonl`, which the retro lane reads to
   assign each bead its advisor arm (see
   [retro-lane.md](retro-lane.md#knowledge-advisor-arm)). The record schema is
@@ -242,6 +293,57 @@ latency. Then switch to `mode: rank` with `holdout_percent: 50` so half the
 kicks form a control group with the same selection, and compare the two arms'
 outcomes. Lower `holdout_percent` once the comparison is settled; `mode: off`
 returns to phase 1 at any time.
+
+### Sidecar runtimes (`knowledge.sidecar_advise`)
+
+A runtime in sidecar mode (`crux serve --hive-callback`) has no knowledge store
+and must never hold the inference credentials the ranking pass spends, so it
+gets the advisor over the hive's runtime-callback endpoint
+(`POST /v1/knowledge/advise`, hivecommons/hive#17157). **It is off by default**:
+with `knowledge.sidecar_advise: false` (or unset) the route answers `404
+not_configured`, the hive does not advertise the `knowledge_advise` capability
+or set `knowledge_advise` in its policy snapshot, the runtime installs no
+adviser, and a sidecar runtime behaves exactly as it did before the route
+existed. Turn it on in Settings, Knowledge (applies without a restart), or in
+`hive.yaml`; it also needs `knowledge.enabled` and `knowledge.advisor`.
+
+```yaml
+knowledge:
+  enabled: true
+  advisor: true
+  sidecar_advise: true   # default false
+```
+
+- **What crosses.** The runtime sends `{agent, kick_at, scope}`: the scope an
+  agent entered (kind, key, relative path, keywords, action) and, only when the
+  policy asks for a pane tail (`advisor_llm` on), the last `pane_lines` lines
+  of its scrollback. The pane tail is redacted with `logscrub.RedactPaneTokens`
+  in the runtime before it is sent and again on the hive. The hive answers the
+  advice lines (slug, title, summary, ref) and the delivery policy for the
+  agent (`enabled`, `max_per_kick`, `cooldown_ms`, `wants_pane_tail`,
+  `pane_lines`). No inference credential, endpoint or model setting is ever
+  sent to the runtime, and the model's `reason` never leaves the hive: the
+  runtime types only the advice fields, through phase 1's delivery primitive
+  and gates.
+- **Same chain.** The hive runs whichever adviser chain it runs in-process:
+  phase 1 alone, or phase 1 wrapped by the ranking pass with its budgets,
+  hive-wide pacer and holdout arm. The request cannot widen the scope or pick
+  an entry; candidates still come from the Primer under `knowledge.agent_scopes`.
+- **Authorization.** Served only on the runtime-callback server, behind the
+  same bearer token as the other `/v1/*` callbacks (an unauthenticated call
+  gets the same `401`). The hive checks that the named agent belongs to the
+  calling runtime and that `kick_at` is that agent's current kick; a mismatch is
+  `403` and no advice.
+- **Limits.** One call in flight per agent and at most two evaluations of a
+  scope per kick (a third is `429`), at most 128 scopes per kick. A pane tail
+  longer than `pane_lines` is `400`; a body over 64 KiB is `413`; an unknown
+  scope kind or action, an absolute path or one with `..`, and over-long keys
+  or keywords are `400`.
+- **Fail closed.** A transport error, a non-2xx answer, a malformed body or the
+  knob being off means no advice. The runtime logs one warning per kick, not
+  per poll tick. The runtime fetches each agent's policy in the background
+  (`policy_only` call, cached 30 s) and never waits on the hive on the poll
+  tick, so a hive that is away leaves the advisor off, not stalled.
 
 ## 3. AGENTS.md / CLAUDE.md: injected by Hive, not read natively
 
@@ -291,7 +393,10 @@ conversation. `/clear` empties the chat; it does not touch anything on disk.
   (only `config.json` shared, #9444). Also per-agent: `~/.local`,
   `.claude.json`, `.npm`, `.gitconfig` (#9478). Codex gets
   `CODEX_HOME=/data/home/.codex-<name>` with only `auth.json` symlinked to the
-  shared login (`setupCodexHome`, `codexHomePath`). Legacy whole-directory
+  shared login (`setupCodexHome`, `codexHomePath`). The link is made only
+  when the path is absent or already a link: a regular `auth.json` (a login
+  made in the agent's terminal after a `codex logout`) is kept and a warning is
+  logged, never overwritten (#20002). Legacy whole-directory
   symlinks are retired on the next launch; nothing under `/data/home` is
   deleted — a pre-isolation `projects/*/memory` store is logged once for review.
   The full table is in [agent-configuration.md](agent-configuration.md#per-agent-homes-what-is-shared-and-what-is-private).

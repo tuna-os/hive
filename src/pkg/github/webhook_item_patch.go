@@ -12,8 +12,8 @@ import (
 // WebhookItemBucket is where a re-read item belongs in the actionable
 // snapshot, decided from the same label gates the full enumeration applies
 // (fetchIssues / fetchPRsWithDetails). The list-wide passes that need the
-// whole repository in view (split-parent inheritance, "blocked by" edges,
-// reporter-trust parking, clanker parking, claim annotation) are not
+// whole repository in view (split-parent inheritance, mutual "blocked by"
+// cycles, reporter-trust parking, clanker parking, claim annotation) are not
 // repeated here: the next reconcile pass is authoritative for those.
 type WebhookItemBucket string
 
@@ -77,6 +77,7 @@ func (c *Client) classifyWebhookIssue(repo string, issue *gh.Issue, blockedBy in
 			Labels:            labels,
 			Assignees:         extractAssignees(issue.Assignees),
 			HumanAcknowledged: c.issueHasCheapHumanAcknowledgement(issue),
+			HoldSources:       c.webhookHoldSources(HoldKindIssue, repo, issue.GetNumber(), labels),
 		}}
 	}
 	if c.isExempt(labels) {
@@ -86,7 +87,7 @@ func (c *Client) classifyWebhookIssue(repo string, issue *gh.Issue, blockedBy in
 		return sidelined("filtered", trackingFilterReason)
 	}
 	if hasBlockedLabel(labels) {
-		row := c.workIssue(repo, issue, labels, "filtered", blockedFilterReasonFor(repo, issue.GetNumber(), issue.GetBody()))
+		row := c.workIssue(repo, issue, labels, "filtered", c.blockedReasonFor(repo, issue.GetNumber(), issue.GetBody()))
 		setBlockedRowFacts(&row, issue.GetBody(), blockedBy)
 		return WebhookItemPatch{Bucket: WebhookBucketSidelined, WorkIssue: &row}
 	}
@@ -115,9 +116,9 @@ func (c *Client) classifyWebhookIssue(repo string, issue *gh.Issue, blockedBy in
 	if !issueFilter.Admits(labels) {
 		return sidelined("filtered", issueFilterReason)
 	}
-	// Parent acknowledgement needs the list-wide pass. Defer placement, but
-	// provide a display row for a newly observed proposal.
-	if c.isKnownNonHumanAuthor(issue.GetUser()) && !c.issueHasCheapHumanAcknowledgement(issue) {
+	// Parent acknowledgement needs the list-wide pass (hold on only, #25240).
+	// Defer placement, but provide a display row for a newly observed proposal.
+	if c.isKnownNonHumanAuthor(issue.GetUser()) && !c.issueHasCheapHumanAcknowledgement(issue) && c.selfAuthorizationHoldActive(repo) {
 		if gate, ok := issueFilter.(AgentProposalGate); ok && gate.IsAgentProposal(labels, issue.GetTitle()) {
 			row := c.workIssue(repo, issue, labels, "filtered", agentProposalFilterReason)
 			return WebhookItemPatch{Bucket: WebhookBucketUnknown, WorkIssue: &row}
@@ -130,6 +131,9 @@ func (c *Client) classifyWebhookIssue(repo string, issue *gh.Issue, blockedBy in
 		Body:              issue.GetBody(),
 		Author:            author,
 		AuthorIsHuman:     authorIsHuman,
+		EndUser:           authorIsHuman && EndUserAuthor(author),
+		AuthorTrusted:     c.issueAuthorTrusted(issue),
+		AuthorAssociation: strings.TrimSpace(issue.GetAuthorAssociation()),
 		HumanAcknowledged: c.issueHasCheapHumanAcknowledgement(issue),
 		Labels:            labels,
 		Assignees:         extractAssignees(issue.Assignees),
@@ -154,46 +158,62 @@ func (c *Client) classifyWebhookPR(repo string, pr *gh.PullRequest, labels []str
 	headRef, headRepo, fromFork := prHeadOrigin(pr)
 	reqLogins, reqTeams := prRequestedReviews(pr)
 	full := PullRequest{
-		Repo:                repo,
-		Number:              pr.GetNumber(),
-		Title:               pr.GetTitle(),
-		Author:              author,
-		AppAuthored:         strings.EqualFold(author, c.appBotLogin) && c.appBotLogin != "",
-		AuthorAssociation:   pr.GetAuthorAssociation(),
-		AuthorNonHuman:      !c.isHumanAuthor(pr.GetUser()),
-		Labels:              labels,
-		Draft:               pr.GetDraft(),
-		CreatedAt:           pr.GetCreatedAt().Time,
-		UpdatedAt:           pr.GetUpdatedAt().Time,
-		State:               pr.GetState(),
-		URL:                 pr.GetHTMLURL(),
-		ReviewClass:         ClassifyReviewClass(pr.GetTitle(), labels),
-		HiveAttributed:      hasAttr,
-		HiveAgent:           attrMeta.Agent,
-		HiveBackend:         attrMeta.Backend,
-		HiveModel:           attrMeta.Model,
-		HiveEffort:          attrMeta.Effort,
-		HiveRun:             runKey,
-		HivePlan:            planRef,
-		ScopeContract:       scopeContract,
-		BodyDigest:          review.PullRequestBodyDigest(pr.GetTitle(), pr.GetBody()),
-		Supersedes:          prSupersedesNumberOrZero(pr.GetBody()),
-		MergeableState:      pr.GetMergeableState(),
-		HeadSHA:             prHeadSHA(pr),
-		HeadRef:             headRef,
-		HeadRepo:            headRepo,
-		FromFork:            fromFork,
-		MaintainerCanModify: pr.GetMaintainerCanModify(),
-		BaseRef:             prBaseRef(pr),
-		RequestedReviewers:  reqLogins,
-		RequestedTeams:      reqTeams,
-		ReferencedIssues:    PRReferencedIssues(pr.GetTitle(), pr.GetBody(), repo, pr.GetNumber()),
-		DependsOn:           ParseDependsOn(pr.GetBody(), repo),
+		Repo:                           repo,
+		Number:                         pr.GetNumber(),
+		Title:                          pr.GetTitle(),
+		Author:                         author,
+		AppAuthored:                    strings.EqualFold(author, c.appBotLogin) && c.appBotLogin != "",
+		AuthorAssociation:              pr.GetAuthorAssociation(),
+		AuthorNonHuman:                 !c.isHumanAuthor(pr.GetUser()),
+		Labels:                         labels,
+		Draft:                          pr.GetDraft(),
+		CreatedAt:                      pr.GetCreatedAt().Time,
+		UpdatedAt:                      pr.GetUpdatedAt().Time,
+		State:                          pr.GetState(),
+		URL:                            pr.GetHTMLURL(),
+		ReviewClass:                    ClassifyReviewClass(pr.GetTitle(), labels),
+		HiveAttributed:                 hasAttr,
+		HiveAgent:                      attrMeta.Agent,
+		HiveBackend:                    attrMeta.Backend,
+		HiveModel:                      attrMeta.Model,
+		HiveEffort:                     attrMeta.Effort,
+		HiveAdvisor:                    attrMeta.AdvisorModel,
+		HiveAdvisorEffort:              attrMeta.AdvisorEffort,
+		HivePrewalkPlanner:             attrMeta.PrewalkPlannerModel,
+		HivePrewalkPlannerEffort:       attrMeta.PrewalkPlannerEffort,
+		HivePrewalkExecutor:            attrMeta.PrewalkExecutorModel,
+		HivePrewalkExecutorEffort:      attrMeta.PrewalkExecutorEffort,
+		HiveOrchestratorPlanner:        attrMeta.OrchestratorPlannerModel,
+		HiveOrchestratorPlannerEffort:  attrMeta.OrchestratorPlannerEffort,
+		HiveOrchestratorExecutor:       attrMeta.OrchestratorExecutorModel,
+		HiveOrchestratorExecutorEffort: attrMeta.OrchestratorExecutorEffort,
+		HiveRun:                        runKey,
+		HivePlan:                       planRef,
+		ScopeContract:                  scopeContract,
+		BodyDigest:                     review.PullRequestBodyDigest(pr.GetTitle(), pr.GetBody()),
+		Credits:                        ParseCreditMarker(pr.GetBody()),
+		Supersedes:                     prSupersedesNumberOrZero(pr.GetBody()),
+		Reverts:                        PRRevertsReference(pr.GetBody()),
+		MergeableState:                 pr.GetMergeableState(),
+		HeadSHA:                        prHeadSHA(pr),
+		HeadRef:                        headRef,
+		HeadRepo:                       headRepo,
+		FromFork:                       fromFork,
+		MaintainerCanModify:            pr.GetMaintainerCanModify(),
+		BaseRef:                        prBaseRef(pr),
+		RequestedReviewers:             reqLogins,
+		RequestedTeams:                 reqTeams,
+		ReferencedIssues:               PRReferencedIssues(pr.GetTitle(), pr.GetBody(), repo, pr.GetNumber()),
+		DependsOn:                      ParseDependsOn(pr.GetBody(), repo),
 	}
 	if pr.GetBase() != nil {
 		full.BaseSHA = pr.GetBase().GetSHA()
 	}
 	if c.isHeld(labels) {
+		// The enumeration's hold-source detection, minus its GitHub check
+		// (webhookHoldSources). Left empty, the dashboard read the hold as
+		// "Held by Hive policy ()".
+		sources := c.webhookHoldSources(HoldKindPR, repo, pr.GetNumber(), labels)
 		patch := WebhookItemPatch{Bucket: WebhookBucketHeld, Hold: &HoldItem{
 			Number:      pr.GetNumber(),
 			Repo:        repo,
@@ -205,14 +225,32 @@ func (c *Client) classifyWebhookPR(repo string, pr *gh.PullRequest, labels []str
 			ReviewClass: ClassifyReviewClass(pr.GetTitle(), labels),
 			URL:         pr.GetHTMLURL(),
 			Labels:      labels,
+			HoldSources: sources,
 		}}
-		if pr.GetDraft() {
+		cp, carried := c.CarriedIn(repo, pr.GetNumber(), prHeadSHA(pr))
+		switch {
+		case pr.GetDraft():
 			row := c.repoWorkPR(repo, pr, labels, hasAttr, workBucketPRDraft, "Held draft")
 			patch.WorkPR = &row
-		} else {
+		case carried:
+			// Kept out of the held-repair list, as the enumeration does
+			// (hivecommons/hive#22615).
+			row := c.repoWorkPR(repo, pr, labels, hasAttr, workBucketPRCarried, cp.Reason())
+			row.CarriedIn = cp.Stack
+			patch.WorkPR = &row
+		default:
+			full.HoldSources = sources
 			patch.PR = &full
 		}
 		return patch
+	}
+	// Carried as of the last enumeration, at this same head: a push to the
+	// constituent has new commits the stack does not carry, so it falls
+	// through to the ordinary placement until the next pass re-classifies.
+	if cp, carried := c.CarriedIn(repo, pr.GetNumber(), prHeadSHA(pr)); carried {
+		row := c.repoWorkPR(repo, pr, labels, hasAttr, workBucketPRCarried, cp.Reason())
+		row.CarriedIn = cp.Stack
+		return WebhookItemPatch{Bucket: WebhookBucketSidelined, WorkPR: &row}
 	}
 	if c.isExempt(labels) {
 		row := c.repoWorkPR(repo, pr, labels, hasAttr, workBucketPRFiltered, "Exempt label")
@@ -238,6 +276,7 @@ func (r *ActionableResult) Clone() *ActionableResult {
 	out.PRs.Items = append([]PullRequest(nil), r.PRs.Items...)
 	out.PRs.Held = append([]PullRequest(nil), r.PRs.Held...)
 	out.PRs.StaleDrafts = append([]PullRequest(nil), r.PRs.StaleDrafts...)
+	out.PRs.DraftFirst = append([]PullRequest(nil), r.PRs.DraftFirst...)
 	out.PRs.Attributed = append([]PullRequest(nil), r.PRs.Attributed...)
 	out.Hold.Items = append([]HoldItem(nil), r.Hold.Items...)
 	out.StaleRepos = append([]string(nil), r.StaleRepos...)
@@ -442,7 +481,7 @@ func (r *ActionableResult) ReplayWebhookPatches(prev *ActionableResult) int {
 // updated_at of that copy (zero when the list has none).
 func (r *ActionableResult) listedUpdatedAt(repo string, number int, isPR bool) (time.Time, bool) {
 	if isPR {
-		for _, list := range [][]PullRequest{r.PRs.Items, r.PRs.Held, r.PRs.StaleDrafts, r.PRs.Attributed} {
+		for _, list := range [][]PullRequest{r.PRs.Items, r.PRs.Held, r.PRs.StaleDrafts, r.PRs.DraftFirst, r.PRs.Attributed} {
 			for _, pr := range list {
 				if sameItem(pr.Repo, pr.Number, repo, number) {
 					return pr.UpdatedAt, true
@@ -485,7 +524,7 @@ func (r *ActionableResult) applyWebhookItem(snap WebhookItemSnapshot) bool {
 	}
 	p := snap.Patch
 	if snap.IsPR {
-		p = p.withLinkedIssues(prev.linkedIssues)
+		p = p.withLinkedIssues(prev.linkedIssues).withHoldSources(prev.holdSources)
 	} else {
 		p = p.withIssueChildren(nil, prev.issueChildren())
 	}
@@ -619,9 +658,80 @@ func (p WebhookItemPatch) withLinkedIssues(known []PRLinkedIssue) WebhookItemPat
 	return p
 }
 
+// withHoldSources returns the patch with the hold sources a still-held PR's
+// previous held row carried merged onto its Hold and PR rows. The re-read
+// sees the labels and Hive's local record but not the PR's notices and
+// hold-label events (webhookHoldSources), so without the merge any webhook
+// on a PR the ACMM level gate or a person held would demote its sources to
+// `unknown`. Only the enumeration's check can tell a checked source went
+// away, so they are kept until it runs; a reconcile pass replaying the read
+// (ReplayWebhookPatches) merges onto its own freshly checked row. A PR that
+// was not held before has no known sources and keeps the read's own. The
+// rows are copied, so the caller's patch is never mutated.
+func (p WebhookItemPatch) withHoldSources(known []string) WebhookItemPatch {
+	if p.Bucket != WebhookBucketHeld || len(known) == 0 {
+		return p
+	}
+	if p.Hold != nil {
+		h := *p.Hold
+		h.HoldSources = mergeHoldSources(h.HoldSources, known)
+		p.Hold = &h
+	}
+	if p.PR != nil {
+		pr := *p.PR
+		pr.HoldSources = mergeHoldSources(pr.HoldSources, known)
+		p.PR = &pr
+	}
+	return p
+}
+
+// mergeHoldSources folds the previous row's sources into a re-read's. Only
+// a re-read that still finds a hold label besides the pause and
+// reporter-trust labels takes them: with no such label left, the previous
+// row's record- and check-derived sources no longer explain anything. The
+// pause source always follows the re-read's labels, and the re-read's
+// `unknown` fallback goes once a carried source explains the hold.
+func mergeHoldSources(fresh, known []string) []string {
+	if !holdSourcesExplainHoldLabel(fresh) {
+		return fresh
+	}
+	set := map[string]bool{}
+	for _, src := range fresh {
+		if src != HoldSourceUnknown {
+			set[src] = true
+		}
+	}
+	// A carried reporter_trust may have come from its label, now gone, or
+	// from the reporter-trust notice, which still explains the hold; the row
+	// does not say which, so it is kept until the enumeration's check reads
+	// the notice again.
+	for _, src := range known {
+		if src != HoldSourceDashboardPause && src != HoldSourceUnknown {
+			set[src] = true
+		}
+	}
+	if !holdSourcesExplainHoldLabel(orderedHoldSources(set)) {
+		set[HoldSourceUnknown] = true
+	}
+	return orderedHoldSources(set)
+}
+
+// holdSourcesExplainHoldLabel reports whether sources name something other
+// than the label-only pause and reporter-trust sources: what prSources lists
+// for a remaining hold label (a recorded or checked source, or `unknown`).
+func holdSourcesExplainHoldLabel(sources []string) bool {
+	for _, src := range sources {
+		if src != HoldSourceDashboardPause && src != HoldSourceReporterTrust {
+			return true
+		}
+	}
+	return false
+}
+
 // removedItem is what removeItem took out, so restoreUnknown can put it back.
 // linkedIssues is the first non-empty closing-reference list seen on any
-// removed PR row, carried onto the re-bucketed row by applyWebhookItem.
+// removed PR row, carried onto the re-bucketed row by applyWebhookItem;
+// holdSources likewise from a removed held row.
 type removedItem struct {
 	repoKey      string
 	issue        *Issue
@@ -631,11 +741,18 @@ type removedItem struct {
 	workIssue    *RepoWorkIssue
 	workPR       *RepoWorkPR
 	linkedIssues []PRLinkedIssue
+	holdSources  []string
 }
 
 func (rem *removedItem) noteLinkedIssues(li []PRLinkedIssue) {
 	if len(rem.linkedIssues) == 0 && len(li) > 0 {
 		rem.linkedIssues = li
+	}
+}
+
+func (rem *removedItem) noteHoldSources(sources []string) {
+	if len(rem.holdSources) == 0 && len(sources) > 0 {
+		rem.holdSources = sources
 	}
 }
 
@@ -677,13 +794,23 @@ func (r *ActionableResult) removeItem(repo string, number int, isPR bool) (remov
 			rem.pr = &cp
 			rem.prHeld = true
 			rem.noteLinkedIssues(pr.LinkedIssues)
+			rem.noteHoldSources(pr.HoldSources)
 			found = true
 		})
 		r.PRs.StaleDrafts = filterPRs(r.PRs.StaleDrafts, repo, number, func(pr PullRequest) {
 			rem.noteLinkedIssues(pr.LinkedIssues)
 			found = true
 		})
-		r.Hold.Items = filterHold(r.Hold.Items, repo, number, "pr", func(h HoldItem) { cp := h; rem.hold = &cp; found = true })
+		r.PRs.DraftFirst = filterPRs(r.PRs.DraftFirst, repo, number, func(pr PullRequest) {
+			rem.noteLinkedIssues(pr.LinkedIssues)
+			found = true
+		})
+		r.Hold.Items = filterHold(r.Hold.Items, repo, number, "pr", func(h HoldItem) {
+			cp := h
+			rem.hold = &cp
+			rem.noteHoldSources(h.HoldSources)
+			found = true
+		})
 		if d, ok := r.WorkDetailsByRepo[rem.repoKey]; ok {
 			var kept []RepoWorkPR
 			for _, w := range d.PRs {

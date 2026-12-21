@@ -32,6 +32,10 @@ type repoItemDecisionMock struct {
 	// labels pulls/8 reports.
 	prForeign bool
 	prLabels  []string
+	// prAuthor, when set, is PR #8's author login (a Bot); prHeadRef is
+	// its head ref. Together they make a dependency bot's branch.
+	prAuthor  string
+	prHeadRef string
 	// prMergeState is PR #8's mergeable_state ("" = clean); prRedCI and
 	// prNoCI shape the head's combined status when the state alone does not
 	// settle CI (e.g. "blocked").
@@ -39,14 +43,19 @@ type repoItemDecisionMock struct {
 	// prNoMaintainerEdits clears maintainer_can_modify on PR #8.
 	prNoMaintainerEdits bool
 	workflowPath        string
-	prMergeState        string
-	prHeadSHA           string
-	updates             int
-	prRedCI             bool
-	prNoCI              bool
+	// prFiles are the filenames GET pulls/8/files lists.
+	prFiles      []string
+	prMergeState string
+	prHeadSHA    string
+	updates      int
+	prRedCI      bool
+	prNoCI       bool
 	// prTidePending is hivecommons/hive#15722's head: every check green,
 	// only the tide merge-metadata context pending (GitHub: "unstable").
 	prTidePending bool
+	// prCIRunning is hivecommons/hive#18889's head: a real check still
+	// running with none failed (GitHub: "unstable"/"blocked", status pending).
+	prCIRunning bool
 	// priorComments are the comment bodies GET /comments lists (a prior
 	// delegated decision makes a repeat click a no-op).
 	priorComments []string
@@ -74,11 +83,13 @@ type repoItemDecisionMock struct {
 	issueTitle, issueBody string
 	// issueState shapes GET /issues/7 (empty means open).
 	issueState string
-	// commentError / editError refuse POST /comments or PATCH /issues/N.
-	commentError, editError int
-	statusError             int
-	commentBlockText        string
-	commentStarted          chan struct{}
+	// commentError / editError refuse POST /comments or PATCH /issues/N;
+	// removeError refuses every label DELETE, so a park lift can be made to
+	// fail as it does when the stage writer cannot take the label off.
+	commentError, editError, removeError int
+	statusError                          int
+	commentBlockText                     string
+	commentStarted                       chan struct{}
 	// editPaths records each PATCH path alongside edits.
 	editPaths []string
 	// checkRunsFailures is how many GET /check-runs answer 500 before the
@@ -86,6 +97,9 @@ type repoItemDecisionMock struct {
 	// checkRunsCalls counts every GET /check-runs.
 	checkRunsFailures int
 	checkRunsCalls    int
+	// prReviews is what GET /pulls/8/reviews answers (empty = no reviews):
+	// the open change-request gate of hivecommons/hive#20067.
+	prReviews string
 }
 
 func newRepoItemDecisionServer(t *testing.T, m *repoItemDecisionMock) *Server {
@@ -154,6 +168,9 @@ func newRepoItemDecisionServer(t *testing.T, m *repoItemDecisionMock) *Server {
 			if m.prForeign {
 				author = map[string]any{"login": "someone", "type": "User"}
 			}
+			if m.prAuthor != "" {
+				author = map[string]any{"login": m.prAuthor, "type": "Bot"}
+			}
 			mergeState := m.prMergeState
 			if mergeState == "" {
 				mergeState = "clean"
@@ -171,8 +188,14 @@ func newRepoItemDecisionServer(t *testing.T, m *repoItemDecisionMock) *Server {
 				headSHA = "feedfacefeedfacefeedfacefeedfacefeedface"
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"number": n, "state": "open", "body": m.prBody, "labels": prLabels, "user": author, "mergeable": mergeState != "dirty", "mergeable_state": mergeState, "maintainer_can_modify": !m.prNoMaintainerEdits,
-				"head": map[string]any{"sha": headSHA, "repo": map[string]any{"full_name": headRepo}},
+				"head": map[string]any{"sha": headSHA, "ref": m.prHeadRef, "repo": map[string]any{"full_name": headRepo}},
 				"base": map[string]any{"ref": "main", "repo": map[string]any{"full_name": "testorg/testrepo"}}})
+		case r.Method == http.MethodGet && strings.HasSuffix(path, "/pulls/8/files"):
+			files := make([]map[string]any, 0, len(m.prFiles))
+			for _, f := range m.prFiles {
+				files = append(files, map[string]any{"filename": f, "status": "modified"})
+			}
+			_ = json.NewEncoder(w).Encode(files)
 		case r.Method == http.MethodGet && strings.Contains(path, "/compare/"):
 			files := []map[string]string{}
 			if m.workflowPath != "" {
@@ -189,6 +212,10 @@ func newRepoItemDecisionServer(t *testing.T, m *repoItemDecisionMock) *Server {
 			m.merges = append(m.merges, body)
 			_, _ = io.WriteString(w, `{"sha":"0ddba11","merged":true,"message":"Pull Request successfully merged"}`)
 		case r.Method == http.MethodGet && (strings.HasSuffix(path, "/pulls/8/reviews") || strings.HasSuffix(path, "/pulls/9/reviews")):
+			if m.prReviews != "" {
+				_, _ = io.WriteString(w, m.prReviews)
+				return
+			}
 			_, _ = io.WriteString(w, `[]`)
 		case r.Method == http.MethodPost && strings.HasSuffix(path, "/pulls/8/reviews"):
 			var body map[string]any
@@ -201,6 +228,8 @@ func newRepoItemDecisionServer(t *testing.T, m *repoItemDecisionMock) *Server {
 				_, _ = io.WriteString(w, `{"state":"failure","statuses":[{"context":"ci/test","state":"failure"}]}`)
 			case m.prNoCI:
 				_, _ = io.WriteString(w, `{"state":"pending","statuses":[]}`)
+			case m.prCIRunning:
+				_, _ = io.WriteString(w, `{"state":"pending","statuses":[{"context":"ci/test","state":"pending"}]}`)
 			case m.prTidePending:
 				_, _ = io.WriteString(w, `{"state":"pending","statuses":[{"context":"ci/test","state":"success"},{"context":"tide","state":"pending"}]}`)
 			default:
@@ -265,6 +294,10 @@ func newRepoItemDecisionServer(t *testing.T, m *repoItemDecisionMock) *Server {
 		case r.Method == http.MethodPost && strings.HasSuffix(path, "/labels"):
 			_, _ = io.WriteString(w, `{}`)
 		case r.Method == http.MethodDelete && strings.Contains(path, "/labels/"):
+			if m.removeError != 0 {
+				http.Error(w, `{"message":"label denied"}`, m.removeError)
+				return
+			}
 			m.removed = append(m.removed, path[strings.LastIndex(path, "/")+1:])
 			_, _ = io.WriteString(w, `{}`)
 		case r.Method == http.MethodPatch && strings.Contains(path, "/issues/"):
@@ -464,5 +497,29 @@ func TestRepoItemApproveResultSurfacesProwRejection(t *testing.T) {
 	}
 	if !strings.Contains(out.Next, "OWNERS reviewer") {
 		t.Fatalf("next = %q, want the OWNERS note", out.Next)
+	}
+}
+
+// projectbluefin/utah-packages#1309: a direction the relay routed to the
+// hive's own fixer (a contributor's PR the hive adopted in place and owns)
+// says the hive's fixer pushes the change, not "the author agent". Without
+// that confirmation the wording is today's: the author agent for the hive's
+// own PR, the contributor's hive when the relay returned it to them.
+func TestRepoItemDecisionDirectionNextNamesWhoPushes(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		facts repoItemApproveFacts
+		want  string
+	}{
+		{"hive's fixer", repoItemApproveFacts{HiveFixer: true}, "The hive adopted this PR, so its own fixer pushes the change; the row moves when the new head lands."},
+		{"author agent", repoItemApproveFacts{}, "The author agent pushes a new head; the row moves when it lands."},
+		{"contributor's hive", repoItemApproveFacts{ToContributor: "clankerdev"}, "Returned to @clankerdev's hive with your direction; the row moves when it pushes a new head."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := repoItemDecisionResultWith("o/r", 1309, "pr", repoItemDecisionDirection, "make CI green", "", "", tc.facts)
+			if got.Next != tc.want {
+				t.Fatalf("Next = %q, want %q", got.Next, tc.want)
+			}
+		})
 	}
 }

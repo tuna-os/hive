@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/crux/cruxtest"
+	"github.com/hivecommons/crux/cruxtest"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/governor"
@@ -181,9 +181,13 @@ func TestBootHeartbeatWith_PublishesIdentityBeforeTheLoopAndWiresEveryCallback(t
 	heartbeatCallback[spoke.ClusterIDCallback](t, f)
 	heartbeatCallback[spoke.FreshStatusCollector](t, f)
 	heartbeatCallback[spoke.UpgradeAnnounceCallback](t, f)
+	heartbeatCallback[spoke.PermissionsSignalCallback](t, f)
+	heartbeatCallback[spoke.SkinUpdatesCallback](t, f)
+	heartbeatCallback[*spoke.OwnerActionPolicy](t, f)
+	heartbeatCallback[spoke.OwnerActionCallback](t, f)
 	activity := heartbeatCallback[spoke.ActivitySource](t, f)
-	if len(f.callbacks) != 16 {
-		t.Fatalf("registered %d callbacks, want 16 (one of each)", len(f.callbacks))
+	if len(f.callbacks) != 20 {
+		t.Fatalf("registered %d heartbeat options, want 20 (one of each)", len(f.callbacks))
 	}
 	// hub.activity is self-hosted opt-in: this config is not hosted, so the
 	// digest stays off until the operator enables it, and the options are
@@ -418,7 +422,7 @@ func TestHeartbeatAgents_CarriesLaneQueuedWork(t *testing.T) {
 	cfg.ACMMLevel = &level
 	cfg.Agents = map[string]config.AgentConfig{
 		"adjudicator": {Role: "reviewer", Mode: "ISSUES_AND_PRS"},
-		"scanner":     {Mode: "ISSUES_AND_PRS"},
+		"scanner":     {Mode: "ISSUES_AND_PRS", Model: "scanner-fixture-model"},
 	}
 	b := newBootHeartbeatBoot(t, f, cfg)
 	b.sched = scheduler.New(cfg, b.logger)
@@ -439,6 +443,9 @@ func TestHeartbeatAgents_CarriesLaneQueuedWork(t *testing.T) {
 		}
 		if other := byName["scanner"]; other.LaneQueuedWork != nil {
 			t.Errorf("blocking=%v: non-lane agent reported lane depth %d, want nil", blocking, *other.LaneQueuedWork)
+		}
+		if other := byName["scanner"]; other.Model != "scanner-fixture-model" {
+			t.Errorf("blocking=%v: scanner must report its configured model on the heartbeat, got %q", blocking, other.Model)
 		}
 	}
 }

@@ -101,7 +101,7 @@ test('zero reset and capture times are treated as unknown', () => {
 });
 
 test('every probe cause gives a no-reading state with a reason and no percentage', () => {
-  for (const cause of ['not_installed', 'no_credentials', 'rate_limited', 'timeout', 'unrecognized_schema', 'probe_failed']) {
+  for (const cause of ['not_installed', 'no_credentials', 'rate_limited', 'timeout', 'unrecognized_schema', 'usage_unavailable', 'probe_failed']) {
     const m = model(resp({ available: true, pct_remaining: 0, probe_error_cause: cause, probe_error: 'x' }), NOW);
     assert.equal(m.state, 'no-reading', cause);
     assert.equal(m.cause, cause);
@@ -112,6 +112,10 @@ test('every probe cause gives a no-reading state with a reason and no percentage
   assert.equal(model(resp({ probe_error_cause: 'no_credentials' }), NOW).shown, false);
   assert.equal(model(resp({ probe_error_cause: 'not_installed' }), NOW).shown, false);
   assert.equal(model(resp({ probe_error_cause: 'rate_limited' }), NOW).shown, true);
+  // hivecommons/hive#23923: an empty usage response is not a format change.
+  const empty = model(resp({ probe_error_cause: 'usage_unavailable' }), NOW);
+  assert.equal(empty.shown, true);
+  assert.doesNotMatch(empty.reason, /changed its usage format/);
 });
 
 test('no anthropic reading means measurement is not running and Claude is not used', () => {
@@ -227,10 +231,99 @@ test('providers no agent spends stay hidden; an empty used_by shows nothing', ()
   assert.equal(empty.shown, false);
 });
 
+test('after every agent leaves Copilot, a signed-in Copilot account with a reading keeps its row', () => {
+  const r = usedBy({ anthropic: ['fixer'] }, [COPILOT, CLAUDE]);
+  r.accounts = { github: { login: 'andy', id: '1' } };
+  const m = model(r, NOW);
+  assert.deepEqual(plain(m.rows.map(x => [x.provider, x.usedBy])), [['anthropic', ['fixer']], ['github', []]]);
+  assert.equal(m.rows[1].state, 'reading');
+  assert.equal(m.needle.shortName, 'premium');
+});
+
+test('an account without a reading, or a reading without an account, adds no unused row', () => {
+  const noReading = usedBy({ anthropic: ['fixer'] }, [CLAUDE]);
+  noReading.accounts = { github: { login: 'andy' } };
+  assert.deepEqual(plain(model(noReading, NOW).rows.map(x => x.provider)), ['anthropic']);
+  const noAccount = usedBy({ anthropic: ['fixer'] }, [COPILOT, CLAUDE]);
+  assert.deepEqual(plain(model(noAccount, NOW).rows.map(x => x.provider)), ['anthropic']);
+});
+
 test('a one-provider hive reads exactly as before at the top level', () => {
   const m = model(usedBy({ anthropic: ['fixer'] }, [CLAUDE]), NOW);
   assert.equal(m.rows.length, 1);
   assert.equal(m.name, 'Claude');
   assert.deepEqual(plain(m.dials.map(d => d.label)), ['Weekly', 'Weekly (Fable)']);
   assert.equal(m.accountNote, 'Reflects the Claude account this hive is signed in with.');
+});
+
+// Claude's extra usage, shaped like the live /api/oauth/usage reading the
+// prober serializes (2026-11-19): on, $0.00 of a $350.00 monthly cap.
+const EXTRA_ON = { enabled: true, used_minor: 0, limit_minor: 35000, exponent: 2, currency: 'USD', spend_limit_reached: false };
+
+test('extra usage on shows spent of the monthly cap', () => {
+  const m = model(resp({ limits: [limit('weekly_all', 'weekly', 54, 10080)], extra_usage: EXTRA_ON }), NOW);
+  assert.equal(m.credits.text, 'Usage credits: on · $0.00 of $350.00 used this month');
+  assert.equal(m.credits.status, 'ok');
+  assert.equal(m.rows[0].credits.text, m.credits.text);
+});
+
+test('extra usage off says off and no amounts', () => {
+  const m = model(resp({ limits: [limit('weekly_all', 'weekly', 54, 10080)], extra_usage: { enabled: false, exponent: 2 } }), NOW);
+  assert.equal(m.credits.text, 'Usage credits: off');
+});
+
+test('spend limit reached is a warning', () => {
+  const m = model(resp({ limits: [limit('weekly_all', 'weekly', 54, 10080)], extra_usage: Object.assign({}, EXTRA_ON, { used_minor: 35000, spend_limit_reached: true }) }), NOW);
+  assert.equal(m.credits.text, 'Usage credits: limit reached · $350.00 of $350.00 used this month');
+  assert.equal(m.credits.status, 'warn');
+});
+
+test('no extra usage reported hides the line (never shown as 0 or off)', () => {
+  for (const extra of [undefined, null, {}, { exponent: 2 }, 'on', []]) {
+    const r = { limits: [limit('weekly_all', 'weekly', 54, 10080)] };
+    if (extra !== undefined) r.extra_usage = extra;
+    const m = model(resp(r), NOW);
+    assert.equal(m.state, 'reading');
+    assert.equal(m.credits, null, JSON.stringify(extra));
+  }
+});
+
+test('amounts follow the stated exponent and currency', () => {
+  const m = model(resp({ limits: [limit('weekly_all', 'weekly', 54, 10080)], extra_usage: { enabled: true, used_minor: 1234, limit_minor: 50000, exponent: 2, currency: 'EUR' } }), NOW);
+  assert.equal(m.credits.text, 'Usage credits: on · 12.34 EUR of 500.00 EUR used this month');
+});
+
+// A login with no plan windows that spends usage credits under a monthly cap
+// (hivecommons/hive#24360): the prober answers with a plan note, one monthly
+// window for the cap, and the extra_usage amounts for the credits line.
+function creditsOnly(over) {
+  return resp(Object.assign({
+    plan_type: 'usage credits (no subscription)',
+    limits: [{ id: 'usage_credits', kind: 'monthly', percent_used: 25, pct_remaining: 75, resets_at: ZERO, duration_mins: 0 }],
+    extra_usage: { enabled: true, used_minor: 8750, limit_minor: 35000, exponent: 2, currency: 'USD', spend_limit_reached: false },
+  }, over || {}));
+}
+
+test('credits-only login reads as a plan with one monthly dial and the credits line (#24360)', () => {
+  const m = model(creditsOnly(), NOW);
+  assert.equal(m.state, 'reading');
+  assert.deepEqual(plain(m.dials.map(d => [d.label, d.pctLeft])), [['Monthly', 75]]);
+  assert.equal(m.needle.pctLeft, 75);
+  assert.equal(m.needle.shortName, 'monthly');
+  assert.equal(m.planName, 'usage credits (no subscription)');
+  assert.equal(m.credits.text, 'Usage credits: on · $87.50 of $350.00 used this month');
+  assert.equal(m.rows[0].credits.text, m.credits.text);
+  assert.equal(m.rows[0].planName, m.planName);
+});
+
+test('credits-only login at the cap shows 0% left and the reached warning (#24360)', () => {
+  const m = model(creditsOnly({
+    limits: [{ id: 'usage_credits', kind: 'monthly', percent_used: 100, pct_remaining: 0, duration_mins: 0 }],
+    extra_usage: { enabled: true, used_minor: 35000, limit_minor: 35000, exponent: 2, currency: 'USD', spend_limit_reached: true },
+  }), NOW);
+  assert.equal(m.state, 'reading');
+  assert.equal(m.needle.pctLeft, 0);
+  assert.equal(m.dials[0].status, 'error');
+  assert.equal(m.credits.text, 'Usage credits: limit reached · $350.00 of $350.00 used this month');
+  assert.equal(m.credits.status, 'warn');
 });

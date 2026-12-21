@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -241,7 +242,7 @@ func TestIssueRequestWatcher_ConsolidatesIntoOldestTwin(t *testing.T) {
 	c.appBotLogin = testBot
 
 	_, res := fileRequest(t, c, withIssueDir(t), IssueRequest{
-		Repo: "o/r", Agent: "scanner", Title: "[scanner] c in x.go", Body: "pkg/x.go:20",
+		Repo: "o/r", Agent: "scanner", Title: "[scanner] c in x.go", Body: "pkg/x.go:20 — additional report details",
 	})
 	if res.Number != 40 || len(m.commentedOn) != 1 || m.commentedOn[0] != 40 {
 		t.Fatalf("folded into %v (result %+v), want oldest #40", m.commentedOn, res)
@@ -271,7 +272,7 @@ func TestIssueRequestWatcher_FilesWhenNoOpenTwin(t *testing.T) {
 		{
 			name:  "no file references",
 			open:  openTwin{number: 41, author: testBot, title: "[scanner] governance gap", body: "nothing"},
-			title: "[scanner] review process undocumented", body: "no files named",
+			title: "[scanner] review process undocumented", body: "no files named in this report",
 		},
 	}
 	for _, tc := range cases {
@@ -312,7 +313,7 @@ func TestIssueRequestWatcher_FoldsIntoHumanFiledIssue(t *testing.T) {
 		{
 			name:  "canonical subject",
 			open:  openTwin{number: 415, author: "human", title: "HP ZBook black screen on boot", body: "no files"},
-			title: "[scanner] HP ZBook black screen on boot", body: "no files either",
+			title: "[scanner] HP ZBook black screen on boot", body: "no files named in this report",
 			want:    []string{hiveFindingFoldedMarker, "same subject as this one"},
 			notWant: []string{"exactly the same files", "()"},
 		},
@@ -368,7 +369,7 @@ var humanTwinRefiles = []struct {
 		name: "canonical subject",
 		open: openTwin{number: 415, author: "human", title: "HP ZBook black screen on boot", body: "no files"},
 		requests: [2]IssueRequest{
-			{Repo: "o/r", Agent: "scanner", Title: "[scanner] HP ZBook black screen on boot", Body: "no files either"},
+			{Repo: "o/r", Agent: "scanner", Title: "[scanner] HP ZBook black screen on boot", Body: "no files either — additional report details"},
 			{Repo: "o/r", Agent: "scanner", Title: "[scanner] HP ZBook black screen on boot", Body: "reworded: still no files"},
 		},
 	},
@@ -437,8 +438,8 @@ func TestIssueRequestWatcher_BotFiledFileSetTwinCommentedPerRefile(t *testing.T)
 	dir := withIssueDir(t)
 
 	for i, req := range []IssueRequest{
-		{Repo: "o/r", Agent: "scanner", Title: "[scanner] b in x.go", Body: "pkg/x.go:9"},
-		{Repo: "o/r", Agent: "scanner", Title: "[scanner] c in x.go", Body: "pkg/x.go:20"},
+		{Repo: "o/r", Agent: "scanner", Title: "[scanner] b in x.go", Body: "pkg/x.go:9 — additional report details"},
+		{Repo: "o/r", Agent: "scanner", Title: "[scanner] c in x.go", Body: "pkg/x.go:20 — additional report details"},
 	} {
 		_, res := fileRequest(t, c, dir, req)
 		if !res.OK || !res.Consolidated || res.Number != 41 {
@@ -465,7 +466,7 @@ func TestIssueRequestWatcher_ConsolidationCommentFailureRetries(t *testing.T) {
 	c.appBotLogin = testBot
 
 	reqPath, res := fileRequest(t, c, withIssueDir(t), IssueRequest{
-		Repo: "o/r", Agent: "scanner", Title: "[scanner] b in x.go", Body: "pkg/x.go:9",
+		Repo: "o/r", Agent: "scanner", Title: "[scanner] b in x.go", Body: "pkg/x.go:9 — additional report details",
 	})
 	if m.created != 0 {
 		t.Fatalf("created %d issues after a failed consolidation, want 0", m.created)
@@ -547,13 +548,13 @@ func TestIssueRequestWatcher_FoldsSameComponentStream(t *testing.T) {
 func TestIssueRequestWatcher_DAGPlacementSkipsSharedPathFold(t *testing.T) {
 	siblings := []openTwin{
 		{number: 63, author: testBot, title: "[scanner] child A", body: "src/docs/shared.md and src/a.go"},
-		{number: 61, author: testBot, title: "[scanner] child B", body: "src/docs/shared.md and src/b.go"},
+		{number: 61, author: testBot, title: "[scanner] child B finding", body: "src/docs/shared.md and src/b.go"},
 		{number: 58, author: testBot, title: "[scanner] child D", body: "src/docs/shared.md and src/d.go"},
 	}
 	request := func(parent int, blockedBy []int) IssueRequest {
 		return IssueRequest{
 			Repo: "o/r", Agent: "scanner",
-			Title:     "[scanner] child C",
+			Title:     "[scanner] child C finding",
 			Body:      "src/docs/shared.md and src/c.go",
 			Parent:    parent,
 			BlockedBy: blockedBy,
@@ -655,7 +656,7 @@ func TestIssueRequestWatcher_DAGPlacementSkipsSharedPathFold(t *testing.T) {
 		_, res := fileRequest(t, c, withIssueDir(t), IssueRequest{
 			Repo: "o/r", Agent: "scanner",
 			Title:  "Review backlog (security): token logged",
-			Body:   "src/auth/token.go",
+			Body:   "Issue affects src/auth/token.go",
 			Parent: 15965,
 		})
 		if m.created != 0 || len(m.commentedOn) != 0 {
@@ -678,7 +679,7 @@ func TestIssueRequestWatcher_DAGPlacementSkipsSharedPathFold(t *testing.T) {
 
 		_, res := fileRequest(t, c, withIssueDir(t), IssueRequest{
 			Repo: "o/r", Agent: "scanner",
-			Title:  "[scanner] child B",
+			Title:  "[scanner] child B finding",
 			Body:   "src/docs/shared.md and src/b.go",
 			Parent: 15965,
 		})
@@ -737,6 +738,45 @@ func TestIssueRequestWatcher_DoesNotFoldIntoParkedOrOtherLaneIssue(t *testing.T)
 	}
 }
 
+// The #22570 failure: a build-blocking finding was folded into an unrelated
+// issue already covered by a PR, so the claim gate then refused work on it.
+// A covered or claimed sibling takes no fold, and a finding that says the
+// build is broken is never folded.
+func TestIssueRequestWatcher_DoesNotFoldIntoCoveredOrClaimedIssue(t *testing.T) {
+	closedSiblings := []closedTwin{
+		{number: 290, author: testBot, title: "[scanner] a", body: "scripts/configure-services.sh a", stateReason: "completed", closedAgo: 24 * time.Hour},
+		{number: 291, author: testBot, title: "[scanner] b", body: "scripts/configure-services.sh b", stateReason: "completed", closedAgo: 24 * time.Hour},
+	}
+	cases := []struct {
+		name   string
+		labels []string
+		title  string
+		body   string
+	}{
+		{name: "covered by PR", labels: []string{"agent/scanner", CoveredByPRLabel}, title: "[scanner] fastfetch guard exits", body: "scripts/configure-services.sh guard exits"},
+		{name: "claimed", labels: []string{"agent/scanner", "hive/claimed-by-scanner-2"}, title: "[scanner] fastfetch guard exits", body: "scripts/configure-services.sh guard exits"},
+		{name: "build-breaking finding", labels: []string{"agent/scanner"}, title: "[scanner] fix(build): let image builds remove stats", body: "scripts/configure-services.sh fails to build"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &consolidationMock{closed: closedSiblings}
+			srv := consolidationMockServer(t, []openTwin{{
+				number: 1912, author: testBot, labels: tc.labels,
+				title: "[scanner] chore: remove dead wallpaper units",
+				body:  "scripts/configure-services.sh wallpaper units",
+			}}, m)
+			defer srv.Close()
+			c := issueTestClient(t, srv.URL)
+			c.appBotLogin = testBot
+
+			_, res := fileRequest(t, c, withIssueDir(t), IssueRequest{Repo: "o/r", Agent: "scanner", Title: tc.title, Body: tc.body})
+			if m.created != 1 || len(m.commentedOn) != 0 || res.Consolidated {
+				t.Fatalf("created=%d comments=%v result=%+v, want a fresh issue, not a fold into #1912", m.created, m.commentedOn, res)
+			}
+		})
+	}
+}
+
 // The same stream folds as before when the open sibling is in the requester's
 // own lane and not parked: the #14360 vetoes only remove ineligible targets.
 func TestIssueRequestWatcher_FoldsIntoSameLaneUnparkedSibling(t *testing.T) {
@@ -789,7 +829,18 @@ func TestIssueRequestWatcher_SameComponentBelowThresholdFiles(t *testing.T) {
 				{number: 61, author: testBot, title: "[scanner] b", body: "go.mod and pkg/b.go"},
 				{number: 58, author: testBot, title: "[scanner] c", body: "go.mod and pkg/c.go"},
 			},
-			body: "go.mod and pkg/d.go",
+			body: "go.mod and pkg/d.go affected",
+		},
+		{
+			// #24892: findings about different files that all cite the
+			// coverage command must not fold into one tracker.
+			name: "only shared command path shared",
+			open: []openTwin{
+				{number: 63, author: testBot, title: "[scanner] a", body: "scripts/coverage.sh and pkg/a.go"},
+				{number: 61, author: testBot, title: "[scanner] b", body: "scripts/coverage.sh and pkg/b.go"},
+				{number: 58, author: testBot, title: "[scanner] c", body: "scripts/coverage.sh and pkg/c.go"},
+			},
+			body: "scripts/coverage.sh and pkg/d.go affected",
 		},
 	}
 	for _, tc := range cases {
@@ -921,7 +972,7 @@ func TestIssueRequestWatcher_FoldCommentFailureRetries(t *testing.T) {
 		{
 			name:  "human-filed subject twin",
 			open:  []openTwin{{number: 415, author: "human", title: "HP ZBook black screen on boot", body: "no files"}},
-			title: "[scanner] HP ZBook black screen on boot", body: "no files either",
+			title: "[scanner] HP ZBook black screen on boot", body: "no files named in this report",
 		},
 		{
 			name: "same-component stream",
@@ -1131,7 +1182,7 @@ func TestIssueRequestWatcher_FoldsHighConfidencePair(t *testing.T) {
 // the checks stay off (and say so) instead of folding into a human's issue.
 func TestIssueRequestWatcher_AdditionalBotLoginsAndEmptyIdentity(t *testing.T) {
 	open := []openTwin{{number: 7, author: "other-hive[bot]", title: "[scanner] Unreachable guard in src/lib/walk.ts", body: "src/lib/walk.ts"}}
-	req := IssueRequest{Repo: "o/r", Agent: "scanner", Title: "[scanner] Unreachable guard again in src/lib/walk.ts", Body: "src/lib/walk.ts"}
+	req := IssueRequest{Repo: "o/r", Agent: "scanner", Title: "[scanner] Unreachable guard again in src/lib/walk.ts", Body: "src/lib/walk.ts — additional report details"}
 
 	t.Run("additional login folds", func(t *testing.T) {
 		m := &consolidationMock{}
@@ -1156,4 +1207,99 @@ func TestIssueRequestWatcher_AdditionalBotLoginsAndEmptyIdentity(t *testing.T) {
 			t.Fatalf("created=%d result=%+v, want a fresh issue", m.created, res)
 		}
 	})
+}
+
+// The #25187 failure: a twin and its fold request written seconds apart land
+// in one watcher pass. The first creates; the second's open-issue listing
+// does not show that issue yet (the mock listing never does, the way GitHub's
+// lags a create by seconds), so it created a duplicate. The second request
+// must fold into the issue the pass just created.
+func TestIssueRequestWatcher_FoldsIntoTwinCreatedInSamePass(t *testing.T) {
+	m := &consolidationMock{}
+	srv := consolidationMockServer(t, nil, m)
+	defer srv.Close()
+	c := issueTestClient(t, srv.URL)
+	c.appBotLogin = testBot
+	dir := withIssueDir(t)
+
+	twinPath, err := WriteIssueRequest(dir, IssueRequest{
+		Repo: "o/r", Agent: "scanner",
+		Title: "[scanner] flaky retry assertion in client_test.go",
+		Body:  "TestRetry at pkg/foo/client_test.go:120 races the ticker",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foldPath, err := WriteIssueRequest(dir, IssueRequest{
+		Repo: "o/r", Agent: "scanner",
+		Title: "[scanner] missing cleanup leaks goroutines in client_test.go",
+		Body:  "TestDial at pkg/foo/client_test.go:310 never cancels its context",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Request files are named <agent>-<unixnano>.json and processed in
+	// directory order. Two writes in the same nanosecond (or a coarse clock)
+	// could land the fold first, so pin the order instead of sleeping.
+	foldPath = renameAfter(t, twinPath, foldPath)
+
+	c.ProcessIssueRequestsOnce(context.Background())
+
+	twin := readIssueResult(t, twinPath)
+	if !twin.OK || twin.Consolidated || twin.Number != 99 {
+		t.Fatalf("twin result = %+v, want a plain create of #99", twin)
+	}
+	fold := readIssueResult(t, foldPath)
+	if m.created != 1 {
+		t.Fatalf("created %d issues, want 1 — the second request belongs on the issue the pass just created", m.created)
+	}
+	if len(m.commentedOn) != 1 || m.commentedOn[0] != 99 {
+		t.Fatalf("comments posted on %v, want exactly one on #99", m.commentedOn)
+	}
+	if !fold.OK || !fold.Consolidated || fold.ConsolidatedReason != "file_set" || fold.Number != 99 {
+		t.Errorf("fold result = %+v, want ok/consolidated(file_set) naming #99", fold)
+	}
+	if _, err := os.Stat(foldPath); !os.IsNotExist(err) {
+		t.Error("consolidated request must be consumed")
+	}
+}
+
+// renameAfter returns a path for later that sorts after before in the same
+// directory, renaming the file when its timestamped name does not already.
+func renameAfter(t *testing.T, before, later string) string {
+	t.Helper()
+	if filepath.Base(later) > filepath.Base(before) {
+		return later
+	}
+	stem := strings.TrimSuffix(filepath.Base(before), ".json")
+	i := strings.LastIndex(stem, "-")
+	nanos, err := strconv.ParseInt(stem[i+1:], 10, 64)
+	if err != nil {
+		t.Fatalf("parse request name %q: %v", before, err)
+	}
+	moved := filepath.Join(filepath.Dir(before), stem[:i+1]+strconv.FormatInt(nanos+1, 10)+".json")
+	if err := os.Rename(later, moved); err != nil {
+		t.Fatal(err)
+	}
+	return moved
+}
+
+// Remembered creates age out: a lookup after recentIssueCreateTTL relies on
+// the listing alone, and a bounded set never grows past recentIssueCreateMax.
+func TestRecentIssueCreateSet_AgesOutAndBounds(t *testing.T) {
+	var s recentIssueCreateSet
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	for i := 1; i <= recentIssueCreateMax+5; i++ {
+		s.add("O", "R", &gh.Issue{Number: gh.Ptr(i)}, now.Add(time.Duration(i)*time.Second))
+	}
+	got := s.recent("o", "r", now.Add(time.Duration(recentIssueCreateMax+5)*time.Second))
+	if len(got) != recentIssueCreateMax {
+		t.Fatalf("remembered %d creates, want the bound %d", len(got), recentIssueCreateMax)
+	}
+	if got[0].GetNumber() != recentIssueCreateMax+5 || got[len(got)-1].GetNumber() != 6 {
+		t.Fatalf("order = #%d..#%d, want newest first and the oldest 5 dropped", got[0].GetNumber(), got[len(got)-1].GetNumber())
+	}
+	if got := s.recent("o", "r", now.Add(time.Duration(recentIssueCreateMax+5)*time.Second+recentIssueCreateTTL)); len(got) != 0 {
+		t.Fatalf("after the TTL %d creates still remembered, want 0", len(got))
+	}
 }

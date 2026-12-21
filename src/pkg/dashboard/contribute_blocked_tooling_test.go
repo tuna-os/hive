@@ -225,6 +225,12 @@ func TestBlockedVerdictToolingFailure_WireShape(t *testing.T) {
 		Verdict:          "no_work_needed", VerdictBlocked: true,
 		VerdictReason: toolingBlockedReason,
 	})
+	// The reason says the push to the contributor's fork was rejected, so the
+	// hub also holds the repository back from this contributor and says so
+	// (contribute_repo_push_hold.go).
+	if notice := readMsg(t, conn); notice.Type != "notice" || !strings.Contains(notice.Message, assign.Repo) {
+		t.Fatalf("a fork push failure must be answered with the push hold notice, got %+v", notice)
+	}
 	// The booking is synchronous in the read loop; the reply to a later
 	// `ready` is the happens-before edge (see TestBlockedVerdict_WireShape).
 	conn.WriteJSON(WSMessage{Type: "ready", Seq: 3})
@@ -252,19 +258,35 @@ func TestBlockedVerdictToolingFailure_WireShape(t *testing.T) {
 	if blockedRow {
 		t.Fatal("a tooling-failure verdict must not leave a blocked/no-work ledger row")
 	}
-	if got, full := recordedCooldown(t, hub, key), hub.configuredWithPRCooldown(); got >= full {
-		t.Fatalf("tooling-failure verdict booked %v, want a short re-offer cooldown below the full %v", got, full)
+	// The report booked a push hold, so the issue is released rather than
+	// completed: the ten-minute release cooldown, no completion cooldown and
+	// no step toward quarantine (contribute_repo_push_hold.go).
+	if hub.isTaskInCooldown("hivecommons/hive", 11776) {
+		t.Fatalf("a report that books a push hold must release the issue, not book the completion cooldown (%v)", hub.cooldownExpiryKey(key))
+	}
+	if !hub.isTaskInFailureCooldown("hivecommons/hive", 11776) {
+		t.Fatal("the released issue must carry the ten-minute release cooldown")
+	}
+	if n := hub.recentFailureCount("hivecommons/hive", 11776); n != 0 {
+		t.Fatalf("a release must not count toward the issue's quarantine, got %d", n)
 	}
 
 	// Once that short cooldown lapses the issue is offered again — the whole
-	// point: another contributor with working tooling can take it.
-	hub.completedMu.Lock()
-	hub.completedTasks[key] = time.Now().Add(-(hub.completedTaskCooldown[key] + time.Minute))
-	hub.completedMu.Unlock()
+	// point: another contributor with working tooling can take it. The
+	// contributor whose push failed is not handed the repository back while
+	// their push hold stands.
+	ageReleaseCooldown(hub, "hivecommons/hive", 11776)
 	conn.WriteJSON(WSMessage{Type: "ready", Seq: 4})
-	again := readMsg(t, conn)
-	if again.Type != "task_assign" || again.Number != 11776 {
-		t.Fatalf("issue must be re-offered after the short cooldown, got %+v", again)
+	if same := readMsg(t, conn); same.Type != "task_unavailable" || same.Reason != taskUnavailableNoMatchingWork {
+		t.Fatalf("the contributor who could not push must not be handed the repository again, got %+v", same)
+	}
+	other := &ContributorConnection{
+		profile:  &ContributorProfile{GitHubUsername: "working-tooling", ContributorID: "c-working-tooling", TrustTier: "newcomer"},
+		lastPong: time.Now(),
+	}
+	again := hub.selectTask(other)
+	if again == nil || again.Type != "task_assign" || again.Number != 11776 {
+		t.Fatalf("issue must be re-offered to another contributor after the short cooldown, got %+v", again)
 	}
 }
 

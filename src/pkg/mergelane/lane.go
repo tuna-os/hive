@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/effects"
 	ghub "github.com/hivecommons/hive/pkg/github"
+	"github.com/hivecommons/hive/pkg/stageengine/prstage"
 )
 
 // DefaultFrontTimeout is the hive-wide front timeout (the relay's existing
@@ -71,6 +73,8 @@ type PullRequest struct {
 	MergeableState string
 	Mergeable      *bool
 	Labels         []string
+	// Title is read for the human-merge rule's breaking-change prefix.
+	Title string
 }
 
 // CheckRun is one check result on a head, keyed by its required-check name.
@@ -157,9 +161,17 @@ type Options struct {
 	// Blocked returns a reason when hold, do-not-merge, exempt or pause
 	// labels are present; nil uses the shared hold/exempt label helpers.
 	Blocked func(repo string, labels []string) string
-	Audit   func(Event)
-	Alert   func(Alert)
-	Logger  *slog.Logger
+	// HumanMerge returns a reason when the human-merge rule applies to a
+	// PR (an auto_merge.human_merge_labels label such as the
+	// needs-owner-merge the human-merge-path rule applies, or an
+	// auto_merge.human_merge_title_prefixes title): a person merges it, so
+	// it leaves the front like a held PR. nil applies the default rule.
+	// The human-merge-path label always counts, whatever the configured
+	// list says.
+	HumanMerge func(repo, title string, labels []string) string
+	Audit      func(Event)
+	Alert      func(Alert)
+	Logger     *slog.Logger
 }
 
 // Outcome is what a gate call did.
@@ -522,7 +534,8 @@ func (l *Lane) strategyProblem(repo string) string {
 }
 
 // policyProblem re-reads the live repo policy and labels.
-func (l *Lane) policyProblem(repo string, labels []string) string {
+func (l *Lane) policyProblem(repo string, p PullRequest) string {
+	labels := p.Labels
 	if reason := l.strategyProblem(repo); reason != "" {
 		return reason
 	}
@@ -532,10 +545,43 @@ func (l *Lane) policyProblem(repo string, labels []string) string {
 	if l.opts.AutoMergeAllowed == nil || !l.opts.AutoMergeAllowed(repo) {
 		return "auto-merge is not allowed for the repository"
 	}
+	blocked := ""
 	if l.opts.Blocked != nil {
-		return l.opts.Blocked(repo, labels)
+		blocked = l.opts.Blocked(repo, labels)
+	} else {
+		blocked = defaultBlocked(labels)
 	}
-	return defaultBlocked(labels)
+	if blocked != "" {
+		return blocked
+	}
+	if l.opts.HumanMerge != nil {
+		return l.opts.HumanMerge(repo, p.Title, labels)
+	}
+	return DefaultHumanMerge(p.Title, labels)
+}
+
+// HumanMergeReason is the lane's reason for a PR the human-merge rule
+// leaves to a person.
+const HumanMergeReason = "a human-merge label or breaking-change title is present: a person merges it"
+
+// DefaultHumanMerge applies the default human-merge rule (prstage
+// defaults) plus the fixed human-merge-path label.
+func DefaultHumanMerge(title string, labels []string) string {
+	return HumanMergeWithRule(prstage.HumanMergeRule{}, title, labels)
+}
+
+// HumanMergeWithRule is the lane's human-merge check under rule: the rule's
+// title prefixes and labels, and the human-merge-path label always.
+func HumanMergeWithRule(rule prstage.HumanMergeRule, title string, labels []string) string {
+	if ok, _ := rule.RequiresHumanMerge(title, labels); ok {
+		return HumanMergeReason
+	}
+	for _, label := range labels {
+		if strings.EqualFold(strings.TrimSpace(label), ghub.HumanMergePathLabel) {
+			return HumanMergeReason
+		}
+	}
+	return ""
 }
 
 func defaultBlocked(labels []string) string {
@@ -599,7 +645,7 @@ type checkVerdict struct {
 
 // checks re-reads the required set and its results on head. An unknown or
 // empty set never passes (Decision #5); missing, queued or running waits.
-func (l *Lane) checks(ctx context.Context, repo, branch, head string) checkVerdict {
+func (l *Lane) checks(ctx context.Context, repo, branch, head string, labels []string) checkVerdict {
 	rules := l.opts.GitHub.RequiredChecks(ctx, repo, branch)
 	if !rules.Known || len(rules.Required) == 0 {
 		reason := rules.Reason
@@ -612,11 +658,30 @@ func (l *Lane) checks(ctx context.Context, repo, branch, head string) checkVerdi
 	if err != nil {
 		return checkVerdict{outcome: ghub.CheckWait, reason: "reading check results failed: " + err.Error()}
 	}
+	required := map[string]bool{}
+	for name := range rules.Required {
+		required[name] = true
+	}
+	// A PR that needs E2E proof waits for the proof gate even where branch
+	// rules do not list it (tuna-os/hive#404).
+	if e2eProofLabel(labels) != "" {
+		required[E2EProofGateCheck] = true
+	}
+	// Every other check reported on the head must also be done and green:
+	// nothing merges over a queued, running or failed check.
+	for name := range runs {
+		required[name] = true
+	}
+	names := make([]string, 0, len(required))
+	for name := range required {
+		names = append(names, name)
+	}
+	sort.Strings(names)
 	var waiting []string
 	// missing: some required check has no run, or finished without a
 	// verdict, so the head is not simply waiting on CI.
 	missing := false
-	for _, name := range rules.SortedRequired() {
+	for _, name := range names {
 		run, ok := runs[name]
 		if !ok {
 			missing = true
@@ -625,7 +690,11 @@ func (l *Lane) checks(ctx context.Context, repo, branch, head string) checkVerdi
 		}
 		switch ghub.ClassifyRequiredCheck(run.Status, run.Conclusion) {
 		case ghub.CheckFailed:
-			return checkVerdict{outcome: ghub.CheckFailed, reason: fmt.Sprintf("required check %q finished as %s on head %s", name, run.Conclusion, short(head))}
+			reason := fmt.Sprintf("required check %q finished as %s on head %s", name, run.Conclusion, short(head))
+			if label := e2eProofLabel(labels); name == E2EProofGateCheck && label != "" {
+				reason = fmt.Sprintf("%s: the PR is labelled %s and its proof gate failed, so it leaves the lane", reason, label)
+			}
+			return checkVerdict{outcome: ghub.CheckFailed, reason: reason}
 		case ghub.CheckWait:
 			if strings.EqualFold(run.Status, "completed") {
 				missing = true
@@ -641,6 +710,22 @@ func (l *Lane) checks(ctx context.Context, repo, branch, head string) checkVerdi
 		}
 	}
 	return checkVerdict{outcome: ghub.CheckPassed}
+}
+
+// E2EProofGateCheck is the escape-hatch check that holds a PR until its E2E
+// proof run has passed.
+const E2EProofGateCheck = "e2e-proof-gate"
+
+// e2eProofLabel returns the label, as it appears on the PR, that marks it as
+// needing E2E proof, or "" when it carries none.
+func e2eProofLabel(labels []string) string {
+	for _, l := range labels {
+		switch strings.ToLower(strings.TrimSpace(l)) {
+		case "needs-e2e", "e2e-proof-required":
+			return l
+		}
+	}
+	return ""
 }
 
 func short(sha string) string {
@@ -677,7 +762,7 @@ func (r *round) run() (Decision, error) {
 	if reason := prShape(p, r.branch); reason != "" {
 		return r.leave(p.Head, "", reason)
 	}
-	if reason := r.l.policyProblem(r.repo, p.Labels); reason != "" {
+	if reason := r.l.policyProblem(r.repo, p); reason != "" {
 		return r.leave(p.Head, "", reason)
 	}
 	if r.front.PinnedHead != "" {
@@ -711,7 +796,7 @@ func (r *round) run() (Decision, error) {
 		}
 		return r.update(p.Head, tip)
 	}
-	if v := r.l.checks(r.ctx, r.repo, r.branch, p.Head); v.outcome != ghub.CheckPassed {
+	if v := r.l.checks(r.ctx, r.repo, r.branch, p.Head, p.Labels); v.outcome != ghub.CheckPassed {
 		if v.outcome == ghub.CheckFailed {
 			return r.leave(p.Head, tip, v.reason)
 		}
@@ -754,7 +839,7 @@ func (r *round) finalCheck(head, tip string) (string, bool) {
 	if reason := prShape(q, r.branch); reason != "" {
 		return reason, true
 	}
-	if reason := r.l.policyProblem(r.repo, q.Labels); reason != "" {
+	if reason := r.l.policyProblem(r.repo, q); reason != "" {
 		return reason, true
 	}
 	now, err := gh.BranchTip(r.ctx, r.repo, r.branch)
@@ -764,7 +849,7 @@ func (r *round) finalCheck(head, tip string) (string, bool) {
 	if now != tip {
 		return fmt.Sprintf("target branch moved from %s to %s; the pull request is brought up to date again", short(tip), short(now)), false
 	}
-	if v := r.l.checks(r.ctx, r.repo, r.branch, head); v.outcome != ghub.CheckPassed {
+	if v := r.l.checks(r.ctx, r.repo, r.branch, head, q.Labels); v.outcome != ghub.CheckPassed {
 		return v.reason, v.outcome == ghub.CheckFailed
 	}
 	if reason, leave := mergeability(q); reason != "" {

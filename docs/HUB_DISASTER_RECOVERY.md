@@ -96,12 +96,16 @@ ask which layer set any given field.
 #### `hive.yaml.runtime` is the boot input since #2392
 
 On any hive running an image with #2392, the entrypoint boots from a non-empty
-`hive.yaml.runtime` on every normal boot (`src/deploy/entrypoint.sh:836-847`),
-whatever its `copy-config` variant. A variant-C init container still copies the
-seed first, but the entrypoint then copies the runtime config over it. The file
-is written after the first-boot merge (`entrypoint.sh:989-992`) and by every
-`Config.Save()`. (`entrypoint.sh:152-161` is the UID isolation pass, not a
-restore path.)
+`hive.yaml.runtime` on every normal boot, whatever its `copy-config` variant:
+the "Kubernetes mode: the PVC runtime config is the boot input" block in
+`src/deploy/entrypoint.sh` reads it through `hive_runtime_config_read` and
+copies the result over the config path. A variant-C init container still copies
+the seed first, but the entrypoint then copies the runtime config over it. The
+file is written after the first-boot overlay merge (the
+`cp "$HIVE_CONFIG_PATH" "$HIVE_CONFIG_RUNTIME"` at the end of that block's
+first-boot branch) and by every `Config.Save()`.
+(`hive_run_uid_isolation_migration` is the UID isolation pass, not a restore
+path.)
 
 A restore that brings back `hive.yaml.dashboard` but leaves a stale
 `hive.yaml.runtime` on the PVC boots the stale file — restore both (the backup
@@ -175,10 +179,7 @@ ability to run.
 
 ## Backup
 
-Runs as a CronJob in `hive-hub` — **opt-in, not deployed by default**: `src/deploy/k8s/backup-cronjob.yaml` is deliberately excluded from the kustomization and must be applied explicitly, after creating Secret `hive-hub-backup-key` (key `backup-key`) with the escrowed `HIVE_BACKUP_KEY` and reviewing ConfigMap `hive-hub-backup-config`. The CronJob image tracks the `stable` release channel. Each run builds the archive, encrypts it,
-uploads it to OCI Object Storage, **downloads it again and verifies checksums**,
-then prunes beyond the retention count. A run that cannot self-verify fails
-rather than reporting a good backup.
+Runs as a CronJob in `hive-hub` — **opt-in, not deployed by default**: `src/deploy/k8s/backup-cronjob.yaml` is deliberately excluded from the kustomization and must be applied explicitly, after creating Secret `hive-hub-backup-key` (key `backup-key`) with the escrowed `HIVE_BACKUP_KEY` and reviewing ConfigMap `hive-hub-backup-config`. The CronJob image tracks the `stable` release channel. Each run builds and encrypts the archive, uploads it to a staging name in OCI Object Storage, and downloads it to verify the bytes before publishing. Hub recovery gaps stop publication.
 
 ```bash
 hive-backup run                    # to object storage
@@ -195,19 +196,18 @@ Environment:
 |---|---|
 | `HIVE_BACKUP_KEY` | **required** AES-256 key (64-char hex or base64). No default; unset aborts. |
 | `HIVE_BACKUP_BUCKET` | OCI Object Storage bucket |
-| `HIVE_BACKUP_RETENTION` | archives to keep (default 30) |
+| `HIVE_BACKUP_RETENTION` | archives to keep per history (default 30) |
 | `HIVE_BACKUP_DATA_DIR` | hub data dir (default `/data`) |
 | `HIVE_BACKUP_OCI_ENDPOINT` | Object Storage endpoint override (default: regional endpoint) |
 | `HIVE_HUB_NAMESPACE` | hub namespace for Secret collection (default `hive-hub`) |
 | `HIVE_KUBECONFIG_DIR` | per-cluster kubeconfigs for remote spokes (default `/etc/hive/kubeconfigs`) |
 | `OCI_*` | credentials, from the existing `oci-api-key` Secret |
 
-### Spoke gaps are recorded, not hidden
+### Backup histories
 
-A spoke scaled to zero, or with no Running pod, cannot be read. Those hives are
-listed in the archive's `MANIFEST.json` under `spoke_errors`, and printed by
-`run` and `verify`. **Check this output** — a "successful" backup can still be
-missing spokes, and the manifest is where you find out before you need it.
+Full fleet archives use the `hive-hub-fleet-backup-` prefix. Backups with spoke collection failures use `hive-hub-partial-backup-`. Intentional hub-only backups use `hive-hub-only-backup-`. Each history has its own retention limit. Earlier archive names stay available until the configured number of newer full fleet archives exists.
+
+An offline or push-reported spoke can leave a gap in `spoke_errors`. A hub-only archive records `spokes_skipped`. Locally saved archives can also report missing hub recovery files in `hub_errors`.
 
 ---
 
@@ -221,13 +221,14 @@ Assumes: total loss of the hub cluster. You have the escrowed
 ```bash
 export HIVE_BACKUP_KEY=<from your password manager>
 export HIVE_BACKUP_BUCKET=<bucket>
-hive-backup list
-hive-backup verify                      # confirm it is intact BEFORE relying on it
+hive-backup list                        # choose the newest archive with the coverage you need
+# Download the selected object from the bucket before verifying it.
+hive-backup verify -file <archive>
 hive-backup extract -file <archive> -dest ./restore
 ```
 
 `./restore` now contains `hub/`, `secrets/`, `spokes/`, `MANIFEST.json`.
-Read `MANIFEST.json` → `spoke_errors` to learn which spokes were not captured.
+Check `MANIFEST.json` for `hub_errors`, `spokes_skipped`, and `spoke_errors` before restoring.
 
 ### Step 1 — Provision a cluster
 
@@ -241,8 +242,24 @@ kubectl apply -f <your hub PVC manifest>
 
 ### Step 2 — Restore the Kubernetes Secrets
 
+Apply only `kind: Secret` objects whose names the archive's `MANIFEST.json`
+lists under `secret_names`. Anything else that somehow lands in
+`restore/secrets/` is not part of the backup and must never be applied with
+the hub operator's credentials — `hive-backup verify` already refuses such an
+archive, so reaching this step with an unexpected file means the check was
+skipped. The loop below re-checks each file before it reaches kubectl:
+
 ```bash
 for f in restore/secrets/*.json; do
+  python3 - "$f" <<'PY' || exit 1
+import json, sys
+doc = json.load(open(sys.argv[1]))
+manifest = json.load(open("restore/MANIFEST.json"))
+if doc.get("kind") != "Secret":
+    sys.exit(f"refusing {sys.argv[1]}: not a Secret")
+if doc.get("metadata", {}).get("name") not in manifest.get("secret_names", []):
+    sys.exit(f"refusing {sys.argv[1]}: not listed in the manifest's secret_names")
+PY
   kubectl apply -n hive-hub -f "$f"
 done
 ```

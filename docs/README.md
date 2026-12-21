@@ -15,11 +15,11 @@ there unless you are looking for one of the pages below.
 
 - [Agent backend setup](backend-setup.md) — setup notes for the agent CLI backends.
 - [Inference backends](inference-backends.md) — routing agents through OpenAI-compatible model gateways.
+- [Cloudflare Workers AI credentials](cloudflare-workers-ai-auth.md) — refreshing `cf` OAuth credentials for Workers AI.
 - [Running Goose unattended at scale with Hive](goose-at-scale.md)
 - [Hive Hub — Backup & Disaster Recovery](HUB_DISASTER_RECOVERY.md)
 - [Runs](runs.md) — how a run is represented as a staged task lease.
 - [Readiness-first preparation](readiness-preparation.md)
-- [Weekly competitor report grounding](weekly-competitor-report.md)
 - [Outreach anti-spam and deduplication ruleset](outreach-antispam.md)
 
 ## Design records and RFCs
@@ -32,6 +32,18 @@ Proposals and designs here are not commitments; check each page for its status.
 - [RFC #5698: Backend capacity, model inventory, pacing, and placement](rfc-5698-backend-capacity-model-inventory-placement.md)
 - [RFC #6825: Capability-aware contributor task assignment](rfc-6825-capability-aware-contributor-task-assignment.md)
 - [RFC #17054: LLM-ranked knowledge advisor](rfc-17054-llm-ranked-knowledge-advisor.md)
+- [RFC #19788: Hive Chat config assist (model-proposed, owner-confirmed config changes)](rfc-19788-hive-chat-config-assist.md)
+- [RFC #21408: Betty's audio and turn-taking, with parts borrowed from Meetily and Pipecat](rfc-21408-betty-audio-and-turn-taking.md)
+- [RFC #22085: A forge-neutral agent execution path](rfc-22085-forge-neutral-agent-execution.md)
+- [RFC #22948: CI health advisor](rfc-22948-ci-health-advisor.md)
+- [RFC #23833: More contributor backends, headless-first](rfc-23833-more-contributor-backends.md)
+- [RFC #24265: Reduce human involvement in the merge and decision loop](rfc-24265-delegate-operator-merge-loop.md)
+- [RFC #24999: Local model server and budget declaration for relays](rfc-24999-local-model-and-budget.md)
+- [RFC #22969: Adaptive Experience System part 1 — Hive Skins, experience layers and the skin marketplace](rfc-22969-adaptive-experience-skins.md)
+- [RFC #7629: Standby contributors](rfc-7629-standby-contributors.md)
+- [RFC #24999: Local model backend and per-relay budgets](rfc-24999-local-model-and-budget.md)
+- [RFC #24265: Reduce human involvement in the merge and decision loop](rfc-24265-delegate-operator-merge-loop.md)
+- [RFC #24999: Local model server and budget declaration for relays](rfc-24999-local-model-and-budget.md)
 - [Contribute-app distribution roadmap](contribute-distribution-roadmap.md)
 - [Proposed upstream issue: Goose-at-scale guide](goose-at-scale-upstream-proposal.md)
 - [OpenAI Symphony specification alignment review](design/symphony-spec-alignment.md)
@@ -48,4 +60,7 @@ current deployment.
 
 ## Other
 
+- [Model rankings](model-rankings.md) — evidence breadth, difficulty mix, adjusted score and confidence tiers.
+- [Head-to-head evaluation](contribute-eval.md) — the opt-in eval task mode: sandboxed same-issue runs, pairwise scoring, Bradley-Terry ratings and the optional blinded judge.
+- [Consolidator proof run](consolidator-proof-run.md) — proof artifact for the consolidator bundling exercise.
 - [`readme/`](readme/README.md) — graphics and chart data used by the root README.

@@ -20,6 +20,8 @@ that status is the thing to check before treating a page as current behaviour:
 
 ## Records
 
+- [Rossoctl components as opt-in runtime backends](rossoctl-backends.md) — **design only (v6); phase 1 implemented.** Keeps `crux.Runtime` as the boundary and Crux as the default, and lets a hive chain Crux through rossoctl's cortex proxy (`network.upstream_proxy.ca_file`) and, later, select a rossoctl-backed runtime that has passed the Crux platform contract's acceptance suite. Backend selection fails closed; moca's session durability against clear-on-kick is the main open gap.
+
 - [The advisor lane](advisor-lane.md) — **design only (v6).** A second, independently chosen
   model that reviews each turn a hub-launched agent finishes and can object before the agent
   takes its next step, on Claude Code, OMP, Copilot CLI and Codex CLI — the four backends that
@@ -65,6 +67,55 @@ that status is the thing to check before treating a page as current behaviour:
   agent context block, and the position on personal data of people who never
   signed up. Nothing leaves the hive.
 
+- [Colony as the customer-data backend](colony-customer-data-backend.md) -
+  **design only / proposed; phase 1 built.** Tracking issue
+  [#19851](https://github.com/hivecommons/hive/issues/19851): hivecommons/colony
+  grows an embedded store package (one schema for person, identities, facts
+  with source, confidence and rank, consent and tombstones) that the hub and
+  every spoke embed, not a service. Records the hub and own-hive trust domain
+  enforced on the hub by hive ID, the field mapping from the hub SaaSUser
+  record and spoke people.json, the precedence user > admin > hub-shared >
+  enrichment, the import, shadow and rollback migration, the provider
+  defaults (hub gitdm on, devstats off), the privacy table per flow, and how
+  customer data can shape a hive's issue priorities and roadmap without
+  leaving the hive.
+
+- [Customers: opt-in, consent-first import of hub-held person fields](customers-hub-consent.md) -
+  **design only / decided.** Issue
+  [#19088](https://github.com/hivecommons/hive/issues/19088): the person
+  consents, per hive, on a hub page, and a per-person, per-hive consent record
+  is built before any spoke code. Only values the person entered themselves
+  (user provenance) can reach a hive's Customers profile, never admin-entered or
+  inferred ones; hub notes, email, Slack id and affiliation are never imported;
+  email affiliation stays spoke-local in v1. Records the consent record, the
+  match-by-hash wire shape that cannot tell a hive who exists on the hub,
+  revocation with a clearing reply, the privacy and audit rules, and four
+  phases, hub consent page and record first.
+
+- [Customers: signal audit and using customer data to shape managed repos](customers-signal-audit.md) -
+  **design only.** Issue
+  [#19866](https://github.com/hivecommons/hive/issues/19866): a cited table of
+  every signal Customers collects on the hub and on a spoke and whether it
+  works (dead `reviewed`, `merged` and chat edges; country broken for lack of a
+  source), why no flag shows on the project hive, and proposals for using the
+  data in ranking, triage and advisory reports. Records the trust rule (the hub
+  and the project hive are one domain; other spokes use local data only), the
+  prerequisites, and the privacy constraints: scorers see tiers, never
+  identities, and public output carries counts only.
+
+- [Dashboard Ask AI help: an optional, isolated "Ask" panel](dashboard-ask-ai-help.md) -
+  **design only / proposed.** Issue
+  [#19177](https://github.com/hivecommons/hive/issues/19177): compares a
+  server-side call to the vendor's Chat API, a sandboxed frame and the public
+  docs widget on the authenticated origin, and recommends the server-side call
+  (no third-party code on the page, no CSP change, key held in a Secret, the
+  hub as the relay for hosted hives). Records exactly what leaves the
+  deployment (the question text and a closed section label), per-person consent
+  with an owner or operator switch, the `ask:` config keys, the docs-link
+  fallback, rate and cost limits against the vendor's shared per-team limit,
+  audit lines without content, accessibility, which docs the vendor must ingest,
+  and five phases, hub first.
+
 - [Meeting recordings in the Inbox: Zoom and Microsoft Teams](meeting-recordings.md) -
   **Zoom shipped; Teams scaffold shipped, live verification blocked on tenant
   consent.** Zoom cloud recordings (user-level OAuth with the hosted paste
@@ -100,9 +151,13 @@ that status is the thing to check before treating a page as current behaviour:
 
 - [Crux: generic tool policy for the MITM proxy](crux-tool-policy.md) — **Design only (proposed).** #14228, child of #14138: a shared operation vocabulary with per-forge adapters, a `relay(<command>)` verdict, deny-by-default for unrecognised operations, and the proxy's evaluation pipeline written down once. It also covers migrating behind a parity test and treating #14211 as the first non-GitHub adapter.
 
+- [One authorization point: decision seam, decision events and scoped credentials](authorization-decision-point.md) - **Partly shipped** (phase 1 types and a shadow-mode evaluator for one gate, the push broker's changed-files guard, off by default and enforcing nothing; the rest is proposed). RFC #18988: inventories today's write-side authorization decisions (proxy mode table and deny rules, push broker checks, relay authorizers, tool-approval CEL rules, mint and installation tokens, audit) with file:line citations, shows where they disagree, and proposes one evaluation seam, CEL narrowing rules for operators, one decision event per decision, fail-closed semantics per effect, and a five-phase shadow-first migration with named parity tests.
+
 - [PR follow-up session resume](pr-follow-up-resume.md) - **shipped (v5, default off).** #9583: ties each agent-opened PR to the CLI session that authored it (a `pkg/turn` envelope per PR) and feeds CI failures, changes-requested reviews, new review-bot threads and comments from people with write access back into that session without `/clear` while it is still live. When the session is gone (a restart or the next regular kick), the follow-up takes the fix-before-new path and the agent's next kick carries a compact handoff note of the PR's original reasoning. Pointers are pruned on merge or close; a live-review soak is the remaining follow-up.
 
 - [Achievement system 2.0](achievements-2.md) — **shipped (v5).** Spektacular-ready spec for #8832: teamwork-first Solo/Dual/Fireteam/Raid tiers, local-model achievements, the “local always wins” mastery tier, dark-pattern guardrails, anti-gaming rules, data sources, and shipped dossier/leaderboard rollout.
+
+- [Task workflows: executable DAGs of agent steps](task-workflows.md) - **shipped.** Operator reference: [DAG workflows](../workflows/dag-workflows.md). Tracking issue [#20642](https://github.com/hivecommons/hive/issues/20642): a `TaskWorkflow` kind in the workflow API group whose steps are agent kicks ordered by `depends_on`, with retries, timeouts, agent pools, a concurrency cap, completion reported through `hive-step-done` over the request-file pattern, manual, cron and scoped-token triggers, an optional signed outbound notification, and a runs dashboard. Off by default behind `workflow.tasks.enabled`.
 
 - [External workflow admission](external-workflow-admission.md) - **Gate 0 decided; Gate 1 pilot shipped (v5, default off).** Records the #8201 Gate 0 selection for #8302 (option 2, one bounded report-only Flue generation workflow through the existing contributor protocol, the source-to-guarantee matrix, native Flue receipt probe, conformance split) and the #8361 Gate 1 pilot: the engine-neutral `pkg/extwork` binding, the Flue adapter and deterministic fixture, the side-effect inventory, operational status and recovery, and the local-versus-binding comparison, and the OMP workbench as the second host behind the same adapter (#8361 step 9, answering #6899: relay-channel frames, accept before context, progress events, receipt binding, confinement note). Publication remains deferred.
 
@@ -146,6 +201,8 @@ that status is the thing to check before treating a page as current behaviour:
   [#7585](https://github.com/hivecommons/hive/pull/7585), on the spine from
   [#7572](https://github.com/hivecommons/hive/pull/7572); the Events API
   accelerator remains future work.
+
+- [Session taint: remembering what an agent has read](session-taint.md) - **design only / proposed.** RFC [#18987](https://github.com/hivecommons/hive/issues/18987): a Hive-owned, session-level record of what an agent has observed (secret-shaped tool results, private-repository reads, the kick's own private target) and a small deterministic rule set that holds or denies later pushes, comments and PRs against it. Records the threat model, what exists today with file citations, source and sink coverage per path, fail-closed behaviour, the false-positive budget and observe-only exit criteria, an off-by-default phased rollout, what the design cannot catch, and the open questions.
 
 - [Gate-integrity invariants for agent lanes](gate-integrity-invariants.md) — **design only / proposed.** Names the write-gate invariants for agent lanes: no history rewrites on branches a lane did not create, no agent sign-off on other authors' commits, and ACMM demotion for gate manipulation.
 - [Standby contributors: protocol, configuration, state machine, and the suspend rule](standby-contributors.md)

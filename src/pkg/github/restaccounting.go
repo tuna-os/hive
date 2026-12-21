@@ -20,7 +20,18 @@ const (
 	// without credentials; any authenticated bucket is far larger.
 	unauthenticatedCoreRateLimit = 60
 	agentRESTCallerPrefix        = "agent:"
+	// reviewerRESTCallerPrefix tags every request made with the opt-in
+	// reviewer App (#20153 requirement 9). That installation has its own
+	// core bucket, so its rate-limit headers never move the author snapshot.
+	reviewerRESTCallerPrefix = "identity:reviewer:"
 )
+
+// ownCoreBucketCaller reports whether caller's requests spend the author
+// App's core bucket: not an agent pass-through credential and not the
+// reviewer installation.
+func ownCoreBucketCaller(caller string) bool {
+	return !strings.HasPrefix(caller, agentRESTCallerPrefix) && !strings.HasPrefix(caller, reviewerRESTCallerPrefix)
+}
 
 type RESTConsumer struct {
 	Caller      string    `json:"caller"`
@@ -47,6 +58,10 @@ type restAccountingEvent struct {
 	// named no bucket), so API budget pacing can leave search and GraphQL
 	// calls out of the core burn rate.
 	core bool
+	// otherBucket is true when the response was billed to a core bucket that
+	// is not the hive's own (otherCoreBucketLocked), so the burn projection
+	// leaves it out of the budget it projects.
+	otherBucket bool
 }
 
 type restAccountingStore struct {
@@ -117,23 +132,25 @@ func (t *restAccountingTransport) RoundTrip(req *http.Request) (*http.Response, 
 	if resp != nil {
 		caller := restCallerFromContext(req.Context())
 		recordRESTRequest(caller, req.Method, req.URL.Path, resp.StatusCode, resp.Header,
-			!t.appJWT && !strings.HasPrefix(caller, agentRESTCallerPrefix))
+			!t.appJWT && ownCoreBucketCaller(caller), t.appJWT)
 	}
 	return resp, err
 }
 
 func RecordRESTRequest(caller, method, path string, status int, h http.Header) {
-	recordRESTRequest(caller, method, path, status, h, !strings.HasPrefix(caller, agentRESTCallerPrefix))
+	recordRESTRequest(caller, method, path, status, h, ownCoreBucketCaller(caller), false)
 }
 
 // RecordInjectedRESTRequest records an agent's request that was made with the
 // daemon's injected credential, so its rate-limit headers describe the
 // daemon's own core bucket and may update the shared snapshot.
 func RecordInjectedRESTRequest(caller, method, path string, status int, h http.Header) {
-	recordRESTRequest(caller, method, path, status, h, true)
+	recordRESTRequest(caller, method, path, status, h, true, false)
 }
 
-func recordRESTRequest(caller, method, path string, status int, h http.Header, daemonCredential bool) {
+// recordRESTRequest records one response. appJWT marks the App-JWT chain,
+// whose calls are billed to the App's own bucket, never the installation's.
+func recordRESTRequest(caller, method, path string, status int, h http.Header, daemonCredential, appJWT bool) {
 	if strings.TrimSpace(caller) == "" {
 		caller = "unknown"
 	}
@@ -155,6 +172,7 @@ func recordRESTRequest(caller, method, path string, status int, h http.Header, d
 		charged:     charged,
 		notModified: notModified,
 		rateLimited: rateLimited,
+		otherBucket: appJWT,
 	}, h, daemonCredential)
 }
 
@@ -199,6 +217,7 @@ func (s *restAccountingStore) record(ev restAccountingEvent, h http.Header, daem
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ev.core = h.Get("X-RateLimit-Resource") == "" || strings.EqualFold(h.Get("X-RateLimit-Resource"), githubCoreRateLimitResource)
+	ev.otherBucket = ev.otherBucket || s.otherCoreBucketLocked(ev.caller, h)
 	s.events = append(s.events, ev)
 	s.pruneLocked(ev.at)
 	if !daemonCredential {
@@ -342,6 +361,26 @@ func (s *restAccountingStore) sameCoreBucketLocked(caller string, h http.Header)
 	}
 	s.coreLimit = limit
 	return true
+}
+
+// otherCoreBucketLocked reports whether a response was billed to a core
+// bucket other than the hive's own: the reviewer App installation, the
+// per-IP unauthenticated bucket (X-RateLimit-Limit 60), or an agent's own
+// token whose limit differs from the hive's. Any other agent call is taken
+// to spend the hive's budget, even one that never moves the shared snapshot.
+// It never changes coreLimit.
+func (s *restAccountingStore) otherCoreBucketLocked(caller string, h http.Header) bool {
+	if strings.HasPrefix(caller, reviewerRESTCallerPrefix) {
+		return true
+	}
+	limit, err := strconv.Atoi(strings.TrimSpace(h.Get("X-RateLimit-Limit")))
+	if err != nil {
+		return false
+	}
+	if limit <= unauthenticatedCoreRateLimit {
+		return true
+	}
+	return strings.HasPrefix(caller, agentRESTCallerPrefix) && s.coreLimit > 0 && limit != s.coreLimit
 }
 
 func (s *restAccountingStore) top(limit int) []RESTConsumer {

@@ -58,6 +58,10 @@ type BaseRefreshRepos interface {
 type BaseRefreshChecker struct {
 	mu    sync.Mutex
 	cache map[string]bool
+	// hiveCache memoises CheckHiveBaseMerge, the attribution-only answer
+	// that may only keep a hold. It is kept apart from cache so a merge
+	// that answers true there never reads as a verified refresh here.
+	hiveCache map[string]bool
 }
 
 // HeadIsBaseRefreshOf reports whether newHead on owner/repo#number is a
@@ -73,22 +77,183 @@ type BaseRefreshChecker struct {
 // head change — a content commit (even one that also merged the base), a
 // merge by anyone but the App, a rebase, a diff that differs — is false.
 // Lookup failures are false: the caller falls back to asking the person.
+// Only a definite answer is memoised: a failed commit or compare read is
+// asked again next time instead of standing as "not a refresh" for good.
 func (b *BaseRefreshChecker) HeadIsBaseRefreshOf(ctx context.Context, api BaseRefreshRepos, owner, repo string, number int, baseRef, oldHead, newHead, appBotLogin string) bool {
+	ok, _ := b.CheckBaseRefresh(ctx, api, owner, repo, number, baseRef, oldHead, newHead, appBotLogin)
+	return ok
+}
+
+// CheckBaseRefresh is HeadIsBaseRefreshOf that also reports whether the
+// answer is definite: false with definite false means a read failed, so the
+// caller cannot treat the answer as settled.
+func (b *BaseRefreshChecker) CheckBaseRefresh(ctx context.Context, api BaseRefreshRepos, owner, repo string, number int, baseRef, oldHead, newHead, appBotLogin string) (ok, definite bool) {
 	oldHead, newHead, baseRef = strings.TrimSpace(oldHead), strings.TrimSpace(newHead), strings.TrimSpace(baseRef)
 	if b == nil || api == nil || oldHead == "" || newHead == "" || baseRef == "" || oldHead == newHead || strings.TrimSpace(appBotLogin) == "" {
-		return false
+		return false, true
 	}
 	if got, seen := b.Known(owner, repo, number, oldHead, newHead); seen {
-		return got
+		return got, true
 	}
-	ok := headIsBaseRefreshChainOf(ctx, api, owner, repo, baseRef, oldHead, newHead, appBotLogin)
+	ok, definite = headIsBaseRefreshChainOf(ctx, api, owner, repo, baseRef, oldHead, newHead, appBotLogin)
+	if !definite {
+		return false, false
+	}
 	b.mu.Lock()
 	if b.cache == nil || len(b.cache) >= baseRefreshCacheLimit {
 		b.cache = map[string]bool{}
 	}
 	b.cache[baseRefreshKey(owner, repo, number, oldHead, newHead)] = ok
 	b.mu.Unlock()
-	return ok
+	return ok, true
+}
+
+// CheckHiveBaseMerge reports whether newHead on owner/repo#number is
+// nothing but the hive's own merges of baseRef into oldHead, walking back at
+// most baseRefreshMaxHops hops the way CheckBaseRefresh does. Each hop must
+// have exactly two parents, one of them the previous head and the other the
+// compare's merge-base with baseRef (the base commit that was merged in),
+// and must be made by the hive: a GitHub-verified App merge
+// (CommitIsVerifiedAppMerge), or a commit whose GitHub-linked author is the
+// App or a login isHive names (project.ai_author, commitAuthoredByHive).
+// That second form is how a hive agent's own `git merge` of the base looks
+// once pushed: it commits under the App's noreply address, unsigned
+// (crux/gitidentity). Unlike CheckBaseRefresh it does not compare the PR's
+// diff: a merge that resolved conflicts, and so changed the PR's hunks,
+// still counts. A single-parent commit, a merge of anything but the base,
+// or a commit the hive did not author is false.
+//
+// GitHub derives the author login from the commit email, so this is
+// attribution, not proof (hivecommons/hive#16860): anyone can write such a
+// commit, and a conflict resolution can carry any change. Use it only where
+// a true answer keeps a hold: keeping a person's change request standing on
+// the new head. Never use it to carry an approval or a decision onto a
+// head: that is CheckBaseRefresh. The two answers are memoised apart, so
+// neither ever reads the other's. Only a definite answer is memoised.
+func (b *BaseRefreshChecker) CheckHiveBaseMerge(ctx context.Context, api BaseRefreshRepos, owner, repo string, number int, baseRef, oldHead, newHead, appBotLogin string, isHive func(login string) bool) (ok, definite bool) {
+	oldHead, newHead, baseRef = strings.TrimSpace(oldHead), strings.TrimSpace(newHead), strings.TrimSpace(baseRef)
+	if b == nil || api == nil || oldHead == "" || newHead == "" || baseRef == "" || oldHead == newHead || strings.TrimSpace(appBotLogin) == "" {
+		return false, true
+	}
+	if got, seen := b.KnownHiveBaseMerge(owner, repo, number, oldHead, newHead); seen {
+		return got, true
+	}
+	ok, definite = headIsHiveBaseMergeChainOf(ctx, api, owner, repo, baseRef, oldHead, newHead, appBotLogin, isHive)
+	if !definite {
+		return false, false
+	}
+	// The key leaves out the identity (appBotLogin, isHive), as the verified
+	// memo leaves out appBotLogin: a change to the App or project.ai_author
+	// takes effect at the next restart, or when the memo starts over at
+	// baseRefreshCacheLimit.
+	b.mu.Lock()
+	if b.hiveCache == nil || len(b.hiveCache) >= baseRefreshCacheLimit {
+		b.hiveCache = map[string]bool{}
+	}
+	b.hiveCache[baseRefreshKey(owner, repo, number, oldHead, newHead)] = ok
+	b.mu.Unlock()
+	return ok, true
+}
+
+// KnownHiveBaseMerge is Known for CheckHiveBaseMerge's memo.
+func (b *BaseRefreshChecker) KnownHiveBaseMerge(owner, repo string, number int, oldHead, newHead string) (ok, seen bool) {
+	if b == nil {
+		return false, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ok, seen = b.hiveCache[baseRefreshKey(owner, repo, number, strings.TrimSpace(oldHead), strings.TrimSpace(newHead))]
+	return ok, seen
+}
+
+// headIsHiveBaseMergeChainOf is headIsBaseRefreshChainOf for
+// CheckHiveBaseMerge: the same first-parent walk with the same per-hop
+// parent tolerance, each hop checked by mergeIsHiveBaseMergeOf instead.
+// definite is false when a commit or compare read failed.
+func headIsHiveBaseMergeChainOf(ctx context.Context, api BaseRefreshRepos, owner, repo, baseRef, oldHead, newHead, appBotLogin string, isHive func(login string) bool) (ok, definite bool) {
+	ctx = WithRESTCaller(ctx, "hive:decision_base_refresh")
+	cur := newHead
+	for hop := 0; hop < baseRefreshMaxHops; hop++ {
+		commit, _, err := api.GetCommit(ctx, owner, repo, cur, nil)
+		if err != nil {
+			return false, false
+		}
+		if commit == nil || len(commit.Parents) != baseRefreshMergeParents {
+			return false, true
+		}
+		first, second := strings.TrimSpace(commit.Parents[0].GetSHA()), strings.TrimSpace(commit.Parents[1].GetSHA())
+		prev := first
+		if oldHead == first || oldHead == second {
+			prev = oldHead
+		}
+		if prev == "" || prev == cur {
+			return false, true
+		}
+		if merge, sure := mergeIsHiveBaseMergeOf(ctx, api, owner, repo, baseRef, commit, prev, cur, appBotLogin, isHive); !merge {
+			return false, sure
+		}
+		if prev == oldHead {
+			return true, true
+		}
+		cur = prev
+	}
+	return false, true
+}
+
+// mergeIsHiveBaseMergeOf is the single-hop check over an already-fetched
+// commit (the merge commit at newHead): the hive made it
+// (CommitIsVerifiedAppMerge or commitAuthoredByHive), oldHead is one parent
+// and the other parent is the merge-base of baseRef and newHead. The PR's
+// diff is not read. The second result is false only when the compare read
+// failed.
+func mergeIsHiveBaseMergeOf(ctx context.Context, api BaseRefreshRepos, owner, repo, baseRef string, commit *gh.RepositoryCommit, oldHead, newHead, appBotLogin string, isHive func(login string) bool) (bool, bool) {
+	if commit == nil || len(commit.Parents) != baseRefreshMergeParents {
+		return false, true
+	}
+	if !CommitIsVerifiedAppMerge(commit, appBotLogin) && !commitAuthoredByHive(commit, appBotLogin, isHive) {
+		return false, true
+	}
+	first, second := strings.TrimSpace(commit.Parents[0].GetSHA()), strings.TrimSpace(commit.Parents[1].GetSHA())
+	baseParent := ""
+	switch oldHead {
+	case first:
+		baseParent = second
+	case second:
+		baseParent = first
+	}
+	if baseParent == "" || baseParent == oldHead {
+		return false, true
+	}
+	// One page is enough: only the merge-base is read, never the files.
+	cmp, _, err := api.CompareCommits(ctx, owner, repo, baseRef, newHead, &gh.ListOptions{PerPage: 1})
+	if err != nil {
+		return false, false
+	}
+	if cmp == nil {
+		return false, true
+	}
+	return strings.TrimSpace(cmp.GetMergeBaseCommit().GetSHA()) == baseParent, true
+}
+
+// commitAuthoredByHive reports whether GitHub links the commit's author to
+// the App (appBotLogin, "[bot]" suffix tolerated) or to a login isHive
+// names. Only the author is read here, not the committer: whoever made a
+// merge is its author. CheckHiveBaseMerge also accepts a commit
+// CommitIsVerifiedAppMerge accepts, which matches the App as the author or
+// as the committer of a GitHub-verified commit. Attribution only; see
+// CheckHiveBaseMerge.
+func commitAuthoredByHive(commit *gh.RepositoryCommit, appBotLogin string, isHive func(login string) bool) bool {
+	if commit == nil {
+		return false
+	}
+	login := strings.TrimSpace(commit.GetAuthor().GetLogin())
+	if login == "" {
+		return false
+	}
+	if app := normalizeGitHubLogin(appBotLogin); app != "" && normalizeGitHubLogin(login) == app {
+		return true
+	}
+	return isHive != nil && isHive(login)
 }
 
 // Known returns the memoised answer for (repo, pr, newHead, oldHead) and
@@ -113,41 +278,52 @@ func baseRefreshKey(owner, repo string, number int, oldHead, newHead string) str
 // once and must itself be a hive base refresh of its first parent
 // (App-authored merge, base parent on the base branch, diff unchanged); the
 // walk succeeds when a hop's non-base parent is oldHead. Each hop allows
-// oldHead in either parent position (per-hop tolerance).
-func headIsBaseRefreshChainOf(ctx context.Context, api BaseRefreshRepos, owner, repo, baseRef, oldHead, newHead, appBotLogin string) bool {
+// oldHead in either parent position (per-hop tolerance). definite is false
+// when a commit or compare read failed.
+func headIsBaseRefreshChainOf(ctx context.Context, api BaseRefreshRepos, owner, repo, baseRef, oldHead, newHead, appBotLogin string) (ok, definite bool) {
 	ctx = WithRESTCaller(ctx, "hive:decision_base_refresh")
 	cur := newHead
 	for hop := 0; hop < baseRefreshMaxHops; hop++ {
 		commit, _, err := api.GetCommit(ctx, owner, repo, cur, nil)
-		if err != nil || commit == nil || len(commit.Parents) != baseRefreshMergeParents {
-			return false
+		if err != nil {
+			return false, false
+		}
+		if commit == nil || len(commit.Parents) != baseRefreshMergeParents {
+			return false, true
 		}
 		first, second := strings.TrimSpace(commit.Parents[0].GetSHA()), strings.TrimSpace(commit.Parents[1].GetSHA())
 		prev := first
 		if oldHead == first || oldHead == second {
 			prev = oldHead
 		}
-		if prev == "" || prev == cur || !mergeIsBaseRefreshOf(ctx, api, owner, repo, baseRef, commit, prev, cur, appBotLogin) {
-			return false
+		if prev == "" || prev == cur {
+			return false, true
+		}
+		if refresh, sure := mergeIsBaseRefreshOf(ctx, api, owner, repo, baseRef, commit, prev, cur, appBotLogin); !refresh {
+			return false, sure
 		}
 		if prev == oldHead {
-			return true
+			return true, true
 		}
 		cur = prev
 	}
-	return false
+	return false, true
 }
 
 // mergeIsBaseRefreshOf is the single-hop check over an already-fetched
 // commit (the merge commit at newHead): authored by the App, oldHead is one
 // parent and the other parent is the merge-base with baseRef, and the
 // three-dot diff against baseRef is unchanged from oldHead's.
-func mergeIsBaseRefreshOf(ctx context.Context, api BaseRefreshRepos, owner, repo, baseRef string, commit *gh.RepositoryCommit, oldHead, newHead, appBotLogin string) bool {
+//
+// The second result reports whether a false answer is definite: a compare
+// read that failed (other than GitHub's 300-file cap, a standing verdict) is
+// not.
+func mergeIsBaseRefreshOf(ctx context.Context, api BaseRefreshRepos, owner, repo, baseRef string, commit *gh.RepositoryCommit, oldHead, newHead, appBotLogin string) (bool, bool) {
 	if commit == nil || len(commit.Parents) != baseRefreshMergeParents {
-		return false
+		return false, true
 	}
 	if !CommitIsVerifiedAppMerge(commit, appBotLogin) {
-		return false
+		return false, true
 	}
 	first, second := strings.TrimSpace(commit.Parents[0].GetSHA()), strings.TrimSpace(commit.Parents[1].GetSHA())
 	baseParent := ""
@@ -158,23 +334,26 @@ func mergeIsBaseRefreshOf(ctx context.Context, api BaseRefreshRepos, owner, repo
 		baseParent = first
 	}
 	if baseParent == "" || baseParent == oldHead {
-		return false
+		return false, true
 	}
 	newCmp, newFiles, err := compareAllFiles(ctx, api, owner, repo, baseRef, newHead)
-	if err != nil || newCmp == nil {
-		return false
+	if err != nil {
+		return false, errors.Is(err, ErrCompareFileCap)
+	}
+	if newCmp == nil {
+		return false, true
 	}
 	// The merge-base of the base branch and the new head is the base commit
 	// that was merged in: that is what makes the other parent "a commit on
 	// the base branch" rather than anything someone pushed.
 	if strings.TrimSpace(newCmp.GetMergeBaseCommit().GetSHA()) != baseParent {
-		return false
+		return false, true
 	}
 	_, oldFiles, err := compareAllFiles(ctx, api, owner, repo, baseRef, oldHead)
 	if err != nil {
-		return false
+		return false, errors.Is(err, ErrCompareFileCap)
 	}
-	return sameChangedFiles(oldFiles, newFiles)
+	return sameChangedFiles(oldFiles, newFiles), true
 }
 
 // BaseMergeParent reports the PR-side parent of commit (the commit at
@@ -455,6 +634,12 @@ func (d *DecisionCarrier) Carry(ctx context.Context, owner, repo string, number 
 	carried := prev
 	carried.HeadSHA = head
 	carried.CarriedFromHead = prev.HeadSHA
+	if from := strings.TrimSpace(prev.CarriedFromHead); from != "" {
+		// A record already carried keeps naming the head the person
+		// decided on, so a second refresh does not lose it
+		// (hivecommons/hive#23353).
+		carried.CarriedFromHead = from
+	}
 	if err := d.Store.Record(carried); err != nil {
 		if d.Logger != nil {
 			d.Logger.Warn("decision could not be carried over base refresh", "repo", fullRepo, "pr", number, "from_head", prev.HeadSHA, "head", head, "error", err)

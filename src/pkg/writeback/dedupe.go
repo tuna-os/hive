@@ -71,13 +71,15 @@ func IsContentReason(reason string) bool {
 // ContentDedupeKinds are the kinds whose preview is a comment body the
 // content layer may dedupe. Kinds that re-run their gate check every tick
 // with a constant preview and keep their own idempotence (hold_gate_notice,
-// the closes, parent_issue_edit, ci_rerun, base_refresh, bot_rebase_request,
-// human_merge_path_release),
-// the label kinds and issue_file (no existing item) are deliberately absent.
+// review_conversation_notice, the closes, parent_issue_edit, ci_rerun,
+// base_refresh, bot_rebase_request, human_merge_path_release,
+// stack_retarget), the label
+// kinds and issue_file (no existing item) are deliberately absent.
 var ContentDedupeKinds = map[Kind]bool{
 	KindSentinel:             true,
 	KindNeedsDecisionComment: true,
 	KindSupersessionNotice:   true,
+	KindPersonTakeoverNotice: true,
 	KindDuplicateFixNotice:   true,
 	KindReporterTrustHold:    true,
 	KindContributorAdopt:     true,
@@ -105,6 +107,7 @@ var RateCapExemptKinds = map[Kind]bool{
 	KindIssueClose:           true,
 	KindSupersessionClose:    true,
 	KindIssueFile:            true,
+	KindSelfSatisfyApproval:  true,
 }
 
 // ContentDeduped reports whether the content layer applies to kind.
@@ -352,8 +355,7 @@ type DedupeCounters struct {
 	SameItemTTLS int  `json:"same_item_ttl_s"`
 }
 
-func (g *Gate) dedupeCountersLocked(now time.Time) DedupeCounters {
-	cfg := g.cfgLocked().Dedupe
+func (g *Gate) dedupeCountersLocked(now time.Time, cfg DedupeConfig) DedupeCounters {
 	c := DedupeCounters{
 		Enabled:      cfg.EnabledOrDefault(),
 		HourlyCap:    cfg.HourlyCapOrDefault(),

@@ -43,10 +43,10 @@ func TestIssue9804ModelListRefresh(t *testing.T) {
 			mustAbsent: []string{"gemini-3-pro-preview", "gemini-2.5-pro"},
 		},
 		{
-			name:       "codex fallback matches the 0.165.0 snapshot",
+			name:       "codex fallback matches the 0.170.0 snapshot",
 			models:     codexStaticModels,
 			htmlConst:  "CODEX_CLI_MODELS",
-			mustHave:   []string{"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"},
+			mustHave:   []string{"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"},
 			mustAbsent: []string{"gpt-5.4"},
 		},
 		{
@@ -83,6 +83,10 @@ func TestIssue9804AllowlistsKeepLiveSonnet55(t *testing.T) {
 	}{
 		{"claude pinned CLI allowlist", claudePinnedCLIModels, "claude-sonnet-5-5"},
 		{"pi/kiro fallback", piKiroStaticModels, "kiro-api-key/claude-sonnet-5-5:high"},
+		{"pi/kiro fallback opus 5.5", piKiroStaticModels, "kiro-api-key/claude-opus-5-5:high"},
+		{"pi/kiro fallback haiku 5.5", piKiroStaticModels, "kiro-api-key/claude-haiku-5-5:high"},
+		{"pi/kiro fallback amazon-ergo", piKiroStaticModels, "kiro-api-key/amazon-ergo:high"},
+		{"pi/kiro fallback auto", piKiroStaticModels, "kiro-api-key/auto:high"},
 		{"goose anthropic fallback", gooseProviderStaticModels["anthropic"], "claude-sonnet-5-5"},
 	}
 	for _, tc := range cases {

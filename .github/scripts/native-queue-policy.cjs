@@ -1,13 +1,48 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
+
 // This is an owned evidence gate, not a publisher of another App's statuses.
 const ACTIONS_APP_ID = 15368;
 const DCO_APP_ID = 1861;
+// The PR-side events the gate and its legacy providers may run on.
+// `pull_request_target` is blocked by default on public repositories from
+// 2026-12-02, so the plain `pull_request` event is accepted beside it.
+const PR_EVENTS = ['pull_request', 'pull_request_target'];
+// Events of the retired pr-verifier.yml (#19040). Its check runs are still
+// accepted on heads that carry one from before the retirement; a new head
+// gets `verify PR contents` only as the hive's commit status.
+const LEGACY_VERIFIER_EVENTS = ['pull_request', 'pull_request_target', 'workflow_dispatch'];
+// Contexts the hive posts as a commit status instead of an Actions check run.
+// Either provider satisfies the context, and with pr-verifier.yml retired the
+// hive status is the only one a new head gets: a creator login must be
+// configured, or `verify PR contents` stays missing.
+const HIVE_STATUS_CHECKS = new Set(['verify PR contents']);
+// Repository variable naming the App bot login whose statuses count as hive
+// evidence. Installations use differently named Apps, so it is configuration.
+// Unset or blank means the hive provider is not configured, never "any creator".
+// Fork `pull_request` runs never receive repository variables, so this is only
+// the first source; see HIVE_GATE_CONFIG_DEFAULT below.
+const HIVE_CREATOR_ENV = 'HIVE_PR_GATE_CREATOR_LOGIN';
+// Checked-in base-branch config read when the variable is blank or absent (the
+// fork-run case). The workflow checks out the trusted base ref, never PR code,
+// so this file is always ours. Format:
+//   {"creator_login": "<App bot login>"}
+// Unknown keys are ignored; `_comment` documents the file itself. The login is
+// matched exactly (case-insensitive), never as a wildcard.
+const HIVE_GATE_CONFIG_DEFAULT = '.github/hive-pr-gate.json';
+// Path override for installations that keep the config elsewhere.
+const HIVE_GATE_CONFIG_ENV = 'HIVE_PR_GATE_CONFIG';
+// This script's repository root (`.github/scripts/`). Resolving the config
+// against it keeps the lookup anchored to the trusted checkout: the path is
+// never derived from the PR payload or the working directory.
+const SCRIPT_REPO_ROOT = path.resolve(__dirname, '..', '..');
 const POLICY_CHECKS = {
   gate: ['docker.yml', ['push', 'pull_request']],
   DCO: null,
   'changelog-fragment-guard': ['changelog-fragment-guard.yml', ['pull_request']],
-  'verify PR contents': ['pr-verifier.yml', ['pull_request_target']],
+  'verify PR contents': ['pr-verifier.yml', LEGACY_VERIFIER_EVENTS],
   'Sign-off survives the squash': ['dco-squash-attribution.yml', ['pull_request']],
 };
 const BUILD_CHECKS = {
@@ -20,9 +55,19 @@ const BUILD_CHECKS = {
 };
 const SHA = /^[a-f0-9]{40}$/;
 const BLOCKED_LABEL = /^(hold|needs-human|release-in-progress|do-not-merge(?:\/.*)?)$/i;
+// The deliberate "do not land yet" labels. On a PR event a head held ONLY by
+// these is reported as held, not failed: the check still validates every
+// policy provider, and a held PR is never admitted, because every merge-group
+// evaluation re-reads holds with the strict assertEligible below. Before this,
+// a forgotten hold on an all-green PR read as a red CI check for hours and the
+// hive could not tell it from a real failure.
+const HOLD_LABEL = /^(hold|do-not-merge\/hold)$/i;
+// Leads the success message of a held PR so the workflow can surface it as a
+// notice and the job summary instead of a plain pass.
+const HELD_VERDICT_PREFIX = 'HELD:';
 const MAX_QUEUE_PAGES = 10;
 const POLICY_CHECK_NAME = 'native-queue-policy';
-const POLICY_CHECK_SOURCE = ['native-queue-policy.yml', ['pull_request_target']];
+const POLICY_CHECK_SOURCE = ['native-queue-policy.yml', PR_EVENTS];
 // Decision B on #17030: a v5→v6 forward-merge opened by v6-topup.yml carries
 // commits that already passed v5's DCO gate, and probot DCO cannot be repaired
 // PR-side. Only that exact shape may substitute prow's `dco` status.
@@ -31,6 +76,11 @@ const FORWARD_MERGE = {
   author: { login: 'github-actions[bot]', id: 41898282, type: 'Bot' },
 };
 const PROW = { login: 'kubestellar-prow[bot]', id: 208851060, context: 'dco' };
+// Line-to-line forward-merge heads (v6-topup.yml's `sync/v5-to-v6`, a hand-carried
+// `sync/v5-to-v6-<date>`, `sync/v4-to-v5`, `topup/...`). They must land by merge
+// commit: a squash or rebase keeps the content but drops the source line's
+// history, and every later top-up then re-conflicts on all of it (#18931).
+const FORWARD_MERGE_HEAD = /^(?:sync\/v\d+-to-v\d+|topup\/)/;
 // REST pull-request commit listing stops at 250; a longer list is unverifiable.
 const MAX_PR_COMMITS = 250;
 const PROBOT_DCO_PATH = 'DCO path: probot DCO (App 1861)';
@@ -67,9 +117,22 @@ class ProviderUnavailable extends Error {
 const PROVIDER_VERDICT_NOTE =
   'per-PR provider verdict, not a shared CI incident: fix it on this PR; the next push re-evaluates';
 
+// The DCO rules for multi-author and agent PRs live in one place
+// (src/scripts/check-squash-signoff-attribution.sh, documented in
+// src/docs/dco-multi-author-signoff.md). This gate does not re-derive them: it
+// requires the exact-head verdict of the two sign-off providers and, when one
+// is red, points at the rule so a pusher fixes the sign-off rather than
+// squashing a legitimate multi-author PR into a single author.
+const SIGNOFF_PROVIDERS = new Set(['DCO', 'Sign-off survives the squash']);
+const SIGNOFF_RULE_HINT =
+  'sign-off rule for multi-author and agent PRs: every commit needs a human Signed-off-by who is the PR ' +
+  'author, a commit author or a Co-authored-by human in this PR (an agent commit needs its owning human\'s ' +
+  'sign-off; a bot sign-off never counts); see src/docs/dco-multi-author-signoff.md';
+
 class ProviderVerdict extends Error {
   constructor(provider, conclusion, head) {
-    super(`${provider}: ${conclusion} on ${head} (${PROVIDER_VERDICT_NOTE})`);
+    super(`${provider}: ${conclusion} on ${head} (${PROVIDER_VERDICT_NOTE})` +
+      (SIGNOFF_PROVIDERS.has(provider) ? `; ${SIGNOFF_RULE_HINT}` : ''));
     this.provider = provider;
     this.conclusion = conclusion;
   }
@@ -120,18 +183,38 @@ function membersForGroup(entries, group) {
 // author or an operator must change, never a shared CI incident. An opaque
 // "moved, draft, closed, or held" verdict across several held or draft PRs
 // reads like a broken workflow and gets filed as one (#18128).
-function ineligibleReason(pr, head, base) {
+//
+// allowHold (PR events only) lets labels matching HOLD_LABEL through; every
+// other blocking label, and every merge-group read, stays fail closed.
+function ineligibleReason(pr, head, base, { allowHold = false } = {}) {
   if (pr.state !== 'open') return `is ${pr.state}, not open`;
   if (pr.draft) return 'is a draft';
   if (pr.head?.sha !== head) return `head moved to ${pr.head?.sha} (event head ${head})`;
   if (pr.base?.ref !== base) return `base moved to ${pr.base?.ref} (event base ${base})`;
-  const held = (pr.labels ?? []).filter(l => BLOCKED_LABEL.test(l.name)).map(l => l.name);
+  const held = (pr.labels ?? []).filter(l => BLOCKED_LABEL.test(l.name) && !(allowHold && HOLD_LABEL.test(l.name)))
+    .map(l => l.name);
   if (held.length) return `is held by label ${held.join(', ')}`;
   return null;
 }
 
-function assertEligible(pr, head, base) {
-  const reason = ineligibleReason(pr, head, base);
+// The HOLD_LABEL names on a PR, in label order.
+function holdLabels(pr) {
+  return (pr?.labels ?? []).map(l => l.name).filter(name => typeof name === 'string' && HOLD_LABEL.test(name));
+}
+
+// The success message for a PR whose evidence is green but which is held.
+// Not a failure and not an admission: the merge group re-checks holds.
+function heldVerdict(pr, labels, detail) {
+  return `${HELD_VERDICT_PREFIX} PR #${pr.number} is held by label ${labels.join(', ')}; ${detail}. ` +
+    'Not admitted while held: release the hold to land it (every merge-group run re-checks holds).';
+}
+
+function isHeldVerdict(message) {
+  return typeof message === 'string' && message.startsWith(HELD_VERDICT_PREFIX);
+}
+
+function assertEligible(pr, head, base, options) {
+  const reason = ineligibleReason(pr, head, base, options);
   if (reason) {
     throw new Error(`#${pr.number} ${reason}; not eligible for admission ` +
       '(PR state, not a CI failure: re-evaluated on the next synchronize, ready_for_review or hold-label change)');
@@ -156,29 +239,48 @@ function evidenceForHead(runs, head, checks) {
   });
 }
 
+// The workflow run id an Actions check run's details_url points at, or null
+// when it is not a github.com Actions run URL of this repository.
+function actionsRunID(repo, run) {
+  let url;
+  try {
+    url = new URL(run.details_url);
+  } catch {
+    return null;
+  }
+  const prefix = `/${repo.owner}/${repo.repo}/actions/runs/`;
+  const id = url.pathname.startsWith(prefix) && url.pathname.slice(prefix.length).split('/')[0];
+  return url.hostname === 'github.com' && /^[0-9]+$/.test(id) ? Number(id) : null;
+}
+
+// One workflow-run read per run id per evaluation. Jobs are read only when a
+// run is bound (assertActionsProvenance), never for one that is passed over.
+async function workflowRunFor(github, repo, runID, workflows) {
+  if (!workflows.has(runID)) {
+    const { data: workflow } = await github.rest.actions.getWorkflowRun({ ...repo, run_id: runID });
+    workflows.set(runID, { workflow });
+  }
+  return workflows.get(runID);
+}
+
 // Every Actions workflow shares one App id, so a same-named check run proves
 // nothing: bind it to the expected workflow file, event, head, suite and job.
 async function assertActionsProvenance(github, repo, number, head, run, source, workflows) {
-  const url = new URL(run.details_url);
-  const prefix = `/${repo.owner}/${repo.repo}/actions/runs/`;
-  const id = url.pathname.startsWith(prefix) && url.pathname.slice(prefix.length).split('/')[0];
-  if (url.hostname !== 'github.com' || !/^[0-9]+$/.test(id)) {
-    throw new Error(`Invalid Actions provenance for ${run.name}`);
-  }
-  const runID = Number(id);
-  if (!workflows.has(runID)) {
-    const { data: workflow } = await github.rest.actions.getWorkflowRun({ ...repo, run_id: runID });
-    const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-      ...repo, run_id: runID, per_page: 100, filter: 'latest',
-    });
-    workflows.set(runID, { workflow, jobs });
-  }
-  const { workflow, jobs } = workflows.get(runID);
+  const runID = actionsRunID(repo, run);
+  if (runID === null) throw new Error(`Invalid Actions provenance for ${run.name}`);
+  const cached = await workflowRunFor(github, repo, runID, workflows);
+  const { workflow } = cached;
   const [file, events] = source;
   if (workflow.path !== `.github/workflows/${file}` || !events.includes(workflow.event) ||
       workflow.head_sha !== head || workflow.id !== runID) {
     throw new Error(`Unexpected workflow/event/head for ${run.name} on #${number}`);
   }
+  if (!cached.jobs) {
+    cached.jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+      ...repo, run_id: runID, per_page: 100, filter: 'latest',
+    });
+  }
+  const { jobs } = cached;
   // details_url is only a locator. The API-owned suite and job identities
   // must independently bind this exact check run to the expected workflow.
   const checkURL = `https://api.github.com/repos/${repo.owner}/${repo.repo}/check-runs/${run.id}`;
@@ -189,6 +291,45 @@ async function assertActionsProvenance(github, repo, number, head, run, source, 
         job.status === 'completed' && job.conclusion === run.conclusion)) {
     throw new Error(`Check suite/job identity mismatch for ${run.name} on #${number}`);
   }
+}
+
+// All Actions workflows share one App id, so the newest run of a check name
+// can come from another workflow: feedback.yml's `gate` job is skipped when a
+// PR closes unmerged, and a same-head adoption (copy opened, original closed)
+// leaves that skip newer than docker.yml's `gate`. Pass over, newest first,
+// only runs that are completed as skipped AND whose suite-bound
+// workflow run is another workflow file. The scan stops at the first run that
+// is still running (no API call, so the pending poll costs what it did), did
+// not conclude skipped (a foreign failure or success still blocks), is not an
+// Actions run of this repository, or is not bound to its workflow run's
+// suite; that run, and everything older, is left for
+// evidenceForHead and assertActionsProvenance exactly as before. If every run
+// of the name is passed over, the newest is bound here, so the result is its
+// provenance failure, never its conclusion read as this PR's verdict.
+async function sourceWorkflowRuns(github, repo, number, head, runs, checks, workflows) {
+  const foreign = new Set();
+  for (const [name, source] of Object.entries(checks)) {
+    if (!source) continue; // Probot DCO is not an Actions workflow.
+    const candidates = runs.filter(r => r.name === name).sort((a, b) => b.id - a.id);
+    const passed = [];
+    for (const run of candidates) {
+      if (run.status !== 'completed' || run.conclusion !== 'skipped' || run.app?.id !== ACTIONS_APP_ID) break;
+      const runID = actionsRunID(repo, run);
+      if (runID === null) break;
+      const { workflow } = await workflowRunFor(github, repo, runID, workflows);
+      if (workflow.id !== runID || !Number.isSafeInteger(run.check_suite?.id) ||
+          run.check_suite.id !== workflow.check_suite_id ||
+          workflow.path === `.github/workflows/${source[0]}`) {
+        break;
+      }
+      passed.push(run);
+    }
+    if (passed.length && passed.length === candidates.length) {
+      await assertActionsProvenance(github, repo, number, head, passed[0], source, workflows);
+    }
+    for (const run of passed) foreign.add(run);
+  }
+  return foreign.size ? runs.filter(r => !foreign.has(r)) : runs;
 }
 
 async function reachableFrom(github, repo, branch, commit) {
@@ -249,25 +390,137 @@ async function assertProwDCO(github, repo, head) {
   if (status.state !== 'success') throw new ProviderVerdict(`prow ${PROW.context}`, status.state, head);
 }
 
+// Absolute path of the checked-in config: the HIVE_PR_GATE_CONFIG override
+// when set, otherwise the default under this script's trusted checkout. An
+// absolute override wins as-is; a relative one is anchored to the checkout
+// root, never to the working directory or any PR-supplied value.
+function hiveGateConfigPath(env = process.env) {
+  const value = env?.[HIVE_GATE_CONFIG_ENV];
+  const configured = typeof value === 'string' && value.trim() ? value.trim() : HIVE_GATE_CONFIG_DEFAULT;
+  return path.resolve(SCRIPT_REPO_ROOT, configured);
+}
+
+// `creator_login` from the checked-in config, or '' when the file is absent or
+// names no login. A malformed file is a plain error, not a silent "unset": a
+// broken gate must fail loudly rather than quietly disable the hive provider.
+function hiveCreatorLoginFromConfig(configPath = hiveGateConfigPath()) {
+  let text;
+  try {
+    text = fs.readFileSync(configPath, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return '';
+    throw new Error(`Hive status provider config ${configPath} could not be read: ${error.message}`);
+  }
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`Hive status provider config ${configPath} is not valid JSON: ${error.message}`);
+  }
+  const login = data?.creator_login;
+  if (login === undefined || login === null) return '';
+  if (typeof login !== 'string') {
+    throw new Error(`Hive status provider config ${configPath}: creator_login must be a string`);
+  }
+  const trimmed = login.trim();
+  // The comparison is exact; a wildcard would only ever match nothing while
+  // looking like "accept any creator". Reject it outright.
+  if (trimmed.includes('*')) {
+    throw new Error(`Hive status provider config ${configPath}: creator_login must be an exact App bot login, not a wildcard`);
+  }
+  return trimmed;
+}
+
+// The configured hive App bot login, or '' when the hive provider is not
+// configured. Whitespace-only counts as unset. Resolution order: the
+// repository variable, then the checked-in base-branch config (which is what
+// fork `pull_request` runs can see, since they get no repository variables).
+function hiveCreatorLogin(env = process.env) {
+  const value = env?.[HIVE_CREATOR_ENV];
+  const fromEnv = typeof value === 'string' ? value.trim() : '';
+  if (fromEnv) return fromEnv;
+  return hiveCreatorLoginFromConfig(hiveGateConfigPath(env));
+}
+
+// Hive-posted commit status as evidence for a context. Anyone with a workflow
+// token can post a status of any name, so only the configured App bot's own
+// status counts; every other creator is ignored. Not configured is a plain
+// error (never PendingEvidence: waiting cannot configure it), and callers
+// only reach this when a login is set.
+async function assertHiveStatus(github, repo, head, name, creatorLogin = hiveCreatorLogin()) {
+  if (!creatorLogin) {
+    throw new Error(`Hive status provider is not configured (${HIVE_CREATOR_ENV} is unset and ` +
+      `${HIVE_GATE_CONFIG_DEFAULT} has no creator_login)`);
+  }
+  const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+    ...repo, ref: head, per_page: 100,
+  });
+  const wanted = creatorLogin.toLowerCase();
+  const status = statuses
+    .filter(s => s.context === name && typeof s.creator?.login === 'string' &&
+      s.creator.login.toLowerCase() === wanted)
+    .sort((a, b) => b.id - a.id)[0];
+  if (!status) throw new PendingEvidence(`Missing hive ${name} status on ${head}`);
+  if (status.state === 'pending') throw new PendingEvidence(`hive ${name} status is pending`);
+  if (status.state !== 'success') throw new ProviderVerdict(`hive ${name} status`, status.state, head);
+}
+
+// Accept either provider for one context. The legacy Actions evidence is
+// validated exactly as before; the hive status is only consulted when it
+// fails. A completed (non-pending) failure from either provider outranks a
+// pending one, so a real verdict is never hidden behind a wait.
+async function assertEitherProvider(github, repo, number, head, name, source, runs, workflows, creatorLogin) {
+  let legacy;
+  try {
+    const chosen = await sourceWorkflowRuns(github, repo, number, head, runs, { [name]: source }, workflows);
+    for (const { run, source: src } of evidenceForHead(chosen, head, { [name]: source })) {
+      await assertActionsProvenance(github, repo, number, head, run, src, workflows);
+    }
+    return 'actions';
+  } catch (error) {
+    legacy = error;
+  }
+  try {
+    await assertHiveStatus(github, repo, head, name, creatorLogin);
+    return 'hive';
+  } catch (hive) {
+    throw !(legacy instanceof PendingEvidence) ? legacy : !(hive instanceof PendingEvidence) ? hive : legacy;
+  }
+}
+
 async function assertEvidence(github, repo, number, head, checks, pr) {
   const dco = Object.hasOwn(checks, 'DCO') ? await forwardMergeDCOPath(github, repo, pr, head) : null;
   const required = { ...checks };
   if (dco?.prow) delete required.DCO;
+  // With the hive provider unconfigured (no variable and no checked-in login)
+  // this set is empty and the legacy path below is exactly what it was before.
+  const creatorLogin = hiveCreatorLogin();
+  const either = creatorLogin ? Object.keys(required).filter(n => HIVE_STATUS_CHECKS.has(n)) : [];
+  const eitherSources = Object.fromEntries(either.map(n => [n, required[n]]));
+  for (const n of either) delete required[n];
+  const viaHive = [];
   const runs = await github.paginate(github.rest.checks.listForRef, {
     ...repo, ref: head, per_page: 100, filter: 'latest',
   });
   const workflows = new Map();
   try {
-    for (const { run, source } of evidenceForHead(runs, head, required)) {
+    const chosen = await sourceWorkflowRuns(github, repo, number, head, runs, required, workflows);
+    for (const { run, source } of evidenceForHead(chosen, head, required)) {
       if (!source) continue; // Probot DCO is deliberately not impersonated.
       await assertActionsProvenance(github, repo, number, head, run, source, workflows);
     }
     if (dco?.prow) await assertProwDCO(github, repo, head);
+    for (const [n, source] of Object.entries(eitherSources)) {
+      if (await assertEitherProvider(github, repo, number, head, n, source, runs, workflows, creatorLogin) === 'hive') {
+        viaHive.push(n);
+      }
+    }
   } catch (error) {
     if (dco && !(error instanceof ProviderUnavailable)) error.message += ` [${dco.path}]`;
     throw error;
   }
-  return dco?.path || PROBOT_DCO_PATH;
+  const path = dco?.path || PROBOT_DCO_PATH;
+  return viaHive.length ? `${path}; hive status accepted for ${viaHive.join(', ')}` : path;
 }
 
 async function assertReviews(github, repo, number, head) {
@@ -339,7 +592,7 @@ async function evaluate(args) {
 // A labeled/unlabeled event only matters when the label is one assertEligible
 // reads (BLOCKED_LABEL); every other flip cannot change the verdict.
 function isCosmeticLabelFlip({ eventName, payload }) {
-  return eventName === 'pull_request_target' &&
+  return PR_EVENTS.includes(eventName) &&
     ['labeled', 'unlabeled'].includes(payload.action) &&
     typeof payload.label?.name === 'string' &&
     !BLOCKED_LABEL.test(payload.label.name);
@@ -359,7 +612,7 @@ async function replayLastVerdict({ github, context, currentCheckRunId }) {
   const event = context.payload.pull_request;
   const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: event.number });
   if (pr.state === 'closed') return closedNoop(pr);
-  assertEligible(pr, event.head.sha, event.base.ref);
+  assertEligible(pr, event.head.sha, event.base.ref, { allowHold: true });
   const runs = await github.paginate(github.rest.checks.listForRef, {
     ...repo, ref: pr.head.sha, check_name: POLICY_CHECK_NAME, per_page: 100, filter: 'all',
   });
@@ -386,22 +639,29 @@ async function replayLastVerdict({ github, context, currentCheckRunId }) {
     if (error instanceof PendingEvidence || error instanceof ProviderUnavailable) return null;
     throw error;
   }
-  return `PR #${pr.number}: replayed ${POLICY_CHECK_NAME} run ${prior.id} (success) on ${pr.head.sha}; ${path}`;
+  const replayed = `replayed ${POLICY_CHECK_NAME} run ${prior.id} (success) on ${pr.head.sha}; ${path}`;
+  const holds = holdLabels(pr);
+  return holds.length ? heldVerdict(pr, holds, replayed) : `PR #${pr.number}: ${replayed}`;
 }
 
 async function evaluateOnce({ github, context }) {
   const repo = context.repo;
-  if (context.eventName === 'pull_request_target') {
+  if (PR_EVENTS.includes(context.eventName)) {
     const event = context.payload.pull_request;
     const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: event.number });
     // Post-merge label/comment edits re-fire this event; a closed PR has nothing to gate.
     if (pr.state === 'closed') return closedNoop(pr);
-    assertEligible(pr, event.head.sha, event.base.ref);
+    // A hold is PR state, not CI: the evidence is still validated in full so
+    // a held PR's check is green only when its providers are, and any other
+    // blocking label still fails.
+    assertEligible(pr, event.head.sha, event.base.ref, { allowHold: true });
     const path = await assertEvidence(github, repo, pr.number, pr.head.sha, POLICY_CHECKS, pr);
     const { data: current } = await github.rest.pulls.get({ ...repo, pull_number: event.number });
     if (current.state === 'closed') return closedNoop(current);
-    assertEligible(current, event.head.sha, event.base.ref);
-    return `PR #${pr.number}: five existing policy providers succeeded on ${pr.head.sha}; ${path}`;
+    assertEligible(current, event.head.sha, event.base.ref, { allowHold: true });
+    const evidence = `five existing policy providers succeeded on ${pr.head.sha}; ${path}`;
+    const holds = holdLabels(current);
+    return holds.length ? heldVerdict(current, holds, evidence) : `PR #${pr.number}: ${evidence}`;
   }
   if (context.eventName !== 'merge_group' || context.payload.action !== 'checks_requested') {
     throw new Error('Unsupported policy event');
@@ -417,7 +677,14 @@ async function evaluateOnce({ github, context }) {
       ...repo, basehead: `${head}...${group.head_sha}`,
     });
     if (!['ahead', 'identical'].includes(comparison.status) || comparison.merge_base_commit?.sha !== head) {
-      throw new Error(`#${number}: current PR head is not contained in the tested group`);
+      // A queue configured to squash or rebase never contains the PR's own head
+      // commit, so the containment test above is also the merge-method guard
+      // for top-ups; name it, because "not contained" reads like a CI fault.
+      throw new Error(FORWARD_MERGE_HEAD.test(pr.head?.ref ?? '')
+        ? `#${number}: forward-merge PR ${pr.head.ref} must land with a merge commit, never a squash or rebase ` +
+          `(the tested group does not contain its head ${head}, so v5's ancestry would be lost; #18931). ` +
+          'Remove it from the queue and merge it with the merge-commit method'
+        : `#${number}: current PR head is not contained in the tested group`);
     }
     await assertReviews(github, repo, number, head);
     paths.push(`#${number} ${await assertEvidence(github, repo, number, head, { ...POLICY_CHECKS, ...BUILD_CHECKS }, pr)}`);
@@ -444,7 +711,11 @@ module.exports = {
   ACTIONS_APP_ID, DCO_APP_ID, POLICY_CHECKS, BUILD_CHECKS,
   PendingEvidence, membersForGroup, assertEligible, evidenceForHead, closedNoop, evaluate,
   isTransientAPIError, isCosmeticLabelFlip, replayLastVerdict, BLOCKED_LABEL,
-  ProviderUnavailable, ProviderVerdict, PROVIDER_VERDICT_NOTE, FORWARD_MERGE, PROW,
+  HOLD_LABEL, HELD_VERDICT_PREFIX, holdLabels, isHeldVerdict,
+  PR_EVENTS, LEGACY_VERIFIER_EVENTS, HIVE_STATUS_CHECKS, HIVE_CREATOR_ENV, POLICY_CHECK_SOURCE,
+  HIVE_GATE_CONFIG_ENV, HIVE_GATE_CONFIG_DEFAULT, hiveGateConfigPath, hiveCreatorLoginFromConfig,
+  hiveCreatorLogin, assertHiveStatus, assertEvidence,
+  ProviderUnavailable, ProviderVerdict, PROVIDER_VERDICT_NOTE, SIGNOFF_RULE_HINT, FORWARD_MERGE, FORWARD_MERGE_HEAD, PROW,
   DCO_ENUMERATION_SUMMARY_PREFIX, DCO_ENUMERATION_SUMMARY_FALLBACK,
   DCO_PROVIDER_UNAVAILABLE_TEXT, DCO_PROVIDER_RUNBOOK,
 };

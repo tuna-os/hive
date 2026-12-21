@@ -7,9 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
-	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/governor"
 	"github.com/hivecommons/hive/pkg/review"
 	"github.com/hivecommons/hive/pkg/review/autoscale"
@@ -21,7 +20,11 @@ import (
 // draining reviewer withheld from the cadence kick.
 const reviewerAutoscaleSkipReason = "reviewer-autoscale draining"
 
-// unknownProviderHeadroom tells the controller no headroom reading exists.
+// unknownProviderHeadroom tells the controller no usable headroom reading
+// exists for the provider it asked about: no provider at all when the lane's
+// provider is unknown, or the lane's own provider when it is known but not
+// probed or has no reading. Either way the provider floor does not fire, since
+// an unmeasured quota is never treated as exhausted.
 const unknownProviderHeadroom = -1
 
 // reviewerAutoscaler is the process-wide reviewer-lane autoscaler
@@ -32,6 +35,7 @@ const unknownProviderHeadroom = -1
 var reviewerAutoscaler = &reviewerAutoscaleRuntime{prober: autoscale.NewProber()}
 
 type reviewerAutoscaleRuntime struct {
+	replicaIdentity
 	mu       sync.Mutex
 	ctrl     *autoscale.Controller
 	prober   *autoscale.Prober
@@ -42,7 +46,8 @@ type reviewerAutoscaleRuntime struct {
 	warned string
 }
 
-// SetHeadroomReporter wires the provider headroom probe when rotation is on.
+// SetHeadroomReporter wires the provider headroom probe: the rotation
+// manager when rotation is on, else the publish-only quota reading publisher.
 func (r *reviewerAutoscaleRuntime) SetHeadroomReporter(h rotation.HeadroomReporter) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -138,11 +143,7 @@ func (r *reviewerAutoscaleRuntime) Run(ctx context.Context, cfg *config.Config, 
 		Resources:           r.prober.Probe(now),
 		ProviderHeadroomPct: unknownProviderHeadroom,
 	}
-	cause, _, _, _ := dashboard.InferenceBudgetExceeded()
-	obs.ProviderBudgetExceeded = cause != ""
-	if r.headroom != nil {
-		obs.ProviderHeadroomPct = lowestProviderHeadroom(r.headroom.HeadroomResponse())
-	}
+	obs.ProviderBudgetExceeded, obs.ProviderHeadroomPct = r.providerGuardInputsLocked(laneProvider(cfg, agent))
 	lane := make(map[string]bool, len(names))
 	for _, name := range names {
 		lane[name] = true
@@ -170,12 +171,17 @@ func (r *reviewerAutoscaleRuntime) Run(ctx context.Context, cfg *config.Config, 
 		obs.WaitingKeys = append(obs.WaitingKeys, w.Key())
 	}
 
+	if gov != nil {
+		boost := gov.GetState().Boost
+		obs.BoostToMax = boost != nil && boost.AutoscaleMax && obs.Now.Before(boost.ExpiresAt) && gov.BoostSelects(agent)
+	}
+
 	d := r.ctrl.Observe(obs)
 	switch d.Action {
 	case autoscale.ActionHold:
-		logger.Debug(d.String(), "agent", agent)
+		logger.Debug(d.String(), append([]any{"agent", agent}, excludedAttrs(obs)...)...)
 	case autoscale.ActionBlocked:
-		logger.Info(d.String(), "agent", agent, "backlog", len(obs.WaitingKeys))
+		logger.Info(d.String(), append([]any{"agent", agent, "backlog", len(obs.WaitingKeys)}, excludedAttrs(obs)...)...)
 	case autoscale.ActionDrain, autoscale.ActionUndrain:
 		logger.Info(d.String(), "agent", agent)
 	case autoscale.ActionScaleUp, autoscale.ActionRetire:
@@ -186,7 +192,7 @@ func (r *reviewerAutoscaleRuntime) Run(ctx context.Context, cfg *config.Config, 
 		}
 		r.reconcile(ctx, cfg, agentMgr, gov, logger)
 	}
-	r.status = r.ctrl.Status()
+	r.status = r.withIdentityStatus(r.ctrl.Status(), cfg)
 }
 
 // warnNotScaling logs, once per reason, that autoscale is switched on but
@@ -251,7 +257,11 @@ func (r *reviewerAutoscaleRuntime) reconcile(ctx context.Context, cfg *config.Co
 	enabled := cfg.EnabledAgents()
 	for _, added := range agentMgr.ReconcileAgents(withResearchAgents(enabled)) {
 		if ac, ok := cfg.Agents[added]; ok && !ac.OnDemand {
-			if err := agentMgr.Start(ctx, added); err != nil {
+			err := agentMgr.Start(ctx, added)
+			if r.noteReplicaStart("reviewer", added, err, logger) {
+				continue
+			}
+			if err != nil {
 				logger.Warn("reviewer autoscale: failed to start reviewer", "agent", added, "error", err)
 			}
 		}
@@ -262,17 +272,23 @@ func (r *reviewerAutoscaleRuntime) reconcile(ctx context.Context, cfg *config.Co
 }
 
 // lowestProviderHeadroom is the smallest remaining quota across providers
-// with a reading, or unknownProviderHeadroom when none has one.
+// with a reading, or unknownProviderHeadroom when none has one. A failed
+// probe is no reading: its PctRemaining is 0 but it means "could not
+// measure", never "exhausted", so it must not trip the provider floor. A
+// stale last-good reading kept through a rate limit still counts.
 func lowestProviderHeadroom(resp rotation.HeadroomResponse) float64 {
-	lowest := float64(unknownProviderHeadroom)
-	for _, h := range resp.Providers {
-		if h.CapturedAt.IsZero() && !h.Available {
-			continue
-		}
-		pct := float64(h.PctRemaining)
-		if lowest < 0 || pct < lowest {
-			lowest = pct
-		}
+	if pct, ok := resp.LowestPctRemaining(); ok {
+		return pct
 	}
-	return lowest
+	return unknownProviderHeadroom
+}
+
+// excludedAttrs adds the #21427 PR-covered count to a decision log only when
+// it is non-zero, so the reviewer lane's log shape is untouched and a scanner
+// operator can see why the demand signal was smaller than the candidate list.
+func excludedAttrs(obs autoscale.Observation) []any {
+	if obs.ExcludedPREvidence <= 0 {
+		return nil
+	}
+	return []any{"covered_by_prs", obs.ExcludedPREvidence}
 }

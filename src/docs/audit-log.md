@@ -36,6 +36,23 @@ Pending accounting is in memory; after a restart or client credential rebuild
 the existing 72-hour terminal settle scan replays recent observations.
 This does not extend that historical
 recovery window or make the accounting queue an ownership authority.
+The replay still runs every sink for every replayed PR, exactly as before;
+only its GitHub reads are saved. The worker records what each PR's
+enrichment read (the merger and the reviews) in
+`/data/pr-terminal-enrichment.json`, keyed by repository and PR, with the
+terminal state, its time, the PR's `updated_at` and a fingerprint of the rest
+of the listing. When a read would go to GitHub because the in-memory caches
+are cold, as they are after a restart, and the PR's listing still matches its
+entry, the entry answers instead. Within a running process the in-memory
+caches answer, as before. Only successful reads are recorded, so an unknown
+merger or a failed review listing is read again. A PR reopened and closed
+again, updated since (a review after the merge) or listed differently is read
+again too. The `historical PR enrichment batch` log line counts the answers
+as `from_record`. Entries older than the settle window are pruned, and an
+unchanged record is not rewritten. A missing, unreadable, oversized or
+other-version file means every replayed PR is read from GitHub, as before.
+The budget pause still covers the whole batch, because the sinks can make
+calls of their own.
 Timeline first sightings and corrected precious metadata still wait for atomic
 persistence. Identical replay does not increment counts or rewrite the file;
 dirty state after a failed save is retried. Atomic writers are serialized, but
@@ -62,6 +79,9 @@ One JSON object per line (JSONL), append-only. Written by
 | `agent` | `Agent` | no (`omitempty`) | The agent the action concerns, when it concerns one. |
 | `repo` | `Repo` | no (`omitempty`) | Repository a hive-mediated GitHub write went to. Set on write entries since [#9587](https://github.com/hivecommons/hive/issues/9587); see [GitHub write surface](github-write-surface.md). |
 | `target` | `Target` | no (`omitempty`) | Issue or PR number that write went to, when it has one. |
+| `seq` | `Seq` | on chained rows | Position in the hash chain: 1 for the chain's first row, then +1 per row. See [Hash chain](#hash-chain). |
+| `prev_hash` | `PrevHash` | on chained rows after the first | `row_hash` of the row before. |
+| `row_hash` | `RowHash` | on chained rows | Hex SHA-256 over this row's RFC 8785 canonical JSON with `row_hash` removed. |
 | `user_name` | `UserName` | **API responses only** (`omitempty`) | Display name for an opaque OIDC actor key. Stamped at serve time by `GET /api/audit` — **never written to the file or the ring**. See below. |
 | `sensitive` | `Sensitive` | **API responses only** (`omitempty`) | `true` when the entry's action is in the dashboard sensitive-action vocabulary used by the collapsed Audit Log risk count. Stamped at serve time by `GET /api/audit` — **never written to the file or the ring**. |
 
@@ -80,6 +100,63 @@ display-name changes. Consequences:
   **API** may. Do not treat its absence in the file as data loss.
 - `user_name` is cosmetic. Correlate entries by `user` (the stable key), never
   by `user_name`.
+
+## Hash chain
+
+Since [#19439](https://github.com/hivecommons/hive/issues/19439) every row
+written to the file is chained to the one before it, so anyone with write
+access to `/data` can no longer edit, drop, insert or reorder rows without
+leaving a trace. The format is implemented in `pkg/auditchain`:
+
+- `row_hash` is the lowercase hex SHA-256 of the row's
+  [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS) canonical JSON,
+  computed over the parsed row with `row_hash` removed. It covers every field,
+  `seq` and `prev_hash` included. Because it is computed over the parsed
+  object, field order and JSON escaping in the file do not matter.
+- `prev_hash` is the previous row's `row_hash`; `seq` is the previous row's
+  `seq` + 1. The chain runs across lumberjack rotation: the first row of the
+  current file links to the last row of the newest backup.
+- The first boot that finds no chained row on disk (the upgrade that adds the
+  chain, or a fresh volume) writes an `audit_chain_genesis` row (`user`
+  `system`, `seq` 1, no `prev_hash`). Older rows stay as they are and are
+  reported as legacy rows, outside the chain. A later boot resumes from the
+  newest chained row and writes no new genesis row.
+- A hive with no `/data` volume keeps only the in-memory ring and writes no
+  chain fields.
+
+The same three fields appear on rows served by `GET /api/audit`.
+
+### Verifying
+
+```sh
+hive audit-verify [--json] [path]   # path defaults to /data/audit.jsonl
+```
+
+It reads the file and its rotated backups oldest first and reports edited rows
+(`row_hash` mismatch), removed, inserted or reordered rows (`prev_hash` or
+`seq` does not follow), unchained rows inside the chain, a chain that starts
+again from scratch, and malformed lines. Exit status: 0 intact, 1 problems
+found, 2 the log could not be read. When retention has deleted the oldest
+backup, the oldest remaining row links to a hash that is no longer on disk;
+the verifier reports it as the `anchor` and takes it on trust.
+
+### What the hub holds
+
+A chain on its own cannot show that its newest rows were cut off, or that
+someone rewrote the whole file with a fresh chain. So each heartbeat carries
+`audit_chain_seq` and `audit_chain_head` (the newest row's `seq` and
+`row_hash`), and the hub keeps them on the hive's registry entry
+(`auditChainSeq`, `auditChainHead`). When a heartbeat reports a lower `seq`
+than the hub holds, or the same `seq` with a different hash, the hub records
+an `audit_chain_regressed` event on the hive's timeline. A replaced `/data`
+volume shows up the same way, which is right: the history the hub saw is gone.
+To check a spoke against the hub, compare `hive audit-verify`'s head with the
+registry entry: the spoke's head must be at or after the hub's `seq`, and
+equal to it when no row has been written since the last beat.
+
+The [token-access audit log](token-access-log.md#hash-chain) uses the same
+chain (`hive audit-verify --token-access`), without a hub copy of its head.
+Not yet chained: the approvals journal.
 
 ## Parsing `detail`
 
@@ -103,6 +180,65 @@ Consequences worth knowing before you build on it:
 - **Values are not escaped.** A value containing `, ` or `=` will parse
   ambiguously. In practice values are repo names, numbers, and enum-like
   strings, but a parser should be defensive.
+
+### Merge-settings saves (`config_auto_merge`)
+
+Every save of the merge settings (`PATCH`/`PUT /api/config/auto-merge`, which
+the admin MCP's merge-settings writes also go through) writes one
+`config_auto_merge` entry with `section=auto_merge`. When the save changed a
+merge-policy field, the detail also names it:
+
+```
+section=auto_merge, human_merge_paths=acme/api; acme/docs, required_checks=*
+```
+
+- `human_merge_paths=` and `human_merge_pin_only=` list the `owner/repo` keys
+  whose entry was added, changed or removed, separated by `; `.
+- `required_checks=*` means the hive-wide `auto_merge.required_checks` list
+  changed.
+
+The values themselves are not logged, only which ones changed. A save that
+leaves every policy field as it was keeps the plain `section=auto_merge`
+detail. The scheduler reads these keys to show agents who last changed each
+repo's merge policy and when (the kick's `MERGE POLICY` section; see
+[hive-merge.md](hive-merge.md)). Saves written before these keys existed, and
+hand edits to `hive.yaml`, have no per-field record.
+## Tunnel egress rows
+
+Every uninspected egress connection the proxy opens writes one row with action
+`proxy_tunnel_egress` (hivecommons/hive#21080): a CONNECT it tunnelled (rather
+than TLS-intercepted) and a plain-HTTP request it forwarded. Inspected GitHub
+traffic does not produce these rows; its requests are audited through the
+actions above.
+
+The row is **observation only**. It never refuses, delays or changes a
+connection, and a failed or slow audit write is logged locally and otherwise
+ignored. There is no configuration to enable or disable it.
+
+`detail` carries the metadata, in this key order:
+
+```
+outcome=allowed, bytes_down=54, bytes_up=21, end=2026-12-02T10:00:01.123Z, host=example.com, kind=connect, port=443, resolved_ip=93.184.216.34, start=2026-12-02T10:00:00.456Z
+```
+
+- `kind` is `connect` or `plain_http`, or `transparent_tls` for a redirected
+  `:443` passthrough the opt-in operator egress policy refused.
+- `outcome` is `allowed` or `refused`; a refused row records the destination
+  the agent asked for even though nothing was sent.
+- `policy` appears only on a row the opt-in operator egress policy
+  (`network.tunnel_egress`, hivecommons/hive#21081) refused: `denylist` when a
+  `deny` pattern matched, `not_allowlisted` when an `allow` list did not match.
+  It sorts between `kind` and `port`. A hive without that policy never writes
+  it, and the destination guard's own refusals do not carry it. See
+  [security-model.md](security-model.md).
+- `host` and `port` are what the agent named; `resolved_ip` is the address the
+  proxy actually dialled, which differs when a name resolved.
+- `bytes_up` and `bytes_down` are payload bytes counted as they streamed past,
+  never buffered: client-to-upstream and upstream-to-client respectively.
+- `start` and `end` are RFC 3339 UTC timestamps; the row's own `ts` is `start`.
+
+No URL path or query string, header, body or credential is recorded. `agent`
+is the identified caller, or empty when the caller could not be attributed.
 
 ## Pseudo-users
 
@@ -131,6 +267,16 @@ fleet self-report is filed for it (see `fleet-report.md`). Before this
 existed, a spoke served a wrong catalog for two days and the only record was a
 server log line.
 
+A restart is not a discovery failure. Until the first probe after boot
+answers, `GET /api/config/backends` serves the last catalog the hive
+discovered within the last 24 hours (or the static list when it has none)
+with `refreshing: true` and no `discovery` block. The model picker labels it
+`(cached CLI catalog, 12m ago, refreshing)` or `(refreshing)` and asks again
+over the next minute, so the label clears without a page reload. Nothing is
+audited or self-reported for that state. Only a probe that actually fails
+writes `model_discovery_failed`, and only then does the picker say
+`refresh failing`.
+
 ## Contributor relay rows
 
 The hub records the [contributor relay](contributor-relay.md)'s lifecycle in
@@ -146,7 +292,7 @@ task's `repo` and issue/PR `target`.
 | Action | Written when | `detail` keys |
 | --- | --- | --- |
 | `relay_connected` | The socket authenticated (`auth_ok` sent) | `backend`, `model`, `tier`, `relay_version` |
-| `relay_rejected` | A recognised contributor was refused at auth | `reason` (`revoked`, `model_not_accepted`, `effort_below_floor`, `role_claim_rejected`) |
+| `relay_rejected` | A recognised contributor was refused at auth | `reason` (`revoked`, `model_not_accepted`, `model_not_reported`, `effort_below_floor`, `role_claim_rejected`). Model and effort refusals also carry `model`, `backend`, `session`, `effort` (effort refusals only), and `count` with `window_seconds`: repeats from one contributor, session, model and backend are folded into one row per minute |
 | `relay_disconnected` | The socket closed | `reason` (`client`, `heartbeat_timeout`, `server_shutdown`, `revoked`), `uptime_s`, `tasks` |
 | `relay_task_assigned` | A `task_assign` frame was sent | `task`, `generation`, `kind`, `mcp` |
 | `relay_task_accepted` | The relay's first `task_accepted` for the task it holds | `task` |
@@ -154,6 +300,7 @@ task's `repo` and issue/PR `target`.
 | `relay_token_minted` | An installation token was issued **or re-minted** for a task and sent to the relay (assignment, mid-task refresh, resume) | `task`, `expires_at`, `installation`, `scopes` |
 | `relay_mcp_lease_issued` / `relay_mcp_lease_revoked` | Reserved for the task-MCP lease lifecycle; nothing writes these today. The hub does issue a task-MCP lease: with `task_mcp.remote_enabled` on and a public address (`dashboard.public_url`, or `hub.dashboard_url` on a hub), `task_assign` carries an `mcp` block with a lease token, and the token is revoked with the task lease. Neither step writes an audit row yet | `task`, `expires_at` |
 | `relay_task_completed` | `task_complete` was accepted for the held task | `task`, `pr_url` (only a PR the hub verified), `verdict`, `duration_s`, `model` as the relay reported it |
+| `relay_fix_task_finished` | A `task_complete` settled a `fix-pr` task (proactive or `ready`-selected) and freed its fix slot. It records a finished fix attempt only: it is not proof that CI passed or the PR merged, and it books no reward or success count | `task`, `kind` (`fix-pr`), `prs` (space-separated `owner/repo#n`), `backend`, `model`, `duration_s` |
 | `relay_task_failed` | `task_failed` was accepted for the held task | `task`, `class` (the normalised failure kind: `environment`, `task` or `unspecified`), `duration_s` |
 | `relay_task_revoked` | The hub took a task back: operator requeue or yank, or a resume refused by the admission gate | `task`, `reason` |
 | `relay_task_abandoned` | The task ended with no terminal frame: lease expired, or the socket dropped and the task was not re-adopted within the disconnect grace | `task`, `last_progress_at` (lease expiry only) |
@@ -204,10 +351,12 @@ a key hash, the master secret or the user's GitHub token.
 | Action | Written when | Keys |
 | --- | --- | --- |
 | `selfservice_hive_registered` | A registration passed every check and the key was minted | `user`, `hive`, `repos` (count), `org` |
-| `selfservice_hive_rotated` | The owner rotated the heartbeat key | `user`, `hive`, `overlap` (how long the previous key keeps authenticating) |
+| `selfservice_hive_updated` | The owner changed `repos` and/or `dashboard_url` with `PATCH /api/hub/v1/registrations/{id}`; the heartbeat key is untouched. A request that changes nothing writes no line | `user`, `hive`, `repos_added` (count), `repos_removed` (count), `dashboard_changed`, `revision` |
+| `selfservice_hive_rotated` | The owner rotated the heartbeat key | `user`, `hive`, `overlap` (how long the previous key keeps authenticating), `grace` (`HIVE_HUB_SELFSERVICE_KEY_GRACE` on), `replaced_pending` (a rotation inside an open grace window replaced the pending key and kept the old one), `old_key_expires_at` (RFC 3339). Never a key or a hash |
 | `selfservice_hive_revoked` | The owner or a hub admin revoked the hive; the registry entry is removed in the same request and `registry entry removed` follows | `user`, `hive`, `owner`, `by_admin` |
 | `selfservice_hive_expired` | The expiry sweep (`pkg/hub/selfservice_expiry.go`, every `HIVE_HUB_SELFSERVICE_SWEEP_INTERVAL`) removed a hive that went longer than `HIVE_HUB_SELFSERVICE_EXPIRY` without an accepted heartbeat; the key is revoked and `registry entry removed` (with `by=selfservice-expiry-sweep`) follows | `id`, `owner`, `last_heartbeat` (RFC 3339, or `never` when no heartbeat was ever accepted), `expiry` |
-| `selfservice_hive_refused` | A registration was turned away and nothing was stored | `user`, `hive`, `reason` (`invalid_name`, `invalid_login`, `reserved_prefix`, `duplicate_id`, `invalid_repos`, `invalid_dashboard_url`, `per_user_cap` with `max_per_user`, `no_github_token`, `no_github_login`, `not_repo_admin` with `repo`, `ownership_check_error` with `repo`) |
+| `selfservice_hive_refused` | A registration was turned away and nothing was stored | `user`, `hive`, `reason` (`invalid_name`, `invalid_login`, `reserved_prefix`, `duplicate_id`, `invalid_repos`, `invalid_dashboard_url`, `invalid_update` (a `PATCH` body the hub refused), `per_user_cap` with `max_per_user`, `no_github_token`, `no_github_login`, `not_repo_admin` with `repo`, `ownership_check_error` with `repo`, `proof_token_refused` (a failed `github-user-token` proof) with `proof_method`, `proof_reason` and `repo` when one repo failed) |
+| `selfservice_ownership_proven` | A v1 create or `PATCH` proved ownership with the `github-user-token` method; the token itself is never logged | `user`, `hive`, `proof_method`, `repos` (count) |
 
 ## Rotation and retention
 
@@ -285,6 +434,65 @@ The dashboard serves recent entries at `GET /api/audit`
   `relay_` chip narrows the loaded page to `relay_*` actions.
 - **Enrichment**: `user_name` is stamped here, on served copies only (see
   above).
+
+### Filtering the whole retained log
+
+`?repo=`, `?number=`, `?action=` and `?since=` search **every retained audit
+file**, not the ring: the current `audit.jsonl` and its rotated and compressed
+backups, the same sources the activity collector reads
+(`pkg/dashboard/audit_query.go`). The filters apply before the 200-entry cap,
+so the cap never hides a match a narrower query would have shown.
+
+- `repo`: `owner/name` or the bare name. It matches the typed `repo` field or a
+  `repo=` pair in `detail`, so entries written before the typed field existed
+  still match.
+- `number`: an issue or PR number. It matches the typed `target` or a
+  `number=` pair in `detail`.
+- `action`: one or more action names, comma-separated. A trailing `*` matches
+  a prefix (`pr_*`, `relay_*`).
+- `since`: RFC3339, or a duration back from now (`24h`, `7d`), at most 90 days.
+  A malformed value answers `400`.
+- `contributor` and `sensitive` combine with them on the same pass. With
+  `sensitive` and no `since`, the window stays the last 24 hours.
+
+A filtered answer adds `matched` (how many entries matched before the cap),
+`truncated` and `scanned` (`files`, or `ring` on a hive with no audit files,
+such as a local run). The Audit Log section's filter row sends the same
+parameters, and the admin MCP's `audit_log` tool takes them as arguments.
+
+A scan reads every retained file, decompressing the rotated ones, so it runs
+only when asked. While `repo`, `number`, `action` or `since` is set, the Audit
+Log section skips its 30-second refresh, and the query runs again when a filter
+changes. The MCP tools and the item history panel scan once per call.
+
+## `GET /api/audit/item`
+
+`GET /api/audit/item?repo=owner/name&number=N` answers everything the hive
+recorded about one issue or PR, open or closed. It has the same read-write
+role gate. The answer has these fields:
+
+- `state`:
+  - `open`: the item is on the Activity monitor.
+  - `merged`: the item is in the merged ledger.
+  - `closed`: the hive closed it, or it left the monitor closed in the last 30
+    minutes.
+  - `unknown`: none of the above.
+- `entries`: every retained audit row naming this repository and number,
+  newest first. When the PR was nested under an issue (`linked_issue`), the
+  issue's rows are included too, because an agent's claim is recorded on the
+  issue. Each row's `target` says which item it is about.
+- `merged`: the merged-ledger entry: `merged_at`, `merged_by` (`hive` or a
+  login), `lane` and `issue`.
+- `tracker`: the Activity monitor row, while the item is open.
+- `closed`: the monitor's recently-closed record.
+
+The dashboard's item history dialog reads it. The dialog opens from an audit
+row that names an item, from the filter row once repo and number are set, and
+from the Activity monitor's Merged list. The admin MCP's `item_history_read`
+reads the same endpoint.
+
+What the audit log records about a PR's life is listed in
+[admin-mcp.md](admin-mcp.md#item-history).
 
 ## In-memory ring vs the file
 

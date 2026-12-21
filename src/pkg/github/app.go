@@ -16,8 +16,8 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	gh "github.com/google/go-github/v72/github"
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/agentmode"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/agentmode"
 	"github.com/hivecommons/hive/pkg/config"
 )
 
@@ -26,8 +26,13 @@ const (
 	tokenRefreshBuffer = 20 * time.Minute
 	TokenCachePath     = "/var/run/hive-metrics/gh-app-token.cache"
 	DocsTokenCachePath = "/var/run/hive-metrics/gh-app-token-docs.cache"
+	// ReviewerTokenCachePath caches the opt-in reviewer App's installation
+	// token (github.identities.reviewer, #20153). It sits beside the author
+	// cache under the same tokenCachePerms so the reviewer token never
+	// overwrites the author one and is never readable by agents.
+	ReviewerTokenCachePath = "/var/run/hive-metrics/gh-app-token-reviewer.cache" // #nosec G101 -- a file path, not a credential
 	// tokenCachePerms guards the SHARED, FULL-privilege installation-token cache
-	// (TokenCachePath / DocsTokenCachePath). It MUST stay owner-only (0600): the
+	// (TokenCachePath / DocsTokenCachePath / ReviewerTokenCachePath). It MUST stay owner-only (0600): the
 	// hive process runs as the "dev" user, and every agent UID is a member of the
 	// shared "node" group, so anything group-readable here would hand every agent
 	// the full-privilege installation token and defeat the per-agent scoped-token
@@ -50,6 +55,17 @@ const (
 	// version). Bounding the mint turns "hang forever" into a fast, soft error
 	// the caller already treats as "App not usable → show install banner".
 	tokenMintTimeout = 8 * time.Second
+
+	// tokenRefreshRetryInterval is how long Token() waits after a FAILED
+	// proactive refresh before it tries to mint again, serving the still-valid
+	// cached token meanwhile. Without it every Token() call inside the
+	// refresh window re-attempted the mint under a.mu's write lock, so a
+	// GitHub API that times out stalled every GitHub caller in the process for
+	// up to tokenMintTimeout each and logged one WARN per call
+	// (hivecommons/hive#19706: 37 in 10m). The refresh window is
+	// tokenRefreshBuffer long, so this still leaves many attempts before the
+	// cached token truly expires.
+	tokenRefreshRetryInterval = time.Minute
 
 	// Per-agent scoped token caches. entrypoint.sh pre-creates each file as
 	// dev:hive-<agent> mode 0640 so the hive process (dev) can rewrite it in
@@ -99,10 +115,23 @@ type AppAuth struct {
 	mu          sync.RWMutex
 	cachedToken string
 	tokenExpiry time.Time
+	// refreshRetryAt is the earliest time Token() re-attempts a proactive
+	// refresh after one failed while the cached token was still valid; zero
+	// once a mint succeeds.
+	refreshRetryAt time.Time
 	// botLogin is the App bot identity ("<app-slug>[bot]") this installation's
 	// tokens act as. Set via SetBotLogin at client wiring time; when non-empty,
 	// WriteAgentToken publishes it to the trusted bot-identity file (#4044).
 	botLogin string
+	// appIdentity caches GET /app (owner, slug, declared permissions) so the
+	// permission banner and the App settings link do not cost a JWT call on
+	// every preflight. Guarded by mu; see app_identity.go.
+	appIdentity   *AppIdentity
+	appIdentityAt time.Time
+	// installation caches the last GET /app/installations/{id} answer; see
+	// app_installation_cache.go. Guarded by mu.
+	installation   *InstallationInfo
+	installationAt time.Time
 }
 
 func NewAppAuth(appID, installationID int64, keyFile string, logger *slog.Logger, apiURL string) (*AppAuth, error) {
@@ -171,10 +200,24 @@ func (a *AppAuth) generateJWT() (string, error) {
 	return token.SignedString(a.key)
 }
 
+// servableCachedToken returns the cached token when Token() should serve it
+// without minting: before the refresh window opens, or inside it while a
+// failed proactive refresh is still backing off and the token has not expired.
+// The caller holds a.mu.
+func (a *AppAuth) servableCachedToken(now time.Time) (string, bool) {
+	if a.cachedToken == "" {
+		return "", false
+	}
+	if now.Before(a.tokenExpiry.Add(-tokenRefreshBuffer)) ||
+		(now.Before(a.refreshRetryAt) && now.Before(a.tokenExpiry)) {
+		return a.cachedToken, true
+	}
+	return "", false
+}
+
 func (a *AppAuth) Token(ctx context.Context) (string, error) {
 	a.mu.RLock()
-	if a.cachedToken != "" && time.Now().Before(a.tokenExpiry.Add(-tokenRefreshBuffer)) {
-		token := a.cachedToken
+	if token, ok := a.servableCachedToken(time.Now()); ok {
 		a.mu.RUnlock()
 		return token, nil
 	}
@@ -183,8 +226,8 @@ func (a *AppAuth) Token(ctx context.Context) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.cachedToken != "" && time.Now().Before(a.tokenExpiry.Add(-tokenRefreshBuffer)) {
-		return a.cachedToken, nil
+	if token, ok := a.servableCachedToken(time.Now()); ok {
+		return token, nil
 	}
 
 	// We are inside the tokenRefreshBuffer window (or have no token yet): try to
@@ -198,12 +241,18 @@ func (a *AppAuth) Token(ctx context.Context) (string, error) {
 	// made the dashboard's github_auth health check flap red↔green on a hive
 	// whose App is genuinely working. We only hard-fail once no usable token
 	// remains — i.e. the cache is empty or the cached token has truly expired.
+	// After a failed refresh, refreshRetryAt holds further attempts off for
+	// tokenRefreshRetryInterval so a sustained outage costs one bounded mint
+	// and one WARN per interval, not one per caller.
 	newToken, expiry, err := a.mintInstallationToken(ctx)
 	if err != nil {
-		if a.cachedToken != "" && time.Now().Before(a.tokenExpiry) {
+		if now := time.Now(); a.cachedToken != "" && now.Before(a.tokenExpiry) {
+			a.refreshRetryAt = now.Add(tokenRefreshRetryInterval)
+			// slogfeed.appTokenRefreshFallbackMessage matches this text; keep in sync.
 			a.logger.Warn("github app token proactive refresh failed; serving still-valid cached token",
 				"expires_at", a.tokenExpiry.Format(time.RFC3339),
 				"installation_id", a.installationID,
+				"retry_at", a.refreshRetryAt.Format(time.RFC3339),
 				"error", err,
 			)
 			return a.cachedToken, nil
@@ -213,6 +262,7 @@ func (a *AppAuth) Token(ctx context.Context) (string, error) {
 
 	a.cachedToken = newToken
 	a.tokenExpiry = expiry
+	a.refreshRetryAt = time.Time{}
 	a.logger.Info("github app token refreshed",
 		"expires_at", a.tokenExpiry.Format(time.RFC3339),
 		"installation_id", a.installationID,
@@ -264,6 +314,11 @@ func (a *AppAuth) mintInstallationTokenWithOptions(ctx context.Context, installa
 	mintCtx, cancel := mintContext(ctx)
 	defer cancel()
 	jwtClient := newJWTClient(jwtToken, a.apiURL)
+	// hivecommons/hive#22836: never mint on an installation whose account
+	// is off github.allowed_installation_accounts.
+	if err := a.checkInstallationAllowed(mintCtx, jwtClient, installationID); err != nil {
+		return "", time.Time{}, err
+	}
 	installToken, _, err := jwtClient.Apps.CreateInstallationToken(mintCtx, installationID, opts)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("creating installation token: %w", err)
@@ -271,11 +326,29 @@ func (a *AppAuth) mintInstallationTokenWithOptions(ctx context.Context, installa
 	return installToken.GetToken(), installToken.GetExpiresAt().Time, nil
 }
 
+// TokenTier aliases agentmode.TokenTier so callers that only hold a tier name
+// (pkg/dashboard) can convert without importing crux/agentmode directly.
+type TokenTier = agentmode.TokenTier
+
 // ScopedToken creates a short-lived installation token with permissions
 // scoped to a contributor's trust tier. Unlike Token(), this is NOT
 // cached — each call creates a fresh token.
-func (a *AppAuth) ScopedToken(ctx context.Context, tier string) (string, error) {
+func (a *AppAuth) ScopedToken(ctx context.Context, tier agentmode.TokenTier) (string, error) {
 	return a.ScopedTokenForRepos(ctx, tier, nil)
+}
+
+// RevokeToken revokes one installation token this App minted
+// (hivecommons/hive#25022). A 401 means the token is already dead and counts
+// as success.
+func (a *AppAuth) RevokeToken(ctx context.Context, token string) error {
+	if token == "" {
+		return nil
+	}
+	resp, err := newTokenClient(token, a.apiURL).Apps.RevokeInstallationToken(ctx)
+	if err != nil && resp != nil && resp.Response != nil && resp.StatusCode == http.StatusUnauthorized {
+		return nil
+	}
+	return err
 }
 
 // ScopedTokenForRepos creates a short-lived installation token with permissions
@@ -288,7 +361,7 @@ func (a *AppAuth) ScopedToken(ctx context.Context, tier string) (string, error) 
 // empty/nil slice yields the tier-scoped, installation-wide token (unchanged
 // behavior for callers that do not scope by repo). Like ScopedToken, the token is
 // NOT cached — each call mints fresh.
-func (a *AppAuth) ScopedTokenForRepos(ctx context.Context, tier string, repos []string) (string, error) {
+func (a *AppAuth) ScopedTokenForRepos(ctx context.Context, tier agentmode.TokenTier, repos []string) (string, error) {
 	// installation_id 0 means the App is not installed on the hive's org (or
 	// auto-discovery never found it). GitHub answers
 	// POST /app/installations/0/access_tokens with a 404, which the repo-scope
@@ -303,144 +376,7 @@ func (a *AppAuth) ScopedTokenForRepos(ctx context.Context, tier string, repos []
 	if err != nil {
 		return "", fmt.Errorf("generating JWT: %w", err)
 	}
-
-	var perms *gh.InstallationPermissions
-	switch tier {
-	case crux.SharedUIDReadTokenTier:
-		// Shared-UID agents cannot isolate credentials from one another.
-		// Never deliver a write-capable token, regardless of the agent's role.
-		perms = &gh.InstallationPermissions{
-			Metadata:     gh.Ptr("read"),
-			Contents:     gh.Ptr("read"),
-			Actions:      gh.Ptr("read"),
-			Checks:       gh.Ptr("read"),
-			PullRequests: gh.Ptr("read"),
-			Issues:       gh.Ptr("read"),
-		}
-	case "newcomer":
-		// Newcomers (ISSUES_ONLY agents) can comment on and file issues, and
-		// READ code — filing a meaningful issue requires reading the repo it
-		// is about (#4289). Write remains impossible: contents:write is
-		// absent, so any push authenticates but is rejected server-side by
-		// GitHub with 403.
-		perms = &gh.InstallationPermissions{
-			Issues:   gh.Ptr("write"),
-			Contents: gh.Ptr("read"),
-			Metadata: gh.Ptr("read"),
-		}
-	case "contributor":
-		perms = &gh.InstallationPermissions{
-			Issues:       gh.Ptr("write"),
-			Contents:     gh.Ptr("write"),
-			PullRequests: gh.Ptr("write"),
-			Metadata:     gh.Ptr("read"),
-		}
-	case "spektacular-read":
-		perms = &gh.InstallationPermissions{
-			Issues:       gh.Ptr("read"),
-			Contents:     gh.Ptr("read"),
-			PullRequests: gh.Ptr("read"),
-			Metadata:     gh.Ptr("read"),
-		}
-	case agentmode.SecCheckTier:
-		// The sec-check role refinement of the contributor tier (#17426,
-		// agentmode.TokenTierForRole): the contributor set plus Dependabot
-		// alerts read so the agent can call dependabot/alerts. Scoped to
-		// this one role so no other ISSUES_AND_PRS agent's token carries
-		// it. Optional like Workflows: the mint below retries without it
-		// when the installation has not accepted the App permission.
-		perms = &gh.InstallationPermissions{
-			Issues:              gh.Ptr("write"),
-			Contents:            gh.Ptr("write"),
-			PullRequests:        gh.Ptr("write"),
-			Metadata:            gh.Ptr("read"),
-			VulnerabilityAlerts: gh.Ptr("read"),
-		}
-	case "trusted", "merger", agentmode.SecCheckTrustedTier:
-		perms = &gh.InstallationPermissions{
-			Issues:       gh.Ptr("write"),
-			Contents:     gh.Ptr("write"),
-			PullRequests: gh.Ptr("write"),
-			Checks:       gh.Ptr("read"),
-			Metadata:     gh.Ptr("read"),
-			// Workflows:write lets trusted-tier agents push branches that
-			// touch .github/workflows (#4677) — without it GitHub rejects
-			// such pushes server-side ("refusing to allow a GitHub App to
-			// create or update workflow ... without workflows permission").
-			// A requested permission must be a subset of what the App
-			// installation grants, so if the installation has not accepted
-			// Workflows read & write yet, the mint below falls back to a
-			// token without it and logs the missing grant instead of
-			// breaking every trusted-tier mint.
-			Workflows: gh.Ptr("write"),
-		}
-		if tier == agentmode.SecCheckTrustedTier {
-			// The sec-check role refinement of trusted (#17496): adds
-			// Dependabot alerts read, optional like Workflows (the mint
-			// below retries without it).
-			perms.VulnerabilityAlerts = gh.Ptr("read")
-		}
-	case "reviewer":
-		// The reviewer tier is the advisor tier under a distinct name: the
-		// role plumbing (agentmode.TokenTierForRole) stays, the permission
-		// level does not widen.
-		//
-		// #7469 briefly gave this tier PullRequests:write so an ADVISORY
-		// reviewer could post the verdict it computed rather than write it to
-		// a merge-eligibility file nobody reads on a spoke that never runs a
-		// merge sweep. That grant was narrowed again in #7487, because hive
-		// already had a sanctioned route to the same outcome and it is a
-		// better one: the review-request relay (review_request_watcher.go).
-		//
-		// Everywhere else in hive the GOVERNOR performs the write, not the
-		// agent — issue_request_watcher.go, pr_request_watcher.go and
-		// merge_request_watcher.go all take a request file from an agent and
-		// execute it with the App token. The review watcher is the review
-		// analogue, and routing through it is not merely equivalent to a
-		// direct `gh pr review`; it is strictly better on three axes:
-		//
-		//   - Attribution. The relayed review is authored by the App bot. A
-		//     direct-token review is authored by the agent's own identity,
-		//     outside the App's activity trail.
-		//   - Observability. Hive never sees a direct `gh pr review`, so it
-		//     lands on no audit trail and counts toward no activity or SLA
-		//     accounting. The relay records it.
-		//   - Canary / exfiltration. The relay runs review bodies through
-		//     scanCanaryText under a fail-closed contract. A direct-token
-		//     review skips that scan entirely.
-		//
-		// Leaving both routes open would mean the easier one wins, and the
-		// easier one is the one that cannot be observed. So PullRequests
-		// stays at read: the reviewer reads the PR, computes the verdict, and
-		// drops a request file for the governor to submit.
-		//
-		// Contents:read is required for the same reason as the advisor tier:
-		// reading the repository at the merge-base is what makes the review
-		// worth writing (#4289). Issues is absent on purpose — GitHub cannot
-		// separate commenting on an issue from creating one — and
-		// Contents:write is absent, so merging and pushing stay impossible.
-		perms = &gh.InstallationPermissions{
-			Contents:     gh.Ptr("read"),
-			Metadata:     gh.Ptr("read"),
-			PullRequests: gh.Ptr("read"),
-		}
-	case "advisor":
-		// Advisors review agent PRs and audit repo contents — their core
-		// function is READING the repo, so Contents:read is required (#4289:
-		// without it every contents/tarball API call and git fetch 403s no
-		// matter what the installation grants). They must not write:
-		// contents:write is absent, so pushes are rejected server-side by
-		// GitHub. Don't request issues permission at all to prevent creation.
-		perms = &gh.InstallationPermissions{
-			Contents:     gh.Ptr("read"),
-			Metadata:     gh.Ptr("read"),
-			PullRequests: gh.Ptr("read"),
-		}
-	default:
-		perms = &gh.InstallationPermissions{
-			Metadata: gh.Ptr("read"),
-		}
-	}
+	perms := permissionsForTier(tier)
 
 	opts := &gh.InstallationTokenOptions{Permissions: perms}
 	// C4: when the caller named repositories, restrict the token to them so it
@@ -450,6 +386,14 @@ func (a *AppAuth) ScopedTokenForRepos(ctx context.Context, tier string, repos []
 		opts.Repositories = repos
 	}
 	jwtClient := newJWTClient(jwtToken, a.apiURL)
+	// hivecommons/hive#22836: never mint on an installation whose account
+	// is off github.allowed_installation_accounts.
+	checkCtx, checkCancel := mintContext(ctx)
+	err = a.checkInstallationAllowed(checkCtx, jwtClient, installationID)
+	checkCancel()
+	if err != nil {
+		return "", err
+	}
 	mint := func() (*gh.InstallationToken, error) {
 		mintCtx, cancel := mintContext(ctx)
 		defer cancel()
@@ -509,6 +453,153 @@ func (a *AppAuth) ScopedTokenForRepos(ctx context.Context, tier string, repos []
 
 	a.logger.Info("scoped token minted", "tier", tier, "repos", len(repos), "expires_at", installToken.GetExpiresAt().Format(time.RFC3339))
 	return installToken.GetToken(), nil
+}
+
+// TierPermissions returns the permissions requested when minting a token for
+// tier. It shares the mint's source of truth, including optional grants.
+func TierPermissions(tier agentmode.TokenTier) map[string]string {
+	return installationPermissionMap(permissionsForTier(tier))
+}
+
+func permissionsForTier(tier agentmode.TokenTier) *gh.InstallationPermissions {
+	var perms *gh.InstallationPermissions
+	switch tier {
+	case agentmode.TokenTierSharedUIDRead:
+		// Shared-UID agents cannot isolate credentials from one another.
+		// Never deliver a write-capable token, regardless of the agent's role.
+		perms = &gh.InstallationPermissions{
+			Metadata:     gh.Ptr("read"),
+			Contents:     gh.Ptr("read"),
+			Actions:      gh.Ptr("read"),
+			Checks:       gh.Ptr("read"),
+			PullRequests: gh.Ptr("read"),
+			Issues:       gh.Ptr("read"),
+		}
+	case agentmode.TokenTierNewcomer:
+		// Newcomers (ISSUES_ONLY agents) can comment on and file issues, and
+		// READ code — filing a meaningful issue requires reading the repo it
+		// is about (#4289). Write remains impossible: contents:write is
+		// absent, so any push authenticates but is rejected server-side by
+		// GitHub with 403.
+		perms = &gh.InstallationPermissions{
+			Issues:   gh.Ptr("write"),
+			Contents: gh.Ptr("read"),
+			Metadata: gh.Ptr("read"),
+		}
+	case agentmode.TokenTierContributor:
+		perms = &gh.InstallationPermissions{
+			Issues:       gh.Ptr("write"),
+			Contents:     gh.Ptr("write"),
+			PullRequests: gh.Ptr("write"),
+			Metadata:     gh.Ptr("read"),
+		}
+	case "spektacular-read":
+		perms = &gh.InstallationPermissions{
+			Issues:       gh.Ptr("read"),
+			Contents:     gh.Ptr("read"),
+			PullRequests: gh.Ptr("read"),
+			Metadata:     gh.Ptr("read"),
+		}
+	case agentmode.SecCheckTier:
+		// The sec-check role refinement of the contributor tier (#17426,
+		// agentmode.TokenTierForRole): the contributor set plus Dependabot
+		// alerts read so the agent can call dependabot/alerts. Scoped to
+		// this one role so no other ISSUES_AND_PRS agent's token carries
+		// it. Optional like Workflows: the mint below retries without it
+		// when the installation has not accepted the App permission.
+		perms = &gh.InstallationPermissions{
+			Issues:              gh.Ptr("write"),
+			Contents:            gh.Ptr("write"),
+			PullRequests:        gh.Ptr("write"),
+			Metadata:            gh.Ptr("read"),
+			VulnerabilityAlerts: gh.Ptr("read"),
+		}
+	case agentmode.TokenTierTrusted, agentmode.TokenTierMerger, agentmode.SecCheckTrustedTier:
+		perms = &gh.InstallationPermissions{
+			Issues:       gh.Ptr("write"),
+			Contents:     gh.Ptr("write"),
+			PullRequests: gh.Ptr("write"),
+			Checks:       gh.Ptr("read"),
+			Metadata:     gh.Ptr("read"),
+			// Workflows:write lets trusted-tier agents push branches that
+			// touch .github/workflows (#4677) — without it GitHub rejects
+			// such pushes server-side ("refusing to allow a GitHub App to
+			// create or update workflow ... without workflows permission").
+			// A requested permission must be a subset of what the App
+			// installation grants, so if the installation has not accepted
+			// Workflows read & write yet, the mint below falls back to a
+			// token without it and logs the missing grant instead of
+			// breaking every trusted-tier mint.
+			Workflows: gh.Ptr("write"),
+		}
+		if tier == agentmode.SecCheckTrustedTier {
+			// The sec-check role refinement of trusted (#17496): adds
+			// Dependabot alerts read, optional like Workflows (the mint
+			// below retries without it).
+			perms.VulnerabilityAlerts = gh.Ptr("read")
+		}
+	case agentmode.TokenTierReviewer:
+		// The reviewer tier is the advisor tier under a distinct name: the
+		// role plumbing (agentmode.TokenTierForRole) stays, the permission
+		// level does not widen.
+		//
+		// #7469 briefly gave this tier PullRequests:write so an ADVISORY
+		// reviewer could post the verdict it computed rather than write it to
+		// a merge-eligibility file nobody reads on a spoke that never runs a
+		// merge sweep. That grant was narrowed again in #7487, because hive
+		// already had a sanctioned route to the same outcome and it is a
+		// better one: the review-request relay (review_request_watcher.go).
+		//
+		// Everywhere else in hive the GOVERNOR performs the write, not the
+		// agent — issue_request_watcher.go, pr_request_watcher.go and
+		// merge_request_watcher.go all take a request file from an agent and
+		// execute it with the App token. The review watcher is the review
+		// analogue, and routing through it is not merely equivalent to a
+		// direct `gh pr review`; it is strictly better on three axes:
+		//
+		//   - Attribution. The relayed review is authored by the App bot. A
+		//     direct-token review is authored by the agent's own identity,
+		//     outside the App's activity trail.
+		//   - Observability. Hive never sees a direct `gh pr review`, so it
+		//     lands on no audit trail and counts toward no activity or SLA
+		//     accounting. The relay records it.
+		//   - Canary / exfiltration. The relay runs review bodies through
+		//     scanCanaryText under a fail-closed contract. A direct-token
+		//     review skips that scan entirely.
+		//
+		// Leaving both routes open would mean the easier one wins, and the
+		// easier one is the one that cannot be observed. So PullRequests
+		// stays at read: the reviewer reads the PR, computes the verdict, and
+		// drops a request file for the governor to submit.
+		//
+		// Contents:read is required for the same reason as the advisor tier:
+		// reading the repository at the merge-base is what makes the review
+		// worth writing (#4289). Issues is absent on purpose — GitHub cannot
+		// separate commenting on an issue from creating one — and
+		// Contents:write is absent, so merging and pushing stay impossible.
+		perms = &gh.InstallationPermissions{
+			Contents:     gh.Ptr("read"),
+			Metadata:     gh.Ptr("read"),
+			PullRequests: gh.Ptr("read"),
+		}
+	case agentmode.TokenTierAdvisor:
+		// Advisors review agent PRs and audit repo contents — their core
+		// function is READING the repo, so Contents:read is required (#4289:
+		// without it every contents/tarball API call and git fetch 403s no
+		// matter what the installation grants). They must not write:
+		// contents:write is absent, so pushes are rejected server-side by
+		// GitHub. Don't request issues permission at all to prevent creation.
+		perms = &gh.InstallationPermissions{
+			Contents:     gh.Ptr("read"),
+			Metadata:     gh.Ptr("read"),
+			PullRequests: gh.Ptr("read"),
+		}
+	default:
+		perms = &gh.InstallationPermissions{
+			Metadata: gh.Ptr("read"),
+		}
+	}
+	return perms
 }
 
 // isPermissionNotGrantedMintError reports whether an installation-token mint
@@ -633,7 +724,7 @@ func (a *AppAuth) publishBotLogin() {
 // The write must therefore be IN PLACE. A write-temp-then-rename would
 // replace the pre-created inode with a fresh dev:node one and silently
 // destroy both the ownership and the isolation guarantee.
-func (a *AppAuth) WriteAgentToken(ctx context.Context, agentName, tier string, agentUID int) error {
+func (a *AppAuth) WriteAgentToken(ctx context.Context, agentName string, tier agentmode.TokenTier, agentUID int) error {
 	token, err := a.ScopedToken(ctx, tier)
 	if err != nil {
 		return fmt.Errorf("minting scoped token for %s: %w", agentName, err)
@@ -666,9 +757,13 @@ func (a *AppAuth) WriteAgentToken(ctx context.Context, agentName, tier string, a
 	a.publishBotLogin()
 
 	cachePath := AgentTokenCachePath(agentName)
-	preCreated := true
-	if _, statErr := os.Stat(cachePath); statErr != nil {
-		preCreated = false
+	// pre_created means entrypoint.sh made this file for the agent, not just
+	// that a file is there: one this process created on an earlier write is
+	// still dev:node 0600 and the agent still cannot read it.
+	existed, preCreated := false, false
+	if info, statErr := os.Stat(cachePath); statErr == nil {
+		existed = true
+		preCreated = crux.AgentTokenCachePreCreated(info)
 	}
 
 	// O_TRUNC (not O_APPEND) so a shorter token fully replaces a longer one.
@@ -680,7 +775,7 @@ func (a *AppAuth) WriteAgentToken(ctx context.Context, agentName, tier string, a
 	}
 	// Shared-UID mode has no private agent group; keep this owner-only even
 	// if a previous deployment pre-created a group-readable cache.
-	if agentUID == 0 && tier == crux.SharedUIDReadTokenTier {
+	if agentUID == 0 && tier == agentmode.TokenTierSharedUIDRead {
 		if err := f.Chmod(agentTokenCachePerms); err != nil {
 			_ = f.Close()
 			return fmt.Errorf("securing shared-UID token cache %s: %w", cachePath, err)
@@ -695,13 +790,16 @@ func (a *AppAuth) WriteAgentToken(ctx context.Context, agentName, tier string, a
 	}
 
 	if !preCreated && agentUID > 0 {
-		// The file did not exist, so we just created it as dev:node 0600 —
-		// the agent UID cannot read it. This is a real, silent-auth-failure
-		// condition, not a benign fallback: state it plainly and actionably.
-		// Do NOT attempt a chown here; it cannot succeed without CAP_CHOWN
-		// and the failure path is what caused this bug in the first place.
+		// The file did not exist, so we just created it as dev:node 0600, or
+		// it is the 0600 file an earlier write created (existing=true). The
+		// agent UID cannot read it either way. This is a real, silent-auth-
+		// failure condition, not a benign fallback: state it plainly and
+		// actionably, on every write until the entrypoint re-owns the file at
+		// the next boot. Do NOT attempt a chown here; it cannot succeed
+		// without CAP_CHOWN and the failure path is what caused this bug in
+		// the first place.
 		a.logger.Warn("agent token cache was not pre-created by entrypoint — the agent CANNOT read it and will fall back to the shared full-privilege token (least-privilege scoping lost); ensure entrypoint.sh created this file as dev:hive-<agent> 0640",
-			"agent", agentName, "uid", agentUID, "path", cachePath)
+			"agent", agentName, "uid", agentUID, "path", cachePath, "existing", existed)
 	}
 
 	// proxy_injected says which delivery mode produced this cache write (#1861):
@@ -717,6 +815,8 @@ func (a *AppAuth) WriteAgentToken(ctx context.Context, agentName, tier string, a
 type InstallationInfo struct {
 	InstallationID int64
 	Account        string // login of the org/user the installation belongs to
+	AccountType    string // "User" or "Organization"; empty when GitHub did not say
+	AppSlug        string // the App's URL slug, for its Permissions & events page
 	IssuesPerm     string // granted issues permission: "read", "write", or "" (none)
 	// Permissions is the full granted permission map (name → "read" /
 	// "write" / "admin"), for the capability probe that asks whether a
@@ -763,12 +863,16 @@ func (a *AppAuth) VerifyInstallation(ctx context.Context) (*InstallationInfo, er
 		return nil, fmt.Errorf("resolving installation %d: %w", installationID, err)
 	}
 
-	return &InstallationInfo{
+	info := &InstallationInfo{
 		InstallationID: installationID,
 		Account:        inst.GetAccount().GetLogin(),
+		AccountType:    inst.GetAccount().GetType(),
+		AppSlug:        inst.GetAppSlug(),
 		IssuesPerm:     inst.GetPermissions().GetIssues(),
 		Permissions:    installationPermissionMap(inst.GetPermissions()),
-	}, nil
+	}
+	a.rememberInstallation(info)
+	return info, nil
 }
 
 // VerifyRepoRead proves the ADVISORY-TIER repository read path works for
@@ -802,6 +906,15 @@ func (a *AppAuth) VerifyRepoRead(ctx context.Context, owner, repo string) error 
 type appTransport struct {
 	auth *AppAuth
 	base http.RoundTripper
+	// restCallerPrefix, when set, prefixes the REST caller tag of every
+	// request so its rate-limit headers are accounted to a separate
+	// installation bucket (the reviewer identity, #20153 requirement 9).
+	restCallerPrefix string
+	// pacer, when set, replaces the process-wide sharedSlowStartState for
+	// this transport's requests, so a rate-limit 403 on a separate
+	// installation (the reviewer identity, #20153) does not pace the author
+	// App's traffic and vice versa.
+	pacer *slowStartState
 }
 
 func (t *appTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -810,7 +923,11 @@ func (t *appTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("getting app token: %w", err)
 	}
 
-	req2 := req.Clone(req.Context())
+	ctx := req.Context()
+	if t.restCallerPrefix != "" {
+		ctx = WithRESTCaller(ctx, t.restCallerPrefix+restCallerFromContext(ctx))
+	}
+	req2 := req.Clone(ctx)
 	req2.Header.Set("Authorization", "Bearer "+token)
 	base := t.base
 	if base == nil {
@@ -819,7 +936,14 @@ func (t *appTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// transport — outside the post-rate-limit pacing every OTHER client
 		// got, and with no conditional requests (#7430). Same chain as
 		// proxyTrustingHTTPClient now.
-		base = githubTransportChain(sharedProxyTrust.sharedTransport())
+		if t.pacer != nil {
+			base = otelWrap(&slowStartTransport{
+				inner: githubUnpacedTransportChain(sharedProxyTrust.sharedTransport()),
+				state: t.pacer,
+			})
+		} else {
+			base = githubTransportChain(sharedProxyTrust.sharedTransport())
+		}
 	}
 	return base.RoundTrip(req2)
 }
@@ -877,6 +1001,7 @@ func installationPermissionMap(p *gh.InstallationPermissions) map[string]string 
 	put("pull_requests", p.GetPullRequests())
 	put(PermissionRepositoryHooks, p.GetRepositoryHooks())
 	put("secrets", p.GetSecrets())
+	put(PermissionStatuses, p.GetStatuses())
 	put("vulnerability_alerts", p.GetVulnerabilityAlerts())
 	put("workflows", p.GetWorkflows())
 	return out

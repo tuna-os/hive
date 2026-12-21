@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/hivecommons/hive/pkg/review"
 	"github.com/hivecommons/hive/pkg/stageengine"
 	"github.com/hivecommons/hive/pkg/stageengine/stageenginetest"
+	"github.com/hivecommons/hive/pkg/stagelabels"
 )
 
 // Reproduces hivecommons/hive#12968, the live case behind #13041: a
@@ -57,7 +59,16 @@ func newUnparkPRClient(t *testing.T, issues []unparkWireIssue, permissions map[s
 	c := newTestClient(t, server, "org", []string{"repo"})
 	c.SetAppBotLogin("hive[bot]")
 	c.SetStageFactSink(&stageenginetest.Recorder{})
+	// Every head was first seen eight days ago, before any comment in the
+	// sweep's window, so a label-admitted PR decision binds to it.
+	c.SetHeadFirstSeen(headFirstSeenAt(time.Now().Add(-8 * 24 * time.Hour)))
 	return c, rec
+}
+
+// headFirstSeenAt is a SetHeadFirstSeen record that first saw every head at
+// at; a zero at is a record with no sighting.
+func headFirstSeenAt(at time.Time) func(string, int, string, time.Time) time.Time {
+	return func(string, int, string, time.Time) time.Time { return at }
 }
 
 // prDecisionFacts returns the PRDecided facts the client submitted.
@@ -103,6 +114,11 @@ func TestSweepIssueUnparkCommandsDecisionOnHivePRRoutesFixKick(t *testing.T) {
 	req, ok := store.For("org/repo", liveDecisionPR, liveDecisionHead)
 	if !ok || req.Body != liveDecisionText || req.Source != review.HumanChangeRequestSourceDecision || req.SourceID != 4242 || req.Actor != "clubanderson" || req.URL != "https://example.test/c/4242" {
 		t.Fatalf("recorded request = %+v, %v", req, ok)
+	}
+	// The record keeps when the comment was posted, which an author-reply
+	// hold that started in between compares against.
+	if req.CommentedAt.IsZero() || req.CommentedAt.After(req.RecordedAt) {
+		t.Fatalf("recorded request lost the comment's time: commented_at=%v recorded_at=%v", req.CommentedAt, req.RecordedAt)
 	}
 	if len(rec.posted[liveDecisionPR]) != 1 {
 		t.Fatalf("posted = %v, want one reply", rec.posted[liveDecisionPR])
@@ -699,6 +715,66 @@ func TestDecisionApprovalReleasesFixingWithoutNewHead(t *testing.T) {
 	}
 }
 
+// hivecommons/hive#22855: a maintainer's free-text `/hive decision` on a
+// hive-authored PR is recorded as changes requested for the head and moves
+// it to fixing; the same maintainer's `/hive decision approve` on that same
+// head a minute later is their latest answer. It must be read (the earlier,
+// answered decision is no one-per-head lock), recorded as the head's newest
+// decision, and leave no fix kick for the head.
+func TestSweepIssueUnparkCommandsLaterApproveReplacesFreeTextDecisionOnSameHead(t *testing.T) {
+	const freeText = "/hive decision Accept as is: keep the caller while it stays preview-only."
+	first := humanComment(4242, "clubanderson", freeText)
+	issues := []unparkWireIssue{hiveParkedPR(first)}
+	c, rec := newUnparkPRClient(t, issues, map[string]string{"clubanderson": "admin"})
+	store := review.NewHumanChangeRequests("")
+	opts := IssueUnparkSweepOptions{HumanChangeRequests: store, TrustedMerger: trustedMergerSet("clubanderson")}
+	if _, err := c.SweepIssueUnparkCommands(context.Background(), opts); err != nil {
+		t.Fatalf("first sweep: %v", err)
+	}
+	if req := review.HumanChangeRequestFor(store, "org/repo", liveDecisionPR, liveDecisionHead); req == nil || req.SourceID != 4242 {
+		t.Fatalf("free-text decision not recorded as changes requested: %+v", req)
+	}
+	if len(rec.posted[liveDecisionPR]) != 1 {
+		t.Fatalf("posted = %v, want one reply", rec.posted[liveDecisionPR])
+	}
+	reply := unparkWireComment{ID: 9001, Body: rec.posted[liveDecisionPR][0], User: wireUser{Login: "hive[bot]"}, CreatedAt: unparkNow(), UpdatedAt: unparkNow()}
+
+	// The decision moved the PR to fixing; the same maintainer approves the
+	// same head.
+	fixing := parkedPR(liveDecisionPR, "hive[bot]", []string{"stage/070-fixing", "author/hive"}, first, reply,
+		humanComment(4243, "clubanderson", "/hive decision approve\n\nCorrection: approval of this head as it stands. No new commit is needed."))
+	c2, rec2 := newUnparkPRClient(t, []unparkWireIssue{fixing}, map[string]string{"clubanderson": "admin"})
+	result, err := c2.SweepIssueUnparkCommands(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("second sweep: %v", err)
+	}
+	if len(result.PRDecisions) != 1 || result.PRDecisions[0].Mode != string(prDecisionApprove) || result.PRDecisions[0].HeadSHA != liveDecisionHead {
+		t.Fatalf("decisions = %+v, want the approval recorded for the same head", result.PRDecisions)
+	}
+	if len(rec2.posted[liveDecisionPR]) != 1 || !strings.Contains(rec2.posted[liveDecisionPR][0], prDecisionHeadMarkerLine(liveDecisionHead, prDecisionApprove)) {
+		t.Fatalf("posted = %v, want one approval reply for the head", rec2.posted[liveDecisionPR])
+	}
+	if review.HumanChangeRequestFor(store, "org/repo", liveDecisionPR, liveDecisionHead) != nil {
+		t.Fatal("the earlier free-text decision still stands as a change request for the head")
+	}
+	if a := review.HumanApprovalFor(store, "org/repo", liveDecisionPR, liveDecisionHead); a == nil || a.SourceID != 4243 || a.Actor != "clubanderson" {
+		t.Fatalf("approval not the head's newest decision: %+v", a)
+	}
+	facts := prDecisionFacts(t, c2)
+	if len(facts) != 1 || facts[0].Instruction || facts[0].Head != liveDecisionHead {
+		t.Fatalf("stage facts = %+v, want one approval fact for the head", facts)
+	}
+	pr := review.PullRequest{Repo: "org/repo", Number: liveDecisionPR, Author: "hive[bot]", HeadSHA: liveDecisionHead, Labels: []string{"stage/070-fixing", "author/hive"}}
+	pr.HumanChangeRequest = review.HumanChangeRequestFor(store, pr.Repo, pr.Number, pr.HeadSHA)
+	plan := review.PlanDispatch([]review.PullRequest{pr}, review.Artifact{}, review.DispatchState{}, review.DispatchOptions{
+		RequireApproval: true, FanOut: true, ProjectOrg: "org",
+		Agents: []review.AgentCapability{{Name: review.DefaultFixerAgent, Enabled: true, UsesKick: true, Role: "reviewer"}},
+	})
+	if len(plan.FixKicks) != 0 {
+		t.Fatalf("fix kicks = %+v, want none after the approval", plan.FixKicks)
+	}
+}
+
 func TestDecisionApprovalFirstWord(t *testing.T) {
 	for _, tc := range []struct {
 		text    string
@@ -720,6 +796,46 @@ func TestDecisionApprovalFirstWord(t *testing.T) {
 		if !ok || cmd.Approval() != tc.approve {
 			t.Errorf("%q: %+v", tc.text, cmd)
 		}
+	}
+}
+
+// ParseTypedDecisionApproval is the typed approval the merge gates read: the
+// un-park sweep's own parse and approval rule, `approve` spelled out, with
+// or without a rationale, and the decision text the sweep records for it.
+func TestParseTypedDecisionApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+		ok   bool
+	}{
+		{name: "bare", body: "/hive decision approve", want: "approve", ok: true},
+		{name: "reason on later lines", body: "/hive decision approve\n\nShip it.", want: "approve\n\nShip it.", ok: true},
+		{name: "reason on the same line", body: "/hive decision approve The hive's review of 27c88f5b found it correct", want: "approve The hive's review of 27c88f5b found it correct", ok: true},
+		{name: "reason on both", body: "/hive decision approve since CI is green\n\nMore detail.", want: "approve since CI is green\n\nMore detail.", ok: true},
+		{name: "case and spacing", body: "  /HIVE   Decision   APPROVE   because  ", want: "APPROVE because", ok: true},
+		{name: "trailing punctuation", body: "/hive decision approve: the pin is right", want: "approve: the pin is right", ok: true},
+		{name: "blank lines first", body: "\r\n\n/hive decision approve\r\n", want: "approve", ok: true},
+		{name: "approved", body: "/hive decision approved"},
+		{name: "lgtm", body: "/hive decision lgtm"},
+		{name: "bare yes", body: "/hive decision yes"},
+		{name: "glued word", body: "/hive decision approvefoo"},
+		{name: "hyphenated word", body: "/hive decision approve-later"},
+		{name: "another decision", body: "/hive decision reject the workflow change"},
+		{name: "an instruction", body: "/hive decision change the body, then approve"},
+		{name: "no decision text", body: "/hive decision"},
+		{name: "plain hive approve", body: "/hive approve"},
+		{name: "quoted", body: "> /hive decision approve"},
+		{name: "fenced", body: "```\n/hive decision approve\n```"},
+		{name: "not on the first line", body: "Looks fine.\n/hive decision approve"},
+		{name: "delegate's decision", body: "/hive decision approve the pin bump\n\nRationale: low risk.\n" + delegatedecision.Marker("h1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ParseTypedDecisionApproval(tc.body)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("ParseTypedDecisionApproval(%q) = (%q, %v), want (%q, %v)", tc.body, got, ok, tc.want, tc.ok)
+			}
+		})
 	}
 }
 
@@ -774,4 +890,559 @@ func (s reviewOnlyStore) For(repo string, n int, head string) (review.HumanChang
 }
 func (s reviewOnlyStore) Forget(repo string, n int, source string, sourceID int64) error {
 	return s.inner.Forget(repo, n, source, sourceID)
+}
+
+// projectbluefin/utah-packages#1309, comment path: `/hive decision <text>`
+// on a clanker's PR the hive adopted in place is recorded and routed like
+// one on the hive's own PR (the hive pushes that branch), with the
+// adopted-fixer reply and the adoption kept in the stage fact. The review
+// planner then kicks the hive's fixer with the text only while the PR
+// wears 074: at 072 the fix gate reads a person-login author's branch and
+// withholds the push, which is why the decision must not hand it back. A
+// clanker PR the hive did not adopt still gets the review-side pointer.
+func TestSweepIssueUnparkCommandsDecisionOnAdoptedPRRoutesHiveFixer(t *testing.T) {
+	const number = 1309
+	adoptInPlace(t, number, liveDecisionHead)
+	issues := []unparkWireIssue{adoptedClankerPR(number, humanComment(4343, "maintainer", "/hive decision make CI green"))}
+	c, rec := newUnparkPRClient(t, issues, map[string]string{"maintainer": "admin"})
+	store := review.NewHumanChangeRequests("")
+
+	result, err := c.SweepIssueUnparkCommands(context.Background(), IssueUnparkSweepOptions{HumanChangeRequests: store, TrustedMerger: trustedMergerSet("maintainer")})
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if len(result.PRDecisions) != 1 || result.PRDecisions[0].Decision != "make CI green" {
+		t.Fatalf("result = %+v, want one PR decision", result)
+	}
+	req, ok := store.For("org/repo", number, liveDecisionHead)
+	if !ok || req.Body != "make CI green" || req.SourceID != 4343 || req.IsApproval() {
+		t.Fatalf("recorded request = %+v, %v", req, ok)
+	}
+	reply := strings.Join(rec.posted[number], "\n")
+	for _, want := range []string{unparkReplyMarkerPrefix + "4343 -->", "Direction recorded by @maintainer", "hive's own fixer", "> make CI green"} {
+		if !strings.Contains(reply, want) {
+			t.Fatalf("reply missing %q:\n%s", want, reply)
+		}
+	}
+	if strings.Contains(reply, "@clankerdev") || strings.Contains(reply, "did not open this PR") {
+		t.Fatalf("reply names the contributor or refuses:\n%s", reply)
+	}
+	facts := prDecisionFacts(t, c)
+	if len(facts) != 1 || facts[0] != (stageengine.PRDecisionFact{Head: liveDecisionHead, By: "maintainer", Instruction: true, AdoptedInPlace: true}) {
+		t.Fatalf("stage facts = %+v, want one in-place-adopted PRDecided", facts)
+	}
+
+	plan := func(stage string) review.DispatchPlan {
+		pr := review.PullRequest{Repo: "org/repo", Number: number, Author: "clankerdev", HeadSHA: liveDecisionHead, Labels: []string{stage, "author/clanker"}}
+		pr.HumanChangeRequest = review.HumanChangeRequestFor(store, pr.Repo, pr.Number, pr.HeadSHA)
+		return review.PlanDispatch([]review.PullRequest{pr}, review.Artifact{}, review.DispatchState{}, review.DispatchOptions{
+			RequireApproval: true, FanOut: true, ProjectOrg: "org",
+			Agents: []review.AgentCapability{{Name: review.DefaultFixerAgent, Enabled: true, UsesKick: true, Role: "reviewer"}},
+		})
+	}
+	if p := plan(stagelabels.AdoptedByHive.Label()); len(p.FixKicks) != 1 || !strings.Contains(p.FixKicks[0].Message, "> make CI green") {
+		t.Fatalf("at 074: fix kicks = %+v, want one kick quoting the decision", p.FixKicks)
+	}
+	if p := plan(stagelabels.ReturnedToContributor.Label()); len(p.FixKicks) != 0 {
+		t.Fatalf("at 072: fix kicks = %+v, want the push withheld", p.FixKicks)
+	}
+
+	// The same comment on a clanker PR the hive did not adopt: no record,
+	// the review-side pointer as before.
+	stagelabels.Shared().Forget(stagelabels.Key("org/repo", number))
+	c2, rec2 := newUnparkPRClient(t, issues, map[string]string{"maintainer": "admin"})
+	store2 := review.NewHumanChangeRequests("")
+	result2, err := c2.SweepIssueUnparkCommands(context.Background(), IssueUnparkSweepOptions{HumanChangeRequests: store2, TrustedMerger: trustedMergerSet("maintainer")})
+	if err != nil {
+		t.Fatalf("un-adopted sweep: %v", err)
+	}
+	if len(result2.PRDecisions) != 0 || store2.Len() != 0 || len(prDecisionFacts(t, c2)) != 0 || !strings.Contains(strings.Join(rec2.posted[number], "\n"), "did not open this PR") {
+		t.Fatalf("un-adopted clanker PR: result = %+v posted = %v", result2, rec2.posted[number])
+	}
+}
+
+// The help reply on a contributor's PR the hive adopted in place and owns
+// says the hive's fixer takes `/hive decision`, instead of "the hive does
+// not push to a PR it did not open". Once the hive no longer owns the
+// branch (here: the record is gone), the reply is today's again.
+func TestSweepIssueUnparkCommandsHelpOnAdoptedPR(t *testing.T) {
+	const number = 1309
+	adoptInPlace(t, number, liveDecisionHead)
+	issues := []unparkWireIssue{adoptedClankerPR(number, humanComment(4444, "maintainer", "/hive help"))}
+	sweep := func() string {
+		t.Helper()
+		c, rec := newUnparkPRClient(t, issues, map[string]string{"maintainer": "admin"})
+		if _, err := c.SweepIssueUnparkCommands(context.Background(), IssueUnparkSweepOptions{HumanChangeRequests: review.NewHumanChangeRequests(""), TrustedMerger: trustedMergerSet("maintainer")}); err != nil {
+			t.Fatalf("sweep: %v", err)
+		}
+		return strings.Join(rec.posted[number], "\n")
+	}
+	reply := sweep()
+	if !strings.Contains(reply, "The hive adopted this PR in place and pushes its branch") || !strings.Contains(reply, "hive's own fixer pushes the change") {
+		t.Fatalf("adopted help reply:\n%s", reply)
+	}
+	for _, bad := range []string{"does not push to a PR it did not open", "@clankerdev", "\u2014", "\u2013"} {
+		if strings.Contains(reply, bad) {
+			t.Fatalf("adopted help reply carries %q:\n%s", bad, reply)
+		}
+	}
+	if got := renderPRHelpReplyFor(false, false, liveDecisionHead); got != renderPRHelpReply(false, liveDecisionHead) || !strings.Contains(got, "does not push to a PR it did not open") {
+		t.Fatalf("un-adopted help reply changed:\n%s", got)
+	}
+
+	stagelabels.Shared().Forget(stagelabels.Key("org/repo", number))
+	if reply := sweep(); !strings.Contains(reply, "does not push to a PR it did not open") || strings.Contains(reply, "adopted this PR") {
+		t.Fatalf("un-owned help reply:\n%s", reply)
+	}
+}
+
+// The comment path lifts no park labels (the stage engine reads the
+// decision), and with `needs-human` still on an adopted PR the engine keeps
+// the park instead of the adoption. Such a PR is not read as the hive's:
+// no record, no fixer promise, the review-side reply as before.
+func TestSweepIssueUnparkCommandsDecisionOnAdoptedPRWithNeedsHumanKeepsReviewReply(t *testing.T) {
+	const number = 1309
+	adoptInPlace(t, number, liveDecisionHead)
+	pr := adoptedClankerPR(number, humanComment(4545, "maintainer", "/hive decision make CI green"))
+	pr.Labels = append(pr.Labels, wireLabel{Name: issueNeedsHumanLabel})
+	c, rec := newUnparkPRClient(t, []unparkWireIssue{pr}, map[string]string{"maintainer": "admin"})
+	store := review.NewHumanChangeRequests("")
+	result, err := c.SweepIssueUnparkCommands(context.Background(), IssueUnparkSweepOptions{HumanChangeRequests: store, TrustedMerger: trustedMergerSet("maintainer")})
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	reply := strings.Join(rec.posted[number], "\n")
+	if len(result.PRDecisions) != 0 || store.Len() != 0 || len(prDecisionFacts(t, c)) != 0 || !strings.Contains(reply, "did not open this PR") || strings.Contains(reply, "hive's own fixer") {
+		t.Fatalf("needs-human adopted PR: result = %+v reply = %q", result, reply)
+	}
+	if len(rec.removed[number]) != 0 {
+		t.Fatalf("the comment path lifted labels: %v", rec.removed[number])
+	}
+}
+
+// The decision hint added for issues (#19155) must not reach the PR sweep: on
+// a PR a newer one-letter reply such as `B` would become the newest candidate
+// and hide an older valid `/hive decision` (review on #19168).
+func TestSweepIssueUnparkCommandsPRBareLetterDoesNotHideDecision(t *testing.T) {
+	issues := []unparkWireIssue{hiveParkedPR(
+		humanComment(4242, "clubanderson", "/hive decision "+liveDecisionText),
+		humanComment(4243, "clubanderson", "B"),
+	)}
+	c, _ := newUnparkPRClient(t, issues, map[string]string{"clubanderson": "admin"})
+
+	result, err := c.SweepIssueUnparkCommands(context.Background(), IssueUnparkSweepOptions{
+		HumanChangeRequests: review.NewHumanChangeRequests(""),
+		TrustedMerger:       trustedMergerSet("clubanderson"),
+	})
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if len(result.PRDecisions) != 1 || result.PRDecisions[0].Decision != liveDecisionText {
+		t.Fatalf("result = %+v, want the older /hive decision recorded despite the newer bare letter", result)
+	}
+}
+
+// Prose assent (`approved`, `lgtm`, ...) only earns a hint on the issue
+// sweep. On a PR a newer comment that merely says "approved" in prose must
+// not become the newest candidate and hide an older valid
+// `/hive decision approve`: the live case was a maintainer's approval of a
+// contributor PR parked at 085 on a `requires_human` verdict with a security
+// finding and no question, followed one second later by the same
+// maintainer's sentinel note whose first line said "approved". The sweep
+// recorded nothing and said nothing.
+func TestSweepIssueUnparkCommandsPRProseAssentDoesNotHideDecision(t *testing.T) {
+	const number = 2077
+	approval := humanComment(5150, "maint1", "/hive decision approve\n\nmaint1: yes, the new job may hold `actions: write`.\n\n- It runs only on push to main.")
+	later := time.Now().UTC().Add(time.Second).Format(time.RFC3339)
+	tests := []struct {
+		name  string
+		prose unparkWireComment
+	}{
+		{
+			name:  "same maintainer's sentinel note",
+			prose: humanComment(5151, "maint1", "Sentinel reviewed (maint1): the escalation is the new job's `actions: write`, which maint1 approved in the decision above. Clearing the label."),
+		},
+		{
+			name:  "contributor without write",
+			prose: humanComment(5151, "contrib1", "Thanks, maint1 has already approved this head, so I am leaving the optional hardening for later."),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stagelabels.Shared().Forget(stagelabels.Key("org/repo", number))
+			prose := tt.prose
+			prose.CreatedAt, prose.UpdatedAt = later, later
+			issues := []unparkWireIssue{parkedPR(number, "contrib1", []string{PRNeedsDecisionStageLabel, "author/clanker"}, approval, prose)}
+			c, rec := newUnparkPRClient(t, issues, map[string]string{"maint1": "admin", "contrib1": "read"})
+			store := review.NewHumanChangeRequests("")
+			result, err := c.SweepIssueUnparkCommands(context.Background(), IssueUnparkSweepOptions{
+				HumanChangeRequests: store,
+				TrustedMerger:       trustedMergerSet("maint1"),
+				// The verdict is requires_human with a finding but no
+				// question; the PR is read because it is at 085.
+				PRDecisionAsked: func(string, int) (string, time.Time, bool) { return "", time.Time{}, false },
+			})
+			if err != nil {
+				t.Fatalf("sweep: %v", err)
+			}
+			if len(result.PRDecisions) != 1 || result.PRDecisions[0].Mode != string(prDecisionApprove) || result.PRDecisions[0].HeadSHA != liveDecisionHead {
+				t.Fatalf("result = %+v, want the older /hive decision approve recorded despite the newer prose", result)
+			}
+			req, ok := review.DecisionAnswerFor(store, "org/repo", number, liveDecisionHead)
+			if !ok || !req.IsApproval() || req.Actor != "maint1" || req.SourceID != 5150 {
+				t.Fatalf("recorded = %+v, %v; want maint1's approval from comment 5150", req, ok)
+			}
+			posted := rec.posted[number]
+			if len(posted) != 1 || !strings.Contains(posted[0], "Approval recorded by \x40maint1") || !strings.Contains(posted[0], unparkReplyMarkerPrefix+"5150 -->") {
+				t.Fatalf("posted = %v, want one approval acknowledgement answering comment 5150", posted)
+			}
+		})
+	}
+}
+
+// A PR admitted by its 085 label reads the whole command window, so a
+// `/hive decision` there may predate the head it would be recorded for: a
+// maintainer approves head A, the contributor pushes head B, and the old
+// command must not approve B, which nobody saw. It binds only to a head the
+// hive had already seen when the command was posted (SetHeadFirstSeen),
+// never by the head commit's date, which the pusher writes
+// (GIT_COMMITTER_DATE). An older command gets one reply asking for it again.
+// The real record (automerge.SightHead) fills a missing sighting with the
+// sweep's clock, so in production such a head gets that same reply; only a
+// hook that returns no sighting (a fake record here) or no record wired at
+// all leaves nothing recorded and nothing posted.
+func TestSweepIssueUnparkCommandsPRDecisionBindsOnlyToAHeadSeenBefore(t *testing.T) {
+	const number = 2078
+	posted := time.Now().UTC().Add(-2 * time.Hour)
+	approval := humanComment(6100, "maint1", "/hive decision approve\n\nmaint1: the new job may hold `actions: write`.")
+	approval.CreatedAt = posted.Format(time.RFC3339)
+	approval.UpdatedAt = approval.CreatedAt
+	sweep := func(t *testing.T, seen func(string, int, string, time.Time) time.Time, passes int) (*unparkServer, *review.HumanChangeRequests, []*IssueUnparkSweepResult) {
+		t.Helper()
+		stagelabels.Shared().Forget(stagelabels.Key("org/repo", number))
+		issues := []unparkWireIssue{parkedPR(number, "contrib1", []string{PRNeedsDecisionStageLabel, "author/clanker"}, approval)}
+		c, rec := newUnparkPRClient(t, issues, map[string]string{"maint1": "admin"})
+		rec.postAuthor = "hive[bot]"
+		c.SetHeadFirstSeen(seen)
+		store := review.NewHumanChangeRequests("")
+		var results []*IssueUnparkSweepResult
+		for i := 0; i < passes; i++ {
+			result, err := c.SweepIssueUnparkCommands(context.Background(), IssueUnparkSweepOptions{HumanChangeRequests: store, TrustedMerger: trustedMergerSet("maint1")})
+			if err != nil {
+				t.Fatalf("sweep %d: %v", i+1, err)
+			}
+			results = append(results, result)
+		}
+		return rec, store, results
+	}
+	staleReply := func(t *testing.T, rec *unparkServer) {
+		t.Helper()
+		got := rec.posted[number]
+		if len(got) != 1 || !strings.Contains(got[0], unparkReplyMarkerPrefix+"6100 -->") || !strings.Contains(got[0], "posted before the hive first saw this PR's head `e653b6d`") || !strings.Contains(got[0], "post it again") {
+			t.Fatalf("posted = %v, want one reply asking for the decision again on head e653b6d", got)
+		}
+		if strings.Contains(got[0], "Approval recorded by") || strings.Contains(got[0], prDecisionHeadMarker) {
+			t.Fatalf("the reply reads as a recorded decision, which the restart path would re-record:\n%s", got[0])
+		}
+	}
+
+	t.Run("head first seen after the command", func(t *testing.T) {
+		rec, store, results := sweep(t, headFirstSeenAt(posted.Add(time.Hour)), 2)
+		for i, result := range results {
+			if len(result.PRDecisions) != 0 {
+				t.Fatalf("pass %d recorded %+v, want nothing for a head first seen after the command", i+1, result.PRDecisions)
+			}
+		}
+		if store.Len() != 0 {
+			t.Fatalf("store holds %d records, want none", store.Len())
+		}
+		staleReply(t, rec)
+	})
+
+	// The reviewer's case: the pushed head carries a committer date older
+	// than the approval, but the hive first saw it after the approval. The
+	// sweep never reads the commit date, so the backdated head inherits
+	// nothing.
+	t.Run("backdated head first seen after the command", func(t *testing.T) {
+		var offered time.Time
+		seen := func(repo string, n int, sha string, candidate time.Time) time.Time {
+			if repo != "org/repo" || n != number || sha != liveDecisionHead {
+				t.Errorf("sighting asked for %s#%d at %s", repo, n, sha)
+			}
+			offered = candidate
+			return posted.Add(time.Minute)
+		}
+		rec, store, results := sweep(t, seen, 1)
+		if len(results[0].PRDecisions) != 0 || store.Len() != 0 {
+			t.Fatalf("result = %+v store=%d, want nothing recorded", results[0], store.Len())
+		}
+		if offered.Before(posted) {
+			t.Fatalf("candidate sighting %s predates the command at %s; it must be the sweep's own clock", offered, posted)
+		}
+		staleReply(t, rec)
+	})
+
+	t.Run("head first seen before the command", func(t *testing.T) {
+		rec, store, results := sweep(t, headFirstSeenAt(posted.Add(-time.Hour)), 1)
+		if len(results[0].PRDecisions) != 1 || results[0].PRDecisions[0].Mode != string(prDecisionApprove) {
+			t.Fatalf("result = %+v, want the approval recorded", results[0])
+		}
+		if req, ok := review.DecisionAnswerFor(store, "org/repo", number, liveDecisionHead); !ok || !req.IsApproval() || req.SourceID != 6100 {
+			t.Fatalf("recorded = %+v, %v; want maint1's approval from comment 6100", req, ok)
+		}
+		if got := rec.posted[number]; len(got) != 1 || !strings.Contains(got[0], "Approval recorded by \x40maint1") {
+			t.Fatalf("posted = %v, want the approval acknowledgement", got)
+		}
+	})
+
+	for name, seen := range map[string]func(string, int, string, time.Time) time.Time{
+		"hook returns no sighting (fake record)": headFirstSeenAt(time.Time{}),
+		"no record wired":                        nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec, store, results := sweep(t, seen, 2)
+			for i, result := range results {
+				if len(result.PRDecisions) != 0 || result.Replies != 0 {
+					t.Fatalf("pass %d = %+v, want nothing recorded or posted", i+1, result)
+				}
+			}
+			if store.Len() != 0 || len(rec.posted[number]) != 0 {
+				t.Fatalf("store=%d posted=%v, want silence until the head is seen", store.Len(), rec.posted[number])
+			}
+		})
+	}
+}
+
+// headSightingRecord is a SetHeadFirstSeen record like the hive's own: a
+// sighting on record wins, and a head with none takes the candidate.
+type headSightingRecord struct {
+	at map[string]time.Time
+}
+
+func (r *headSightingRecord) fn(_ string, _ int, sha string, candidate time.Time) time.Time {
+	if at, ok := r.at[sha]; ok {
+		return at
+	}
+	if candidate.IsZero() {
+		return time.Time{}
+	}
+	r.at[sha] = candidate
+	return candidate
+}
+
+const otherDecisionHead = "fedcba9876543210fedcba9876543210fedcba98"
+
+// Neither the first sighting nor the question can tell a head that left
+// and came back, or a base that changed under it. A head that left and came
+// back always involves a force-push after it was first seen (it left by one,
+// or came back by one), and GitHub stamps force-pushes and base changes on
+// the PR's timeline, so the sweep reads it before recording:
+//
+//   - head A seen, force-pushed to B, the decision posted about B, then a
+//     force-push back to A: the event names A, so the command must be newer
+//     than that event;
+//   - head A = B plus more seen, force-pushed to B, the decision posted
+//     about B, then an ordinary fast-forward push back to A, which no event
+//     records: A is treated as unsighted after the force-push, so the
+//     command does not bind until it is newer than a fresh sighting;
+//   - a base change at or after the command widens the diff without moving
+//     the head, so the command does not bind.
+func TestSweepIssueUnparkCommandsPRDecisionBranchMovedAfterTheCommand(t *testing.T) {
+	const number = 2079
+	posted := time.Now().UTC().Add(-2 * time.Hour)
+	approval := humanComment(6200, "maint1", "/hive decision approve\n\nmaint1: the new job may hold `actions: write`.")
+	approval.CreatedAt = posted.Format(time.RFC3339)
+	approval.UpdatedAt = approval.CreatedAt
+	forcePushed := func(at time.Time, commit string) unparkWireTimelineEvent {
+		return unparkWireTimelineEvent{ID: 1, Event: "head_ref_force_pushed", Actor: wireUser{Login: "contrib1"}, CreatedAt: at.Format(time.RFC3339), CommitID: commit}
+	}
+	baseChanged := func(at time.Time) unparkWireTimelineEvent {
+		return unparkWireTimelineEvent{ID: 2, Event: "base_ref_changed", Actor: wireUser{Login: "contrib1"}, CreatedAt: at.Format(time.RFC3339)}
+	}
+	type fixture struct {
+		labels         []string
+		asked          *askedVerdicts
+		timeline       []unparkWireTimelineEvent
+		timelineStatus int
+		sightings      map[string]time.Time
+	}
+	sweep := func(t *testing.T, f fixture, passes int) (*unparkServer, *review.HumanChangeRequests, []*IssueUnparkSweepResult) {
+		t.Helper()
+		stagelabels.Shared().Forget(stagelabels.Key("org/repo", number))
+		labels := f.labels
+		if labels == nil {
+			labels = []string{PRNeedsDecisionStageLabel, "author/clanker"}
+		}
+		issues := []unparkWireIssue{parkedPR(number, "contrib1", labels, approval)}
+		c, rec := newUnparkPRClient(t, issues, map[string]string{"maint1": "admin"})
+		rec.postAuthor = "hive[bot]"
+		rec.timelines = map[int][]unparkWireTimelineEvent{number: f.timeline}
+		rec.timelineStatus = f.timelineStatus
+		sightings := &headSightingRecord{at: map[string]time.Time{liveDecisionHead: posted.Add(-3 * time.Hour)}}
+		for k, v := range f.sightings {
+			sightings.at[k] = v
+		}
+		c.SetHeadFirstSeen(sightings.fn)
+		store := review.NewHumanChangeRequests("")
+		opts := IssueUnparkSweepOptions{HumanChangeRequests: store, TrustedMerger: trustedMergerSet("maint1")}
+		if f.asked != nil {
+			opts.PRDecisionAsked = f.asked.fn
+		}
+		var results []*IssueUnparkSweepResult
+		for i := 0; i < passes; i++ {
+			result, err := c.SweepIssueUnparkCommands(context.Background(), opts)
+			if err != nil {
+				t.Fatalf("sweep %d: %v", i+1, err)
+			}
+			results = append(results, result)
+		}
+		return rec, store, results
+	}
+	recorded := func(t *testing.T, rec *unparkServer, store *review.HumanChangeRequests, result *IssueUnparkSweepResult) {
+		t.Helper()
+		if len(result.PRDecisions) != 1 || result.PRDecisions[0].Mode != string(prDecisionApprove) {
+			t.Fatalf("result = %+v, want the approval recorded", result)
+		}
+		if req, ok := review.DecisionAnswerFor(store, "org/repo", number, liveDecisionHead); !ok || !req.IsApproval() || req.SourceID != 6200 {
+			t.Fatalf("recorded = %+v, %v; want maint1's approval from comment 6200", req, ok)
+		}
+		if got := rec.posted[number]; len(got) != 1 || !strings.Contains(got[0], "Approval recorded by \x40maint1") {
+			t.Fatalf("posted = %v, want the approval acknowledgement", got)
+		}
+	}
+	notRecorded := func(t *testing.T, rec *unparkServer, store *review.HumanChangeRequests, results []*IssueUnparkSweepResult, want string) {
+		t.Helper()
+		for i, result := range results {
+			if len(result.PRDecisions) != 0 {
+				t.Fatalf("pass %d recorded %+v, want nothing", i+1, result.PRDecisions)
+			}
+		}
+		if store.Len() != 0 {
+			t.Fatalf("store holds %d records, want none", store.Len())
+		}
+		got := rec.posted[number]
+		if len(got) != 1 || !strings.Contains(got[0], unparkReplyMarkerPrefix+"6200 -->") || !strings.Contains(got[0], want) || !strings.Contains(got[0], "head `e653b6d`") || !strings.Contains(got[0], "post it again") {
+			t.Fatalf("posted = %v, want one reply over %d passes saying %q and asking for the decision again on head e653b6d", got, len(results), want)
+		}
+		if strings.Contains(got[0], "Approval recorded by") || strings.Contains(got[0], prDecisionHeadMarker) {
+			t.Fatalf("the reply reads as a recorded decision, which the restart path would re-record:\n%s", got[0])
+		}
+	}
+	const forcePushedReply = "may not be the head you decided on"
+
+	t.Run("force-pushed back to a head seen before the command", func(t *testing.T) {
+		rec, store, results := sweep(t, fixture{timeline: []unparkWireTimelineEvent{forcePushed(posted.Add(30*time.Minute), liveDecisionHead)}}, 2)
+		notRecorded(t, rec, store, results, forcePushedReply)
+	})
+
+	t.Run("force-pushed in the same second as the command", func(t *testing.T) {
+		rec, store, results := sweep(t, fixture{timeline: []unparkWireTimelineEvent{forcePushed(posted, liveDecisionHead)}}, 1)
+		notRecorded(t, rec, store, results, forcePushedReply)
+	})
+
+	// The reviewer's bypass: A (B plus more) seen, force-pushed to B, the
+	// decision posted about B, then a plain fast-forward push back to A.
+	// The latest force-push names B and predates the command.
+	t.Run("fast-forwarded back to a head seen before a force-push", func(t *testing.T) {
+		rec, store, results := sweep(t, fixture{timeline: []unparkWireTimelineEvent{forcePushed(posted.Add(-30*time.Minute), otherDecisionHead)}}, 2)
+		notRecorded(t, rec, store, results, forcePushedReply)
+	})
+
+	t.Run("reposted after the fresh sighting past a force-push", func(t *testing.T) {
+		pushed := posted.Add(-30 * time.Minute)
+		key := liveDecisionHead + "\x40" + pushed.Format(time.RFC3339)
+		rec, store, results := sweep(t, fixture{
+			timeline:  []unparkWireTimelineEvent{forcePushed(pushed, otherDecisionHead)},
+			sightings: map[string]time.Time{key: posted.Add(-10 * time.Minute)},
+		}, 1)
+		recorded(t, rec, store, results[0])
+	})
+
+	t.Run("force-pushed to the head before the command", func(t *testing.T) {
+		rec, store, results := sweep(t, fixture{timeline: []unparkWireTimelineEvent{forcePushed(posted.Add(-30*time.Minute), liveDecisionHead)}}, 1)
+		recorded(t, rec, store, results[0])
+	})
+
+	t.Run("force-pushed elsewhere well before the head was seen", func(t *testing.T) {
+		rec, store, results := sweep(t, fixture{timeline: []unparkWireTimelineEvent{forcePushed(posted.Add(-4*time.Hour), otherDecisionHead)}}, 1)
+		recorded(t, rec, store, results[0])
+	})
+
+	t.Run("no force-push on the timeline", func(t *testing.T) {
+		later := labeledAt(3, "maint1", "kind/bug", posted.Add(time.Hour))
+		rec, store, results := sweep(t, fixture{timeline: []unparkWireTimelineEvent{later}}, 1)
+		recorded(t, rec, store, results[0])
+	})
+
+	t.Run("base changed after the command", func(t *testing.T) {
+		rec, store, results := sweep(t, fixture{timeline: []unparkWireTimelineEvent{baseChanged(posted.Add(20 * time.Minute))}}, 2)
+		notRecorded(t, rec, store, results, "base branch changed after this decision was posted")
+	})
+
+	t.Run("base changed before the command", func(t *testing.T) {
+		rec, store, results := sweep(t, fixture{timeline: []unparkWireTimelineEvent{baseChanged(posted.Add(-20 * time.Minute))}}, 1)
+		recorded(t, rec, store, results[0])
+	})
+
+	// The asked path: the question was asked on A, B pushed, the decision
+	// posted while B was live, then a force-push back to A before the sweep.
+	t.Run("asked path force-pushed back to the asked head", func(t *testing.T) {
+		asked := newAskedVerdicts(map[int]string{number: liveDecisionHead})
+		asked.at[number] = posted.Add(-time.Hour)
+		rec, store, results := sweep(t, fixture{
+			labels:   []string{"author/clanker"},
+			asked:    asked,
+			timeline: []unparkWireTimelineEvent{forcePushed(posted.Add(30*time.Minute), liveDecisionHead)},
+		}, 2)
+		notRecorded(t, rec, store, results, forcePushedReply)
+	})
+
+	// The question's time is when the verdict was first recorded, which can
+	// be after the asked head was force-pushed away: A first seen, A
+	// force-pushed to B more than the clock margin before the verdict was
+	// recorded, the decision posted while B is live, then a fast-forward
+	// back to A. The force-push is read against A's first sighting, the
+	// earlier of the two.
+	t.Run("asked path fast-forwarded back after a force-push before the question", func(t *testing.T) {
+		asked := newAskedVerdicts(map[int]string{number: liveDecisionHead})
+		asked.at[number] = posted.Add(-time.Hour)
+		rec, store, results := sweep(t, fixture{
+			labels:   []string{"author/clanker"},
+			asked:    asked,
+			timeline: []unparkWireTimelineEvent{forcePushed(posted.Add(-70*time.Minute), otherDecisionHead)},
+		}, 2)
+		notRecorded(t, rec, store, results, forcePushedReply)
+	})
+
+	t.Run("asked path with no force-push", func(t *testing.T) {
+		asked := newAskedVerdicts(map[int]string{number: liveDecisionHead})
+		asked.at[number] = posted.Add(-time.Hour)
+		rec, store, results := sweep(t, fixture{labels: []string{"author/clanker"}, asked: asked}, 1)
+		recorded(t, rec, store, results[0])
+	})
+
+	t.Run("timeline unreadable", func(t *testing.T) {
+		rec, store, results := sweep(t, fixture{timelineStatus: http.StatusInternalServerError}, 2)
+		for i, result := range results {
+			if len(result.PRDecisions) != 0 || result.Replies != 0 || result.Skipped == 0 {
+				t.Fatalf("pass %d = %+v, want nothing recorded or posted and the PR skipped", i+1, result)
+			}
+		}
+		if rec.timelineReads == 0 {
+			t.Fatal("the timeline was never read")
+		}
+		if store.Len() != 0 || len(rec.posted[number]) != 0 {
+			t.Fatalf("store=%d posted=%v, want silence until the timeline can be read", store.Len(), rec.posted[number])
+		}
+	})
+}
+
+// hivecommons/hive#23273: a decision worded as "keep it as it is" is
+// recorded as changes requested; the reply names the approve form so an
+// owner who meant merge it as it is can say so.
+func TestPRDecisionRecordedReplyNamesApproveForMergeAsIs(t *testing.T) {
+	reply := renderPRDecisionRecordedReply("ann", "0123456789abcdef0123456789abcdef01234567")
+	if !strings.Contains(reply, "If you meant merge it as it is, reply `/hive decision approve <reason>`") {
+		t.Fatalf("reply does not name the approve form: %q", reply)
+	}
 }

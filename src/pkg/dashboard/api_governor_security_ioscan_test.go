@@ -196,3 +196,237 @@ func TestGovernorSecurityIoscanFailModeOpenSticksAtL5AndApplies(t *testing.T) {
 		t.Fatalf("non-ioscan save: code=%d applied=%d, want 200 and 2", rec.Code, applied)
 	}
 }
+
+// ioscanClassifierFailMode writes ioscan.classifier.fail_mode only: the
+// classifier fails open while the hive-wide ioscan.fail_mode (the rule scan)
+// keeps its L5 closed default (#20526).
+func TestGovernorSecurityClassifierFailModeLeavesRuleScanAlone(t *testing.T) {
+	s, deps := apiServer(t)
+	level := 5
+	deps.Config.ACMMLevel = &level
+	applied := 0
+	deps.IoscanConfigApplied = func() { applied++ }
+
+	rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierFailMode": " Open "})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT security = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := deps.Config.Ioscan.Classifier.FailMode; got != "open" {
+		t.Fatalf("stored classifier fail mode = %q, want open", got)
+	}
+	if deps.Config.Ioscan.FailMode != "" {
+		t.Fatalf("ioscan.fail_mode changed to %q, want untouched", deps.Config.Ioscan.FailMode)
+	}
+	if deps.Config.Ioscan.ClassifierFailClosedAtLevel(level) {
+		t.Fatal("classifier still fail-closed after saving classifier fail mode open")
+	}
+	if !deps.Config.Ioscan.FailClosedAtLevel(level) {
+		t.Fatal("rule scan no longer fail-closed at L5")
+	}
+	if applied != 1 {
+		t.Fatalf("IoscanConfigApplied calls = %d, want 1", applied)
+	}
+	sec := decodeJSON(t, doGet(s, "/api/config/governor"))["security"].(map[string]any)
+	if sec["ioscanClassifierFailMode"] != "open" || sec["ioscanFailMode"] != "closed" {
+		t.Fatalf("reported back classifier=%v ioscan=%v, want open/closed", sec["ioscanClassifierFailMode"], sec["ioscanFailMode"])
+	}
+
+	// An explicit closed override is replaced, and "" restores following
+	// ioscan.fail_mode.
+	deps.Config.Ioscan.Classifier.FailMode = "closed"
+	if rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierFailMode": "open"}); rec.Code != http.StatusOK || deps.Config.Ioscan.Classifier.FailMode != "open" {
+		t.Fatalf("closed override not replaced: code=%d mode=%q", rec.Code, deps.Config.Ioscan.Classifier.FailMode)
+	}
+	if rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierFailMode": ""}); rec.Code != http.StatusOK || deps.Config.Ioscan.Classifier.FailMode != "" {
+		t.Fatalf("empty did not clear override: code=%d mode=%q", rec.Code, deps.Config.Ioscan.Classifier.FailMode)
+	}
+
+	for _, bad := range []string{"panic", "fail-open", "OPENED"} {
+		deps.Config.Ioscan.Classifier.FailMode = "closed"
+		rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierFailMode": bad})
+		if rec.Code != http.StatusBadRequest || deps.Config.Ioscan.Classifier.FailMode != "closed" {
+			t.Fatalf("%q: code=%d mode=%q, want 400 and unchanged", bad, rec.Code, deps.Config.Ioscan.Classifier.FailMode)
+		}
+	}
+}
+
+// ioscan.classifier.endpoint_calls_per_eval is shown and saved by Settings >
+// Security > Input Defense, applies without a restart, and a value outside
+// 0..4096 is refused without changing anything (#20765).
+func TestGovernorSecurityClassifierEndpointCallsPerEvalRoundTrip(t *testing.T) {
+	s, deps := apiServer(t)
+	applied := 0
+	deps.IoscanConfigApplied = func() { applied++ }
+
+	sec := decodeJSON(t, doGet(s, "/api/config/governor"))["security"].(map[string]any)
+	if sec["ioscanClassifierEndpointCallsPerEval"] != float64(0) {
+		t.Fatalf("endpoint calls per pass default = %v, want 0", sec["ioscanClassifierEndpointCallsPerEval"])
+	}
+
+	rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierEndpointCallsPerEval": 1024})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT security = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := deps.Config.Ioscan.Classifier.EndpointCallsPerEval; got != 1024 {
+		t.Fatalf("stored endpoint calls per pass = %d, want 1024", got)
+	}
+	if applied != 1 {
+		t.Fatalf("IoscanConfigApplied calls = %d, want 1", applied)
+	}
+	sec = decodeJSON(t, doGet(s, "/api/config/governor"))["security"].(map[string]any)
+	if sec["ioscanClassifierEndpointCallsPerEval"] != float64(1024) {
+		t.Fatalf("endpoint calls per pass reported back as %v, want 1024", sec["ioscanClassifierEndpointCallsPerEval"])
+	}
+
+	// A save that does not touch the key leaves it alone.
+	if rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierFailMode": "open"}); rec.Code != http.StatusOK || deps.Config.Ioscan.Classifier.EndpointCallsPerEval != 1024 {
+		t.Fatalf("unrelated save changed endpoint calls per pass: code=%d value=%d", rec.Code, deps.Config.Ioscan.Classifier.EndpointCallsPerEval)
+	}
+
+	for _, bad := range []int{-1, 4097} {
+		rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierEndpointCallsPerEval": bad})
+		if rec.Code != http.StatusBadRequest || deps.Config.Ioscan.Classifier.EndpointCallsPerEval != 1024 {
+			t.Fatalf("%d: code=%d value=%d, want 400 and unchanged", bad, rec.Code, deps.Config.Ioscan.Classifier.EndpointCallsPerEval)
+		}
+	}
+
+	// 0 restores the default.
+	if rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierEndpointCallsPerEval": 0}); rec.Code != http.StatusOK || deps.Config.Ioscan.Classifier.EndpointCallsPerEval != 0 {
+		t.Fatalf("0 did not clear endpoint calls per pass: code=%d value=%d", rec.Code, deps.Config.Ioscan.Classifier.EndpointCallsPerEval)
+	}
+}
+
+// ioscan.classifier.timeout_s is shown and saved by Settings > Security >
+// Input Defense next to endpoint_calls_per_eval, the response carries the
+// effective timeout for the card, and a value outside 0..300 is refused
+// without changing anything (#20784).
+func TestGovernorSecurityClassifierTimeoutRoundTrip(t *testing.T) {
+	s, deps := apiServer(t)
+	applied := 0
+	deps.IoscanConfigApplied = func() { applied++ }
+
+	sec := decodeJSON(t, doGet(s, "/api/config/governor"))["security"].(map[string]any)
+	if sec["ioscanClassifierTimeoutS"] != float64(0) || sec["ioscanClassifierEffectiveTimeoutS"] != float64(20) {
+		t.Fatalf("timeout default = %v (effective %v), want 0 (effective 20)", sec["ioscanClassifierTimeoutS"], sec["ioscanClassifierEffectiveTimeoutS"])
+	}
+
+	rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierTimeoutS": 90})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT security = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := deps.Config.Ioscan.Classifier.TimeoutS; got != 90 {
+		t.Fatalf("stored timeout = %d, want 90", got)
+	}
+	if applied != 1 {
+		t.Fatalf("IoscanConfigApplied calls = %d, want 1", applied)
+	}
+	sec = decodeJSON(t, doGet(s, "/api/config/governor"))["security"].(map[string]any)
+	if sec["ioscanClassifierTimeoutS"] != float64(90) || sec["ioscanClassifierEffectiveTimeoutS"] != float64(90) {
+		t.Fatalf("timeout reported back as %v (effective %v), want 90", sec["ioscanClassifierTimeoutS"], sec["ioscanClassifierEffectiveTimeoutS"])
+	}
+
+	// A save that does not touch the key leaves it alone.
+	if rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierEndpointCallsPerEval": 512}); rec.Code != http.StatusOK || deps.Config.Ioscan.Classifier.TimeoutS != 90 {
+		t.Fatalf("unrelated save changed the timeout: code=%d value=%d", rec.Code, deps.Config.Ioscan.Classifier.TimeoutS)
+	}
+
+	for _, bad := range []int{-1, 301} {
+		rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierTimeoutS": bad})
+		if rec.Code != http.StatusBadRequest || deps.Config.Ioscan.Classifier.TimeoutS != 90 {
+			t.Fatalf("%d: code=%d value=%d, want 400 and unchanged", bad, rec.Code, deps.Config.Ioscan.Classifier.TimeoutS)
+		}
+	}
+
+	// 0 restores the default.
+	if rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierTimeoutS": 0}); rec.Code != http.StatusOK || deps.Config.Ioscan.Classifier.TimeoutS != 0 {
+		t.Fatalf("0 did not clear the timeout: code=%d value=%d", rec.Code, deps.Config.Ioscan.Classifier.TimeoutS)
+	}
+}
+
+// ioscan.classifier.reasoning_effort is shown and saved by Settings >
+// Security > Input Defense, applies without a restart, and invalid values are
+// rejected without changing anything (#23258).
+func TestGovernorSecurityClassifierReasoningEffortRoundTrip(t *testing.T) {
+	s, deps := apiServer(t)
+	applied := 0
+	deps.IoscanConfigApplied = func() { applied++ }
+
+	sec := decodeJSON(t, doGet(s, "/api/config/governor"))["security"].(map[string]any)
+	if sec["ioscanClassifierReasoningEffort"] != "" {
+		t.Fatalf("reasoning effort default = %v, want empty", sec["ioscanClassifierReasoningEffort"])
+	}
+
+	rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierReasoningEffort": " NONE "})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT security = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := deps.Config.Ioscan.Classifier.ReasoningEffort; got != "none" {
+		t.Fatalf("stored reasoning effort = %q, want %q", got, "none")
+	}
+	if applied != 1 {
+		t.Fatalf("IoscanConfigApplied calls = %d, want 1", applied)
+	}
+	sec = decodeJSON(t, doGet(s, "/api/config/governor"))["security"].(map[string]any)
+	if sec["ioscanClassifierReasoningEffort"] != "none" {
+		t.Fatalf("reasoning effort reported back as %v, want none", sec["ioscanClassifierReasoningEffort"])
+	}
+
+	// A save that does not touch the key leaves it alone.
+	if rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierEndpointCallsPerEval": 512}); rec.Code != http.StatusOK || deps.Config.Ioscan.Classifier.ReasoningEffort != "none" {
+		t.Fatalf("unrelated save changed reasoning effort: code=%d value=%q", rec.Code, deps.Config.Ioscan.Classifier.ReasoningEffort)
+	}
+
+	rec = doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierReasoningEffort": "bogus"})
+	if rec.Code != http.StatusBadRequest || deps.Config.Ioscan.Classifier.ReasoningEffort != "none" {
+		t.Fatalf("invalid reasoning effort: code=%d value=%q, want 400 and unchanged", rec.Code, deps.Config.Ioscan.Classifier.ReasoningEffort)
+	}
+
+	// Empty restores the endpoint default (omit reasoning_effort).
+	if rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierReasoningEffort": ""}); rec.Code != http.StatusOK || deps.Config.Ioscan.Classifier.ReasoningEffort != "" {
+		t.Fatalf("empty did not clear reasoning effort: code=%d value=%q", rec.Code, deps.Config.Ioscan.Classifier.ReasoningEffort)
+	}
+}
+
+// ioscan.classifier.model is shown and saved by Settings > Security > Input
+// Defense and reinstalls the classifier, so a hive that boots from its
+// persisted runtime config can still change the classifier model.
+func TestGovernorSecurityClassifierModelRoundTrip(t *testing.T) {
+	s, deps := apiServer(t)
+	applied := 0
+	deps.IoscanConfigApplied = func() { applied++ }
+
+	sec := decodeJSON(t, doGet(s, "/api/config/governor"))["security"].(map[string]any)
+	if sec["ioscanClassifierModel"] != "" {
+		t.Fatalf("classifier model default = %v, want empty", sec["ioscanClassifierModel"])
+	}
+
+	rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierModel": " claude-haiku-4-5 "})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT security = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := deps.Config.Ioscan.Classifier.Model; got != "claude-haiku-4-5" {
+		t.Fatalf("stored classifier model = %q, want %q", got, "claude-haiku-4-5")
+	}
+	if applied != 1 {
+		t.Fatalf("IoscanConfigApplied calls = %d, want 1", applied)
+	}
+	sec = decodeJSON(t, doGet(s, "/api/config/governor"))["security"].(map[string]any)
+	if sec["ioscanClassifierModel"] != "claude-haiku-4-5" {
+		t.Fatalf("classifier model reported back as %v, want claude-haiku-4-5", sec["ioscanClassifierModel"])
+	}
+
+	// A save that does not touch the key leaves it alone.
+	if rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierReasoningEffort": "low"}); rec.Code != http.StatusOK || deps.Config.Ioscan.Classifier.Model != "claude-haiku-4-5" {
+		t.Fatalf("unrelated save changed classifier model: code=%d value=%q", rec.Code, deps.Config.Ioscan.Classifier.Model)
+	}
+
+	// A refused save leaves it alone too.
+	if rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierModel": "other", "ioscanClassifierReasoningEffort": "bogus"}); rec.Code != http.StatusBadRequest || deps.Config.Ioscan.Classifier.Model != "claude-haiku-4-5" {
+		t.Fatalf("refused save: code=%d value=%q, want 400 and unchanged", rec.Code, deps.Config.Ioscan.Classifier.Model)
+	}
+
+	// Empty restores the endpoint or gateway default model.
+	if rec := doPut(s, "/api/config/governor/security", map[string]any{"ioscanClassifierModel": ""}); rec.Code != http.StatusOK || deps.Config.Ioscan.Classifier.Model != "" {
+		t.Fatalf("empty did not clear classifier model: code=%d value=%q", rec.Code, deps.Config.Ioscan.Classifier.Model)
+	}
+}

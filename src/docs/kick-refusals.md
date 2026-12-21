@@ -192,7 +192,8 @@ attempt to restart it before the kick did not work.
 Applies to agents that run each kick in a sandbox (podman, Kubernetes Job,
 OpenShell or Substrate). Error text names the setting, for example `sandbox
 image is not configured`, `sandbox execution requires a primary repo`,
-`sandbox job runtime requires job.workspace_claim`, or `agent has a live
+`sandbox job runtime requires job.workspace_claim` (not needed with
+`workspace_transport: copy`), or `agent has a live
 interactive session; sandbox kicks are blocked until it stops`.
 
 - **What to do:** set the named field in the agent's sandbox configuration
@@ -200,12 +201,90 @@ interactive session; sandbox kicks are blocked until it stops`.
   interactive session. Switching an agent into sandbox mode stops its terminal
   session on its own.
 
+A Kubernetes Job kick on `workspace_transport: copy` also fails closed, before
+it creates anything, with `kubejob: workspace_transport: copy is refused
+because HIVE_REQUIRE_HARDENED is set` (copy mode skips the relay containment
+preflight; use the claim transport on a hardened hive) or `kubejob:
+workspace_transport: copy is refused because hive's own pod runs under
+runtimeClassName "<class>" and job.runtime_class_name is empty` (set
+`job.runtime_class_name`, usually to the same class). It is also refused with
+`kubejob: workspace_transport: copy is refused: a server-side dry run of a
+Secret the admission policy hive-sandbox-copy-objects must deny was admitted`
+or `... could not confirm the admission policy hive-sandbox-copy-objects is
+enforced` when nothing enforces the copy Role's limits (apply
+`deploy/k8s/sandbox-job-copy-admission.yaml` and label the namespace
+`hivecommons.dev/service-account=<sa>`; the next kick checks again). See
+[Sandbox isolation](sandbox-isolation.md).
+
 ### unknown_agent
 
 Error text: `agent <name> not found`. The name does not match a configured
 agent, often after a rename or a config reload.
 
 - **What to do:** check the agent list in the dashboard or `hive.yaml`.
+
+## What a kick came to
+
+A delivered kick is not a finished piece of work. The hive keeps a durable,
+bounded record of the last ten kicks of each agent (`GET /api/kick-outcomes`):
+who or what triggered each one (a dashboard user's login, the governor, a
+workflow hand-off), when it started and ended, and what it came to:
+
+| Outcome | Derived from |
+|---|---|
+| `opened_pr` | the relay opened a pull request for the agent during the kick (or within 15 minutes after its turn ended); the record keeps the PR number and URL |
+| `pushed_commit` | the relay pushed a branch for the agent; the record keeps the branch and sha |
+| `reviewed` | the relay posted a review or review-thread reply, or successfully recorded a structured review verdict |
+| `filed_issue` | the relay filed a new issue for the agent; the record keeps the repository and issue number. A finding the relay folded into an existing issue, or an issue it reused, is not a filed issue |
+| `closed` | the relay closed an issue or pull request for the agent; the record keeps the repository and number |
+| `claimed` | the relay claimed an issue for the agent; the record keeps the repository and issue number |
+| `commented` | the relay posted a new comment for the agent (a verification comment it found already posted does not count) |
+| `requested_review` | the relay requested a review on a pull request for the agent; a request whose reviewers were all already pending does not count |
+| `edited_pr` | the relay changed a pull request's title or body for the agent; an edit that changed nothing does not count |
+| `labelled` | the relay added or removed a label for the agent; a request that added and removed nothing does not count |
+| `recorded_beads` | the agent created or closed beads in its own bead store during the kick; the summary and the record keep the counts ("closed 31, created 0") |
+| `stood_down` | the agent ended its turn on a stand-down line; the record quotes that line |
+| `refused` | the hive refused to deliver the kick (including a governor kick withheld during `provider_backoff`, recorded without the provider's error line), or the agent's model declined it; the record keeps the reason code from this page and the quoted text |
+| `still_running` | the kick's turn has not ended and no signal has arrived yet |
+| `ended_no_visible_action` | the turn ended, or can no longer be told apart from one that ended, and no signal above speaks for it |
+
+The outcome is derived only from those signals when it is read, so a pull
+request the relay opens a few minutes after the turn ends upgrades the outcome.
+When a kick has several, the one highest in the table wins: a kick that filed
+an issue and then commented on it is `filed_issue`. Only a relay write that
+succeeded and changed something counts; a failed write is not an action.
+Where the hive cannot tell, it says `ended_no_visible_action`; it never
+guesses. Refusals are recorded only for the reasons on this page.
+
+For `recorded_beads`, a kick's window runs from its start to its turn end, to
+the start of the agent's next kick, or to two hours after its start when the
+turn never ended, whichever comes first. Counted, for beads whose actor is the
+agent:
+
+- a bead created inside the window;
+- a bead closed inside the window.
+
+Not counted:
+
+- plain updates (a status change short of closing, a note, metadata): the hive
+  stamps metadata on agents' beads itself (staleness sweeps, digests,
+  synthesis), so an update time does not show the agent did anything;
+- topic-claim beads, which the hive opens and closes as pull requests move;
+- the canary-leak advisory bead the hive files under a leaking agent;
+- an advisory bead the hive's heal sweeps auto-closed (its close is not
+  counted; its creation, which was the agent's, still is).
+
+The counts come from the bead store as it is now, not from a write history, so
+a bead culled or edited later can change an old kick's counts. The
+`outcome_kind` on `kick outcome:` log lines comes from the relay and turn
+signals alone, so it does not show bead activity; use the dashboard or
+`GET /api/kick-outcomes?agent=<name>`.
+
+The quoted text is what an agent (or the hive) wrote, so it is untrusted: the
+hive redacts token-shaped strings, caps it at 200 characters and escapes it
+when shown, and never puts it into an agent prompt. Agents cannot query the
+record. Owner and read-write sessions see the detail; a read-only session sees
+only the one-line summary. Log lines about the record hold ids and kinds only.
 
 ## Where to see refusals
 

@@ -30,7 +30,7 @@ type KnowledgeConfig struct {
 	Engine          string                `yaml:"engine"`
 	Layers          []KnowledgeLayer      `yaml:"layers"`
 	Vaults          []VaultConfig         `yaml:"vaults"`
-	GitSources      []GitSourceConfigYAML `yaml:"git_sources"`
+	GitSources      []GitSourceConfigYAML `yaml:"git_sources,omitempty"`
 	Documents       []DocSourceConfigYAML `yaml:"documents"`
 	Connectors      []KnowledgeConnector  `yaml:"connectors,omitempty"`
 	Context7        KnowledgeContext7     `yaml:"context7,omitempty"`
@@ -59,6 +59,20 @@ type KnowledgeConfig struct {
 	// AdvisorLLM configures the optional model-ranked advisor pass
 	// (hivecommons/hive#17054). Ignored unless Advisor is true.
 	AdvisorLLM AdvisorLLMConfig `yaml:"advisor_llm,omitempty"`
+	// SidecarAdvise turns on POST /v1/knowledge/advise on the hive's runtime
+	// callback endpoint, so a sidecar-mode runtime gets the mid-task adviser
+	// too (hivecommons/hive#17157). Default false: the route is absent, the
+	// hive does not advertise it, and a sidecar runtime runs without the
+	// advisor as before. Ignored unless Enabled and Advisor are true; the
+	// route serves whichever chain the hive runs in-process (phase 1, with
+	// the advisor_llm ranking pass when configured).
+	SidecarAdvise bool `yaml:"sidecar_advise,omitempty"`
+	// GitSourcesDisconnected records that an operator disconnected a git
+	// source from the dashboard, so the boot-time seed of the primary repo's
+	// knowledge dir (seedKnowledgeGitSource) stays off once the list is empty.
+	// GitSources is omitempty, so a save of a list nobody set writes no key
+	// and an empty list means "never configured" (hivecommons/hive#20173).
+	GitSourcesDisconnected bool `yaml:"git_sources_disconnected,omitempty"`
 }
 
 // PublicKnowledgeConfig is the dashboard-persisted owner override for the
@@ -133,7 +147,13 @@ const (
 	DefaultKnowledgePrimerMaxFacts      = 25
 	DefaultKnowledgePrimerMaxBytes      = 8192
 	DefaultKnowledgePrimerMergeStrategy = "precedence"
-	DefaultKnowledgeAdvisorMaxPerKick   = 3
+	DefaultKnowledgePrimerMMRLambda     = 0.7
+	// DefaultKnowledgePrimerMaxAgeDays matches the freshness bucket the
+	// knowledge confidence scoring already uses (<180d), so the primer's
+	// aging gate (hivecommons/hive#23961) ages on the same clock the search
+	// layer scores rather than introducing a second threshold.
+	DefaultKnowledgePrimerMaxAgeDays  = 180
+	DefaultKnowledgeAdvisorMaxPerKick = 3
 )
 
 // KnowledgeSchedules are the schedule values the bead synthesizer, curator
@@ -207,6 +227,11 @@ func ValidateKnowledgePipeline(k KnowledgeConfig) error {
 			return fmt.Errorf("%s must be between 0 and 1", f.field)
 		}
 	}
+	// mmr_lambda 0 means "use the default"; anything else must be a usable
+	// trade-off, so 0 is excluded from the valid range.
+	if v := k.Primer.MMRLambda; v != 0 && (v < 0 || v > 1) {
+		return fmt.Errorf("knowledge.primer.mmr_lambda must be 0 (default) or between 0 and 1")
+	}
 	type intField struct {
 		field string
 		v     int
@@ -217,6 +242,7 @@ func ValidateKnowledgePipeline(k KnowledgeConfig) error {
 		{"knowledge.code_maps.max_bytes", k.CodeMaps.MaxBytes},
 		{"knowledge.primer.max_facts", k.Primer.MaxFacts},
 		{"knowledge.primer.max_bytes", k.Primer.MaxBytes},
+		{"knowledge.primer.max_age_days", k.Primer.MaxAgeDays},
 	}
 	if rp := k.BeadSynthesizer.RetentionPolicy; rp != nil {
 		ints = append(ints,
@@ -314,10 +340,23 @@ type KnowledgePrimer struct {
 	MaxFacts      int      `yaml:"max_facts"`
 	Priority      []string `yaml:"priority"`
 	MergeStrategy string   `yaml:"merge_strategy"`
+	// MaxAgeDays is the knowledge-aging threshold (hivecommons/hive#23961):
+	// an approved entry whose provenance (verified_at, a source date, or the
+	// page's update time) is older than this many days is no longer injected
+	// into an agent kick as plain fact. It stays in the store, searchable,
+	// marked stale with its date and ranked after fresh entries. Zero takes
+	// DefaultKnowledgePrimerMaxAgeDays (180, the freshness bucket the search
+	// layer already scores); HIVE_KNOWLEDGE_PRIMER_MAX_AGE_DAYS overrides.
+	MaxAgeDays int `yaml:"max_age_days,omitempty" json:"max_age_days,omitempty"`
 	// MaxBytes caps the rendered knowledge primer per kick; facts past it are
 	// dropped whole and a marker says so. Zero takes the knowledge package
 	// default (8192).
 	MaxBytes int `yaml:"max_bytes"`
+	// MMRLambda is λ in the maximal-marginal-relevance selection the primer
+	// uses to diversify the kick (#22340): higher favors relevance, lower
+	// favors a different source over a restatement. Zero takes the knowledge
+	// package default (0.7); otherwise it must lie in (0, 1].
+	MMRLambda float64 `yaml:"mmr_lambda"`
 }
 
 // KnowledgeAgentScope is one `knowledge.agent_scopes` entry. Each field is an
@@ -384,6 +423,13 @@ func (c *Config) KnowledgeAdvisorEnabledFor(agent string) bool {
 		}
 	}
 	return true
+}
+
+// KnowledgeSidecarAdviseEnabled reports whether the hive serves the sidecar
+// knowledge-advise route: knowledge, the advisor and knowledge.sidecar_advise
+// are all on. knowledge.sidecar_advise itself defaults off.
+func (c *Config) KnowledgeSidecarAdviseEnabled() bool {
+	return c != nil && c.Knowledge.Enabled && c.Knowledge.Advisor && c.Knowledge.SidecarAdvise
 }
 
 func (c *Config) KnowledgeAgentScope(agent string) (KnowledgeAgentScope, bool) {

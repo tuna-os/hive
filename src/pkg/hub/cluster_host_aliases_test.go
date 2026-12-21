@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"text/template"
+
+	"github.com/hivecommons/hive/pkg/hub/clusterconfig"
 )
 
 func renderManifestWithHostAliases(t *testing.T, aliases []ClusterHostAlias) string {
@@ -92,10 +94,10 @@ func TestNormalizeClusterHostAliases(t *testing.T) {
 
 func TestValidateClusterEntriesKeepsClusterOnBadHostAliases(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
-	got := validateClusterEntries([]ClusterConfig{
-		{ID: "bad", InCluster: true, Domain: "x.example",
+	got := normalizeClusterEntries(map[string]clusterconfig.ClusterConfig{
+		"bad": {ID: "bad", InCluster: true, Domain: "x.example",
 			HostAliases: []ClusterHostAlias{{IP: "nope", Hostnames: []string{"a"}}}},
-		{ID: "good", InCluster: true, Domain: "x.example",
+		"good": {ID: "good", InCluster: true, Domain: "x.example",
 			HostAliases: []ClusterHostAlias{{IP: "10.1.2.3", Hostnames: []string{"A.Example"}}}},
 	}, logger)
 	bad, ok := got["bad"]
@@ -309,7 +311,7 @@ func TestHostAliasesForHeartbeat(t *testing.T) {
 
 func TestSelfServiceFenceWithholdsHostAliases(t *testing.T) {
 	resp := &HeartbeatResponse{OK: true, HostAliases: testGHEHostAliases()}
-	withheld := fenceSelfServiceHeartbeatResponse(resp, SelfServiceHiveIDPrefix+"alice-hive")
+	withheld := fenceSelfServiceHeartbeatResponse(resp, SelfServiceHiveIDPrefix+"alice-hive", nil)
 	if resp.HostAliases != nil || !strings.Contains(strings.Join(withheld, ","), "HostAliases") {
 		t.Fatalf("self-service hive must not receive host_aliases: withheld=%v resp=%+v", withheld, resp.HostAliases)
 	}

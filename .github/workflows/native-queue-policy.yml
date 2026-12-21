@@ -1,8 +1,13 @@
 name: Native queue policy
 
 on:
-  pull_request_target:
-    branches: [v5, v6]
+  # Plain pull_request, not pull_request_target: GitHub blocks the latter by
+  # default on public repositories from 2026-12-02. This workflow only reads,
+  # and it always checks out the trusted base ref below, never PR code. The
+  # accepted events are listed in native-queue-policy.cjs (PR_EVENTS), which
+  # still accepts earlier pull_request_target runs on the same head.
+  pull_request:
+    branches: [v5, v6, v7]
     types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
   merge_group:
     types: [checks_requested]
@@ -14,7 +19,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request_target' && github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   # Serialise per PR but never cancel: the evidence wait below runs up to
   # 22.5 min, and every stage-label flip re-fires this workflow. With
   # cancel-in-progress the check could never reach a verdict on a PR the
@@ -25,15 +30,28 @@ concurrency:
 jobs:
   policy:
     name: native-queue-policy
+    env:
+      # App bot login whose `verify PR contents` commit status counts as
+      # evidence. Since pr-verifier.yml was retired (#19040) that status is
+      # the only evidence a new head gets.
+      #
+      # Fork-originated `pull_request` runs never receive repository
+      # variables, so this is empty for them (#21074). The script then falls
+      # back to the checked-in `.github/hive-pr-gate.json` from the trusted
+      # base checkout (HIVE_PR_GATE_CONFIG overrides the path; the env var
+      # here wins when set). Blank in both means the hive status provider is
+      # not configured, never "accept any creator". The login is compared
+      # exactly, never as a wildcard.
+      HIVE_PR_GATE_CREATOR_LOGIN: ${{ vars.HIVE_PR_GATE_CREATOR_LOGIN }}
     # Read-only, GitHub-hosted: do not run candidate code with write credentials
     # or put fork/group policy scripts on a privileged self-hosted runner.
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (contains(format(',{0},', vars.HIVE_HOSTED_TO_POOL), ',native-queue-policy,') || contains(format(',{0},', vars.HIVE_HOSTED_TO_POOL), ',all,')) && fromJSON(vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A group's candidates must not supply their own evidence validator.
-          # PR-target checks out the base branch head (trusted base code, never candidate
+          # PR runs check out the base branch head (trusted base code, never candidate
           # code); the PR's recorded base.sha lags the branch and can predate these scripts.
           ref: ${{ github.event.merge_group.base_sha || format('refs/heads/{0}', github.event.pull_request.base.ref) }}
           persist-credentials: false
@@ -44,7 +62,11 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const { isCosmeticLabelFlip, replayLastVerdict, isTransientAPIError } = require('./.github/scripts/native-queue-policy.cjs');
+            const policy = require('./.github/scripts/native-queue-policy.cjs');
+            const { isCosmeticLabelFlip, replayLastVerdict, isTransientAPIError } = policy;
+            // The validator comes from the trusted base, which can predate
+            // held verdicts: without the export nothing is ever held.
+            const isHeldVerdict = typeof policy.isHeldVerdict === 'function' ? policy.isHeldVerdict : () => false;
             let cosmetic = isCosmeticLabelFlip(context);
             if (cosmetic) {
               core.info('Label "' + context.payload.label.name + '" is not read by the policy; replaying the last completed verdict instead of waiting for evidence.');
@@ -56,6 +78,10 @@ jobs:
                   // pinning that verdict onto every later cosmetic flip.
                   core.info('No successful native-queue-policy run on this head to replay; running the full evidence wait.');
                   cosmetic = false;
+                } else if (isHeldVerdict(replayed)) {
+                  // Held, not failed: a notice, never a red check.
+                  core.notice(replayed);
+                  await core.summary.addHeading('Held: evidence green, not admitted').addRaw(replayed).write();
                 } else {
                   core.info(replayed);
                 }
@@ -74,12 +100,25 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const { evaluate, PendingEvidence, ProviderUnavailable, ProviderVerdict } = require('./.github/scripts/native-queue-policy.cjs');
+            const policy = require('./.github/scripts/native-queue-policy.cjs');
+            const { evaluate, PendingEvidence, ProviderUnavailable, ProviderVerdict } = policy;
+            // The validator comes from the trusted base, which can predate
+            // held verdicts: without the export nothing is ever held.
+            const isHeldVerdict = typeof policy.isHeldVerdict === 'function' ? policy.isHeldVerdict : () => false;
             const attempts = 90;
             const intervalMs = 15000;
             for (let attempt = 0; attempt < attempts; attempt++) {
               try {
-                core.info(await evaluate({github, context}));
+                const verdict = await evaluate({github, context});
+                if (isHeldVerdict(verdict)) {
+                  // A hold is PR state, not a CI failure: the evidence is
+                  // green, so the check passes and says it is held. Holds
+                  // still block landing; every merge-group run re-checks them.
+                  core.notice(verdict);
+                  await core.summary.addHeading('Held: evidence green, not admitted').addRaw(verdict).write();
+                } else {
+                  core.info(verdict);
+                }
                 return;
               } catch (error) {
                 if (error instanceof ProviderUnavailable) {

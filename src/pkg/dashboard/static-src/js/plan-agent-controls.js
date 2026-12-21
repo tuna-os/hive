@@ -606,6 +606,7 @@
     async function switchCli(agent, backend) {
       if (!backend) return;
       const label = isInferenceBackendName(backend) ? 'method' : 'CLI';
+      const focusSnap = agentFocusSnapshot(document.activeElement);
       const toast = showToast(`Switching ${agent} ${label} → ${backend} (restarting session)...`, 'info', true);
       const res = await fetch(`/api/switch/${agent}/${backend}`, { method: 'POST' });
       const data = await res.json();
@@ -626,44 +627,54 @@
         dismissToast(toast, `Switch failed: ${data.error || 'unknown'}`, 'error');
         return;
       }
-      dismissToast(toast, `${agent} ${label} → ${backend} (session restarted)`, 'success');
+      dismissToast(toast, data.applied === false && data.message ? `${agent} ${label} → ${backend}: ${data.message}` : `${agent} ${label} → ${backend} (session restarted)`, 'success');
+      // The server rewrote a model id the new backend's CLI would reject
+      // (claude-sonnet-5.5 carried onto claude, claude-sonnet-5-5 onto
+      // copilot): say so.
+      if (data.warning) showToast(data.warning, 'warning');
       // The selection is saved; if its backing config is missing, land the
       // user on the Settings tab that fixes it (never blocks).
       maybeOpenMethodConfig(backend);
-      await updateModelDropdown(agent, backend);
-      if (window._lastAgents) {
-        const a = window._lastAgents.find(x => x.name === agent);
-        if (a) { a.cli = backend; renderAgents(window._lastAgents); }
-      }
-      // Reflect the switch everywhere it is shown (focused detail panel,
-      // cadence-matrix method column), then confirm against the server.
-      ocRenderAgentDetail();
-      const lastData = window._lastStatus || {};
-      renderGovernor(lastData.governor || {}, lastData.cadenceMatrix || [], lastData);
+      await updateModelDropdown(agent, backend, focusSnap);
+      // #18906: hold the operator's scroll position, focus and the agent's place
+      // in the list across the re-render; a setting change never re-sorts.
+      withAgentViewportPreserved(agent, () => {
+        if (window._lastAgents) {
+          const a = window._lastAgents.find(x => x.name === agent);
+          if (a) { a.cli = backend; renderAgents(window._lastAgents); }
+        }
+        // Reflect the switch everywhere it is shown (focused detail panel,
+        // cadence-matrix method column), then confirm against the server.
+        ocRenderAgentDetail();
+        const lastData = window._lastStatus || {};
+        renderGovernor(lastData.governor || {}, lastData.cadenceMatrix || [], lastData);
+      }, focusSnap);
       fetch('/api/status').then(r => r.json()).then(render).catch(() => {});
     }
 
-    async function updateModelDropdown(agent, backend) {
+    async function updateModelDropdown(agent, backend, focusSnap) {
       const modelSelects = document.querySelectorAll(`select[data-change-action="switchModel"][data-agent="${agent}"]`);
       const isInference = isInferenceBackendName(backend);
       const isCli = CLI_BACKENDS.includes(backend);
       if (isInference || isCli) {
-        modelSelects.forEach(sel => {
+        // Disabling a focused <select> drops focus to the document body, and the option
+        // swap resizes it; both are re-pinned so the page does not move (#18906).
+        withAgentViewportPreserved(agent, () => modelSelects.forEach(sel => {
           sel.innerHTML = '<option value="">loading models…</option>';
           sel.disabled = true;
-        });
+        }), focusSnap);
         const models = isInference ? await fetchInferenceModels(canonicalInferenceBackendName(backend)) : (await fetchBackendsConfig(), modelsForBackend(backend));
-        modelSelects.forEach(sel => {
+        withAgentViewportPreserved(agent, () => modelSelects.forEach(sel => {
           sel.innerHTML = '<option value="">model ▾</option>' +
             models.map(m => `<option value="${m.value}">${m.label}</option>`).join('');
           sel.disabled = false;
           applyModelNoticeTitle(sel, backend);
-        });
+        }), focusSnap);
       } else {
-        modelSelects.forEach(sel => {
+        withAgentViewportPreserved(agent, () => modelSelects.forEach(sel => {
           sel.innerHTML = '<option value="">model ▾</option>' +
             KNOWN_MODELS.map(m => `<option value="${m.value}">${m.label}</option>`).join('');
-        });
+        }), focusSnap);
       }
     }
 
@@ -695,20 +706,31 @@
 
     async function switchModel(agent, model) {
       if (!model) return;
+      const focusSnap = agentFocusSnapshot(document.activeElement);
       const toast = showToast(`Switching ${agent} model → ${model} (restarting session)...`, 'info', true);
       const res = await fetch(`/api/model/${agent}/${encodeURIComponent(model)}`, { method: 'POST' });
       const data = await res.json();
       if (!data.ok) { dismissToast(toast, `Model switch failed: ${data.error || 'unknown'}`, 'error'); return; }
-      dismissToast(toast, `${agent} model → ${model} (session restarted)`, 'success');
-      if (window._lastAgents) {
-        const a = window._lastAgents.find(x => x.name === agent);
-        if (a) { a.model = model; renderAgents(window._lastAgents); }
-      }
-      // Reflect the switch everywhere it is shown (focused detail panel,
-      // cadence-matrix model column), then confirm against the server.
-      ocRenderAgentDetail();
-      const lastData = window._lastStatus || {};
-      renderGovernor(lastData.governor || {}, lastData.cadenceMatrix || [], lastData);
+      // A change saved for an agent that is not running restarts nothing: show
+      // the server's "saved; applies when <agent> starts" instead (#18905).
+      // The server may store a different spelling than was picked (a Claude
+      // id in the other CLI's convention is saved in this backend's); show
+      // what was saved.
+      if (data.model) model = data.model;
+      dismissToast(toast, data.applied === false && data.message ? `${agent} model → ${model}: ${data.message}` : `${agent} model → ${model} (session restarted)`, 'success');
+      if (data.warning) showToast(data.warning, 'warning');
+      // #18906: hold scroll position, focus and list order across the re-render.
+      withAgentViewportPreserved(agent, () => {
+        if (window._lastAgents) {
+          const a = window._lastAgents.find(x => x.name === agent);
+          if (a) { a.model = model; renderAgents(window._lastAgents); }
+        }
+        // Reflect the switch everywhere it is shown (focused detail panel,
+        // cadence-matrix model column), then confirm against the server.
+        ocRenderAgentDetail();
+        const lastData = window._lastStatus || {};
+        renderGovernor(lastData.governor || {}, lastData.cadenceMatrix || [], lastData);
+      }, focusSnap);
       fetch('/api/status').then(r => r.json()).then(render).catch(() => {});
     }
 
@@ -718,16 +740,19 @@
     // confirm against the server. "default" clears the stored effort.
     async function switchEffort(agent, effort) {
       if (!effort) return;
+      const focusSnap = agentFocusSnapshot(document.activeElement);
       const toast = showToast(`Switching ${agent} reasoning effort → ${effort} (restarting session)...`, 'info', true);
       const res = await fetch(`/api/effort/${agent}/${encodeURIComponent(effort)}`, { method: 'POST' });
       const data = await res.json();
       if (!data.ok) { dismissToast(toast, `Effort switch failed: ${data.error || 'unknown'}`, 'error'); return; }
       dismissToast(toast, `${agent} reasoning effort → ${effort} (session restarted)`, 'success');
-      if (window._lastAgents) {
-        const a = window._lastAgents.find(x => x.name === agent);
-        if (a) { a.reasoningEffort = effort === 'default' ? '' : effort; renderAgents(window._lastAgents); }
-      }
-      ocRenderAgentDetail();
+      withAgentViewportPreserved(agent, () => {
+        if (window._lastAgents) {
+          const a = window._lastAgents.find(x => x.name === agent);
+          if (a) { a.reasoningEffort = effort === 'default' ? '' : effort; renderAgents(window._lastAgents); }
+        }
+        ocRenderAgentDetail();
+      }, focusSnap);
       fetch('/api/status').then(r => r.json()).then(render).catch(() => {});
     }
 
@@ -773,7 +798,7 @@
     const ACMM_LEVEL_NAMES = {0:'Prerequisites not met',1:'Inception',2:'Advisory',3:'Quality-Gated',4:'Security-Aware',5:'Semi-Autonomous',6:'Autonomous'};
     const ACMM_LEVEL_DESCRIPTIONS = {
       0: 'Foundational tooling: test suites, CI/CD, templates, and code style enforcement.',
-      2: 'AI agents receive explicit instructions via CLAUDE.md, copilot-instructions, cursor rules, and prompt catalogs.',
+      2: 'AI agents receive explicit instructions via an agent instruction file (AGENTS.md, CLAUDE.md, copilot-instructions, or cursor rules) and prompt catalogs.',
       3: 'PR acceptance metrics, review rubrics, quality dashboards, and safety model enforcement are in place.',
       4: 'Self-tuning QA, nightly compliance, automated review application, AI-fix workflows, and session continuity.',
       5: 'GitHub Actions AI integration, auto-QA self-tuning, public metrics, policy-as-code, and reflection logs.',
@@ -788,10 +813,7 @@
       'acmm:prereq-contrib-guide': 'A contributing guide that tells agents (and humans) the project\'s conventions, branching model, and review process.',
       'acmm:prereq-code-style': 'A linter/formatter config (ESLint, Prettier, golangci-lint, Ruff) so agents produce code matching project style.',
       'acmm:prereq-coverage-gate': 'A coverage threshold that prevents agents from merging changes that reduce test coverage.',
-      'acmm:claude-md': 'CLAUDE.md gives Claude Code project-specific instructions — conventions, forbidden patterns, preferred libraries.',
-      'acmm:copilot-instructions': 'Copilot instructions file that customizes GitHub Copilot\'s suggestions for this repo.',
-      'acmm:agents-md': 'AGENTS.md documents which AI agents work on the repo, their roles, and coordination rules.',
-      'acmm:cursor-rules': 'Cursor rules file that configures Cursor IDE\'s AI behavior for this project.',
+      'acmm:agent-instructions': 'Any one agent instruction file (AGENTS.md, CLAUDE.md, Copilot instructions, or Cursor rules) gives coding agents project-specific conventions and constraints.',
       'acmm:prompts-catalog': 'A catalog of reusable prompts/commands that agents can invoke for common tasks.',
       'acmm:editor-config': 'EditorConfig ensures consistent formatting (indentation, line endings) across all editors and agents.',
       'acmm:simple-skills': 'Custom skills/commands that extend agent capabilities with project-specific automation.',
@@ -806,13 +828,13 @@
       'acmm:structural-gates': 'Structural gates in settings that require human approval for risky operations.',
       'acmm:auto-qa-tuning': 'Auto-QA that self-tunes thresholds based on historical pass/fail patterns.',
       'acmm:nightly-compliance': 'Nightly compliance checks that catch drift, stale dependencies, or broken links.',
-      'acmm:copilot-review-apply': 'Automated application of review feedback — agents fix issues flagged in reviews.',
+      'acmm:copilot-review-apply': 'Automated application of review feedback. Detected by file name only: .github/workflows/copilot-review-apply.yml, apply-copilot.yml, ai-fix.yml or auto-review.yml (content is not read). Such a workflow takes reviewer text as model input and needs a token that can push. Hive\'s review-fix loop also passes this item, or declare a .acmm.yml waiver.',
       'acmm:auto-label': 'Automated issue/PR labeling that routes work to the right agents or reviewers.',
       'acmm:ai-fix-workflow': 'An AI-fix-requested workflow that assigns labeled issues to agents for automated resolution.',
       'acmm:tier-classifier': 'Change classification that categorizes PRs by risk level (trivial, standard, critical).',
       'acmm:security-ai-md': 'An AI security policy documenting how agents handle secrets, auth, and sensitive data.',
       'acmm:session-continuity': 'Session continuity files that let agents resume work across multiple sessions.',
-      'acmm:cross-session-knowledge': 'A knowledge base that persists learnings across agent sessions and contributors.',
+      'acmm:cross-session-knowledge': 'A knowledge base that persists learnings across agent sessions and contributors. Hive indexes Markdown facts in docs/knowledge/ at boot when knowledge.git_sources is unset.',
       'acmm:github-actions-ai': 'GitHub Actions integration that triggers AI agents for reviews, fixes, or issue triage.',
       'acmm:auto-qa-self-tuning': 'Auto-QA with self-tuning — thresholds and rules adapt based on project history.',
       'acmm:public-metrics': 'Publicly visible metrics that show agent contribution quality and project health.',
@@ -831,11 +853,8 @@
       'aef:cross-tool-config': 'Cross-tool agent config so multiple AI tools share the same project conventions.',
       'aef:change-classification': 'Change classification docs that define risk tiers for different types of modifications.'
     };
-    let _acmmEvalData = null;
-    let _acmmSelectedRepo = null; // null = aggregate view
-    const _acmmOpenedIssues = {}; // key: "repo:criterionId" → {number, url, identifier, tracker}
-    // Where "Open Issue" files: null = the server's configured default
-    // (governor.acmm.issue_tracker), else 'github' | 'linear' chosen in the
-    // level dialog's selector. Only offered when the work source is Linear.
-    let _acmmTracker = null;
+    // Shared ACMM mutable state (_acmmEvalData, _acmmSelectedRepo,
+    // _acmmOpenedIssues, _acmmTracker) is declared in js/acmm-state.js, which
+    // loads before the first reader. It must not be declared here: this file
+    // is concatenated after js/sections.js, which reads the state.
 

@@ -8,12 +8,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/proxy"
-	cruxruntime "github.com/hivecommons/hive/crux/runtime"
-	"github.com/hivecommons/hive/crux/toolapprove"
-	"github.com/hivecommons/hive/crux/trajectory"
-	"github.com/hivecommons/hive/crux/watchdog"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/proxy"
+	cruxruntime "github.com/hivecommons/crux/runtime"
+	"github.com/hivecommons/crux/sessiontaint"
+	"github.com/hivecommons/crux/toolapprove"
+	"github.com/hivecommons/crux/trajectory"
+	"github.com/hivecommons/crux/watchdog"
 	"github.com/hivecommons/hive/pkg/advisory"
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/claims"
@@ -23,6 +24,7 @@ import (
 	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/dashboard/collect"
 	"github.com/hivecommons/hive/pkg/dashchat"
+	"github.com/hivecommons/hive/pkg/datajanitor"
 	"github.com/hivecommons/hive/pkg/defsrc"
 	"github.com/hivecommons/hive/pkg/effects"
 	"github.com/hivecommons/hive/pkg/forgestate"
@@ -31,10 +33,12 @@ import (
 	"github.com/hivecommons/hive/pkg/governor"
 	"github.com/hivecommons/hive/pkg/hub/spoke"
 	"github.com/hivecommons/hive/pkg/inbox"
+	"github.com/hivecommons/hive/pkg/issuewriting"
 	"github.com/hivecommons/hive/pkg/knowledge"
 	"github.com/hivecommons/hive/pkg/knowledge/connector"
 	"github.com/hivecommons/hive/pkg/mailallow"
 	"github.com/hivecommons/hive/pkg/meetings"
+	"github.com/hivecommons/hive/pkg/meetings/betty"
 	"github.com/hivecommons/hive/pkg/meetings/live"
 	"github.com/hivecommons/hive/pkg/meetings/schedule"
 	"github.com/hivecommons/hive/pkg/mention"
@@ -54,6 +58,7 @@ import (
 	"github.com/hivecommons/hive/pkg/search"
 	"github.com/hivecommons/hive/pkg/snapshot"
 	"github.com/hivecommons/hive/pkg/startrec"
+	"github.com/hivecommons/hive/pkg/taskworkflow"
 	"github.com/hivecommons/hive/pkg/tokens"
 	"github.com/hivecommons/hive/pkg/writeback"
 )
@@ -112,8 +117,17 @@ type boot struct {
 	// tests replace them.
 	configSaveSeq func() uint64
 	saveConfig    func() error
+	// loadConfigForReload reads the config from disk for a reload the
+	// persist path runs itself (hivecommons/hive#19561); nil means
+	// config.LoadWithDashboardOverlay(configPath). Tests replace it.
+	loadConfigForReload func() (*config.Config, error)
 	// sweepConfig is an immutable copy published outside long-running eval IO.
 	sweepConfig atomic.Pointer[config.Config]
+	// sweepConfigStale is set when a config save asks for sweepConfig to be
+	// republished, and cleared by publishSweepConfig. A save made while
+	// another goroutine holds cfgReloadMu leaves it set for that holder to
+	// publish at its next safe point (requestSweepConfigPublish).
+	sweepConfigStale atomic.Bool
 
 	// ghClientLive is the GitHub client provider that long-lived consumers
 	// (collectors, the scheduler's triage commenter) read on every use, and
@@ -124,6 +138,11 @@ type boot struct {
 	// priorArtSearcher is the prior-art gate's Searcher, shared by the
 	// scheduler's park and the issue relay's filing verdict (#13879).
 	priorArtSearcher atomic.Pointer[priorart.Searcher]
+	// issueWriting is the issues.write_for_floor_tier resolver, shared by
+	// the scheduler's filing kicks and the issue relay
+	// (issue_writing_wire.go), so both see the same contributor model list.
+	issueWriting     *issuewriting.Resolver
+	issueWritingOnce sync.Once
 	// searchIndexer is the portfolio search indexer once started
 	// (search.enabled); the prior-art gate's search source reads its
 	// backend through it (#14639).
@@ -145,12 +164,19 @@ type boot struct {
 	startTime time.Time
 	// startID ties hive log lines to this start; startRecord is the start
 	// record (#11945), nil when none could be written.
-	startID          string
-	startRecord      *startrec.Recorder
-	configPath       string
-	logger           *slog.Logger
-	cfg              *config.Config
-	ctx              context.Context
+	startID     string
+	startRecord *startrec.Recorder
+	configPath  string
+	logger      *slog.Logger
+	cfg         *config.Config
+	ctx         context.Context
+	// evalCtx is the context eval cycles run with. It is b.ctx's child and
+	// the signal handler cancels it BEFORE preShutdownHooks run, whereas
+	// b.ctx is canceled only after them, so an in-flight cycle stops making
+	// GitHub calls and writing merge-eligible.json as soon as SIGTERM lands
+	// (hivecommons/hive#24638). Use evalContext(), which falls back to
+	// b.ctx for a boot that never went through bootConfig.
+	evalCtx          context.Context
 	preShutdownHooks shutdownHooks
 	ghAuth           githubAuth
 	ghClient         *github.Client
@@ -158,23 +184,31 @@ type boot struct {
 	// userSessions is the one Sessions runtime behind /api/sessions; the
 	// dashboard dependencies are rebuilt, the runtime (and its workspace
 	// lock) is not. See userSessionRuntime.
-	userSessions                  *cruxruntime.UserSessions
-	ciFailureKicker               *ciFailureKicker
-	gov                           *governor.Governor
-	sched                         *scheduler.Scheduler
-	notifier                      *notify.Notifier
-	repoTargetMisconfigured       func() bool
-	repoTargetIssueMessage        func() string
-	advisoryIssues                map[string]int
-	advisoryStore                 *advisory.Store
-	agentMgr                      hostedRuntime
-	approvalDesk                  *toolapprove.Desk
-	approvalInbox                 *toolapprove.Inbox
-	dashChat                      *dashchat.Bot
-	issueClaims                   *claims.Ledger
-	dashSrv                       *dashboard.Server
+	userSessions            *cruxruntime.UserSessions
+	ciFailureKicker         *ciFailureKicker
+	gov                     *governor.Governor
+	sched                   *scheduler.Scheduler
+	notifier                *notify.Notifier
+	repoTargetMisconfigured func() bool
+	repoTargetIssueMessage  func() string
+	advisoryIssues          map[string]int
+	advisoryStore           *advisory.Store
+	agentMgr                hostedRuntime
+	approvalDesk            *toolapprove.Desk
+	approvalInbox           *toolapprove.Inbox
+	dashChat                *dashchat.Bot
+	issueClaims             *claims.Ledger
+	dashSrv                 *dashboard.Server
+	// agentActivityCh receives activity-driven agent-status broadcast requests
+	// (hivecommons/hive#22386). Buffered to avoid blocking the GitHub relay.
+	agentActivityCh chan struct{}
+	dataJanitor     *datajanitor.Janitor // set by wireDataJanitor; nil until bootCollectors
+	// taskEngine is nil unless workflow.tasks.enabled; it is published to the sandbox relay after the runner starts.
+	taskEngine                    atomic.Pointer[taskworkflow.Engine]
 	writeback                     *writeback.Gate
 	writebackOnce                 sync.Once
+	sessionTaintOnce              sync.Once
+	sessionTaint                  *sessiontaint.Observer
 	beadStores                    map[string]*beads.Store
 	beadStoreLoadFailures         int
 	tokenCollector                *tokens.Collector
@@ -194,6 +228,7 @@ type boot struct {
 	wd                            *watchdog.Reconciler
 	onDemandFromPack              map[string]bool
 	mentionWebhook                http.Handler
+	mentionEvents                 atomic.Pointer[mention.WebhookReceiver]
 	mentionStore                  *mention.Store
 	mentionPollerCancel           context.CancelFunc
 	refreshDashboard              func()
@@ -213,7 +248,6 @@ type boot struct {
 	ownerForHeartbeat             func() string
 	dashboardURLForHeartbeat      func() string
 	dashboardDependencies         func() *dashboard.Dependencies
-	wireSessionPrune              func()
 
 	// bootGitHub
 	appAuthFailure string
@@ -290,8 +324,9 @@ type boot struct {
 	// inferenceSink is the one per-agent inference usage ledger; the proxy
 	// records into it in-process and the hive callback's usage capability
 	// records into it for a sidecar runtime (#14138 stage 4).
-	inferenceSink   *tokens.InferenceSink
-	inferenceSinkMu sync.Mutex
+	inferenceSink     *tokens.InferenceSink
+	inferenceSinkMu   sync.Mutex
+	inferenceActivity func() map[string]time.Time
 
 	// bootHeartbeat
 	reporterName     string
@@ -347,6 +382,9 @@ type boot struct {
 	// sentinelEvents serializes the per-PR sentinel evaluations that
 	// `pull_request` webhooks request (#13379).
 	sentinelEvents *sentinelEventQueue
+	// clankerEvents serializes the clanker-requested policy evaluations that
+	// `pull_request` opened/reopened webhooks request (#23935).
+	clankerEvents *clankerEventQueue
 	// forgeView is the owner/name view over forgeState the automerge lanes
 	// read and sweepTrigger their webhook trigger over it (#13377).
 	forgeView    *github.ForgeStateView
@@ -368,10 +406,18 @@ type boot struct {
 	// opened. The customers sweep reads proven emails from it (#18742).
 	mailAllow *mailallow.Store
 	// customers is the people store behind the Customers section
-	// (hivecommons/hive#18742); nil when customers are off.
-	customers *customersDashboard
+	// (hivecommons/hive#18742); nil when customers are off. Atomic because
+	// a colony.db another process held at boot is attached later, from a
+	// background retry (#22690), while the sweeps read it.
+	customers atomic.Pointer[customersDashboard]
+	// customersEnricher holds the colony providers across enrichment
+	// passes (customers.enrichment); built on first use.
+	customersEnricher *customersEnricher
 	// meetingsLive is the Spektacular live loop (hivecommons/hive#18291).
 	meetingsLive *live.Runner
+	// meetingsGaps is the unanswered-question gap store, shared by the
+	// persona and the dashboard panel (meetings.persona.gaps).
+	meetingsGaps *betty.GapStore
 	// meetingsInboxSrc lists ended meetings in the inbox (#18293).
 	meetingsInboxSrc inbox.Source
 }
@@ -397,4 +443,14 @@ func (d *deferStack) run() {
 	for i := len(d.fns) - 1; i >= 0; i-- {
 		d.fns[i]()
 	}
+}
+
+// evalContext is the context an eval cycle runs with: b.evalCtx, which the
+// signal handler cancels before the shutdown hooks run, or b.ctx when the
+// boot was assembled without bootConfig (tests).
+func (b *boot) evalContext() context.Context {
+	if b.evalCtx != nil {
+		return b.evalCtx
+	}
+	return b.ctx
 }

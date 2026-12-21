@@ -37,11 +37,34 @@ import (
 // Sources (list prices as of this date):
 //   - OpenRouter catalogue: https://openrouter.ai/api/v1/models (automated)
 //   - Anthropic Claude:    https://platform.claude.com/docs/en/about-claude/models/overview
-//   - OpenAI (GPT-5.x):    https://openai.com/api/pricing/
+//   - OpenAI (GPT-5.x):    https://developers.openai.com/api/docs/pricing
 //   - DeepSeek:            https://api-docs.deepseek.com/quick_start/pricing
 //   - Kimi:                https://platform.kimi.ai/docs/pricing/chat
 //   - Meta Llama / Gemini: representative OpenRouter/provider list prices
-const priceTableDate = "2026-11-17"
+const priceTableDate = "2026-12-07"
+
+// LiteLLMCatalogCommit is the full 40-char SHA of the BerriAI/litellm
+// model_prices_and_context_window.json catalog that the checked-in fixture
+// (testdata/litellm-catalog-d9fb72a.json) was fetched from. Update this
+// constant and the fixture together when bumping the catalog baseline.
+//
+// Bump procedure:
+//  1. Pick a new commit SHA from BerriAI/litellm (e.g., latest main).
+//  2. Run: ./scripts/bump-litellm-catalog.sh <full-40-char-SHA>
+//     This verifies the SHA via GitHub API, fetches the catalog JSON,
+//     updates the fixture file, and rewrites this constant.
+//  3. Run the drift report test to see the new baseline:
+//     go test -run TestLiteLLMPriceDriftReport ./src/pkg/tokens -v
+//  4. Optionally update modelPrices entries to align with upstream where desired.
+//  5. Commit both pricing.go and the new fixture together.
+//
+// Fetched from: https://raw.githubusercontent.com/BerriAI/litellm/<SHA>/model_prices_and_context_window.json
+// Verified with:  gh api repos/BerriAI/litellm/commits/<SHA>
+const LiteLLMCatalogCommit = "d9fb72a48650c3688bcaffb7add12a2f057587cc"
+
+// LiteLLMCatalogCommitShort returns the short (7-char) form of the pinned
+// LiteLLM catalog commit, used in fixture filenames.
+func LiteLLMCatalogCommitShort() string { return LiteLLMCatalogCommit[:7] }
 
 // PriceTableDate returns the date the price table was last reconciled with
 // published list prices, so the UI can show "list prices as of <date>".
@@ -107,11 +130,11 @@ var modelPrices = map[string]ModelPrice{
 	// Fable 5.2: $8 in / $40 out; cache read $0.20 (0.025×), cache write $10
 	// (5-minute TTL) — per Anthropic's pricing page, 2026-11-17 (#18753).
 	"claude-fable-5-2": {InputPerMTok: 8.00, OutputPerMTok: 40.00, CacheReadPerMTok: 0.20, CacheWritePerMTok: 10.00},
-	// Sonnet 5.5: $2 in / $10 out; cache read $0.20, cache write $2.50 (1.25×)
-	// — per the Claude Code 2.1.284 changelog ("$2/$10 per Mtok with
-	// $0.20/Mtok cache reads", #9804).
+	// Sonnet 5.5: $2 in / $10 out; cache read $0.10, cache write $2.50 (1.25×)
+	// per Anthropic's pricing page, checked 2026-11-30 (first recorded from
+	// the Claude Code 2.1.284 changelog, #9804).
 	"claude-sonnet-5-5": {InputPerMTok: 2.00, OutputPerMTok: 10.00, CacheReadPerMTok: 0.10, CacheWritePerMTok: 2.50},
-	// Sonnet tier: $3 in / $15 out; cache read $0.30, cache write $3.75.
+	// Sonnet 5: $2 in / $10 out; cache read $0.20, cache write $2.50.
 	"claude-sonnet-5":   {InputPerMTok: 2.00, OutputPerMTok: 10.00, CacheReadPerMTok: 0.20, CacheWritePerMTok: 2.50},
 	"claude-sonnet-4-6": {InputPerMTok: 3.00, OutputPerMTok: 15.00, CacheReadPerMTok: 0.30, CacheWritePerMTok: 3.75},
 	"claude-sonnet-4-5": {InputPerMTok: 3.00, OutputPerMTok: 15.00, CacheReadPerMTok: 0.30, CacheWritePerMTok: 3.75},
@@ -135,7 +158,7 @@ var modelPrices = map[string]ModelPrice{
 	"gpt-5-4-mini": {InputPerMTok: 0.75, OutputPerMTok: 4.50, CacheReadPerMTok: 0.075, CacheWritePerMTok: 0.75},
 	"gpt-5-mini":   {InputPerMTok: 0.25, OutputPerMTok: 2.00, CacheReadPerMTok: 0.025, CacheWritePerMTok: 0.25},
 	// Codex variants inherit the flagship GPT-5.x rate.
-	"gpt-5-6-sol":         {InputPerMTok: 4.00, OutputPerMTok: 20.00, CacheReadPerMTok: 0.40, CacheWritePerMTok: 5.00},
+	"gpt-5-6-sol":         {InputPerMTok: 5.50, OutputPerMTok: 33.00, CacheReadPerMTok: 0.55, CacheWritePerMTok: 6.875},
 	"gpt-5-6-terra":       {InputPerMTok: 2.00, OutputPerMTok: 12.00, CacheReadPerMTok: 0.20, CacheWritePerMTok: 2.50},
 	"gpt-5-6-luna":        {InputPerMTok: 0.20, OutputPerMTok: 1.20, CacheReadPerMTok: 0.02, CacheWritePerMTok: 0.25},
 	"gpt-5-3-codex-spark": {InputPerMTok: 1.25, OutputPerMTok: 10.00, CacheReadPerMTok: 0.125, CacheWritePerMTok: 1.25},
@@ -195,16 +218,26 @@ var modelPrices = map[string]ModelPrice{
 	"gemini-3-1-pro-preview":  {InputPerMTok: 2.00, OutputPerMTok: 12.00, CacheReadPerMTok: 0.20, CacheWritePerMTok: 2.00},
 	"gemini-3-1-pro-high":     {InputPerMTok: 2.00, OutputPerMTok: 12.00, CacheReadPerMTok: 0.20, CacheWritePerMTok: 2.00},
 	"gemini-3-1-pro-low":      {InputPerMTok: 2.00, OutputPerMTok: 12.00, CacheReadPerMTok: 0.20, CacheWritePerMTok: 2.00},
+	// Gemini 3.8 Flash (offered by geminiStaticModels since #19520): Google's
+	// paid-tier list price on ai.google.dev/gemini-api/docs/pricing, checked
+	// 2026-11-30 ($0.75 in / $3.75 out / $0.075 cached). OpenRouter quotes
+	// 0.825 / 4.125; the vendor page wins. Google lists a rise to $1.50 / $7.50
+	// / $0.15 from 2027-01-01, which needs a hand edit then.
+	"gemini-3-8-flash": {InputPerMTok: 0.75, OutputPerMTok: 3.75, CacheReadPerMTok: 0.075, CacheWritePerMTok: 0.75},
 
-	// ---- Other Copilot/AGY selectors with no separately published price ----
-	// These reuse the closest sibling tier so every offered dropdown value has
-	// a deterministic price entry instead of relying on the coarse fallback.
-	"grok-4-5":                 {InputPerMTok: 2.00, OutputPerMTok: 6.00, CacheReadPerMTok: 0.30, CacheWritePerMTok: 2.00},
-	"kimi-k3":                  {InputPerMTok: 3.00, OutputPerMTok: 15.00, CacheReadPerMTok: 0.30, CacheWritePerMTok: 3.00},
-	"kimi-k2-7-code":           {InputPerMTok: 0.60, OutputPerMTok: 3.50, CacheReadPerMTok: 0.16, CacheWritePerMTok: 0.60},
+	// ---- Other Copilot/AGY selectors ----
+	// Grok 4.5 and the two Kimi rows carry their vendors' published prices.
+	// The rest have no separately published price and reuse the closest
+	// sibling tier so every offered dropdown value has a deterministic price
+	// entry instead of relying on the coarse fallback.
+	"grok-4-5": {InputPerMTok: 2.00, OutputPerMTok: 6.00, CacheReadPerMTok: 0.30, CacheWritePerMTok: 2.00},
+	"kimi-k3":  {InputPerMTok: 3.00, OutputPerMTok: 15.00, CacheReadPerMTok: 0.30, CacheWritePerMTok: 3.00},
+	// Kimi K2.7 Code: platform.kimi.ai/docs/pricing/chat, checked 2026-11-30
+	// ($0.95 in / $4.00 out / $0.19 cached); OpenRouter quotes 0.60 / 3.00.
+	"kimi-k2-7-code":           {InputPerMTok: 0.95, OutputPerMTok: 4.00, CacheReadPerMTok: 0.19, CacheWritePerMTok: 0.95},
 	"mai-code-1-flash-picker":  {InputPerMTok: 0.25, OutputPerMTok: 2.00, CacheReadPerMTok: 0.025, CacheWritePerMTok: 0.25},
 	"claude-opus-4-6-thinking": {InputPerMTok: 5.00, OutputPerMTok: 25.00, CacheReadPerMTok: 0.50, CacheWritePerMTok: 6.25},
-	"gpt-oss-120b-medium":      {InputPerMTok: 0.15, OutputPerMTok: 0.60, CacheReadPerMTok: 0.075, CacheWritePerMTok: 0.15},
+	"gpt-oss-120b-medium":      {InputPerMTok: 0.09, OutputPerMTok: 0.36, CacheReadPerMTok: 0.075, CacheWritePerMTok: 0.09},
 }
 
 // normalizeModelID canonicalizes a model id so the price table can be keyed
@@ -307,7 +340,7 @@ func FallbackPrice(model string) (ModelPrice, bool) {
 	switch {
 	case id == "":
 		return tierMid, false
-	case strings.Contains(id, "mini") || strings.Contains(id, "flash") ||
+	case hasIDSegment(id, "mini") || strings.Contains(id, "flash") ||
 		strings.Contains(id, "haiku") || strings.Contains(id, "lite") ||
 		strings.Contains(id, "small") || strings.Contains(id, "nano"):
 		return tierCheap, false
@@ -319,6 +352,18 @@ func FallbackPrice(model string) (ModelPrice, bool) {
 		// Unknown mid-size (most GPT-5.x/codex/sonnet-class ids land here).
 		return tierMid, false
 	}
+}
+
+// hasIDSegment reports whether seg is a whole dash-separated segment of a
+// normalized id ("gpt-5-mini", "o4-mini"). A plain substring check is wrong for
+// "mini" because every Gemini id contains it ("ge-mini").
+func hasIDSegment(id, seg string) bool {
+	for _, part := range strings.Split(id, "-") {
+		if part == seg {
+			return true
+		}
+	}
+	return false
 }
 
 // EstimateCostUSD computes the estimated dollar cost for the given token counts.

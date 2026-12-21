@@ -201,8 +201,13 @@ type ContributorLanePolicy struct {
 	// RequireReviewerVerdict gates on ContributorLaneVerdict when a reviewer
 	// is configured.
 	RequireReviewerVerdict bool
-	Repos                  map[string]bool
-	ExcludeLabels          map[string]bool
+	// TrustedApprovalSatisfies is review.trusted_approval_satisfies: a
+	// trusted merger's APPROVED review on the head stands in for a reviewer
+	// verdict the swarm has not written (none, or incomplete) for it
+	// (trustedApprovalStandsInForVerdict, hivecommons/hive#24888).
+	TrustedApprovalSatisfies bool
+	Repos                    map[string]bool
+	ExcludeLabels            map[string]bool
 	// RequireTiers is the set of contributor tiers (lower-case) whose
 	// verified claim makes a PR eligible. Empty admits nobody.
 	RequireTiers map[string]bool
@@ -369,6 +374,21 @@ func (c *Engine) headGreenSince(ctx context.Context, owner, repo, sha string) ti
 	return latest
 }
 
+// soakFirstGreen records that the head is green at now and returns when its
+// soak started. A head this process has not seen green yet is seeded from
+// headGreenSince, so a pod restart or upgrade does not restart an open soak:
+// the lane's own soak (hivecommons/hive#12726), and the soak the human route
+// shows as 060 on a head the lane refuses before its soak step (no linked
+// issue, author association, auto-merge off). Unseeded, every restart sent
+// those heads from 090 back to 060 for a full window, all at once.
+func (c *Engine) soakFirstGreen(ctx context.Context, owner, repo string, number int, headSHA string, now time.Time) time.Time {
+	var greenSince time.Time
+	if _, seen := c.contributorSoak.FirstGreen(owner, repo, number, headSHA); !seen {
+		greenSince = c.headGreenSince(ctx, owner, repo, headSHA)
+	}
+	return c.contributorSoak.observeGreenSince(contributorSoakKey(owner, repo, number, headSHA), now, greenSince)
+}
+
 func (c *Engine) currentContributorLanePolicy() ContributorLanePolicy {
 	if c == nil || c.contributorLanePolicy == nil {
 		return ContributorLanePolicy{}
@@ -419,6 +439,11 @@ func (c *Engine) SweepContributorLaneAutoMerges(ctx context.Context, opts AutoMe
 	}
 	ctx = contextWithExpectedCheckCache(ctx, newExpectedCheckCache())
 	ctx = contextWithLaneMergedBranches(ctx)
+	if opts.SelfAuthoredLaneActive {
+		// The promotion lane runs this pass, so a branch-promotion pull
+		// request is handed to it (prefilterContributorLanePRIn).
+		ctx = contextWithPromotionHandoff(ctx)
+	}
 	for _, displayRepo := range c.activeRepos() {
 		if len(result.Merged) >= maxMerges {
 			break
@@ -430,7 +455,7 @@ func (c *Engine) SweepContributorLaneAutoMerges(ctx context.Context, opts AutoMe
 		if !c.repoAutoMergeAllowed(displayRepo) {
 			c.info("contributor-lane automerge sweep skipped repo", "repo", displayRepo, "reason", "repo-auto-merge-disabled", "observe_only", c.stagePolicy().Enabled && c.repoObservedOnly(displayRepo))
 			c.observeAutoMergeOffRepo(ctx, stageLaneContributor, displayRepo, opts.Targets, func(ctx context.Context, oc *Engine, owner, repoName string, pr *gh.PullRequest) (string, error) {
-				if reason := oc.sentinelBlockedUnlessHumanChangesRequested(ctx, owner, repoName, pr, oc.prefilterContributorLanePR(pr, policy)); reason != "" {
+				if reason := oc.sentinelBlockedUnlessHumanChangesRequested(ctx, owner, repoName, pr, oc.prefilterContributorLaneListed(ctx, owner, repoName, pr, policy)); reason != "" {
 					return reason, nil
 				}
 				_, reason, err := oc.trySweepContributorLanePR(mergeDecisionPriority(ctx), displayRepo, owner, repoName, pr.GetNumber(), policy)
@@ -447,7 +472,7 @@ func (c *Engine) SweepContributorLaneAutoMerges(ctx context.Context, opts AutoMe
 			continue
 		}
 		train := c.planMergeTrains(ctx, stageLaneContributor, displayRepo, owner, repoName, prs, func(pr *gh.PullRequest) string {
-			return c.prefilterContributorLanePR(pr, policy)
+			return c.prefilterContributorLanePRIn(ctx, owner, repoName, pr, policy)
 		})
 		for _, pr := range prs {
 			if len(result.Merged) >= maxMerges {
@@ -483,7 +508,7 @@ func (c *Engine) SweepContributorLaneAutoMerges(ctx context.Context, opts AutoMe
 				stage(reason, false, nil)
 				continue
 			}
-			if reason := c.sentinelBlockedUnlessHumanChangesRequested(ctx, owner, repoName, pr, c.prefilterContributorLanePR(pr, policy)); reason != "" {
+			if reason := c.sentinelBlockedUnlessHumanChangesRequested(ctx, owner, repoName, pr, c.prefilterContributorLaneListed(ctx, owner, repoName, pr, policy)); reason != "" {
 				serialized, gate := c.serializedLane(displayRepo)
 				_, _, _ = c.rejectBeforeLane(ctx, serialized, gate, owner, repoName, number, pr, hgithub.PRAuditPathSweep, reason)
 				c.recordContributorLaneSkip(displayRepo, number, reason)
@@ -531,6 +556,16 @@ func (c *Engine) recordContributorLaneSkip(displayRepo string, number int, reaso
 // list payload. The trusted-author prefilter is not reused directly because
 // its final gate (authorized-users role) is exactly what this tier replaces.
 func (c *Engine) prefilterContributorLanePR(pr *gh.PullRequest, policy ContributorLanePolicy) string {
+	owner, repo := prBaseRepo(pr)
+	return c.prefilterContributorLanePRIn(context.Background(), owner, repo, pr, policy)
+}
+
+// prefilterContributorLanePRIn is prefilterContributorLanePR for a pull
+// request listed from owner/repo, which names the repository whose
+// promotion rules apply. ctx says whether the self-authored sweep runs this
+// pass (contextWithPromotionHandoff); only then is a branch-promotion pull
+// request handed to its promotion lane.
+func (c *Engine) prefilterContributorLanePRIn(ctx context.Context, owner, repo string, pr *gh.PullRequest, policy ContributorLanePolicy) string {
 	if pr == nil {
 		return "missing-head-sha"
 	}
@@ -539,6 +574,9 @@ func (c *Engine) prefilterContributorLanePR(pr *gh.PullRequest, policy Contribut
 	}
 	if pr.GetDraft() {
 		return "draft"
+	}
+	if reason := c.stackedSkipReason(owner, repo, pr); reason != "" {
+		return reason
 	}
 	author := hgithub.SafeGetLogin(pr.GetUser())
 	if strings.TrimSpace(author) == "" {
@@ -554,10 +592,17 @@ func (c *Engine) prefilterContributorLanePR(pr *gh.PullRequest, policy Contribut
 		}
 		return contributorLaneReasonAppAuthored
 	}
+	// A branch-promotion pull request whose head tree is the source
+	// branch's belongs to the self-authored sweep's promotion lane, which
+	// needs no claim or tier (automerge_promotion_lane.go). One that does
+	// not match stays here and is refused exactly as before.
+	if c.promotionLaneOwnsInPass(ctx, owner, repo, pr) {
+		return promotionLaneSkipReason
+	}
 	// author_association is deliberately not checked here: a verified claim
 	// marker or registry tier admits a FIRST_TIME_CONTRIBUTOR, and only
 	// admitContributor can tell. See trySweepContributorLanePR.
-	labels := labelNames(pr.Labels)
+	labels := withoutStaleNeedsRebase(pr, labelNames(pr.Labels))
 	if reason := c.humanMergeRequiredReason(pr.GetTitle(), labels); reason != "" {
 		return reason
 	}
@@ -1357,22 +1402,51 @@ func contributorLaneLinkedIssues(body, fullRepo string) []int {
 // CI workflow/action definitions and test deletion. It returns "" when the
 // diff may be merged unattended.
 func contributorLaneDiffReason(files []intent.ChangedFile) string {
-	for _, f := range files {
-		if intent.PathMatchesAny(f.Filename, contributorLaneWorkflowPaths) {
-			return contributorLaneReasonWorkflowPath
-		}
+	if AdoptionWorkflowFenced(files) {
+		return contributorLaneReasonWorkflowPath
 	}
 	return contributorLaneTestsRemovedReason(files)
+}
+
+// AdoptionWorkflowFenced reports whether files edit a GitHub workflow or
+// action definition (contributorLaneWorkflowPaths), the diff fence
+// contributorLaneDiffReason calls contributor-lane:workflow-path. A forced
+// or requested adoption of such a head is always refused: supersession
+// would publish the edits on a branch of the base repository
+// (AdoptionWorkflowRefusedComment). The dashboard reads it before it
+// accepts Adopt / Adopt now (hivecommons/hive#23330). A workflow or action
+// file renamed away is listed under its new path, so the old path counts
+// too (GHSA-g7f3-mc7r-ffvm).
+func AdoptionWorkflowFenced(files []intent.ChangedFile) bool {
+	for _, f := range files {
+		if intent.PathMatchesAny(f.Filename, contributorLaneWorkflowPaths) {
+			return true
+		}
+		if prev := strings.TrimSpace(f.PreviousFilename); prev != "" && intent.PathMatchesAny(prev, contributorLaneWorkflowPaths) {
+			return true
+		}
+	}
+	return false
 }
 
 // contributorLaneTestsRemovedReason is contributorLaneDiffReason's test
 // deletion fence on its own: contributorLaneReasonTestsRemoved when the diff
 // deletes a test file or removes test lines past the floor and ratio, else "".
+// A test file renamed to a non-test path is a deletion (GHSA-g7f3-mc7r-ffvm):
+// the files API lists the rename under its new path, but the tests are gone.
 func contributorLaneTestsRemovedReason(files []intent.ChangedFile) string {
 	adds, dels := 0, 0
 	for _, f := range files {
 		if !contributorLaneIsTestPath(f.Filename) {
-			continue
+			if prev := strings.TrimSpace(f.PreviousFilename); prev == "" || !contributorLaneIsTestPath(prev) {
+				continue
+			}
+			// The old path was a test file; only a rename to another test
+			// path keeps them.
+			if !strings.EqualFold(strings.TrimSpace(f.Status), "renamed") {
+				continue
+			}
+			return contributorLaneReasonTestsRemoved
 		}
 		if strings.EqualFold(f.Status, "removed") {
 			return contributorLaneReasonTestsRemoved
@@ -1471,6 +1545,13 @@ type contributorLaneEval struct {
 	// read each pass as a fresh hive note); the record keeps the deadline.
 	soakStartedAt time.Time
 	soakRemaining time.Duration
+	// soak is the effective soak the lane held headSHA for: the configured
+	// soak, or the adaptive soak (auto_merge.ci_awareness) when longer, in
+	// which case soakNote says which workflow set it.
+	soak     time.Duration
+	soakNote string
+	// ciChecked is set when the CI-awareness gate ran and passed.
+	ciChecked bool
 }
 
 // evaluateContributorLanePR runs every contributor-lane gate except the
@@ -1492,8 +1573,8 @@ func (c *Engine) evaluateContributorLanePR(ctx context.Context, displayRepo, own
 		return contributorLaneEval{}, "fetch-pr", err
 	}
 	c.noteStagePR(owner, repo, number, pr)
-	if reason := c.sentinelBlockedUnlessHumanChangesRequested(caller, owner, repo, pr, c.prefilterContributorLanePR(pr, policy)); reason != "" {
-		if reason == contributorLaneReasonAppAuthored || reason == trustedBotLaneSkipReason {
+	if reason := c.sentinelBlockedUnlessHumanChangesRequested(caller, owner, repo, pr, c.prefilterContributorLanePRIn(caller, owner, repo, pr, policy)); reason != "" {
+		if reason == contributorLaneReasonAppAuthored || reason == trustedBotLaneSkipReason || reason == promotionLaneSkipReason {
 			c.noteStageRole(owner, repo, number, stagelabels.RoleTrusted)
 		} else {
 			c.noteRegistryRole(owner, repo, number, hgithub.SafeGetLogin(pr.GetUser()), policy)
@@ -1501,6 +1582,15 @@ func (c *Engine) evaluateContributorLanePR(ctx context.Context, displayRepo, own
 		return contributorLaneEval{pr: pr}, reason, nil
 	}
 	if reason := contributorLaneConflictReason(pr); reason != "" {
+		if reason == prstage.StageReasonMergeableUnknown && !relay {
+			// A PR in GitHub's merge queue reads unknown for as long as it
+			// is queued: report the entry, so the stage reads 100 instead
+			// of standing at 090 for a PR a person already queued. The
+			// relay's evaluation does not read the queue.
+			if queued := c.nativeQueueEntryWhileUnknown(ctx, owner+"/"+repo, pr); queued != "" {
+				return contributorLaneEval{pr: pr}, queued, nil
+			}
+		}
 		if reason == "conflicting" {
 			// A conflicted head is the contributor's to fix, and the rebase push
 			// brings new held runs: approving this head's runs is wasted, so the
@@ -1529,12 +1619,25 @@ func (c *Engine) evaluateContributorLanePR(ctx context.Context, displayRepo, own
 	c.noteStageRole(owner, repo, number, stagelabels.RoleFromTier(claim.ObservedTier, policy.RequireTiers))
 	fullRepo := owner + "/" + repo
 	verdict := c.contributorLaneVerdictFor(fullRepo, number, headSHA)
+	// A maintainer's approval of a head the author's written reply parked
+	// answers the swarm's changes request for that head only
+	// (authorReplyApproval): the lane and the stage engine read it as
+	// approved, so it goes on to the merge gates instead of back to 072.
+	if login, ok := c.authorReplyApproval(ctx, owner, repo, number, pr.GetBase().GetRef(), headSHA, author, stageDetail{Verdict: verdict, VerdictKnown: true}, func() bool { return true }, true); ok {
+		verdict = authorReplyApproved(verdict, login, headSHA)
+		c.noteStageTrustedHumanApproval(owner, repo, number, headSHA, login)
+		c.info("contributor-lane reviewer changes request answered by an approval of the author-replied head", "repo", displayRepo, "pr", number, "head", headSHA, "approver", login)
+	}
 	eval.verdict = verdict
 	c.noteStageVerdict(owner, repo, number, verdict)
 	// A trusted head-scoped change request answers the swarm's question
 	// even when admission or a requires_human verdict would return early.
+	// It is recorded in the durable store as well as noted on the stage, so
+	// the dashboard card and a later pass that reads no reviews (the
+	// workflow-path fence) see the same answer (hivecommons/hive#22404).
 	if rv, ok := c.latestTrustedHumanChangesRequested(ctx, owner, repo, number, headSHA); ok {
 		c.noteStageHumanChangeRequest(owner, repo, number, headSHA, hgithub.SafeGetLogin(rv.GetUser()))
+		c.recordHumanChangesRequestedReview(owner, repo, number, headSHA, rv, "")
 		return eval, contributorLaneReasonChangesRequested, nil
 	}
 	if claim.Reason != "" {
@@ -1562,6 +1665,12 @@ func (c *Engine) evaluateContributorLanePR(ctx context.Context, displayRepo, own
 	approver, humanApproved := c.trustedHumanApprovalForRequiresHuman(ctx, owner, repo, number, headSHA, verdict)
 	if !humanApproved {
 		approver, humanApproved = c.contributorLaneReviewHoldRelease(ctx, displayRepo, owner, repo, number, headSHA, verdict)
+	}
+	if !humanApproved && policy.TrustedApprovalSatisfies {
+		if login, ok := c.trustedApprovalStandsInForVerdict(ctx, owner, repo, number, headSHA, author, verdict); ok {
+			approver, humanApproved = login, true
+			c.info("contributor-lane missing reviewer verdict satisfied by trusted approval", "repo", displayRepo, "pr", number, "head", headSHA, "approver", login)
+		}
 	}
 	files, err := ListChangedFiles(caller, c.gh, owner, repo, pr)
 	if errors.Is(err, hgithub.ErrIncompletePRFileList) {
@@ -1636,7 +1745,7 @@ func (c *Engine) evaluateContributorLanePR(ctx context.Context, displayRepo, own
 	queueSkipsBase := sync.OnceValue(func() bool {
 		return !serialized && !relay && c.nativeQueueSkipsCurrentBase(ctx, owner+"/"+repo, pr)
 	})
-	if mergeableState == "behind" && (!serialized || relay) && !queueSkipsBase() && !c.requireCurrentBaseFor(owner+"/"+repo) && !integrationCombinedBaseProvided(ctx) {
+	if (mergeableState == "behind" || c.nativeQueueRejectedHeadBehind(ctx, owner+"/"+repo, pr)) && (!serialized || relay) && !queueSkipsBase() && !c.requireCurrentBaseFor(owner+"/"+repo) && !integrationCombinedBaseProvided(ctx) {
 		if relay {
 			return eval, "behind", nil
 		}
@@ -1665,11 +1774,18 @@ func (c *Engine) evaluateContributorLanePR(ctx context.Context, displayRepo, own
 		return eval, reason, nil
 	}
 	headPushedAt := c.headPushedAt(ctx, owner, repo, number, headSHA, pr)
-	green, reason, err := c.commitGreenForPR(ctx, owner, repo, baseBranch, headSHA, number, headPushedAt, expectedCheckCacheFromContext(ctx))
+	ciState, _, err := c.commitCIForPRSkipping(ctx, owner, repo, baseBranch, headSHA, number, headPushedAt, expectedCheckCacheFromContext(ctx), nil)
+	green, reason := ciState.Green, ciState.Reason
 	if err != nil {
 		return eval, reason, err
 	}
 	if !green {
+		// The job producing the missing required check was skipped on this
+		// head (a fork PR a workflow refuses, #22898): no approval, push or
+		// re-run the lane can make brings it back, so a person decides.
+		if skipped := c.requiredCheckSkippedReason(displayRepo, number, headSHA, ciState, reason); skipped != reason {
+			return eval, skipped, nil
+		}
 		if !relay {
 			// A non-member fork head on a Prow repo gets no presubmits until
 			// someone posts /ok-to-test (#17474); the relay stays read-only.
@@ -1687,6 +1803,9 @@ func (c *Engine) evaluateContributorLanePR(ctx context.Context, displayRepo, own
 		return eval, reason, nil
 	}
 	c.clearUnauthorized(ctx, displayRepo, owner, repo, pr, number, unauthorizedStepApproveWorkflowRuns)
+	if reason, err := c.contributorDCOGate(ctx, owner, repo, pr); err != nil || reason != "" {
+		return eval, reason, err
+	}
 	if !verdict.Configured {
 		return eval, contributorLaneReasonNoReviewer, nil
 	}
@@ -1704,15 +1823,28 @@ func (c *Engine) evaluateContributorLanePR(ctx context.Context, displayRepo, own
 		}
 		c.info("contributor-lane reviewer verdict cleared by trusted human approval", "repo", displayRepo, "pr", number, "head", headSHA, "approver", approver)
 	}
+	// CI awareness (auto_merge.ci_awareness): the required checks are
+	// green, but a workflow run on the head may still be running or may
+	// have failed — a dispatched end-to-end suite is often the PR's real
+	// proof (tuna-os/escape-hatch#261). The soak also stretches to how long
+	// the repository's CI usually takes.
+	// The soak clock starts when the required checks are green, as
+	// before: a run still in flight holds the merge, not the clock, so the
+	// two waits overlap instead of adding up.
 	now := c.now()
-	soakKey := contributorSoakKey(owner, repo, number, headSHA)
-	var greenSince time.Time
-	if _, seen := c.contributorSoak.FirstGreen(owner, repo, number, headSHA); !seen {
-		greenSince = c.headGreenSince(ctx, owner, repo, headSHA)
+	firstGreen := c.soakFirstGreen(ctx, owner, repo, number, headSHA, now)
+	if reason, err := c.ciAwarenessMergeGate(ctx, owner, repo, pr, headSHA); reason != "" || err != nil {
+		return eval, reason, err
 	}
-	firstGreen := c.contributorSoak.observeGreenSince(soakKey, now, greenSince)
-	if soaked := now.Sub(firstGreen); soaked < policy.Soak {
-		eval.soakStartedAt, eval.soakRemaining = firstGreen, policy.Soak-soaked
+	adaptive := c.ciAdaptiveSoakFor(ctx, owner, repo, pr, headSHA)
+	c.noteContributorSoak(owner, repo, number, headSHA, adaptive)
+	eval.soak, eval.soakNote = effectiveContributorSoak(policy.Soak, adaptive)
+	eval.ciChecked = c.currentCIAwarenessPolicy().Enabled
+	if soaked := now.Sub(firstGreen); soaked < eval.soak {
+		eval.soakStartedAt, eval.soakRemaining = firstGreen, eval.soak-soaked
+		if eval.soakNote != "" {
+			c.debug("contributor-lane soak stretched to the repository's CI duration", "repo", displayRepo, "pr", number, "head", headSHA, "soak", eval.soak, "configured", policy.Soak, "why", eval.soakNote)
+		}
 		return eval, contributorLaneReasonSoaking, nil
 	}
 	if humanReason, err := c.humanMergePathGate(ctx, displayRepo, owner, repo, pr); err != nil || humanReason != "" {
@@ -1720,6 +1852,12 @@ func (c *Engine) evaluateContributorLanePR(ctx context.Context, displayRepo, own
 	}
 	if linkedReason, err := c.linkedIssueGate(ctx, owner, repo, pr); err != nil || linkedReason != "" {
 		return eval, linkedReason, err
+	}
+	// Decision gate (auto_merge.decision_gate): a credential, keystore, auth
+	// or secret path waits for a person's decision on this head; the swarm
+	// verdict and the soak are not that decision.
+	if decisionReason, err := c.decisionGate(ctx, displayRepo, owner, repo, pr, headSHA); err != nil || decisionReason != "" {
+		return eval, decisionReason, err
 	}
 	// Current-base gate (hivecommons/hive#13634): only a green, soaked,
 	// approved head is worth an update-branch commit; a relay evaluation
@@ -1754,13 +1892,14 @@ func (c *Engine) trySweepContributorLanePR(ctx context.Context, displayRepo, own
 		if isGitHubStatus(err, http.StatusNotFound) {
 			return AutoMergeSweepEvent{}, "gone", nil
 		}
-		var response *gh.ErrorResponse
-		if errors.As(err, &response) {
-			return AutoMergeSweepEvent{}, "fetch-pr", err
+		var guardErr *destinationGuardError
+		if errors.As(err, &guardErr) {
+			return AutoMergeSweepEvent{}, basePreparationPrefix + "merge-guard", err
 		}
-		return AutoMergeSweepEvent{}, basePreparationPrefix + "merge-guard", err
+		return AutoMergeSweepEvent{}, "fetch-pr", err
 	}
 	defer unlock()
+	ctx = hgithub.WithPRCommitList(ctx, owner, repo, number)
 	eval, reason, err := c.evaluateContributorLanePR(ctx, displayRepo, owner, repo, number, policy, false)
 	if err != nil {
 		return AutoMergeSweepEvent{}, reason, err
@@ -1811,7 +1950,7 @@ func (c *Engine) trySweepContributorLanePR(ctx context.Context, displayRepo, own
 				return nil
 			})
 		if err == nil && event.Number != 0 {
-			if err := c.commentContributorLaneMerge(ctx, owner, repo, number, eval.author, eval.claim, policy.Soak, eval.verdict); err != nil {
+			if err := c.commentContributorLaneMerge(ctx, owner, repo, number, eval.author, eval.claim, eval.mergeSoak(policy), eval.verdict); err != nil {
 				c.warn("contributor-lane automerge audit comment failed", "repo", displayRepo, "pr", number, "error", err)
 			}
 		}
@@ -1822,6 +1961,10 @@ func (c *Engine) trySweepContributorLanePR(ctx context.Context, displayRepo, own
 	if hold := mergeTrainCandidateHold(ctx); hold != "" {
 		return AutoMergeSweepEvent{}, hold, nil
 	}
+	if skip, reason := c.emptyDiffMergeSkip(ctx, owner, repo, eval.pr); skip {
+		return AutoMergeSweepEvent{}, reason, nil
+	}
+
 	if reason, err := c.tryNativeQueueAfterRouting(ctx, eval.pr, mergeClaim, requiredNative); reason != "" || err != nil {
 		return AutoMergeSweepEvent{}, reason, err
 	}
@@ -1845,13 +1988,16 @@ func (c *Engine) trySweepContributorLanePR(ctx context.Context, displayRepo, own
 		return effects.Result{Provenance: mergeResult.GetSHA()}, nil
 	})
 	if err != nil {
+		if reason, ok := mergeGateSkipReason(err); ok {
+			return AutoMergeSweepEvent{}, reason, nil
+		}
 		if c.requiredChecksExpected(attempt, err) {
 			return c.updateBranchAndSkip(ctx, displayRepo, owner, repo, number, headSHA, eval.pr.GetBase().GetSHA(), "required-checks-expected", eval.pr)
 		}
 		if reason := c.workflowFenceMergeUnauthorized(ctx, displayRepo, owner, repo, eval, err); reason != "" {
 			return AutoMergeSweepEvent{}, reason, nil
 		}
-		if refused := c.refusedMerge(attempt, err); refused != "" {
+		if refused := c.refusedMerge(ctx, attempt, err); refused != "" {
 			return AutoMergeSweepEvent{}, refused, nil
 		}
 		return AutoMergeSweepEvent{}, "merge-failed", err
@@ -1863,7 +2009,7 @@ func (c *Engine) trySweepContributorLanePR(ctx context.Context, displayRepo, own
 		return AutoMergeSweepEvent{}, "merge-not-applied", nil
 	}
 	c.transport.RecordPRMergedAudit(fullRepo, number, method, mergeResult.GetSHA(), hgithub.PRAuditPathSweep)
-	if err := c.commentContributorLaneMerge(ctx, owner, repo, number, author, claim, policy.Soak, verdict); err != nil {
+	if err := c.commentContributorLaneMerge(ctx, owner, repo, number, author, claim, eval.mergeSoak(policy), verdict); err != nil {
 		c.warn("contributor-lane automerge audit comment failed", "repo", displayRepo, "pr", number, "error", err)
 	}
 	event := AutoMergeSweepEvent{
@@ -1874,7 +2020,7 @@ func (c *Engine) trySweepContributorLanePR(ctx context.Context, displayRepo, own
 		MergeSHA: mergeResult.GetSHA(),
 		Tier:     contributorLaneTier,
 	}
-	c.info("automerge merged", "tier", contributorLaneTier, "repo", displayRepo, "pr", number, "author", author, "issue", claim.Issue, "admitted_by", contributorLaneAdmitPath(claim), "soak", policy.Soak, "merge_sha", event.MergeSHA)
+	c.info("automerge merged", "tier", contributorLaneTier, "repo", displayRepo, "pr", number, "author", author, "issue", claim.Issue, "admitted_by", contributorLaneAdmitPath(claim), "soak", eval.mergeSoak(policy).Soak, "soak_why", eval.soakNote, "merge_sha", event.MergeSHA)
 	return event, "", nil
 }
 
@@ -1882,14 +2028,14 @@ func contributorLaneConflictReason(pr *gh.PullRequest) string {
 	if pr == nil {
 		return ""
 	}
-	if hasLabelFold(labelNames(pr.Labels), "needs-rebase") {
+	if needsRebaseLabelHolds(pr) {
 		return "label:needs-rebase"
 	}
 	switch strings.ToLower(strings.TrimSpace(pr.GetMergeableState())) {
 	case "dirty", "conflicting":
 		return "conflicting"
 	case "unknown":
-		return "mergeable-unknown"
+		return prstage.StageReasonMergeableUnknown
 	default:
 		return ""
 	}
@@ -1917,7 +2063,7 @@ func contributorLaneAdmitPath(claim contributorClaimMatch) string {
 // contributorLaneMergeComment is the one-line audit comment the tier leaves
 // on the PR it merged. It names the admission path so a reader can tell a
 // registry-tier merge from a claim-marker merge.
-func contributorLaneMergeComment(author string, claim contributorClaimMatch, soak time.Duration, verdict ContributorLaneVerdict) string {
+func contributorLaneMergeComment(author string, claim contributorClaimMatch, soak contributorLaneSoak, verdict ContributorLaneVerdict) string {
 	verdictText := "reviewer verdict approve"
 	switch {
 	case !verdict.Configured:
@@ -1925,28 +2071,33 @@ func contributorLaneMergeComment(author string, claim contributorClaimMatch, soa
 	case !verdict.Approved:
 		verdictText = "reviewer verdict not required"
 	}
+	if by := authorReplyApprovedBy(verdict); by != "" {
+		// The review asked for changes and a maintainer approved the head
+		// as is after the author's written reply (authorReplyApproved).
+		verdictText = "the review asked for changes; approved as is by @" + strings.TrimPrefix(by, "@") + " after the author's reply"
+	}
 	login := strings.TrimPrefix(author, "@")
 	if claim.admittedByAdoption() {
-		return fmt.Sprintf("Merged by hive contributor-lane auto-merge: CI green for ≥%dm, %s, head `%s` adopted by the hive (`%s`) with @%s's commits — merged under the hive's own authority.",
-			int(soak.Minutes()), verdictText, shortSHA(claim.AdoptedHead), stagelabels.AdoptedByHive.Label(), login)
+		return fmt.Sprintf("Merged by hive contributor-lane auto-merge: CI green for ≥%dm%s, %s, head `%s` adopted by the hive (`%s`) with @%s's commits — merged under the hive's own authority.",
+			int(soak.Soak.Minutes()), soak.clause(), verdictText, shortSHA(claim.AdoptedHead), stagelabels.AdoptedByHive.Label(), login)
 	}
 	if claim.admittedByOperator() {
-		return fmt.Sprintf("Merged by hive contributor-lane auto-merge: CI green for ≥%dm, %s, @%s approved this head as the owner decision (`admitted_by: %s`) — merged as-is on that approval.",
-			int(soak.Minutes()), verdictText, claim.OperatorLogin, stagelabels.OperatorApprovalAdmission(claim.OperatorLogin))
+		return fmt.Sprintf("Merged by hive contributor-lane auto-merge: CI green for ≥%dm%s, %s, @%s approved this head as the owner decision (`admitted_by: %s`) — merged as-is on that approval.",
+			int(soak.Soak.Minutes()), soak.clause(), verdictText, claim.OperatorLogin, stagelabels.OperatorApprovalAdmission(claim.OperatorLogin))
 	}
 	if claim.admittedByRegistry() {
-		return fmt.Sprintf("Merged by hive contributor-lane auto-merge: CI green for ≥%dm, %s, @%s holds the %s tier in this hive's contributor registry.",
-			int(soak.Minutes()), verdictText, login, claim.RegistryTier)
+		return fmt.Sprintf("Merged by hive contributor-lane auto-merge: CI green for ≥%dm%s, %s, @%s holds the %s tier in this hive's contributor registry.",
+			int(soak.Soak.Minutes()), soak.clause(), verdictText, login, claim.RegistryTier)
 	}
 	if claim.admittedByAutoPromotion() {
-		return fmt.Sprintf("Merged by hive contributor-lane auto-merge: CI green for ≥%dm, %s, @%s was auto-promoted after %d clean merged PRs %s.",
-			int(soak.Minutes()), verdictText, login, claim.AutoPromoted, contributorAutoPromotionWhere(claim.AutoPromotedHiveWide))
+		return fmt.Sprintf("Merged by hive contributor-lane auto-merge: CI green for ≥%dm%s, %s, @%s was auto-promoted after %d clean merged PRs %s.",
+			int(soak.Soak.Minutes()), soak.clause(), verdictText, login, claim.AutoPromoted, contributorAutoPromotionWhere(claim.AutoPromotedHiveWide))
 	}
-	return fmt.Sprintf("Merged by hive contributor-lane auto-merge: CI green for ≥%dm, %s, claim by @%s on #%d verified.",
-		int(soak.Minutes()), verdictText, login, claim.Issue)
+	return fmt.Sprintf("Merged by hive contributor-lane auto-merge: CI green for ≥%dm%s, %s, claim by @%s on #%d verified.",
+		int(soak.Soak.Minutes()), soak.clause(), verdictText, login, claim.Issue)
 }
 
-func (c *Engine) commentContributorLaneMerge(ctx context.Context, owner, repo string, number int, author string, claim contributorClaimMatch, soak time.Duration, verdict ContributorLaneVerdict) error {
+func (c *Engine) commentContributorLaneMerge(ctx context.Context, owner, repo string, number int, author string, claim contributorClaimMatch, soak contributorLaneSoak, verdict ContributorLaneVerdict) error {
 	body := contributorLaneMergeComment(author, claim, soak, verdict)
 	_, _, err := c.gh.Issues.CreateComment(ctx, owner, repo, number, &gh.IssueComment{Body: gh.Ptr(body)})
 	return err

@@ -1,16 +1,32 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const {
   ACTIONS_APP_ID, DCO_APP_ID, POLICY_CHECKS, BUILD_CHECKS,
   PendingEvidence, membersForGroup, assertEligible, evidenceForHead, closedNoop, evaluate,
   isTransientAPIError, isCosmeticLabelFlip, replayLastVerdict,
-  ProviderUnavailable, ProviderVerdict, PROVIDER_VERDICT_NOTE, FORWARD_MERGE, PROW,
+  HOLD_LABEL, HELD_VERDICT_PREFIX, holdLabels, isHeldVerdict,
+  ProviderUnavailable, ProviderVerdict, PROVIDER_VERDICT_NOTE, SIGNOFF_RULE_HINT, FORWARD_MERGE, FORWARD_MERGE_HEAD, PROW,
   DCO_ENUMERATION_SUMMARY_PREFIX,
   DCO_ENUMERATION_SUMMARY_FALLBACK,
   DCO_PROVIDER_UNAVAILABLE_TEXT,
   DCO_PROVIDER_RUNBOOK,
+  PR_EVENTS, LEGACY_VERIFIER_EVENTS, HIVE_STATUS_CHECKS, HIVE_CREATOR_ENV, POLICY_CHECK_SOURCE,
+  HIVE_GATE_CONFIG_ENV, HIVE_GATE_CONFIG_DEFAULT,
+  hiveGateConfigPath, hiveCreatorLoginFromConfig, hiveCreatorLogin, assertHiveStatus, assertEvidence,
 } = require('./native-queue-policy.cjs');
+
+// Hermetic: the workflow sets the variable from a repository variable and, on
+// fork runs, it is empty. The checked-in config is always present in a
+// checkout, so point the config path at a file that never exists unless a
+// case supplies its own (withGateConfig); cases that mean "not configured"
+// then have no source at all.
+const MISSING_CONFIG = path.join(os.tmpdir(), `native-queue-policy-test-${process.pid}-missing.json`);
+delete process.env[HIVE_CREATOR_ENV];
+process.env[HIVE_GATE_CONFIG_ENV] = MISSING_CONFIG;
 
 const sha = n => n.toString(16).padStart(40, '0');
 // App 1861 check run 125732155592 on #16378, head 1989d20aa8d0d92cce761786ac05825aef1d9d3a.
@@ -47,6 +63,7 @@ function fixture(eventName = 'merge_group') {
     queue: clone(entries), prs: [eligible(1), eligible(2)], seen: [], reviews: [],
     runs: new Map([1, 2].map(n => [sha(10 + n), checks(sha(10 + n))])),
     ancestry: 'ahead', ref: group.head_sha, queueReads: 0, prReads: 0, reviewReads: 0,
+    statuses: [], statusReads: 0,
   };
   const github = {
     rest: {
@@ -66,11 +83,12 @@ function fixture(eventName = 'merge_group') {
           return { data: {
             id, check_suite_id: id + 9000,
             path: state.badWorkflow || `.github/workflows/${source[0]}`,
-            event: source[1][0], head_sha: state.workflowHead,
+            event: definition[0] === 'verify PR contents' && state.verifierEvent ? state.verifierEvent : source[1][0],
+            head_sha: state.workflowHead,
           } };
         },
       },
-      repos: { compareCommitsWithBasehead: async ({ basehead }) => {
+      repos: { listCommitStatusesForRef: 'statuses', compareCommitsWithBasehead: async ({ basehead }) => {
         state.seen.push(basehead);
         return { data: { status: state.ancestry, merge_base_commit: { sha: basehead.split('...')[0] } } };
       } },
@@ -85,6 +103,10 @@ function fixture(eventName = 'merge_group') {
           check_run_url: `https://api.github.com/repos/acme/widget/check-runs/${100 + index}`,
           status: 'completed', conclusion: 'success',
         }];
+      }
+      if (method === 'statuses') {
+        state.statusReads++;
+        return clone(state.statuses);
       }
       if (method === 'checks') {
         state.workflowHead = args.ref;
@@ -167,7 +189,7 @@ test('no Actions-generated DCO, stale success, or skipped policy proof', () => {
 });
 
 test('provider enumeration UNKNOWN blocks both admission paths without retry or substituted proof', async () => {
-  for (const eventName of ['pull_request_target', 'merge_group']) {
+  for (const eventName of ['pull_request', 'pull_request_target', 'merge_group']) {
     const f = fixture(eventName);
     const runs = f.state.runs.get(sha(11));
     const dco = runs.find(r => r.name === 'DCO');
@@ -207,12 +229,12 @@ test('UNKNOWN reporting requires trusted exact-head completed DCO and the specif
       error.message.startsWith(`DCO: failure on ${sha(11)} `));
 });
 
-test('a red provider is named as a per-PR verdict, not a shared CI incident (#18280)', async () => {
+for (const prEvent of PR_EVENTS) test('a red provider is named as a per-PR verdict, not a shared CI incident (#18280)' + ` [${prEvent}]`, async () => {
   for (const [name, conclusion] of [
     ['DCO', 'action_required'], ['changelog-fragment-guard', 'failure'],
     ['verify PR contents', 'cancelled'], ['Sign-off survives the squash', 'timed_out'],
   ]) {
-    const f = fixture('pull_request_target');
+    const f = fixture(prEvent);
     f.state.runs.get(sha(11)).find(r => r.name === name).conclusion = conclusion;
     await assert.rejects(evaluate(f), error => {
       assert.ok(error instanceof ProviderVerdict, `${name} must be a ProviderVerdict`);
@@ -290,6 +312,32 @@ test('one commit unreachable from v5 keeps the forward-merge on probot DCO', asy
   assert.match(await evaluate(unreachable), /DCO path: probot DCO \(App 1861\); sync\/v5-to-v6 fallback/);
 });
 
+// #18931: a squash or rebase queue never contains the PR's own head commit, so
+// a forward-merge PR in such a group is refused by name.
+test('a forward-merge PR whose head is not in the tested group is refused as a merge-method violation', async () => {
+  for (const ref of ['sync/v5-to-v6', 'sync/v5-to-v6-2026-11-18', 'sync/v4-to-v5', 'topup/v5-to-v6-202611171235']) {
+    const f = fixture('merge_group');
+    f.state.prs[0].head = { ...f.state.prs[0].head, ref };
+    f.state.ancestry = 'diverged';
+    await assert.rejects(evaluate(f), error => {
+      assert.match(error.message, /must land with a merge commit, never a squash or rebase/);
+      assert.ok(error.message.includes(ref), error.message);
+      return true;
+    });
+    // Contained head (the merge-commit method): the guard stays out of the way.
+    const ok = fixture('merge_group');
+    ok.state.prs[0].head = { ...ok.state.prs[0].head, ref };
+    await evaluate(ok);
+  }
+  // Any other branch keeps the generic message: the guard is scoped to forward-merges.
+  const other = fixture('merge_group');
+  other.state.prs[0].head = { ...other.state.prs[0].head, ref: 'feature/sync-things' };
+  other.state.ancestry = 'diverged';
+  await assert.rejects(evaluate(other), /current PR head is not contained in the tested group/);
+  for (const ref of ['sync/v5-to-v6', 'topup/x', 'sync/v4-to-v5-3']) assert.ok(FORWARD_MERGE_HEAD.test(ref), ref);
+  for (const ref of ['feature/topup/x', 'fix/sync/v5-to-v6', 'sync-v5-to-v6', 'topup']) assert.ok(!FORWARD_MERGE_HEAD.test(ref), ref);
+});
+
 test('another head branch, base, fork or author keeps requiring probot DCO', async () => {
   for (const change of [
     pr => { pr.head.ref = 'sync/v5-to-v6-extra'; },
@@ -300,13 +348,13 @@ test('another head branch, base, fork or author keeps requiring probot DCO', asy
   ]) {
     const f = forwardMergeFixture();
     change(f.state.prs[0]);
-    await assert.rejects(evaluate(f), error => error.message === `DCO: action_required on ${sha(11)} (${PROVIDER_VERDICT_NOTE})`);
+    await assert.rejects(evaluate(f), error => error.message === `DCO: action_required on ${sha(11)} (${PROVIDER_VERDICT_NOTE}); ${SIGNOFF_RULE_HINT}`);
     assert.equal(f.state.seen.length, 0);
   }
   const v5 = forwardMergeFixture();
   v5.state.prs[0].base.ref = 'v5';
   v5.context.payload.pull_request.base.ref = 'v5';
-  await assert.rejects(evaluate(v5), error => error.message === `DCO: action_required on ${sha(11)} (${PROVIDER_VERDICT_NOTE})`);
+  await assert.rejects(evaluate(v5), error => error.message === `DCO: action_required on ${sha(11)} (${PROVIDER_VERDICT_NOTE}); ${SIGNOFF_RULE_HINT}`);
 });
 
 test('forward-merge path fails without a successful prow-created dco status', async () => {
@@ -358,15 +406,15 @@ test('membership lookup consumes every page up to this group, not pending succes
   assert.equal(f.state.queueReads, 4);
 });
 
-test('PR-target admission consumes policy providers without group APIs', async () => {
-  const f = fixture('pull_request_target');
+for (const prEvent of PR_EVENTS) test('PR-target admission consumes policy providers without group APIs' + ` [${prEvent}]`, async () => {
+  const f = fixture(prEvent);
   assert.match(await evaluate(f), /five existing policy providers/);
   assert.equal(f.state.queueReads, 0);
   assert.equal(f.state.seen.length, 0);
 });
 
-test('closed PR on pull_request_target passes as a no-op and skips evidence lookup', async () => {
-  const f = fixture('pull_request_target');
+for (const prEvent of PR_EVENTS) test('closed PR on pull_request_target passes as a no-op and skips evidence lookup' + ` [${prEvent}]`, async () => {
+  const f = fixture(prEvent);
   f.state.prs[0].state = 'closed';
   let lookups = 0;
   const paginate = f.github.paginate;
@@ -375,8 +423,8 @@ test('closed PR on pull_request_target passes as a no-op and skips evidence look
   assert.equal(lookups, 0);
 });
 
-test('PR closed during evidence wait passes as a no-op', async () => {
-  const f = fixture('pull_request_target');
+for (const prEvent of PR_EVENTS) test('PR closed during evidence wait passes as a no-op' + ` [${prEvent}]`, async () => {
+  const f = fixture(prEvent);
   const get = f.github.rest.pulls.get;
   let reads = 0;
   f.github.rest.pulls.get = async args => {
@@ -387,9 +435,9 @@ test('PR closed during evidence wait passes as a no-op', async () => {
   assert.match(await evaluate(f), new RegExp(closedNoop(f.state.prs[0])));
 });
 
-test('a 5xx from the API is retried as pending evidence, never read as a verdict', async () => {
+for (const prEvent of PR_EVENTS) test('a 5xx from the API is retried as pending evidence, never read as a verdict' + ` [${prEvent}]`, async () => {
   const apiError = status => Object.assign(new Error(`GET /check-runs - ${status}`), { status });
-  for (const eventName of ['pull_request_target', 'merge_group']) {
+  for (const eventName of [prEvent, 'merge_group']) {
     const f = fixture(eventName);
     const paginate = f.github.paginate;
     let calls = 0;
@@ -404,7 +452,7 @@ test('a 5xx from the API is retried as pending evidence, never read as a verdict
   }
   // Only the server side is transient: a 4xx or a non-HTTP failure stays a hard failure.
   for (const failure of [apiError(404), apiError(403), new Error('socket hang up')]) {
-    const f = fixture('pull_request_target');
+    const f = fixture(prEvent);
     f.github.paginate = async () => { throw failure; };
     await assert.rejects(evaluate(f), error => !(error instanceof PendingEvidence) && error === failure);
   }
@@ -415,39 +463,165 @@ test('a 5xx from the API is retried as pending evidence, never read as a verdict
   assert.equal(isTransientAPIError(undefined), false);
 });
 
-test('open PR with moved head still fails closed on pull_request_target', async () => {
-  const f = fixture('pull_request_target');
+for (const prEvent of PR_EVENTS) test('open PR with moved head still fails closed on pull_request_target' + ` [${prEvent}]`, async () => {
+  const f = fixture(prEvent);
   f.state.prs[0].head.sha = sha(99);
   await assert.rejects(evaluate(f), /#1 head moved to/);
 });
 
 test('untrusted events and workflow provenance are rejected', async () => {
-  const f = fixture('pull_request');
-  await assert.rejects(evaluate(f), /Unsupported/);
+  for (const eventName of ['push', 'workflow_dispatch', 'issue_comment', 'workflow_run']) {
+    await assert.rejects(evaluate(fixture(eventName)), /Unsupported/);
+  }
   const g = fixture();
   g.state.badWorkflow = '.github/workflows/untrusted.yml';
   await assert.rejects(evaluate(g), /Unexpected workflow/);
 });
 
-test('copied expected-run URL/name cannot substitute a foreign check suite or check identity', async () => {
+// feedback.yml's `gate` job is skipped on a PR closed unmerged. Adopting a PR
+// at the same head closes the original after opening the copy, so that skip
+// lands newer than docker.yml's `gate` on the copy's head.
+const FEEDBACK_RUN = 8000;
+function feedbackGateFixture(eventName, { dockerGate = true, feedback = {} } = {}) {
+  const f = fixture(eventName);
+  const runs = f.state.runs.get(sha(11));
+  const docker = runs.find(r => r.name === 'gate');
+  runs.push({ ...docker, id: 900, conclusion: 'skipped', check_suite: { id: 17000 },
+    details_url: `https://github.com/acme/widget/actions/runs/${FEEDBACK_RUN}/job/1`, ...feedback });
+  if (!dockerGate) runs.splice(runs.indexOf(docker), 1);
+  f.state.feedbackJobReads = 0;
+  f.state.workflowRunReads = 0;
+  const getWorkflowRun = f.github.rest.actions.getWorkflowRun;
+  f.github.rest.actions.getWorkflowRun = async args => {
+    f.state.workflowRunReads++;
+    return args.run_id === FEEDBACK_RUN ? { data: {
+      id: FEEDBACK_RUN, check_suite_id: 17000, path: '.github/workflows/feedback.yml',
+      event: 'pull_request', head_sha: sha(11),
+    } } : getWorkflowRun(args);
+  };
+  const paginate = f.github.paginate;
+  f.github.paginate = async (method, args) => {
+    if (method !== 'jobs' || args.run_id !== FEEDBACK_RUN) return paginate(method, args);
+    f.state.feedbackJobReads++;
+    return [{
+      id: 180000, run_id: FEEDBACK_RUN, name: 'gate', head_sha: sha(11),
+      check_run_url: 'https://api.github.com/repos/acme/widget/check-runs/900',
+      status: 'completed', conclusion: 'skipped',
+    }];
+  };
+  return f;
+}
+
+const rejectsAsVerdict = (promise, provider, conclusion) => assert.rejects(promise, error => {
+  assert.ok(error instanceof ProviderVerdict, error.message);
+  assert.equal(error.provider, provider);
+  assert.equal(error.conclusion, conclusion);
+  return true;
+});
+
+test('a newer skipped gate from feedback.yml is passed over for docker.yml gate', async () => {
+  for (const eventName of [...PR_EVENTS, 'merge_group']) {
+    const f = feedbackGateFixture(eventName);
+    assert.match(await evaluate(f), /policy providers succeeded|validated all/, eventName);
+    assert.equal(f.state.feedbackJobReads, 0, 'a passed-over run is never bound');
+  }
+});
+
+test('the newest docker.yml gate still decides: a skipped one is a verdict over an older success', async () => {
+  for (const withFeedback of [false, true]) {
+    const f = withFeedback ? feedbackGateFixture('pull_request') : fixture('pull_request');
+    const runs = f.state.runs.get(sha(11));
+    const docker = runs.find(r => r.name === 'gate' && r.id === 100);
+    runs.push({ ...docker, id: 50 });
+    docker.conclusion = 'skipped';
+    await rejectsAsVerdict(evaluate(f), 'gate', 'skipped');
+  }
+});
+
+test('a newer docker.yml gate on an event gate does not accept is judged as before, never passed over', async () => {
+  for (const [conclusion, expect] of [['skipped', 'verdict'], ['success', /Unexpected workflow\/event\/head for gate/]]) {
+    const f = fixture('pull_request');
+    const runs = f.state.runs.get(sha(11));
+    const docker = runs.find(r => r.name === 'gate');
+    runs.push({ ...docker, id: 901, conclusion, check_suite: { id: 17001 },
+      details_url: 'https://github.com/acme/widget/actions/runs/8001/job/1' });
+    const getWorkflowRun = f.github.rest.actions.getWorkflowRun;
+    f.github.rest.actions.getWorkflowRun = async args => (args.run_id === 8001 ? { data: {
+      id: 8001, check_suite_id: 17001, path: '.github/workflows/docker.yml',
+      event: 'workflow_dispatch', head_sha: sha(11),
+    } } : getWorkflowRun(args));
+    if (expect === 'verdict') await rejectsAsVerdict(evaluate(f), 'gate', 'skipped');
+    else await assert.rejects(evaluate(f), expect);
+  }
+});
+
+test('a newer feedback.yml gate success is not passed over and stays a provenance failure', async () => {
+  const f = feedbackGateFixture('pull_request', { feedback: { conclusion: 'success' } });
+  await assert.rejects(evaluate(f), /Unexpected workflow\/event\/head for gate on #1/);
+});
+
+test('a newer feedback.yml gate that is not skipped still blocks as today', async () => {
+  for (const conclusion of ['failure', 'cancelled', 'neutral']) {
+    const f = feedbackGateFixture('pull_request', { feedback: { conclusion } });
+    await rejectsAsVerdict(evaluate(f), 'gate', conclusion);
+  }
+});
+
+test('only a feedback.yml gate on the head is a provenance failure, never a skipped verdict', async () => {
+  for (const eventName of [...PR_EVENTS, 'merge_group']) {
+    const f = feedbackGateFixture(eventName, { dockerGate: false });
+    await assert.rejects(evaluate(f), error => {
+      assert.ok(!(error instanceof ProviderVerdict), error.message);
+      assert.ok(!(error instanceof PendingEvidence), error.message);
+      assert.match(error.message, /Unexpected workflow\/event\/head for gate on #1/);
+      return true;
+    });
+  }
+});
+
+test('a newer gate that is not provably another suite-bound workflow stops the scan and is judged as before', async () => {
+  // Another App: rejected as an untrusted provider, as today.
+  await assert.rejects(evaluate(feedbackGateFixture('pull_request', { feedback: { app: { id: 999 } } })),
+    /Untrusted provider or wrong head for gate/);
+  // A details_url that is not this repository's Actions run, or a check suite
+  // the workflow run does not own: the skip is read as the verdict, as today.
+  for (const feedback of [
+    { details_url: 'not a url' },
+    { details_url: `https://example.com/acme/widget/actions/runs/${FEEDBACK_RUN}/job/1` },
+    { check_suite: { id: 99999 } },
+    { check_suite: null },
+  ]) {
+    await rejectsAsVerdict(evaluate(feedbackGateFixture('pull_request', { feedback })), 'gate', 'skipped');
+  }
+});
+
+test('a newer pending feedback.yml gate is pending evidence with no workflow-run read', async () => {
+  for (const status of ['queued', 'in_progress']) {
+    const f = feedbackGateFixture('pull_request', { feedback: { status, conclusion: null } });
+    await assert.rejects(evaluate(f), error => error instanceof PendingEvidence && /gate is pending/.test(error.message));
+    assert.equal(f.state.workflowRunReads, 0);
+  }
+});
+
+for (const prEvent of PR_EVENTS) test('copied expected-run URL/name cannot substitute a foreign check suite or check identity' + ` [${prEvent}]`, async () => {
   for (const change of [
     { id: 999, check_suite: { id: 99999 } },
     { id: 999 }, // Even a claimed matching suite cannot replace actual job membership.
     { check_suite: null },
   ]) {
-    const f = fixture('pull_request_target');
+    const f = fixture(prEvent);
     const gate = f.state.runs.get(sha(11)).find(r => r.name === 'gate');
     Object.assign(gate, change);
     await assert.rejects(evaluate(f), /suite\/job identity mismatch/);
   }
 });
 
-test('expected workflow suite alone does not accept a wrong job head, name or conclusion', async () => {
+for (const prEvent of PR_EVENTS) test('expected workflow suite alone does not accept a wrong job head, name or conclusion' + ` [${prEvent}]`, async () => {
   for (const change of [
     { head_sha: sha(99) }, { name: 'another job' }, { conclusion: 'failure' },
     { run_id: 99999 }, { status: 'in_progress' },
   ]) {
-    const f = fixture('pull_request_target');
+    const f = fixture(prEvent);
     const paginate = f.github.paginate;
     f.github.paginate = async (method, args) => {
       const results = await paginate(method, args);
@@ -457,9 +631,9 @@ test('expected workflow suite alone does not accept a wrong job head, name or co
   }
 });
 
-test('Dependabot PR-target events require an actual successful verifier, never a skipped proof', async () => {
+for (const prEvent of PR_EVENTS) test('Dependabot PR-target events require an actual successful verifier, never a skipped proof' + ` [${prEvent}]`, async () => {
   for (const conclusion of ['success', 'skipped', 'failure']) {
-    const f = fixture('pull_request_target');
+    const f = fixture(prEvent);
     f.context.actor = 'dependabot[bot]';
     f.context.payload.sender = { login: 'dependabot[bot]', type: 'Bot' };
     f.context.payload.pull_request.user = clone(f.context.payload.sender);
@@ -501,15 +675,71 @@ test('changes requested, withdrawn and stale approvals block group validation', 
   }
 });
 
-test('late hold or approval withdrawal is caught by the final re-read', async () => {
+for (const prEvent of PR_EVENTS) test('late hold or approval withdrawal is caught by the final re-read' + ` [${prEvent}]`, async () => {
   for (const change of [{ holdOnPRRead: 3 }, { dismissOnReviewRead: 3 }]) {
     const f = fixture();
     Object.assign(f.state, change);
     await assert.rejects(evaluate(f), /held|approval/);
   }
-  const pr = fixture('pull_request_target');
+  // On a PR event a late hold is reported as held, not failed: the merge
+  // group above is where a hold keeps the PR out.
+  const pr = fixture(prEvent);
   pr.state.holdOnPRRead = 2;
-  await assert.rejects(evaluate(pr), /held/);
+  const verdict = await evaluate(pr);
+  assert.ok(isHeldVerdict(verdict), verdict);
+  assert.match(verdict, /#1 is held by label hold; five existing policy providers succeeded/);
+});
+
+for (const prEvent of PR_EVENTS) test('a held PR with green evidence is held, not a CI failure' + ` [${prEvent}]`, async () => {
+  for (const name of ['hold', 'do-not-merge/hold', 'DO-NOT-MERGE/HOLD']) {
+    const f = fixture(prEvent);
+    f.state.prs[0].labels = [{ name: 'size/L' }, { name }];
+    const verdict = await evaluate(f);
+    assert.ok(verdict.startsWith(`${HELD_VERDICT_PREFIX} PR #1 is held by label ${name}; `), verdict);
+    assert.match(verdict, /Not admitted while held/);
+  }
+});
+
+for (const prEvent of PR_EVENTS) test('a held PR still fails on a red provider' + ` [${prEvent}]`, async () => {
+  const f = fixture(prEvent);
+  f.state.prs[0].labels = [{ name: 'do-not-merge/hold' }];
+  f.state.runs.get(sha(11)).find(r => r.name === 'DCO').conclusion = 'failure';
+  await assert.rejects(evaluate(f), error => error instanceof ProviderVerdict && error.provider === 'DCO');
+});
+
+for (const prEvent of PR_EVENTS) test('only hold labels are reported as held; other blockers still fail' + ` [${prEvent}]`, async () => {
+  for (const name of ['needs-human', 'release-in-progress', 'do-not-merge', 'do-not-merge/work-in-progress']) {
+    const f = fixture(prEvent);
+    f.state.prs[0].labels = [{ name: 'do-not-merge/hold' }, { name }];
+    await assert.rejects(evaluate(f), new RegExp(`held by label ${name.replace('/', '\\/')}`));
+  }
+  const draft = fixture(prEvent);
+  draft.state.prs[0].labels = [{ name: 'hold' }];
+  draft.state.prs[0].draft = true;
+  await assert.rejects(evaluate(draft), /is a draft/);
+});
+
+test('a hold still keeps a PR out of every merge group', async () => {
+  for (const name of ['hold', 'do-not-merge/hold']) {
+    const f = fixture();
+    f.state.prs[0].labels = [{ name }];
+    await assert.rejects(evaluate(f), new RegExp(`#1 is held by label ${name.replace('/', '\\/')}`));
+  }
+  // The strict read is the default: no caller opts in by accident.
+  assert.throws(() => assertEligible({ ...eligible(1), labels: [{ name: 'do-not-merge/hold' }] }, sha(11), 'v5'), /held/);
+  assert.doesNotThrow(() => assertEligible({ ...eligible(1), labels: [{ name: 'do-not-merge/hold' }] }, sha(11), 'v5', { allowHold: true }));
+});
+
+test('holdLabels and isHeldVerdict', () => {
+  assert.deepEqual(holdLabels({ labels: [{ name: 'size/L' }, { name: 'hold' }, { name: 'do-not-merge/hold' }, { name: 'on-hold' }] }),
+    ['hold', 'do-not-merge/hold']);
+  assert.deepEqual(holdLabels({}), []);
+  assert.deepEqual(holdLabels(null), []);
+  assert.ok(HOLD_LABEL.test('Hold'));
+  assert.ok(!HOLD_LABEL.test('do-not-merge/holder'));
+  assert.equal(isHeldVerdict(`${HELD_VERDICT_PREFIX} x`), true);
+  assert.equal(isHeldVerdict('PR #1: five existing policy providers succeeded'), false);
+  assert.equal(isHeldVerdict(null), false);
 });
 
 test('API failure is never interpreted as an empty successful member list', async () => {
@@ -520,6 +750,12 @@ test('API failure is never interpreted as an empty successful member list', asyn
 
 test('isCosmeticLabelFlip is true only for unread labels on label events', () => {
   const ctx = (eventName, action, label) => ({ eventName, payload: { action, ...(label && { label: { name: label } }) } });
+  for (const eventName of PR_EVENTS) {
+    assert.equal(isCosmeticLabelFlip(ctx(eventName, 'labeled', 'size/L')), true);
+    assert.equal(isCosmeticLabelFlip(ctx(eventName, 'unlabeled', 'size/L')), true);
+    assert.equal(isCosmeticLabelFlip(ctx(eventName, 'labeled', 'hold')), false);
+  }
+  assert.equal(isCosmeticLabelFlip(ctx('workflow_dispatch', 'labeled', 'size/L')), false);
   assert.equal(isCosmeticLabelFlip(ctx('pull_request_target', 'labeled', 'size/L')), true);
   assert.equal(isCosmeticLabelFlip(ctx('pull_request_target', 'unlabeled', 'size/L')), true);
   assert.equal(isCosmeticLabelFlip(ctx('pull_request_target', 'labeled', 'hold')), false);
@@ -529,8 +765,8 @@ test('isCosmeticLabelFlip is true only for unread labels on label events', () =>
   assert.equal(isCosmeticLabelFlip(ctx('pull_request_target', 'labeled')), false);
 });
 
-function replayFixture(priorRuns, labels = [], workflowOverride = {}) {
-  const f = fixture('pull_request_target');
+function replayFixture(priorRuns, labels = [], workflowOverride = {}, prEvent = 'pull_request_target') {
+  const f = fixture(prEvent);
   f.state.prs[0].labels = labels;
   const head = sha(11);
   f.state.listed = [];
@@ -543,7 +779,7 @@ function replayFixture(priorRuns, labels = [], workflowOverride = {}) {
   const basePaginate = f.github.paginate;
   f.github.rest.actions.getWorkflowRun = async ({ run_id: id }) => (id < 3000 ? baseGetWorkflowRun({ run_id: id }) : { data: {
     id, check_suite_id: id + 2000, path: '.github/workflows/native-queue-policy.yml',
-    event: 'pull_request_target', head_sha: head, ...workflowOverride,
+    event: prEvent, head_sha: head, ...workflowOverride,
   } });
   f.github.paginate = async (method, args) => {
     // Policy provider evidence comes from the base fixture (all green).
@@ -628,8 +864,14 @@ test('cosmetic flip has nothing to replay without a prior success and falls thro
 });
 
 test('cosmetic flip still honours a live hold even after a prior success', async () => {
+  // Held, not failed: the replayed verdict says so instead of passing plainly.
   const f = replayFixture([{ id: 7, status: 'completed', conclusion: 'success' }], [{ name: 'hold' }]);
-  await assert.rejects(replayLastVerdict(f), /held/);
+  const verdict = await replayLastVerdict(f);
+  assert.ok(isHeldVerdict(verdict), verdict);
+  assert.match(verdict, /held by label hold; replayed native-queue-policy run 7/);
+  // Any other blocking label still fails the replay.
+  const blocked = replayFixture([{ id: 7, status: 'completed', conclusion: 'success' }], [{ name: 'hold' }, { name: 'needs-human' }]);
+  await assert.rejects(replayLastVerdict(blocked), /held by label needs-human/);
 });
 
 test('replay ignores runs with a different name, head_sha or app id', async () => {
@@ -646,7 +888,8 @@ test('replay rejects a same-named success run from another workflow', async () =
   const run = { id: 7, status: 'completed', conclusion: 'success' };
   for (const override of [
     { path: '.github/workflows/forged.yml' },
-    { event: 'pull_request' },
+    { event: 'workflow_dispatch' },
+    { event: 'push' },
     { head_sha: sha(99) },
     { check_suite_id: 1 },
   ]) {
@@ -658,4 +901,388 @@ test('replay rejects a same-named success run from another workflow', async () =
   await assert.rejects(replayLastVerdict(replayFixture([
     { ...run, details_url: 'https://github.com/acme/widget/actions/runs/3008/job/1' },
   ])), /Unexpected workflow|identity mismatch/);
+});
+
+// --- hive-posted commit status as evidence for `verify PR contents` ---------
+
+const HIVE_LOGIN = 'hive-gate[bot]';
+const VERIFY = 'verify PR contents';
+const repo = { owner: 'acme', repo: 'widget' };
+const status = (id, state, over = {}) => ({
+  id, context: VERIFY, state, creator: { login: HIVE_LOGIN, id: 4242 }, ...over,
+});
+const statusGithub = statuses => ({
+  rest: { repos: { listCommitStatusesForRef: 'statuses' } },
+  paginate: async (method, args) => {
+    assert.equal(method, 'statuses');
+    assert.equal(args.ref, sha(11));
+    return clone(statuses);
+  },
+});
+
+async function withEnv(overrides, fn) {
+  const saved = new Map();
+  for (const [key, value] of Object.entries(overrides)) {
+    saved.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+}
+
+async function withCreator(login, fn) {
+  return withEnv({ [HIVE_CREATOR_ENV]: login }, fn);
+}
+
+// Run with a config file the case writes itself. `login === null` writes no
+// creator_login; a string writes it verbatim (including a malformed value).
+async function withGateConfig(login, fn, env = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'native-queue-policy-gate-'));
+  const file = path.join(dir, 'hive-pr-gate.json');
+  fs.writeFileSync(file, JSON.stringify(login === null ? { _comment: 'no login' } : { creator_login: login }));
+  try {
+    return await withEnv({ ...env, [HIVE_GATE_CONFIG_ENV]: file }, fn);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const removeRun = (f, name) => {
+  const runs = f.state.runs.get(sha(11));
+  runs.splice(runs.findIndex(r => r.name === name), 1);
+};
+
+test('legacy evidence is only widened: other contexts and the original verifier event are unchanged', () => {
+  assert.deepEqual(POLICY_CHECKS[VERIFY], ['pr-verifier.yml', ['pull_request', 'pull_request_target', 'workflow_dispatch']]);
+  assert.deepEqual(LEGACY_VERIFIER_EVENTS, ['pull_request', 'pull_request_target', 'workflow_dispatch']);
+  assert.ok(POLICY_CHECKS[VERIFY][1].includes('pull_request_target'));
+  assert.deepEqual(POLICY_CHECK_SOURCE, ['native-queue-policy.yml', ['pull_request', 'pull_request_target']]);
+  assert.deepEqual(PR_EVENTS, ['pull_request', 'pull_request_target']);
+  assert.deepEqual(POLICY_CHECKS.gate, ['docker.yml', ['push', 'pull_request']]);
+  assert.equal(POLICY_CHECKS.DCO, null);
+  assert.deepEqual(POLICY_CHECKS['changelog-fragment-guard'], ['changelog-fragment-guard.yml', ['pull_request']]);
+  assert.deepEqual(POLICY_CHECKS['Sign-off survives the squash'], ['dco-squash-attribution.yml', ['pull_request']]);
+  assert.deepEqual([...HIVE_STATUS_CHECKS], [VERIFY]);
+});
+
+test('legacy verifier evidence is accepted from pull_request, pull_request_target and workflow_dispatch', async () => {
+  await withCreator(undefined, async () => {
+    for (const verifierEvent of LEGACY_VERIFIER_EVENTS) {
+      for (const prEvent of PR_EVENTS) {
+        const f = fixture(prEvent);
+        f.state.verifierEvent = verifierEvent;
+        assert.match(await evaluate(f), /five existing policy providers/, `${verifierEvent} under ${prEvent}`);
+      }
+    }
+    // Any other event for that workflow is still a provenance failure.
+    for (const verifierEvent of ['push', 'schedule', 'issue_comment', 'merge_group']) {
+      const f = fixture('pull_request');
+      f.state.verifierEvent = verifierEvent;
+      await assert.rejects(evaluate(f), /Unexpected workflow/);
+    }
+  });
+});
+
+test('hive status: only the configured creator counts, newest wins', async () => {
+  const pass = (statuses, name = VERIFY) => assertHiveStatus(statusGithub(statuses), repo, sha(11), name, HIVE_LOGIN);
+  await pass([status(1, 'success')]);
+  // Older failure, newer success: newest wins.
+  await pass([status(1, 'failure'), status(2, 'success')]);
+  await pass([status(2, 'success'), status(1, 'error')]);
+  // Newer failure beats an older success.
+  await assert.rejects(pass([status(1, 'success'), status(2, 'failure')]), ProviderVerdict);
+  // A newer pending status supersedes an older success: not yet evidence.
+  await assert.rejects(pass([status(1, 'success'), status(2, 'pending')]), PendingEvidence);
+  // Login comparison is case-insensitive (GitHub logins are).
+  await assertHiveStatus(statusGithub([status(1, 'success', { creator: { login: 'HIVE-GATE[bot]' } })]),
+    repo, sha(11), VERIFY, HIVE_LOGIN);
+});
+
+test('hive status: a spoofed creator is ignored, whatever its state or recency', async () => {
+  const forged = (id, state) => status(id, state, { creator: { login: 'github-actions[bot]', id: 41898282 } });
+  const run = statuses => assertHiveStatus(statusGithub(statuses), repo, sha(11), VERIFY, HIVE_LOGIN);
+  // A forged success never satisfies the gate.
+  await assert.rejects(run([forged(9, 'success')]), PendingEvidence);
+  await assert.rejects(run([status(1, 'success', { creator: undefined }), status(2, 'success', { creator: {} })]), PendingEvidence);
+  await assert.rejects(run([status(1, 'success', { creator: { login: 'hive-gate' } })]), PendingEvidence);
+  await assert.rejects(run([status(1, 'success', { creator: { login: 'hive-gate[bot]x' } })]), PendingEvidence);
+  // A newer forged success does not mask the genuine failure.
+  await assert.rejects(run([status(1, 'failure'), forged(9, 'success')]), ProviderVerdict);
+  // A newer forged failure does not mask the genuine success.
+  await run([status(1, 'success'), forged(9, 'failure')]);
+  // A genuine success for another context is not evidence for this one.
+  await assert.rejects(run([status(1, 'success', { context: 'DCO' })]), PendingEvidence);
+});
+
+test('hive status: missing and pending are pending evidence, failure and error are verdicts', async () => {
+  const run = statuses => assertHiveStatus(statusGithub(statuses), repo, sha(11), VERIFY, HIVE_LOGIN);
+  await assert.rejects(run([]), error => error instanceof PendingEvidence && /Missing hive verify PR contents/.test(error.message));
+  await assert.rejects(run([status(1, 'pending')]), PendingEvidence);
+  for (const state of ['failure', 'error']) {
+    await assert.rejects(run([status(1, state)]), error => {
+      assert.ok(error instanceof ProviderVerdict);
+      assert.ok(!(error instanceof PendingEvidence));
+      assert.equal(error.conclusion, state);
+      assert.match(error.message, new RegExp(`hive verify PR contents status: ${state} on ${sha(11)}`));
+      return true;
+    });
+  }
+});
+
+test('hive status: no variable and no config means not configured, never any creator', async () => {
+  for (const value of [undefined, '', '   ']) {
+    await withCreator(value, async () => {
+      assert.equal(hiveCreatorLogin(), '');
+      const github = statusGithub([status(1, 'success'), status(2, 'success', { creator: { login: 'anyone' } })]);
+      await assert.rejects(assertHiveStatus(github, repo, sha(11), VERIFY),
+        error => !(error instanceof PendingEvidence) && !(error instanceof ProviderVerdict) && /not configured/.test(error.message));
+    });
+  }
+  // A config file that names no login is the same as no config.
+  await withGateConfig(null, async () => {
+    assert.equal(hiveCreatorLogin(), '');
+    await assert.rejects(assertHiveStatus(statusGithub([status(1, 'success')]), repo, sha(11), VERIFY), /not configured/);
+  }, { [HIVE_CREATOR_ENV]: '' });
+  await withCreator(` ${HIVE_LOGIN} `, async () => {
+    assert.equal(hiveCreatorLogin(), HIVE_LOGIN);
+    await assertHiveStatus(statusGithub([status(1, 'success')]), repo, sha(11), VERIFY);
+  });
+});
+
+// #21074: fork-originated `pull_request` runs receive no repository variables,
+// so HIVE_PR_GATE_CREATOR_LOGIN is empty. The checked-in base-branch config,
+// from the trusted checkout the workflow already makes, must configure it.
+test('fork-shaped run: empty variable falls back to the checked-in base-branch config', async () => {
+  await withGateConfig(HIVE_LOGIN, async () => {
+    assert.equal(process.env[HIVE_CREATOR_ENV], '');
+    assert.equal(hiveCreatorLogin(), HIVE_LOGIN);
+    await assertHiveStatus(statusGithub([status(1, 'success')]), repo, sha(11), VERIFY);
+    // End to end: the hive status is the only evidence the head carries.
+    for (const prEvent of PR_EVENTS) {
+      const f = fixture(prEvent);
+      removeRun(f, VERIFY);
+      f.state.statuses = [status(1, 'success')];
+      assert.match(await evaluate(f), /five existing policy providers.*hive status accepted for verify PR contents/);
+    }
+  }, { [HIVE_CREATOR_ENV]: '' });
+});
+
+test('the checked-in config names this repository hive bot', () => {
+  // Guard the file the fork runs depend on, and prove the path is anchored to
+  // this script's checkout rather than the working directory.
+  assert.equal(path.basename(HIVE_GATE_CONFIG_DEFAULT), 'hive-pr-gate.json');
+  const configPath = hiveGateConfigPath({});
+  assert.ok(configPath.endsWith(path.join('.github', 'hive-pr-gate.json')), configPath);
+  assert.equal(hiveCreatorLoginFromConfig(configPath), 'hivecommons-hive[bot]');
+  assert.equal(hiveCreatorLogin({}), 'hivecommons-hive[bot]');
+});
+
+test('gate config: a different creator is still rejected with the config present', async () => {
+  await withGateConfig(HIVE_LOGIN, async () => {
+    // Spoofed successes and other-context statuses never satisfy the gate.
+    await assert.rejects(assertHiveStatus(statusGithub([
+      status(1, 'success', { creator: { login: 'github-actions[bot]', id: 41898282 } }),
+      status(2, 'success', { creator: { login: 'hive-gate[bot]x' } }),
+      status(3, 'success', { creator: { login: 'hive-gate' } }),
+    ]), repo, sha(11), VERIFY), PendingEvidence);
+    // A genuine failure still outranks a newer forged success.
+    await assert.rejects(assertHiveStatus(statusGithub([
+      status(1, 'failure'), status(9, 'success', { creator: { login: 'someone-else[bot]' } }),
+    ]), repo, sha(11), VERIFY), ProviderVerdict);
+    // And the whole gate fails on a forged-only success.
+    const f = fixture('pull_request');
+    removeRun(f, VERIFY);
+    f.state.statuses = [status(1, 'success', { creator: { login: 'someone-else[bot]' } })];
+    await assert.rejects(evaluate(f), error => error instanceof PendingEvidence && /Missing verify PR contents/.test(error.message));
+  }, { [HIVE_CREATOR_ENV]: '' });
+});
+
+test('gate config: a non-blank variable still wins over the file', async () => {
+  await withGateConfig('file-login[bot]', async () => {
+    assert.equal(hiveCreatorLogin(), HIVE_LOGIN);
+    await assertHiveStatus(statusGithub([status(1, 'success')]), repo, sha(11), VERIFY);
+    // The file's login is not evidence while the variable is set.
+    await assert.rejects(assertHiveStatus(statusGithub([
+      status(1, 'success', { creator: { login: 'file-login[bot]' } }),
+    ]), repo, sha(11), VERIFY), PendingEvidence);
+  }, { [HIVE_CREATOR_ENV]: ` ${HIVE_LOGIN} ` });
+});
+
+test('gate config: read only from the trusted checkout, never from PR data', async () => {
+  const configPath = hiveGateConfigPath({});
+  const saved = process.cwd();
+  try {
+    process.chdir(os.tmpdir());
+    // Resolution ignores the working directory: a decoy config beside it is
+    // never read, and the checkout's own file still supplies the login.
+    assert.equal(hiveGateConfigPath({}), configPath);
+    assert.equal(hiveCreatorLogin({}), 'hivecommons-hive[bot]');
+  } finally {
+    process.chdir(saved);
+  }
+  // The resolver takes only the environment; nothing in a PR-shaped payload
+  // can redirect it. An absolute override is the only other source.
+  assert.equal(hiveGateConfigPath({ [HIVE_GATE_CONFIG_ENV]: '  ' }), configPath);
+  const decoy = path.join(os.tmpdir(), 'decoy-hive-pr-gate.json');
+  assert.equal(hiveGateConfigPath({ [HIVE_GATE_CONFIG_ENV]: decoy }), decoy);
+});
+
+test('gate config: malformed config or a wildcard is a plain error, never unset', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'native-queue-policy-bad-'));
+  try {
+    const badJson = path.join(dir, 'bad.json');
+    fs.writeFileSync(badJson, '{not json');
+    assert.throws(() => hiveCreatorLoginFromConfig(badJson), /not valid JSON/);
+    const wildcard = path.join(dir, 'wildcard.json');
+    fs.writeFileSync(wildcard, JSON.stringify({ creator_login: '*' }));
+    assert.throws(() => hiveCreatorLoginFromConfig(wildcard), /not a wildcard/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('gate without the variable ignores hive statuses entirely and behaves as before', async () => {
+  await withCreator(undefined, async () => {
+    for (const prEvent of PR_EVENTS) {
+      // A missing legacy verifier stays pending, even with a hive success on the head.
+      const f = fixture(prEvent);
+      removeRun(f, VERIFY);
+      f.state.statuses = [status(1, 'success')];
+      await assert.rejects(evaluate(f), error => error instanceof PendingEvidence && /Missing verify PR contents/.test(error.message));
+      assert.equal(f.state.statusReads, 0);
+      // A red legacy verifier stays a verdict.
+      const g = fixture(prEvent);
+      g.state.runs.get(sha(11)).find(r => r.name === VERIFY).conclusion = 'failure';
+      g.state.statuses = [status(1, 'success')];
+      await assert.rejects(evaluate(g), ProviderVerdict);
+      assert.equal(g.state.statusReads, 0);
+    }
+  });
+});
+
+test('gate with the variable accepts either provider for verify PR contents', async () => {
+  await withCreator(HIVE_LOGIN, async () => {
+    for (const prEvent of PR_EVENTS) {
+      // Legacy green: accepted exactly as before, without consulting statuses.
+      const legacy = fixture(prEvent);
+      assert.match(await evaluate(legacy), /five existing policy providers/);
+      assert.doesNotMatch(await evaluate(fixture(prEvent)), /hive status/);
+      assert.equal(legacy.state.statusReads, 0);
+      // Hive only: no verifier run at all.
+      const hive = fixture(prEvent);
+      removeRun(hive, VERIFY);
+      hive.state.statuses = [status(1, 'success')];
+      assert.match(await evaluate(hive), /five existing policy providers.*hive status accepted for verify PR contents/);
+      // Legacy red but the hive status is green: either provider suffices.
+      const mixed = fixture(prEvent);
+      mixed.state.runs.get(sha(11)).find(r => r.name === VERIFY).conclusion = 'failure';
+      mixed.state.statuses = [status(1, 'success')];
+      assert.match(await evaluate(mixed), /hive status accepted/);
+    }
+  });
+});
+
+test('gate with the variable: a forged status never satisfies it, missing waits, failure is a verdict', async () => {
+  await withCreator(HIVE_LOGIN, async () => {
+    for (const prEvent of PR_EVENTS) {
+      const forged = fixture(prEvent);
+      removeRun(forged, VERIFY);
+      forged.state.statuses = [status(1, 'success', { creator: { login: 'github-actions[bot]', id: 41898282 } })];
+      await assert.rejects(evaluate(forged), PendingEvidence);
+
+      const missing = fixture(prEvent);
+      removeRun(missing, VERIFY);
+      await assert.rejects(evaluate(missing), error => error instanceof PendingEvidence && /Missing verify PR contents/.test(error.message));
+
+      const pending = fixture(prEvent);
+      removeRun(pending, VERIFY);
+      pending.state.statuses = [status(1, 'pending')];
+      await assert.rejects(evaluate(pending), PendingEvidence);
+
+      const failed = fixture(prEvent);
+      removeRun(failed, VERIFY);
+      failed.state.statuses = [status(1, 'failure')];
+      await assert.rejects(evaluate(failed), error => error instanceof ProviderVerdict && error.provider === 'hive verify PR contents status');
+
+      // A legacy verdict is not hidden behind a pending hive status.
+      const legacyRed = fixture(prEvent);
+      legacyRed.state.runs.get(sha(11)).find(r => r.name === VERIFY).conclusion = 'failure';
+      await assert.rejects(evaluate(legacyRed), error => error instanceof ProviderVerdict && error.provider === VERIFY);
+
+      // A legacy provenance failure stays a hard failure when the hive status is absent.
+      const untrusted = fixture(prEvent);
+      untrusted.state.verifierEvent = 'push';
+      await assert.rejects(evaluate(untrusted), error => !(error instanceof PendingEvidence) && /Unexpected workflow/.test(error.message));
+    }
+  });
+});
+
+test('a hive status satisfies only verify PR contents, never another required context', async () => {
+  await withCreator(HIVE_LOGIN, async () => {
+    for (const name of Object.keys(POLICY_CHECKS).filter(n => n !== VERIFY)) {
+      const f = fixture('pull_request');
+      removeRun(f, name);
+      f.state.statuses = [status(1, 'success', { context: name })];
+      await assert.rejects(evaluate(f), PendingEvidence, name);
+    }
+  });
+});
+
+test('merge-group evidence accepts either provider for verify PR contents per member head', async () => {
+  await withCreator(HIVE_LOGIN, async () => {
+    const f = fixture();
+    for (const n of [1, 2]) {
+      const runs = f.state.runs.get(sha(10 + n));
+      runs.splice(runs.findIndex(r => r.name === VERIFY), 1);
+    }
+    // The verifier is gone on both heads: statuses for the heads decide.
+    f.github.paginate = (base => async (method, args) => (method === 'statuses'
+      ? [status(1, 'success')] : base(method, args)))(f.github.paginate);
+    assert.match(await evaluate(f), /validated all 2 member heads.*hive status accepted for verify PR contents/);
+    // A forged status leaves the group pending.
+    const g = fixture();
+    for (const n of [1, 2]) {
+      const runs = g.state.runs.get(sha(10 + n));
+      runs.splice(runs.findIndex(r => r.name === VERIFY), 1);
+    }
+    g.github.paginate = (base => async (method, args) => (method === 'statuses'
+      ? [status(1, 'success', { creator: { login: 'mallory' } })] : base(method, args)))(g.github.paginate);
+    await assert.rejects(evaluate(g), PendingEvidence);
+  });
+});
+
+test('forward-merge DCO path still works with the hive provider configured', async () => {
+  await withCreator(HIVE_LOGIN, async () => {
+    const f = forwardMergeFixture();
+    assert.match(await assertEvidence(f.github, f.context.repo, 1, sha(11), POLICY_CHECKS, f.state.prs[0]), /prow dco/);
+  });
+});
+
+test('cosmetic-flip replay accepts a prior native-queue-policy success from either PR event', async () => {
+  for (const prEvent of PR_EVENTS) {
+    for (const runEvent of PR_EVENTS) {
+      const f = replayFixture([{ id: 7, status: 'completed', conclusion: 'success' }], [], { event: runEvent }, prEvent);
+      assert.match(await replayLastVerdict(f), /run 7 \(success\)/, `${runEvent} run under ${prEvent}`);
+    }
+  }
+});
+
+test('forward-merge fixture runs under the plain pull_request event too', async () => {
+  const f = forwardMergeFixture();
+  f.context.eventName = 'pull_request';
+  assert.match(await evaluate(f), /prow dco/);
+});
+
+test('a red sign-off provider names the multi-author rule; other providers do not', () => {
+  for (const name of ['DCO', 'Sign-off survives the squash']) {
+    assert.ok(new ProviderVerdict(name, 'failure', sha(11)).message.includes(SIGNOFF_RULE_HINT), name);
+  }
+  assert.ok(!new ProviderVerdict('changelog-fragment-guard', 'failure', sha(11)).message.includes(SIGNOFF_RULE_HINT));
+  // The verdict stays a hard failure: a legitimate multi-author PR is only blocked by a genuinely red provider.
+  assert.equal(new ProviderVerdict('DCO', 'action_required', sha(11)).conclusion, 'action_required');
 });

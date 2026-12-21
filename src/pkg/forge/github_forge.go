@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	gh "github.com/google/go-github/v72/github"
-	"github.com/hivecommons/hive/crux/logscrub"
+	"github.com/hivecommons/crux/logscrub"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
 )
@@ -60,6 +60,14 @@ type githubMerger interface {
 	MergePRVia(ctx context.Context, repo string, number int, mergeMethod, expectSHA, auditPath string) (github.MergePRResult, error)
 }
 
+// githubApprovalLabelGate is the open change-request gate of *github.Client
+// (hivecommons/hive#20067): a label write that approves a PR (`lgtm`,
+// `approved`, the auto-merge label) is refused while a writer's change
+// request is open. Label writes that approve nothing pass straight through.
+type githubApprovalLabelGate interface {
+	GateApprovalLabels(ctx context.Context, repo string, number int, labels []string) error
+}
+
 // githubRefDeleter is the subset of go-github's *gh.GitService the merge path
 // uses to honour MergeOptions.DeleteBranch. GitHub has no "delete the source
 // branch" flag on its merge call — unlike GitLab's
@@ -89,7 +97,12 @@ type gitHubForge struct {
 	pulls  githubPullReader
 	merger githubMerger
 	refs   githubRefDeleter
+	gate   githubApprovalLabelGate
 	org    string
+	// token and apiURL let the merge queue adapter (queue_github.go) call the
+	// REST endpoints go-github services do not wrap; apiURL empty is github.com.
+	token  string
+	apiURL string
 
 	// consolidator, when set, routes CreateIssue through the consolidating
 	// create so publisher filings fold into open twins like the agent lane.
@@ -113,7 +126,10 @@ func newGitHubForge(token string, opts Options) *gitHubForge {
 		pulls:  client.GoGitHub().PullRequests,
 		merger: client,
 		refs:   client.GoGitHub().Git,
+		gate:   client,
 		org:    opts.Org,
+		token:  token,
+		apiURL: opts.BaseURL,
 	}
 }
 
@@ -131,6 +147,9 @@ func newGitHubForgeWithReader(r githubReader, org string) *gitHubForge {
 	}
 	if m, ok := r.(githubMerger); ok {
 		f.merger = m
+	}
+	if g, ok := r.(githubApprovalLabelGate); ok {
+		f.gate = g
 	}
 	if d, ok := r.(githubRefDeleter); ok {
 		f.refs = d
@@ -245,6 +264,11 @@ func (f *gitHubForge) AddLabels(ctx context.Context, repo string, number int, la
 		return nil
 	}
 	owner, name := splitRepo(repo, f.org)
+	if f.gate != nil {
+		if err := f.gate.GateApprovalLabels(ctx, owner+"/"+name, number, labels); err != nil {
+			return fmt.Errorf("github: add labels to %s/%s#%d: %w", owner, name, number, err)
+		}
+	}
 	_, _, err := f.writer.AddLabelsToIssue(ctx, owner, name, number, labels)
 	if err != nil {
 		return fmt.Errorf("github: add labels to %s/%s#%d: %w", owner, name, number, err)

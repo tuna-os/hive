@@ -2,8 +2,8 @@
 
 **Status: phase 1 implemented** (ingest, model, renderers and the proving harness —
 [#17620](https://github.com/hivecommons/hive/issues/17620)); phases 2–4 (editor, stage-engine
-binding, marketplace) are design only. Lands on the `v6` branch; the v5 and v6 lifecycles are
-untouched until phase 2 opts a hive in.
+binding, marketplace) are design only. Lands on the `v5` branch (the default); a hive's built-in
+lifecycle is untouched until `workflow.enabled` is on and a repository is bound to a model.
 
 ## What this is
 
@@ -90,9 +90,24 @@ observations and exempt), `duplicate-event-fact`, `state-no-column` / `unknown-c
 `duplicate-stage-number`, `unknown-fact` / `bad-op`, `no-rules`, `no-version`. Elements marked
 `confidence: inferred` compile with an `inferred-element` warning the editor shows.
 
-Stage numbers in a model are Hive's label numbers (`stagelabels.Table`) for now, so a bound repo's
+Stage numbers in a model are Hive's label numbers (`stagelabels.Table`), so a bound repo's
 labels, tracker anchors and replies keep working; a state whose number does not apply to the item
 kind is not covered. Models are whole (no inheritance) through phase 4.
+
+A numbered state may spell its own stage label in its number band with `lifecycle.stageLabel`
+(hivecommons/hive#19611): `{"number": 20, "stageLabel": "stage/020-accepted"}` makes items in that
+state wear `stage/020-accepted` instead of the built-in `stage/020-claimed`. The label must be
+`stage/NNN-<slug>` with `NNN` the state's zero-padded number (a number in the stage table) and a
+slug of lowercase letters, digits and single hyphens; a retired spelling (`stagelabels.Renames`) or
+a label on an unnumbered state is refused with `bad-stage-label`. Everything that reads a stage
+reads it by number (`stagelabels.StageOfLabel`, `stagelabels.Current`), so the stage store,
+tracker, anchors and replies treat both spellings as the same stage. The writer
+(`stagelabels.Plan` via `Desired.StageLabel`) swaps an item still wearing the built-in spelling
+for the model's on its next pass without recording a stage change; the claim hooks
+(`stagelabels.EnforceStage`) keep a model spelling of the stage they set. The labels are
+provisioned on bind with the model's other labels (`Profile.LabelDefs`) and reclaimed by the
+label GC when a rebinding drops them. A state without `stageLabel` keeps the built-in label, so
+hive-default and every model that does not declare one are unchanged.
 
 When a rules model selects an unnumbered state, it carries no built-in `stage/*` label, even if
 the state is nonterminal; its model-state labels still apply. The stage store treats the move to
@@ -105,9 +120,16 @@ numbered state starts a new built-in stage record.
 - Prow (`kubernetes/*`) is a third syntax not read; those repos render the default columns.
 - `pull_request_target`-only bot workflows (labelers, welcome bots) count as PR verify and inflate
   the first CI level; the editor (phase 2) is where a maintainer deselects them.
-- Pipelines-as-Code `on-cel-expression` triggers are recorded as `cel` events and not classified
-  into roles, so a tag-push expressed in CEL does not add *Release*.
+- Pipelines-as-Code `on-cel-expression` triggers are recorded as `cel` events. When the expression
+  contains `event == "pull_request"` or `event == "push"` (that exact spelling), the pipeline also
+  gets a plain `pull_request` or `push` trigger and is classified as PR verify or push verify. The
+  CEL is not evaluated further, so a tag push written in CEL is classified as push verify and
+  still produces no *Release* column.
 - Bare Tekton `Pipeline` library files (catalogs) have no trigger and bind nowhere (`no-trigger`).
+- A Tekton post-merge PipelineRun observer exists (`tekton.Observe`, configured per pipeline by
+  `tektonRuns` on the model, [#18646](https://github.com/hivecommons/hive/issues/18646)) but
+  nothing calls it yet: `tektonRuns` is validated on compile and otherwise ignored, so Tekton
+  post-merge columns stay `unknown` even in Simulate.
 
 ## Store, bindings and engine wiring (RFC phase 2)
 
@@ -147,9 +169,13 @@ composes on top of it:
 4. Every post-merge state the process half produced (main CI, release, `deploy-<env>`, done)
    becomes a state in its own column after Merged, `confidence: inferred`, with the environment
    guards carried over. The chain's transitions fire on `pipeline-succeeded` =
-   `pipeline.status is green`. The engine does not observe post-merge runs yet and reports
-   `unknown` for that fact, so a bound ingested model derives exactly like hive-default today;
-   the extra columns render, nothing lands in them until post-merge observation exists.
+   `pipeline.status is green`. A GitHub Actions post-merge run observer exists
+   (`githubactions.ObservePostMerge`, [#18645](https://github.com/hivecommons/hive/issues/18645)),
+   but it is only wired into Simulate: `POST /api/workflows/{name}/{version}/simulate` on a merged
+   PR read from the forge fills `pr.pipeline` from it. Live derivation (the stage engine and the
+   Activity Monitor) does not call it and still reports `unknown` for `pipeline.status`, so a bound
+   ingested model derives exactly like hive-default; the extra columns render, but nothing lands in
+   them yet.
 
 The compiler warns once per inferred element; a human confirming them in the editor (phase 4)
 is what moves provenance to `local`/`curated`.
@@ -327,9 +353,11 @@ input is never modified; `Inferred(m)` counts what is left to confirm. The store
 
 `labels` is `Profile.LabelDefs(stagelabels.StageColor)`: the model's `spec.labels.entries` with
 the stage colour filled in where an entry names none, the state's label as description where an
-entry has none, and descriptions clamped to GitHub's limit. `commands` is `Profile.Replies` (the
-human-gate verbs per state) in column order. `stages` is the built-in stage label each numbered
-state maps onto; custom model state labels are also reconciled onto items.
+entry has none, and descriptions clamped to GitHub's limit, followed by the stage labels numbered
+states declare with `lifecycle.stageLabel` (state label as description). `commands` is
+`Profile.Replies` (the human-gate verbs per state) in column order. `stages` is the stage label
+each numbered state writes: its `stageLabel` when it declares one, else the built-in label at its
+number; custom model state labels are also reconciled onto items.
 
 ### Label regeneration on bind
 
@@ -601,6 +629,41 @@ now also remembers what it provisioned and reconciles on change
   that was never bound, nothing is remembered and nothing is deleted; the pre-P4 path is unchanged
   and its tests are byte-identical.
 
+### Sticky label removal
+
+A bound model's whose-turn labels (`labels.entries` bound to a state) are kept in step with the item
+by the stage reconciler, so a label a maintainer removes would come back on the next pass. With
+`workflow.sticky_label_removal` (default `true`; `WorkflowConfig.StickyLabelRemoval`) the hive
+leaves it off.
+
+- **Detection.** After each pass the reconciler remembers which of the state's model labels were on
+  the item and under which *fingerprint* (head SHA, model state, stage, open/merged/draft). A label
+  that was there and is missing from a later read, with no hive write in between, was removed by
+  someone else, so it is recorded as a suppression keyed by (item, label). Facts read before the
+  hive's own last write are ignored, and labels the hive removes itself are never remembered as
+  expected, so they never suppress.
+- **Who, when, state, head.** Each record keeps the time (`removed_at`), the workflow state and
+  head SHA the removal was bound to (mirrored out of the fingerprint), and who took the label off.
+  The reconciler compares label reads, which cannot tell a maintainer's removal from a bot's, so
+  when it records a new removal it reads the item's timeline for the newest `unlabeled` event for
+  that label and stores its actor: `removed_by` is the login when a person removed the label, and
+  `removed_by_bot` marks an automation actor (a `[bot]` account, including the hive's own App)
+  with no `removed_by`. An unreadable timeline or an unresolved actor leaves the removal recorded
+  with neither field, never failing the pass. The read uses the sweeps' existing GitHub client and
+  permissions.
+- **Effect.** While the fingerprint is unchanged the label is left out of what the reconciler
+  writes. Stage labels (`stage/*`), roles, gates and labels the model does not bind to a state are
+  unaffected. A person putting the label back clears the suppression.
+- **Clears** when the head SHA or the model state changes, the item is merged, or the setting is
+  turned off (turning it off forgets every suppression). `workflow.sticky_label_removal` is a
+  boolean with no mode: a state change and a new commit each clear the override, whichever happens
+  first.
+- **Persistence.** Suppressions live in `sticky-label-removals.json` under the workflows data root
+  (`data.workflows_dir`, `HIVE_WORKFLOWS_DATA_DIR`), survive restarts, and an item untouched for 30
+  days is dropped.
+- **Settings.** Settings → Repos, under the first bound repository's workflow row; owners only,
+  `PUT /api/workflows/sticky-label-removal {enabled}`, applied on the next pass with no restart.
+
 ### Model replies as human-gate commands
 
 A model's `replies[state]` lists the verbs a human may answer the gate with. They now flow through
@@ -700,6 +763,10 @@ workflow:
         prompt_template: ""  # default: the built-in prompt
       techdocs-verifier:
         disabled: true       # never dispatch automatically
+    handoff_retry:           # see Hand-off retries below
+      max_attempts: 3        # hand-offs of one item and state in all, the first included
+      cooldown_s: 1800       # wait before handing it back to the same agent; doubles per attempt
+      max_cooldown_s: 14400  # the doubling stops here
 ```
 
 An unset `agent` resolves to an enabled agent named after the profile, else the first enabled
@@ -782,14 +849,11 @@ The hand-off is recorded `not_started`, with the reason, when:
   (`WorkflowHandoffCeiling`).
 
 A hand-off that was not started releases the issue claim its agent took, logs
-`workflow dispatch: hand-off not started` with the reason and what comes next, and is no
-longer "done" (`WorkflowDispatchLog.Done`), so the next pass plans it again for a **different**
-agent that qualifies (`WorkflowDispatchNeed.Exclude`): one automatic retry
-(`WorkflowDispatchMaxAttempts` = 2 hand-offs in all, the owner's manual sends included). If no
-other agent qualifies, or the retry is not started either, the item waits for the owner's
-**Send to *profile***. The retry's prompt names the earlier agent and the reason. A hand-off
-to an agent that could never have done the work counts as no attempt and does not exclude the
-agent, so it is picked once its mode allows.
+`workflow dispatch: hand-off not started` with the reason, what the agent last showed
+(`last_output`) and what comes next, and is no longer "done" (`WorkflowDispatchLog.DoneUnder`),
+so the next pass plans it again (see **Hand-off retries** below). The retry's prompt names the
+earlier agent and the reason. A hand-off to an agent that could never have done the work
+counts as no attempt and does not exclude the agent, so it is picked once its mode allows.
 
 **Recovery of records from before this was tracked.** A record with no `status` is a hand-off
 whose kick landed and of which nothing more is known. It blocks re-planning as before until
@@ -799,10 +863,23 @@ what the profile needs (an Accepted request "dispatched" to an advisory scanner)
 qualifies, with no owner action.
 
 `GET /api/workflows` lists the not-started hand-offs whose item still waits under each
-profile (`dispatch[].not_started`), and the tracker payload carries them per repository as
+profile (`dispatch[].not_started`, each with `max_attempts`, `last_output`, `same_agent_retry_at` while
+an automatic attempt is left, and `parked_at` once parked), and the tracker payload carries them per repository as
 `workflows.repos[repo].handoffs` keyed by item number, so the workflow row on Settings → Repos
 and the item's Activity Monitor row (`not started: <profile>` badge) both show them
 (`Dependencies.WorkflowDispatchHandoffs`).
+
+**A replayed reason is labelled with where it came from** (hivecommons/hive#18916). The ledger
+keeps the last reason an agent gave, and the planner prints it on every pass while the item
+waits, so the text can outlive the session that wrote it. Each record therefore stores
+`reason_at` (when the reason was decided) and `reason_session` (the hand-off that decided it:
+the agent and the delivery time, ids only). The `workflow dispatch: item not handed off` line
+and the `not_started` entries carry `reason_at`, `reason_age` and `reason_session`, and a reason
+is marked **stale** (`reason_stale` in the log, `stale` in the API) once a newer hand-off of the
+same item exists under any key. A stale decline is history: the dashboard shows it as an earlier
+hand-off's decline, the log line says `stale (not current)`, and it never counts as the item's
+state now. A record written before provenance was kept shows its session as `unknown (before
+provenance was recorded)` and takes its age from the time it was last reviewed.
 
 **Which agent fills a profile.** `Config.ResolveWorkflowDispatch(profile, need, manual)` is the
 one resolver (hivecommons/hive#18690). Every step accepts only an enabled agent that may do
@@ -850,6 +927,58 @@ N` and `Refs #N`; for a reviewing profile one comment on the item. Gate labels (
 are never to be applied. `prompt_template` replaces it; placeholders: `${REF}`, `${REPO}`,
 `${NUMBER}`, `${TITLE}`, `${URL}`, `${KIND}`, `${MODEL}`, `${STATE}`, `${STATE_LABEL}`,
 `${PROFILE}`, `${AGENT}`, `${AGENT_MODE}`, `${TRIGGER}`, `${INSTRUCTIONS}`, `${DELIVERABLE}`.
+
+### Hand-off retries
+
+`workflow.dispatch.handoff_retry` (hivecommons/hive#20877,
+`config.WorkflowHandoffRetryConfig`, `scheduler.WorkflowHandoffRetryPolicy`) bounds how often a
+hand-off that was not started is made again. Every field is optional; zero takes the default.
+
+| Key | Default | Bound | Meaning |
+|-----|---------|-------|---------|
+| `max_attempts` | 3 | 10 | Hand-offs of one item and state in all, the first included |
+| `cooldown_s` | 1800 (30 minutes) | 7 days | Wait before handing the item back to the same agent, counted from when the hand-off was found not started. It doubles with every attempt already made |
+| `max_cooldown_s` | 14400 (4 hours) | 7 days | The doubled wait stops here |
+
+The owner edits them on Settings → Repos, in the **Hand-off retries** row under the workflow
+dispatch profiles (shown once, under the first bound repository whose model hands items to a
+profile), saved through `PUT /api/workflows/dispatch/retry`; `GET /api/workflows` carries the
+configured, effective, default and largest values as `handoff_retry`. The next pass reads the
+live config.
+
+The pass plans a not-started hand-off again as follows:
+
+1. A **different** agent that qualifies (`WorkflowDispatchNeed.Exclude` names the agents that
+   already tried) gets it at once.
+2. When no other agent qualifies (a hive where only `quality` may open pull requests in the
+   repository, as on cncf/techdocs#335), it goes back to the agent the profile resolves to,
+   once the cooldown has passed (`WorkflowHandoffRetryPolicy.SameAgentRetryAt`). It does not
+   while that agent is paused or gated (`Eligible`), nor while the item carries a hold label or
+   `needs-human`. Until then the `item not handed off` line carries `same_agent_retry` with the
+   time it is due. The prompt tells the agent it was handed the item before and what the last
+   turn ended on.
+3. When `max_attempts` hand-offs were not started (`WorkflowDispatchEntry.Exhausted`), the item
+   is **parked** for a person: the pass labels it `needs-human` (the hive's existing park label,
+   which every lane already leaves alone) and posts **one** comment
+   (`scheduler.WorkflowHandoffParkComment`) with the number of hand-offs, the agents, the last
+   reason, what the agent last showed, and how to resend. The record keeps `parked_at`, so the
+   comment is posted once per run of attempts; a park that failed (a GitHub error) is tried
+   again on the next pass, and at most five items are parked per pass. No comment is posted
+   per attempt.
+
+**Send to *profile*** starts the count over: the owner's send is recorded as attempt 1 under the
+same key the governor's pass uses (hivecommons/hive#18902), and when the item was parked the
+`needs-human` label is removed once the kick lands. Removing the label by hand does not resend
+the item.
+
+**Why the agent did not start it.** When a kicked turn ends, the agent manager keeps the last
+eight lines the agent showed, without CLI chrome or the kick's own echo, masked by
+`logscrub.RedactPaneTokens` and cut to 600 characters (`crux.KickOutcome.Tail`). A hand-off
+found not started stores that excerpt, or the stand-down line when there is no excerpt, as
+`last_output` on its record in `workflow-dispatch.json` (scrubbed again and bounded to 600
+characters, `WorkflowHandoffLastOutputMaxRunes`). It appears on the `hand-off not started` and
+`item parked` log lines, in `dispatch[].not_started[].last_output` on `GET /api/workflows`, on the
+Settings → Repos line, and in the park comment.
 
 ## Ingest from cluster and from written specs (RFC phase 6)
 

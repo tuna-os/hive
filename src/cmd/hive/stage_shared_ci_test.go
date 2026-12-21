@@ -70,9 +70,17 @@ func TestStageBaseBranchRedIndex(t *testing.T) {
 }
 
 func TestStageBaseRedRemembered(t *testing.T) {
+	// stageBaseRedMemory is process-global and other tests in the package
+	// (eval cycle, repo rescan) publish into it without resetting, so under
+	// -shuffle or reordering it can already be set. Start from the unpublished
+	// state the assertions below rely on (hivecommons/hive#19385).
+	stageBaseRedMemory.Store(nil)
 	t.Cleanup(func() { stageBaseRedMemory.Store(nil) })
 	if got := stageBaseRedRemembered("acme/widget", "main"); got != nil {
 		t.Fatalf("nothing published: %v", got)
+	}
+	if stageBaseRedRememberedReady() {
+		t.Fatal("ready before any publish")
 	}
 	publishStageBaseRedMemory(map[string][]string{github.BaseRedRememberedKey("acme/widget", "main"): {"Tests Passed", "Unit Tests"}})
 	if got := stageBaseRedRemembered("Acme/Widget", "main"); len(got) != 2 || got[0] != "Tests Passed" || got[1] != "Unit Tests" {
@@ -85,16 +93,24 @@ func TestStageBaseRedRemembered(t *testing.T) {
 	if got := stageBaseRedRemembered("acme/widget", "main"); len(got) != 0 {
 		t.Fatalf("after an empty publish: %v", got)
 	}
+	if !stageBaseRedRememberedReady() {
+		t.Fatal("an empty publish is still a publish")
+	}
 }
 
 func TestStageHeldWorkflowRunsIndex(t *testing.T) {
-	t.Cleanup(func() { stageSharedCIIndex.Store(nil) })
+	old := stageSharedCIIndex.Swap(nil)
+	t.Cleanup(func() { stageSharedCIIndex.Store(old) })
+	if got := stageHeldWorkflowRuns("acme/server", 686, "aaa"); got != nil {
+		t.Fatalf("unpublished held runs = %v, want unknown", got)
+	}
 	held := &github.PRWorkflowApproval{Pending: 2, RunIDs: []int64{44261912124, 44257752419}, Denied: true}
 	undecided := &github.PRWorkflowApproval{Pending: 1, RunIDs: []int64{11}}
 	act := &github.ActionableResult{}
 	act.PRs.Items = []github.PullRequest{
 		{Repo: "acme/server", Number: 686, HeadSHA: "aaa", CIActivity: &github.PRCIActivity{Head: "aaa", WorkflowApproval: held}},
 		{Repo: "acme/server", Number: 687, HeadSHA: "bbb", CIActivity: &github.PRCIActivity{Head: "bbb", WorkflowApproval: undecided}},
+		{Repo: "acme/server", Number: 688, HeadSHA: "ccc", CIActivity: &github.PRCIActivity{Head: "ccc"}},
 	}
 	publishStageSharedCIIncidents(act)
 
@@ -105,6 +121,33 @@ func TestStageHeldWorkflowRunsIndex(t *testing.T) {
 		t.Fatalf("a new head must not inherit the old head's held runs: %v", got)
 	}
 	if got := stageHeldWorkflowRuns("acme/server", 687, "bbb"); got != nil {
-		t.Fatalf("runs the approval sweep has not decided on read as held: %v", got)
+		t.Fatalf("undecided approval = %v, want unknown", got)
+	}
+	if got := stageHeldWorkflowRuns("acme/server", 688, "ccc"); got == nil || len(got) != 0 {
+		t.Fatalf("enriched head without held runs = %#v, want known empty", got)
+	}
+}
+
+// The stage-072 nudge asks the index whether the hive's own triage covers
+// the head's failures (hivecommons/hive#22886); the triage is per head.
+func TestStageTransientCITriagedIndex(t *testing.T) {
+	t.Cleanup(func() { stageSharedCIIndex.Store(nil) })
+	act := &github.ActionableResult{}
+	act.PRs.Items = []github.PullRequest{
+		{Repo: "acme/server", Number: 22867, HeadSHA: "9d03352f", TransientCITriaged: true},
+		{Repo: "acme/server", Number: 22868, HeadSHA: "bbb"},
+	}
+	publishStageSharedCIIncidents(act)
+
+	if !stageTransientCITriaged("acme/server", 22867, "9d03352f") {
+		t.Fatal("the triaged head must read as triaged")
+	}
+	for _, tc := range []struct {
+		number int
+		head   string
+	}{{22867, "new-head"}, {22867, ""}, {22868, "bbb"}, {1, "9d03352f"}} {
+		if stageTransientCITriaged("acme/server", tc.number, tc.head) {
+			t.Fatalf("#%d@%q must not read as triaged", tc.number, tc.head)
+		}
 	}
 }

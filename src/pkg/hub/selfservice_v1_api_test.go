@@ -178,7 +178,13 @@ func TestHubV1Discovery(t *testing.T) {
 				}
 			}
 			if got["update"].IfMatch != "required" {
-				t.Errorf("update if_match = %q, want required", got["update"].IfMatch)
+				t.Fatalf("update if_match = %q, want required", got["update"].IfMatch)
+			}
+			if !reflect.DeepEqual(d.PatchFields, []string{"repos", "dashboard_url"}) {
+				t.Fatalf("patch_fields = %v, want repos and dashboard_url (org is not editable)", d.PatchFields)
+			}
+			if got := rec.Header().Get("Content-Type"); got != "application/json" {
+				t.Fatalf("Content-Type = %q", got)
 			}
 		})
 	}
@@ -563,6 +569,148 @@ func TestHubV1RotateAndDelete(t *testing.T) {
 // TestHubV1LegacyRoutesUnchanged pins the v6 /api/hub/selfservice/* response
 // shapes so the v1 work cannot drift them, and checks that a v1 edit is
 // visible through the v6 list.
+// A v1 create over the repo cap answers 413 naming the limit; the legacy
+// create keeps its 400 (pinned in TestSelfServiceRegisterRepoCapIsConfigurable).
+func TestHubV1CreateRepoCap(t *testing.T) {
+	repos := func(n int) string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("alice/bulk-%02d", i)
+		}
+		b, _ := json.Marshal(out)
+		return string(b)
+	}
+	cases := []struct {
+		name       string
+		env        string
+		n          int
+		wantStatus int
+	}{
+		{name: "at the default cap", env: "", n: 20, wantStatus: http.StatusCreated},
+		{name: "over the default cap", env: "", n: 21, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "raised cap accepts 21", env: "25", n: 21, wantStatus: http.StatusCreated},
+		{name: "raised cap refuses past it", env: "25", n: 26, wantStatus: http.StatusRequestEntityTooLarge},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newHubV1TestEnv(t)
+			t.Setenv(selfServiceMaxReposEnv, tc.env)
+			body := fmt.Sprintf(`{"name":"big","repos":%s}`, repos(tc.n))
+			rec := env.v1(t, selfServiceTestUser, http.MethodPost, hubV1BasePath+"/registrations", body, nil, env.s.handleHubV1Create)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (%s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantStatus == http.StatusCreated {
+				return
+			}
+			var resp struct {
+				Error    string `json:"error"`
+				Limit    string `json:"limit"`
+				MaxRepos int    `json:"max_repos"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Limit != "max_repos" || resp.MaxRepos != selfServiceMaxRepos() || resp.Error == "" {
+				t.Fatalf("413 body = %+v", resp)
+			}
+			if len(env.s.selfService.list()) != 0 {
+				t.Fatal("refused create stored a record")
+			}
+		})
+	}
+}
+
+// A v1 create refused for any other reason keeps the legacy status codes.
+func TestHubV1CreateRefusalsMatchLegacy(t *testing.T) {
+	cases := []struct {
+		name string
+		user string
+		body string
+		want int
+	}{
+		{name: "not signed in", user: "", body: selfServiceHappyBody, want: http.StatusUnauthorized},
+		{name: "not admin of a repo", user: selfServiceTestUser, body: `{"name":"Lab","repos":["alice/readonly"]}`, want: http.StatusForbidden},
+		{name: "no repos", user: selfServiceTestUser, body: `{"name":"Lab","repos":[]}`, want: http.StatusBadRequest},
+		{name: "bad dashboard url", user: selfServiceTestUser, body: `{"name":"Lab","repos":["alice/lab"],"dashboard_url":"http://lab.example.org/"}`, want: http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newHubV1TestEnv(t)
+			legacy := env.register(t, tc.user, tc.body)
+			v1 := env.v1(t, tc.user, http.MethodPost, hubV1BasePath+"/registrations", tc.body, nil, env.s.handleHubV1Create)
+			if legacy.Code != tc.want || v1.Code != tc.want {
+				t.Fatalf("legacy %d, v1 %d, want %d (%s | %s)", legacy.Code, v1.Code, tc.want, legacy.Body.String(), v1.Body.String())
+			}
+			if len(env.s.selfService.list()) != 0 {
+				t.Fatal("a refused create stored a record")
+			}
+		})
+	}
+}
+
+func TestHubV1FlagOffHidesEveryRoute(t *testing.T) {
+	env := newHubV1TestEnv(t)
+	id, _ := env.registerHappy(t)
+	t.Setenv(selfServiceRegistrationEnv, "")
+	path := hubV1BasePath + "/registrations"
+	cases := []struct {
+		name    string
+		method  string
+		path    string
+		handler http.HandlerFunc
+	}{
+		{"create", http.MethodPost, path, env.s.handleHubV1Create},
+		{"list", http.MethodGet, path, env.s.handleHubV1List},
+		{"get", http.MethodGet, path + "/" + id, env.s.handleHubV1Get},
+		{"update", http.MethodPatch, path + "/" + id, env.s.handleHubV1Patch},
+		{"rotate", http.MethodPost, path + "/" + id + "/keys", env.s.handleHubV1RotateKey},
+		{"delete", http.MethodDelete, path + "/" + id, env.s.handleHubV1Delete},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := env.v1(t, selfServiceTestUser, tc.method, tc.path, selfServiceHappyBody, nil, tc.handler)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("%s with the flag off: %d, want 404 (%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+	if _, ok := env.s.selfService.get(id); !ok {
+		t.Fatal("a flag-off request changed the registry")
+	}
+}
+
+func TestHubV1RoutesRequireSession(t *testing.T) {
+	env := newHubV1TestEnv(t)
+	id, _ := env.registerHappy(t)
+	path := hubV1BasePath + "/registrations"
+	cases := []struct {
+		name    string
+		method  string
+		path    string
+		handler http.HandlerFunc
+	}{
+		{"create", http.MethodPost, path, env.s.handleHubV1Create},
+		{"list", http.MethodGet, path, env.s.handleHubV1List},
+		{"get", http.MethodGet, path + "/" + id, env.s.handleHubV1Get},
+		{"update", http.MethodPatch, path + "/" + id, env.s.handleHubV1Patch},
+		{"rotate", http.MethodPost, path + "/" + id + "/keys", env.s.handleHubV1RotateKey},
+		{"delete", http.MethodDelete, path + "/" + id, env.s.handleHubV1Delete},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := env.v1(t, "", tc.method, tc.path, "", nil, tc.handler)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s without a session: %d, want 401", tc.name, rec.Code)
+			}
+		})
+	}
+}
+
+// TestHubV1LegacyRoutesUnchanged pins the legacy /api/hub/selfservice/*
+// responses so the v1 work cannot drift them: exact top-level keys, no ETag
+// header, none of the v1-only fields, and the view bytes equal to what the
+// pre-v1 encoder produced for the same record.
 func TestHubV1LegacyRoutesUnchanged(t *testing.T) {
 	topKeys := func(t *testing.T, rec *httptest.ResponseRecorder) []string {
 		t.Helper()
@@ -576,6 +724,13 @@ func TestHubV1LegacyRoutesUnchanged(t *testing.T) {
 		}
 		sort.Strings(keys)
 		return keys
+	}
+	encode := func(v any) string {
+		var b strings.Builder
+		if err := json.NewEncoder(&b).Encode(v); err != nil {
+			t.Fatal(err)
+		}
+		return b.String()
 	}
 	env := newHubV1TestEnv(t)
 
@@ -611,8 +766,47 @@ func TestHubV1LegacyRoutesUnchanged(t *testing.T) {
 		})
 	}
 
-	// A v1 PATCH is visible through the v6 list, and the v6 rotate and delete
-	// still answer as before.
+	stored, ok := env.s.selfService.get(hubV1TestID)
+	if !ok {
+		t.Fatal("registered hive missing")
+	}
+	wantView := encode(selfServiceView(stored, false))
+	var created struct {
+		Hive json.RawMessage `json:"hive"`
+	}
+	if err := json.Unmarshal(reg.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(created.Hive) + "\n"; got != wantView {
+		t.Fatalf("legacy register view changed:\n got %s want %s", got, wantView)
+	}
+	wantList := encode(map[string]any{"hives": []selfServiceHiveView{selfServiceView(stored, false)}})
+	if list.Body.String() != wantList {
+		t.Fatalf("legacy list body changed:\n got %s want %s", list.Body.String(), wantList)
+	}
+	// The view struct's wire fields are the pre-v1 set and no others.
+	viewKeys := map[string]struct{}{}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(created.Hive, &m); err != nil {
+		t.Fatal(err)
+	}
+	for k := range m {
+		viewKeys[k] = struct{}{}
+	}
+	for _, k := range []string{"id", "owner", "org", "repos", "dashboard_url", "is_public", "created_at", "ownership_checked_at", "online"} {
+		if _, ok := viewKeys[k]; !ok {
+			t.Errorf("legacy view lost %q", k)
+			continue
+		}
+		delete(viewKeys, k)
+	}
+	delete(viewKeys, "last_accepted_heartbeat_at")
+	if len(viewKeys) != 0 {
+		t.Fatalf("legacy view gained fields: %v", viewKeys)
+	}
+
+	// A v1 PATCH is visible through the legacy list before legacy rotation and
+	// deletion are checked.
 	if rec := env.v1Patch(t, selfServiceTestUser, hubV1TestID, env.etagOf(t, hubV1TestID), `{"repos":{"add":["alice/docs"]}}`); rec.Code != http.StatusOK {
 		t.Fatalf("v1 PATCH: %d %s", rec.Code, rec.Body.String())
 	}
@@ -623,7 +817,13 @@ func TestHubV1LegacyRoutesUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(listed.Hives) != 1 || len(listed.Hives[0].Repos) != 3 {
-		t.Fatalf("v6 list after v1 PATCH = %+v", listed.Hives)
+		t.Fatalf("legacy list after v1 PATCH = %+v", listed.Hives)
+	}
+
+	// The legacy rotate (200) and delete still answer as before, and see a
+	// record that v1 has also touched.
+	if rec := env.v1(t, selfServiceTestUser, http.MethodPost, hubV1BasePath+"/registrations/"+hubV1TestID+"/keys", "", nil, env.s.handleHubV1RotateKey); rec.Code != http.StatusCreated {
+		t.Fatalf("v1 rotate: %d %s", rec.Code, rec.Body.String())
 	}
 	rot := env.rotate(t, selfServiceTestUser, hubV1TestID)
 	if rot.Code != http.StatusOK || !reflect.DeepEqual(topKeys(t, rot), []string{"hub_url", "id", "key", "overlap", "snippets"}) {

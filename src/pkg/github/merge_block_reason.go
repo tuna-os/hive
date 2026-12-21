@@ -40,6 +40,12 @@ type ProtectionFacts struct {
 	// ChangesRequestedBy are the logins whose latest review on this PR asked
 	// for changes.
 	ChangesRequestedBy []string `json:"changes_requested_by,omitempty"`
+	// ChangesRequestedByWriters is ChangesRequestedBy cut to the reviewers
+	// whose association with the repository is OWNER, MEMBER or
+	// COLLABORATOR: GitHub's review decision counts only reviews from people
+	// with write access, and a review from anyone else is listed above but
+	// does not block the merge.
+	ChangesRequestedByWriters []string `json:"changes_requested_by_writers,omitempty"`
 	// LatestHumanReviewState is the newest trusted human opinionated review
 	// (APPROVED or CHANGES_REQUESTED) observed on the PR. GitHub's aggregate
 	// ReviewDecision can stay CHANGES_REQUESTED after an agent pushed or
@@ -49,6 +55,11 @@ type ProtectionFacts struct {
 	LatestHumanReviewBy          string         `json:"latest_human_review_by,omitempty"`
 	LatestHumanReviewSubmittedAt time.Time      `json:"latest_human_review_submitted_at,omitempty"`
 	LatestHumanReviewAddressed   bool           `json:"latest_human_review_addressed,omitempty"`
+	// LatestHumanReviewCommit is the head SHA that latest trusted human
+	// review was submitted against, or "" when GitHub did not report it.
+	// The dashboard compares it with the PR head to tell a held PR approved
+	// at its current head from one approved before a later push.
+	LatestHumanReviewCommit string `json:"latest_human_review_commit,omitempty"`
 	// ApprovalsGiven counts distinct reviewers whose latest opinionated
 	// review is an approval.
 	ApprovalsGiven int `json:"approvals_given,omitempty"`
@@ -67,6 +78,17 @@ type ProtectionFacts struct {
 	// required context reported as a commit status is invisible to the
 	// check-run listing. PullRequest.OnlyNonRequiredChecksFailing reads it.
 	RequiredChecksAllReported bool `json:"required_checks_all_reported,omitempty"`
+	// RequiredChecksPassed records that the known required set is non-empty
+	// and every check in it has at least one observation on the head commit
+	// (a check run, or a commit status when those were read) and every such
+	// observation completed with conclusion success, neutral or skipped. A
+	// required check still queued or running, one that was cancelled, timed
+	// out, went stale, asks for action or failed, one with no observation,
+	// and one whose producer the policy cannot attribute all leave it false.
+	// It is stricter than RequiredChecksAllReported, which also counts a
+	// running or cancelled check as reported. The escalation ledger reads it
+	// to lift its own needs-human from a head red only on non-required checks.
+	RequiredChecksPassed bool `json:"required_checks_passed,omitempty"`
 	// MissingRequiredChecks are required checks for which NO check run exists
 	// on the head commit. It is only ever populated when at least one OTHER
 	// required check WAS observed as a check run: on a repository that
@@ -85,6 +107,11 @@ type ProtectionFacts struct {
 	// CodeOwnerRuleSource names the rule behind CodeOwnerReviewRequired, e.g.
 	// `ruleset "protect main"` or "classic branch protection".
 	CodeOwnerRuleSource string `json:"code_owner_rule_source,omitempty"`
+
+	// UnresolvedReviewThreads is nonzero only when the base requires
+	// conversation resolution and a complete thread read found a blocker.
+	UnresolvedReviewThreads int `json:"unresolved_review_threads,omitempty"`
+	reviewThreadCommentIDs  []uint64
 }
 
 // BranchProtectionBlockReason names, in one place, the branch-protection rule
@@ -122,6 +149,9 @@ func (p PullRequest) BranchProtectionBlockReason() (string, bool) {
 	if f.ReviewDecision == ReviewDecisionReviewRequired {
 		return "an approving review is required by branch protection (" +
 			strconv.Itoa(f.ApprovalsGiven) + " given)", true
+	}
+	if reason := p.ReviewConversationBlockReason(); reason != "" {
+		return reason, true
 	}
 	if reason, ok := p.codeOwnerReviewBlockReason(); ok {
 		return reason, true
@@ -162,14 +192,21 @@ func (p PullRequest) codeOwnerReviewBlockReason() (string, bool) {
 
 // requiredChecksGreen reports that no required check explains GitHub's
 // "blocked": every check passed, or the required set is known and none of it
-// is red, unreported or (as far as CIStatus tells) still running.
+// is red, unreported or (as far as CIStatus tells) still running. A pending
+// CIStatus says only that some check runs; when every required check is
+// known to have passed (RequiredChecksPassed), the one still running is not
+// required, as a check pending by design for days is
+// (hivecommons/hive#22264).
 func (p PullRequest) requiredChecksGreen() bool {
 	if p.CIStatus == "success" {
 		return true
 	}
 	f := p.Protection
-	if f == nil || !f.RequiredChecksKnown || p.CIStatus == "pending" {
+	if f == nil || !f.RequiredChecksKnown {
 		return false
+	}
+	if p.CIStatus == "pending" {
+		return f.RequiredChecksPassed && len(f.FailingRequiredChecks) == 0 && len(f.MissingRequiredChecks) == 0
 	}
 	return len(f.FailingRequiredChecks) == 0 && len(f.MissingRequiredChecks) == 0
 }

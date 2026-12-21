@@ -34,7 +34,7 @@ func newPRMockServerLabels(t *testing.T, existingHead string, created *int, adde
 			// (which expect base "main") unchanged; the non-"main" regression
 			// coverage for kubestellar/hive#4928 lives in pullrequest_base_test.go.
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"name":"r","default_branch":"main"}`)
+			_, _ = io.WriteString(w, `{"name":"r","full_name":"o/r","default_branch":"main"}`)
 		case r.Method == "GET" && strings.Contains(r.URL.Path, "/compare/"):
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"files":[]}`)
@@ -259,6 +259,9 @@ func TestPRRequestWatcher_HoldLabelApplied(t *testing.T) {
 			c := NewClientForTest(srv.URL, "o", []string{"r"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 			c.prAuthz = func(agent string, uid int) error { return nil }
 			c.prHoldLabel = tc.holdFn
+			oldSources := HoldSourcesPath
+			HoldSourcesPath = filepath.Join(t.TempDir(), HoldSourcesFile)
+			defer func() { HoldSourcesPath = oldSources }()
 
 			dir := t.TempDir()
 			old := prRequestDirForTest
@@ -284,6 +287,12 @@ func TestPRRequestWatcher_HoldLabelApplied(t *testing.T) {
 			}
 			if gotHold != tc.wantHold {
 				t.Errorf("hold label applied=%v, want %v (labels seen: %v)", gotHold, tc.wantHold, added)
+			}
+			// The gate records its hold source, so a webhook re-read that
+			// cannot see the notice still names the level gate.
+			recorded := !readHoldSourceLedgerLocked(HoldSourcesPath).Applied[holdSourceKey(HoldKindPR, "o/r", 42)][HoldSourceLevelGate].IsZero()
+			if recorded != tc.wantHold {
+				t.Errorf("level-gate hold source recorded=%v, want %v", recorded, tc.wantHold)
 			}
 		})
 	}

@@ -14,6 +14,17 @@ Copilot, Codex, Antigravity, Goose…) to deal with it: triage, fixes, reviews,
 releases. You decide how much it is allowed to do. Humans keep every decision
 that matters; agents do the chores.
 
+## What Hive is and is not
+
+Hive is the work-governance plane for AI coding agents that maintain
+repositories: claims, stage labels, ACMM levels, DCO sign-off and the merge
+path. It is not a model gateway, not a traffic proxy or router for model calls,
+and not an inference server. It does not serve models. Hive deploys alongside
+whatever proxy, gateway or inference backend an operator already runs, and uses
+it as the backend its agents call. The in-process proxy and inference translator
+described in the [architecture reference](architecture.md) exist to enforce
+policy and adapt agent calls, not to be used as a general gateway.
+
 ## "I already use an agent. How is this different?"
 
 A terminal agent is a tool you hold, aim, and stop. Hive runs those tools for
@@ -78,6 +89,11 @@ named human, while the maintainers hold every merge decision. See
 Community members can contribute compute to any hive through ClankeR: it hands
 tasks from a hive's backlog to the CLI agent running on your own machine, under
 the hive's prompts and limits, with no repo permissions and no shared secrets.
+
+Every contributor starts at the `newcomer` trust tier, with low rate limits, and
+is promoted to `contributor` automatically after 5 tasks that opened a PR.
+[Contributor trust tiers](contributor-trust-and-roles.md#contributor-trust-tiers)
+lists every tier, how it is reached and what it allows.
 
 Start with [contributor-relay.md](contributor-relay.md) or the
 [Hive Hub contribute page](https://hive.hivecommons.dev).

@@ -2,6 +2,9 @@ package github
 
 import (
 	"context"
+	"errors"
+	"io"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -24,7 +27,7 @@ query($owner: String!, $name: String!, $first: Int!, $cursor: String) {
         mergeable
         mergeStateStatus
         reviewDecision
-        latestOpinionatedReviews(first:50){nodes{state submittedAt authorAssociation author{__typename login}}}
+        latestOpinionatedReviews(first:50){nodes{state submittedAt authorAssociation author{__typename login} commit{oid}}}
         comments(first:1){totalCount}
         reviewThreads(first:1){totalCount}
         labels(first: 30) { nodes { name } }
@@ -42,7 +45,7 @@ query($owner: String!, $name: String!, $first: Int!, $cursor: String) {
                   totalCount
                   nodes {
                     __typename
-                    ... on CheckRun { id databaseId name conclusion status detailsUrl startedAt completedAt checkSuite { app { databaseId } commit { oid } } }
+                    ... on CheckRun { id databaseId name conclusion status detailsUrl startedAt completedAt checkSuite { databaseId app { databaseId } commit { oid } } }
                     ... on StatusContext { id context state targetUrl createdAt }
                   }
                 }
@@ -135,7 +138,8 @@ type graphQLPRBatchContext struct {
 	CompletedAt *time.Time `json:"completedAt"`
 	CreatedAt   *time.Time `json:"createdAt"`
 	CheckSuite  *struct {
-		App *struct {
+		DatabaseID *int64 `json:"databaseId"`
+		App        *struct {
 			DatabaseID *int64 `json:"databaseId"`
 		} `json:"app"`
 		Commit *struct {
@@ -186,9 +190,7 @@ func (c *Client) prefetchOpenPRDetailsGraphQL(ctx context.Context, owner, repoNa
 
 		if err := c.graphQL(WithRESTCaller(ctx, "hive:pr_batch"), graphQLPRBatchQuery, vars, &out); err != nil {
 			c.recordGraphQLPRBatchError()
-			if c.logger != nil {
-				c.logger.Warn("github GraphQL PR batch failed; falling back to REST enrichment", "repo", fullRepo, "error", err)
-			}
+			logGraphQLPRBatchFailure(c.logger, fullRepo, err)
 			return
 		}
 		pages++
@@ -207,6 +209,34 @@ func (c *Client) prefetchOpenPRDetailsGraphQL(ctx context.Context, owner, repoNa
 	}
 	c.recordGraphQLPRBatchSuccess(repoPRs, pages)
 	sharedWebhookTracker().clearDirtyRepoBefore(fullRepo, started)
+}
+
+// isTransientGraphQLPRBatchError reports a batch failure that says nothing
+// about the repository: a dropped or truncated response (a bare
+// "unexpected EOF" from decoding a cut-off body), a transport error, a
+// timeout, a rate limit or a 5xx. The next tick re-runs the batch.
+func isTransientGraphQLPRBatchError(err error) bool {
+	return IsRetryableError(err) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, context.Canceled)
+}
+
+// logGraphQLPRBatchFailure logs a failed GraphQL PR batch. Enrichment falls
+// back to REST and the next tick retries the batch, so a transient GitHub
+// failure logs at INFO: a WARN on every blip was self-reported fleet-wide as
+// unclassified_error_repeated (hivecommons/hive#24651). Any other failure
+// (a GraphQL error, a decode error, a permission refusal) stays a WARN.
+func logGraphQLPRBatchFailure(logger *slog.Logger, repo string, err error) {
+	if logger == nil {
+		return
+	}
+	const msg = "github GraphQL PR batch failed; falling back to REST enrichment"
+	if isTransientGraphQLPRBatchError(err) {
+		logger.Info(msg, "repo", repo, "error", err, "transient", true)
+		return
+	}
+	logger.Warn(msg, "repo", repo, "error", err)
 }
 
 func (c *Client) hasGraphQLPRBatchRepo(repo string) bool {
@@ -345,6 +375,9 @@ func graphQLCheckRuns(n graphQLPRBatchNode) ([]*gh.CheckRun, bool) {
 			if ctx.CheckSuite != nil && ctx.CheckSuite.Commit != nil && ctx.CheckSuite.Commit.OID != "" {
 				run.HeadSHA = gh.Ptr(ctx.CheckSuite.Commit.OID)
 			}
+			if ctx.CheckSuite != nil && ctx.CheckSuite.DatabaseID != nil {
+				run.CheckSuite = &gh.CheckSuite{ID: clonePtr(ctx.CheckSuite.DatabaseID)}
+			}
 			if ctx.CheckSuite != nil && ctx.CheckSuite.App != nil {
 				run.App = &gh.App{ID: clonePtr(ctx.CheckSuite.App.DatabaseID)}
 			}
@@ -459,6 +492,9 @@ func (c *Client) graphQLBatchReviewStates(repo string) (map[int]prReviewState, b
 		if len(v.changesRequestedBy) > 0 {
 			v.changesRequestedBy = append([]string(nil), v.changesRequestedBy...)
 		}
+		if len(v.changesRequestedByWriters) > 0 {
+			v.changesRequestedByWriters = append([]string(nil), v.changesRequestedByWriters...)
+		}
 		out[k] = v
 	}
 	return out, true
@@ -485,6 +521,9 @@ func cloneCheckRuns(in []*gh.CheckRun) []*gh.CheckRun {
 			app := *cr.App
 			app.ID = clonePtr(cr.App.ID)
 			out[len(out)-1].App = &app
+		}
+		if cr.CheckSuite != nil {
+			out[len(out)-1].CheckSuite = &gh.CheckSuite{ID: clonePtr(cr.CheckSuite.ID)}
 		}
 	}
 	return out

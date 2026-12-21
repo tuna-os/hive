@@ -16,12 +16,13 @@
 # forge-resistance as the gh wrapper; this shim adds no privilege.
 #
 # Usage (drop-in for the common gh shapes):
-#   hive-open-issue --repo <owner/repo> --title "<t>" [--body "<b>"|--body-file f] [--label a,b] [--parent <n|owner/repo#n>] [--blocked-by <n[,n]>] [--close-on-merge] [--needs-decision] [--no-consolidate <reason>]
+#   hive-open-issue --repo <owner/repo> --title "<t>" [--body "<b>"|--body-file f] [--label a,b] [--parent <n|owner/repo#n>] [--blocked-by <n[,n]>] [--close-on-merge] [--needs-decision] [--no-consolidate <reason>] [--bundle-directive <consolidate|separate|parallel>]
 #   hive-open-issue comment --repo <owner/repo> <number|url> --body "<b>" [--needs-decision|--withdraw-decision] [--blocked-by <n[,n]>] [--blocked-on-pr <n|owner/repo#n>] [--not-agent-work <verdict>]
 #   hive-open-issue claim   --repo <owner/repo> <number|url>
-#   hive-open-issue close   --repo <owner/repo> <number|url> [--override-reason "..."]
+#   hive-open-issue close   --repo <owner/repo> <number|url> [--state-reason <completed|not_planned>] [--override-reason "..."]
 #   hive-open-issue label   --repo <owner/repo> <number|url> [--label a,b] [--remove-label c]
 #   hive-open-issue request-review --repo <owner/repo> <number|url> [--reviewer a,b] [--team-reviewer t]
+#   hive-open-issue edit-pr --repo <owner/repo> <number|url> [--title "<t>"] [--body "<b>"|--body-file f]
 #
 # --parent <n> links the new issue as a GitHub sub-issue of issue <n> in the
 # same repo (hivecommons/hive#9435), so the parent shows it in a native
@@ -81,6 +82,24 @@
 # request is unrelated work that merely shares a file or component with one.
 # The reason is required, and the watcher records it in the result.
 #
+# --bundle-directive <consolidate|separate|parallel> (issue only, requires
+# --parent) rules how the family you are decomposing groups at dispatch time
+# (hivecommons/hive#22364). The watcher stamps the directive on the ROOT when
+# it files this child, so the whole family is one work package - one claim on
+# the root, one PR carrying a Fixes keyword per child - from the moment the
+# children exist. That is also the default with no flag: a decomposition
+# consolidates. Pass separate (or its synonym parallel, for deliberately
+# parallel concerns the author asked to keep independent) to stamp the
+# separate marker instead, so every child stays its own PR. A root that
+# already carries a directive - yours from an earlier child, or a
+# maintainer's ruling - is left alone unless your instruction is explicit;
+# the last marker on the root wins, so a maintainer can always re-rule.
+#
+# --ready-branch <branch> (issue only) says the fix is already on that pushed
+# branch (hivecommons/hive#24890): the issue is filed without the
+# filed-for-help marker, so your own claim to open the PR is admitted, and it
+# is never offered to outside contributors (hivecommons/hive#24891).
+#
 # --blocked-on-pr <n|owner/repo#n> (comment only) parks the issue on open PR
 # <n> in the same repo, or on owner/repo#n in another one
 # (hivecommons/hive#13093): use it when the code a finding names exists only
@@ -137,6 +156,15 @@
 # (hivecommons/hive#9587) instead of a direct `gh pr edit --add-reviewer`.
 # The watcher audits it as agent_review_requested.
 #
+# "edit-pr" replaces the title (--title) and/or body (--body/--body-file) of a
+# PR through the audited write surface (hivecommons/hive#19399) instead of a
+# direct `gh pr edit --title/--body`. Use it to keep a hive PR's description
+# true after a follow-up commit changes what the PR does, whichever lane
+# opened it. The watcher edits only PRs one of this hive's accounts opened,
+# never a human's or a merged one, and audits it as agent_pr_edited. The body
+# replaces the whole description: start from the current one
+# (`gh pr view <n> --json body -q .body`) and change only the stale parts.
+#
 # "close" routes manual issue closes through the same opt-in
 # reporter-confirmation gate as merge closes. Human-filed bug-family issues
 # close by default; issues carrying `hive: needs-confirmation` (or hives with
@@ -172,10 +200,11 @@ case "${1:-}" in
   close) KIND="close"; shift;;
   label) KIND="label"; shift;;
   request-review|request_review) KIND="request_review"; shift;;
+  edit-pr|edit_pr) KIND="edit_pr"; shift;;
 esac
 
 REPO=""; TITLE=""; BODY=""; BODY_FILE=""; NUMBER=""
-OVERRIDE_REASON=""
+OVERRIDE_REASON=""; STATE_REASON=""
 PARENT=""
 BLOCKED_BY=()
 CLOSE_ON_MERGE=0
@@ -185,14 +214,16 @@ STEP_KIND=""; RELEASE_TAG=""; RELEASE_TARGET=""; STEP_REQUESTED=0
 BLOCKED_ON_PR=""
 BLOCKED_ON_PR_REPO=""
 NOT_AGENT_WORK=""
+READY_BRANCH=""
 NO_CONSOLIDATE=""
 NO_CONSOLIDATE_SET=0
+BUNDLE_DIRECTIVE=""
 DRY_RUN=0
 LABELS=()
 REMOVE_LABELS=()
 REVIEWERS=()
 TEAM_REVIEWERS=()
-SUPPORTED_FLAGS="--repo/-R, --title/-t, --body/-b, --body-file/-F, --label/-l, --remove-label, --reviewer, --team-reviewer, --number, --parent, --blocked-by, --close-on-merge, --needs-decision, --withdraw-decision, --no-consolidate, --blocked-on-pr, --not-agent-work, --step-kind, --release-tag, --release-target, --override-reason, --dry-run/-n (plus the ignored gh flags --assignee/-a, --milestone/-m, --project/-p, --template/-T, --web/-w, --editor/-e)"
+SUPPORTED_FLAGS="--repo/-R, --title/-t, --body/-b, --body-file/-F, --label/-l, --remove-label, --reviewer, --team-reviewer, --number, --parent, --blocked-by, --close-on-merge, --needs-decision, --withdraw-decision, --no-consolidate, --blocked-on-pr, --not-agent-work, --ready-branch, --bundle-directive, --step-kind, --release-tag, --release-target, --override-reason, --state-reason, --dry-run/-n (plus the ignored gh flags --assignee/-a, --milestone/-m, --project/-p, --template/-T, --web/-w, --editor/-e)"
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo|-R) REPO="$2"; shift 2;;
@@ -219,6 +250,24 @@ while [ $# -gt 0 ]; do
     --parent=*) PARENT="${1#*=}"; shift;;
     --blocked-by=*) BLOCKED_BY+=("${1#*=}"); shift;;
     --override-reason=*) OVERRIDE_REASON="${1#*=}"; shift;;
+    --state-reason|--state-reason=*)
+      if [ "$KIND" != "close" ]; then
+        echo "hive-open-issue: --state-reason only applies to close; nothing was written." >&2
+        exit 2
+      fi
+      if [ "$1" = "--state-reason" ]; then
+        shift
+        STATE_REASON="${1:-}"
+      else
+        STATE_REASON="${1#*=}"
+      fi
+      case "$STATE_REASON" in
+        completed|not_planned) ;;
+        *)
+          echo "hive-open-issue: --state-reason requires completed or not_planned; nothing was written." >&2
+          exit 2;;
+      esac
+      shift;;
     --close-on-merge) CLOSE_ON_MERGE=1; shift;;
     --needs-decision) NEEDS_DECISION=1; shift;;
     --withdraw-decision) WITHDRAW_DECISION=1; shift;;
@@ -239,8 +288,12 @@ while [ $# -gt 0 ]; do
     --release-target=*) RELEASE_TARGET="${1#*=}"; STEP_REQUESTED=1; shift;;
     --no-consolidate) NO_CONSOLIDATE_SET=1; NO_CONSOLIDATE="${2:-}"; shift $(( $# > 1 ? 2 : 1 ));;
     --no-consolidate=*) NO_CONSOLIDATE_SET=1; NO_CONSOLIDATE="${1#*=}"; shift;;
+    --bundle-directive) BUNDLE_DIRECTIVE="$2"; shift 2;;
+    --bundle-directive=*) BUNDLE_DIRECTIVE="${1#*=}"; shift;;
     --blocked-on-pr) BLOCKED_ON_PR="$2"; shift 2;;
     --blocked-on-pr=*) BLOCKED_ON_PR="${1#*=}"; shift;;
+    --ready-branch) READY_BRANCH="$2"; shift 2;;
+    --ready-branch=*) READY_BRANCH="${1#*=}"; shift;;
     --not-agent-work) NOT_AGENT_WORK="$2"; shift 2;;
     --not-agent-work=*) NOT_AGENT_WORK="${1#*=}"; shift;;
     --dry-run|-n) DRY_RUN=1; shift;;
@@ -262,7 +315,7 @@ while [ $# -gt 0 ]; do
       exit 2;;
     *)
       # A bare positional for a comment/claim is the issue/PR number or URL.
-      if { [ "$KIND" = "comment" ] || [ "$KIND" = "claim" ] || [ "$KIND" = "close" ] || [ "$KIND" = "label" ] || [ "$KIND" = "request_review" ]; } && [ -z "$NUMBER" ]; then
+      if { [ "$KIND" = "comment" ] || [ "$KIND" = "claim" ] || [ "$KIND" = "close" ] || [ "$KIND" = "label" ] || [ "$KIND" = "request_review" ] || [ "$KIND" = "edit_pr" ]; } && [ -z "$NUMBER" ]; then
         case "$1" in
           http://*|https://*) NUMBER="$(printf '%s' "$1" | sed -n 's#.*/\(issues\|pull\)/\([0-9][0-9]*\).*#\2#p')";;
           [0-9]*) NUMBER="$1";;
@@ -311,6 +364,30 @@ if [ "$NO_CONSOLIDATE_SET" -eq 1 ] && [ -z "${NO_CONSOLIDATE//[[:space:]]/}" ]; 
   exit 2
 fi
 
+if [ -n "${BUNDLE_DIRECTIVE:-}" ]; then
+  if [ "$KIND" != "issue" ]; then
+    echo "hive-open-issue: --bundle-directive only applies when creating an issue; nothing was written." >&2
+    exit 2
+  fi
+  if [ -z "${PARENT:-}" ] || [ "$PARENT" = "0" ]; then
+    echo "hive-open-issue: --bundle-directive rules a decomposition family, so it requires --parent; nothing was written." >&2
+    exit 2
+  fi
+  BUNDLE_DIRECTIVE="$(printf '%s' "$BUNDLE_DIRECTIVE" | tr '[:upper:]' '[:lower:]')"
+  if ! [[ "$BUNDLE_DIRECTIVE" =~ ^(consolidate|separate|parallel)$ ]]; then
+    echo "hive-open-issue: --bundle-directive needs consolidate, separate or parallel (parallel is accepted as separate); nothing was written." >&2
+    exit 2
+  fi
+fi
+
+if [ -n "${READY_BRANCH:-}" ] && [ "$KIND" != "issue" ]; then
+  echo "hive-open-issue: --ready-branch only applies to a new issue; nothing was written." >&2
+  exit 2
+fi
+if [ -n "${READY_BRANCH:-}" ] && ! [[ "$READY_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+  echo "hive-open-issue: --ready-branch needs a branch name; nothing was written." >&2
+  exit 2
+fi
 if [ -n "${BLOCKED_ON_PR:-}" ] && [ "$KIND" != "comment" ]; then
   echo "hive-open-issue: --blocked-on-pr only applies to a comment; nothing was written." >&2
   exit 2
@@ -363,6 +440,17 @@ elif [ "$KIND" = "request_review" ]; then
   fi
   if [ ${#REVIEWERS[@]} -eq 0 ] && [ ${#TEAM_REVIEWERS[@]} -eq 0 ]; then
     echo "hive-open-issue: request-review requires at least one --reviewer or --team-reviewer" >&2
+    exit 2
+  fi
+elif [ "$KIND" = "edit_pr" ]; then
+  # An edit needs the PR and something to write; an empty body cannot be
+  # written through the relay (the watcher would quarantine it).
+  if [ -z "$REPO" ] || [ -z "$NUMBER" ]; then
+    echo "hive-open-issue: edit-pr requires --repo and a PR number (or URL)" >&2
+    exit 2
+  fi
+  if [ -z "${TITLE//[[:space:]]/}" ] && [ -z "${BODY//[[:space:]]/}" ]; then
+    echo "hive-open-issue: edit-pr requires a non-empty --title or --body/--body-file; nothing was written." >&2
     exit 2
   fi
 elif [ "$KIND" = "claim" ] || [ "$KIND" = "close" ]; then
@@ -448,13 +536,16 @@ REMOVE_LABELS_JSON="$(printf '%s\n' "${REMOVE_LABELS[@]:-}" | python3 -c 'import
 REVIEWERS_JSON="$(printf '%s\n' "${REVIEWERS[@]:-}" | python3 -c 'import json,sys; print(json.dumps([x.rstrip("\n") for x in sys.stdin if x.rstrip("\n")]))')"
 TEAM_REVIEWERS_JSON="$(printf '%s\n' "${TEAM_REVIEWERS[@]:-}" | python3 -c 'import json,sys; print(json.dumps([x.rstrip("\n") for x in sys.stdin if x.rstrip("\n")]))')"
 BLOCKED_BY_JSON="$(printf '%s\n' "${BLOCKED_BY[@]:-}" | python3 -c 'import json,sys; print(json.dumps([x.rstrip("\n") for x in sys.stdin if x.rstrip("\n")]))')"
-python3 - "$TEMP_FILE" "$REQ_FILE" "$KIND" "$REPO" "$TITLE" "${OVERRIDE_REASON:-$BODY}" "$AGENT" "$LABELS_JSON" "${NUMBER:-0}" "$DRY_RUN" "${PARENT:-0}" "$REMOVE_LABELS_JSON" "$REVIEWERS_JSON" "$TEAM_REVIEWERS_JSON" "$BLOCKED_BY_JSON" "$NEEDS_DECISION" "${BLOCKED_ON_PR:-0}" "$STEP_KIND" "$RELEASE_TAG" "$RELEASE_TARGET" "$STEP_REQUESTED" "$NO_CONSOLIDATE" "$WITHDRAW_DECISION" "$BLOCKED_ON_PR_REPO" "${NOT_AGENT_WORK:-}" <<'PY'
+python3 - "$TEMP_FILE" "$REQ_FILE" "$KIND" "$REPO" "$TITLE" "${OVERRIDE_REASON:-$BODY}" "$AGENT" "$LABELS_JSON" "${NUMBER:-0}" "$DRY_RUN" "${PARENT:-0}" "$REMOVE_LABELS_JSON" "$REVIEWERS_JSON" "$TEAM_REVIEWERS_JSON" "$BLOCKED_BY_JSON" "$NEEDS_DECISION" "${BLOCKED_ON_PR:-0}" "$STEP_KIND" "$RELEASE_TAG" "$RELEASE_TARGET" "$STEP_REQUESTED" "$NO_CONSOLIDATE" "$WITHDRAW_DECISION" "$BLOCKED_ON_PR_REPO" "${NOT_AGENT_WORK:-}" "${BUNDLE_DIRECTIVE:-}" "$STATE_REASON" "${READY_BRANCH:-}" <<'PY'
 import json, os, re, sys
 temporary, path, kind, repo, title, body, agent, labels, number, dry_run, parent, remove_labels, reviewers, team_reviewers, blocked_by, needs_decision, blocked_on_pr = sys.argv[1:18]
 no_consolidate = sys.argv[22]
 withdraw_decision = sys.argv[23]
 blocked_on_pr_repo = sys.argv[24].strip()
 not_agent_work = sys.argv[25]
+bundle_directive = sys.argv[26]
+state_reason = sys.argv[27]
+ready_branch = sys.argv[28].strip()
 labels = [part.strip() for value in json.loads(labels)
           for part in value.split(",") if part.strip()]
 remove_labels = [part.strip() for value in json.loads(remove_labels)
@@ -538,10 +629,20 @@ elif kind == "request_review":
         req["reviewers"] = reviewers
     if team_reviewers:
         req["team_reviewers"] = team_reviewers
+elif kind == "edit_pr":
+    # Replace a hive-authored PR's title and/or body (hivecommons/hive#19399).
+    # An omitted field is left as it is on GitHub.
+    req["number"] = int(number)
+    if title.strip():
+        req["title"] = title
+    if body.strip():
+        req["body"] = body
 elif kind == "close":
     req["number"] = int(number)
     if body:
         req["override_reason"] = body
+    if state_reason:
+        req["state_reason"] = state_reason
 else:
     req["title"] = title
     req["body"] = body
@@ -578,6 +679,12 @@ else:
     # the reason (hivecommons/hive#14360).
     if no_consolidate.strip():
         req["no_consolidate_reason"] = no_consolidate.strip()
+    # --bundle-directive: the watcher stamps this grouping instruction on the
+    # root when it files this child (hivecommons/hive#22364). parallel is the
+    # author-facing synonym for separate; the shim already lowercased and
+    # validated the value.
+    if bundle_directive.strip():
+        req["bundle_directive"] = bundle_directive.strip()
 if kind == "comment" and int(blocked_on_pr) > 0:
     # --blocked-on-pr: the watcher adds the marker and the `blocked` label
     # itself (hivecommons/hive#13093).
@@ -585,11 +692,37 @@ if kind == "comment" and int(blocked_on_pr) > 0:
     if blocked_on_pr_repo:
         # owner/repo#n: the PR lives in another repository.
         req["blocked_on_pr_repo"] = blocked_on_pr_repo
+if kind == "issue" and ready_branch:
+    # --ready-branch: the fix is already on this pushed branch, so the
+    # watcher files without the filed-for-help marker and stamps the
+    # ready-branch marker (hivecommons/hive#24890, #24891).
+    req["ready_branch"] = ready_branch
 if kind == "comment" and not_agent_work:
     # --not-agent-work: the watcher adds the marker and parks the issue on
     # needs-human itself (hivecommons/hive#18675).
     req["not_agent_work"] = not_agent_work
 if dry_run == "1":
+    if kind == "issue":
+        # Mirror the relay's report check using this process's settings; the
+        # relay remains authoritative if its environment differs.
+        subject = title.strip()
+        tag = re.match(r"^\[([^\]\n]+)\]\s*", subject)
+        if tag and re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", tag.group(1).strip()):
+            subject = subject[tag.end():].strip()
+        def minimum(name, default):
+            value = os.environ.get(name, "")
+            if not re.fullmatch(r"[+-]?[0-9]+", value):
+                return default
+            n = int(value)
+            return n if 0 < n <= sys.maxsize else default
+        title_min = minimum("HIVE_ISSUE_MIN_TITLE_LENGTH", 8)
+        body_min = minimum("HIVE_ISSUE_MIN_BODY_LENGTH", 20)
+        if subject.lower() in ("x", "test", "foo"):
+            sys.exit("hive-open-issue: issue title is a placeholder; say what is wrong in a sentence")
+        if len(subject) < title_min:
+            sys.exit("hive-open-issue: issue title must contain at least %d characters; say what is wrong in a sentence" % title_min)
+        if len(body.strip()) < body_min:
+            sys.exit("hive-open-issue: issue body must contain at least %d characters; describe the problem and its evidence" % body_min)
     # Honour --dry-run: show exactly what would be queued, write nothing.
     print("hive-open-issue: DRY RUN — no request written, nothing will be created. Would write %s:" % path)
     print(json.dumps(req, indent=2))
@@ -626,13 +759,15 @@ if [ "$KIND" = "comment" ]; then
     echo "hive-open-issue: will record the $NOT_AGENT_WORK verdict and park the issue on needs-human (an identical repeat is dropped)"
   fi
 elif [ "$KIND" = "claim" ]; then
-  echo "hive-open-issue: requested claim of $REPO#$NUMBER (hive/claimed-by-$AGENT label)"
+  echo "hive-open-issue: requested claim of $REPO#$NUMBER (hive/claimed-by-$AGENT label; a correlated child is claimed as its work bundle on the root: read redirected_from, bundle_children and bundle_note in the result)"
 elif [ "$KIND" = "close" ]; then
   echo "hive-open-issue: requested close of $REPO#$NUMBER as the App bot"
 elif [ "$KIND" = "label" ]; then
   echo "hive-open-issue: requested label change on $REPO#$NUMBER as the App bot"
 elif [ "$KIND" = "request_review" ]; then
   echo "hive-open-issue: requested reviewers on $REPO#$NUMBER as the App bot"
+elif [ "$KIND" = "edit_pr" ]; then
+  echo "hive-open-issue: requested title/body edit of $REPO#$NUMBER as the App bot (refused unless one of this hive's accounts opened the PR)"
 else
   echo "hive-open-issue: requested issue on $REPO as the App bot: $TITLE"
   if [ -n "$PARENT" ] && [ "$PARENT" != "0" ]; then
@@ -646,6 +781,9 @@ else
   fi
   if [ "$NO_CONSOLIDATE_SET" -eq 1 ]; then
     echo "hive-open-issue: will not consolidate into an existing issue: $NO_CONSOLIDATE"
+  fi
+  if [ -n "${BUNDLE_DIRECTIVE:-}" ]; then
+    echo "hive-open-issue: will stamp the $BUNDLE_DIRECTIVE bundle directive on the root (parallel is accepted as separate)"
   fi
 fi
 echo "hive-open-issue: request $REQ_FILE (Hive validates and fulfills it within one watcher tick; result appears at ${REQ_FILE%.json}.result.json)"

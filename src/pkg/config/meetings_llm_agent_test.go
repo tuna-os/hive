@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	cruxconfig "github.com/hivecommons/hive/crux/config"
+	cruxconfig "github.com/hivecommons/crux/config"
 )
 
 func meetingsAgentCfg(t *testing.T) *Config {
@@ -49,6 +49,42 @@ func TestResolveMeetingsLLMClaudeCLI(t *testing.T) {
 	t.Setenv(MeetingsCLIRecycleTurnsEnv, "3")
 	if r := cfg.ResolveMeetingsLLM(ctx); r.Model != "claude-haiku-5-5" || r.CLI.Binary != "/opt/claude" || r.CLI.RecycleTurns != 3 {
 		t.Fatalf("overrides %+v", r)
+	}
+}
+
+// meetings.llm.reasoning_effort resolves onto the CLI settings the
+// backend accepts and is dropped (never passed through) when it does not
+// (#23861).
+func TestResolveMeetingsLLMReasoningEffort(t *testing.T) {
+	ctx := context.Background()
+	cfg := meetingsAgentCfg(t)
+	cfg.Meetings.LLM = MeetingsLLMConfig{Mode: MeetingsLLMModeAgentBackend, Backend: "claude", Model: "claude-sonnet-5-5", ReasoningEffort: "High"}
+	if r := cfg.ResolveMeetingsLLM(ctx); r.ReasoningEffort != "high" || r.CLI.ReasoningEffort != "high" {
+		t.Fatalf("claude effort %+v cli %+v", r.ReasoningEffort, r.CLI.ReasoningEffort)
+	}
+	cfg.Meetings.LLM.ReasoningEffort = "minimal" // claude does not accept minimal
+	if r := cfg.ResolveMeetingsLLM(ctx); r.ReasoningEffort != "" || r.CLI.ReasoningEffort != "" {
+		t.Fatalf("claude minimal must drop, got %+v cli %+v", r.ReasoningEffort, r.CLI.ReasoningEffort)
+	}
+	cfg.Meetings.Enabled = true
+	if err := cfg.Meetings.Validate(); err == nil {
+		t.Fatal("claude minimal effort must fail validation")
+	}
+	cfg.Meetings.LLM.ReasoningEffort = "xhigh"
+	if err := cfg.Meetings.Validate(); err != nil {
+		t.Fatalf("claude xhigh effort: %v", err)
+	}
+	t.Setenv(MeetingsLLMReasoningEffortEnv, "low")
+	cfg.Meetings.LLM.ReasoningEffort = "xhigh"
+	if r := cfg.ResolveMeetingsLLM(ctx); r.CLI.ReasoningEffort != "low" {
+		t.Fatalf("env effort must win, got %q", r.CLI.ReasoningEffort)
+	}
+	t.Setenv(MeetingsLLMReasoningEffortEnv, "")
+	cfg.Meetings.LLM = MeetingsLLMConfig{Mode: MeetingsLLMModeAgentBackend, Backend: "litellm", ReasoningEffort: "medium"}
+	cfg.Governor.LiteLLM.Endpoint = "https://litellm.example"
+	cfg.Governor.LiteLLM.DefaultModel = "gw-model"
+	if r := cfg.ResolveMeetingsLLM(ctx); r.ReasoningEffort != "medium" {
+		t.Fatalf("litellm effort %+v", r.ReasoningEffort)
 	}
 }
 
@@ -180,7 +216,7 @@ func TestValidateMeetingsLLMChoice(t *testing.T) {
 // it exists.
 func TestResolveMeetingsCLIHome(t *testing.T) {
 	t.Setenv(MeetingsCLIHomeEnv, "")
-	r := resolveMeetingsCLI("claude")
+	r := resolveMeetingsCLI("claude", "")
 	if _, err := filepath.Abs(DefaultMeetingsCLIHome); err != nil {
 		t.Fatal(err)
 	}
@@ -321,5 +357,68 @@ func TestMeetingsBackendDecisions(t *testing.T) {
 		if !meetingsContains(MeetingsCompletionBackends, b) {
 			t.Errorf("warm backend %q has no completion profile", b)
 		}
+	}
+}
+
+// The fallback backend is carried on the primary's resolution, resolved by
+// name onto its own model, and refused with the usual reason when it cannot
+// answer for meetings.
+func TestResolveMeetingsFallback(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(MeetingsLLMBackendFallbackEnv, "")
+	t.Setenv(MeetingsLLMModelEnv, "")
+	cfg := meetingsAgentCfg(t)
+	cfg.Meetings.Enabled = true
+	cfg.Meetings.LLM.Mode = MeetingsLLMModeAgentBackend
+	cfg.Meetings.LLM.Backend = "copilot"
+
+	r := cfg.ResolveMeetingsLLM(ctx)
+	if r.BackendFallback != "" || r.RateLimitCooldownS != DefaultMeetingsLLMRateLimitCooldownS {
+		t.Fatalf("unset fallback: %+v", r)
+	}
+
+	cfg.Meetings.LLM.BackendFallback = "claude"
+	cfg.Meetings.LLM.RateLimitCooldownS = 120
+	r = cfg.ResolveMeetingsLLM(ctx)
+	if r.BackendFallback != "claude" || r.RateLimitCooldownS != 120 {
+		t.Fatalf("fallback carried: %+v", r)
+	}
+	fb := cfg.ResolveMeetingsFallback(ctx)
+	if fb.Backend != MeetingsLLMModeAgentBackend || fb.AgentBackend != "claude" ||
+		fb.Model != DefaultMeetingsClaudeCLIModel || fb.RateLimitCooldownS != 120 {
+		t.Fatalf("resolved fallback: %+v", fb)
+	}
+	if fb := cfg.ResolveMeetingsFallback(ctx); fb.CLI.Binary != "claude" {
+		t.Fatalf("fallback CLI: %+v", fb.CLI)
+	}
+
+	cfg.Meetings.LLM.BackendFallback = "codex"
+	if fb := cfg.ResolveMeetingsFallback(ctx); fb.Backend != MeetingsLLMModeNone || fb.Reason == "" {
+		t.Fatalf("refused fallback resolved: %+v", fb)
+	}
+	if err := cfg.validateMeetingsGatewayBackend(); err == nil || !strings.Contains(err.Error(), "backend_fallback") {
+		t.Fatalf("validate refused fallback: %v", err)
+	}
+}
+
+func TestResolveMeetingsFallbackEnv(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(MeetingsLLMModelEnv, "")
+	cfg := meetingsAgentCfg(t)
+	cfg.Meetings.LLM.Mode = MeetingsLLMModeAgentBackend
+	cfg.Meetings.LLM.Backend = "copilot"
+	t.Setenv(MeetingsLLMBackendFallbackEnv, "omp")
+	if fb := cfg.ResolveMeetingsFallback(ctx); fb.Backend != MeetingsLLMModeNone || fb.Reason == "" {
+		// omp needs a model; the hive's agents on omp name none, so the
+		// fallback is refused rather than silently model-less.
+		t.Fatalf("omp fallback: %+v", fb)
+	}
+	t.Setenv(MeetingsLLMModelEnv, "gpt-x")
+	if fb := cfg.ResolveMeetingsFallback(ctx); fb.Backend != MeetingsLLMModeAgentBackend || fb.AgentBackend != "omp" || fb.Model != "gpt-x" {
+		t.Fatalf("omp fallback with a model: %+v", fb)
+	}
+	t.Setenv(MeetingsLLMRateLimitCooldownEnv, "45")
+	if fb := cfg.ResolveMeetingsFallback(ctx); fb.RateLimitCooldownS != 45 {
+		t.Fatalf("cooldown env not honoured: %+v", fb)
 	}
 }

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/hivecommons/hive/crux/agentparse"
+	"github.com/hivecommons/crux/agentparse"
 	"github.com/hivecommons/hive/pkg/beads"
 )
 
@@ -41,6 +41,51 @@ type PlanChild struct {
 	Repo     string `json:"repo,omitempty"`
 	RepoRole string `json:"repoRole,omitempty"`
 	Wave     string `json:"wave,omitempty"`
+	// Verify is the step's behaviour check (MetaVerify), if the planner gave one.
+	Verify string `json:"verify,omitempty"`
+	// LandingGap is non-empty when the step is closed but nothing shows it
+	// landed: LandingGapNoPR or LandingGapNoVerify (hivecommons/hive#21369).
+	LandingGap string `json:"landingGap,omitempty"`
+	// RoutedTo is the agent this child was routed to (its bead store holds the
+	// claimable copy), or "" when the child has not been routed
+	// (hivecommons/hive#24362).
+	RoutedTo string `json:"routedTo,omitempty"`
+	// RoutedStatus is the routed copy's status in the target store. It is the
+	// step's real progress after routing; empty when not routed.
+	RoutedStatus beads.Status `json:"routedStatus,omitempty"`
+}
+
+// Landing gaps reported on a closed plan step (hivecommons/hive#21369). A step
+// closed without a carrying PR may have silently fallen out of the plan; a step
+// with a PR but no behaviour check, in a plan where a sibling has one, has only
+// been shown to keep outputs consistent, not to change what the system does.
+const (
+	LandingGapNoPR     = "no_pr"
+	LandingGapNoVerify = "no_verify"
+)
+
+// removedInPlanReview is the close reason RemoveChild stamps; a step removed
+// in review was dropped on purpose and has nothing to land.
+const removedInPlanReview = "removed in plan review"
+
+// stepLandingGap reports why a closed plan step cannot be shown to have
+// landed, or "" when it is still open, was removed in review, or has nothing
+// missing. A missing behaviour check counts only when planUsesVerify: plans
+// decomposed before [verify:<check>] existed carry none on any step.
+func stepLandingGap(c *beads.Bead, planUsesVerify bool) string {
+	if c.Status != beads.StatusDone && c.Status != beads.StatusClosed {
+		return ""
+	}
+	if c.Meta("close_reason") == removedInPlanReview {
+		return ""
+	}
+	if childPRURL(c) == "" {
+		return LandingGapNoPR
+	}
+	if planUsesVerify && strings.TrimSpace(c.Meta(MetaVerify)) == "" {
+		return LandingGapNoVerify
+	}
+	return ""
 }
 
 // childPRURL resolves a child's PR link: an explicit pr_url wins; otherwise a
@@ -128,6 +173,9 @@ func GetPlanTree(store *beads.Store, epicID string) (*PlanTree, error) {
 		tree     *PlanTree
 		epicType beads.BeadType
 		children []PlanChild
+		// gaps holds each child's landing gap without and with the plan-wide
+		// verify requirement, read under the store lock.
+		gaps []struct{ base, withVerify string }
 	)
 	store.ReadEach(beads.ListFilter{}, func(b *beads.Bead) {
 		switch {
@@ -148,6 +196,7 @@ func GetPlanTree(store *beads.Store, epicID string) (*PlanTree, error) {
 				DecomposeAttempts: DecomposeAttempts(b),
 			}
 		case b.Meta(MetaParentEpic) == epicID:
+			gaps = append(gaps, struct{ base, withVerify string }{stepLandingGap(b, false), stepLandingGap(b, true)})
 			children = append(children, PlanChild{
 				ID:        b.ID,
 				Title:     b.Title,
@@ -160,6 +209,7 @@ func GetPlanTree(store *beads.Store, epicID string) (*PlanTree, error) {
 				Repo:      b.Meta(MetaPlanRepo),
 				RepoRole:  b.Meta(MetaPlanRepoRole),
 				Wave:      b.Meta(MetaPlanWave),
+				Verify:    b.Meta(MetaVerify),
 			})
 		}
 	})
@@ -168,6 +218,21 @@ func GetPlanTree(store *beads.Store, epicID string) (*PlanTree, error) {
 	}
 	if epicType != beads.TypeEpic {
 		return nil, fmt.Errorf("planning: bead %s is type %q, not an epic", epicID, epicType)
+	}
+	if tree.Approved {
+		planUsesVerify := false
+		for _, c := range children {
+			if strings.TrimSpace(c.Verify) != "" {
+				planUsesVerify = true
+				break
+			}
+		}
+		for i := range children {
+			children[i].LandingGap = gaps[i].base
+			if planUsesVerify {
+				children[i].LandingGap = gaps[i].withVerify
+			}
+		}
 	}
 	tree.Children = children
 	return tree, nil
@@ -247,7 +312,7 @@ func RemoveChild(store *beads.Store, epicID, childID string) error {
 	if err := verifyChild(store, epicID, childID); err != nil {
 		return err
 	}
-	if err := store.Close(childID); err != nil {
+	if err := store.CloseHiveFiled(childID, removedInPlanReview); err != nil {
 		return fmt.Errorf("planning: removing child %s: %w", childID, err)
 	}
 	return nil
@@ -266,4 +331,46 @@ func verifyChild(store *beads.Store, epicID, childID string) error {
 		return fmt.Errorf("planning: bead %s is not a child of epic %s", childID, epicID)
 	}
 	return nil
+}
+
+// GetPlanTreeAcross is GetPlanTree for a dashboard that holds every agent's
+// bead store. It augments each child with the state of its routed copy in the
+// claimant's store (hivecommons/hive#24362): after routing, the origin child
+// stays open in the architect's store, so the review view would otherwise
+// never show a plan step being worked or completed. It returns the same error
+// as GetPlanTree when no store holds the epic.
+func GetPlanTreeAcross(stores map[string]*beads.Store, epicID string) (*PlanTree, error) {
+	store, _ := FindEpicStore(stores, epicID)
+	if store == nil {
+		return nil, fmt.Errorf("planning: epic %s not found in any bead store", epicID)
+	}
+	tree, err := GetPlanTree(store, epicID)
+	if err != nil {
+		return nil, err
+	}
+	// Index routed copies by the origin child they link to. Reads happen under
+	// each store's lock; only copied scalars escape the callback.
+	statusByOrigin := make(map[string]beads.Status)
+	for _, s := range stores {
+		if s == nil {
+			continue
+		}
+		s.ReadEach(beads.ListFilter{}, func(b *beads.Bead) {
+			if originID := b.Meta(MetaOriginBead); originID != "" {
+				statusByOrigin[originID] = b.Status
+			}
+		})
+	}
+	for i := range tree.Children {
+		child := &tree.Children[i]
+		if child.RoutedTo == "" {
+			if origin, err := store.Get(child.ID); err == nil {
+				child.RoutedTo = origin.Meta(MetaRoutedTo)
+			}
+		}
+		if status, ok := statusByOrigin[child.ID]; ok {
+			child.RoutedStatus = status
+		}
+	}
+	return tree, nil
 }

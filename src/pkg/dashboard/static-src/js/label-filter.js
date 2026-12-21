@@ -86,9 +86,20 @@
       const actions = [];
       const after = [];
       const parkedIssue = ctx.kind === 'issue' && String(own.reason_code || '').indexOf('parked_needs_') === 0;
-      if (own.verb === 'DECIDE' || own.verb === 'STEER' || (own.verb === 'REVIEW' && parkedIssue)) {
+      // An untrusted reporter's design proposal carries no parking label, and
+      // the un-park sweep skips an issue without one, so /hive approve and
+      // /hive decision would do nothing there.
+      const openForDiscussion = own.reason_code === 'open_for_discussion';
+      // A PR Hive's review holds for a human decision (the card's Decide
+      // band): /hive approve releases the hold on any PR, while a
+      // /hive decision <text> reply answers it only on a PR Hive opened.
+      const reviewQuestion = ctx.kind === 'pr' && own.reason_code === 'review_requires_human';
+      if ((own.verb === 'DECIDE' && !openForDiscussion) || own.verb === 'STEER' || (own.verb === 'REVIEW' && (parkedIssue || reviewQuestion))) {
         if (ctx.labelDriven) after.push({ type: 'note', text: 'This repository is label-driven: accept or un-park it with the repository\'s triage labels; Hive refuses /hive approve and /hive decision here.' });
-        else after.push({ type: 'copy', text: '/hive approve' }, { type: 'copy', text: '/hive decision <text>' });
+        else {
+          after.push({ type: 'copy', text: '/hive approve' }, { type: 'copy', text: '/hive decision <text>' });
+          if (reviewQuestion) after.push({ type: 'note', text: '/hive approve or an approving review releases the review hold; /hive decision <text> answers it only on a pull request Hive opened.' });
+        }
       }
       if (ctx.kind === 'issue' && own.action === 'release' && own.release_tag && ctx.canToggleHold && !ctx.labelDriven) {
         actions.push({ type: 'action', id: 'release', label: 'Release ' + own.release_tag });
@@ -105,6 +116,12 @@
       if (own.verb === 'ADMIT' && own.reason_code === 'untrusted_reporter') {
         const labels = (ctx.admissionLabels || []).filter(Boolean);
         after.push({ type: 'note', text: labels.length ? 'Add the label ' + labels.join(' or ') + ' to admit it.' : 'Add an admission label to admit it.' });
+      }
+      // An untrusted reporter's design proposal still needs those labels
+      // once a maintainer has decided it.
+      if (openForDiscussion) {
+        const labels = (ctx.admissionLabels || []).filter(Boolean);
+        after.push({ type: 'note', text: labels.length ? 'Once decided, add the label ' + labels.join(' or ') + ' to admit it, or close it.' : 'Once decided, add an admission label to admit it, or close it.' });
       }
       if (own.verb === 'REVIEW' && ctx.kind === 'pr' && own.action === 'release_hold' && ctx.held && ctx.canToggleHold) {
         actions.push({ type: 'action', id: 'release_hold', label: 'Release hold' });
@@ -537,10 +554,18 @@
       return `<div class="yt-inbox-row"><span class="yt-inbox-repo">${esc(item.repo)}</span><a class="yt-inbox-title" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(item.row.title || '')}"><span class="pill-num">#${Number(item.row.number)}</span> <span class="pill-title">${esc(item.row.title || '')}</span></a><span class="yt-verb">${esc(own.verb)}</span><span class="yt-inbox-reason-cell"><span class="yt-reason">${esc(own.reason)}</span>${cpChipsHTML(item.row)}</span><span class="yt-inbox-end">${verdict}${cpActionHTML(item.row)}${yourTurnButtonHTML(item.repo, item.kind, item.row, 'inbox')}</span></div>`;
     }
 
-    function yourTurnInboxHTML(items, levels) {
+    // Empty-state text. When the shown rows are empty but items still wait on
+    // the owner (`hidden`, the unfiltered your-turn count), say so instead of
+    // claiming nothing is waiting.
+    function yourTurnHiddenText(hidden) {
+      const n = Number(hidden) || 0;
+      return n + (n === 1 ? ' item waiting on you is' : ' items waiting on you are') + ' hidden by the current filter.';
+    }
+
+    function yourTurnInboxHTML(items, levels, hidden) {
       const counts = yourTurnCounts(items);
       const head = `<div class="yt-inbox-head" id="yt-inbox-head">${esc(yourTurnInboxHeaderText(counts))}</div>`;
-      if (!items.length) return `${head}<div class="yt-inbox-empty">${esc(yourTurnEmptyText(levels))}</div>`;
+      if (!items.length) return `${head}<div class="yt-inbox-empty">${esc(Number(hidden) > 0 ? yourTurnHiddenText(hidden) : yourTurnEmptyText(levels))}</div>`;
       // Items waiting on another item of the inbox fold under it (#13646).
       const entries = cpCollapse(items);
       const groups = YOUR_TURN_VERB_ORDER.map(verb => {

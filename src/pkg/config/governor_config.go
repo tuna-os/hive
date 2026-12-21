@@ -12,7 +12,10 @@ import (
 
 type GovernorConfig struct {
 	// CI is governor.ci (hivecommons/hive#16603); see GovernorCIConfig.
-	CI                   GovernorCIConfig      `yaml:"ci,omitempty" json:"ci,omitempty"`
+	CI GovernorCIConfig `yaml:"ci,omitempty" json:"ci,omitempty"`
+	// CIPressureSetting is governor.ci_pressure (hivecommons/hive#22649); read
+	// it through CIPressure(), which applies the defaults.
+	CIPressureSetting    CIPressureConfig      `yaml:"ci_pressure,omitempty" json:"ci_pressure,omitzero"`
 	Modes                map[string]ModeConfig `yaml:"modes"`
 	EvalIntervalS        int                   `yaml:"eval_interval_s"`
 	EvalIntervalMaxS     int                   `yaml:"eval_interval_max_s,omitempty"`
@@ -29,6 +32,11 @@ type GovernorConfig struct {
 	// for a sweep. Cooldown bounds kicks per PR head (default 600 seconds).
 	CIFailureWebhookKick   *bool `yaml:"ci_failure_webhook_kick,omitempty"`
 	CIFailureKickCooldownS int   `yaml:"ci_failure_kick_cooldown_s,omitempty"`
+	// MaxOpenHivePRs (hivecommons/hive#21371) withholds the governor kicks of
+	// non-reviewer agents while the open hive-authored PR count is at or above
+	// it, so filing converges on the review lane's merge rate. 0 or unset
+	// (the default) turns the gate off.
+	MaxOpenHivePRs int `yaml:"max_open_hive_prs,omitempty" json:"max_open_hive_prs,omitempty"`
 	// ReleaseFeeds is the release-feed watcher (hivecommons/hive#18494): per
 	// agent, the upstream feeds whose new versions kick that agent with a
 	// ${NEW_RELEASES} block. Nil (the default) means off. See
@@ -44,11 +52,41 @@ type GovernorConfig struct {
 	// MergeTrainStallWarnS is the stalled-train warning threshold in seconds
 	// (default DefaultMergeTrainStallWarnS; explicit zero disables warnings;
 	// hivecommons/hive#15395).
-	MergeTrainStallWarnS       int  `yaml:"merge_train_stall_warn_s,omitempty"`
-	mergeTrainStallWarnSet     bool `yaml:"-" json:"-"`
-	ConserveIntervalMultiplier int  `yaml:"conserve_interval_multiplier,omitempty"`
-	OptionalSweepEveryNCycles  int  `yaml:"optional_sweep_every_n_cycles,omitempty"`
-	APIBudgetPacing            bool `yaml:"api_budget_pacing,omitempty" json:"api_budget_pacing,omitempty"` // spread GitHub calls over the rate-limit window; off by default
+	MergeTrainStallWarnS   int  `yaml:"merge_train_stall_warn_s,omitempty"`
+	mergeTrainStallWarnSet bool `yaml:"-" json:"-"`
+	// MergeGateSelfSatisfyEnabled is the kill switch for the Prow merge-gate
+	// self-satisfaction pass (P0-1): nil means on, false disables it
+	// everywhere.
+	MergeGateSelfSatisfyEnabled *bool `yaml:"merge_gate_self_satisfy_enabled,omitempty" json:"merge_gate_self_satisfy_enabled,omitempty"`
+	// MergeGateSelfSatisfyStage050 extends the pass to PRs parked at
+	// stage/050-review-pending (hivecommons/hive#24363). nil/false (the
+	// default) keeps the pass at 080/095/100; every other gate still
+	// applies, so an operator opts in deliberately.
+	MergeGateSelfSatisfyStage050 *bool `yaml:"merge_gate_self_satisfy_stage_050,omitempty" json:"merge_gate_self_satisfy_stage_050,omitempty"`
+	// FlowBalance is the deterministic auto-balancer (hivecommons/hive#22459):
+	// it suggests cadence changes between modes by agent class; a person
+	// applies them from the dashboard. See flow_balance.go.
+	FlowBalance FlowBalanceConfig `yaml:"flow_balance,omitempty" json:"flow_balance,omitzero"`
+	// StackedPRs is governor.stacked_prs (hivecommons/hive#22615): how the
+	// governor recognises a PR another open PR carries (a stack PR) and
+	// stops treating it as red work of its own. On by default; see
+	// StackedPRsConfig.
+	StackedPRs StackedPRsConfig `yaml:"stacked_prs,omitempty" json:"stacked_prs,omitzero"`
+	// ProducerHold records the state of Drain mode (hivecommons/hive#22459):
+	// while engaged, every producing agent is paused in every governor mode and
+	// the previous cadences are saved here so release restores them exactly.
+	// See producer_hold.go.
+	ProducerHold ProducerHoldConfig `yaml:"producer_hold,omitempty" json:"producer_hold,omitzero"`
+	// MergeGateSelfSatisfySoak is how long a PR (and its current head) must
+	// have existed before the pass may apply `lgtm`+`approved`. nil means
+	// DefaultMergeGateSelfSatisfySoak; 0 explicitly disables the pass.
+	MergeGateSelfSatisfySoak *time.Duration `yaml:"merge_gate_self_satisfy_soak,omitempty" json:"merge_gate_self_satisfy_soak,omitempty"`
+	// MergeGateSelfSatisfyMaxPerPass caps how many PRs one sweep pass
+	// labels. 0 or unset means DefaultMergeGateSelfSatisfyMaxPerPass.
+	MergeGateSelfSatisfyMaxPerPass int  `yaml:"merge_gate_self_satisfy_max_per_pass,omitempty" json:"merge_gate_self_satisfy_max_per_pass,omitempty"`
+	ConserveIntervalMultiplier     int  `yaml:"conserve_interval_multiplier,omitempty"`
+	OptionalSweepEveryNCycles      int  `yaml:"optional_sweep_every_n_cycles,omitempty"`
+	APIBudgetPacing                bool `yaml:"api_budget_pacing,omitempty" json:"api_budget_pacing,omitempty"` // spread GitHub calls over the rate-limit window; off by default
 	// ExplainMode is the hive-wide default explain mode for agents that leave
 	// their own explain_mode unset. "" means "no hive default configured", in
 	// which case ExplainModeEnvVar is consulted and then off — see
@@ -208,6 +246,12 @@ type GovernorConfig struct {
 	// covering the window before a PR exists. Zero value = off; see
 	// ClaimsConfig.
 	Claims ClaimsConfig `yaml:"claims,omitempty" json:"claims,omitempty"`
+	// KickNoProgress configures the no-progress kick ledger
+	// (hivecommons/hive#22337): when the SAME prompt against the SAME head
+	// produces the SAME non-progressing outcome escalate_after times in a
+	// row, the agent's item is parked needs-human and that key is not
+	// re-kicked until it changes. Default ON; see KickNoProgressConfig.
+	KickNoProgress KickNoProgressConfig `yaml:"kick_no_progress,omitempty" json:"kick_no_progress,omitempty"`
 	// QuestionAutoclose closes answered question issues (#9584). Default off.
 	QuestionAutoclose QuestionAutocloseConfig `yaml:"question_autoclose,omitempty" json:"question_autoclose,omitempty"`
 	// ReviewGate configures the swarm-review gate the self-merge lane
@@ -365,6 +409,35 @@ type LabelsConfig struct {
 	// guard, an owner-only delegated decision). Defaults to
 	// DefaultDecisionNeededLabel. Blank or `hold` keeps the default.
 	DecisionNeeded string `yaml:"decision_needed,omitempty"`
+	// PriorityOrder ranks human-filed issues inside the actionable tier
+	// (tier 0: any HIVE_ACTIONABLE_PRIORITY_LABELS label), highest priority
+	// first; issues carrying none of these labels follow, oldest first
+	// (hivecommons/hive#21461). Absent uses
+	// github.DefaultActionablePriorityOrder (priority/critical-urgent, then
+	// priority/important-soon); an explicit empty list turns the ordering
+	// off. It does not admit issues to tier 0 on its own.
+	PriorityOrder []string `yaml:"priority_order,omitempty"`
+	// Priority maps GitHub labels onto the normalised priority scale
+	// (urgent/high/medium/low/none) shared with the Jira and Projects work
+	// sources, and replaces both legacy surfaces: the mapped labels are the
+	// tier-0 membership, and inside tier 0 issues are ordered by mapped
+	// priority (urgent first, then config order), then oldest first
+	// (hivecommons/hive#22215). Absent keeps the legacy behaviour: the
+	// mapping is seeded from HIVE_ACTIONABLE_PRIORITY_LABELS (membership)
+	// and PriorityOrder (ranking). An explicit empty list turns the
+	// ranking off while membership keeps its legacy source, exactly as
+	// priority_order: [] does. Labels mapped to none stay in tier 0
+	// unranked. When this key and a legacy surface are both set the legacy
+	// one is ignored and a boot warning is logged.
+	Priority []LabelPriorityConfig `yaml:"priority,omitempty"`
+}
+
+// LabelPriorityConfig is one governor.labels.priority entry: a label and
+// the normalised priority (urgent/high/medium/low/none) an issue carrying
+// it resolves to (hivecommons/hive#22215).
+type LabelPriorityConfig struct {
+	Label    string `yaml:"label" json:"label"`
+	Priority string `yaml:"priority" json:"priority"`
 }
 
 // Default hive gate label names (hivecommons/hive#18468); they match
@@ -452,6 +525,20 @@ type StageLabelsConfig struct {
 	// contributor to count as online (default 15m). Online contributors get
 	// the fix-pr relay interrupt immediately; offline ones only the comment.
 	PresenceWindow string `yaml:"presence_window,omitempty"`
+	// Debounce holds a PR's stage-label move until the stage the hive wants
+	// has stayed the same for this long (a Go duration, hivecommons/hive
+	// #22942), so a PR that bounces between two stages does not restart
+	// the repository's labeled/unlabeled workflows on every bounce. The
+	// stage record moves at once; only the label lags. Terminal moves, a
+	// move into the merge queue, a move away from a stage whose label means
+	// the hive approved the head (080/095/100) and a PR's first stage label
+	// are never held. Role, author-kind, stage/stalled, DCO, merge-method
+	// and model labels are written as before; while a stage move is held,
+	// only the stage label waits. Unset or "0" is off (the default):
+	// every move is written at once, as before. Read it through
+	// StageLabelDebounce. Serialize an empty value so a hosted dashboard save
+	// can turn off debounce even when the seed sets a positive duration.
+	Debounce string `yaml:"debounce"`
 	// ContributorGraceOnline is how long after the nudge an ONLINE
 	// contributor (relay heartbeat within presence_window) has to push a new
 	// head before the hive adopts the PR (default 2h).
@@ -460,6 +547,34 @@ type StageLabelsConfig struct {
 	// author who only got the GitHub comment (default 15m): an online
 	// clanker keeps its claim; an offline one gets fifteen minutes.
 	ContributorGraceOffline string `yaml:"contributor_grace_offline,omitempty"`
+	// AbandonAfter is the stale contributor PR idle clock: how long a
+	// contributor PR parked at 071 needs-author or at an adoption-stalled
+	// 085 may sit with no outside activity (head push, comment or review by
+	// anyone but the hive) before its stage record is flagged abandoned —
+	// read as "abandoned Nd: <blocker>", routed to the "Stale: close or take
+	// over" review group, given a recommend-only close-or-take-over delegate
+	// rule, and named on the issue it locks (withheld covering_pr_stalled).
+	// The stage is unchanged. Unset or "0" is off (the default): nothing
+	// changes.
+	AbandonAfter string `yaml:"abandon_after,omitempty"`
+	// AbandonAfterTrusted is the same idle clock for a trusted
+	// contributor: an author the hive trusts only through the contributor
+	// tier (role/trusted from the registry or a claim), with no maintainer
+	// signal (dashboard.authorized_users, an OWNER / MEMBER / COLLABORATOR
+	// association, the hive's own identities, the App, a trusted bot).
+	// Unset or "0" never flags such a PR (the default, as before). It
+	// applies only while abandon_after is on, and is never shorter than
+	// abandon_after: a lower value reads as abandon_after. Maintainers'
+	// PRs are never flagged either way.
+	AbandonAfterTrusted string `yaml:"abandon_after_trusted,omitempty"`
+	// AbandonCloseRepos opts repositories (owner/repo or bare name) into
+	// closing an abandoned contributor PR: a warning notice first, then a
+	// close with a "reopen if that's wrong" comment once
+	// AbandonCloseGrace passes with no outside activity, no hold and no
+	// keep-open label. Only at ACMM L6 (Autonomous), like
+	// supersession_sweep.close_contributor_prs. Empty (the default) never
+	// closes; it needs abandon_after set as well.
+	AbandonCloseRepos []string `yaml:"abandon_close_repos,omitempty"`
 	// Adoption configures stage/074-adopted-by-hive: the hive supersedes a
 	// contributor PR that is still red after the grace with an App PR that
 	// preserves the author's commits, and the scanner finishes it.
@@ -581,9 +696,10 @@ type StageAdoptionConfig struct {
 	OfflineGrace string `yaml:"offline_grace,omitempty"`
 	// RebaseAttemptTimeout is how long one fixer rebase attempt on an
 	// adopted (or otherwise hive-owned) conflicting PR may wait for the
-	// fixer's push before it counts as failed and the next attempt is
-	// dispatched; past the attempt cap an in-place adoption re-homes to a
-	// hive-owned superseding PR at once (default 15m;
+	// fixer's push, from the delivery of the first fixer kick that carried
+	// it, before it counts as failed and the next attempt is dispatched;
+	// past the attempt cap an in-place adoption re-homes to a hive-owned
+	// superseding PR at once (default 15m;
 	// hivecommons/hive#16023).
 	RebaseAttemptTimeout string `yaml:"rebase_attempt_timeout,omitempty"`
 	// InPlace lets the hive adopt by pushing to the PR's own branch when
@@ -625,6 +741,38 @@ type StageAdoptionConfig struct {
 	// a writeback opt-in label (writeback.kinds.contributor_adopt), else
 	// when the copy merges.
 	CloseSuperseded string `yaml:"close_superseded,omitempty"`
+	// PersonAfter is the opt-in timer for a person's sent-back PR
+	// (hivecommons/hive#19395): how long a person-authored PR waiting on
+	// its author at 071 needs-author or 072 returned-to-contributor, in a
+	// repository listed in PersonRepos or PersonHumanRepos, may go with no
+	// push, comment or review by anyone but the hive (the abandon_after
+	// idle clock) before the hive posts one takeover notice. When
+	// PersonGrace passes after the notice with no activity, no hold and no
+	// keep-open label, the hive takes the PR over through the operator's
+	// Adopt now path. Only work the hive can do counts: a merge conflict,
+	// a failed check, or a change request from the review swarm or a
+	// review bot; a person's change request means a person is engaged.
+	// Unset reads as DefaultPersonTakeoverAfter (7d) in the repositories
+	// listed below, at ACMM L6; an explicit "0" turns the timer off
+	// (hivecommons/hive#15202, #24247). ACMM L6 only.
+	PersonAfter string `yaml:"person_after,omitempty"`
+	// PersonGrace is how long the hive waits after the takeover notice
+	// before it takes the PR over (default DefaultPersonTakeoverGrace,
+	// 24h). Unset, "0" or invalid reads as the default, never as "no
+	// grace": the notice always gets a full grace.
+	PersonGrace string `yaml:"person_grace,omitempty"`
+	// PersonRepos opts repositories (owner/repo or bare name) into the
+	// timer for the agent-written PRs of this hive's owners: PRs
+	// personAuthored counts as a person's because the author is an owner
+	// (dashboard.authorized_users), not because they carry author/human.
+	// Empty (the default) applies it nowhere.
+	PersonRepos []string `yaml:"person_repos,omitempty"`
+	// PersonHumanRepos opts repositories into the timer for hand-written
+	// PRs (author/human), an owner's or anyone else's. A separate switch
+	// from PersonRepos: an owner's offline agent is close to the
+	// contributor-offline case, a person's own PR is not. Empty (the
+	// default) applies it nowhere.
+	PersonHumanRepos []string `yaml:"person_human_repos,omitempty"`
 	// Supersede tunes supersede-mode adoption (the hive-authored copy from
 	// hive/adopt-<n>).
 	Supersede StageAdoptionSupersedeConfig `yaml:"supersede,omitempty"`
@@ -696,6 +844,77 @@ func (c StageAdoptionConfig) EffectiveAfterUnregistered() time.Duration {
 	return parseDurationOr(c.AfterUnregistered, DefaultAdoptAfterUnregistered)
 }
 
+// DefaultPersonTakeoverGrace is governor.labels.stage.adoption.person_grace's
+// default: the wait between the takeover notice on a person's PR and the
+// takeover. It matches AbandonCloseGrace, the "push or comment here" window
+// the abandoned-PR close gives.
+const DefaultPersonTakeoverGrace = 24 * time.Hour
+
+// PersonTakeoverACMMLevel is the ACMM level the timed takeover of a person's
+// PR needs (L6, Autonomous): like the abandoned-PR close
+// (AbandonCloseACMMLevel), it acts on another person's PR with no operator
+// click.
+const PersonTakeoverACMMLevel = 6
+
+// DefaultPersonTakeoverAfter is governor.labels.stage.adoption.person_after's
+// default: how long a person's sent-back PR may sit idle before the hive posts
+// one takeover notice. It is non-zero so an author who never responds becomes
+// adoptable instead of parking forever (hivecommons/hive#24247); the timer
+// still acts only in repositories the operator lists in person_repos or
+// person_human_repos, and at ACMM L6. An explicit "0" turns it off.
+const DefaultPersonTakeoverAfter = 7 * 24 * time.Hour
+
+// EffectivePersonAfter parses PersonAfter. Unset or invalid reads as
+// DefaultPersonTakeoverAfter; an explicit "0" turns the timer off; a positive
+// duration wins.
+func (c StageAdoptionConfig) EffectivePersonAfter() time.Duration {
+	raw := strings.TrimSpace(c.PersonAfter)
+	if raw == "" {
+		return DefaultPersonTakeoverAfter
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d > 0 {
+			return d
+		}
+		if d == 0 {
+			return 0
+		}
+	}
+	return DefaultPersonTakeoverAfter
+}
+
+// EffectivePersonGrace parses PersonGrace; unset, "0", invalid or
+// non-positive returns DefaultPersonTakeoverGrace.
+func (c StageAdoptionConfig) EffectivePersonGrace() time.Duration {
+	return parseDurationOr(c.PersonGrace, DefaultPersonTakeoverGrace)
+}
+
+// PersonListed reports whether repo ("owner/repo" or a bare name, matched
+// case-insensitively) is in person_human_repos (human: an author/human PR)
+// or person_repos (an owner's agent-written PR). It checks neither
+// person_after nor the ACMM level; PersonTakeoverAllowed does.
+func (c StageAdoptionConfig) PersonListed(repo string, human bool) bool {
+	if human {
+		return repoListed(c.PersonHumanRepos, repo)
+	}
+	return repoListed(c.PersonRepos, repo)
+}
+
+// PersonTakeoverAllowed reports whether the hive may take over a person's
+// sent-back PR in repo on its timer: adoption is on, person_after is set,
+// the repository is in the list for the PR's kind (human: author/human)
+// and its effective ACMM level is L6.
+func (c *Config) PersonTakeoverAllowed(repo string, human bool) bool {
+	if c == nil {
+		return false
+	}
+	adoption := c.Governor.Labels.Stage.Adoption
+	if !adoption.IsEnabled() || adoption.EffectivePersonAfter() <= 0 || !adoption.PersonListed(repo, human) {
+		return false
+	}
+	return c.EffectiveACMMLevelForRepo(repo) >= PersonTakeoverACMMLevel
+}
+
 // RerouteConfig is governor.reroute.
 type RerouteConfig struct {
 	// PickupTimeout bounds how long rerouted work can wait before falling
@@ -760,6 +979,109 @@ const DefaultPresenceWindow = 15 * time.Minute
 // (the caller falls back to auto_merge.nudge_repeat_after).
 func (c ContributorNudgeConfig) EffectiveRenudgeInterval() time.Duration {
 	return parseDurationOr(c.RenudgeInterval, 0)
+}
+
+// MaxStageLabelDebounce caps governor.labels.stage.debounce: a longer hold
+// would leave a PR's label behind its stage for longer than any lane
+// expects.
+const MaxStageLabelDebounce = time.Hour
+
+// NormalizeStageLabelDebounce validates a Settings write. Unlike YAML reads,
+// writes reject durations beyond the cap instead of silently clamping them.
+func NormalizeStageLabelDebounce(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d < 0 || d > MaxStageLabelDebounce {
+		return "", fmt.Errorf("must be empty, zero, or a Go duration up to %v (for example 15m)", MaxStageLabelDebounce)
+	}
+	if d == 0 {
+		return "", nil
+	}
+	return value, nil
+}
+
+// StageLabelDebounce parses Debounce (hivecommons/hive#22942): 0 (off) when
+// unset, "0", invalid or non-positive, and at most MaxStageLabelDebounce.
+func (s StageLabelsConfig) StageLabelDebounce() time.Duration {
+	d := parseDurationOr(s.Debounce, 0)
+	if d > MaxStageLabelDebounce {
+		return MaxStageLabelDebounce
+	}
+	return d
+}
+
+// EffectiveAbandonAfter parses AbandonAfter; unset, "0", invalid or
+// non-positive returns 0 (the idle clock is off).
+func (s StageLabelsConfig) EffectiveAbandonAfter() time.Duration {
+	return parseDurationOr(s.AbandonAfter, 0)
+}
+
+// EffectiveAbandonAfterTrusted parses AbandonAfterTrusted: 0 (a trusted
+// contributor's PR is never flagged) when it is unset, "0", invalid or
+// non-positive or when abandon_after is off, and never less than
+// abandon_after.
+func (s StageLabelsConfig) EffectiveAbandonAfterTrusted() time.Duration {
+	after := s.EffectiveAbandonAfter()
+	trusted := parseDurationOr(s.AbandonAfterTrusted, 0)
+	if after <= 0 || trusted <= 0 {
+		return 0
+	}
+	return max(trusted, after)
+}
+
+// AbandonCloseGrace is how long the hive waits after posting the abandoned
+// PR's warning notice before closing it (governor.labels.stage.
+// abandon_close_repos). It matches supersession_sweep's default grace
+// (DefaultSupersessionGracePeriod in pkg/github, 24h): the same "comment
+// here to keep it open" window a contributor already gets there.
+const AbandonCloseGrace = 24 * time.Hour
+
+// AbandonCloseACMMLevel is the ACMM level the abandoned-PR auto-close needs
+// (L6, Autonomous), the level supersession_sweep.close_contributor_prs uses.
+const AbandonCloseACMMLevel = 6
+
+// AbandonCloseListed reports whether repo ("owner/repo" or a bare name,
+// matched case-insensitively) is in abandon_close_repos. It does not check
+// the ACMM level; AbandonCloseAllowed does.
+func (s StageLabelsConfig) AbandonCloseListed(repo string) bool {
+	return repoListed(s.AbandonCloseRepos, repo)
+}
+
+// repoListed reports whether repo ("owner/repo" or a bare name) is in list,
+// whose entries are owner/repo or bare names, matched case-insensitively.
+func repoListed(list []string, repo string) bool {
+	set := repoListSet(list)
+	if len(set) == 0 {
+		return false
+	}
+	repo = strings.ToLower(strings.TrimSpace(repo))
+	if repo == "" {
+		return false
+	}
+	if set[repo] {
+		return true
+	}
+	if i := strings.LastIndex(repo, "/"); i >= 0 {
+		return set[repo[i+1:]]
+	}
+	return false
+}
+
+// AbandonCloseAllowed reports whether the hive may close an abandoned
+// contributor PR in repo: the idle clock is on, the repository is listed in
+// abandon_close_repos and its effective ACMM level is L6.
+func (c *Config) AbandonCloseAllowed(repo string) bool {
+	if c == nil {
+		return false
+	}
+	stage := c.Governor.Labels.Stage
+	if stage.EffectiveAbandonAfter() <= 0 || !stage.AbandonCloseListed(repo) {
+		return false
+	}
+	return c.EffectiveACMMLevelForRepo(repo) >= AbandonCloseACMMLevel
 }
 
 // EffectivePresenceWindow parses PresenceWindow with the 15m default.
@@ -942,6 +1264,11 @@ type BudgetConfig struct {
 	PeriodDays  int                         `yaml:"period_days"`
 	CriticalPct int                         `yaml:"critical_pct"`
 	Coins       map[string]CoinBudgetConfig `yaml:"coins,omitempty"`
+	// PaceOffload is governor.budget.pace_offload: off | recommend | on
+	// (#24945). Unset means recommend. See budget_pace_offload.go.
+	PaceOffload string `yaml:"pace_offload,omitempty" json:"pace_offload,omitempty"`
+	// PaceOffloadPolicy holds the thresholds and caps for PaceOffload.
+	PaceOffloadPolicy PaceOffloadPolicy `yaml:"pace_offload_policy,omitempty" json:"pace_offload_policy,omitempty"`
 }
 
 type CoinBudgetConfig struct {
@@ -960,7 +1287,7 @@ const (
 	DefaultBobUSDPerCoin    = 0.50
 	DefaultBobCoinLabel     = "BC"
 
-	BobTokensPerCoinEnvVar = "HIVE_BOB_TOKENS_PER_COIN"
+	BobTokensPerCoinEnvVar = "HIVE_BOB_TOKENS_PER_COIN" // #nosec G101 -- env var name of a pricing knob, not a secret
 	BobUSDPerCoinEnvVar    = "HIVE_BOB_USD_PER_COIN"
 	BobCoinBudgetEnvVar    = "HIVE_BOB_COIN_BUDGET"
 	BobUSDBudgetEnvVar     = "HIVE_BOB_USD_BUDGET"
@@ -1049,7 +1376,23 @@ func SuggestBudgetUnitMistake(totalTokens int64) string {
 type ModeConfig struct {
 	Threshold int                `yaml:"threshold"`
 	Cadences  map[string]Cadence `yaml:"cadences"`
+	// Policies is the per-category shorthand for this mode
+	// (hivecommons/hive#22460): queue_effect → "keep", "pause" or a cadence,
+	// e.g. {produces: pause, resolves: keep, gates: keep}. Config load
+	// compiles it into Cadences for every agent of that category whose
+	// cadence in this mode is not explicit (see
+	// Config.CompileModePolicies).
+	Policies map[string]string `yaml:"policies,omitempty" json:"policies,omitempty"`
+	// compiled records the Cadences entries CompileModePolicies produced, so
+	// they are not persisted as if the operator had written them.
+	compiled map[string]Cadence
+	// shadowed records the (pack-owned) cadence a compiled entry replaced, so
+	// a save writes it back and a recompile restores it.
+	shadowed map[string]Cadence
 }
+
+// modePoliciesKey is the reserved ModeConfig key for the category shorthand.
+const modePoliciesKey = "policies"
 
 // UnmarshalYAML implements custom unmarshaling for ModeConfig.
 // The YAML format has threshold and agent cadences as sibling keys:
@@ -1058,13 +1401,30 @@ type ModeConfig struct {
 //	  threshold: 0
 //	  scanner: 15m
 //	  ci-maintainer: 15m
+//	  policies: {produces: pause, resolves: keep}
 //
-// This method separates "threshold" into the Threshold field and collects
-// all other keys into the Cadences map.
+// This method separates "threshold" into the Threshold field, "policies" into
+// the Policies field, and collects all other keys into the Cadences map.
 func (m *ModeConfig) UnmarshalYAML(value *yaml.Node) error {
-	var raw map[string]Cadence
-	if err := value.Decode(&raw); err != nil {
+	var nodes map[string]yaml.Node
+	if err := value.Decode(&nodes); err != nil {
 		return err
+	}
+	if pn, ok := nodes[modePoliciesKey]; ok {
+		var policies map[string]string
+		if err := pn.Decode(&policies); err != nil {
+			return fmt.Errorf("invalid policies: %w", err)
+		}
+		m.Policies = policies
+		delete(nodes, modePoliciesKey)
+	}
+	raw := make(map[string]Cadence, len(nodes))
+	for k, n := range nodes {
+		var c Cadence
+		if err := n.Decode(&c); err != nil {
+			return err
+		}
+		raw[k] = c
 	}
 
 	m.Cadences = make(map[string]Cadence)
@@ -1089,12 +1449,20 @@ func (m *ModeConfig) UnmarshalYAML(value *yaml.Node) error {
 }
 
 // MarshalYAML produces the flat format expected by UnmarshalYAML:
-// threshold as a sibling key alongside agent cadences.
+// threshold as a sibling key alongside agent cadences. Cadences compiled from
+// Policies are not written: the cadence they replaced (if any) is written in
+// their place, plus Policies itself, so a save keeps the operator's one-line
+// rule rather than its expansion.
 func (m ModeConfig) MarshalYAML() (interface{}, error) {
 	out := make(map[string]interface{})
 	out["threshold"] = m.Threshold
-	for k, v := range m.Cadences {
-		out[k] = v
+	for k := range m.Cadences {
+		if v, ok := m.persistedCadence(k); ok {
+			out[k] = v
+		}
+	}
+	if len(m.Policies) > 0 {
+		out[modePoliciesKey] = m.Policies
 	}
 	return out, nil
 }

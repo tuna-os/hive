@@ -200,6 +200,55 @@
       return null;
     }
 
+    // ── Spektacular hub executor backend/model/effort pickers ──
+    // Catalog dropdowns like the agents' pickers, with the reasoning-effort
+    // dropdown beside the model (hivecommons/hive#23861). Changing the
+    // backend rebuilds the model options in place and clears model/effort;
+    // changing the model clears an effort it does not offer. The effort
+    // field is patched in place so the rest of the dirty form is untouched.
+    function spekHubBackendOptions(current) {
+      const list = (typeof backendOptionList === 'function' ? backendOptionList() : []).slice();
+      if (current && list.indexOf(current) < 0) list.unshift(current);
+      return list.map(b => `<option value="${esc(b)}"${b === current ? ' selected' : ''}>${esc(typeof backendLabel === 'function' ? backendLabel(b) : b)}</option>`).join('');
+    }
+    function spekHubModelOptions(backend, current) {
+      const models = typeof modelsForBackend === 'function' ? modelsForBackend(backend) : [];
+      let opts = `<option value=""${current ? '' : ' selected'}>backend default</option>`;
+      let found = false;
+      opts += (models || []).map(m => { const sel = m.value === current; if (sel) found = true; return `<option value="${esc(m.value)}"${sel ? ' selected' : ''}>${esc(m.label || m.value)}</option>`; }).join('');
+      if (current && !found) opts += `<option value="${esc(current)}" selected>${esc(current + ' (current)')}</option>`;
+      return opts;
+    }
+    function spekHubEffortFieldHtml(f) {
+      if (typeof spekEffortOptionsHtml !== 'function') return '';
+      const backend = f.spektacularHubExecutorBackend || 'copilot';
+      const opts = spekEffortOptionsHtml(backend, f.spektacularHubExecutorModel || '', f.spektacularHubExecutorReasoningEffort || '');
+      if (!opts) return '';
+      return `<label for="ext-spektacular-hub-effort">Reasoning effort ${yamlHint('runs.spektacular.hub_executor.reasoning_effort')}</label><select id="ext-spektacular-hub-effort" data-ux-tier="beginner" data-change-action="spekHubInput" data-arg0="reasoning_effort" data-arg-types="s,v">${opts}</select>`;
+    }
+    function spekHubInput(key, value) {
+      const fields = { backend: 'spektacularHubExecutorBackend', model: 'spektacularHubExecutorModel', reasoning_effort: 'spektacularHubExecutorReasoningEffort' };
+      if (!fields[key]) return;
+      markDirty('features', fields[key], value || '');
+      const state = typeof _configState !== 'undefined' ? _configState : {};
+      const f = Object.assign({}, (state.data || {}).features || {}, (state.dirty || {}).features || {});
+      if (key === 'backend') {
+        markDirty('features', fields.model, '');
+        markDirty('features', fields.reasoning_effort, '');
+        f.spektacularHubExecutorModel = ''; f.spektacularHubExecutorReasoningEffort = '';
+        const ms = document.getElementById('ext-spektacular-hub-model');
+        if (ms) ms.innerHTML = spekHubModelOptions(value || '', '');
+      }
+      if (key === 'model' && f.spektacularHubExecutorReasoningEffort && typeof spekEffortsFor === 'function') {
+        if (spekEffortsFor(f.spektacularHubExecutorBackend || 'copilot', value || '').indexOf(f.spektacularHubExecutorReasoningEffort) < 0) {
+          markDirty('features', fields.reasoning_effort, '');
+          f.spektacularHubExecutorReasoningEffort = '';
+        }
+      }
+      const wrap = document.getElementById('ext-spektacular-hub-effort-wrap');
+      if (wrap) wrap.innerHTML = spekHubEffortFieldHtml(f);
+    }
+
     function renderGovExtensions(f) {
       const status = window._lastStatus || {};
       const spek = status.spektacular || status.spektacular_status || (((status.health || {}).spektacular) || {});
@@ -242,8 +291,9 @@
           ${extensionSubsection('Hub executor', `
             ${extensionToggleHTML(!!f.spektacularHubExecutor, 'spektacularHubExecutor', 'Hub executes unclaimed spec/plan stages (no ClankeR needed)')}
             <div class="config-field-row">
-              <div class="config-field"><label for="ext-spektacular-hub-backend">Backend</label><input id="ext-spektacular-hub-backend" type="text" value="${esc(f.spektacularHubExecutorBackend || 'copilot')}" placeholder="copilot" data-change-action="markDirty" data-arg0="features" data-arg1="spektacularHubExecutorBackend" data-arg-types="s,s,w"></div>
-              <div class="config-field"><label for="ext-spektacular-hub-model">Model</label><input id="ext-spektacular-hub-model" type="text" value="${esc(f.spektacularHubExecutorModel || '')}" placeholder="backend default" data-change-action="markDirty" data-arg0="features" data-arg1="spektacularHubExecutorModel" data-arg-types="s,s,w"></div>
+              <div class="config-field"><label for="ext-spektacular-hub-backend">Backend ${yamlHint('runs.spektacular.hub_executor.backend')}</label><select id="ext-spektacular-hub-backend" data-change-action="spekHubInput" data-arg0="backend" data-arg-types="s,v">${spekHubBackendOptions(f.spektacularHubExecutorBackend || 'copilot')}</select></div>
+              <div class="config-field"><label for="ext-spektacular-hub-model">Model ${yamlHint('runs.spektacular.hub_executor.model')}</label><select id="ext-spektacular-hub-model" data-change-action="spekHubInput" data-arg0="model" data-arg-types="s,v">${spekHubModelOptions(f.spektacularHubExecutorBackend || 'copilot', f.spektacularHubExecutorModel || '')}</select></div>
+              <div class="config-field" id="ext-spektacular-hub-effort-wrap">${spekHubEffortFieldHtml(f)}</div>
               <div class="config-field"><label for="ext-spektacular-hub-timeout">Timeout seconds</label><input id="ext-spektacular-hub-timeout" type="number" min="1" step="1" value="${esc(String(f.spektacularHubExecutorTimeoutS || 1800))}" data-change-action="markDirty" data-arg0="features" data-arg1="spektacularHubExecutorTimeoutS" data-arg-types="s,s,N"></div>
             </div>
             <div class="config-field-row">
@@ -343,6 +393,173 @@
       }
     }
 
+    // ── Review Gate → External review verdicts (review.external_verdicts) ──
+    // The route by which a reviewer outside the hive records a verdict. The
+    // block is owner-only and off by default; an empty grant list admits nobody
+    // even while it is on. The editor stages the whole block (enabled, the two
+    // admission limits and every grant) because the server replaces it whole
+    // on each PUT, so dropping a key would clear it.
+    //
+    // externalVerdictLimitNumber returns the whole number an admission-limit
+    // input holds, or null when it is empty (meaning "use the server default").
+    // A value that is not a number is passed through as typed so the server
+    // refuses it by field name rather than the editor silently substituting
+    // a different limit.
+    function externalVerdictLimitNumber(value) {
+      if (value === null || value === undefined || String(value).trim() === '') return null;
+      const n = Number(value);
+      return Number.isFinite(n) ? n : String(value).trim();
+    }
+
+    function externalVerdictsNormalized(value) {
+      const ev = value || {};
+      const grants = Array.isArray(ev.grants) ? ev.grants : [];
+      return {
+        enabled: ev.enabled === true,
+        // The admission limits are a backstop against a runaway client, not a
+        // budget. They belong to the block and travel with every edit, or a
+        // grant change would clear a raised limit.
+        reviewer_limit_per_hour: externalVerdictLimitNumber(ev.reviewer_limit_per_hour),
+        pr_limit_per_hour: externalVerdictLimitNumber(ev.pr_limit_per_hour),
+        grants: grants.filter(g => g && typeof g === 'object').map(g => ({
+          login: String(g.login || '').trim(),
+          // The stored role is preserved, never forced to reviewer: the
+          // server refuses anything it will not accept, so the editor must
+          // not rewrite a stored value behind the operator's back.
+          role: String(g.role == null ? '' : g.role).trim(),
+          repos: (Array.isArray(g.repos) ? g.repos : []).map(r => String(r == null ? '' : r).trim()).filter(Boolean)
+        }))
+      };
+    }
+
+    // externalVerdictRepoName returns the trimmed owner/name repository, or ''
+    // when the value is not exactly one slash with a segment on each side.
+    function externalVerdictRepoName(value) {
+      const repo = String(value || '').trim();
+      return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) ? repo : '';
+    }
+
+    function externalVerdictsWithGrant(value, login, repos) {
+      const ev = externalVerdictsNormalized(value);
+      ev.grants.push({ login: String(login || '').trim(), role: 'reviewer', repos: (Array.isArray(repos) ? repos : []).map(r => String(r || '').trim()).filter(Boolean) });
+      return ev;
+    }
+
+    function externalVerdictsWithoutGrant(value, index) {
+      const ev = externalVerdictsNormalized(value);
+      if (index >= 0 && index < ev.grants.length) ev.grants.splice(index, 1);
+      return ev;
+    }
+
+    // externalVerdictsWithRepo returns null when repo is not owner/name, so the
+    // caller can say so instead of staging an ungrantable value.
+    function externalVerdictsWithRepo(value, index, repo) {
+      const ev = externalVerdictsNormalized(value);
+      const name = externalVerdictRepoName(repo);
+      if (!name || !ev.grants[index]) return null;
+      if (!ev.grants[index].repos.some(r => r.toLowerCase() === name.toLowerCase())) ev.grants[index].repos.push(name);
+      return ev;
+    }
+
+    function externalVerdictsWithoutRepo(value, index, repo) {
+      const ev = externalVerdictsNormalized(value);
+      if (!ev.grants[index]) return ev;
+      const key = String(repo || '').trim().toLowerCase();
+      ev.grants[index].repos = ev.grants[index].repos.filter(r => r.toLowerCase() !== key);
+      return ev;
+    }
+
+    function externalVerdictsCurrent() {
+      const staged = ((_configState.dirty || {}).review || {}).external_verdicts;
+      if (staged) return externalVerdictsNormalized(staged);
+      return externalVerdictsNormalized((((_configState.data || {}).review) || {}).external_verdicts);
+    }
+
+    function externalVerdictsFromDOM() {
+      const sw = document.getElementById('rv-external-verdicts-switch');
+      const reviewerLimit = document.getElementById('rv-external-verdicts-reviewer-limit');
+      const prLimit = document.getElementById('rv-external-verdicts-pr-limit');
+      const grants = Array.from(document.querySelectorAll('#rv-external-verdicts .ev-grant-row')).map(row => ({
+        login: (row.querySelector('.ev-grant-login') || {}).value || '',
+        role: (() => { const el = row.querySelector('.ev-grant-role'); return el ? (el.dataset.role || '') : 'reviewer'; })(),
+        repos: Array.from(row.querySelectorAll('.ev-repo-chip')).map(chip => chip.dataset.repo || '')
+      }));
+      return externalVerdictsNormalized({
+        enabled: !!(sw && sw.classList.contains('on')),
+        reviewer_limit_per_hour: reviewerLimit ? reviewerLimit.value : null,
+        pr_limit_per_hour: prLimit ? prLimit.value : null,
+        grants
+      });
+    }
+
+    function externalVerdictsStage(next, opts) {
+      markDirty('review', 'external_verdicts', externalVerdictsNormalized(next));
+      const host = document.getElementById('rv-external-verdicts');
+      if (host) {
+        const holder = document.createElement('div');
+        holder.innerHTML = renderExternalVerdictsSection({ external_verdicts: next }, true);
+        const replacement = holder.firstElementChild;
+        if (replacement) host.replaceWith(replacement);
+      }
+      if (opts && opts.focus) {
+        const el = document.querySelector(opts.focus);
+        if (el) el.focus();
+      }
+    }
+
+    function externalVerdictRepoChipHtml(repo, index) {
+      return `<span class="ev-repo-chip" data-repo="${esc(repo)}"><code>${esc(repo)}</code><button type="button" class="ev-repo-chip-x" data-ux-tier="advanced" data-action="gh109" data-arg0="${esc(String(index))}" data-arg1="${esc(repo)}" data-arg-types="s,s" aria-label="Remove repository ${esc(repo)} from this grant">&times;</button></span>`;
+    }
+
+    function externalVerdictGrantRowHtml(grant, index) {
+      const g = grant || {};
+      const repos = Array.isArray(g.repos) ? g.repos : [];
+      return `<tr class="ev-grant-row" data-index="${esc(String(index))}">
+              <td><input type="text" class="ev-grant-login" data-ux-tier="advanced" value="${esc(g.login || '')}" placeholder="lower-case GitHub login" spellcheck="false" autocomplete="off" aria-label="Granted GitHub login, lower-case" data-change-action="gh107"></td>
+              <td><div class="ev-repo-chips">${repos.map(r => externalVerdictRepoChipHtml(r, index)).join('')}</div>
+                <div class="ev-repo-add">
+                  <input type="text" id="ev-grant-repo-${esc(String(index))}" class="ev-grant-repo-input" data-ux-tier="advanced" placeholder="owner/name" spellcheck="false" autocomplete="off" aria-label="Add a repository to this grant, as owner/name" data-keydown-action="gh111" data-keys="Enter" data-prevent="1" data-arg0="${esc(String(index))}" data-arg-types="s">
+                  <button type="button" class="hv-btn btn-secondary btn-sm btn-small" data-ux-tier="advanced" data-action="gh111" data-arg0="${esc(String(index))}" data-arg-types="s">add repo</button>
+                </div></td>
+              <td class="ev-grant-role" data-role="${esc(g.role || '')}"><code>${esc(g.role || '(none)')}</code></td>
+              <td><button type="button" class="hv-btn btn-secondary btn-sm btn-small btn-primary" data-ux-tier="advanced" data-action="gh108" data-arg0="${esc(String(index))}" data-arg-types="s" aria-label="Remove the grant for ${esc(g.login || 'this row')}">remove</button></td>
+            </tr>`;
+    }
+
+    // renderExternalVerdictsSection renders the owner-only switch and grant
+    // editor. A non-owner gets nothing: the PUT is owner-gated server-side, so
+    // showing the controls would only invite a refused save.
+    function renderExternalVerdictsSection(rv, canEdit) {
+      if (!canEdit) return '';
+      const saved = (rv && rv.external_verdicts) || {};
+      const staged = ((_configState.dirty || {}).review || {}).external_verdicts;
+      const ev = externalVerdictsNormalized(staged || saved);
+      const rows = ev.grants.map((g, i) => externalVerdictGrantRowHtml(g, i)).join('');
+      return `<div class="settings-subsection" id="rv-external-verdicts">
+          <div class="settings-subsection-title">External review verdicts ${yamlHint('review.external_verdicts.enabled')} ${settingHelpMark('review-swarm', 'configuration', 'External review verdicts', `Lets a reviewer that runs outside the hive record a review verdict, so the Review n/5 counter can advance for it. Off by default. A granted login may record a verdict only for the repositories named on its grant.`)}</div>
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${ev.enabled ? 'on' : ''}" id="rv-external-verdicts-switch" data-ux-tier="advanced" data-action="gh106" role="switch" aria-checked="${ev.enabled ? 'true' : 'false'}"></div>
+            <span class="config-toggle-label">Allow granted outside reviewers to record a verdict ${settingHelpMark('review-swarm', 'configuration', 'Allow granted outside reviewers to record a verdict', `Turn on to let a login on the grant list record a review verdict. The default stays off, and an empty grant list admits nobody even while this is on.`)}</span>
+          </div>
+          <div class="config-field">
+            <label for="rv-external-verdicts-reviewer-limit">Reviewer limit per hour ${yamlHint('review.external_verdicts.reviewer_limit_per_hour')} ${settingHelpMark('review-swarm', 'configuration', 'External verdict reviewer limit per hour', `How many external verdicts one reviewer may submit in an hour, across every PR. Default 30. This is a backstop against a runaway client, not a review budget: raise it to whatever an owner-run Clanker fleet needs. Each perspective verdict is one admission, so the value must be at least the number of configured perspectives or a PR could never be fully reviewed.`)}</label>
+            <input id="rv-external-verdicts-reviewer-limit" type="number" min="1" step="1" data-ux-tier="advanced" value="${esc(String(ev.reviewer_limit_per_hour == null ? '' : ev.reviewer_limit_per_hour))}" placeholder="30" data-change-action="gh112">
+          </div>
+          <div class="config-field">
+            <label for="rv-external-verdicts-pr-limit">Per-PR limit per hour ${yamlHint('review.external_verdicts.pr_limit_per_hour')} ${settingHelpMark('review-swarm', 'configuration', 'External verdict per-PR limit per hour', `How many external verdicts all external reviewers together may submit for one PR in an hour. Default 10. Same backstop as the reviewer limit: it protects the forge and the PR thread from a runaway client, not a review budget. Each perspective verdict is one admission, so the value must be at least the number of configured perspectives.`)}</label>
+            <input id="rv-external-verdicts-pr-limit" type="number" min="1" step="1" data-ux-tier="advanced" value="${esc(String(ev.pr_limit_per_hour == null ? '' : ev.pr_limit_per_hour))}" placeholder="10" data-change-action="gh112">
+          </div>
+          <p class="config-help" id="rv-external-verdicts-copy">A granted login may record a review verdict for the named repositories only. The hive posts the review as a comment under its own App identity, with a footer naming that contributor. It never approves and never merges. The route refuses an ungranted login, an out-of-grant repository, a pull request the login authored, and a stale head. The grant requires the reviewer role. The hive does not check a contributor tier on this route, so grant only a login you already trust. An empty grant list admits nobody even while the switch is on.</p>
+          <table class="ev-grant-table" aria-describedby="rv-external-verdicts-copy">
+            <thead><tr><th scope="col">Login ${yamlHint('review.external_verdicts.grants[].login')}</th><th scope="col">Repositories ${yamlHint('review.external_verdicts.grants[].repos[]')}</th><th scope="col">Role ${yamlHint('review.external_verdicts.grants[].role')}</th><th scope="col">Actions</th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="4" class="text-muted">No grants. Add one to name a reviewer.</td></tr>'}</tbody>
+          </table>
+          <div class="config-field mt-3">
+            <button type="button" class="hv-btn btn-secondary btn-sm btn-small" data-ux-tier="advanced" data-action="gh110">Add grant</button>
+          </div>
+        </div>`;
+    }
+
     // renderGovFeatures renders operational features that are not security posture
     // controls. ioscan moved to Security/Input Defense; OpenTelemetry and retro
     // stay here as observability/quality-loop settings. The tab is organised
@@ -358,6 +575,9 @@
       const integrationExecutionProfile = Object.assign({}, integrationExecution);
       delete integrationExecutionProfile.mode;
       const planOn = f.planFromLabel === true;
+      // Plan-child routing (#24362) defaults ON at ACMM L5+, so the toggle
+      // shows the effective value; flipping it saves an explicit override.
+      const childRoutingOn = f.childRoutingEffective === true;
       const formalAvailable = f.formalAvailable === true;
       const formalMinACMMLevel = f.formalMinACMMLevel || 5;
       const checkpointImplementAvailable = f.checkpointImplementAvailable === true;
@@ -372,6 +592,13 @@
       const prFollowUpDefaults = f.prFollowUpDefaults || {};
       const platformDefaults = f.platformDefaults || {};
       const runsDefaults = f.runsDefaults || {};
+      // The planning-engine selector (#22712). The API reports the engines the
+      // running build registered, so an unlinked optional engine is not
+      // offered as a choice that would fail to install a runner.
+      const runsEngineLabels = { spektacular: 'Spektacular (default)', openspec: 'OpenSpec', speckit: 'Spec Kit' };
+      const runsEngines = Array.isArray(f.runsEngines) && f.runsEngines.length ? f.runsEngines : ['spektacular', 'openspec', 'speckit'];
+      const runsEngineSelected = f.runsEngine || runsDefaults.runsEngine || 'spektacular';
+      const runsEngineOptions = runsEngines.map(e => `<option value="${esc(e)}"${runsEngineSelected === e ? ' selected' : ''}>${esc(runsEngineLabels[e] || e)}</option>`).join('');
       const publicationAvailable = f.publicationAvailable === true;
       const publicationMinACMMLevel = f.publicationMinACMMLevel || 3;
       const cls = (_configState.data || {}).classifier || {};
@@ -451,7 +678,7 @@
       }).join('');
       // auto_merge.human_merge_pin_only: one row per repository that has
       // human-merge paths or already holds an exception (it only ever lifts a
-      // human-merge-path hold, so elsewhere it would never apply).
+      // human-merge-path label, so elsewhere it would never apply).
       const amPinOnly = (am.human_merge_pin_only && typeof am.human_merge_pin_only === 'object') ? am.human_merge_pin_only : {};
       const amPinOnlyKinds = Array.isArray(am.pin_only_kinds) && am.pin_only_kinds.length ? am.pin_only_kinds : ['action-sha', 'image-digest', 'version-pin', 'action-sha-ref'];
       const amPinOnlyFor = (repo) => {
@@ -462,6 +689,21 @@
       };
       const amPinOnlyRepos = amHumanMergePathRepos.filter(r => amHumanMergePathsFor(r).length || Object.keys(amPinOnly).some(k => k.toLowerCase() === String(r).toLowerCase()))
         .concat(Object.keys(amPinOnly).filter(k => !amHumanMergePathRepos.some(r => String(r).toLowerCase() === k.toLowerCase())));
+      // auto_merge.promotions: per repository, its branch-promotion rules
+      // (one row each) plus one empty row to add another.
+      const amPromotions = (am.promotions && typeof am.promotions === 'object') ? am.promotions : {};
+      const amPromotionsFor = (repo) => {
+        const key = Object.keys(amPromotions).find(k => k.toLowerCase() === String(repo).toLowerCase());
+        const list = key && Array.isArray(amPromotions[key]) ? amPromotions[key] : [];
+        return list.filter(r => r && typeof r === 'object').map(r => ({ source: String(r.source || ''), target: String(r.target || ''), head_ref_prefix: String(r.head_ref_prefix || ''), authors: Array.isArray(r.authors) ? r.authors : [] }));
+      };
+      const amPromotionRepos = amProjectRepos.concat(Object.keys(amPromotions).filter(k => !amProjectRepos.some(r => String(r).toLowerCase() === k.toLowerCase())));
+      const amPromotionRow = (repo, r) => `<div class="config-field mt-2 am-promotion-row" data-repo="${esc(repo)}">
+                <input type="text" class="am-promotion-source" aria-label="Source branch for ${esc(repo)}" value="${esc(r.source)}" placeholder="source: main" data-change-action="markDirtyAutoMergePromotions">
+                <input type="text" class="am-promotion-target" aria-label="Target branch for ${esc(repo)}" value="${esc(r.target)}" placeholder="target: stable" data-change-action="markDirtyAutoMergePromotions">
+                <input type="text" class="am-promotion-prefix" aria-label="Head branch prefix for ${esc(repo)}" value="${esc(r.head_ref_prefix)}" placeholder="head branch prefix: auto/promote-" data-change-action="markDirtyAutoMergePromotions">
+                <input type="text" class="am-promotion-authors" aria-label="Authors for ${esc(repo)}" value="${esc(r.authors.join(', '))}" placeholder="authors: github-actions[bot]" data-change-action="markDirtyAutoMergePromotions">
+              </div>`;
       const amBotSourceLabel = { known: 'known bot', discovered: 'seen in open PRs', custom: 'added manually' };
       const amBotRow = (b) => `<div class="config-toggle am-bot-row" data-bot-login="${esc(b.login)}">
               <div class="config-toggle-switch am-bot-switch ${b.trusted ? 'on' : ''}" data-action="gh97" data-arg0="${esc(b.login)}" data-arg-types="s" role="switch" aria-checked="${b.trusted ? 'true' : 'false'}"></div>
@@ -550,6 +792,11 @@
         </select></td></tr>`;
       }).join('');
       setTimeout(() => { if (rotationOn) loadRotationHeadroom(); }, 0);
+      /* Reviewer-stated rules (#19135): painted from their own owner-only endpoint. */
+      setTimeout(() => { if (typeof loadReviewRulesSettings === 'function') loadReviewRulesSettings(); }, 0);
+      /* Stranded review-feedback retry (#19320): its own owner-only endpoint. */
+      setTimeout(() => { if (typeof loadReviewRetrySettings === 'function') loadReviewRetrySettings(); }, 0);
+      setTimeout(() => { if (typeof loadChatConfigAssistSettings === 'function') loadChatConfigAssistSettings(); }, 0);
       // Status line: distinguish ON+running from ON+not-configured from OFF.
       let trajStatus, trajStatusColor;
       if (!trajOn) { trajStatus = 'Off'; trajStatusColor = 'var(--muted)'; }
@@ -581,7 +828,11 @@
           <div class="config-field" style="margin-top:10px">
             <label>Required CI checks ${settingHelpMark('operator-reference/README', 'app-self-merge-sweep-auto_merge', 'Required CI checks', `Comma-separated default status-check/check-run names the sweep must see green before merging, e.g. build-gate. For heterogeneous hives use auto_merge.repos.<repo>.required_checks per repository; keys may be bare repo names or owner/repo.`)}</label>
             <input type="text" value="${esc(amChecks.join(', '))}" placeholder="build-gate, lint" data-change-action="gh72">
-            <p class="config-help">Applies to repos without an override. Use <code>auto_merge.repos.&lt;repo&gt;.required_checks</code> for per-repo required checks.</p>
+            <p class="config-help">Applies to repos without an override. Set per-repo overrides below (YAML: <code>auto_merge.repos.&lt;repo&gt;.required_checks</code>).</p>
+          </div>
+          <div class="config-field" style="margin-top:10px">
+            <label>Per-repo required CI checks ${settingHelpMark('operator-reference/README', 'app-self-merge-sweep-auto_merge', 'Per-repo required CI checks', `Overrides the global required checks for one repository: that repo's merge lanes require exactly these check names green instead of the global list. Needed when a repo has no branch protection and no global default fits, e.g. a hive-serialized repo that otherwise refuses with 'required checks unknown'. Use "use global" to remove an override.`)}</label>
+            <div id="am-repo-checks">${amRepoChecksHtml()}</div>
           </div>
           <div class="config-field am-trusted-bots" id="am-trusted-bots">
             <label>Trusted bot authors ${settingHelpMark('hive-merge', 'trusted-bot-authors', 'Trusted bot authors', `PRs from these bots are merged by the self-authored sweep through exactly the same gates as Hive&apos;s own PRs: required CI green, mergeable, no hold label, intent tier, approval desk, head SHA re-verified at merge. Known bots are listed first; bots currently authoring open PRs in your repos are discovered automatically. Turn every bot off to keep the sweep App-only.`)}</label>
@@ -598,6 +849,10 @@
           <div class="config-toggle mt-4">
             <div class="config-toggle-switch ${am.dependency_bot_adopt_enabled === true ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="auto-merge" data-key="dependency_bot_adopt_enabled"></div>
             <span class="config-toggle-label">Adopt red dependency-bot PRs that need a code change ${yamlHint('auto_merge.dependency_bot_adopt.enabled')} ${settingHelpMark('operator-reference/README', 'app-self-merge-sweep-auto_merge', 'Adopt red dependency-bot PRs', `Off by default. Applies to a Renovate or Dependabot PR whose bot is a trusted bot author above. When a required check has stayed red on the same head for 4 hours (after the hive&apos;s one transient re-run, if owed) and the hive&apos;s review of that exact head asked for changes, the hive adds the adoption/supersede label instead of handing the PR to a person: the adoption path copies it to hive/adopt-&lt;n&gt; and the fix loop repairs the copy. One request per bot head. Skipped, with the usual hand-off, for a held PR, a human-merge label or title, a PR touching auto_merge.human_merge_paths, or when stage adoption is off. Applies on the next sweep.`)}</span>
+          </div>
+          <div class="config-toggle mt-4">
+            <div class="config-toggle-switch ${am.dependency_bot_red_issue_enabled === true ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="auto-merge" data-key="dependency_bot_red_issue_enabled"></div>
+            <span class="config-toggle-label">File a repository issue for red dependency-bot PRs whose checks pass on the base ${yamlHint('auto_merge.dependency_bot_red_issue.enabled')} ${settingHelpMark('operator-reference/README', 'app-self-merge-sweep-auto_merge', 'File a repository issue for red dependency-bot PRs', `Off by default. Applies to any dependency-bot PR (Renovate, Dependabot or mergeraptor; the bot need not be a trusted bot author). When its red-CI hand-off fires (a required check red on the same head for 4 hours) and adoption did not take it, the hive files one issue in that repository only for a reproduced failure that never passed on the head, on at most 5 checks that no other open PR fails for the same cause (both PRs running without the repository&apos;s secrets, or the same failure-level error message; with none to compare, the two failed jobs&apos; logs sharing an error line or either having none, compared in memory only; a check of the same name alone is not enough), and whose newest run on the base branch tip concluded success in a run that started after the failure started. Reproduced means one of two things: in-suite, on a head that already contains that tip, a failing attempt started after an earlier failing attempt of the same check finished within one check suite, or the hive&apos;s transient re-run failed again; or across heads, the same checks failed (never passing) on the previous head and again on this newer head, which may be behind the tip but contains a base commit the previous head lacked (the bot regenerated it or the hive refreshed it), and every failing check passed on that very base commit. A PR still parked by its own hand-off for an earlier head is checked once for its newer red head, and a hand-off head that got only a temporary answer (the per-pass budget, a server error or a rate limit) is tried again, at most 3 times per head; either gets the issue only, and only while its needs-human label is still the one the hive added. The issue links the PR and its failing runs, quotes the failure annotations (never a job&apos;s log; for a job that left only the exit code it names the job and failed steps), and asks for a repository fix instead of an edit to the bot&apos;s branch. One issue per PR and set of failing checks, found again by a marker in its body; an existing issue is linked only if the hive wrote it, and an open issue a member (not the PR&apos;s author) filed about the PR since it opened is named instead of filing another, until it closes with the PR still red. At most 3 PRs per pass are checked; any other hand-off posts at once without an issue, and no hand-off waits for one. Files nothing when the base is red or has not run a check, when the head is behind a base that passes and the previous head did not fail the same checks (a rebase is the answer there: for Renovate the hive may ask it, for Dependabot a person asks it), when an open shared-CI incident names the check, when the hive cannot tell its own issues apart, or when the issue_file write-back is refused. Applies on the next sweep.`)}</span>
           </div>
           <div class="config-field mt-4" id="am-repo-policy">
             <label>Per-repository merge policy ${settingHelpMark('operator-reference/README', 'app-self-merge-sweep-auto_merge', 'Per-repository merge policy', `Repo-scoped rules every auto-merge lane applies. Repositories come from project.repos; saving writes each list in full and applies on the next sweep.`)}</label>
@@ -618,9 +873,9 @@
               <select id="am-allow-unprotected-base" multiple size="${amRepoPolicySize}" data-change-action="markDirtyAutoMergeRepoPolicy" class="am-trusted-authors-repos">${amRepoPolicyOptions(am.allow_unprotected_base)}</select>
             </div>` : ''}
             <div class="config-field mt-4" id="am-human-merge-paths">
-              <label>Paths a person must merge ${yamlHint('auto_merge.human_merge_paths')} ${settingHelpMark('operator-reference/README', 'app-self-merge-sweep-auto_merge', 'Paths a person must merge', `Comma-separated glob patterns per repo (same syntax as intent.guardrail_path_patterns), for example .github/workflows/**. Every App merge path refuses a PR touching one, adds hold and posts one comment; a person must merge it. Leave a repo empty for no such paths.`)}</label>
+              <label>Paths a person must merge ${yamlHint('auto_merge.human_merge_paths')} ${settingHelpMark('operator-reference/README', 'app-self-merge-sweep-auto_merge', 'Paths a person must merge', `Comma-separated glob patterns per repo (same syntax as intent.guardrail_path_patterns), for example .github/workflows/**. Every App merge path refuses a PR touching one, adds the needs-owner-merge label and posts one comment; a person must merge it. The label is not a hold: the hive still fixes, reviews and updates the PR. Leave a repo empty for no such paths.`)}</label>
               ${amHumanMergePathRepos.length ? amHumanMergePathRepos.map(r => `<div class="config-field mt-3 am-human-merge-path-row" data-repo="${esc(r)}">
-                <label><code>${esc(r)}</code> ${settingHelpMark('operator-reference/README', 'app-self-merge-sweep-auto_merge', r, `Comma-separated glob patterns for ${esc(r)}. A PR there that touches a matching path is held, and a person must merge it. Leave empty for no such paths.`)}</label>
+                <label><code>${esc(r)}</code> ${settingHelpMark('operator-reference/README', 'app-self-merge-sweep-auto_merge', r, `Comma-separated glob patterns for ${esc(r)}. A PR there that touches a matching path gets needs-owner-merge, and a person must merge it. Leave empty for no such paths.`)}</label>
                 <input type="text" class="am-human-merge-path-input" value="${esc(amHumanMergePathsFor(r).join(', '))}" placeholder=".github/workflows/**, CODEOWNERS" data-change-action="markDirtyAutoMergeRepoPolicy">
               </div>`).join('') : '<p class="am-trusted-authors-note">No repositories in project.repos yet.</p>'}
             </div>
@@ -635,10 +890,17 @@
               </div>`; }).join('') : '<p class="am-trusted-authors-note">Set paths a person must merge for a repository first; its pin-only exception is edited here.</p>'}
             </div>
             <div class="config-field mt-4">
-              <label for="am-human-merge-owner-approval">Owner approval merges paths a person must merge ${yamlHint('auto_merge.human_merge_owner_approval')} ${settingHelpMark('hive-merge', 'owner-approval-releases-the-human-merge-path-hold', 'Owner approval merges paths a person must merge', `Off for every repository by default: a pull request touching a path a person must merge is held, and a person merges it by hand. In a listed repository a trusted merger&apos;s explicit approval of the pull request&apos;s current head lifts that hold instead: a GitHub Approve review on that head, a /hive decision approve reply (typed or from this dashboard) or a /hive approve reply posted after the head. The hive then merges the pull request once CI, review, soak and every other gate pass; the approval is not a merge override. A new push needs a new approval, and a hold a person adds is never lifted.`)}</label>
+              <label for="am-human-merge-owner-approval">Owner approval merges paths a person must merge ${yamlHint('auto_merge.human_merge_owner_approval')} ${settingHelpMark('hive-merge', 'owner-approval-releases-the-human-merge-path-hold', 'Owner approval merges paths a person must merge', `Off for every repository by default: a pull request touching a path a person must merge gets needs-owner-merge, and a person merges it by hand. In a listed repository a trusted merger&apos;s explicit approval of the pull request&apos;s current head removes that label instead: a GitHub Approve review on that head, a /hive decision approve reply (typed or from this dashboard) or a /hive approve reply posted after the head. The hive then merges the pull request once CI, review, soak and every other gate pass; the approval is not a merge override. A new push needs a new approval, and a hold a person adds is never lifted.`)}</label>
               <select id="am-human-merge-owner-approval" multiple size="${amRepoPolicySize}" data-change-action="markDirtyAutoMergeRepoPolicy" class="am-trusted-authors-repos">${amRepoPolicyOptions(am.human_merge_owner_approval)}</select>
             </div>
-            <p class="config-help">Select nothing (or leave paths empty) to turn a rule off for every repo. YAML keys: <code>auto_merge.require_current_base[]</code>, <code>auto_merge.squash_only[]</code>, <code>auto_merge.no_ci_ok[]</code>, <code>auto_merge.allow_unprotected_base[]</code>,<code>${esc('auto_merge.human_merge_paths.<key>')}</code>, <code>${esc('auto_merge.human_merge_pin_only.<key>.enabled')}</code>, <code>${esc('auto_merge.human_merge_pin_only.<key>.paths[]')}</code>, <code>${esc('auto_merge.human_merge_pin_only.<key>.kinds[]')}</code>, <code>${esc('auto_merge.human_merge_pin_only.<key>.trusted_authors[]')}</code>, <code>auto_merge.human_merge_owner_approval[]</code>.</p>
+            <div class="config-field mt-4" id="am-promotions">
+              <label>Branch promotions that merge without a person ${yamlHint('auto_merge.promotions')} ${settingHelpMark('hive-merge', 'branch-promotion-pull-requests', 'Branch promotions that merge without a person', `Off by default, and only where the hive merges its own pull requests (the self-authored sweep runs). Per repository, a pull request that promotes a source branch to a target branch (main to stable, for example) can merge without a person when it was opened by one of the listed authors from a branch whose name starts with the prefix, the source branch takes changes only through a pull request (branch protection requiring pull request reviews, or a ruleset pull request rule), the head is either the source tip (or an earlier commit of it) or one commit built on the current target tip, its tree is exactly the source branch&apos;s current tree, and GitHub&apos;s test merge onto the target carries that same tree, all read from GitHub every time. No linked issue or author tier is needed, and the sentinel does not flag sensitive files on it (every other sentinel rule still does). Trust carries over: the target inherits exactly the source branch&apos;s review guarantee, with the approvals and bypass actors its owner configured. Required checks on the target branch, holds, needs-owner-merge, paths a person must merge, the review verdict hold, the intent gate and squash only still apply, and everything is checked again right before the merge. The hive never updates a promotion branch, so a target that requires up-to-date branches, a repository on the serialized merge lane, or a test merge that differs from the source hands the promotion back to a person, who is told to merge it. The author is not trusted for anything else and a label is never a trust signal. Turning a rule on lets the hive merge more on its own. Leave a row empty to remove it.`)}</label>
+              ${amPromotionRepos.length ? amPromotionRepos.map(r => `<div class="config-field mt-3 am-promotion-repo" data-repo="${esc(r)}">
+                <label><code>${esc(r)}</code> ${settingHelpMark('hive-merge', 'branch-promotion-pull-requests', r, `Branch-promotion rules for ${esc(r)}: source branch, target branch, the head branch name prefix, and the exact logins (comma-separated) that open the promotion pull request. Fill in the empty row to add a rule; clear a row to remove it.`)}</label>
+                ${amPromotionsFor(r).concat([{ source: '', target: '', head_ref_prefix: '', authors: [] }]).map(rule => amPromotionRow(r, rule)).join('')}
+              </div>`).join('') : '<p class="am-trusted-authors-note">No repositories in project.repos yet.</p>'}
+            </div>
+            <p class="config-help">Select nothing (or leave paths empty) to turn a rule off for every repo. YAML keys: <code>auto_merge.require_current_base[]</code>, <code>auto_merge.squash_only[]</code>, <code>auto_merge.no_ci_ok[]</code>, <code>auto_merge.allow_unprotected_base[]</code>,<code>${esc('auto_merge.human_merge_paths.<key>')}</code>, <code>${esc('auto_merge.human_merge_pin_only.<key>.enabled')}</code>, <code>${esc('auto_merge.human_merge_pin_only.<key>.paths[]')}</code>, <code>${esc('auto_merge.human_merge_pin_only.<key>.kinds[]')}</code>, <code>${esc('auto_merge.human_merge_pin_only.<key>.trusted_authors[]')}</code>, <code>auto_merge.human_merge_owner_approval[]</code>, <code>${esc('auto_merge.promotions.<key>')}</code> (a list of <code>source</code>, <code>target</code>, <code>authors[]</code>, <code>head_ref_prefix</code>).</p>
           </div>
           <div class="config-field" id="am-trusted-authors">
             <label>Trusted-author auto-merge ${settingHelpMark('hive-merge', 'trusted-author-auto-merge', 'Trusted-author auto-merge', `Operator opt-in for human-authored PRs: Hive may merge a green PR only when the author holds the configured hive role and, when required, GitHub says the author has push/maintain/admin permission on that repository. Fork PRs from non-members are blocked, excluded labels and CHANGES_REQUESTED reviews block, and the head SHA is re-checked at merge.`)}</label>
@@ -744,6 +1006,7 @@
               <select id="am-contributor-lane-repos" multiple size="${Math.min(Math.max(watchedRepos.length || 3, 3), 8)}" data-change-action="gh104" class="am-trusted-authors-repos">${amContributorLaneRepoOptions}</select>
               <p class="am-trusted-authors-note">Leave every repo unselected to allow all watched repositories. Skips are logged as <code>contributor-lane:*</code> reasons (no-claim, no-linked-issue, claim-author-mismatch, claim-other-hive, claim-tier-untrusted, claim-unverified, author-association, workflow-path, tests-removed, no-reviewer, no-verdict, soaking, sentinel-blocked); a registry-admitted PR logs <code>contributor-lane:registry-trusted</code>.</p>
               <p class="config-help">YAML keys: <code>auto_merge.contributor_lane.enabled</code>, <code>auto_merge.contributor_lane.soak_minutes</code>, <code>auto_merge.contributor_lane.require_reviewer_verdict</code>, <code>auto_merge.contributor_lane.registry_tiers_sufficient</code>, <code>auto_merge.contributor_lane.approve_held_runs_for_registry_trusted</code>, <code>auto_merge.contributor_lane.owner_approval_releases_workflow_fence</code>, <code>auto_merge.contributor_lane.workflow_fence_scope</code>, <code>auto_merge.contributor_lane.auto_promotion_scope</code>, <code>auto_merge.contributor_lane.repos[]</code>, <code>auto_merge.contributor_lane.exclude_labels[]</code>, <code>auto_merge.contributor_lane.require_tiers[]</code>.</p>
+              <p class="config-help">Fork PR automation YAML keys: <code>auto_merge.fork_prs.ok_to_test.enabled</code>, <code>auto_merge.fork_prs.ok_to_test.min_age_minutes</code>, <code>auto_merge.fork_prs.ok_to_test.repos[]</code>, <code>auto_merge.fork_prs.rehome.enabled</code>, <code>auto_merge.fork_prs.rehome.max_per_pass</code>. The process-wide kill switch is <code>HIVE_FORK_PR_AUTOMATION=0</code>. Both actions default on; ok-to-test labels a non-draft, non-held, non-bot fork PR once per head after the soak, and re-home moves a PR whose only red check is native-queue-policy's fork-head refusal onto a same-repository branch with the contributor's commits and sign-off.</p>
             </div>
           </div>
           <div class="config-subgroup">Merge train</div>
@@ -759,6 +1022,25 @@
             <label for="am-merge-train-stall">Stall warning after ${yamlHint('governor.merge_train_stall_warn_s')} ${settingHelpMark('operator-reference/README', 'notable-fields', 'Stall warning after', `Seconds without progress before the Activity Monitor chip reads &quot;Merge queue · stalled&quot;. Default 3600 seconds; 0 disables the warning.`)}</label>
             <input id="am-merge-train-stall" type="number" min="0" step="1" value="${esc(String((_configState.data || {}).merge_train_stall_warn_s ?? 3600))}" data-change-action="markDirty" data-arg0="governor" data-arg1="merge_train_stall_warn_s" data-arg-types="s,s,N">
             <p class="config-help">Seconds; 0 disables the stall warning.</p>
+          </div>
+          <div class="config-subgroup">Self-satisfied merge gate</div>
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${((_configState.data || {}).merge_gate_self_satisfy_enabled ?? true) ? 'on' : ''}" data-ux-tier="advanced" data-action="toggleConfigSwitch" data-keydown-action="toggleConfigSwitch" data-keys="Enter, " data-arg-types="t,s,s" data-arg1="governor" data-arg2="merge_gate_self_satisfy_enabled" data-prevent="1" data-section="governor" data-key="merge_gate_self_satisfy_enabled" role="switch" tabindex="0" aria-label="Self-satisfy the Prow merge gate" aria-checked="${((_configState.data || {}).merge_gate_self_satisfy_enabled ?? true) ? 'true' : 'false'}"></div>
+            <span class="config-toggle-label">Self-satisfy the Prow merge gate ${yamlHint('governor.merge_gate_self_satisfy_enabled')} ${settingHelpMark('hive-merge', 'prow-merge-gate-self-satisfaction-lgtm--approved', 'Self-satisfy the Prow merge gate', `Default on. When a hive-authored or trusted PR is green and only the Prow merge-gate labels (lgtm, approved) are missing, the pass applies them itself so Tide can merge. It never merges anything and every other gate still applies; off is the kill switch.`)}</span>
+          </div>
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${((_configState.data || {}).merge_gate_self_satisfy_stage_050 ?? false) ? 'on' : ''}" data-ux-tier="advanced" data-action="toggleConfigSwitch" data-keydown-action="toggleConfigSwitch" data-keys="Enter, " data-arg-types="t,s,s" data-arg1="governor" data-arg2="merge_gate_self_satisfy_stage_050" data-prevent="1" data-section="governor" data-key="merge_gate_self_satisfy_stage_050" role="switch" tabindex="0" aria-label="Also label stage/050-review-pending" aria-checked="${((_configState.data || {}).merge_gate_self_satisfy_stage_050 ?? false) ? 'true' : 'false'}"></div>
+            <span class="config-toggle-label">Also label stage/050-review-pending (default OFF) ${yamlHint('governor.merge_gate_self_satisfy_stage_050')} ${settingHelpMark('hive-merge', 'prow-merge-gate-self-satisfaction-lgtm--approved', 'Also label stage/050-review-pending', `Opt-in (hivecommons/hive#24363). Extends the pass to green trusted PRs still sitting in review at stage/050, so they no longer wait for a person&apos;s label round. Every other gate still applies.`)}</span>
+          </div>
+          <div class="config-field">
+            <label for="am-self-satisfy-soak">Self-satisfy soak (seconds) ${yamlHint('governor.merge_gate_self_satisfy_soak')} ${settingHelpMark('hive-merge', 'prow-merge-gate-self-satisfaction-lgtm--approved', 'Self-satisfy soak', `How old a PR and its current head must be before the pass may label them. Default 900 seconds (15m); 0 disables the pass.`)}</label>
+            <input id="am-self-satisfy-soak" data-ux-tier="advanced" type="number" min="0" step="1" value="${esc(String((_configState.data || {}).merge_gate_self_satisfy_soak_s ?? 900))}" data-change-action="markDirty" data-arg0="governor" data-arg1="merge_gate_self_satisfy_soak_s" data-arg-types="s,s,N">
+            <p class="config-help">Seconds; 0 disables the self-satisfaction pass.</p>
+          </div>
+          <div class="config-field">
+            <label for="am-self-satisfy-max">Self-satisfy max per pass ${yamlHint('governor.merge_gate_self_satisfy_max_per_pass')} ${settingHelpMark('hive-merge', 'prow-merge-gate-self-satisfaction-lgtm--approved', 'Self-satisfy max per pass', `Caps how many PRs one sweep pass labels. Default 3; 0 uses that default.`)}</label>
+            <input id="am-self-satisfy-max" data-ux-tier="advanced" type="number" min="0" step="1" value="${esc(String((_configState.data || {}).merge_gate_self_satisfy_max_per_pass ?? 3))}" data-change-action="markDirty" data-arg0="governor" data-arg1="merge_gate_self_satisfy_max_per_pass" data-arg-types="s,s,N">
+            <p class="config-help">PRs labelled per pass; 0 uses the default (3).</p>
           </div>
           <div class="config-field">
             <label>Native GitHub merge queue ${yamlHint('auto_merge.native_merge_queue')} ${settingHelpMark('native-merge-queue', 'opting-in', 'Native GitHub merge queue', `Default off. Hive controls admission and repair; GitHub tests and merges the synthetic group. Settings requires explicit repositories and exact repo#base pairs. Existing CI, trust, review, hold and attribution gates stay in force.`)}</label>
@@ -811,6 +1093,10 @@
             <span class="config-toggle-label">Require review-swarm approval before merge ${settingHelpMark('review-swarm', 'configuration', 'Require review-swarm approval before merge', `When on, a PR is not merge-eligible until the reviewer agents record an aggregate approval. Off by default, which preserves the existing behaviour of not consulting review verdicts at all. Typically used at ACMM L4 and above.`)}</span>
           </div>
           <div class="config-toggle">
+            <div class="config-toggle-switch ${rv.trusted_approval_satisfies ? 'on' : ''}" data-ux-tier="advanced" data-action="toggleConfigSwitch" data-section="review" data-key="trusted_approval_satisfies"></div>
+            <span class="config-toggle-label">A trusted merger&apos;s approval satisfies the review gate ${yamlHint('review.trusted_approval_satisfies')} ${settingHelpMark('review-swarm', 'a-trusted-approval-in-place-of-a-missing-verdict', 'A trusted merger&apos;s approval satisfies the review gate', `OFF by default. For a hive whose reviewers run short of inference while a maintainer reviews pull requests by hand: with Require review-swarm approval on, an APPROVED review on a PR&apos;s current head from a trusted merger (a dashboard.authorized_users login at merger or owner) stands in for the review swarm&apos;s verdict when the swarm has none for that head yet, or only an incomplete one. Every other merge gate still applies; the PR author&apos;s own approval never counts; a swarm changes_requested, reject or requires_human on the head still wins; and a new push needs a new approval.`)}</span>
+          </div>
+          <div class="config-toggle">
             <div class="config-toggle-switch ${rv.shadow ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="review" data-key="shadow"></div>
             <span class="config-toggle-label">Shadow-evaluate the review gate (record only) ${settingHelpMark('review-swarm', 'configuration', 'Shadow-evaluate the review gate', `Evaluates the review-approval gate without enforcing it and records whether it would have held each merge-eligible PR on the PR&apos;s evidence bundle. Never blocks a merge, and never weakens Require review-swarm approval when that is on. Off by default.`)}</span>
           </div>
@@ -835,6 +1121,10 @@
           <div class="config-toggle" style="margin-top:10px">
             <div class="config-toggle-switch ${f.planMatchEnabled ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="planMatchEnabled"></div>
             <span class="config-toggle-label">Match PRs against their approved plan (plan_match) ${settingHelpMark('review-swarm', 'configuration', 'Match PRs against their approved plan (plan_match)', `OFF by default. Adds the built-in plan_match perspective, which reads the approved plan wave named by a PR&apos;s Hive-Run / Hive-Plan trailers and reports scope creep (changes no planned item covers) and planned items the diff leaves out. A high-severity scope finding holds the PR for a human like any other blocking finding. PRs without a run trailer get a not-applicable verdict that neither raises nor lowers their confidence score. Needs run trailers on implementation PRs and plans in this hive&apos;s bead stores; otherwise it costs a perspective for nothing.`)}</span>
+          </div>
+          <div class="config-toggle mt-4">
+            <div class="config-toggle-switch ${f.finalReviewEnabled ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="finalReviewEnabled"></div>
+            <span class="config-toggle-label">Final review before merge (final_review) ${yamlHint('review.final_review.enabled')} ${settingHelpMark('review-swarm', 'final-review-before-merge', 'Final review before merge (final_review)', `OFF by default. Adds the built-in final_review perspective. It is not dispatched until every other perspective has approved the PR&apos;s current head, so it runs at most once per head and never on its own schedule. With review.require_approval on, a PR is not merge-eligible until final_review approves too. Changes it requests go to the fixer; the fixed head is reviewed by the regular perspectives first, then by final_review again. Pin its model and reasoning effort with review.final_review.backend, model and effort in hive.yaml. Cannot be combined with max_perspectives_per_pr or review_heads.`)}</span>
           </div>
           <div id="rv-perspectives" style="margin-top:10px">
             <p style="font-size:0.72rem;color:var(--muted);margin:var(--sp-0) var(--sp-0) var(--sp-2)">Which questions the reviewer asks of every PR, and what each one looks for. Edit the text to tell this hive&apos;s reviewer what matters in <em>your</em> repos &mdash; e.g. name the conventions doc for <code>style</code>. Blank means the built-in. Unchecking a perspective stops it running and stops its verdicts being accepted.</p>
@@ -870,6 +1160,10 @@
           <div class="config-toggle">
             <div class="config-toggle-switch ${rv.contributor_prs && rv.contributor_prs.base_sync ? 'on' : ''}" data-action="toggleContributorPRBaseSync"></div>
             <span class="config-toggle-label">Sync lane-authored contributor fork PRs with base ${settingHelpMark('review-swarm', 'configuration', 'Sync lane-authored contributor fork PRs with base', `OFF by default. Owner gate for review.contributor_prs.base_sync. When a Hive-authored lane PR lives on a contributor fork, is behind or dirty, and has &quot;allow edits by maintainers&quot; enabled, Hive may call GitHub&apos;s update-branch API. Clean BEHIND PRs get a GitHub-authored merge commit; DIRTY PRs fall back to the base-moved repair note and kick. Requires the agent mode that permits update-branch (ISSUES_PRS_MERGE).`)}</span>
+          </div>
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${rv.own_threads && rv.own_threads.resolve_fixed_blocking ? 'on' : ''}" data-action="toggleOwnThreadsResolveFixedBlocking"></div>
+            <span class="config-toggle-label">Resolve Hive&apos;s own fixed blocking notes ${yamlHint('review.own_threads.resolve_fixed_blocking')} ${settingHelpMark('review-bot-threads', 'resolve-fixed-blocking', 'Resolve Hive&apos;s own fixed blocking notes', `OFF by default. Owner only. On a base that requires conversation resolution, Hive also resolves its own medium, high or critical review note once GitHub marks the thread outdated, nobody but Hive and the PR author replied, and Hive&apos;s review of the current head, asked for after the thread&apos;s last comment, approved. While this is on, every review is also told to re-check Hive&apos;s open blocking notes and to report one that still holds, and only a review asked while it was on counts: after turning it on, or after Hive restarts, a PR needs a new review before its notes are resolved. Security, unmatched and unmarked notes are never resolved this way.`)}</span>
           </div>
           <div class="config-toggle">
             <div class="config-toggle-switch ${am.require_current_base_default ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="auto-merge" data-key="require_current_base_default"></div>
@@ -924,6 +1218,8 @@
             <div class="config-field"><label>Re-review verdicts before ${yamlHint('review.revise_verdicts_before')} ${settingHelpMark('review-swarm', 'configuration', 'Re-review verdicts before', `RFC 3339 instant, e.g. 2026-09-19T14:00:00Z. PRs in the revise repos whose verdict was recorded before it are reviewed once more even though the head has not moved, for when the reviewer itself was wrong. Each PR is revisited at most once per bump. The revise repo list (review.revise_repos) is yaml-only. Empty clears it.`)}</label><input type="text" value="${esc(rv.revise_verdicts_before || '')}" placeholder="not set" spellcheck="false" data-change-action="markDirty" data-arg0="review" data-arg1="revise_verdicts_before" data-arg-types="s,s,w"></div>
           </div>
           ${renderReviewerAutoscale(rv)}
+          <div class="config-subgroup mt-4">Scanner lane ${settingHelpMark('review-swarm', 'scanner-autoscale-scannerautoscale', 'Scanner lane', `The scanner lane's own autoscaler, beside the reviewer lane's. It reuses the same controller, guard order and drain semantics, with unclaimed actionable issues as its backlog. Off by default; the two lanes must scale different agents.`)}</div>
+          ${renderScannerAutoscale((_configState.data || {}).scanner)}
           <div class="config-subgroup">Dispatch</div>
           <div class="config-field-row">
             <div class="config-field"><label>Webhook-triggered dispatch ${yamlHint('review.event_driven')} ${settingHelpMark('review-swarm', 'configuration', 'Webhook-triggered dispatch', `Lets pull_request webhooks start a review early instead of waiting for the next governor cycle. auto (the default) is on exactly when this hive receives signed GitHub webhooks. Always off while the review swarm itself is off (require approval and fan-out).`)}</label><select data-change-action="markDirty" data-arg0="review" data-arg1="event_driven_mode" data-arg-types="s,s,v">${['auto', 'on', 'off'].map(v => `<option value="${v}"${(rv.event_driven === true ? 'on' : rv.event_driven === false ? 'off' : 'auto') === v ? ' selected' : ''}>${v}</option>`).join('')}</select></div>
@@ -933,6 +1229,10 @@
             <div class="config-field"><label>Pending review TTL ${yamlHint('review.pending_ttl')} ${settingHelpMark('review-swarm', 'configuration', 'Pending review TTL', `How long a dispatched review may go without a verdict before it expires and its perspectives are asked again (default 45m). A reviewer turn that dies posts no verdict; without expiry the PR would look covered until the next push. Go duration; empty or 0 uses the default and a negative value disables expiry.`)}</label><input type="text" value="${esc(rv.pending_ttl || '')}" placeholder="45m0s" spellcheck="false" data-change-action="markDirty" data-arg0="review" data-arg1="pending_ttl" data-arg-types="s,s,w"></div>
             <div class="config-field"><label>Max re-dispatches ${yamlHint('review.max_redispatch')} ${settingHelpMark('review-swarm', 'configuration', 'Max re-dispatches', `How many times one PR head's pending reviews may expire before the planner stops re-kicking and holds the PR for a human (default 3). 0 uses the default.`)}</label><input type="number" min="0" step="1" value="${esc(String(rv.max_redispatch || ''))}" placeholder="3" data-change-action="markDirty" data-arg0="review" data-arg1="max_redispatch" data-arg-types="s,s,N"></div>
             <div class="config-field"><label>Max head retries ${yamlHint('review.head_max_retries')} ${settingHelpMark('review-swarm', 'configuration', 'Max head retries', `With agents.<name>.review_heads, how many times one head's review of a perspective may be re-sent when it posts no verdict. 0 uses Max re-dispatches.`)}</label><input type="number" min="0" step="1" value="${esc(String(rv.head_max_retries || ''))}" placeholder="0" data-change-action="markDirty" data-arg0="review" data-arg1="head_max_retries" data-arg-types="s,s,N"></div>
+          </div>
+          <div class="config-field-row">
+            <div class="config-field"><label>Spare slots on CI-pending heads ${yamlHint('review.spare_ci_pending')} ${settingHelpMark('review-swarm', 'configuration', 'Spare slots on CI-pending heads', `Whether a reviewer slot nothing else wanted this cycle goes to a PR whose CI is still running, the head most likely to be pushed again. always (the default) spends it: a faster first verdict. never leaves those heads until their CI settles, then reviews them in the normal order. when headroom above spends it only while the lowest provider headroom (the usage gauge) is above the percentage; with no headroom reading the slot stays idle.`)}</label><select id="rv-spare-ci-pending-mode" data-change-action="markDirtyReviewSpareCIPending">${['always', 'never', 'when_headroom_above'].map(v => `<option value="${v}"${reviewSpareCIPendingParts(rv.spare_ci_pending).mode === v ? ' selected' : ''}>${v === 'when_headroom_above' ? 'when headroom above' : v}</option>`).join('')}</select></div>
+            <div class="config-field" id="rv-spare-ci-pending-pct-field" ${reviewSpareCIPendingParts(rv.spare_ci_pending).mode === 'when_headroom_above' ? '' : 'hidden'}><label>Headroom above (%) ${settingHelpMark('review-swarm', 'configuration', 'Headroom above', `With when headroom above: the lowest provider headroom percentage, 0 to 100, a CI-pending head needs before it may take a spare slot. Equal to it is not above. Blank uses 20.`)}</label><input type="number" id="rv-spare-ci-pending-pct" min="0" max="100" step="1" value="${esc(reviewSpareCIPendingParts(rv.spare_ci_pending).pct)}" placeholder="20" data-change-action="markDirtyReviewSpareCIPending"></div>
           </div>
           <div class="config-subgroup">Out-of-scope findings</div>
           <div class="config-toggle">
@@ -964,6 +1264,15 @@
             <button class="hv-btn btn-secondary btn" data-action="loadReviewOutcomes">Load 30-day outcomes</button>
             <div id="review-outcomes-summary" style="font-size:0.72rem;color:var(--muted);margin-top:var(--sp-3)"></div>
           </div>
+        </div>
+        ${renderExternalVerdictsSection(rv, rvCanEdit)}
+        <div class="settings-subsection">
+          <div class="settings-subsection-title">Reviewer-stated rules ${yamlHint('review_feedback.rules')} ${settingHelpMark('settings', 'features', 'Reviewer-stated rules', `When a person reviewing one of the hive's own PRs states a rule or a source of truth, the hive records it in its knowledge (the review-rules channel), replies on the PR with the rule id, and gives it to the authoring agent on its next run. Choose which phrases count and whose rules are recorded at once; others are queued for you.`)}</div>
+          <div id="cfg-review-rules-host"><div class="fs-sm text-muted">Loading…</div></div>
+        </div>
+        <div class="settings-subsection">
+          <div class="settings-subsection-title">Stranded review feedback ${yamlHint('review_feedback.retry')} ${settingHelpMark('settings', 'features', 'Stranded review feedback', `When review feedback on one of the hive's own PRs is routed to its agent and the run ends with no push and no reply on the PR, the hive routes the same comments again after a wait that doubles each time. After the last retry it posts a needs-human note on the PR with the reason.`)}</div>
+          <div id="cfg-review-retry-host"><div class="fs-sm text-muted">Loading…</div></div>
         </div>
         <div class="settings-subsection">
           <div class="settings-subsection-title">Merge Recommendations ${settingHelpMark('settings', 'features', 'Merge Recommendations', `A digest of what is worth merging next, written into one issue per repository and rewritten in place each cycle. It is separate from the review gate above: the gate decides whether a PR may merge, while this only reports what already can. It never merges, approves, closes or labels anything.`)}</div>
@@ -1044,6 +1353,10 @@
             <span class="config-toggle-label">Auto-plan from label ${yamlHint('planning.plan_from_label')} ${settingHelpMark('settings', 'features', 'Auto-plan from label', `When on, an actionable issue carrying the plan/epic label auto-mints an epic and requests decomposition — no per-kick review. Opt-in for safety.`)}</span>
           </div>
           <p style="font-size:0.72rem;color:var(--muted);margin:var(--sp-3) var(--sp-0) var(--sp-0)">Auto-plan issues carrying the plan/epic label — L5+ only.</p>
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${childRoutingOn ? 'on' : ''}" data-ux-tier="advanced" data-action="toggleConfigSwitch" data-section="features" data-key="childRouting"></div>
+            <span class="config-toggle-label">Route plan children to workers ${yamlHint('planning.child_routing')} ${settingHelpMark('settings', 'features', 'Route plan children to workers', `When on, each eval cycle copies approved, dependency-ready agent-suitable plan children from the architect&apos;s ledger into an eligible worker&apos;s, so that worker&apos;s own claim flow can pick them up. On by default at L5+; off keeps children in the architect&apos;s ledger only.`)}</span>
+          </div>
         </div>
 
         <div class="settings-subsection">
@@ -1156,6 +1469,14 @@
         ${renderGovCodeScanningSection((_configState.data || {}).code_scanning || {})}
 
         <div class="settings-subsection">
+          <div class="settings-subsection-title">Stack-carried PR recognition ${settingHelpMark('settings', 'features', 'Stack-carried PR recognition', `The consolidator's inbound half: each repository enumeration detects which open PRs a maintainer's open stack PR carries - the stack head containing the constituent's head SHA (compare API, cached and bounded), a Carries: #N or Stack: #N body line, or the stack PR's own Depends-on naming its constituents - and exposes the carry as a predicate the governor's skip rules and the runner-shutdown CI re-run read. Read-only GitHub traffic; see src/docs/labels-and-control-signals/reference.md.`)}</div>
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${f.consolidatorStackPRsEnabled !== false ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="consolidatorStackPRsEnabled"></div>
+            <span class="config-toggle-label">Recognize stack-carried PRs ${yamlHint('consolidator.stack_prs.enabled')} ${settingHelpMark('settings', 'features', 'Recognize stack-carried PRs', `On by default. While an open stack PR carries a constituent, the carried-PR skip rules treat the constituent the way they treat a draft, and the runner-shutdown CI re-run leaves it to the stack. Turn off only to debug recognition; the detection is read-only.`)}</span>
+          </div>
+          <div class="config-help">Applies on the next enumeration.</div>
+        </div>
+        <div class="settings-subsection">
           <div class="settings-subsection-title">Superseded PR grace ${settingHelpMark('settings', 'features', 'Superseded PR grace', `Timing of the superseded-PR sweep.`)}</div>
           <div class="config-field-row">
             <div class="config-field"><label>Supersession grace period ${yamlHint('supersession_sweep.grace_period')} ${settingHelpMark('settings', 'features', 'Supersession grace period', `How long a superseded human-authored PR stays open after the supersession notice before it may be closed automatically. Applies only when supersession_sweep.close_contributor_prs is enabled in hive.yaml; otherwise the Review Queue offers Close now and Keep open without an automatic-close countdown. Go duration; empty uses the default (${esc(platformDefaults.supersessionGracePeriod || '24h0m0s')}).`)}</label><input type="text" value="${esc(f.supersessionGracePeriod || '')}" placeholder="${esc(platformDefaults.supersessionGracePeriod || '24h0m0s')}" data-change-action="markDirty" data-arg0="features" data-arg1="supersessionGracePeriod" data-arg-types="s,s,w"></div>
@@ -1240,14 +1561,83 @@
           ${f.customersInferenceEffective !== f.customersInference ? `<p class="config-help">HIVE_CUSTOMERS_INFERENCE_ENABLED (or turning Customers off) overrides this setting: suggestions are currently <b>${f.customersInferenceEffective ? 'on' : 'off'}</b>.</p>` : ''}
           <div class="config-toggle">
             <div class="config-toggle-switch ${f.customersAvatars ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="customersAvatarsEnabled"></div>
-            <span class="config-toggle-label">Customer avatars ${yamlHint('customers.avatars.enabled')} ${settingHelpMark('settings', 'features', 'Customer avatars', `ON by default. The Customers list shows a person's GitHub picture next to their name when they have a confirmed GitHub login. This is the one thing in Customers that leaves your browser: it asks github.com for https://github.com/<login>.png, once per person on screen, and sends no referrer. Nothing goes to the hive's server or the hub, and nobody known only by email is looked up anywhere. Off, the list shows initials and makes no request to github.com. Applies on the next refresh. HIVE_CUSTOMERS_AVATARS_ENABLED overrides it. See src/docs/design/customers.md.`)}</span>
+            <span class="config-toggle-label">Customer avatars ${yamlHint('customers.avatars.enabled')} ${settingHelpMark('settings', 'features', 'Customer avatars', `ON by default. The Customers list shows a person's GitHub picture next to their name when they have a confirmed GitHub login. This is the one thing in Customers that leaves your browser: it asks GitHub's image host for https://avatars.githubusercontent.com/<login>, once per person on screen, and sends no referrer. Nothing goes to the hive's server or the hub, and nobody known only by email is looked up anywhere. Off, the list shows initials and makes no request to GitHub. Applies on the next refresh. HIVE_CUSTOMERS_AVATARS_ENABLED overrides it. See src/docs/design/customers.md.`)}</span>
           </div>
           ${f.customersAvatarsEffective !== f.customersAvatars ? `<p class="config-help">HIVE_CUSTOMERS_AVATARS_ENABLED overrides this setting: avatars are currently <b>${f.customersAvatarsEffective ? 'on' : 'off'}</b>.</p>` : ''}
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${f.customersHubImport ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="customersHubImportEnabled"></div>
+            <span class="config-toggle-label">Import details people shared on the hub ${yamlHint('customers.hub_import.enabled')} ${settingHelpMark('settings', 'features', 'Customer hub import', `OFF by default. When on, and this hive is registered with a hub, the hive asks the hub about its confirmed customers about once an hour and when a person is accepted. The request carries salted hashes of their GitHub logins and nothing else: no names, no emails, never a suggested person. The hub answers only for people who chose, on the hub, to share their real name, organization or country with this hive, and only values they typed themselves. Those fields show "from the hub". Editing one here makes it yours and the hub never changes it again; a value set by hand is never overwritten. When a person withdraws, or the hub has not confirmed a value for three days, it is removed and the field goes back to automatic. A forgotten person is never rebuilt. The import never creates a person. This switch is needed but never enough: each person's consent on the hub decides what arrives. Needs Customers on. HIVE_CUSTOMERS_HUB_IMPORT_ENABLED overrides it. See src/docs/design/customers-hub-consent.md.`)}</span>
+          </div>
+          ${f.customersHubImportEffective !== f.customersHubImport ? `<p class="config-help">HIVE_CUSTOMERS_HUB_IMPORT_ENABLED (or turning Customers off) overrides this setting: the hub import is currently <b>${f.customersHubImportEffective ? 'on' : 'off'}</b>.</p>` : ''}
           <div class="config-toggle">
             <div class="config-toggle-switch ${f.customersSearch ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="customersSearchEnabled"></div>
             <span class="config-toggle-label">Search GitHub when accepting a person ${yamlHint('customers.mention_search.enabled')} ${settingHelpMark('settings', 'features', 'Customer GitHub search on accept', `OFF by default. When on, accepting a suggested GitHub login makes one budgeted GitHub search (issues and pull requests that mention the login and ones it commented on, in this hive's own repositories) so the new profile starts with history beyond what the hive already holds. The results are stored as references only, never text. It is never run by the discovery sweep and never for an email address. It sends the login to GitHub, makes at most two search requests per accept, shares an hourly request budget across accepts (customers.mention_search.max_requests_per_hour in the config file, default 10), counts against the shared GitHub quota, and stands down while that quota is low or GitHub's secondary limit is engaged. Needs Customers on. HIVE_CUSTOMERS_MENTION_SEARCH_ENABLED overrides it. See src/docs/design/customers.md.`)}</span>
           </div>
           ${f.customersSearchEffective !== f.customersSearch ? `<p class="config-help">HIVE_CUSTOMERS_MENTION_SEARCH_ENABLED (or turning Customers off) overrides this setting: the search is currently <b>${f.customersSearchEffective ? 'on' : 'off'}</b>.</p>` : ''}
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${f.customersProfileFill ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="customersProfileFillEnabled"></div>
+            <span class="config-toggle-label">Fill customer details from public profiles ${yamlHint('customers.profile_fill.enabled')} ${settingHelpMark('settings', 'features', 'Customer profile fill', `OFF by default. When on, the hive reads each confirmed customer's own public profile on this hive's forge (GitHub, GitHub Enterprise, GitLab or Gitea/Forgejo) by their login, and, when a Linear workspace is connected, their workspace member name by an email address the profile already holds. It fills the real name, organization (the company field, a GitHub @org shown by its public name) and location, and the country is derived from the location. Only empty fields are filled, plus fields an earlier fill wrote: a value set by hand or shared from the hub is never changed. Each field shows where it came from. Suggested people are never looked up. Existing customers are filled within a few passes after it is turned on, then refreshed about weekly; "Refresh from profiles" on the Customers section runs it now. It spends at most customers.profile_fill.max_requests_per_hour requests an hour (default 60), stands down while the shared GitHub quota is low and backs off when a forge rate-limits it. Needs Customers on. Independent of the GitHub search on accept. HIVE_CUSTOMERS_PROFILE_FILL_ENABLED overrides it. See src/docs/design/customers.md.`)}</span>
+          </div>
+          ${f.customersProfileFillEffective !== f.customersProfileFill ? `<p class="config-help">HIVE_CUSTOMERS_PROFILE_FILL_ENABLED (or turning Customers off) overrides this setting: the profile fill is currently <b>${f.customersProfileFillEffective ? 'on' : 'off'}</b>.</p>` : ''}
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${f.customersEnrichmentEnabled ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="customersEnrichmentEnabled"></div>
+            <span class="config-toggle-label">Public affiliation and activity (enrichment) ${yamlHint('customers.enrichment.enabled')} ${settingHelpMark('settings', 'features', 'Customer enrichment', `ON by default whenever Customers is on. The master switch for adding public facts about confirmed customers from CNCF sources: who they work for (cncf/gitdm, crowd.dev) and their public contributions (devstats). Each source below has its own switch: gitdm defaults on, devstats defaults on only when one of this hive's repos belongs to a CNCF project, crowd.dev defaults off. Turn this off (enabled: false) to stop every source. Suggested people are never looked up, and nothing found ever replaces an organization a person set by hand or shared from the hub: an affiliation only appears as a suggestion you accept or dismiss. Forgetting a person deletes what was found for them. Needs Customers on. HIVE_CUSTOMERS_ENRICHMENT_ENABLED overrides it. See src/docs/customers-enrichment.md.`)}</span>
+          </div>
+          ${enrichmentStateLine(f.customersEnrichmentReason)}
+          <details class="settings-subsection-details"><summary class="settings-subsection-summary">Enrichment sources</summary>
+            <div class="config-toggle">
+              <div class="config-toggle-switch ${f.customersEnrichmentGitdmEnabled ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="customersEnrichmentGitdmEnabled"></div>
+              <span class="config-toggle-label">gitdm affiliations ${yamlHint('customers.enrichment.gitdm.enabled')} ${settingHelpMark('settings', 'features', 'Customer enrichment: gitdm', `ON by default (unless set to false in config or by HIVE_CUSTOMERS_ENRICHMENT_GITDM_ENABLED). Downloads the public CNCF affiliation files from github.com/cncf/gitdm (the same files for every hive) and matches confirmed customers against them on this hive. Nothing about any person is sent anywhere: the only request is for the public files, refreshed on the interval below (default 24h). A match is offered as an affiliation suggestion marked "gitdm" with its dates. Needs enrichment on. HIVE_CUSTOMERS_ENRICHMENT_GITDM_ENABLED overrides it.`)}</span>
+            </div>
+            ${enrichmentStateLine(f.customersEnrichmentGitdmReason)}
+            <div class="config-toggle">
+              <div class="config-toggle-switch ${f.customersEnrichmentDevstatsEnabled ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="customersEnrichmentDevstatsEnabled"></div>
+              <span class="config-toggle-label">devstats contributions ${yamlHint('customers.enrichment.devstats.enabled')} ${settingHelpMark('settings', 'features', 'Customer enrichment: devstats', `When not set, ON only for a CNCF-project hive: one whose managed repos include a repo of a CNCF project, checked once a day against the public devstats project and repo list (no person data is sent for that check). OFF everywhere else, and OFF while the check has not run or has failed. Turn the switch on or off to force it either way. Looks up a confirmed customer's public contribution activity on CNCF devstats and shows it read-only in their details, with links. This sends the person's GitHub login, and nothing else (never an email), to devstats.cncf.io, so it is listed in src/docs/telemetry.md. Lookups are capped per hour (below, default 30). Needs enrichment on. HIVE_CUSTOMERS_ENRICHMENT_DEVSTATS_ENABLED overrides it.`)}</span>
+            </div>
+            ${enrichmentStateLine(f.customersEnrichmentDevstatsReason)}
+            <div class="config-toggle">
+              <div class="config-toggle-switch ${f.customersEnrichmentCrowdDevEnabled ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="customersEnrichmentCrowdDevEnabled"></div>
+              <span class="config-toggle-label">crowd.dev (LFX Insights) ${yamlHint('customers.enrichment.crowddev.enabled')} ${settingHelpMark('settings', 'features', 'Customer enrichment: crowd.dev', `OFF by default, and inert until this hive ships the crowd.dev source and you save an API token below. When active it sends a confirmed customer's GitHub login, and nothing else, to the crowd.dev API with your token. The token is sealed in the keystore and never shown again. Needs enrichment on. HIVE_CUSTOMERS_ENRICHMENT_CROWDDEV_ENABLED overrides it.`)}</span>
+            </div>
+            ${enrichmentStateLine(f.customersEnrichmentCrowdDevReason)}
+            <div class="config-field-row">
+              <div class="config-field"><label>gitdm refresh interval ${yamlHint('customers.enrichment.gitdm.refresh_interval')} ${settingHelpMark('settings', 'features', 'gitdm refresh interval', `How often the public gitdm files are downloaded again, as a Go duration such as 24h or 72h. Empty uses the default (24h); the shortest allowed is 1h. HIVE_CUSTOMERS_ENRICHMENT_GITDM_REFRESH_INTERVAL overrides it.`)}</label><input type="text" value="${esc(f.customersEnrichmentGitdmRefresh || '')}" placeholder="${esc(String((f.customersEnrichmentDefaults || {}).customersEnrichmentGitdmRefresh || '24h0m0s'))}" data-change-action="markDirty" data-arg0="features" data-arg1="customersEnrichmentGitdmRefresh" data-arg-types="s,s,w"></div>
+              <div class="config-field"><label>devstats lookups per hour ${yamlHint('customers.enrichment.devstats.hourly_limit')} ${settingHelpMark('settings', 'features', 'devstats hourly limit', `How many devstats lookups all people together may make in one hour. 0 uses the default (30); the most allowed is 120. HIVE_CUSTOMERS_ENRICHMENT_DEVSTATS_HOURLY_LIMIT overrides it.`)}</label><input type="number" min="0" max="120" step="1" value="${esc(String(f.customersEnrichmentDevstatsHourlyLimit || ''))}" placeholder="${esc(String((f.customersEnrichmentDefaults || {}).customersEnrichmentDevstatsHourlyLimit || 30))}" data-change-action="markDirty" data-arg0="features" data-arg1="customersEnrichmentDevstatsHourlyLimit" data-arg-types="s,s,N"></div>
+              <div class="config-field"><label>crowd.dev API token ${yamlHint('customers.enrichment.crowddev.token_file')} ${settingHelpMark('settings', 'features', 'crowd.dev API token', `Saved straight away, owner only, sealed in the keystore at customers.enrichment.crowddev.token_file. It is never shown again; this field only says whether one is set. Clear removes it. HIVE_CUSTOMERS_ENRICHMENT_CROWDDEV_TOKEN, when set, wins over the saved token.`)}</label><input type="password" id="customers-crowddev-token" autocomplete="new-password" placeholder="${f.customersEnrichmentCrowdDevTokenSet ? 'A token is set' : 'No token set'}"><div style="display:flex;gap:var(--sp-3);margin-top:var(--sp-3)"><button type="button" class="hv-btn btn-secondary btn" data-action="saveCustomersCrowdDevToken" data-arg0="save">Save token</button><button type="button" class="hv-btn btn-secondary btn" data-action="saveCustomersCrowdDevToken" data-arg0="clear">Clear</button></div><div class="config-help" id="customers-crowddev-token-status">${f.customersEnrichmentCrowdDevTokenSet ? 'A token is set.' : 'No token set.'}</div></div>
+            </div>
+            <div class="config-field"><label>Auto-accept gitdm affiliations ${yamlHint('customers.enrichment.auto_accept')} ${settingHelpMark('settings', 'features', 'Customer enrichment: auto-accept', `off by default: every affiliation a source finds is a suggestion you accept or dismiss. gitdm_high accepts a current gitdm affiliation matched by the person's confirmed GitHub login into an organization that is empty or was filled automatically before. It never replaces a value set by hand, a cleared value, a value shared from the hub or the company on the person's own forge profile, and an email-only match is never accepted. An accepted value is labelled as auto-accepted, and Dismiss clears it and keeps it from coming back. Needs gitdm on. HIVE_CUSTOMERS_ENRICHMENT_AUTO_ACCEPT overrides it. See src/docs/customers-enrichment.md.`)}</label><select data-change-action="markDirty" data-arg0="features" data-arg1="customersEnrichmentAutoAccept" data-arg-types="s,s,v">${[['', 'default (off)'], ['off', 'off'], ['gitdm_high', 'gitdm_high']].map(([v, l]) => `<option value="${esc(v)}"${String(f.customersEnrichmentAutoAccept || '').trim().toLowerCase() === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>${(() => { const saved = String(f.customersEnrichmentAutoAccept || '').trim().toLowerCase(); if (saved && !['off', 'gitdm_high'].includes(saved)) return `<div class="config-help">The saved value is not a known policy, so auto-accept is <b>off</b>. Pick one to replace it.</div>`; return f.customersEnrichmentAutoAcceptEffective && f.customersEnrichmentAutoAcceptEffective !== (saved || 'off') ? `<div class="config-help">HIVE_CUSTOMERS_ENRICHMENT_AUTO_ACCEPT (or gitdm being off) overrides this setting: auto-accept is currently <b>${esc(f.customersEnrichmentAutoAcceptEffective)}</b>.</div>` : ''; })()}</div>
+          </details>
+          <details class="settings-subsection-details"><summary class="settings-subsection-summary">Customer record store</summary>
+            <div class="config-field"><label>Store mode ${yamlHint('customers.store')} ${settingHelpMark('settings', 'features', 'Customer record store', `colony is the only store. Person records and enrichment results live in the embedded colony store, /data/customers/colony.db, and nothing writes people.json or enrichment.json. A hive that ran on the retired json or shadow mode, or the old colony mode, imports both files into colony.db on its first start, verifies the copy, and renames them to *.migrated; they are never deleted. hive colony export --format hive-people-json writes them back out. colony-only is the earlier name of the same store. json and shadow are retired: a saved or HIVE_CUSTOMERS_STORE value of either is logged at startup and colony is used. See src/docs/design/colony-customer-data-backend.md.`)}</label><select data-change-action="markDirty" data-arg0="features" data-arg1="customersStore" data-arg-types="s,s,v">${[['', 'default (colony)'], ['colony', 'colony'], ['colony-only', 'colony-only']].map(([v, l]) => `<option value="${esc(v)}"${String(f.customersStore || '').trim().toLowerCase() === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>${(() => { const saved = String(f.customersStore || '').trim().toLowerCase(); if (saved && !['colony', 'colony-only'].includes(saved)) return `<div class="config-help">The saved value <b>${esc(saved)}</b> is retired or unknown; the colony store is used. Pick a value to replace it.</div>`; return ''; })()}</div>
+          </details>
+        </div>
+        <div class="settings-subsection">
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${f.askEnabled ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="askEnabled"></div>
+            <span class="config-toggle-label">Ask Hive ${yamlHint('ask.enabled')} ${settingHelpMark('settings', 'features', 'Ask Hive', `ON by default on a hosted hive (hub mode, through the hub relay, no key kept here); OFF by default on a self-hosted hive, which needs direct mode and its own key. Shows an Ask Hive panel, also in the Help menu, that answers questions about using this dashboard from the Hive docs. What is sent: the question a person types, and the label of the dashboard section they are in (from a fixed list, never anything on screen), to Kapa.ai, an AI service; the project's Kapa administrators can read questions in their analytics. Nothing else leaves: no login, email, page content, URL, repo, hive or agent name. Each person confirms a notice before their first question and can withdraw. Questions that look like a password, token or key are refused and not sent. Answers show their sources and an "AI generated, may be wrong" label. Turning it off here saves ask.enabled: false, which stays off. Needs a mode: hub (hosted hives, through the hub relay; no key on this hive; the default on a hosted hive) or direct (this hive calls Kapa.ai with its own key, set as ask.kapa.project_id, ask.kapa.integration_id and ask.kapa.api_key_file in hive.yaml or HIVE_ASK_* env). Limits: ask.limits.person_per_minute, ask.limits.person_per_hour, ask.limits.hive_per_hour, ask.limits.global_per_minute, ask.limits.in_flight, ask.limits.daily. HIVE_ASK_ENABLED overrides the switch. See src/docs/design/dashboard-ask-ai-help.md.`)}</span>
+          </div>
+          ${f.askEnabled && !f.askEffective ? `<p class="config-help">Ask stays off: ${esc(f.askProblem || 'HIVE_ASK_ENABLED overrides this setting')}.</p>` : ''}
+          ${!f.askEnabled && f.askEffective ? `<p class="config-help">HIVE_ASK_ENABLED overrides this setting: Ask is currently <b>on</b>.</p>` : ''}
+          ${f.askDefaulted && f.askEffective ? `<p class="config-help">On by default for this hosted hive. Turn it off to save ask.enabled: false.</p>` : ''}
+          <div class="config-field"><label>Ask mode ${yamlHint('ask.mode')} ${settingHelpMark('settings', 'features', 'Ask mode', `off does nothing. hub (hosted hives, and their default) asks through the hub relay with this hive's existing hub credential, so no Kapa key is kept here. direct calls Kapa.ai with this hive's own key file. HIVE_ASK_MODE overrides it.`)}</label><select data-change-action="markDirty" data-arg0="features" data-arg1="askMode" data-arg-types="s,s,v">${['off', 'hub', 'direct'].map(m => `<option value="${esc(m)}"${(f.askMode || 'off') === m ? ' selected' : ''}>${esc(m === 'hub' ? (f.askHubLinked ? 'hub (recommended: served by your hub; no key on this hive)' : 'hub (served by your hub; needs hub registration)') : m)}</option>`).join('')}</select></div>
+          <p class="config-help">Effective now: Ask is <b>${f.askEffective ? 'on' : 'off'}</b>${f.askEffective ? ' (' + esc(f.askModeEffective || '') + ' mode)' : ''}.${f.askHubLinked ? '' : ' This hive has no hub link: register it with the hub to use hub mode. <a href="#" data-action="askOpenHubSettings" data-prevent="1">Open Hub settings</a>.'}${f.askHubLinked && !f.askHubAvailable && f.askHubProblem ? ' Hub mode is not available yet: ' + esc(f.askHubProblem) + '.' : ''}</p>
+          <p class="config-help">Direct mode (your own Kapa.ai project and key) is configured only in hive.yaml (<code>ask.kapa.project_id</code>, <code>ask.kapa.integration_id</code>, <code>ask.kapa.api_key_file</code>) or <code>HIVE_ASK_KAPA_*</code> env. Hive does not distribute its own Kapa key to hives, and the dashboard never stores or shows a key.</p>
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${f.askSendSectionLabel ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="askSendSectionLabel"></div>
+            <span class="config-toggle-label">Send the section label with questions ${yamlHint('ask.send_section_label')} ${settingHelpMark('settings', 'features', 'Ask section label', `ON by default. Adds the name of the dashboard section the person is in, taken from a fixed list of section names, so "where is this button" finds the right page. Off sends the question alone. HIVE_ASK_SEND_SECTION_LABEL overrides it.`)}</span>
+          </div>
+        </div>
+        <div class="settings-subsection">
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${f.rossoctlEnabled ? 'on' : ''}" data-ux-tier="advanced" data-action="toggleConfigSwitch" data-section="features" data-key="rossoctlEnabled"></div>
+            <span class="config-toggle-label">Rossoctl runtime backend (experimental) ${yamlHint('rossoctl.enabled')} ${settingHelpMark('settings', 'features', 'Rossoctl runtime backend', `OFF by default: the hive runs the Crux runtime. ON runs agents through the Rossoctl (moca) backend, a spike that implements only the kick path. Needs both endpoints below and the API token in the environment variable named below; a missing value stops the hive at boot instead of falling back to Crux. Restart required: the runtime is built at boot, so a saved change applies after the hive restarts. CRUX_BACKEND must be unset or rossoctl while this is on. Optional egress through cortex is separate: network.upstream_proxy.ca_file (see docs/design/rossoctl-backends.md).`)}</span>
+          </div>
+          <p class="config-help"><b>Restart required.</b> Saved to hive.yaml now; takes effect the next time the hive starts.</p>
+          <div class="config-field-row">
+            <div class="config-field"><label>Control URL ${yamlHint('rossoctl.control_url')} ${settingHelpMark('settings', 'features', 'Control URL', `The moca control endpoint, an http or https URL without credentials. Required while the backend is on.`)}</label><input type="text" value="${esc(f.rossoctlControlUrl || '')}" placeholder="https://moca-control.example" data-ux-tier="advanced" data-change-action="markDirty" data-arg0="features" data-arg1="rossoctlControlUrl" data-arg-types="s,s,w"></div>
+            <div class="config-field"><label>Harness URL ${yamlHint('rossoctl.harness_url')} ${settingHelpMark('settings', 'features', 'Harness URL', `The moca harness endpoint that runs each turn, an http or https URL without credentials. Required while the backend is on.`)}</label><input type="text" value="${esc(f.rossoctlHarnessUrl || '')}" placeholder="https://moca-harness.example" data-ux-tier="advanced" data-change-action="markDirty" data-arg0="features" data-arg1="rossoctlHarnessUrl" data-arg-types="s,s,w"></div>
+            <div class="config-field"><label>API token variable ${yamlHint('rossoctl.token_env')} ${settingHelpMark('settings', 'features', 'API token variable', `The NAME of the environment variable that holds the moca API token (default HIVE_MOCA_API_TOKEN). The token itself is never stored in hive.yaml or shown here. Restart required.`)}</label><input type="text" value="${esc(f.rossoctlTokenEnv || '')}" placeholder="${esc(f.rossoctlTokenEnvDefault || 'HIVE_MOCA_API_TOKEN')}" data-ux-tier="advanced" data-change-action="markDirty" data-arg0="features" data-arg1="rossoctlTokenEnv" data-arg-types="s,s,w"></div>
+          </div>
         </div>
         <div class="settings-subsection">
           <div class="config-toggle">
@@ -1438,6 +1828,13 @@
         </div>
         `)}
 
+        ${featuresSectionHtml('chat', `
+        <div class="settings-subsection">
+          <div class="settings-subsection-title">Config assist ${yamlHint('chat.config_assist')} ${settingHelpMark('settings', 'features', 'Config assist', `Lets Hive Chat propose config changes (model, reasoning effort, cadence) for an owner to confirm, instead of only answering questions, and picks the model for the proposal turn. Owner-only; persisted and audited as config_chat_assist.`)}</div>
+          <div id="cfg-chat-assist-host"><div class="fs-sm text-muted">Loading…</div></div>
+        </div>
+        `)}
+
         ${featuresSectionHtml('integrations', `
         <div class="settings-subsection">
           <div class="settings-subsection-title">Observability</div>
@@ -1466,7 +1863,7 @@
           </div>
         </div>
         <div class="hv-upstream-watch">
-          <div class="hv-upstream-watch-title">Upstream Watch ${settingHelpMark('upstream-watch', 'configuration', 'Upstream Watch', `Divergence between each watched fork and the upstream it follows (#9969): the watermark and last run, how much has been surfaced, ported or dismissed, and the recent upstream refs with their fork issue. Switch the watch on, set the poll interval, and add, edit or remove the forks it follows here — changes are saved to upstream_watch in hive.yaml and take effect on the next poll.`)}</div>
+          <div class="hv-upstream-watch-title">Upstream Watch ${settingHelpMark('upstream-watch', 'configuration', 'Upstream Watch', `Divergence between each watched fork and the upstream it follows (#9969): the watermark and last run, how much has been surfaced, ported or dismissed, and the recent upstream refs with their fork issue. Switch the watch on, set the poll interval, and add, edit or remove the forks it follows here — changes are saved to upstream_watch in hive.yaml and take effect on the next poll. Sources are releases, merged PRs, and — for upstreams that push straight to a branch — direct commits, which file one rolling sync issue per branch.`)}</div>
           <div id="upstream-watch-panel" class="hv-upstream-watch-panel">Loading…</div>
           <div class="config-field mt-5">
             <button class="hv-btn btn-secondary btn" data-action="loadUpstreamWatch">Refresh</button>
@@ -1475,16 +1872,24 @@
         ${renderGovFleetReportSection((_configState.data || {}).fleet_report || {})}
 
         <div class="settings-subsection">
-          <div class="settings-subsection-title">GitLab and Gitea forges ${settingHelpMark('settings', 'features', 'GitLab and Gitea forges', `Used only when the project forge is set to gitlab or gitea. Tokens are never stored in config: each forge names the environment variable that holds its token.`)}</div>
+          <div class="settings-subsection-title">GitLab, Gitea and Forgejo forges ${settingHelpMark('settings', 'features', 'GitLab, Gitea and Forgejo forges', `Used only when the project forge is set to gitlab, gitea or forgejo. Tokens are never stored in config: each forge names the environment variable that holds its token.`)}</div>
           <div class="config-field-row">
             <div class="config-field"><label>GitLab URL ${yamlHint('gitlab.gitlab_url')} ${settingHelpMark('settings', 'features', 'GitLab URL', `GitLab instance root, e.g. https://gitlab.example.com. Empty uses ${esc(platformDefaults.gitlabUrl || 'https://gitlab.com')}.`)}</label><input type="text" value="${esc(f.gitlabUrl || '')}" placeholder="${esc(platformDefaults.gitlabUrl || 'https://gitlab.com')}" data-change-action="markDirty" data-arg0="features" data-arg1="gitlabUrl" data-arg-types="s,s,w"></div>
             <div class="config-field"><label>GitLab token env var ${yamlHint('gitlab.token_env')} ${settingHelpMark('settings', 'features', 'GitLab token env var', `The NAME of the environment variable holding the GitLab token, never the token itself.`)}</label><input type="text" value="${esc(f.gitlabTokenEnv || '')}" placeholder="${esc(platformDefaults.gitlabTokenEnv || 'GITLAB_TOKEN')}" autocomplete="off" spellcheck="false" data-change-action="markDirty" data-arg0="features" data-arg1="gitlabTokenEnv" data-arg-types="s,s,w"></div>
+            <div class="config-field"><label>GitLab token file ${yamlHint('gitlab.token_file')} ${settingHelpMark('settings', 'features', 'GitLab token file', `A file holding the GitLab token, under /secrets or /data/secrets. When set it is used instead of the env var. Never the token itself.`)}</label><input type="text" value="${esc(f.gitlabTokenFile || '')}" placeholder="/secrets/gitlab/token" autocomplete="off" spellcheck="false" data-change-action="markDirty" data-arg0="features" data-arg1="gitlabTokenFile" data-arg-types="s,s,w"></div>
           </div>
           <div class="config-field-row">
             <div class="config-field"><label>Gitea URL ${yamlHint('gitea.gitea_url')} ${settingHelpMark('settings', 'features', 'Gitea URL', `Gitea or Forgejo instance root, e.g. https://codeberg.org. There is no default; it is required for the Gitea forge.`)}</label><input type="text" value="${esc(f.giteaUrl || '')}" placeholder="https://gitea.example.com" data-change-action="markDirty" data-arg0="features" data-arg1="giteaUrl" data-arg-types="s,s,w"></div>
             <div class="config-field"><label>Gitea token env var ${yamlHint('gitea.token_env')} ${settingHelpMark('settings', 'features', 'Gitea token env var', `The NAME of the environment variable holding the Gitea token, never the token itself.`)}</label><input type="text" value="${esc(f.giteaTokenEnv || '')}" placeholder="${esc(platformDefaults.giteaTokenEnv || 'GITEA_TOKEN')}" autocomplete="off" spellcheck="false" data-change-action="markDirty" data-arg0="features" data-arg1="giteaTokenEnv" data-arg-types="s,s,w"></div>
+            <div class="config-field"><label>Gitea token file ${yamlHint('gitea.token_file')} ${settingHelpMark('settings', 'features', 'Gitea token file', `A file holding the Gitea token, under /secrets or /data/secrets. When set it is used instead of the env var. Never the token itself.`)}</label><input type="text" value="${esc(f.giteaTokenFile || '')}" placeholder="/secrets/gitea/token" autocomplete="off" spellcheck="false" data-change-action="markDirty" data-arg0="features" data-arg1="giteaTokenFile" data-arg-types="s,s,w"></div>
           </div>
-          <div class="config-help">Requires restart: the forge client is built at boot.</div>
+          <div class="config-field-row">
+            <div class="config-field"><label>Forgejo URL ${yamlHint('forgejo.forgejo_url')} ${settingHelpMark('settings', 'features', 'Forgejo URL', `Forgejo instance root, e.g. https://codeberg.org. There is no default; it is required for the Forgejo forge.`)}</label><input type="text" value="${esc(f.forgejoUrl || '')}" placeholder="https://forgejo.example.com" data-change-action="markDirty" data-arg0="features" data-arg1="forgejoUrl" data-arg-types="s,s,w"></div>
+            <div class="config-field"><label>Forgejo token env var ${yamlHint('forgejo.token_env')} ${settingHelpMark('settings', 'features', 'Forgejo token env var', `The NAME of the environment variable holding the Forgejo token, never the token itself.`)}</label><input type="text" value="${esc(f.forgejoTokenEnv || '')}" placeholder="${esc(platformDefaults.forgejoTokenEnv || 'FORGEJO_TOKEN')}" autocomplete="off" spellcheck="false" data-change-action="markDirty" data-arg0="features" data-arg1="forgejoTokenEnv" data-arg-types="s,s,w"></div>
+            <div class="config-field"><label>Forgejo token file ${yamlHint('forgejo.token_file')} ${settingHelpMark('settings', 'features', 'Forgejo token file', `A file holding the Forgejo token, under /secrets or /data/secrets. When set it is used instead of the env var. Never the token itself.`)}</label><input type="text" value="${esc(f.forgejoTokenFile || '')}" placeholder="/secrets/forgejo/token" autocomplete="off" spellcheck="false" data-change-action="markDirty" data-arg0="features" data-arg1="forgejoTokenFile" data-arg-types="s,s,w"></div>
+          </div>
+          ${f.forgejoSharedTokenWarning ? `<div class="config-help config-toggle-note-warn" data-testid="forgejo-shared-token-warning">${esc(f.forgejoSharedTokenWarning)}</div>` : ''}
+          <div class="config-help">Requires restart: the forge client is built at boot. A rotated token file needs no restart, because it is read each time the token is needed.</div>
         </div>
 
         <div class="settings-subsection">
@@ -1538,6 +1943,11 @@
         </div>
         <div class="settings-subsection">
           <div class="settings-subsection-title">Long-running runs ${settingHelpMark('settings', 'features', 'Long-running runs', `The spec, plan, and implement stages on one lease. Off by default; an absent runs block is zero behaviour change.`)}</div>
+          <div class="config-field">
+            <label for="runs-engine">Planning engine ${yamlHint('runs.engine')} ${settingHelpMark('settings', 'features', 'Planning engine', `The registered engine that observes spec and plan documents. Spektacular is the default. Selecting an engine does not turn it on: its own enabled switch below decides that, and a selected engine that is off installs no stage observer.`)}</label>
+            <select id="runs-engine" data-change-action="markDirty" data-arg0="features" data-arg1="runsEngine" data-arg-types="s,s,v">${runsEngineOptions}</select>
+            <div class="config-help">Each engine reads its own runs block. The selector never moves or copies another engine's settings.</div>
+          </div>
           <div class="config-toggle">
             <div class="config-toggle-switch ${f.spektacularEnabled ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="spektacularEnabled"></div>
             <span class="config-toggle-label">Spek stage runner ${settingHelpMark('spektacular', '', 'Spek stage runner', `Polls the spektacular status verb for every active stage lease and advances the lease when the artifact reaches document_status final. A lease that expires without final is retried up to runs.max_stage_retries (${esc(String(f.maxStageRetries || ''))}) and then escalated for a decision. Hive never opens a Spek file; see src/docs/spektacular.md.`)}</span>
@@ -1546,6 +1956,24 @@
             <label>Spektacular binary ${yamlHint('runs.spektacular.binary')} ${settingHelpMark('spektacular', '', 'Spektacular binary', `Path of the spektacular executable the runner shells out to. Empty resolves spektacular through PATH.`)}</label>
             <input type="text" value="${esc(f.spektacularBinary || '')}" placeholder="spektacular" data-change-action="markDirty" data-arg0="features" data-arg1="spektacularBinary" data-arg-types="s,s,w">
             <p style="font-size:0.72rem;color:var(--muted);margin:var(--sp-2) var(--sp-0) var(--sp-0)">Poll every ${esc(String(f.spektacularPollS || ''))}s (runs.spektacular.poll_interval_s, yaml only).</p>
+          </div>
+          <div class="settings-subsection-title mt-5">OpenSpec engine</div>
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${f.openspecEnabled ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="openspecEnabled"></div>
+            <span class="config-toggle-label">Enable the OpenSpec engine ${yamlHint('runs.openspec.enabled')} ${settingHelpMark('settings', 'features', 'OpenSpec engine', `The optional OpenSpec planning engine. It observes a run only when runs.engine selects openspec and this switch is on; enabling it also turns on the run-stage work source. See src/docs/spektacular.md for how its stages map.`)}</span>
+          </div>
+          <div class="config-field-row">
+            <div class="config-field"><label for="ext-openspec-binary">Binary ${yamlHint('runs.openspec.binary')} ${settingHelpMark('settings', 'features', 'OpenSpec binary', `Path of the openspec executable the engine shells out to. Empty resolves openspec through PATH.`)}</label><input id="ext-openspec-binary" type="text" value="${esc(f.openspecBinary || '')}" placeholder="${esc(runsDefaults.openspecBinary || 'openspec')}" data-change-action="markDirty" data-arg0="features" data-arg1="openspecBinary" data-arg-types="s,s,w"></div>
+            <div class="config-field"><label for="ext-openspec-poll">Poll interval seconds ${yamlHint('runs.openspec.poll_interval_s')} ${settingHelpMark('settings', 'features', 'OpenSpec poll interval', `Seconds between status calls for one active OpenSpec stage. Must be at least one.`)}</label><input id="ext-openspec-poll" type="number" min="1" step="1" value="${esc(String(f.openspecPollIntervalS || runsDefaults.openspecPollIntervalS || ''))}" data-change-action="markDirty" data-arg0="features" data-arg1="openspecPollIntervalS" data-arg-types="s,s,N"></div>
+          </div>
+          <div class="settings-subsection-title mt-5">Spec Kit engine</div>
+          <div class="config-toggle">
+            <div class="config-toggle-switch ${f.speckitEnabled ? 'on' : ''}" data-action="toggleConfigSwitch" data-section="features" data-key="speckitEnabled"></div>
+            <span class="config-toggle-label">Enable the Spec Kit engine ${yamlHint('runs.speckit.enabled')} ${settingHelpMark('settings', 'features', 'Spec Kit engine', `The optional Spec Kit planning engine. It observes a run only when runs.engine selects speckit and this switch is on; enabling it also turns on the run-stage work source. See src/docs/spektacular.md for how its stages map.`)}</span>
+          </div>
+          <div class="config-field-row">
+            <div class="config-field"><label for="ext-speckit-binary">Binary ${yamlHint('runs.speckit.binary')} ${settingHelpMark('settings', 'features', 'Spec Kit binary', `Path of the specify executable the engine shells out to. Empty resolves specify through PATH.`)}</label><input id="ext-speckit-binary" type="text" value="${esc(f.speckitBinary || '')}" placeholder="${esc(runsDefaults.speckitBinary || 'specify')}" data-change-action="markDirty" data-arg0="features" data-arg1="speckitBinary" data-arg-types="s,s,w"></div>
+            <div class="config-field"><label for="ext-speckit-poll">Poll interval seconds ${yamlHint('runs.speckit.poll_interval_s')} ${settingHelpMark('settings', 'features', 'Spec Kit poll interval', `Seconds between status calls for one active Spec Kit stage. Must be at least one.`)}</label><input id="ext-speckit-poll" type="number" min="1" step="1" value="${esc(String(f.speckitPollIntervalS || runsDefaults.speckitPollIntervalS || ''))}" data-change-action="markDirty" data-arg0="features" data-arg1="speckitPollIntervalS" data-arg-types="s,s,N"></div>
           </div>
           <div class="settings-subsection-title mt-5">Stage checkpoints ${settingHelpMark('settings', 'features', 'Stage checkpoints', `A checkpoint holds the run at a stage boundary until the owner approves. All three are on when unset.`)}</div>
           <div class="config-toggle">
@@ -1876,4 +2304,37 @@
             ${csRows ? `<table class="am-fence-repo-table"><thead><tr><th>Repository</th><th>Sweep</th><th>Alerts</th></tr></thead><tbody>${csRows}</tbody></table>` : '<p class="am-trusted-authors-note">No repositories in project.repos yet.</p>'}
           </div>
         </div>`;
+    }
+
+    // enrichmentStateLine shows an enrichment switch's effective state and
+    // why, as the server reports it: "On (default: CNCF project detected:
+    // Argo)", "Off (default: no CNCF project repos)", "Off (set in config)",
+    // "On (set by HIVE_CUSTOMERS_ENRICHMENT_DEVSTATS_ENABLED)" or "Off
+    // (enrichment is off)".
+    function enrichmentStateLine(reason) {
+      if (!reason) return '';
+      return `<p class="config-help settings-enrichment-state">Currently: <b>${esc(String(reason))}</b></p>`;
+    }
+
+    // saveCustomersCrowdDevToken writes or clears the crowd.dev API token used
+    // by customers enrichment through its owner-only endpoint. The token never
+    // goes through the Features save and is never read back.
+    async function saveCustomersCrowdDevToken(mode) {
+      const input = document.getElementById('customers-crowddev-token');
+      const status = document.getElementById('customers-crowddev-token-status');
+      const token = mode === 'clear' ? '' : ((input && input.value) || '').trim();
+      if (mode !== 'clear' && !token) {
+        if (status) status.textContent = 'Type a token first, or use Clear to remove the saved one.';
+        return;
+      }
+      try {
+        const r = await fetch('/api/customers/enrichment/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ crowddev_token: token }) });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+        if (input) { input.value = ''; input.placeholder = data.crowddev_token_set ? 'A token is set' : 'No token set'; }
+        if (status) status.textContent = data.crowddev_token_set ? 'A token is set.' : 'No token set.';
+        if (typeof showToast === 'function') showToast(mode === 'clear' ? 'crowd.dev token cleared' : 'crowd.dev token saved', 'success');
+      } catch (e) {
+        if (status) status.textContent = 'Could not save the token: ' + e.message;
+      }
     }

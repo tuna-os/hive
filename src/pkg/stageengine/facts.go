@@ -198,10 +198,24 @@ type IssueFacts struct {
 	// claim or covering PR stages it as on any issue
 	// (hivecommons/hive#17150, hivecommons/hive#18141).
 	DiscussionLabel string
+	// OperationalAlert is set when the issue is an infrastructure alert the
+	// operations-family lanes file ("Workflow failure: …", "Startup Failure
+	// Patrol"). Such an alert is operational work, not a question for a
+	// person: it derives 010-actionable and a `needs-human` /
+	// `needs-decision` label added later never parks it at 045.
+	OperationalAlert bool
 	// TriageAwaiting is why an actionable issue is still untriaged (015):
-	// the reporter-trust awaiting label it carries or the gate's
-	// reporter_triage bucket.
+	// the reporter-trust awaiting label an untrusted author's issue carries
+	// or the gate's reporter_triage bucket.
 	TriageAwaiting string
+	// AuthorTrusted is the enumeration's precomputed verdict that the
+	// issue's author is trusted (one of the hive's own accounts, or an
+	// author the reporter-trust predicate trusts; false when unknown). pkg/github reads
+	// it when it resolves TriageAwaiting: a trusted author's issue carrying
+	// the awaiting label is not untriaged (hivecommons/hive#13298), since a
+	// triage bot such as Prow labels every new issue. The deriver itself
+	// does not read it.
+	AuthorTrusted bool
 	// TriageAwaitingLabel is the reporter-trust awaiting label the issue
 	// actually wears (`needs-triage` / `reporter_trust.awaiting_label`),
 	// "" when it carries none. Separate from TriageAwaiting because a
@@ -221,6 +235,18 @@ type IssueFacts struct {
 	// it: the evidence is its listing, so an out-of-cycle fact keeps the
 	// label as found.
 	StaleOpenPRLabel string
+	// RemainderCovered says the workable remainder is empty: every item the
+	// issue tracks is delivered, closed or brought by an open or merged
+	// pull request (a release or port tracker fully picked up,
+	// hivecommons/hive#22571). Such an issue rests at 040-covered-by-pr -
+	// waiting on its items, offering no work - instead of falling back to
+	// 010-actionable when the covering PRs merge, where it flapped between
+	// the two stages, agents claimed it with nothing to do, and one was
+	// advertised as a good first issue. The enumeration sets it from the
+	// tracker evidence reads (pkg/github's withTrackerRemainderCovered); a
+	// live claim still stages 020/030, so the fact only changes where an
+	// unclaimed issue rests.
+	RemainderCovered bool
 }
 
 // ClaimFact is the live claim on an issue.
@@ -293,6 +319,30 @@ type PRPassFacts struct {
 	// Prior is the store record before this pass (the normalized-fixing
 	// guard reads Stage, Reason and ActivityHead).
 	Prior *PriorStage
+	// SentinelAlert says the PR wears the configured sentinel alert label;
+	// AuthorKindByRegistry that AuthorKind is Clanker only through the
+	// contributor registry (authorkind.RuleRegistry), a read that can fail;
+	// HeadChecksGreen that the pass read the head's check digest and it
+	// reports checks, none red, pending or missing, DCO not failing.
+	// SplitByAuthorKind sends an agent's fork-workflow-update back to it
+	// only when the head is green, no alert stands and the kind does not
+	// rest on the registry. AuthorUpdateLapsed says that branch update went
+	// unpushed for the 072 dwell spent at 072 on this head, so the PR goes
+	// back to the 085 hand-off (AuthorUpdateLapsedStage).
+	//
+	// The first three are left out of JSON, and so of stageWriteEvidence:
+	// a sentinel label or a check digest is not flap evidence today.
+	// AuthorUpdateLapsed is evidence, but only when set (omitempty), so the
+	// serialised evidence of every other PR is byte for byte what it was.
+	// It must count: the lapse moves a head off 072 on the same head with
+	// the same verdict and checks, which is new evidence (the dwell ran
+	// out), not a flap. Left out, suppressStageFlap read it as the reversal
+	// of the 085 to 072 write that started the clock whenever that write
+	// was inside stageFlapWindow, and held the PR at 072.
+	SentinelAlert        bool `json:"-"`
+	AuthorKindByRegistry bool `json:"-"`
+	HeadChecksGreen      bool `json:"-"`
+	AuthorUpdateLapsed   bool `json:",omitempty"`
 	// Route is the human-route evidence (stagelabels.RouteHuman's input)
 	// when the resolved opinion was a hand-off (085/090); nil otherwise.
 	Route *stagelabels.Evidence
@@ -323,10 +373,26 @@ type PRPassFacts struct {
 	// held that escalation against a weak opinion (HoldsEscalation).
 	AdoptionLive     bool
 	EscalationReason string
+	// AuthorsTurn is set when a person returned a live adoption's head to
+	// its author and the hive cannot push it (a fork it declined to
+	// re-home): every stage that would yield to the adoption reads the
+	// author's fixing stage (071/072) instead, so the PR holds one stage
+	// for the 072 dwell from the decision whatever the lane read, with the
+	// decision's reason (human-changes-requested). It is set only with
+	// AdoptionLive false.
+	AuthorsTurn bool
 	// ForkEscalationReason is set when a fork PR the hive declined to adopt
 	// waited at 072 past the stage dwell and the pass moved it to 085, or
 	// held that escalation against a weak opinion.
 	ForkEscalationReason string
+	// AuthorRepliedReason is the 085 reason (stagelabels.AuthorRepliedReason)
+	// when the hive held this head's automatic adoption because the PR's
+	// author replied on the PR after the nudge, and no person has answered
+	// since: whatever stage the lanes read, short of a terminal one or a
+	// live adoption, the head stays at 085 so a maintainer decides instead
+	// of the hive taking the PR over, and the park does not flap while
+	// checks re-run on the head. "" otherwise.
+	AuthorRepliedReason string
 	// AdoptionRefusedReason is set when the record holds a terminal
 	// refusal of a delegated supersede at this head
 	// (stagelabels.AdoptBlockedSupersedeConflict): the PR keeps its lane's
@@ -343,12 +409,31 @@ type PRPassFacts struct {
 	// 085 with stagelabels.LaneReasonBotAuthorFinding instead of returning
 	// to an author that cannot act on a review.
 	BotAuthorFinding string
+	// BotAuthorOptionalRed is the 085 reason
+	// (stagelabels.BotAuthorOptionalRedReason) when another bot opened the
+	// PR, a lane handed it to a person because only a person merges it, and
+	// the only red checks on its head failed and are ones the base branch
+	// does not require; or the prior reason, kept while those checks re-run
+	// on the same head. The person has to merge it, the merge-request relay
+	// refuses a PR with any failed check, and the hive does not fix a bot's
+	// branch, so a person decides instead of the PR waiting on a fixing
+	// stage nobody works. It applies only where BotAuthorOptionalRedApplies
+	// holds for the route's evidence. "" otherwise.
+	BotAuthorOptionalRed string
 	// FixerExhausted is the attempt count when the review fix dispatcher
-	// refuses another fix for this hive-authored PR because the
-	// re-engagement cap is spent: the PR reads 085 with
-	// stagelabels.FixerExhaustedReason(n) so a person decides instead of
-	// the row claiming "Fixing" with nobody on it (hivecommons/hive#15744).
+	// refuses another fix for this hive-authored PR, or for a contributor's
+	// PR the hive adopted in place, because the re-engagement cap is spent:
+	// the PR reads 085 with stagelabels.FixerExhaustedReason(n) so a person
+	// decides instead of the row claiming "Fixing" (or 074 adopted-by-hive)
+	// with nobody on it (hivecommons/hive#15744).
 	FixerExhausted int
+	// HumanDecisionBlocked is set when the PR's fixer is exhausted but
+	// what holds the PR is a person's decision (a requires_human verdict,
+	// a decision question, a decision lane reason, or a needs-decision
+	// label): the spent attempts do not count, so the PR parks at 085 for
+	// the decision instead of being re-authored or closed as superseded
+	// (hivecommons/hive#21806).
+	HumanDecisionBlocked bool
 	// Reauthoring is the issue the hive is re-authoring this PR for after
 	// its fixer gave up: the PR is closed as superseded and a fresh hive
 	// PR opens for that issue from the current base, so the PR stays on
@@ -382,10 +467,16 @@ type PriorStage struct {
 	// AdmittedHead is the head a trusted person admitted (`/hive decision
 	// approve`); it releases a same-head 085 hold (#16974).
 	AdmittedHead string
+	// AuthorUpdateOwedHead is the head the record's owed branch-update
+	// clock is set for (stagelabels.Record.AuthorUpdateOwedHead): an
+	// agent's fork-workflow-update head already sent back at 072, which a
+	// pass that lost the verdict keeps there (SplitByAuthorKind).
+	AuthorUpdateOwedHead string
 }
 
 // ReviewFacts is THE "what counts as reviewed" fact (ADR-0025 Decision §6).
 type ReviewFacts struct {
+	ReviewPaused  bool
 	State         stagelabels.VerdictState // folded for HeadSHA
 	Verdict       string                   // raw swarm verdict, "" when none
 	VerdictKnown  bool

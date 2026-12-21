@@ -7,17 +7,22 @@ import (
 	"strings"
 	"time"
 
-	cruxconfig "github.com/hivecommons/hive/crux/config"
+	"github.com/hivecommons/crux"
+	cruxconfig "github.com/hivecommons/crux/config"
 
 	"github.com/hivecommons/hive/pkg/attention"
 	"github.com/hivecommons/hive/pkg/authorkind"
 	"github.com/hivecommons/hive/pkg/beads"
 	itemblocker "github.com/hivecommons/hive/pkg/blocker"
+	"github.com/hivecommons/hive/pkg/cipressure"
 	"github.com/hivecommons/hive/pkg/claims"
+	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/github"
+	"github.com/hivecommons/hive/pkg/github/automerge"
 	"github.com/hivecommons/hive/pkg/ioscan"
 	"github.com/hivecommons/hive/pkg/mergelane"
+	"github.com/hivecommons/hive/pkg/review"
 	"github.com/hivecommons/hive/pkg/upstreamwatch"
 	"github.com/hivecommons/hive/pkg/writeback"
 )
@@ -68,7 +73,16 @@ func (b *boot) configureGitHubClient(client *github.Client) {
 // TestGitHubClientRebuildSitesUseSharedConstructor) is what keeps a rebuilt
 // client from starting life with fewer policy hooks than the one it replaces.
 func (b *boot) newConfiguredGitHubAppClient(auth *github.AppAuth) *github.Client {
-	client := github.NewClientFromAppWithBotLogin(auth, b.cfg.Project.Org, b.cfg.Project.Repos, b.logger, b.cfg.GitHub.BotLogin())
+	client := github.NewClientFromAppWithBotLogin(auth, b.cfg.Project.Org, b.cfg.Project.ActiveRepos(), b.logger, b.cfg.GitHub.BotLogin())
+	b.configureGitHubClient(client)
+	return client
+}
+
+// newConfiguredGitHubPATClient is the PAT counterpart of
+// newConfiguredGitHubAppClient: the boot constructor plus configureGitHubClient,
+// used when a config reload delivers a rotated github.token.
+func (b *boot) newConfiguredGitHubPATClient(token string) *github.Client {
+	client := github.NewClient(token, b.cfg.Project.Org, b.cfg.Project.ActiveRepos(), b.logger, b.cfg.GitHub.ResolvedAPIURL())
 	b.configureGitHubClient(client)
 	return client
 }
@@ -82,8 +96,14 @@ func (b *boot) newConfiguredGitHubAppClient(auth *github.AppAuth) *github.Client
 // treats it as a hold (#9371), so carrying it here could hold nothing and
 // treating it as a hold would park every claimed item.
 func (b *boot) githubHoldLabels() []string {
-	labels := []string{github.CanonicalHiveHoldLabel(b.cfg.HiveID), b.cfg.Sentinel.LabelOrDefault()}
-	return append(labels, b.cfg.Project.IssueFilter.ReporterTrust.ExtraHoldLabels()...)
+	return githubHoldLabelsFor(b.cfg)
+}
+
+// githubHoldLabelsFor is the hold-label set the GitHub client is given for
+// cfg: the hive's own pause label, the sentinel alert label and the
+// reporter-trust hold labels.
+func githubHoldLabelsFor(cfg *config.Config) []string {
+	return append([]string{github.CanonicalHiveHoldLabel(cfg.HiveID)}, cfg.ConfiguredHoldLabels()...)
 }
 
 // openPRLinkGuardTimeout bounds the live open-PR listing behind the
@@ -102,16 +122,43 @@ func (b *boot) applyGitHubClientConfigHooks(client *github.Client) {
 	client.SetAuthorKindLabels(func() authorkind.Names { return b.cfg.Governor.Labels.Author.Names() })
 	client.SetLinearScopeTeams(b.cfg.Governor.WorkSource.Linear.Teams)
 	client.SetHoldLabels(b.githubHoldLabels())
+	client.SetCanonicalHoldLabel(github.CanonicalHiveHoldLabel(b.cfg.HiveID))
 	// The gate labels the hive applies instead of `hold`
 	// (hivecommons/hive#18468): process-wide, like github.HoldLabels.
 	github.SetHiveGateLabelNames(b.cfg.Governor.Labels.ReadyForReviewLabelOrDefault(), b.cfg.Governor.Labels.DecisionNeededLabelOrDefault())
+	// Jira/Linear keys, so a branch named after a tracker item claims no
+	// GitHub issue by its number.
+	github.SetTrackerKeyPrefixes(b.trackerKeyPrefixes())
+	// Tier-0 issue order by priority label (governor.labels.priority_order,
+	// hivecommons/hive#21461): process-wide, nil keeps the default.
+	github.SetActionablePriorityOrder(b.cfg.Governor.Labels.PriorityOrder)
+	// Label-to-priority mapping (governor.labels.priority,
+	// hivecommons/hive#22215): process-wide, nil keeps the legacy seeding
+	// from HIVE_ACTIONABLE_PRIORITY_LABELS and priority_order; an explicit
+	// empty list turns the ranking off.
+	github.SetLabelPriorityMapping(b.cfg.Governor.Labels.NormalizedLabelPriorities())
 	// Umbrella issues no automated claim may take and no claim stages
 	// (governor.claims.never_claim_labels, default `epic`).
 	client.SetNeverClaimLabels(b.cfg.Governor.Claims.EffectiveNeverClaimLabels())
+	client.SetContributorGrace(b.cfg.Governor.Claims.EffectiveContributorGrace())
+	client.SetFiledForHelpRelease(b.cfg.Project.EffectiveFiledForHelpRelease())
 	// Pre-dispatch open-PR guard (hivecommons/hive#14799,
 	// scanner.skip_issues_with_open_pr, default on).
 	client.SetSkipIssuesWithOpenPR(b.cfg.Scanner.IsSkipIssuesWithOpenPR())
 	client.SetAdditionalBotLogins(b.cfg.GitHub.AdditionalBotLogins)
+	// The person's-PR base gate (#20634) counts a PR as the hive's when the
+	// relay opened it, from the same audit-trail record the proxy's
+	// person's-PR guard reads (reused PRs excluded).
+	client.SetRelayOpenedPRLookup(newRelayOpenedPRLookup(func() string {
+		if b.cfg == nil {
+			return ""
+		}
+		return b.cfg.Project.Org
+	}))
+	// The opt-in reviewer App identity (github.identities.reviewer, #20153)
+	// loaded at boot by startReviewerIdentity; a rebuilt client must carry it
+	// or reviews silently revert to the author App.
+	applyReviewerIdentity(client)
 	// Every unsolicited comment/label/review the client writes consults the
 	// one process-wide write-back gate (pkg/writeback); a rebuilt client
 	// must inherit it or the sweeps regress to ungated.
@@ -121,7 +168,18 @@ func (b *boot) applyGitHubClientConfigHooks(client *github.Client) {
 	// Evaluated heads persist so a restart or rebuild neither re-diffs every
 	// open PR nor blanks the Matrix feed until the next sweep (#16276).
 	client.SetSentinelHeadsPath(sentinelHeadsStatePath)
+	// Attributed PRs persist past the bounded closed-PR scan and a restart,
+	// so the PRs-by-model 30d/All windows rest on the same sample for every
+	// model; the store also carries the one-time backfill's cursor.
+	client.SetAttributedPRHistoryPath(github.AttributedPRHistoryPath)
+	// The maintainer-release corpus behind the Security tab's sentinel
+	// refinement proposals persists the same way (#22246): without it a
+	// restart would forget every recorded (path, shape) pair.
+	client.SetSentinelReleasesPath(sentinelReleasesStatePath)
 	client.SetAPIBudgetThresholds(b.cfg.GitHub.APIReserve, b.cfg.GitHub.APICritical)
+	// The same floors arm the shared transport's hard reserve below
+	// github.api_critical and its cold-start pacing (#22866).
+	github.SetAPIBudgetFloors(b.cfg.GitHub.APIReserve, b.cfg.GitHub.APICritical)
 	// The conditional-request cache is process-wide, not per client; size it
 	// from github.etag_cache_max_mb / _max_entries so a hive that evicts
 	// within hours can be given more room without a rebuild.
@@ -132,8 +190,18 @@ func (b *boot) applyGitHubClientConfigHooks(client *github.Client) {
 	client.SetRepoPausedFunc(b.cfg.IsRepoPaused)
 	// Red-main circuit breaker threshold (#13630), live per repo.
 	client.SetRedMainThresholdFunc(b.cfg.RepoRedMainThreshold)
+	// Base-read knobs (#22658), live per repo: whether a cancelled base run
+	// counts as red, and how many base commits the settled-result lookback
+	// walks.
+	client.SetRedMainCancelledIsRedFunc(b.cfg.RepoRedMainCancelledIsRed)
+	client.SetRedMainSettledLookbackFunc(b.cfg.RepoRedMainSettledLookback)
 	// Open-held-PR cap (#13645), live per repo.
 	client.SetMaxOpenHeldPRsFunc(b.cfg.RepoMaxOpenHeldPRs)
+	// Saturated-CI push admission (#22651): the watcher orders a saturated
+	// repo's push requests by how close each branch's PR is to merging, from
+	// the facts the eval cycle publishes. Process-wide, so a rebuilt client
+	// ranks the same way.
+	client.SetPushCloseness(cipressure.DefaultBook.ForBranch)
 	// Changed-digest rewrite floor (#17435); the eval cycle re-applies it
 	// from live config so a dashboard edit takes effect without a rebuild.
 	client.SetAdvisoryDigestMinInterval(b.cfg.Governor.Advisory.EffectiveDigestMinInterval())
@@ -145,6 +213,19 @@ func (b *boot) applyGitHubClientConfigHooks(client *github.Client) {
 	// Lane write allowlist (#9587), same live-config contract as the two
 	// predicates above.
 	client.SetWriteAllowlistFunc(b.cfg.AgentMayWrite)
+	// Per-repo open-PRs mode (repo_policies[].open_prs), enforced on the
+	// relay and sandbox PR paths at every ACMM level, so it is installed
+	// whether or not the hive has a usable App (repo_open_prs.go).
+	client.SetPROpenModeGate(hiveOpenPRsGate(func() *config.Config { return b.cfg }, b.logger))
+	// Per-repo path ignore list (#21574): the same live predicate is used by
+	// every enumeration (review preflight, the reviewer snapshot, prior-art
+	// search) and by the PR relay's all-ignored refusal, so a dashboard edit
+	// applies without a restart. nil-safe and off until a repo sets a list.
+	client.SetRepoPathIgnored(b.cfg.RepoPathIgnored)
+	// A committed .hiveignore (#22189) adds to that list as a union. The
+	// reader is process-wide and follows the latest configured client, so a
+	// rebuilt client keeps it; missing, empty or unreadable files add nothing.
+	config.SetRepoIgnoreFileSource(client.RepoHiveignorePatterns)
 	// Per-lane mention sanitizing for relay-posted bodies (#9587), same
 	// live-config contract.
 	client.SetMentionNeutralizeFunc(b.cfg.WriteSurfaceNeutralizesMentions)
@@ -153,6 +234,9 @@ func (b *boot) applyGitHubClientConfigHooks(client *github.Client) {
 		b.cfg.GitHubGraphQLPRBatchEnabled,
 		b.cfg.GitHubGraphQLPRBatchPageSize,
 	)
+	// The consolidator's inbound half (#22620): stack-carried recognition,
+	// a live predicate so a dashboard edit applies without a restart.
+	client.SetStackCarriedConfig(b.cfg.ConsolidatorStackPRsEnabled)
 	if len(b.cfg.Governor.Labels.Exempt) > 0 {
 		client.SetExemptLabels(b.cfg.Governor.Labels.Exempt)
 		client.SetAutoMergeLabel(normalizedAutoMergeLabel(b.cfg.Governor.Labels.AutoMerge))
@@ -162,7 +246,13 @@ func (b *boot) applyGitHubClientConfigHooks(client *github.Client) {
 	// even when no exempt labels are configured.
 	client.SetIssueFilter(b.cfg.Project.IssueFilter)
 	b.applyPriorArtFilingGate(client)
-	client.SetAgentIssueDecisionPolicy(b.cfg.Project.EffectiveAgentIssueDecisionPolicy())
+	// issues.write_for_floor_tier on relayed issue creates: the models
+	// marker and the missing-parts note, from the resolver the scheduler uses.
+	client.SetIssueWritingResolver(b.issueWritingResolver())
+	// The raw value, not EffectiveAgentIssueDecisionPolicy(): the client
+	// applies the "resolve" default itself, and only an explicit "resolve"
+	// lifts a Summary-wording needs-decision park (hivecommons/hive#22304).
+	client.SetAgentIssueDecisionPolicy(b.cfg.Project.AgentIssueDecisionPolicy)
 	// A lane that cannot push .github/workflows/** hands a workflow-only park
 	// to the lane that can, instead of the owner (issue_workflows_handoff.go).
 	// Live predicate over the shared config, like the scope funcs above.
@@ -182,6 +272,12 @@ func (b *boot) applyGitHubClientConfigHooks(client *github.Client) {
 	// CI failures only while a trigger rule names ci.failed. Both hooks read
 	// b.cfg / b.agentMgr / b.gov when called, so boot order does not matter.
 	client.SetCIFailedHook(b.ciFailedTriggerWanted, b.emitCIFailedTrigger)
+
+	// Un-parking removes the configured already-done label; read live so a
+	// dashboard edit applies without a rebuild.
+	client.SetAlreadyDoneLabelFunc(func() string {
+		return b.cfg.Hub.ContributeAlreadyDoneLabelOrDefault()
+	})
 	// Hive-authored superseded PR auto-close (hivecommons/hive#14965):
 	// governor.auto_close_superseded gates it, the repo's ACMM level must
 	// allow own-PR closes.
@@ -192,6 +288,12 @@ func (b *boot) applyGitHubClientConfigHooks(client *github.Client) {
 	// ledger is read per call because the client can be configured before
 	// it is built.
 	client.SetRelayContributor(b.relayContributor)
+	// The clanker-requested policy's per-repository close and report modes
+	// (#23935): policy resolution, approval sources, durable relay
+	// provenance, mode-entry state and the safety-limit seed. All of it is
+	// resolved per call, so a client configured before the dashboard server
+	// exists picks the state up once it does.
+	b.installClankerRequestedPolicy(client)
 	// Park-text provenance for the park re-check (#16697): the live claim
 	// above expires with the relay task lease, but the re-check reads park
 	// comments days later, so it keys on the durable registry-backed
@@ -203,6 +305,26 @@ func (b *boot) applyGitHubClientConfigHooks(client *github.Client) {
 	// in-progress sweep: a ledger claim whose 🔒 comment was budget-suppressed
 	// must still read as a claim (claimswire.go, ledgerClaimLookup).
 	client.SetIssueClaimLedger(ledgerClaimLookup(func() *claims.Ledger { return b.issueClaims }))
+	// The ledger is the atomic guard for a `claim` request: two autoscaled
+	// replicas of one lane can both see an issue as unclaimed, so the winner
+	// must be chosen before either writes its label (hivecommons/hive#21860).
+	client.SetIssueClaimCommit(issueClaimCommit(func() *claims.Ledger { return b.issueClaims }, b.cfg.Project.Org))
+	// Correlation-first dispatch (hivecommons/hive#22416): a claim on a child
+	// whose work bundle is formable lands on the bundle's root.
+	client.SetIssueClaimBundle(issueClaimBundle(b.claimBundleScheduler, func() *claims.Ledger { return b.issueClaims }, b.cfg.Project.Org))
+	// Actor-trail recording (hivecommons/hive#22377): the relay records the
+	// filed, consolidated and carried stages on the same claim ledger the
+	// dashboard reads. Installed here so a rebuilt client keeps the recorder,
+	// exactly like the claim hooks above; the ledger is built after this
+	// client (main.go), so resolve it per call.
+	client.SetActorTrailRecorder(func(repo string, issue int, entry claims.TrailEntry) {
+		if b.issueClaims != nil {
+			b.issueClaims.RecordTrail(repo, issue, entry)
+		}
+	})
+	// Every replica of a lane shares one claimed-by label, so a sibling sees
+	// the hold instead of checking only its own per-replica label.
+	client.SetIssueClaimLane(issueClaimLane(b.cfg))
 	// The bound workflow model lookup the stage engine derives through: the
 	// in-progress sweep and the out-of-cycle stage facts must agree with the
 	// sweeps on a model-bound repository (hivecommons/hive#18434,
@@ -223,12 +345,24 @@ func (b *boot) applyGitHubClientConfigHooks(client *github.Client) {
 		}
 		return b.cfg.HiveID
 	})
+	client.SetContributorTaskActive(func(repo string, number int, now time.Time) bool {
+		if b.dashSrv == nil {
+			return false
+		}
+		return b.dashSrv.ContributeHub().ContributorIssueActive(repo, number, now)
+	})
 	installReviewBots(client, b.cfg, b.logger)
 	installReviewRelaySettings(client, b.cfg, b.logger)
 	// The duplicate-fix sweep tells a registered relay's PR from a
 	// person's by the same registry the stage engine uses
 	// (hivecommons/hive#15469).
 	client.SetRelayKnownFunc(contributorRelayKnown)
+	// A registered contributor's trailer-less PR was opened outside the
+	// queue: keep it in the attributed PR history (with no model) so its
+	// merge and any later revert reach the 30d/all windows and the 14-day
+	// revert check (hivecommons/hive#24053). The hub's contributor profiles
+	// are the registry, injected as a live per-call predicate.
+	client.SetRegisteredContributorFunc(contributorRelayKnown)
 	syncAutoMergePolicyToGitHubClient(b.cfg, client)
 	// Merge strategy (#10889): the self-merge sweep, the lgtm queue sweep and
 	// the hive-merge relay read the live per-repo strategy from config alone;
@@ -271,6 +405,11 @@ func (b *boot) applyGitHubClientAppPolicyHooks(client *github.Client) {
 	// GitHub-signed and authored by the App bot. Read through a func so a
 	// config reload takes effect on the next request.
 	client.SetSignedCommits(b.cfg.GitHubAppSignedCommitsEnabled)
+	// project.draft_first / repo_policies[].draft_first
+	// (hivecommons/hive#22937): open the hive's PRs as drafts on opted-in
+	// repos. Read through a func so a config reload takes effect on the
+	// next request.
+	client.SetDraftFirst(b.cfg.RepoDraftFirst)
 }
 
 // prRepoPolicyGate refuses a PR request when the repo's effective ACMM level
@@ -379,7 +518,13 @@ func (b *boot) serializedLaneGate(ctx context.Context, req github.LaneMergeReque
 			AutoMergeAllowed:           b.cfg.RepoAutoMergeEnabled,
 			Paused:                     b.cfg.IsRepoPaused,
 			ContributorBaseSyncAllowed: func(string) bool { return b.cfg.Review.ContributorPRs.BaseSync },
-			Logger:                     b.logger,
+			// The human-merge rule (needs-owner-merge from the
+			// human-merge-path rule, a breaking-change title) makes the
+			// front leave as a hold does, rather than stall to the timeout.
+			HumanMerge: func(_, title string, labels []string) string {
+				return mergelane.HumanMergeWithRule(b.cfg.AutoMerge.HumanMergeRule(), title, labels)
+			},
+			Logger: b.logger,
 		})
 		if b.mergeLaneErr != nil && b.logger != nil {
 			b.logger.Error("serialized lane unavailable: hive-serialized repos get no merge", "error", b.mergeLaneErr)
@@ -428,7 +573,7 @@ func (b *boot) applyGitHubClientAgentHooks(client *github.Client) {
 			}
 		}
 		tool, toolVersion := github.ResolveToolVersion(backend)
-		return github.InvocationMeta{
+		meta := github.InvocationMeta{
 			Agent:   agentName,
 			Backend: backend,
 			// bob self-selects (no catalog): requested model is honestly
@@ -438,7 +583,19 @@ func (b *boot) applyGitHubClientAgentHooks(client *github.Client) {
 			Effort:      effort,
 			Tool:        tool,
 			ToolVersion: toolVersion,
+			// The hive's own build version (#22516), the same string
+			// `--version` and the hub heartbeat report.
+			HiveVersion: reportedVersion(),
 		}
+		// An agy Orchestrator id runs a planner and an executor saved in the
+		// agent's agy settings (#23583); read them from the agent HOME, or
+		// record unknown. Only the in-process manager can read that HOME.
+		var readPair func() (crux.AgyOrchestratorPair, bool)
+		if r, ok := b.agentMgr.(agyOrchestratorPairReader); ok && known {
+			readPair = func() (crux.AgyOrchestratorPair, bool) { return r.AgyOrchestratorPair(agentName) }
+		}
+		applyAgyOrchestratorPair(&meta, readPair)
+		return meta
 	})
 	client.SetSelfAuthorizationHoldEnabled(b.selfAuthorizationHoldEnabled)
 	// #11313 label-driven approval: the same live resolver the un-park sweep
@@ -471,6 +628,13 @@ func (b *boot) applyGitHubClientAgentHooks(client *github.Client) {
 		return getEscalationStore().IsEscalated(repo, number)
 	})
 	client.SetReporterTrustEscalation(getEscalationStore().SetReporterTrustReason)
+	// #22012: a hive-applied needs-human lifts once the head moved after it
+	// and the swarm approves the new head, read from the same
+	// review-verdicts.json the merge gates use. Unreadable reads as unapproved.
+	client.SetHeadApproved(func(repo string, number int, head string) bool {
+		artifact, err := review.LoadArtifact("")
+		return err == nil && artifact.HasAggregateApproval(repo, number, head)
+	})
 	// Fix #2: on a terminal merge failure caused by a failing REQUIRED check,
 	// re-engage the fix loop instead of abandoning the PR. The hook records a
 	// re-engagement under the escalation store's per-red-SHA cap (shared with
@@ -484,6 +648,14 @@ func (b *boot) applyGitHubClientAgentHooks(client *github.Client) {
 	// the self-merge sweep applies (#12374), released only by a trusted
 	// merger's approving review or `/hive approve` reply.
 	client.SetMergeReviewVerdictGate(reviewVerdictHoldFunc(b.logger), trustedMergerFunc(b.cfg))
+	// A PR read for its 085 or 070 label binds a `/hive decision` to a head
+	// the hive had already seen when it was posted: the merge lanes' durable
+	// first sightings of PR heads, never the pusher-written commit date.
+	client.SetHeadFirstSeen(automerge.SightHead)
+	// #22265: agent notes the relay posts are recorded against the PR's red
+	// head, so the fix loop stops re-dispatching a head the fixer said is
+	// blocked on a person's decision and the escalation quotes the note.
+	client.SetAgentNoteHook(agentNoteHook(b.cfg))
 	// Merge-request CIWaits/attempts, poll backoff and "exhausted on this
 	// SHA" records live on the PVC so a restart cannot reset them (#11894).
 	client.SetMergeRequestStatePath(github.MergeRequestStatePath)
@@ -504,22 +676,10 @@ func (b *boot) applyGitHubClientDashboardHooks(client *github.Client) {
 	// trailer toggle is on. The same stream feeds the lifecycle timeline:
 	// agent_pr_created → pr_opened and pr_merged → merged, see
 	// recordLifecycleFromAudit.
-	client.SetAttributionAuditRecord(func(rec github.AuditRecord) {
-		b.dashSrv.AuditLogRecord("system", rec.Action, rec.Detail, rec.Agent, rec.Repo, rec.Target)
-		recordLifecycleFromAudit(b.dashSrv, b.cfg.Project.Org, rec)
-		b.dashSrv.ApplyPRTerminalAudit(rec)
-		// #10927/#10933: the agent card's "what is it on" and stale warning
-		// read each agent's last hive-mediated write.
-		dashboard.RecordAgentLastAction(rec, time.Now())
-		// A PR the hive merged or closed itself leaves the tracker and the
-		// governor's cached snapshot now, instead of waiting for GitHub's
-		// `closed` delivery to come back round through the hub.
-		evictHiveClosedPR(b.dashSrv, rec, time.Now())
-		// #18493: a PR the hive merged or closed releases its topic claim.
-		if state := topicStateForAudit(rec.Action); state != "" {
-			releaseTopicClaimsForPR(b.beadStores, rec.Repo, rec.Target, state, b.logger)
-		}
-	})
+	client.SetAttributionAuditRecord(b.recordWriteAudit)
+	// #20604: a base sync the hive makes on a clanker PR is a rebase, not
+	// the clanker's rework, whichever path made it.
+	client.SetBranchUpdatedHook(b.dashSrv.NoteHiveBranchUpdated)
 	client.SetPRTerminalObservedHook(func(obs github.PRTerminalObservation) {
 		// #18493: an observed merge or close releases the PR's topic claim.
 		if state := topicStateForTerminal(obs.State); state != "" {
@@ -550,6 +710,9 @@ func (b *boot) applyGitHubClientDashboardHooks(client *github.Client) {
 	client.SetPRReviewObservedHook(func(obs github.PRReviewObservation) {
 		recordObservedReview(b.dashSrv, obs)
 	})
+	// What historical enrichment read (mergers, reviews) lives on the PVC, so
+	// a restart's settle replay runs every sink without re-reading each PR.
+	client.SetPRTerminalEnrichmentStatePath(github.PRTerminalEnrichmentStatePath)
 	client.StartPRTerminalEnrichment(b.ctx)
 	client.SetPROpenedHook(func(agentName, repo string, number int, url string) {
 		b.dashSrv.LinearAgentPROpened(agentName, repo, number, url)
@@ -574,6 +737,11 @@ func (b *boot) applyGitHubClientDashboardHooks(client *github.Client) {
 		// boundary the per-repo SLA metrics read. Recorded whether or not the
 		// claims ledger is on.
 		recordStarted(b.dashSrv, b.cfg.Project.Org, agentName, repo, issue, signal)
+		// Trigger activity-driven agent-status broadcast for claims (hivecommons/hive#22386).
+		select {
+		case b.agentActivityCh <- struct{}{}:
+		default:
+		}
 	})
 	// hivecommons/hive#14705: a recorded dispatched verdict frees its head,
 	// so the governor re-plans now instead of at the next eval cycle.
@@ -588,6 +756,8 @@ func (b *boot) applyGitHubClientDashboardHooks(client *github.Client) {
 			sessions = b.agentMgr
 		}
 		recordPRFollowUpPointer(b.cfg, sessions, d, time.Now(), b.logger)
+		// The kick this PR came from is told (hivecommons/hive#18916).
+		kickOutcomesFor(b.cfg, b.logger).PROpened(d.Agent, d.URL, d.Number, time.Now())
 		// The issues the PR fixes get their own pr_opened stage: the
 		// start→PR SLA boundary, and the link a later merge folds back on.
 		recordPROpenedForIssues(b.dashSrv, b.cfg.Project.Org, d.Agent, d.Repo, d.Number, d.URL, d.Issues)
@@ -596,17 +766,31 @@ func (b *boot) applyGitHubClientDashboardHooks(client *github.Client) {
 		// PR already covers in the gap between (hivecommons/hive#14472).
 		client.RecordOpenedPRClaims(getClaimLedger(b.logger), d, hiveIdentity(b.cfg), time.Now())
 	})
+	client.SetAgentActionHook(func(a github.AgentAction) {
+		kickOutcomeAgentAction(kickOutcomesFor(b.cfg, b.logger), a)
+		// Trigger activity-driven agent-status broadcast (hivecommons/hive#22386).
+		select {
+		case b.agentActivityCh <- struct{}{}:
+		default:
+			// Channel full, drop the signal. The periodic agentTickCh will
+			// catch up on the next interval.
+		}
+	})
 	client.SetCanaryScanner(b.cfg.Ioscan.IsEnabled() && b.cfg.Ioscan.CanariesEnabled(), b.cfg.Ioscan.FailClosedAtLevel(b.cfg.ACMMLevelOrZero()), ioscan.DefaultCanaries, b.handleCanaryLeak)
+	// Observe-only session taint (#18987, phase 0): nil unless enabled.
+	client.SetSessionTaint(b.sessionTaintObserver())
 }
 
 // handleCanaryLeak records an ioscan canary leak on the audit log and as a
 // critical advisory bead for the leaking agent. Shared by the GitHub client
 // and the GitHub proxy scanners.
 func (b *boot) handleCanaryLeak(leak ioscan.CanaryLeak) {
+	b.recordCanaryTaint(leak)
 	detail := fmt.Sprintf("rule=%s, agent=%s, source=%s", ioscan.CanaryLeakRule, leak.Agent, leak.Source)
 	b.dashSrv.AuditLog(leak.Agent, "ioscan_canary_leak", detail, leak.Agent)
 	if store, ok := b.beadStores[leak.Agent]; ok && store != nil {
-		if bead, berr := store.Create("Canary token leaked via "+leak.Source, beads.TypeAdvisory, beads.PriorityCritical, leak.Agent, ""); berr == nil {
+		if bead, berr := store.Create(canaryLeakBeadTitlePrefix+leak.Source, beads.TypeAdvisory, beads.PriorityCritical, leak.Agent, ""); berr == nil {
+			_ = store.MarkHiveFiled(bead.ID)
 			_ = store.SetMetadata(bead.ID, "rule", ioscan.CanaryLeakRule)
 			_ = store.SetMetadata(bead.ID, "source", leak.Source)
 		}
@@ -659,6 +843,30 @@ func recordPRTerminalObservedAudit(audit prTerminalAuditRecorder, org string, ob
 	}
 }
 
+// recordWriteAudit is the typed audit sink (#9587) for every hive-mediated
+// write: the GitHub client's attribution trail and the forge push relay
+// (#19960) both record here, so repo and target land as first-class audit
+// fields and the same entries feed the lifecycle timeline and the agent card.
+func (b *boot) recordWriteAudit(rec github.AuditRecord) {
+	if b.dashSrv == nil || b.cfg == nil {
+		return
+	}
+	b.dashSrv.AuditLogRecord("system", rec.Action, rec.Detail, rec.Agent, rec.Repo, rec.Target)
+	recordLifecycleFromAudit(b.dashSrv, b.cfg.Project.Org, rec)
+	b.dashSrv.ApplyPRTerminalAudit(rec)
+	// #10927/#10933: the agent card's "what is it on" and stale warning
+	// read each agent's last hive-mediated write.
+	dashboard.RecordAgentLastAction(rec, time.Now())
+	// A PR the hive merged or closed itself leaves the tracker and the
+	// governor's cached snapshot now, instead of waiting for GitHub's
+	// `closed` delivery to come back round through the hub.
+	evictHiveClosedPR(b.dashSrv, rec, time.Now())
+	// #18493: a PR the hive merged or closed releases its topic claim.
+	if state := topicStateForAudit(rec.Action); state != "" {
+		releaseTopicClaimsForPR(b.beadStores, rec.Repo, rec.Target, state, b.logger)
+	}
+}
+
 // evictHiveClosedPR removes a pull request from the tracker and the cached
 // actionable snapshot the moment the hive records having merged or closed it
 // (AuditActionPRMerged / AuditActionPRClosed). The audit record is the one
@@ -684,9 +892,9 @@ func evictHiveClosedPR(srv *dashboard.Server, rec github.AuditRecord, now time.T
 func (b *boot) writebackGate() *writeback.Gate {
 	b.writebackOnce.Do(func() {
 		deps := b.cfg.WritebackGateDeps()
-		deps.Config = func() writeback.Config { return b.cfg.Writeback }
 		deps.Logger = b.logger
-		b.writeback = writeback.New(b.cfg.Writeback, deps, writebackStatePath())
+		b.writeback = writeback.New(b.cfg.WritebackPolicy(), deps, writebackStatePath())
+		bindForgeStageGate(b.cfg, b.writeback)
 		for _, repo := range b.cfg.Project.Repos {
 			b.writeback.ObserveRepo(repo)
 		}
@@ -711,4 +919,15 @@ func (b *boot) observeWritebackRepos() {
 	for _, repo := range b.cfg.Project.Repos {
 		g.ObserveRepo(repo)
 	}
+}
+
+// trackerKeyPrefixes lists the project keys of the configured Jira and
+// Linear work sources.
+func (b *boot) trackerKeyPrefixes() []string {
+	ws := b.cfg.Governor.WorkSource
+	keys := append([]string(nil), ws.Jira.ProjectKeys...)
+	for _, t := range ws.Linear.Teams {
+		keys = append(keys, t.Key)
+	}
+	return keys
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -186,6 +187,7 @@ func (s *Server) handleKnowledgeList(w http.ResponseWriter, r *http.Request) {
 		facts = knowledge.FilterByLifecycle(all, includeStates)
 	}
 	facts = filterFactsByAllTags(facts, splitCSV(r.URL.Query().Get("tag")))
+	facts = s.filterHiddenInboxFacts(r, facts)
 	// Search merges multiple stores; impose a stable order before slicing pages.
 	sort.SliceStable(facts, func(i, j int) bool {
 		if facts[i].Layer != facts[j].Layer {
@@ -327,6 +329,7 @@ func (s *Server) handleKnowledgeExport(w http.ResponseWriter, r *http.Request) {
 	// The export seeds contributor agents' startup context, so it carries
 	// approved knowledge only, whoever asks (#14546).
 	facts := knowledge.FilterByLifecycle(s.deps.Knowledge.SearchAllWithVaults(s.deps.Ctx, "", "", 0), nil)
+	facts = s.filterHiddenInboxFacts(r, facts)
 
 	grouped := make(map[string][]knowledge.Fact)
 	for _, f := range facts {
@@ -527,12 +530,43 @@ func (s *Server) handleKnowledgeSearch(w http.ResponseWriter, r *http.Request) {
 		results = knowledge.FilterByLifecycle(s.deps.Knowledge.SearchAllWithVaults(s.deps.Ctx, query, typeFilter, limit), includeStates)
 	}
 
+	results = s.filterHiddenInboxFacts(r, results)
 	jsonResponse(w, map[string]interface{}{
 		"query":   query,
 		"tag":     tagFilter,
 		"count":   len(results),
 		"results": results,
 	})
+}
+
+// filterHiddenInboxFacts drops Knowledge facts that back an Inbox item the
+// caller may not see, so a private item cannot resurface through Knowledge.
+func (s *Server) filterHiddenInboxFacts(r *http.Request, facts []knowledge.Fact) []knowledge.Fact {
+	if len(facts) == 0 {
+		return facts
+	}
+	hidden, resolved := s.inboxHiddenFactSlugs(r)
+	return factsAfterInboxHidden(facts, hidden, resolved)
+}
+
+// factsAfterInboxHidden removes facts whose slug backs a hidden Inbox item.
+// When inbox visibility could not be resolved (resolved false) it returns
+// nothing: fail closed rather than expose facts that may be private.
+func factsAfterInboxHidden(facts []knowledge.Fact, hidden map[string]bool, resolved bool) []knowledge.Fact {
+	if !resolved {
+		return []knowledge.Fact{}
+	}
+	if len(hidden) == 0 {
+		return facts
+	}
+	out := make([]knowledge.Fact, 0, len(facts))
+	for _, f := range facts {
+		if hidden[strings.TrimSpace(f.Slug)] {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 // handleKnowledgeHealth reports per-layer health plus the kick primer
@@ -624,14 +658,9 @@ func (s *Server) handleKnowledgeLayer(w http.ResponseWriter, r *http.Request) {
 	const gitSourcePrefix = "git_source:"
 	if strings.HasPrefix(layer, gitSourcePrefix) {
 		name := strings.TrimPrefix(layer, gitSourcePrefix)
-		store := s.deps.Knowledge.GetGitSourceStore(name)
-		if store == nil {
-			jsonResponse(w, map[string]interface{}{"layer": layer, "count": 0, "facts": []interface{}{}})
-			return
-		}
-		facts := knowledge.FilterByLifecycle(store.ListPages(typeFilter), includeStates)
-		for i := range facts {
-			facts[i].Layer = knowledge.LayerType(layer)
+		facts := knowledge.FilterByLifecycle(s.deps.Knowledge.GitSourceFacts(name, typeFilter), includeStates)
+		if facts == nil {
+			facts = []knowledge.Fact{}
 		}
 		jsonResponse(w, map[string]interface{}{
 			"layer": layer,
@@ -662,7 +691,13 @@ func (s *Server) handleKnowledgeFact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slug := r.PathValue("slug")
-	fact, err := s.deps.Knowledge.ReadFact(s.deps.Ctx, slug)
+	layer := knowledge.LayerType(r.PathValue("layer"))
+	var fact *knowledge.Fact
+	if layer == "all" {
+		fact, err = s.deps.Knowledge.ReadFact(s.deps.Ctx, slug)
+	} else {
+		fact, err = s.deps.Knowledge.ReadFactInLayer(s.deps.Ctx, layer, slug)
+	}
 	if err != nil || fact == nil {
 		jsonError(w, "fact not found", http.StatusNotFound)
 		return
@@ -724,6 +759,10 @@ func (s *Server) handleKnowledgeCreate(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusBadRequest
 		case errors.Is(err, knowledge.ErrFactExists):
 			status = http.StatusConflict
+		case errors.Is(err, knowledge.ErrReadOnlyLayer):
+			status = http.StatusBadRequest
+		case errors.Is(err, knowledge.ErrReservedChannel):
+			status = http.StatusBadRequest
 		}
 		jsonError(w, err.Error(), status)
 		return
@@ -794,9 +833,20 @@ func (s *Server) handleKnowledgePromote(w http.ResponseWriter, r *http.Request) 
 
 	result := s.deps.Knowledge.PromoteFact(s.deps.Ctx, req)
 	if !result.Success {
-		fact, err := s.deps.Knowledge.VaultFact(req.Slug)
+		var fact *knowledge.Fact
+		var err error
+		switch {
+		case strings.HasPrefix(string(req.FromLayer), "vault:"):
+			fact, err = s.deps.Knowledge.ReadFactInLayer(s.deps.Ctx, req.FromLayer, req.Slug)
+		case knowledge.IsUpwardPromotion(req.FromLayer, req.ToLayer) && !slices.Contains(s.deps.Knowledge.Layers(), req.FromLayer):
+			fact, err = s.deps.Knowledge.VaultFactInScope(req.FromLayer, req.Slug)
+		}
 		if err != nil || fact == nil {
 			jsonError(w, result.Error, http.StatusBadRequest)
+			return
+		}
+		if !knowledge.IsUpwardPromotion(fact.Layer, req.ToLayer) {
+			jsonError(w, "promotion only flows upward", http.StatusBadRequest)
 			return
 		}
 		syncReq := knowledge.ObsidianSyncRequest{
@@ -1256,6 +1306,9 @@ func (s *Server) handleGitSourcesDisconnect(w http.ResponseWriter, r *http.Reque
 		filtered = append(filtered, gs)
 	}
 	s.deps.Config.Knowledge.GitSources = filtered
+	// Remember the disconnect: with git_sources now possibly empty, the
+	// boot seed would otherwise re-add the primary repo's knowledge dir.
+	s.deps.Config.Knowledge.GitSourcesDisconnected = true
 	if err := s.saveConfig(); err != nil {
 		s.logger.Error("failed to persist config after git source disconnect", "error", err)
 	}

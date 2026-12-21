@@ -86,8 +86,65 @@ func TestDashboardInternalImportCountRatchet(t *testing.T) {
 	// subpackage, the hive-mx delivery contract) behind the email-in routes
 	// (hivecommons/hive#18395), plus pkg/repoagents, the .hive/agents/
 	// discoverer behind the /api/agents/discovered approval routes
-	// (hivecommons/hive#18491).
-	const maxDashboardInternalImports = 74
+	// (hivecommons/hive#18491), plus pkg/buildcontains, the dependency-free
+	// ancestry resolver shared with the hub behind GET /api/version/contains
+	// (hivecommons/hive#18915), plus pkg/netguard, the stdlib-only address
+	// classifier behind isPrivateURL that the hub shares so the two copies
+	// cannot drift (hivecommons/hive#18991), plus pkg/gfi, the umbrella and
+	// owner-only classifier the contributor queue gates and the tracker-row
+	// pill share so the two cannot disagree (hivecommons/hive#19078), plus
+	// pkg/askai, the Ask AI help service and hub-relay client shared with the
+	// hub so consent, limits and filtering cannot drift (hivecommons/hive#19183),
+	// plus pkg/auditchain, the dependency-free hash-chain leaf the /data/audit.jsonl
+	// writer seals rows with and `hive audit-verify` checks them with, so the
+	// two hash identically (hivecommons/hive#19439), plus pkg/atomicfile, the
+	// stdlib-only leaf the merged ledger persists through so its temp-file +
+	// fsync + rename write cannot drift from every other store's
+	// (hivecommons/hive#20136), plus pkg/reviewrules, the leaf whose VaultDir
+	// names the review-rules channel the ACMM cross-session-knowledge credit
+	// counts approved reviewer rules from, so it reads the same vault the
+	// review-feedback sweep writes (hivecommons/hive#20128), plus pkg/holdguard
+	// so dashboard releases record the reviewed head in the same ledger used
+	// by the governor (hivecommons/hive#20164), plus pkg/taskworkflow, whose
+	// engine, store and token store the /api/task-workflows handlers answer
+	// from once SetTaskWorkflows hands them over (hivecommons/hive#20645),
+	// plus pkg/apphealth, whose permission requirement table and App settings
+	// URL the App permission preflight banners share with the 412 remedy, so
+	// the two cannot drift (hivecommons/hive#22441), plus pkg/autobalance,
+	// whose queue-effect classes, Drain mode state and deterministic
+	// suggestion pass the /api/producers/hold and /api/flow-balance handlers
+	// answer from, so the producer policy cannot drift from the balancer
+	// (hivecommons/hive#22459), plus pkg/consolediag, the contributor console
+	// diagnostics store whose one read serves the dashboard view, the
+	// dashboard download and the admin MCP log_read, so the three cannot
+	// drift (hivecommons/hive#22612), plus pkg/cipressure, whose published
+	// closeness facts rank the contribute hub's fix queue while a repo's CI
+	// is saturated (hivecommons/hive#22651), plus pkg/dashboard/skin, whose
+	// built-in skins (the theme presets wrapped as hive/<id>) the /api/skins
+	// and /api/skin.css handlers list and compile; theme types and CSS still
+	// reach the dashboard through pkg/config (hivecommons/hive#22993), plus
+	// pkg/skinlib for the verified-install store behind the marketplace
+	// install, rollback and auto-update routes, plus pkg/spoke for the
+	// Ed25519 skin-signature contract those installs verify (RFC #22969),
+	// plus pkg/dashboard/theme, whose ModeTokens export gives /api/widget/skin
+	// the same per-mode token values theme.CSS writes so the Übersicht widget
+	// renders the look identically outside the dashboard document, plus
+	// pkg/dashboard/ubersichtwidget for the canonical widget source the
+	// /api/widget/export route bakes a minted token into (RFC #22969 S-51),
+	// plus pkg/spekmarker, whose Parse/Format let Publish spec keep the
+	// spek:publish provenance marker in the canonical form the claim and
+	// stage paths read (hivecommons/hive#23558), plus
+	// pkg/dashboard/linuxwidget for the KDE Plasma and GNOME widget packages
+	// /api/widget/export builds for a Linux desktop target, each with its own
+	// named widget key
+	// (hivecommons/hive#23679), plus pkg/actortrail, the leaf that turns the
+	// claim ledger's trail and role-credit markers into the ordered
+	// decomposer/consolidator/worker stage list the tracker row and the
+	// pipeline stage view render (hivecommons/hive#23935), plus pkg/prnotice,
+	// the durable operator-notice store the PR notification preference and
+	// follow routes write through Dependencies.PRNoticeStore
+	// (hivecommons/hive#25216).
+	const maxDashboardInternalImports = 96
 
 	entries, err := os.ReadDir(".")
 	if err != nil {

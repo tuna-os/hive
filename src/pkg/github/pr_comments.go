@@ -90,9 +90,20 @@ type rawPRComment struct {
 	AuthorAssociation string              `json:"authorAssociation"`
 	State             string              `json:"state,omitempty"`
 	Author            *rawPRCommentAuthor `json:"author"`
+	// Commit is the commit a review was submitted on; only the feedback
+	// query (pr_feedback.go) asks for it, and only on reviews.
+	Commit *rawPRReviewCommit `json:"commit,omitempty"`
+}
+
+// rawPRReviewCommit is the commit a review was submitted on.
+type rawPRReviewCommit struct {
+	OID string `json:"oid"`
 }
 
 type rawPRCommentThread struct {
+	// ID is the review thread's GraphQL node id; only the feedback query
+	// (pr_feedback.go) asks for it.
+	ID         string `json:"id"`
 	IsResolved bool   `json:"isResolved"`
 	IsOutdated bool   `json:"isOutdated"`
 	Path       string `json:"path"`
@@ -199,11 +210,7 @@ func (c *Client) isAgentCommentAuthor(author *rawPRCommentAuthor, body string) b
 	if HasAttributionTrailer(body) {
 		return true
 	}
-	if author == nil {
-		return false
-	}
-	login := strings.TrimSpace(author.Login)
-	return login != "" && c.isHiveLogin(login)
+	return c.isHiveAuthor(author)
 }
 
 // filterHumanPRComments keeps a comment only when it is non-empty, created at

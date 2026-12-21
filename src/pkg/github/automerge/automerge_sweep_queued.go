@@ -41,9 +41,17 @@ func (c *Engine) trySweepQueuedPR(ctx context.Context, displayRepo, owner, repo 
 	if pr.GetDraft() {
 		return reject("draft")
 	}
+	if reason := c.stackedSkipReason(owner, repo, pr); reason != "" {
+		return reject(reason)
+	}
 	labels := hgithub.ExtractPRLabels(pr.Labels)
 	if !hasLabel(labels, label) {
 		return AutoMergeSweepEvent{}, "label-removed", nil
+	}
+	if reason, err := c.filedForHelpGate(ctx, owner, repo, pr); err != nil {
+		return AutoMergeSweepEvent{}, reason, err
+	} else if reason != "" {
+		return reject(reason)
 	}
 	if reason := c.humanMergeRequiredReason(pr.GetTitle(), labels); reason != "" {
 		return AutoMergeSweepEvent{}, reason, nil
@@ -58,6 +66,12 @@ func (c *Engine) trySweepQueuedPR(ctx context.Context, displayRepo, owner, repo 
 	// still open) stops the queued lane like a hold does.
 	if hasLabelFold(labels, hgithub.BlockedLabel) {
 		return reject(autoMergeReasonLabelBlocked)
+	}
+	// A sentinel alert that lands after the merger queued the PR stops the
+	// queue too: the queue approval refused it at queue time, and the other
+	// lanes refuse it at merge time (hivecommons/hive#20067).
+	if c.sentinelLabelPresent(labels) {
+		return AutoMergeSweepEvent{}, "sentinel", nil
 	}
 	if c.transport.IsExemptLabels(labels) {
 		return reject("exempt-label")
@@ -161,18 +175,24 @@ func (c *Engine) trySweepQueuedPR(ctx context.Context, displayRepo, owner, repo 
 
 	// Human-merge paths (#11038): a merger queuing the PR is not the same as
 	// a person merging it, so the queued lane honors the list too.
-	if fence := carriedFenceGate(displayRepo, pr, c.info); fence != "" {
+	if fence := c.carriedFenceGate(ctx, displayRepo, owner, repo, pr); fence != "" {
 		return AutoMergeSweepEvent{}, fence, nil
 	}
 	if humanReason, err := c.humanMergePathGate(ctx, displayRepo, owner, repo, pr); err != nil || humanReason != "" {
 		return AutoMergeSweepEvent{}, humanReason, err
 	}
+	ctx = hgithub.WithPRCommitList(ctx, owner, repo, number)
 	// A hold on an issue the PR closes outranks the merger queue, as a hold
 	// on the PR does.
 	if linkedReason, err := c.linkedIssueGate(ctx, owner, repo, pr); err != nil {
 		return AutoMergeSweepEvent{}, linkedReason, err
 	} else if linkedReason != "" {
 		return reject(linkedReason)
+	}
+	if reason, err := c.contributorDCOGate(ctx, owner, repo, pr); err != nil {
+		return AutoMergeSweepEvent{}, reason, err
+	} else if reason != "" {
+		return reject(reason)
 	}
 
 	// Approval desk (RFC #4000) for the trusted human merge-queue lane.
@@ -192,9 +212,18 @@ func (c *Engine) trySweepQueuedPR(ctx context.Context, displayRepo, owner, repo 
 		return AutoMergeSweepEvent{}, deskReason, nil
 	}
 
+	if skip, reason := c.emptyDiffMergeSkip(ctx, owner, repo, pr); skip {
+		return AutoMergeSweepEvent{}, reason, nil
+	}
+
 	requiredNative, integrationReason, integrationErr := c.routeIntegrationMerge(ctx, pr, mergeClaim)
 	if integrationReason != "" || integrationErr != nil {
 		return AutoMergeSweepEvent{}, integrationReason, integrationErr
+	}
+	// A queue approval vouches for the change, not for runs still going on
+	// its head (auto_merge.ci_awareness).
+	if reason, err := c.ciAwarenessMergeGate(ctx, owner, repo, pr, headSHA); reason != "" || err != nil {
+		return AutoMergeSweepEvent{}, reason, err
 	}
 	if serialized {
 		if requiredNative {
@@ -206,6 +235,11 @@ func (c *Engine) trySweepQueuedPR(ctx context.Context, displayRepo, owner, repo 
 				return c.queueApprovalStillHolds(ctx, owner, repo, number, head)
 			})
 	}
+	// The other lanes read the base tip of a held queue rejection in their
+	// behind check; this lane has none, so it reads it here, or a head the
+	// merge queue keeps failing on an unchanged base is queued again every
+	// 30 minutes (nativeQueueNoteRejectedBaseTip).
+	c.nativeQueueNoteRejectedBaseTip(ctx, owner+"/"+repo, pr)
 	if reason, err := c.tryNativeQueueAfterRouting(ctx, pr, mergeClaim, requiredNative); reason != "" || err != nil {
 		return AutoMergeSweepEvent{}, reason, err
 	}
@@ -229,10 +263,13 @@ func (c *Engine) trySweepQueuedPR(ctx context.Context, displayRepo, owner, repo 
 		return effects.Result{Provenance: mergeResult.GetSHA()}, nil
 	})
 	if err != nil {
+		if reason, ok := mergeGateSkipReason(err); ok {
+			return AutoMergeSweepEvent{}, reason, nil
+		}
 		if c.requiredChecksExpected(attempt, err) {
 			return AutoMergeSweepEvent{}, autoMergeReasonChecksExpected, nil
 		}
-		if refused := c.refusedMerge(attempt, err); refused != "" {
+		if refused := c.refusedMerge(ctx, attempt, err); refused != "" {
 			return AutoMergeSweepEvent{}, refused, nil
 		}
 		return AutoMergeSweepEvent{}, "merge-failed", err
@@ -425,6 +462,13 @@ func (c *Engine) commitCIForPRSkippingWith(ctx context.Context, owner, repo, bra
 	if err != nil {
 		return st, actualKnown, err
 	}
+	if prNumber > 0 {
+		// A check GitHub refused the enqueue for reads red or running here
+		// too (it failed, or a re-run has started): the remembered refusal
+		// of this head re-arms, so the enqueue is sent once the check reads
+		// green again.
+		c.forgetRequiredCheckRefusal(owner, repo, prNumber, sha, st.NotGreen)
+	}
 	if prNumber > 0 && st.HeadTimeAheadBy > 0 {
 		c.info("automerge head time ahead of host clock; min_head_age not evaluable from it, measured from first observation", "repo", owner+"/"+repo, "pr", prNumber,
 			"sha", sha, "ahead_by", st.HeadTimeAheadBy.Round(time.Second), "green", st.Green, "reason", st.Reason)
@@ -439,6 +483,7 @@ func (c *Engine) commitCIForPRSkippingWith(ctx context.Context, owner, repo, bra
 	if prNumber > 0 {
 		c.noteStageRedChecks(owner, repo, prNumber, sha, st.FailingNonRequired)
 		c.noteStageDCOGate(owner, repo, prNumber, sha, required, st.Observed)
+		c.rememberDCOGate(owner, repo, prNumber, sha, required, st.Observed)
 	}
 	if configKnown && actualKnown {
 		c.warnRequiredChecksMismatch(owner, repo, configRequired, actualRequired, st.Observed)
@@ -623,6 +668,17 @@ func (c *Engine) mergeQueueBaseKnown(owner, repo, base string) bool {
 // brackets it with a merge attempt (hivecommons/hive#15245) so the tracker
 // shows "Merging" for the call's duration and a refusal's reason after.
 func (c *Engine) executeMergeEffect(ctx context.Context, claim effects.Claim, owner, repo string, number int, head string, merge func(context.Context) (effects.Result, error)) (effects.Result, error) {
+	// The last word before any engine merge: an open change request from a
+	// writer refuses it, read now rather than from the sweep's snapshot
+	// (hivecommons/hive#20067). Callers map the refusal onto a skip reason.
+	if err := c.gateChangesRequested(ctx, owner, repo, number, hgithub.ChangesRequestedGateActionMerge); err != nil {
+		return effects.Result{}, err
+	}
+	// Never onto a person's PR branch (hivecommons/hive#20635): a PR stacked
+	// on a person's PR head is refused, read now for the same reason.
+	if err := c.gatePersonPRBase(ctx, owner, repo, number); err != nil {
+		return effects.Result{}, err
+	}
 	original := merge
 	merge = func(ctx context.Context) (effects.Result, error) {
 		if err := hgithub.VerifyDestinationMerge(ctx, c.gh, owner, repo, number, head); err != nil {

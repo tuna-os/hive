@@ -99,17 +99,25 @@ const (
 // searched and nothing came back, one WebUnavailableSource snippet says
 // whether the search was down or empty.
 func (w WebRetriever) Retrieve(ctx context.Context, query string, _ []string, limit int) []Snippet {
+	hits, _ := w.RetrieveOutcome(ctx, query, nil, limit)
+	return hits
+}
+
+// RetrieveOutcome implements OutcomeRetriever: a search service that did
+// not answer (or none of whose engines did) is unavailable, not a miss; a
+// search that answered with nothing is a miss.
+func (w WebRetriever) RetrieveOutcome(ctx context.Context, query string, _ []string, limit int) ([]Snippet, Outcome) {
 	if w.BaseURL == "" || limit <= 0 {
-		return nil
+		return nil, OutcomeSkipped
 	}
 	c, blocked := w.Guard.check(query)
 	if blocked != "" {
 		logWebBlocked(w.Logger, webSource, blocked)
-		return nil
+		return nil, OutcomeSkipped
 	}
 	if place, ok := weatherPlace(c.Query); ok && place == "" && w.Direct != nil {
 		// No place was named: nothing to search for, she asks where.
-		return []Snippet{needsPlaceSnippet()}
+		return []Snippet{needsPlaceSnippet()}, OutcomeHit
 	}
 	direct := make(chan []Snippet, 1)
 	if w.Direct != nil {
@@ -117,12 +125,34 @@ func (w WebRetriever) Retrieve(ctx context.Context, query string, _ []string, li
 	} else {
 		direct <- nil
 	}
+	if _, _, isTravel := travelPlaces(c.Query); isTravel && w.Direct != nil {
+		// A distance answer is a computation from two geocoded places:
+		// search pages are distances between other places, so they are not
+		// offered as a substitute.
+		if got := <-direct; len(got) > 0 {
+			return got, OutcomeHit
+		}
+		return []Snippet{distanceUnavailableSnippet()}, OutcomeUnavailable
+	}
+	if _, isWeather := weatherPlace(c.Query); isWeather && w.Direct != nil {
+		// A weather answer is live data or nothing: search pages are
+		// cached forecasts of other days and contradict each other, so
+		// they are never offered as current conditions.
+		if got := <-direct; len(got) > 0 {
+			return got, OutcomeHit
+		}
+		return []Snippet{unavailableSnippet()}, OutcomeUnavailable
+	}
 	hits, note := w.search(ctx, c.Query, limit)
 	out := append(<-direct, hits...)
 	if len(out) == 0 {
-		return []Snippet{{Source: WebUnavailableSource, Title: "Web search", Text: note}}
+		outcome := OutcomeMiss
+		if note == webNoteDown || note == webNoteDead {
+			outcome = OutcomeUnavailable
+		}
+		return []Snippet{{Source: WebUnavailableSource, Title: "Web search", Text: note}}, outcome
 	}
-	return out
+	return out, OutcomeHit
 }
 
 // search runs one SearXNG query: GET /search?format=json&q=... It returns
@@ -154,6 +184,7 @@ func (w WebRetriever) search(ctx context.Context, query string, limit int) ([]Sn
 			Source: webSource + " " + sanitize(link.Host),
 			Title:  clip(title, maxSnippetRunes),
 			Text:   clip(text, maxSnippetRunes) + " (" + clip(sanitize(link.String()), maxSnippetRunes) + ")",
+			URL:    link.String(),
 		})
 	}
 	for _, b := range sr.Infoboxes {

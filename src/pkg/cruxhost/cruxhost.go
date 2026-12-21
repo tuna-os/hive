@@ -39,10 +39,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/api/callback"
-	"github.com/hivecommons/hive/crux/effects"
-	"github.com/hivecommons/hive/crux/toolapprove"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/agentmode"
+	"github.com/hivecommons/crux/api/callback"
+	"github.com/hivecommons/crux/effects"
+	"github.com/hivecommons/crux/toolapprove"
 )
 
 // InstallationTokenTTL is the lifetime GitHub gives an installation access
@@ -52,7 +53,7 @@ const InstallationTokenTTL = time.Hour
 // TokenScoper is *github.AppAuth's ScopedTokenForRepos. repos are bare
 // repository names; empty means installation-wide.
 type TokenScoper interface {
-	ScopedTokenForRepos(ctx context.Context, tier string, repos []string) (string, error)
+	ScopedTokenForRepos(ctx context.Context, tier agentmode.TokenTier, repos []string) (string, error)
 }
 
 // RESTAccounting is cmd/hive's githubRESTAccounting (and
@@ -108,14 +109,20 @@ type RepoAutoMergeResolver func(repo string) bool
 // Deps is what hive has. Nil fields are capabilities this hive does not
 // provide.
 type Deps struct {
-	Tokens       TokenScoper
-	REST         RESTAccounting
-	Usage        UsageSink
-	Canary       CanaryScanner
-	Text         TextScanner
-	Conditions   ConditionReporter
-	Linear       LinearResolver
-	PullRequests PRCreator
+	Tokens            TokenScoper
+	REST              RESTAccounting
+	Usage             UsageSink
+	InferenceActivity func() map[string]time.Time
+	Canary            CanaryScanner
+	Text              TextScanner
+	Conditions        ConditionReporter
+	Linear            LinearResolver
+	PullRequests      PRCreator
+	// RepoPRRefusal is the per-repo open-PRs gate CreatePR asks first: why a
+	// new PR may not open in repo, or "" when it may. The callback request
+	// names no agent, so a workflow_only repo refuses here (fail closed).
+	// Nil allows every repo.
+	RepoPRRefusal func(repo string) string
 	// Policy and RepoAutoMerge back the policy routes (#14138 stage 4);
 	// Policy nil means the capability is absent. RepoAutoMerge nil with a
 	// Policy answers the per-repo call not_configured.
@@ -135,13 +142,30 @@ type Deps struct {
 	// in-process "mint off" contract.
 	Mint AgentMintIssuer
 	Bob  BobResolver
+	// Knowledge is the hive's mid-task knowledge adviser behind POST
+	// /v1/knowledge/advise (hivecommons/hive#17157); nil means the capability
+	// is absent. Even when set, the capability exists only while its Enabled
+	// reports true (knowledge.sidecar_advise, default off).
+	Knowledge KnowledgeAdviseService
+}
+
+// KnowledgeAdviseService answers a sidecar runtime's mid-task knowledge
+// requests. Enabled is read on every request and on every policy snapshot, so
+// a config reload turns the route on or off without a restart; while it is
+// false the route answers 404 not_configured and the capability is not
+// advertised. The checks that make the exchange safe (agent and kick
+// identity, request limits, rate limits) belong to the implementation; it
+// reports them as callback.ErrForbidden, ErrInvalidRequest and ErrRateLimited.
+type KnowledgeAdviseService interface {
+	Enabled() bool
+	AdviseKnowledge(ctx context.Context, req callback.KnowledgeAdviseRequest) (callback.KnowledgeAdviseResponse, error)
 }
 
 // AgentMintIssuer is crux.AgentMintIssuer restated so cruxhost does not
 // import crux/agent.
 type AgentMintIssuer interface {
 	Enabled() bool
-	MintAgentToken(agentName, tier string) (string, error)
+	MintAgentToken(agentName string, tier agentmode.TokenTier) (string, error)
 }
 
 // BobResolver returns the Bob API key and its source ("file:<path>",
@@ -156,13 +180,14 @@ type Capabilities struct {
 }
 
 var (
-	_ callback.Capabilities    = (*Capabilities)(nil)
-	_ callback.Configured      = (*Capabilities)(nil)
-	_ callback.PolicySource    = (*Capabilities)(nil)
-	_ callback.InferenceRouter = (*Capabilities)(nil)
-	_ callback.EffectBoundary  = (*Capabilities)(nil)
-	_ callback.AgentMinter     = (*Capabilities)(nil)
-	_ callback.BobCredentials  = (*Capabilities)(nil)
+	_ callback.Capabilities      = (*Capabilities)(nil)
+	_ callback.Configured        = (*Capabilities)(nil)
+	_ callback.PolicySource      = (*Capabilities)(nil)
+	_ callback.InferenceRouter   = (*Capabilities)(nil)
+	_ callback.EffectBoundary    = (*Capabilities)(nil)
+	_ callback.AgentMinter       = (*Capabilities)(nil)
+	_ callback.BobCredentials    = (*Capabilities)(nil)
+	_ callback.KnowledgeAdvisers = (*Capabilities)(nil)
 )
 
 // New builds the capability set over deps.
@@ -196,14 +221,26 @@ func (c *Capabilities) Configured(capability string) bool {
 		return c.deps.Policy != nil
 	case callback.CapabilityInferenceRoutes:
 		return c.deps.Inference != nil
+	case callback.CapabilityInferenceActivity:
+		return c.deps.InferenceActivity != nil
 	case callback.CapabilityEffects:
 		return c.deps.Mutation != nil
 	case callback.CapabilityAgentMint:
 		return c.deps.Mint != nil
 	case callback.CapabilityBob:
 		return c.deps.Bob != nil
+	case callback.CapabilityKnowledgeAdvise:
+		return c.knowledgeAdviseOn()
 	}
 	return false
+}
+
+// InferenceActivity reads the proxy snapshot for the sidecar runtime.
+func (c *Capabilities) InferenceActivity(context.Context) (map[string]time.Time, error) {
+	if c.deps.InferenceActivity == nil {
+		return nil, callback.ErrNotConfigured
+	}
+	return c.deps.InferenceActivity(), nil
 }
 
 // Handler is the callback HTTP handler for deps: the thing hive mounts.
@@ -225,7 +262,7 @@ func (c *Capabilities) MintToken(ctx context.Context, req callback.MintTokenRequ
 	if name := bareRepo(req.Repo); name != "" {
 		repos = append(repos, name)
 	}
-	tok, err := c.deps.Tokens.ScopedTokenForRepos(ctx, req.Tier, repos)
+	tok, err := c.deps.Tokens.ScopedTokenForRepos(ctx, agentmode.TokenTier(req.Tier), repos)
 	if err != nil {
 		return callback.MintTokenResponse{}, fmt.Errorf("mint token for %q: %w", req.Agent, err)
 	}
@@ -375,7 +412,7 @@ func (c *Capabilities) MintAgentToken(_ context.Context, req callback.AgentMintR
 	if !c.deps.Mint.Enabled() {
 		return callback.AgentMintResponse{}, nil
 	}
-	tok, err := c.deps.Mint.MintAgentToken(req.Agent, req.Tier)
+	tok, err := c.deps.Mint.MintAgentToken(req.Agent, agentmode.TokenTier(req.Tier))
 	if err != nil {
 		return callback.AgentMintResponse{}, fmt.Errorf("mint agent token for %q: %w", req.Agent, err)
 	}
@@ -395,6 +432,11 @@ func (c *Capabilities) BobCredential(context.Context) (callback.BobCredential, e
 func (c *Capabilities) CreatePR(ctx context.Context, req callback.CreatePRRequest) (callback.CreatePRResponse, error) {
 	if c.deps.PullRequests == nil {
 		return callback.CreatePRResponse{}, callback.ErrNotConfigured
+	}
+	if c.deps.RepoPRRefusal != nil {
+		if reason := c.deps.RepoPRRefusal(req.Repo); reason != "" {
+			return callback.CreatePRResponse{}, fmt.Errorf("%w: pull request refused: %s", callback.ErrForbidden, reason)
+		}
 	}
 	res, err := c.deps.PullRequests.CreatePR(ctx, req.Repo, req.Head, req.Base, req.Title, req.Body)
 	if err != nil {
@@ -418,7 +460,24 @@ func (c *Capabilities) Policy(context.Context) (callback.Policy, error) {
 	}
 	p := c.deps.Policy()
 	p.RepoAutoMerge = c.deps.RepoAutoMerge != nil
+	p.KnowledgeAdvise = c.knowledgeAdviseOn()
 	return p, nil
+}
+
+// knowledgeAdviseOn reports whether POST /v1/knowledge/advise is being
+// served right now.
+func (c *Capabilities) knowledgeAdviseOn() bool {
+	return c.deps.Knowledge != nil && c.deps.Knowledge.Enabled()
+}
+
+// AdviseKnowledge is callback.KnowledgeAdvisers.AdviseKnowledge. A hive whose
+// knowledge.sidecar_advise is off answers not_configured, as one with no
+// adviser at all.
+func (c *Capabilities) AdviseKnowledge(ctx context.Context, req callback.KnowledgeAdviseRequest) (callback.KnowledgeAdviseResponse, error) {
+	if !c.knowledgeAdviseOn() {
+		return callback.KnowledgeAdviseResponse{}, callback.ErrNotConfigured
+	}
+	return c.deps.Knowledge.AdviseKnowledge(ctx, req)
 }
 
 // RepoAutoMergeEnabled answers the per-repository auto-merge switch.

@@ -72,9 +72,15 @@ const (
 	GlossaryNotMergedYet   = "not-merged-yet"
 	GlossaryNotClosedYet   = "not-closed-yet"
 	GlossaryNoNewCommit    = "no-new-commit"
-	GlossarySelfDecision   = "self-decision-read-as-changes"
-	GlossaryEffectUnknown  = "effect-unknown"
-	GlossaryHumanMerge     = "human-merge" // 090: no lane vouches for the author (hivecommons/hive#15078)
+	// Author-lane reasons for a recorded direction: who was told, and what
+	// the lane last did (hivecommons/hive#24094 / #24152).
+	GlossaryAuthorLaneWaiting   = "author-lane-waiting"
+	GlossaryAuthorLaneFailed    = "author-lane-failed"
+	GlossaryAuthorLaneMissing   = "author-lane-missing"
+	GlossaryAuthorLaneNewCommit = "author-lane-new-commit"
+	GlossarySelfDecision        = "self-decision-read-as-changes"
+	GlossaryEffectUnknown       = "effect-unknown"
+	GlossaryHumanMerge          = "human-merge" // 090: no lane vouches for the author (hivecommons/hive#15078)
 	// Adoption-execution reasons (hivecommons/hive#15188): what the
 	// adoption engine did with a recorded adopt-supersede.
 	GlossaryWorkflowPath      = "workflow-path"
@@ -89,10 +95,12 @@ var glossary = []GlossaryEntry{
 	// Rules — why the delegate chose what it chose.
 	{Slug: RuleContributorOffline, Kind: GlossaryRule, Plain: "the author hasn't been reachable since the nudge",
 		Detail: "The PR's author (or their clanker or hive) has been offline since the hive nudged them, so the hive takes the work over instead of waiting. The decision itself names which: the author's clanker, a connected hive, or the author."},
+	{Slug: RuleCoveredByOtherPR, Kind: GlossaryRule, Plain: "a person's or the hive's PR already covers the issue; closed as a duplicate, not adopted",
+		Detail: "Another open PR from a person or from the hive covers the same issue (or a person or the hive holds a live claim on it). Adoption takes over work a contributor abandoned, and this work is not abandoned, so the hive closes the contributor PR as a duplicate with a thank-you note and credit instead of opening a copy beside it. Green first, then earlier-opened only breaks ties between PRs of equal trust."},
 	{Slug: RuleAlreadyFixed, Kind: GlossaryRule, Plain: "the issue was already fixed by a merged PR; closed as superseded",
 		Detail: "The issue this PR fixes is already closed and a merged PR closed it (or a merged PR declares it supersedes this one), so nothing is left to deliver. The hive closes the PR as superseded with a note naming the merging PR; it never adopts it."},
-	{Slug: RuleMergeableAsIs, Kind: GlossaryRule, Plain: "mergeable and green as it is; handed to the merge queue",
-		Detail: "The head is mergeable with green CI, so no adoption is needed: the hive approves it and the merge queue takes it as it is."},
+	{Slug: RuleMergeableAsIs, Kind: GlossaryRule, Plain: "mergeable and green; approved as it is, no adoption",
+		Detail: "The head is mergeable with green CI, so no adoption is needed: the hive approves it as it is, and it merges by the repo's merge path — the merge queue where the hive merges, a person where the repo's auto-merge is off."},
 	{Slug: RuleRebaseThenMerge, Kind: GlossaryRule, Plain: "only conflicts block it; a rebase then merge",
 		Detail: "Conflicts are the only blocker. The unattended rebase-then-merge path lands with hivecommons/hive#15104; until then the ladder records this rung and moves on."},
 	{Slug: RuleReturnToContributor, Kind: GlossaryRule, Plain: "the author's clanker or hive is connected; returned to them with the fix list",
@@ -107,8 +115,14 @@ var glossary = []GlossaryEntry{
 		Detail: "The hive adopted this PR in place, but the reviewer's finding is the security review's. That policy call is a person's: read the finding and reply /hive decision with the instruction for the hive's fixer, or close the PR."},
 	{Slug: RuleAdoptedPushRefused, Kind: GlossaryRule, Plain: "the hive adopted this PR but cannot push its branch",
 		Detail: "The hive adopted this PR, but it cannot push the branch: it recorded fork-rehome-refused, the fork allows no maintainer edits or the PR changes workflow files, or its fixer reported the push was refused. The author is offline, so a person pushes the fix or closes the PR."},
+	{Slug: RuleAbandonedStale, Kind: GlossaryRule, Plain: "the PR went quiet past the abandon threshold; close it as stale or take it over",
+		Detail: "A contributor PR parked waiting on its author (071) or on an adoption the hive could not push (085) has had no push, comment or review from anyone but the hive for longer than governor.labels.stage.abandon_after. Nothing the hive can do moves it. The hive recommends closing it as stale, with a note on how to reopen, or a person taking it over; it never closes or takes it over on its own."},
+	{Slug: RuleForkGuard, Kind: GlossaryRule, Plain: "only a fork-guarded check is red; a maintainer's step, not the author's or the hive's fixer's",
+		Detail: "Every red check on this fork PR refuses it only because its head is in a fork, and nothing else is owed. Neither the author nor the hive's fixer can turn such a check green, since both push to the fork's branch, so the hive hands the PR to neither. It recommends that a maintainer review the change, then do what the check's own message asks (run or admit it for this head, or push the branch to the base repository), or close the PR. The PR stays parked. When other items are owed too, they go to their owner as usual and the direction names the fork-guarded check as the maintainer's step after them."},
 	{Slug: RuleReturnToAuthor, Kind: GlossaryRule, Plain: "a person pushed this PR; the hive asked them, not adopted it",
 		Detail: "The PR was pushed by a person (author/human or one of this hive's owners), so the hive never adopts it. It told the author by name what to fix (rebase, sign-off, CI) and relayed the reviewer's question."},
+	{Slug: RuleHumanOnly, Kind: GlossaryRule, Plain: "only a person can answer this; the hive keeps it parked for the owner",
+		Detail: "The ask is a person's alone: a security review routed the change to a person, or the issue carries the human-only marker or label. A default approve would hand it to an agent that cannot act on it, so the hive labels it needs-owner and leaves it parked until a person decides or closes it."},
 	{Slug: "owner-only", Kind: GlossaryRule, Plain: "only the hive owner can do this",
 		Detail: "This needs a secret, token or organization permission that only the hive owner holds; the hive cannot do it for you.", Aliases: []string{"owner_only"}},
 	{Slug: RuleOnePRPerIssue, Kind: GlossaryRule, Plain: "two PRs fix the same issue; the merge queue keeps one",
@@ -153,6 +167,10 @@ var glossary = []GlossaryEntry{
 		Detail: "The issue asks its owner to choose between options and recommends one. The hive went with the recommended option and named it in the recorded decision, so the agent that claims the issue builds that option, not one it picks itself."},
 	{Slug: RuleCompetingOptions, Kind: GlossaryRule, Plain: "the issue asks a person to choose between options; the hive does not pick",
 		Detail: "The issue offers competing options and recommends none. Choosing between them is the owner's call, so the hive did not decide: use Give direction to name the option, or reply `/hive decision <option>` on the issue."},
+	{Slug: RuleCIPending, Kind: GlossaryRule, Plain: "CI is still running on this branch; nothing to decide yet",
+		Detail: "The pull request's checks have not finished and none has failed, so there is no fix to ask for and no green head to approve. The hive writes nothing and leaves it parked; decide again once the checks finish."},
+	{Slug: RuleMidFlight, Kind: GlossaryRule, Plain: "checks or review are still running on this branch's current head; nothing decided",
+		Detail: "CI is running, or the review of the current head is queued or unfinished, so a decision now would rest on a head nobody has finished checking. The hive writes nothing; decide once CI and review finish on that head."},
 	{Slug: "default-approve", Kind: GlossaryRule, Plain: "no special rule applies; the hive took its own recommendation",
 		Detail: "No owner rule singles this issue out, so the hive went with its own recommendation — the reversible choice that keeps work moving."},
 	{Slug: "default-release", Kind: GlossaryRule, Plain: "no special rule applies; a green branch is approved",
@@ -234,7 +252,9 @@ var glossary = []GlossaryEntry{
 		Aliases: []string{"label:needs-human", "requires_human"}},
 	{Slug: GlossaryWorkflowPath, Kind: GlossaryReason, Plain: "the PR edits .github/workflows; the hive's App lacks the `workflows` permission, so it cannot adopt it",
 		Detail:  "The PR changes files under .github/workflows. The hive's GitHub App has no `workflows` permission, so the adoption fence refuses to publish those edits from the hive. Grant the App the `workflows` permission and re-run the decision, or have a person rebase and merge it on GitHub, or close it as superseded.",
-		Aliases: []string{"contributor-lane:workflow-path", "adoption-stalled:contributor-lane:workflow-path", "capability:workflows-permission"}},
+		Aliases: []string{"contributor-lane:workflow-path", "adoption-stalled:contributor-lane:workflow-path"}},
+	{Slug: "capability:workflows-permission", Kind: GlossaryReason, Plain: "the reporting token cannot push workflow changes",
+		Detail: "Check the GitHub App's `workflows: write` grant in App settings and the reporting agent's token tier. The trusted tier carries this permission when the App grants it."},
 	{Slug: GlossaryAdoptionExecuting, Kind: GlossaryReason, Plain: "the adoption engine is carrying it out",
 		Detail: "The decision is recorded and the adoption engine picks it up on its next stage pass (a few minutes): it pushes the commits to a hive branch and opens the hive's copy. Nothing to do yet."},
 	{Slug: GlossaryAdoptionUndone, Kind: GlossaryReason, Plain: "the hive's copy was closed without merging and the adoption was undone",
@@ -244,7 +264,7 @@ var glossary = []GlossaryEntry{
 	{Slug: GlossaryBlocker, Kind: GlossaryReason, Plain: "the hive can't do this itself",
 		Detail:  "The item is blocked on something the hive cannot do: a permission the GitHub App lacks, or a step only a person may take. No decision clears it; grant the permission (and re-check) or do the step by hand (hivecommons/hive#15099).",
 		Aliases: []string{"capability", "human-only"}},
-	{Slug: GlossaryParkLabelStuck, Kind: GlossaryReason, Plain: "stage/045-needs-decision is still on the issue; the scanner skips it until that label clears",
+	{Slug: GlossaryParkLabelStuck, Kind: GlossaryReason, Plain: "waiting for your decision; the park label is still on the issue",
 		Detail: "The hive approved the issue and applied approved-direction, but the stage/045-needs-decision park label was never removed, so the scanner still skips the issue. Lift the park (it removes the label through the hive's audited label path) or re-evaluate the issue so the stage engine re-reads it."},
 	{Slug: GlossaryStillParked, Kind: GlossaryReason, Plain: "the item is still waiting on a person",
 		Detail: "The item is still parked for a person's decision; the recorded decision did not move it."},
@@ -254,8 +274,16 @@ var glossary = []GlossaryEntry{
 		Detail: "The hive decided to close it, but it is still open; the close call did not land."},
 	{Slug: GlossaryNoNewCommit, Kind: GlossaryReason, Plain: "no new commit has been pushed",
 		Detail: "The hive gave direction, but no new commit has been pushed yet."},
+	{Slug: GlossaryAuthorLaneWaiting, Kind: GlossaryReason, Plain: "the author lane was told and has not pushed a new commit",
+		Detail: "The hive told the author lane what to change, and that lane has not pushed a new commit on this branch since. It is still the lane's to fix, so nothing is being taken over yet."},
+	{Slug: GlossaryAuthorLaneFailed, Kind: GlossaryReason, Plain: "the author lane was told but its run failed",
+		Detail: "The hive told the author lane what to change, and that lane's last run reported an error instead of a new commit. The branch is unchanged; re-run the decision or act on GitHub."},
+	{Slug: GlossaryAuthorLaneMissing, Kind: GlossaryReason, Plain: "no author lane carries a direction on this PR",
+		Detail: "The hive recorded a direction, but this PR has no author agent, clanker or fixer to carry it: a person pushed this branch, so the direction has nowhere to go. Leave a changes-requested review on GitHub or fix it by hand."},
+	{Slug: GlossaryAuthorLaneNewCommit, Kind: GlossaryReason, Plain: "a new commit landed since the ask",
+		Detail: "The author lane pushed a new commit after the direction was recorded, so the ask was carried out. Any stall is now about CI on the new head, not about the author being silent."},
 	{Slug: GlossaryHumanMerge, Kind: GlossaryReason, Plain: "no merge lane vouches for this PR's author; a maintainer merges",
-		Detail:  "The PR is ready, but its author is not a collaborator and holds no trusted or merger tier, so no merge lane vouches for them and the hive never merges it unattended. A maintainer approves it (Approve and let hive merge — hive merges on the next tick once CI is green — or Merge now as maintainer), or trusts the author under 👥 Contributors.",
+		Detail:  "The PR is ready, but its author is not a collaborator and holds no trusted or merger tier, so no merge lane vouches for them and the hive never merges it unattended. A maintainer approves it (Approve and let hive merge — hive merges on the next tick once CI is green — or Merge PR…), or trusts the author under 👥 Contributors.",
 		Aliases: []string{"untrusted-author", "ready-for-human-merge", "contributor-lane:author-association", "author-association"}},
 	{Slug: GlossaryNoEffect, Kind: GlossaryReason, Plain: "the decision hasn't taken effect",
 		Detail: "The hive recorded this decision, but what it was supposed to cause has not happened within the expected time."},

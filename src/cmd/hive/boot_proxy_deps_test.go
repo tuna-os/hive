@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/hive/crux/cruxtest"
+	"github.com/hivecommons/crux/cruxtest"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/proxy"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/proxy"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/tokens"
@@ -296,5 +296,27 @@ func TestBootProxyWith_LiteLLMGatewayDefaultModelRidesAlong(t *testing.T) {
 	f.setRoute("triage", "litellm", "")
 	if r = f.routes["triage"]; r == nil || r.Model != "legacy/stale-default" || r.DefaultModel != "legacy/stale-default" {
 		t.Fatalf("legacy-only route = %+v, want the legacy block's default model", r)
+	}
+}
+
+// hivecommons/hive#21416: a litellm agent's chosen reasoning effort rides on
+// its route so the proxy sends it on every request; an agent with no effort
+// keeps the gateway's default.
+func TestBootProxyWith_LiteLLMRouteCarriesAgentReasoningEffort(t *testing.T) {
+	cfg := bootProxyConfig()
+	cfg.Governor.LiteLLM.Endpoint = "https://litellm.example.test"
+	cfg.Agents["deep"] = config.AgentConfig{Backend: "litellm", Model: "gpt-6.2-sol", ReasoningEffort: "high"}
+	cfg.Agents["quick"] = config.AgentConfig{Backend: "litellm", Model: "gpt-6.2-sol"}
+	f := newBootProxyFake()
+	b := newBootProxyBoot(t, f, cfg)
+	b.bootProxyWith(f.deps)
+
+	f.setRoute("deep", "litellm", "gpt-6.2-sol")
+	if r := f.routes["deep"]; r == nil || r.ReasoningEffort != "high" {
+		t.Fatalf("deep route = %+v, want ReasoningEffort high", r)
+	}
+	f.setRoute("quick", "litellm", "gpt-6.2-sol")
+	if r := f.routes["quick"]; r == nil || r.ReasoningEffort != "" {
+		t.Fatalf("quick route = %+v, want no ReasoningEffort (gateway default)", r)
 	}
 }

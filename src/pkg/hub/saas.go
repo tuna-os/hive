@@ -171,43 +171,42 @@ type SaaSUser struct {
 	//   Email        the provider email claim (display only; NEVER the key — subs
 	//                are stable, emails are reassignable).
 	//   LinkedGitHubLogin  an OPTIONAL attached GitHub identity for a non-GitHub
-	//                primary who needs user-scoped GitHub calls (contributor
-	//                reissue). Never required to own a hive — the App does the
+	//                primary. Written by the GitHub OAuth link step
+	//                (github_link.go, #19992), which also sets
+	//                LinkedGitHubProvenAt; only a proven value is forwarded to
+	//                spokes. Never required to own a hive — the App does the
 	//                GitHub work.
 	CanonicalID       string `json:"canonical_id,omitempty"`
 	Provider          string `json:"provider,omitempty"`
 	AvatarURL         string `json:"avatar_url,omitempty"`
 	Email             string `json:"email,omitempty"`
 	LinkedGitHubLogin string `json:"linked_github_login,omitempty"`
+	// LinkedGitHubProvenAt is when the person proved control of
+	// LinkedGitHubLogin through the hub's GitHub OAuth link step
+	// (github_link.go, hivecommons/hive#19992). Zero means the value was not
+	// proven by that flow, and it is then never forwarded to a spoke.
+	LinkedGitHubProvenAt time.Time `json:"linked_github_proven_at,omitzero"`
 
 	// DisplayName is the PROVIDER-ASSERTED human name from the OIDC name claim
 	// (or userinfo), refreshed on every completed login. Distinct from FullName,
-	// which is ADMIN-entered CRM text and must never be clobbered by a login.
+	// which is contact text that must never be clobbered by a login.
 	// Display only — the identity key stays provider:sub. omitempty so existing
 	// records round-trip byte-identical until the user's next login enriches
 	// them (backfill-by-login, no migration).
 	DisplayName string `json:"display_name,omitempty"`
 
-	// Contact/CRM fields. Admin-maintained free text used to reach a hub user
-	// outside GitHub (and to remember what was said last time). All three are
-	// omitempty so the thousands of existing user records already on the PVC
-	// stay byte-identical until an admin actually fills one in — a record
-	// without them round-trips through load/save unchanged.
-	//
-	// These are operator-entered free text rendered into the dashboard, so
-	// every render path must escape them and every write path must cap them
-	// (see maxContactNameLen / maxContactSlackIDLen / maxContactNotesLen).
+	// Contact/CRM fields are free text, never asserted by a login. Renderers
+	// must escape them, and writers must cap them (maxContact*Len).
 	FullName string `json:"full_name,omitempty"`
 	SlackID  string `json:"slack_id,omitempty"`
 	Notes    string `json:"notes,omitempty"`
-	// Company is ADMIN-entered CRM free text — the user's company/organization.
-	// Like FullName/SlackID/Notes it is operator-maintained (never asserted by a
-	// login) and is deliberately NOT collected in the hive request/provision
-	// form; the operator fills it in manually from the admin Users table. Same
-	// escaping + length-cap discipline as the other contact fields
-	// (maxContactCompanyLen); omitempty so existing records round-trip
-	// byte-identical until an admin sets it.
+	// Company is the user's company or organization, not the repository owner
+	// selected in the hive request form.
 	Company string `json:"company,omitempty"`
+	// Provenance records who supplied each value, including explicit clears:
+	// "admin" or "user". Legacy contact values have no source; do not backfill.
+	FullNameSource string `json:"full_name_source,omitempty"`
+	CompanySource  string `json:"company_source,omitempty"`
 
 	// Country is an OPTIONAL ISO 3166-1 alpha-2 code (uppercase, e.g. "GB"),
 	// rendered as a small flag beside the user's avatar. Two sources, in
@@ -270,7 +269,7 @@ type SaaSUser struct {
 	//     opened to fix.
 	//
 	// Precedence, strongest first: user > admin > inferred > unset. See
-	// countryProvenanceRank and mayOverwriteCountry in user_country.go, which
+	// profileProvenanceRank and mayOverwriteCountry in user_country.go, which
 	// are the single arbiters — no caller compares these strings by hand.
 	//
 	// BACKWARD COMPATIBILITY. Records written before this field exists carry
@@ -314,17 +313,54 @@ type SaaSUser struct {
 
 	// Affiliation caches who this user appears affiliated with, derived from
 	// their GitHub/GHE profile company, public org memberships, or the repo owner
-	// they contribute to most. TopRepo is kept as supporting detail for the
-	// affiliation cell. Refreshed asynchronously by top_repo.go; empty values
-	// render as an em dash until a refresh succeeds or determines no data.
+	// they contribute to most. The top repo itself, supporting detail for the
+	// affiliation cell, lives in colony (top_repo_colony.go, #20118).
+	// Refreshed asynchronously by top_repo.go; empty values render as an em
+	// dash until a refresh succeeds or determines no data.
 	Affiliation       string `json:"affiliation,omitempty"`
 	AffiliationSource string `json:"affiliation_source,omitempty"`
-	ProfileBio        string `json:"profile_bio,omitempty"`
-	ProfileLocation   string `json:"profile_location,omitempty"`
-	PublicActivity    string `json:"public_activity,omitempty"`
-	TopRepo           string `json:"top_repo,omitempty"`
-	TopRepoURL        string `json:"top_repo_url,omitempty"`
-	TopRepoUpdatedAt  string `json:"top_repo_updated_at,omitempty"`
+	// AffiliationConfidence is set only for a colony:<provider> source:
+	// colony's "high", "medium" or "low" (affiliation_colony.go).
+	AffiliationConfidence string `json:"affiliation_confidence,omitempty"`
+	// CNCFContributions is the CNCF-wide all-time contribution count from
+	// colony devstats, cached only while that provider is switched on.
+	CNCFContributions int `json:"cncf_contributions,omitempty"`
+	// LFXContributions and LFXRole are the user's contribution total and
+	// strongest role (maintainer or contributor) across the LFX Insights
+	// projects the hub lists; LFXOrgMembership is the Linux Foundation
+	// membership level of their Affiliation's organization. Hub-only,
+	// cached only while that source is on (affiliation_lfx.go, #20878).
+	LFXContributions int    `json:"lfx_contributions,omitempty"`
+	LFXRole          string `json:"lfx_role,omitempty"`
+	LFXOrgMembership string `json:"lfx_org_membership,omitempty"`
+	ProfileBio       string `json:"profile_bio,omitempty"`
+	ProfileLocation  string `json:"profile_location,omitempty"`
+	PublicActivity   string `json:"public_activity,omitempty"`
+	// CRMInColony marks a record written in HIVE_HUB_CUSTOMER_STORE
+	// colony-only mode: the CRM fields above were left out of this JSON and
+	// are kept in the colony store (customer_store_only.go, #19972).
+	CRMInColony bool `json:"crm_in_colony,omitempty"`
+	// CRMPersonID is the colony person id of a user who signed up again
+	// after their earlier account was erased (#20117). Colony keeps the
+	// erased person's tombstone, so the new account is a new colony person
+	// with its own id and fresh consent; nothing erased comes back. Empty
+	// for everyone else, whose colony id is the canonical id. Written by the
+	// hub only, never from a request.
+	CRMPersonID string `json:"crm_person_id,omitempty"`
+	// topRepo is the top-repo cache a record written before #20118, or in
+	// json mode, still holds under its old JSON keys (top_repo,
+	// top_repo_url, top_repo_updated_at): read by UnmarshalJSON, written
+	// back by writeSaaSUserFile until colony holds it. Never part of an API
+	// response; read the cache with userTopRepoCache.
+	topRepo topRepoCache
+	// crmOverlaid is set by a read that put the CRM fields back from colony
+	// (or found them in the JSON); never serialized. A colony-only save of a
+	// record read without it leaves the colony copy alone.
+	crmOverlaid bool
+	// crmNewSignup marks a record ensureSaaSUser just created; never
+	// serialized. Only such a save may give the account a new colony
+	// person after an erasure (#20117).
+	crmNewSignup bool
 }
 
 // Length caps for the admin-editable contact fields. These are free text
@@ -379,12 +415,9 @@ func (s *HubServer) registerSaaSRoutes() {
 	// non-admin legitimately sees their OWN hives' usage; the handler scopes
 	// fleet-wide data to admins itself.
 	s.mux.HandleFunc("GET /api/saas/usage", s.requireAuth(s.handleUsage))
-	// Self-service country: the ONE field a non-admin may write on their own
-	// user record. requireAuth, not requireAdmin — that is the entire point,
-	// since every other SaaSUser write is admin-gated and the wizard is a
-	// one-time surface. The handler resolves the acting user from the SESSION
-	// and the body carries no identity, so this cannot reach anyone else's
-	// record. See handleMyCountry in user_country.go.
+	// Self-service country for the acting session user. The body carries no
+	// identity, so it cannot select another user's record. See handleMyCountry
+	// in user_country.go.
 	//
 	// PUT with a JSON body rather than a code in the path: country is personal
 	// data and a URL would put it in access logs, Referer headers and history.
@@ -393,11 +426,19 @@ func (s *HubServer) registerSaaSRoutes() {
 	s.mux.HandleFunc("POST /api/saas/lite/enroll", s.requireAuth(s.handleLiteEnroll))
 	s.mux.HandleFunc("POST /api/saas/hives", s.requireAuth(s.handleCreateHive))
 	s.mux.HandleFunc("GET /api/saas/hives/{id}/status", s.requireAuth(s.handleHiveStatus))
+	// Getting-started gate, hub half (RFC #22969; the spoke gate landed with
+	// #23061): proxies the spoke's onboarding status so the My Hives page can
+	// show the setup path while the hive's forge app and model logins are not
+	// configured yet.
+	s.mux.HandleFunc("GET /api/saas/hives/{id}/onboarding", s.requireAuth(s.handleHiveOnboardingStatus))
 	// /open is a browser NAVIGATION endpoint (the SSO handoff), not an API call.
 	// It is registered WITHOUT requireAuth so an unauthenticated visit redirects
 	// to the hub login (and back) instead of dumping a raw {"error":...} JSON.
 	// handleOpenHive does its own auth check + login redirect.
 	s.mux.HandleFunc("GET /api/saas/hives/{id}/open", s.handleOpenHive)
+	// The /open gate page polls this (#20912). It does its own auth and access
+	// check, the same one /open applies, so it is registered the same way.
+	s.mux.HandleFunc("GET /api/saas/hives/{id}/open-status", s.handleOpenGateStatus)
 	s.mux.HandleFunc("DELETE /api/saas/hives/{id}", s.requireAuth(s.handleDeleteHive))
 	s.mux.HandleFunc("POST /api/saas/hives/{id}/upgrade", s.requireAuthOrSpokeSelfService(s.handleUpgradeHive))
 	s.mux.HandleFunc("POST /api/saas/hives/{id}/switch-branch", s.requireAuthOrSpokeSelfService(s.handleSwitchBranch))
@@ -409,6 +450,9 @@ func (s *HubServer) registerSaaSRoutes() {
 	s.mux.HandleFunc("GET /api/saas/hives/{id}/digest-pin", s.requireAuth(s.handleGetDigestPin))
 	s.mux.HandleFunc("PUT /api/saas/hives/{id}/visibility", s.requireAuth(s.handleToggleVisibility))
 	s.mux.HandleFunc("PUT /api/saas/hives/{id}/auto-upgrade", s.requireAuth(s.handleToggleAutoUpgrade))
+	s.mux.HandleFunc("POST /api/saas/hives/{id}/upgrade-schedule/start", s.requireAuth(s.handleStartScheduledUpgrade))
+	s.mux.HandleFunc("PUT /api/saas/hives/{id}/upgrade-schedule", s.requireAuth(s.handleRescheduleUpgrade))
+	s.mux.HandleFunc("DELETE /api/saas/hives/{id}/upgrade-schedule", s.requireAuth(s.handleRescheduleUpgrade))
 	// Rename a hive's display name (its ProjectName). requireAuth plus an inner
 	// owner-or-admin check, exactly like visibility/auto-upgrade above — the
 	// gate is the security boundary, not just the hidden UI affordance.
@@ -525,6 +569,10 @@ func (s *HubServer) registerSaaSRoutes() {
 	// pill is reporting. Names hives fleet-wide with their App state, so the
 	// same requireAdmin gate as cluster-health and /api/reach above.
 	s.mux.HandleFunc("GET /api/saas/admin/advisory-diagnostics", s.requireAdmin(s.handleAdvisoryDiagnostics))
+	// The effective LFX Insights project set and where each entry came from
+	// (affiliation_lfx_projects.go, #20968). Admin-only: it names the
+	// fleet's public repos that matched.
+	s.mux.HandleFunc("GET /api/saas/admin/lfx-insights-projects", s.requireAdmin(s.handleAdminLFXProjects))
 	// Acknowledging a fleet alert is an operator action on the operator's own
 	// view, so it is admin-only (see alerts.go).
 	s.mux.HandleFunc("POST /api/saas/admin/alert-ack", s.requireAdmin(s.handleAlertAck))
@@ -547,6 +595,9 @@ func (s *HubServer) registerSaaSRoutes() {
 	s.mux.HandleFunc("POST /api/saas/admin/slack/broadcast", s.requireAdmin(s.handleSlackBroadcast))
 	s.mux.HandleFunc("POST /api/saas/admin/journey-snooze", s.requireAdmin(s.handleJourneySnooze))
 	s.mux.HandleFunc("GET /api/saas/admin/journey-status", s.requireAdmin(s.handleJourneyStatus))
+	s.registerBuildContainsRoutes()
+	s.registerCustomerSharingRoutes()
+	s.registerAskRoutes()
 }
 
 func pendingAgentRestartResetsForHeartbeat(hiveID string) []string {

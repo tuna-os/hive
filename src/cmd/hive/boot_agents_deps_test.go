@@ -13,9 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	cruxconfig "github.com/hivecommons/hive/crux/config"
-	cruxruntime "github.com/hivecommons/hive/crux/runtime"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/agentmode"
+	cruxconfig "github.com/hivecommons/crux/config"
+	cruxruntime "github.com/hivecommons/crux/runtime"
 
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
@@ -54,6 +55,10 @@ type bootAgentsFake struct {
 	minterCalls     int
 	permWatcherRuns int
 	exitCodes       []int
+
+	// sweepOpts is the engine loop's automerge.Options as bootAgentsWith
+	// handed them to the sweep (TestStageDriversSeeTheSameExhaustedFixer).
+	sweepOpts automerge.Options
 }
 
 func newBootAgentsFake() *bootAgentsFake {
@@ -69,9 +74,10 @@ func newBootAgentsFake() *bootAgentsFake {
 			f.relayMu.Unlock()
 			return ctx.Done()
 		},
-		startSelfAuthoredSweep: func(ctx context.Context, c *github.Client, max int, allowed bool, level *int, _ automerge.Options) <-chan struct{} {
+		startSelfAuthoredSweep: func(ctx context.Context, c *github.Client, max int, allowed bool, level *int, opts automerge.Options) <-chan struct{} {
 			f.relayMu.Lock()
 			f.sweepClient, f.sweepMax, f.sweepAllowed, f.sweepLevel = c, max, allowed, level
+			f.sweepOpts = opts
 			f.relayMu.Unlock()
 			f.sweepStarted <- struct{}{}
 			return ctx.Done()
@@ -117,6 +123,9 @@ func newBootAgentsBoot(t *testing.T, f *bootAgentsFake, cfg *config.Config) *boo
 	logger := slog.New(slog.NewTextHandler(&f.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	// configureGitHubClient arms the process-wide API budget floors; disarm
+	// them so a later test's low rate-limit headers are not refused.
+	t.Cleanup(func() { github.SetAPIBudgetFloors(0, 0) })
 	b := &boot{
 		ctx:    ctx,
 		cfg:    cfg,
@@ -280,14 +289,14 @@ func TestBootAgentsWith_MintSuccessAttachesIssuer(t *testing.T) {
 
 type fakeMintIssuer struct{}
 
-func (fakeMintIssuer) Enabled() bool                                 { return true }
-func (fakeMintIssuer) MintAgentToken(string, string) (string, error) { return "tok", nil }
+func (fakeMintIssuer) Enabled() bool                                              { return true }
+func (fakeMintIssuer) MintAgentToken(string, agentmode.TokenTier) (string, error) { return "tok", nil }
 
 func TestDefaultBootAgentsDeps_IsFullyWired(t *testing.T) {
 	d := defaultBootAgentsDeps()
 	if d.startAgentLoops == nil || d.prepareRequestDirs == nil || d.startTokenAccessAudit == nil ||
 		d.startRequestRelays == nil || d.startSelfAuthoredSweep == nil || d.buildMinter == nil ||
-		d.startPermissionsWatcher == nil || d.superviseRuntime == nil {
+		d.startPermissionsWatcher == nil || d.superviseRuntime == nil || d.startForgeRequestRelay == nil {
 		t.Fatal("defaultBootAgentsDeps left a seam nil; production boot would panic")
 	}
 	// buildMinter's adapter must not smuggle a typed-nil pointer into the
@@ -323,5 +332,41 @@ func TestBootAgentsWith_UnavailableRuntimeModeExits(t *testing.T) {
 	}
 	if !strings.Contains(f.log.String(), "crux runtime unavailable") {
 		t.Fatalf("log missing the unavailable-mode error:\n%s", f.log.String())
+	}
+}
+
+// The forge request relay is armed with the manager's own authorizers, so a
+// forge-only hive's agent requests pass the same gates as the GitHub relays
+// (hivecommons/hive#19670).
+func TestBootAgentsWith_ArmsForgeRequestRelayWithManagerGates(t *testing.T) {
+	f := newBootAgentsFake()
+	var got *forgeRequestRelay
+	f.deps.startForgeRequestRelay = func(_ context.Context, r *forgeRequestRelay) <-chan struct{} {
+		got = r
+		done := make(chan struct{})
+		close(done)
+		return done
+	}
+	b := newBootAgentsBoot(t, f, bootAgentsConfig())
+
+	b.bootAgentsWith(f.deps)
+
+	if got == nil {
+		t.Fatal("forge request relay not started")
+	}
+	if got.prAuthz == nil || got.issueAuthz == nil || got.pushAuthz == nil {
+		t.Fatal("forge request relay started without the manager's authorizers")
+	}
+	if got.pushRemote == nil || got.pushDir != github.PushBranchRequestDir || got.reviewDir != github.ReviewRequestDir || got.mergeDir != github.MergeRequestDir {
+		t.Fatal("forge request relay does not serve the push, review and merge queues (#19916)")
+	}
+	if got.cfg() != b.cfg {
+		t.Fatal("forge request relay does not read the live config")
+	}
+	if got.pushAudit == nil {
+		t.Fatal("forge request relay does not audit pushed branches (#19960)")
+	}
+	if got.cloneAuthz == nil || got.cloneDir != forgeCloneRequestDir {
+		t.Fatal("forge request relay does not serve the clone queue with the manager's clone authorizer (#19997)")
 	}
 }

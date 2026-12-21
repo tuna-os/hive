@@ -57,6 +57,12 @@ handed to a `FileStore`, which indexes markdown files under it
 fails with `subpath "<x>" not found after clone` — check the path relative
 to the *repository root*, not the branch's top-level display in GitHub's UI.
 
+After cloning, and on each later sync while the clone is still shallow, the
+source fetches its full history (`git fetch --unshallow`) so freshness can be
+scored from each file's last commit (see `knowledge-confidence.md`). A failed
+history fetch is logged, retried after an hour, and leaves freshness unknown;
+it does not fail the connect or the sync.
+
 ### Layer semantics
 
 `layer` places the source's facts in the same 4-layer precedence used
@@ -108,10 +114,18 @@ in-cluster git server (e.g. an internal GitLab) needs
 
 Once connected, a background loop pulls and reindexes every 5 minutes
 (`gitSourceSyncInterval`, `gitsource.go:25`, `StartSyncLoop`,
-`gitsource.go:161-180`). A failed sync is logged at `warn` and the loop
-keeps retrying on the next tick — it does not surface as a dashboard alert,
-so staleness is only visible in the hive's logs
-(`git source sync failed`). There is no operator-facing "last synced"
+`gitsource.go:161-180`). A failed sync is logged at `warn`
+(`git source sync failed`) and the loop keeps retrying on the next tick.
+
+A single failed tick is not surfaced, but once a source has failed every
+sync for one hour (`GitSourceSyncWarnAfter`,
+`pkg/knowledge/gitsource_sync_health.go`) the dashboard shows a `warning`
+system alert naming the source and when the failures began. The alert is
+keyed per source (`knowledge-git-sync-failed:<id>`) and is reconciled on
+every status refresh (`pkg/dashboard/knowledge_git_sync_alert.go`): it
+clears as soon as the source syncs successfully again or is disconnected.
+The git error itself stays in the log, since it can echo the remote URL.
+There is no operator-facing "last synced"
 timestamp in `GitSourceInfo` (`gitsource.go:531-540`) — only whether the
 source is `Ready` and its current page count.
 
@@ -359,6 +373,21 @@ Body...
   advances), and the connector's status `last_error` lists each offending
   `repo/path` until it is fixed.
 
+**Freshness review.** The guide lane reviews repository-carried knowledge
+(`.hive/wiki/`, `docs/knowledge/`, `src/docs/knowledge/`, `.hive/knowledge/`
+and any directory the hive indexes as knowledge through
+`knowledge.bead_synthesizer.publish.path`, `knowledge.git_sources[].subpath`
+or a repo-wiki connector `dir`) once per repository per 7 days. Every guide policy mode
+(`pkg/policies/defaults/guide*.md`) compares each approved
+note (including a git note with no `state`, which the hive treats as approved) with what changed since its last commit and checks that the paths,
+identifiers and thresholds it names still exist. A stale note is reported only
+through that mode's existing gates, in the note's repository: an advisory bead
+at L2, an issue, or a documentation PR that edits or deprecates the note.
+That PR always carries the `documentation,hold` labels in every mode that
+opens one, so a human approves the note change before it merges; the guide
+never removes the hold. The review never changes a fact's `state` or `status`
+directly; a note changes only when a reviewed change to it merges.
+
 ### Facts written by connectors
 
 Each page becomes one fact with the deterministic slug
@@ -523,7 +552,7 @@ Runtime status and toggle: `GET /api/knowledge/bead-synthesizer` and
 ## Kick primer size cap (`knowledge.primer.max_bytes`)
 
 `knowledge.primer.max_facts` (default 25) bounds how many facts a kick may
-receive; `knowledge.primer.max_bytes` (default 4096, minimum 512) bounds
+receive; `knowledge.primer.max_bytes` (default 8192, minimum 512) bounds
 how many bytes the rendered `# Relevant Knowledge` block may take
 (`pkg/knowledge/primer_render.go`). Facts are visited in the primer's rank
 order (type priority, then confidence) and each is kept only if its whole
@@ -540,11 +569,24 @@ When anything was dropped the block ends with a visible one-line marker,
 cap, so a cap that is too tight for the vault is visible in the kick and in
 the log rather than silently thinning what agents are told.
 
+Before that budget is spent the primer spends it on *distinct* knowledge: a
+fact whose title+body is >= 0.85 TF cosine similar to an already-kept,
+higher-ranked fact folds into that representative, and the survivors are
+ordered by maximal marginal relevance (`λ·rank relevance − (1−λ)·max
+similarity to what was picked`, default λ 0.7) so a lower-ranked but dissimilar source
+beats a restatement. The marker names what folded:
+`_… truncated: N facts / M bytes omitted (size cap); K near-duplicates
+collapsed._` (or just the collapsed clause when nothing hit the size cap).
+`knowledge.primer.mmr_lambda` sets λ (0, or unset, means the 0.7 default; 1
+ranks by relevance alone). See
+[agent-knowledge-and-memory.md](agent-knowledge-and-memory.md).
+
 ```yaml
 knowledge:
   primer:
     max_facts: 25
-    max_bytes: 4096        # 0 = default; values under 512 are raised to 512
+    max_bytes: 8192        # 0 = default; values under 512 are raised to 512
+    mmr_lambda: 0.7        # 0 = default; lower favors diversity
 ```
 
 ### Context7 content cap
@@ -567,6 +609,68 @@ whole and the content ends with `… truncated: N snippets / M bytes omitted
 
 Unparseable or non-positive overrides fall back to the default rather than
 to no cap.
+
+## Knowledge aging (`knowledge.primer.max_age_days`)
+
+An approved entry whose provenance is older than `knowledge.primer.max_age_days`
+(default 180 days, matching the freshness bucket the
+[confidence scoring](knowledge-confidence.md) already uses) is no longer
+injected into an agent kick as plain fact (#23961). Aging answers the failure
+behind [#23349](https://github.com/hivecommons/hive/issues/23349): stale
+approved entries kept entering kicks as fact forever, because the search layer
+scored freshness but nothing gated injection on it.
+
+**The clock is the provenance the store already records.** Every entry the
+wiki and synthesis layers write carries a `verified_at:` frontmatter
+timestamp (the bead synthesizer records the source PR's date when it knows
+one, else the synthesis time; imports do the same). `verified_at:` joins the
+legacy `synthesized:` / `imported:` / `synced:` dates as the freshness signal,
+so an entry ages from when it was proven, never from when this feature
+shipped. Entries with no recorded freshness are never aged: unknown
+provenance is not staleness.
+
+**Aged entries are marked, not deleted.** The kick still carries them, but
+each one is flagged `(stale, last verified YYYY-MM-DD; re-verify before
+relying on it)` and ranked after every fresh entry, so the `max_facts` and
+`max_bytes` budgets are spent on fresh knowledge first and a stale entry
+reaches the kick only when fresh ones did not fill it. The block's marker
+line names them: `… N stale entries ranked last and marked with their date`.
+Aged entries stay in their stores and stay searchable; the dashboard's
+Knowledge view shows an **Aged** count (the re-verification backlog) next to
+the existing stats.
+
+```yaml
+knowledge:
+  primer:
+    max_age_days: 180      # 0 = default; a very large value disables aging
+```
+
+`HIVE_KNOWLEDGE_PRIMER_MAX_AGE_DAYS` overrides the configured value; an
+unparseable or non-positive value falls back to the configured value or the
+default.
+
+## Retirement registry (`retires:`)
+
+Aging is a rule about time. Some documented-stale entries cannot wait for
+time: the 88 ids behind #23349 live in synthesized and git-source layers the
+owner-only state API cannot rewrite (`knowledge entry not found in a
+writable channel`), and their provenance ages vary. For those, a knowledge
+page can name them directly: any page whose frontmatter carries
+
+```markdown
+retires: [entry-id, another-entry-id]
+```
+
+retires those ids from kick injection, whatever their age or lifecycle state.
+The registry page this repository ships is
+[`src/docs/knowledge/retired-entries.md`](knowledge/retired-entries.md),
+indexed like every other page in the repository knowledge directory, and the
+kick primer withholds its ids on every hive that indexes this directory (the
+default git-source seed does). Retirement is also the documented answer when
+the state API returns 404 for an entry in a read-only layer; see
+[knowledge-lifecycle.md](knowledge-lifecycle.md). Retired entries stay in
+their stores, searchable, and removing an id from the list un-retires it on
+the next index pass.
 
 ## Repository code maps (`knowledge.code_maps`)
 
@@ -750,9 +854,9 @@ knowledge:
   negative `candidates`, `pane_lines` or `timeout_s` are load errors.
 
 Without `knowledge.advisor_llm` (or with `mode: off`) the advisor is the
-pure phase-1 matcher with no model in the loop. The advisor is
-wired only when the agent runtime runs in-process; the `crux serve` sidecar
-has no adviser in this phase.
+pure phase-1 matcher with no model in the loop. A `crux serve` sidecar gets no
+adviser unless `knowledge.sidecar_advise` is on (default off); see
+[Sidecar runtimes](agent-knowledge-and-memory.md#sidecar-runtimes-knowledgesidecar_advise).
 
 ## Open questions
 

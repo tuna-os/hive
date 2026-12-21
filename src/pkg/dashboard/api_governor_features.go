@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
@@ -38,9 +40,15 @@ const (
 //     read-only by featuresPlatformResponse and never written here, and the
 //     key's contents are never read)
 //   - plan_from_label   (Config.Planning.PlanFromLabel, a *bool tri-state)
+//   - planning.child_routing (Config.Planning.ChildRouting, a *bool tri-state:
+//     the plan-child governor sweep of hivecommons/hive#24362, default on at
+//     ACMM L5+)
 //   - quality.formal    (Config.Quality.Formal opt-in, ACMM L5+ effective gate)
 //   - review.plan_match (Config.Review.PlanMatch.Enabled, the plan_match
 //     review perspective, hivecommons/hive#8317)
+//   - review.final_review (Config.Review.FinalReview.Enabled, the opt-in
+//     final_review merge gate, hivecommons/hive#21582; refused while the
+//     rest of the config would fail its load check)
 //   - runs.spektacular  (Config.Runs.Spektacular.Enabled + Binary; the stage
 //     runner of hivecommons/hive#8303, default off)
 //   - publication       (Config.Publication: the audit campaign's authorized
@@ -67,10 +75,18 @@ const (
 // flip OTelInsecure to strip TLS off it. Eleven of the twelve governor-config
 // writers already called requireOwnerRole; this one was the lone outlier,
 // exactly the asymmetry that established F16.
+// governorFeaturesMu serializes PUT /api/config/governor/features.
+var governorFeaturesMu sync.Mutex
+
 func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) {
 	if !requireOwnerRole(w, r) {
 		return
 	}
+	// The apply copies the whole config (cfgBefore) and writes fields
+	// unconditionally, so two saves at once race on the struct. One save
+	// at a time keeps concurrent write-back card edits (#19640) apart.
+	governorFeaturesMu.Lock()
+	defer governorFeaturesMu.Unlock()
 	var body struct {
 		IoscanEnabled *bool `json:"ioscanEnabled"`
 
@@ -98,6 +114,10 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 		MintIssuer  *string `json:"mintIssuer"`
 
 		PlanFromLabel *bool `json:"planFromLabel"`
+		// ChildRouting is the plan-child governor sweep's *bool tri-state
+		// (hivecommons/hive#24362): absent leaves the config untouched,
+		// explicit true/false wins at every ACMM level.
+		ChildRouting *bool `json:"childRouting"`
 
 		FormalEnabled *bool `json:"formalEnabled"`
 
@@ -110,12 +130,14 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 		RunWaitSeverity            *string `json:"runWaitSeverity"`
 
 		PlanMatchEnabled          *bool     `json:"planMatchEnabled"`
+		FinalReviewEnabled        *bool     `json:"finalReviewEnabled"`
 		SpektacularEnabled        *bool     `json:"spektacularEnabled"`
 		SpektacularBinary         *string   `json:"spektacularBinary"`
 		SpektacularPollS          *int      `json:"spektacularPollS"`
 		SpektacularHubExecutor    *bool     `json:"spektacularHubExecutor"`
 		SpektacularHubBackend     *string   `json:"spektacularHubExecutorBackend"`
 		SpektacularHubModel       *string   `json:"spektacularHubExecutorModel"`
+		SpektacularHubEffort      *string   `json:"spektacularHubExecutorReasoningEffort"`
 		SpektacularHubTimeoutS    *int      `json:"spektacularHubExecutorTimeoutS"`
 		SpektacularHubMaxConc     *int      `json:"spektacularHubExecutorMaxConcurrent"`
 		SpektacularInterview      *string   `json:"spektacularInterview"`
@@ -164,9 +186,15 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 		// customers.avatars.enabled: GitHub profile pictures on the
 		// Customers list. Default on.
 		CustomersAvatarsEnabled *bool `json:"customersAvatarsEnabled"`
+		// #19163: customers.hub_import.enabled, the import of fields a
+		// person consented on the hub to share with this hive. Default off.
+		CustomersHubImportEnabled *bool `json:"customersHubImportEnabled"`
 		// #18884: customers.mention_search.enabled, the budgeted GitHub
 		// search made when a suggested person is accepted. Default off.
 		CustomersSearchEnabled *bool `json:"customersSearchEnabled"`
+		// #19302: customers.profile_fill.enabled, filling profile fields
+		// from public forge profiles. Default off.
+		CustomersProfileFillEnabled *bool `json:"customersProfileFillEnabled"`
 
 		AutonomyAutoPromote  *bool   `json:"autonomyAutoPromote"`
 		AutonomyAutoDemote   *bool   `json:"autonomyAutoDemote"`
@@ -196,7 +224,11 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 
 		featuresOpsBody
 		featuresPlatformBody
+		featuresWritebackBody
 		featuresRunsBody
+		featuresAskBody
+		featuresEnrichmentBody
+		featuresRossoctlBody
 	}
 	if err := decodeBody(r, &body); err != nil {
 		jsonError(w, "invalid body", http.StatusBadRequest)
@@ -246,6 +278,17 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, "spektacular hub executor max concurrent must be positive", http.StatusBadRequest)
 		return
 	}
+	if body.SpektacularHubEffort != nil && strings.TrimSpace(*body.SpektacularHubEffort) != "" {
+		effBackend := strings.TrimSpace(*firstStringPtr(body.SpektacularHubBackend, &cfg.Runs.Spektacular.HubExecutor.Backend))
+		if effBackend == "" {
+			effBackend = defaultHubExecutorBackend(cfg)
+		}
+		effModel := strings.TrimSpace(*firstStringPtr(body.SpektacularHubModel, &cfg.Runs.Spektacular.HubExecutor.Model))
+		if err := s.validateSpekReasoningEffort(effBackend, effModel, strings.TrimSpace(*body.SpektacularHubEffort)); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 	if body.MaxStageRetries != nil && *body.MaxStageRetries < 0 {
 		jsonError(w, "max stage retries must be zero (default) or positive", http.StatusBadRequest)
 		return
@@ -291,6 +334,12 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 				jsonError(w, fmt.Sprintf("invalid rotation tier for %s: %s", agent, tier), http.StatusBadRequest)
 				return
 			}
+		}
+	}
+	if body.FinalReviewEnabled != nil && *body.FinalReviewEnabled {
+		if err := s.deps.Config.FinalReviewEnableError(); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 	}
 	if body.PublicationPrivateChannel != nil {
@@ -390,12 +439,32 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	applyPlatform, err := body.featuresPlatformBody.prepare()
+	applyPlatform, err := body.featuresPlatformBody.prepare(s.deps.Config)
+	if err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	editWriteback, err := body.featuresWritebackBody.prepare()
 	if err != nil {
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	applyRuns, err := body.featuresRunsBody.prepare(s.deps.Config)
+	if err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	applyAsk, err := body.featuresAskBody.prepare()
+	if err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	applyEnrichment, err := body.featuresEnrichmentBody.prepare()
+	if err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	applyRossoctl, err := body.featuresRossoctlBody.prepare(cfg.Rossoctl)
 	if err != nil {
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
@@ -412,7 +481,10 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 	cfgBefore := *cfg
 	applyOps(cfg)
 	applyPlatform(cfg)
+	applyAsk(cfg)
 	applyRuns(cfg)
+	applyEnrichment(cfg)
+	applyRossoctl(cfg)
 	if body.IoscanEnabled != nil {
 		v := *body.IoscanEnabled
 		cfg.Ioscan.Enabled = &v
@@ -471,6 +543,10 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 		v := *body.PlanFromLabel
 		cfg.Planning.PlanFromLabel = &v
 	}
+	if body.ChildRouting != nil {
+		v := *body.ChildRouting
+		cfg.Planning.ChildRouting = &v
+	}
 	if body.FormalEnabled != nil {
 		cfg.Quality.Formal = *body.FormalEnabled
 	}
@@ -498,6 +574,9 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 	if body.PlanMatchEnabled != nil {
 		cfg.Review.PlanMatch.Enabled = *body.PlanMatchEnabled
 	}
+	if body.FinalReviewEnabled != nil {
+		cfg.Review.FinalReview.Enabled = *body.FinalReviewEnabled
+	}
 	if body.ClaimsEnabled != nil {
 		cfg.Governor.Claims.Enabled = *body.ClaimsEnabled
 	}
@@ -512,6 +591,14 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 	if body.CustomersAvatarsEnabled != nil {
 		on := *body.CustomersAvatarsEnabled
 		cfg.Customers.Avatars.Enabled = &on
+	}
+	if body.CustomersHubImportEnabled != nil {
+		on := *body.CustomersHubImportEnabled
+		cfg.Customers.HubImport.Enabled = &on
+	}
+	if body.CustomersProfileFillEnabled != nil {
+		on := *body.CustomersProfileFillEnabled
+		cfg.Customers.ProfileFill.Enabled = &on
 	}
 	if body.CustomersSearchEnabled != nil {
 		on := *body.CustomersSearchEnabled
@@ -548,6 +635,9 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 	if body.SpektacularHubModel != nil {
 		cfg.Runs.Spektacular.HubExecutor.Model = strings.TrimSpace(*body.SpektacularHubModel)
 	}
+	if body.SpektacularHubEffort != nil {
+		cfg.Runs.Spektacular.HubExecutor.ReasoningEffort = strings.ToLower(strings.TrimSpace(*body.SpektacularHubEffort))
+	}
 	if body.SpektacularHubTimeoutS != nil {
 		cfg.Runs.Spektacular.HubExecutor.TimeoutSeconds = *body.SpektacularHubTimeoutS
 	}
@@ -560,7 +650,7 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 	if body.MaxStageRetries != nil {
 		cfg.Runs.MaxStageRetries = *body.MaxStageRetries
 	}
-	if body.RunStages != nil && !cfg.Runs.Spektacular.Enabled {
+	if body.RunStages != nil && !cfg.Runs.PlanningEngineEnabled() {
 		cfg.Governor.WorkSource.RunStages = *body.RunStages
 	}
 	if body.TriageEnabled != nil {
@@ -650,17 +740,30 @@ func (s *Server) handleGovernorFeatures(w http.ResponseWriter, r *http.Request) 
 		cfg.Governor.Rotation.AgentTiers = *body.RotationAgents
 	}
 
-	if err := s.saveConfig(); err != nil {
-		// A 200 here told the operator a read-only config volume had saved
-		// their change (#9172).
+	if editWriteback != nil {
+		err := s.saveConfigWith(func() error { return cfg.SaveWritebackEdit(editWriteback) })
+		if err != nil {
+			s.logger.Error("failed to persist write-back settings", "error", err)
+			if errors.Is(err, config.ErrConfigChangedOnDisk) {
+				jsonError(w, "Configuration changed on disk. Refresh and try again.", http.StatusConflict)
+			} else {
+				jsonError(w, "Could not persist write-back settings.", http.StatusInternalServerError)
+			}
+			return
+		}
+	} else if err := s.saveConfig(); err != nil {
+		// A 200 here would tell the operator a change is saved while it is
+		// lost on the next restart (#9172, #20073), so roll the in-memory
+		// change back and report the failure.
 		*cfg = cfgBefore
 		s.logger.Error("failed to persist config after features update", "error", err)
-		jsonError(w, "failed to save config: "+err.Error(), http.StatusInternalServerError)
+		writeConfigSaveError(w, err, "")
 		return
 	}
 	s.auditFromRequest(r, "config_governor_features", auditDetail("section", "features"), "")
-	s.refreshAndPersist()
+	floor := s.refreshAndPersistSeq()
 	out := s.featuresSectionWithLinked(cfg)
+	out["minStatusSeq"] = floor
 	if !reflect.DeepEqual(runsBefore, cfg.Runs) {
 		// Tell the UI whether the new settings are live, instead of
 		// implying they are.
@@ -771,6 +874,14 @@ func featuresSectionResponse(cfg *config.Config) map[string]interface{} {
 	if cfg.Planning.PlanFromLabel != nil {
 		planFromLabel = *cfg.Planning.PlanFromLabel
 	}
+	// childRouting is the same tri-state: null when the key is unset (falls
+	// back to the ACMM-level gate), otherwise the explicit override. The
+	// effective value is reported separately so the toggle can show what the
+	// sweep will actually do at this hive's level.
+	var childRouting interface{}
+	if cfg.Planning.ChildRouting != nil {
+		childRouting = *cfg.Planning.ChildRouting
+	}
 	otelCfg := cfg.EffectiveOTel()
 	acmmLevel := cfg.ACMMLevelOrZero()
 	rotationCfg := cfg.Governor.Rotation
@@ -796,8 +907,11 @@ func featuresSectionResponse(cfg *config.Config) map[string]interface{} {
 		"mintEnabled":                         cfg.Mint.Enabled,
 		"mintIssuer":                          cfg.Mint.Issuer,
 		"planFromLabel":                       planFromLabel,
+		"childRouting":                        childRouting,
+		"childRoutingEffective":               cfg.Planning.ChildRoutingEnabled(acmmLevel),
 		"formalEnabled":                       cfg.Quality.Formal,
 		"planMatchEnabled":                    cfg.Review.PlanMatch.Enabled,
+		"finalReviewEnabled":                  cfg.Review.FinalReview.Enabled,
 		"extFlueEnabled":                      cfg.Runs.External.Flue.Enabled,
 		"extFlueMode":                         cfg.FlueBindingMode(),
 		"extFlueModes":                        config.FlueBindingModes(),
@@ -885,6 +999,10 @@ func featuresSectionResponse(cfg *config.Config) map[string]interface{} {
 		"rotationHighVolumeCadenceS":          rotationCfg.EffectiveHighVolumeCadenceS(),
 		"rotationProviders":                   rotationCfg.Providers,
 		"rotationAgents":                      rotationCfg.AgentTiers,
+		"customersHubImport":                  cfg.Customers.HubImport.IsEnabled(),
+		"customersHubImportEffective":         cfg.CustomersHubImportEnabled(),
+		"customersProfileFill":                cfg.Customers.ProfileFill.IsEnabled(),
+		"customersProfileFillEffective":       cfg.CustomersProfileFillEnabled(),
 	}
 	for k, v := range claimsTTLsResponse(cfg.Governor.Claims) {
 		out[k] = v
@@ -906,6 +1024,16 @@ func featuresSectionResponse(cfg *config.Config) map[string]interface{} {
 	for k, v := range featuresRunsResponse(cfg) {
 		out[k] = v
 	}
+	for k, v := range featuresAskResponse(cfg) {
+		out[k] = v
+	}
+	for k, v := range featuresEnrichmentResponse(cfg) {
+		out[k] = v
+	}
+	for k, v := range featuresRossoctlResponse(cfg) {
+		out[k] = v
+	}
+	out["spektacularHubExecutorReasoningEffort"] = cfg.Runs.Spektacular.HubExecutor.NormalizedReasoningEffort()
 	return out
 }
 
@@ -1359,6 +1487,10 @@ func (s *Server) handleGovernorWorkSourcePut(w http.ResponseWriter, r *http.Requ
 			jsonError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if msg := validateJiraRepoRules(candidate.Repos); msg != "" {
+			jsonError(w, msg, http.StatusBadRequest)
+			return
+		}
 	}
 	if body.External != nil {
 		candidate := cfg.Governor.WorkSource.External
@@ -1485,6 +1617,7 @@ func (s *Server) workSourceSectionResponse(cfg *config.Config) map[string]interf
 			"project_keys":         ws.Jira.ProjectKeys,
 			"jql":                  ws.Jira.JQL,
 			"repo":                 ws.Jira.Repo,
+			"repos":                jiraRepoRulesResponse(ws.Jira.Repos),
 			"hold_labels":          ws.Jira.HoldLabels,
 		},
 		"gitea":  forgeWorkSourceResponse(ws.Gitea),
@@ -1700,7 +1833,10 @@ type workSourceJiraPatch struct {
 	ProjectKeys        []string `json:"project_keys"`
 	JQL                *string  `json:"jql"`
 	Repo               *string  `json:"repo"`
-	HoldLabels         []string `json:"hold_labels"`
+	// Repos replaces the component/label routing rules when present; an
+	// empty list clears them.
+	Repos      *[]config.JiraRepoRuleConfig `json:"repos"`
+	HoldLabels []string                     `json:"hold_labels"`
 }
 
 func applyJiraWorkSourcePatch(j *config.JiraSourceConfig, patch *workSourceJiraPatch) {
@@ -1743,9 +1879,29 @@ func applyJiraWorkSourcePatch(j *config.JiraSourceConfig, patch *workSourceJiraP
 	if patch.Repo != nil {
 		j.Repo = *patch.Repo
 	}
+	if patch.Repos != nil {
+		rules := make([]config.JiraRepoRuleConfig, 0, len(*patch.Repos))
+		for _, r := range *patch.Repos {
+			rules = append(rules, config.JiraRepoRuleConfig{
+				Component: strings.TrimSpace(r.Component),
+				Label:     strings.TrimSpace(r.Label),
+				Repo:      strings.TrimSpace(r.Repo),
+			})
+		}
+		j.Repos = rules
+	}
 	if patch.HoldLabels != nil {
 		j.HoldLabels = patch.HoldLabels
 	}
+}
+
+// validateJiraRepoRules reports the first rule without a selector or without an
+// owner/name repo, using the same check the Jira source build applies.
+func validateJiraRepoRules(rules []config.JiraRepoRuleConfig) string {
+	if err := config.ValidateJiraRepoRules(rules); err != nil {
+		return err.Error()
+	}
+	return ""
 }
 
 var dashboardSecretRefPattern = regexp.MustCompile(`^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$`)
@@ -1940,4 +2096,11 @@ func defaultHubExecutorBackend(cfg *config.Config) string {
 		}
 	}
 	return config.DefaultSpektacularHubExecutorBackend
+}
+
+func jiraRepoRulesResponse(rules []config.JiraRepoRuleConfig) []config.JiraRepoRuleConfig {
+	if rules == nil {
+		return []config.JiraRepoRuleConfig{}
+	}
+	return rules
 }

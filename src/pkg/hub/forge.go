@@ -30,9 +30,10 @@ const (
 	// against GitLab. The value matches pkg/forge.KindGitLab so a future wiring
 	// need not translate, but pkg/forge is not reached from here.
 	ForgeGitLab ForgeKind = "gitlab"
-	// ForgeGitea is a Gitea/Forgejo instance (self-managed or Codeberg). Same
-	// story as GitLab: display-only, matching pkg/forge.KindGitea by value only.
-	ForgeGitea ForgeKind = "gitea"
+	// ForgeGitea and ForgeForgejo are Gitea and Forgejo instances. Same story
+	// as GitLab: display-only, matching pkg/forge.KindGitea/KindForgejo by value.
+	ForgeGitea   ForgeKind = "gitea"
+	ForgeForgejo ForgeKind = "forgejo"
 )
 
 // publicForgeHost is the canonical host of public GitHub. A hive on this host
@@ -114,7 +115,7 @@ func parseForgeTarget(raw string) (ForgeTarget, error) {
 // contract exists to prevent. The gap is the missing consumer, not this field.
 func parseForgeTargetWithKind(kind, raw string) (ForgeTarget, error) {
 	switch ForgeKind(strings.ToLower(strings.TrimSpace(kind))) {
-	case ForgeGitLab, ForgeGitea:
+	case ForgeGitLab, ForgeGitea, ForgeForgejo:
 		fk := ForgeKind(strings.ToLower(strings.TrimSpace(kind)))
 		host := normalizeForgeHostInput(raw)
 		if host == "" {
@@ -158,6 +159,8 @@ func defaultTokenEnvForKind(k ForgeKind) string {
 		return "GITLAB_TOKEN"
 	case ForgeGitea:
 		return "GITEA_TOKEN"
+	case ForgeForgejo:
+		return "FORGEJO_TOKEN"
 	default:
 		return "GH_TOKEN"
 	}
@@ -169,7 +172,7 @@ func defaultHostForKind(k ForgeKind) string {
 	switch k {
 	case ForgeGitLab:
 		return "gitlab.com"
-	case ForgeGitea:
+	case ForgeGitea, ForgeForgejo:
 		return "codeberg.org"
 	default:
 		return publicForgeHost
@@ -393,7 +396,7 @@ func (s *HubServer) handleSwitchForge(w http.ResponseWriter, r *http.Request) {
 	// requested/delivered handshake used for GitHub, then return. GitHub App
 	// fields are cleared so a stale app_id/installation from a prior GitHub
 	// forge can't be sent to a spoke that no longer talks to GitHub.
-	if target.Kind == ForgeGitLab || target.Kind == ForgeGitea {
+	if target.Kind == ForgeGitLab || target.Kind == ForgeGitea || target.Kind == ForgeForgejo {
 		h.Forge = string(target.Kind)
 		h.GitHubHost = target.Host
 		h.GitHubBaseURL = target.BaseURL
@@ -687,12 +690,6 @@ func (s *HubServer) forgeIdentityForTarget(cluster *ClusterConfig, target ForgeT
 		}
 	}
 
-	// An identity that exists must still be COMPLETE. Both halves are required
-	// on both forges: the public default slug happens to be correct on
-	// github.com, but accepting an unset value would mean the atomicity
-	// guarantee holds on one forge and not the other, and the operator would
-	// get no signal that the cluster entry is half-filled.
-	//
 	// Name the field the operator must actually edit. A legacy entry carries the
 	// identity in the flat github_app_id/github_app_slug keys; an entry using
 	// the per-forge map carries it under forges.<host>. Pointing at the wrong
@@ -702,6 +699,25 @@ func (s *HubServer) forgeIdentityForTarget(cluster *ClusterConfig, target ForgeT
 		idField = fmt.Sprintf("forges.%s.app_id", targetHost)
 		slugField = fmt.Sprintf("forges.%s.app_slug", targetHost)
 	}
+
+	// An identity that exists must still be for the RIGHT FORGE. A cluster
+	// entry can name the other forge's App under this host (the 2026-07-31
+	// flat-app/blank-URLs shape). Switching onto it would write the wrong
+	// registry's app_id and slug to the hive — the exact live failure where a
+	// github.com hive was handed the Enterprise App and its install link went
+	// to github.ibm.com. Refuse and name both sides.
+	if appForge := config.ForgeOfAppID(identity.AppID); appForge != "" && !sameGitHubHost(appForge, targetHost) {
+		return forgeIdentity{}, []string{
+			fmt.Sprintf("%s for cluster %q (app_id %d is the GitHub App on %s, but the target forge is %s)",
+				idField, cluster.ID, identity.AppID, appForge, targetHost),
+		}
+	}
+
+	// An identity that exists must still be COMPLETE. Both halves are required
+	// on both forges: the public default slug happens to be correct on
+	// github.com, but accepting an unset value would mean the atomicity
+	// guarantee holds on one forge and not the other, and the operator would
+	// get no signal that the cluster entry is half-filled.
 	var missing []string
 	if identity.AppID == 0 {
 		missing = append(missing, fmt.Sprintf("%s for cluster %q", idField, cluster.ID))
@@ -714,10 +730,11 @@ func (s *HubServer) forgeIdentityForTarget(cluster *ClusterConfig, target ForgeT
 		return forgeIdentity{}, missing
 	}
 	appSlug := strings.TrimSpace(identity.AppSlug)
-	if identity.AppID == config.PublicGitHubAppID || isPublicForgeHost(targetHost) {
+	// The TARGET forge decides the slug migration — never app_id, which can no
+	// longer disagree with it (the check above refused that case).
+	if isPublicForgeHost(targetHost) {
 		appSlug = config.NormalizePublicGitHubAppSlug(appSlug)
-	}
-	if identity.AppID == config.EnterpriseGitHubAppID || sameGitHubHost(targetHost, forgeHostLabel(config.EnterpriseGitHubBaseURL)) {
+	} else if sameGitHubHost(targetHost, forgeHostLabel(config.EnterpriseGitHubBaseURL)) {
 		appSlug = config.NormalizeEnterpriseGitHubAppSlug(appSlug)
 	}
 	return forgeIdentity{
@@ -797,6 +814,47 @@ func pendingForgeAPIURL(h *SaaSHive, curAPIURL string) string {
 // for this value anywhere else on the heartbeat path, and the string is a
 // stable, public, product-level constant.
 const defaultPublicAPIURL = "https://api.github.com"
+
+// adoptSpokeForgeFromHeartbeat closes the forge handshake on a heartbeat,
+// picking the spoke report that can actually evidence the delivery.
+//
+// A GitHub hive (the only kind that could latch before #22076) delegates to
+// adoptSpokeForge with the spoke's github_host. A hive whose requested forge
+// is NOT GitHub - a Forgejo claim from the get-started flow (#22076), or an
+// operator forge switch to a non-GitHub forge - never changes its github
+// block, so its github_host report stays the spoke's own "github.com" default
+// forever and the GitHub comparison could never close; those hives are matched
+// against the forge the spoke reports RUNNING (forge_kind plus
+// forge_base_url, HeartbeatPayload's own non-GitHub report) instead. This is
+// also what stops the "still delivering" log from firing on every beat for a
+// delivered non-GitHub forge: the GitHub-host comparison was structurally
+// unable to succeed for those hives.
+//
+// Returns true when it changed and persisted the record.
+func (s *HubServer) adoptSpokeForgeFromHeartbeat(payload *HeartbeatPayload) bool {
+	if payload == nil {
+		return false
+	}
+	h := loadSaaSHive(payload.HiveID)
+	if h == nil || !isNonGitHubForgeKind(sanitizeHeartbeatForgeKind(h.Forge)) {
+		// GitHub hive, unknown record, or no forge family recorded: the
+		// original host-based handshake, unchanged.
+		return s.adoptSpokeForge(payload.HiveID, payload.GitHubHost)
+	}
+	// Non-GitHub forge: the spoke must report BOTH the family we recorded and
+	// an instance host that is the one we asked for. A kind alone (a forgejo
+	// hive on the wrong instance) or a host alone is not delivery evidence,
+	// and a silent spoke (empty kind, unparsable base URL) is unknown, not a
+	// match - the same rule adoptSpokeForge applies to an empty github_host.
+	if sanitizeHeartbeatForgeKind(payload.ForgeKind) != h.Forge {
+		return false
+	}
+	host := normalizeForgeHostInput(sanitizeHeartbeatForgeBaseURL(payload.ForgeKind, payload.ForgeBaseURL))
+	if host == "" || !sameGitHubHost(host, h.RequestedGitHubHost) {
+		return false
+	}
+	return s.adoptSpokeForge(payload.HiveID, h.RequestedGitHubHost)
+}
 
 // adoptSpokeForge closes the forge handshake: once the spoke reports the host
 // the operator asked for, delivery is complete and the hub stops pushing.

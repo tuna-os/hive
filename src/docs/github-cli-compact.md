@@ -52,6 +52,21 @@ source of truth.
 | `issue view` | number, title, state, stateReason, url, author, **labels**, assignees, milestone, createdAt, updatedAt, body | labels → names; author → login; assignees → logins; milestone → title | comments (`--full`, or `gh issue view <n> --comments`), projectCards, reactionGroups, closedByPullRequestsReferences |
 | `issue list` | number, title, state, url, author, **labels**, assignees, updatedAt | per item, as above | body, milestone, comments |
 | `run view` | databaseId, name, workflowName, displayTitle, status, **conclusion**, event, headBranch, **headSha**, attempt, url, jobs | jobs → `{name,status,conclusion,failed_steps[]}` | per-step detail and logs (`--full`, or `gh run view <id> --log-failed`) |
+| `pr reviews` | reviews (runs `gh pr view <n>`) | `{reviews: [{id, author, state, body, submittedAt, commit}]}`; author → login; commit → oid | authorAssociation, includesPullRequest, reactionGroups |
+| `pr comments`, `issue comments` | comments (runs `gh pr view` / `gh issue view <n>`) | `{comments: [{id, author, body, createdAt, url}]}`; author → login | authorAssociation, includesCreatedEdit, isMinimized, minimizedReason, reactionGroups, viewerDidAuthor |
+
+`pr reviews`, `pr comments` and `issue comments` are `hive-gh`'s own verbs
+(#20277): `gh` has no such action, so on GitHub `hive-gh` runs `gh pr view` or
+`gh issue view` with the field above. On a Forgejo repo of a forge-only hive
+the hive's read relay answers them, and `run view <id> --log` /
+`--log-failed` / `run view --job <id> --log`, with the same keys; see
+[Forgejo](integrations/forgejo.md). A caller's own `--json`, `--jq` or
+`--comments` on such a repo (#20222) is answered by the same relay instead of
+`gh`, which cannot reach the repo: `pr view --json reviews` or
+`latestReviews` reads the reviews, `--comments` or `--json comments` the
+comments, anything else the compact view. The relay's JSON comes back as is,
+without the caller's field selection, `--jq` or `--template`, and `hive-gh`
+says so on stderr. `--web` and `--watch` still go to `gh`.
 
 Bold marks the gate fields. `body` is kept on the `view` verbs because it is
 the work content; it is dropped from the `list` verbs.
@@ -79,6 +94,7 @@ The prose may be reworded; the codes are stable identifiers:
 |---|---|---|
 | `gh_unavailable` | wrapper | real `gh` binary missing from the image |
 | `token_cache_unavailable` | wrapper | per-agent scoped token not delivered (audit H3) |
+| `no_github_repo` | wrapper | every repo of the hive is on another forge (`HIVE_NO_GITHUB_FORGE`), so no GitHub token exists; on Forgejo names the `hive-gh` reads and `hive-clone` (and `hive-push-branch` for a push-capable mode) instead (#20608) |
 | `agent_restriction` | wrapper | per-agent pattern rule in `/etc/hive/restrictions/<agent>.json` |
 | `contributor_auth` | wrapper | `gh auth` in contributor mode (#6659) |
 | `surface_allowlist` | wrapper | subcommand not on the deny-by-default allowlist (#3840) |
@@ -91,17 +107,21 @@ The prose may be reworded; the codes are stable identifiers:
 | `supervisor_no_issues`, `acmm_level` | wrapper | level-based fallback gates |
 | `merge_no_identifier`, `merge_not_eligible`, `merge_gate_unavailable` | wrapper | merge-eligibility gate |
 | `contributor_api_write`, `api_write_issues_pulls` | wrapper | mutating `gh api` |
-| `empty_body`, `body_file_reference`, `blanking_edit` | wrapper | a create, comment or edit body that would post nothing usable: empty once trimmed (the footer would land alone; a create or comment with no body flag counts, unless `--fill`/`--template`/`--web` asks gh to build it; reviews may stay empty), only an `@path` (gh posts it literally; use `--body-file`), or an edit that blanks the existing body |
+| `empty_body`, `body_file_reference`, `blanking_edit` | wrapper | a create, comment or edit body that would post nothing usable: empty once trimmed (the footer would land alone; a create or comment with no body flag counts, unless `--fill`/`--template`/`--web` asks gh to build it; reviews may stay empty), only an `@file` token (`gh api -f body=@reply.md`, `--raw-field body=@…`, `--body @reply.md`: gh posts the filename, so use `-F` or `--body-file`; a lone `@login` mention is allowed), or an edit that blanks the existing body. The proxy (`issue_shape`) and the comment relays refuse the same file-reference body (#20789) |
 | `repo_paused` | proxy | repo paused by the operator (#6203) |
 | `agent_repo_scope` | proxy | agent not scoped to the repo (#6204) |
 | `repo_auto_merge_disabled` | proxy | `repo_policies[].auto_merge=false` |
+| `review_thread`, `review_thread_retry` | proxy | review-thread reply, PR review comment or comment delete refused outside the [review-thread gate](github-write-surface.md#review-thread-replies-on-the-hives-own-prs) (#19096); `review_thread_retry` is a `503` with `Retry-After` when the gate's own GitHub lookup hit a rate limit or an outage: retry then |
 | `linear_policy` | proxy | Linear GraphQL policy |
-| `graphql_mutation`, `graphql_denied` | proxy | GraphQL refused by mode/capability |
+| `graphql_mutation`, `graphql_denied` | proxy | GraphQL refused by mode/capability; `graphql_denied` also when the body has a case-variant or duplicate `query`/`variables`/`operationName` key, non-object `variables`, or the URL carries a query string (#19545) |
 | `hard_deny` | proxy | hard-deny rule (direct PR create/merge → use the relay named in the line) |
 | `mode_denied` | proxy | REST rule refused by mode/capability |
 | `repo_not_in_config` | proxy | repo filter |
 | `issue_shape` | proxy | issue/comment shape gate (#7014) |
 | `canary_egress` | proxy | canary token on egress (ADR 0008) |
+| `push_signoff` | proxy | in-pod push refused: lane commit without the lane's `Signed-off-by`, or lane sign-off on a commit the lane did not author and commit; also any receive-pack body over 64 MiB or with a pack the proxy cannot parse, and every lane push while the App bot identity is unresolved on an App-authored hive (fail closed) (#19297, #19545) |
+| `push_person_pr` | proxy | in-pod lane write refused: a push (any ref update, including an empty-pack fast-forward or a delete), a REST `DELETE git/refs/heads/<branch>`, or a GraphQL `createCommitOnBranch`/`updateRef`/`updateRefs`/`deleteRef`/`mergeBranch` targets the head branch of a PR (open or closed) a person opened (a squash would land the lane's work under that person), unless the PR has `merge-method/merge`. Keyed on the pushing lane, not on commit author or committer. Also when the PR, ownership or node lookup errors or times out (fail closed) (#19545) |
+| `merge_method_label` | proxy | in-pod lane write refused: it adds, removes, replaces or clears a `merge-method/*` label (REST issue labels and edits, GraphQL label mutations), so a lane cannot grant itself the `push_person_pr` exemption; also when the item's current labels cannot be read (fail closed) (#19545) |
 
 `HIVE_GH_DENY_VERBOSE=1` makes the wrapper append a second line pointing at the
 docs; it is never set in agent images.

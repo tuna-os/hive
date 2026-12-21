@@ -179,6 +179,9 @@ func stageTrackerBlockedOnPR(it *StageTrackerItem, body, reason string, baseURL 
 	}
 	repo, number, ok := github.BlockedOnTarget(body, reason)
 	if !ok {
+		if stageTrackerBlockedOwner(it, reason) {
+			return
+		}
 		stageTrackerBlockedOnIssue(it, body, reason)
 		return
 	}
@@ -334,6 +337,12 @@ func humanizeStageReason(reason string) string {
 	if reviewers, ok := stageengineprstage.ParseReReviewRequested(r); ok {
 		return "waiting on " + decisionReReviewNames(reviewers) + " to re-review: the change request is on an older commit"
 	}
+	if check, ok := stageengineprstage.ParseMergeRefusedRequiredCheck(r); ok {
+		if check == "" {
+			return "GitHub will not queue it: a required check failed on this head; re-run it or push a fix"
+		}
+		return "GitHub will not queue it: required check " + check + " failed on this head; re-run it or push a fix"
+	}
 	if rest, ok := strings.CutPrefix(r, "ci-reporting-stalled:"); ok {
 		return "CI reporting stalled — " + rest
 	}
@@ -377,6 +386,9 @@ func humanizeStageReason(reason string) string {
 	if clause, ok := stagelabels.AlreadyLandedCaption(r); ok {
 		return clause
 	}
+	if _, ok := stagelabels.ParseAuthorReplied(r); ok {
+		return "the author replied to the review instead of pushing a change"
+	}
 	switch lower {
 	case stagelabels.LaneReasonAdoptionChildClosedTwice:
 		return "the hive's copies of this PR were closed without merging twice within an hour"
@@ -386,6 +398,15 @@ func humanizeStageReason(reason string) string {
 		return "fixing CI would undo this PR's change: the hive's push removed most of what the PR changes"
 	case "held":
 		return "held by a hold label"
+	case stageengineprstage.AutoMergeReasonUnresolvedReviewThreads:
+		return "GitHub requires every review conversation resolved, and the hive left the open ones for a person"
+	case stageengineprstage.AutoMergeReasonReviewThreadsResolved:
+		return "the hive resolved its own review threads; merging on the next pass"
+	case stageengineprstage.AutoMergeReasonReviewThreadsPending:
+		return "GitHub refused the merge for unresolved review conversations; retrying in a few minutes"
+	case stageengineprstage.AutoMergeReasonNativeQueueRejectedRepeatedly:
+		return "the merge queue failed this head repeatedly on the same base; the hive retries it every " + nativeQueueRepeatedHours(stageengineprstage.NativeQueueRepeatedRecheck) +
+			" (first after " + nativeQueueRepeatedHours(stageengineprstage.NativeQueueRepeatedRecheckFirst) + "), and at once on a push, a base change or Retry now"
 	case "label:needs-rebase":
 		return "needs a rebase"
 	case "untrusted-author-role":
@@ -427,11 +448,14 @@ func humanizeStageReason(reason string) string {
 	if rest, ok := strings.CutPrefix(r, stageengineprstage.RequiredCheckNeverReportedPrefix); ok {
 		return "required check " + rest + " has never reported on this repository — fix auto_merge.required_checks (or the repo's required_checks override) or merge by hand"
 	}
+	if rest, ok := strings.CutPrefix(r, stageengineprstage.RequiredCheckSkippedPrefix); ok {
+		return "required check " + rest + " cannot report: the job that produces it was skipped on this head, so a push, re-run or label will not start it — a maintainer must act (for a fork PR, push the branch to the repository so the job runs), change the workflow, or merge by hand"
+	}
 	if ids, ok := stageengineprstage.ParseWorkflowRunsHeld(r); ok {
 		return decisionHeldRunsWords(ids) + " held for a maintainer's approval on GitHub — no required check can report until someone clicks Approve and run"
 	}
 	if rest, ok := strings.CutPrefix(r, "fork-guard:"); ok {
-		return "check " + strings.ReplaceAll(rest, ",", ", ") + " refuses fork PRs — a maintainer must push this branch to the repository"
+		return "check " + strings.ReplaceAll(rest, ",", ", ") + " refuses fork PRs: a maintainer must act on it as its own message asks (run or admit it for this head, or push this branch to the repository)"
 	}
 	if rest, ok := strings.CutPrefix(r, "shared-ci-incident:"); ok {
 		return "deferred to shared-CI incident #" + rest + " — not this PR's fault"
@@ -483,6 +507,11 @@ func humanizeStageReason(reason string) string {
 		// maintainer edits; only adoption (hive re-authoring on its own
 		// branch) moves it (hivecommons/hive#15312).
 		return "fork not editable by hive"
+	case stageengineprstage.AutoMergeReasonForkWorkflowUpdate:
+		// GitHub refused the App's update-branch on a fork head because
+		// the base changed workflow files; the branch needs a merge from
+		// the base by its author (072 for an agent's PR) or a person (085).
+		return "base changed workflow files the hive cannot push to a fork; the branch needs the base merged in"
 	}
 	if rest, ok := strings.CutPrefix(lower, "contributor-lane:"); ok {
 		return strings.ReplaceAll(strings.ReplaceAll(rest, "-", " "), "_", " ")
@@ -504,6 +533,7 @@ func unauthorizedStepWords(step string) string {
 const (
 	stageTrackerUnauthorizedApproveRuns = "The hive bot's GitHub App is missing the 'actions: write' permission needed to approve the workflow runs GitHub is holding for this head, so a person has to take that step: click Approve and run on the PR's checks banner (or the Actions tab); the `hive:unauthorized` comment on the PR lists the run ids. Hive resumes and clears the label once the required checks report."
 	stageTrackerUnauthorizedGeneric     = "The hive bot's GitHub App is missing a permission needed for the next step, so a person has to take that step. The `hive:unauthorized` comment on the PR names the permission and the action; hive resumes and clears the label once it's done."
+	stageTrackerUnauthorizedPRGate      = "The hive posts the required PR-contents check itself, and its GitHub App installation has no Commit statuses write grant (or GitHub refused the write), so that check will not report on this head. An organization owner accepts the App's pending permission request in the organization settings; the hive resumes on its next sweep."
 	stageTrackerUnauthorizedMergeWF     = "The hive bot's GitHub App is missing the 'workflows: write' permission needed to merge this owner-approved PR that edits .github/workflows files, so a person has to take that step: click Merge on GitHub (the approval already stands), or grant the App Workflows: Read and write so the hive can merge such PRs itself."
 )
 
@@ -521,6 +551,9 @@ func stageTrackerUnauthorized(reason string) (step, tip string) {
 	}
 	if rest == stageengineprstage.UnauthorizedStepMergeWorkflowPath {
 		return step, stageTrackerUnauthorizedMergeWF
+	}
+	if rest == stageengineprstage.UnauthorizedStepPostPRGateStatus {
+		return step, stageTrackerUnauthorizedPRGate
 	}
 	return step, "The hive bot's GitHub App is missing the permission needed to " + step + ", so a person has to take that step. The `hive:unauthorized` comment on the PR names the permission and the action; hive resumes and clears the label once it's done."
 }
@@ -790,6 +823,16 @@ func joinClause(head, clause string) string {
 
 const stageTrackerRemediationNeededCaption = "CI failed or review changes requested; remediation needed"
 
+// stageTrackerNativeQueuedCaption and stageTrackerNativeQueuedActor are the
+// caption and actor of a PR at 100 in GitHub's native merge queue
+// (nativeQueuedReason): GitHub merges it when the merge group's checks pass,
+// not tide and not a merge window.
+const (
+	stageTrackerNativeQueuedCaption = "In GitHub's merge queue; it merges when its checks pass"
+	stageTrackerNativeQueuedActor   = "GitHub's merge queue"
+	stageTrackerNativeQueuedWhy     = "GitHub's merge queue: it merges when its checks pass"
+)
+
 // stageTrackerCaption builds the human sentence and the actor for an item.
 func stageTrackerCaption(stage stagelabels.Stage, reason, author string, kind string, mirrored bool, rec stagelabels.Record, hasRec bool, linkedPR int, head string) (caption, actor string) {
 	clause := humanizeStageReason(reason)
@@ -877,6 +920,9 @@ func stageTrackerCaption(stage stagelabels.Stage, reason, author string, kind st
 		case stageTrackerAdoptedResolving:
 			return "Rebase failed twice: the hive's copy #" + strconv.Itoa(rec.AdoptedBy) + " still conflicts with the base after two fixer attempts; a person decides", "maintainer"
 		}
+		if check, ok := stagelabels.ParseBotAuthorOptionalRed(reason); ok {
+			return "Only the non-required check `" + check + "` is red on another bot's PR that a person merges: the merge-request relay refuses any failed check and the hive won't fix a bot's branch; a person decides", "maintainer"
+		}
 		if strings.TrimSpace(strings.ToLower(reason)) == stagelabels.LaneReasonBotAuthorFinding {
 			return joinClause("Reviewer finding on another bot's PR: the bot regenerates this branch, so the fix belongs on the base branch; a person decides", clause), "maintainer"
 		}
@@ -915,6 +961,11 @@ func stageTrackerCaption(stage stagelabels.Stage, reason, author string, kind st
 	case stagelabels.PreMergeSoak:
 		return joinClause("Admitted by the automerge lane; the pre-merge soak window is running", clause), "automerge lane"
 	case stagelabels.MergeQueue:
+		if nativeQueuedReason(reason) {
+			// GitHub's own merge queue holds it, whoever queued it: the card
+			// says the same.
+			return stageTrackerNativeQueuedCaption, stageTrackerNativeQueuedActor
+		}
 		return joinClause("In the merge queue; soak complete, waiting for tide or the merge window", clause), "tide"
 	}
 	return joinClause("No stage recorded yet", clause), ""
@@ -1138,4 +1189,13 @@ func stageTrackerApplyTracking(it *StageTrackerItem, stage stagelabels.Stage) {
 	}
 	it.Caption = head + "; waiting on " + strconv.Itoa(n) + " open child issue(s). The scanner leaves a decomposed parent to its children"
 	it.Actor = stageTrackerTrackingActor
+}
+
+// nativeQueueRepeatedHours renders a slow-retry interval of a repeated
+// merge-queue rejection ("6 hours").
+func nativeQueueRepeatedHours(d time.Duration) string {
+	if h := int(d.Hours()); h != 1 {
+		return strconv.Itoa(h) + " hours"
+	}
+	return "1 hour"
 }

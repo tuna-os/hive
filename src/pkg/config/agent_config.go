@@ -5,7 +5,8 @@ import (
 	"sort"
 	"strings"
 
-	cruxconfig "github.com/hivecommons/hive/crux/config"
+	"github.com/hivecommons/crux/agentmode"
+	cruxconfig "github.com/hivecommons/crux/config"
 )
 
 func sortedRuntimeNames() []string {
@@ -16,6 +17,19 @@ func sortedRuntimeNames() []string {
 	sort.Strings(names)
 	return names
 }
+
+// RoleReviewer is the AgentConfig.Role value that marks an agent as a
+// reviewer. Role, not the agent's key, is the authority: an operator may add or
+// convert an agent into the reviewer role under any name, and the reviewer
+// lane, the review-swarm admission rule and the reviewer autoscaler all read
+// this value. A name that happens to carry "review" is still accepted for the
+// legacy pack agents whose Role defaults to their name.
+const RoleReviewer = "reviewer"
+
+// NormalizeRole trims and lower-cases an agent role. It is the one form every
+// role comparison reads, so a mixed-case spelling cannot route an agent into a
+// lane yet miss its token tier or its review admission.
+func NormalizeRole(role string) string { return agentmode.NormalizeRole(role) }
 
 // MaxBobSessionLabelLen bounds bob reporting labels:
 // governor.bob.session_prefix + <agent> and agents.<name>.bob.session_label.
@@ -157,7 +171,7 @@ func AgentSandboxGateReport(cfg *Config) SandboxGateReport {
 		switch rt := a.SandboxRuntime(cfg.AgentSandbox); {
 		case !ValidSandboxRuntimes[rt]:
 			badRuntime = append(badRuntime, name+"="+rt)
-		case rt == SandboxRuntimeJob && strings.TrimSpace(a.SandboxJob(cfg.AgentSandbox).WorkspaceClaim) == "":
+		case rt == SandboxRuntimeJob && !a.SandboxJob(cfg.AgentSandbox).CopiesWorkspace() && strings.TrimSpace(a.SandboxJob(cfg.AgentSandbox).WorkspaceClaim) == "":
 			noClaim = append(noClaim, name)
 		case rt == SandboxRuntimeOpenShell:
 			os := a.SandboxOpenShell(cfg.AgentSandbox)
@@ -265,8 +279,15 @@ func (g *GovernorConfig) CadenceIsOperatorOwned(mode, agent string) bool {
 }
 
 // ClaimCadenceOwnership marks the (mode, agent) cadence as operator-owned so
-// no subsequent pack apply reconciles it back to the pack default.
+// no subsequent pack apply reconciles it back to the pack default. It also
+// drops any record that the cadence was compiled from the mode's policies
+// shorthand: a claimed value equal to the compiled one is the operator's, and
+// must be saved as itself rather than as the pack value it once replaced.
 func (g *GovernorConfig) ClaimCadenceOwnership(mode, agent string) {
+	if m, ok := g.Modes[mode]; ok {
+		m.ReleaseCompiledCadence(agent)
+		g.Modes[mode] = m
+	}
 	if g.CadenceOwners == nil {
 		g.CadenceOwners = make(map[string]map[string]string)
 	}

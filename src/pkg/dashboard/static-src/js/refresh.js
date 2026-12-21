@@ -418,7 +418,7 @@
     // Remember the topmost visible section and the reader's offset within it,
     // so a repaint that resizes content above doesn't move them elsewhere.
     function captureScrollAnchor() {
-      const anchor = { el: null, top: 0, scrollY: window.scrollY, cardKey: '', cardTop: 0 };
+      const anchor = { el: null, top: 0, scrollY: window.scrollY, cardKey: '', cardTop: 0, rowKey: '', rowTop: 0 };
       // A sidebar navigation is settling: pin the section the reader asked
       // for, not whichever section above it still peeks out under the
       // sticky navbar — otherwise a repaint that resizes that neighbour
@@ -448,10 +448,43 @@
           if (rect.bottom > 0 && rect.height > 0) { anchor.cardKey = cards[i].getAttribute('data-agent'); anchor.cardTop = rect.top; break; }
         }
       }
+      // The Activity Monitor is a single tall section whose own top edge is
+      // far above the viewport while the reader is inside the list, so a
+      // section-level anchor cannot see rows inserted or removed above them:
+      // native scroll anchoring corrects the shift and this anchor then
+      // reverses it, moving the reader on every refresh. Anchor on the first
+      // visible keyed row instead; the row is kept across the keyed reconcile
+      // (stageTrackerReconcile) whenever it is still in the payload.
+      if (anchor.el && anchor.top < 0 && !anchor.cardKey) {
+        const rows = anchor.el.querySelectorAll('.ham-row[data-ham-key]');
+        for (let i = 0; i < rows.length; i++) {
+          const rect = rows[i].getBoundingClientRect();
+          if (rect.bottom > 0 && rect.height > 0) { anchor.rowKey = rows[i].getAttribute('data-ham-key'); anchor.rowTop = rect.top; break; }
+        }
+      }
       return anchor;
     }
 
     function restoreScrollAnchor(anchor) {
+      // A sidebar or agent navigation is settling: ocSettleScroll owns the
+      // scroll until its window ends, recomputing the target's document Y on
+      // every frame. An anchor captured before the click measures the
+      // in-flight scroll as drift, so applying it yanks the reader backwards;
+      // on Safari, which has no native scroll anchoring to mask the move, that
+      // is the visible "dashboard jumps upward" on an agent click. Chrome hides
+      // it behind native anchoring, which is why it reads as Safari-only.
+      // Row anchoring (#24050) is unaffected: an in-section refresh never holds
+      // a navigation, so it still restores against the keyed row below.
+      if (typeof ocScrollSettleActive === 'function' && ocScrollSettleActive()) return;
+      if (anchor.rowKey && anchor.el && anchor.el.isConnected) {
+        const safeKey = (window.CSS && CSS.escape) ? CSS.escape(anchor.rowKey) : String(anchor.rowKey).replace(/["\\]/g, '\\$&');
+        const row = anchor.el.querySelector(`.ham-row[data-ham-key="${safeKey}"]`);
+        if (row && row.getClientRects().length) {
+          const delta = row.getBoundingClientRect().top - anchor.rowTop;
+          if (delta) window.scrollBy(0, delta);
+          return;
+        }
+      }
       if (anchor.cardKey && anchor.el && anchor.el.isConnected) {
         const safeKey = (window.CSS && CSS.escape) ? CSS.escape(anchor.cardKey) : String(anchor.cardKey).replace(/["\\]/g, '\\$&');
         const card = anchor.el.querySelector(`.agent-card[data-agent="${safeKey}"]`);
@@ -468,6 +501,71 @@
       }
       window.scrollTo(0, anchor.scrollY);
     }
+
+    // Keep the current pack's declared requirements visible, including after a
+    // reload or a settings change made by another operator.
+    let acmmChecklistLevel = 0;
+    let acmmChecklistSequence = 0;
+    let acmmChecklistDenied = false;
+    async function refreshACMMChecklist(level) {
+      const el = document.getElementById('acmm-preflight-checklist');
+      const overview = document.getElementById('overview-section');
+      if (!el || !overview || !overview.getClientRects().length || document.hidden ||
+          window._hiveRole !== 'owner' || acmmChecklistDenied ||
+          !Number.isInteger(level) || level < 1 || level > 6) return;
+      const sequence = ++acmmChecklistSequence;
+      try {
+        const response = await fetch(`/api/packs/${level}/preflight`);
+        if (sequence !== acmmChecklistSequence || level !== acmmChecklistLevel) return;
+        if (response.status === 403) {
+          acmmChecklistDenied = true;
+          dashboardClearInterval('acmm-checklist');
+          el.hidden = true;
+          el.innerHTML = '';
+          return;
+        }
+        if (!response.ok) return;
+        const data = await response.json();
+        if (sequence !== acmmChecklistSequence || level !== acmmChecklistLevel) return;
+        const items = Array.isArray(data.unmet) ? data.unmet : [];
+        if (data.ready !== true && items.length) {
+          el.innerHTML = `<div class="overview-card acmm-setup-checklist"><strong>ACMM L${level} setup checklist</strong><ul>${items.map(item => {
+            const anchor = typeof item.anchor === 'string' && (item.anchor.startsWith('#config/governor/') || item.anchor.startsWith('#settings/')) ? item.anchor : '';
+            const link = anchor ? `<a href="${esc(anchor)}">${esc(item.settings || 'Open Settings')}</a>` : esc(item.settings || '');
+            return `<li>${esc(item.reason || '')} ${link}</li>`;
+          }).join('')}</ul></div>`;
+          el.hidden = false;
+        } else if (data.ready === true) {
+          el.hidden = true;
+          el.innerHTML = '';
+        }
+      } catch (_) {
+        // Retain the last known checklist on a transient network failure.
+      }
+    }
+
+    function updateACMMChecklist(level) {
+      const changed = level !== acmmChecklistLevel;
+      if (changed || window._hiveRole !== 'owner') {
+        acmmChecklistLevel = level;
+        ++acmmChecklistSequence;
+        const el = document.getElementById('acmm-preflight-checklist');
+        if (el) { el.hidden = true; el.innerHTML = ''; }
+      }
+      if (window._hiveRole !== 'owner' || acmmChecklistDenied ||
+          !Number.isInteger(level) || level < 1 || level > 6) {
+        dashboardClearInterval('acmm-checklist');
+        return;
+      }
+      if (changed || !DASHBOARD_INTERVALS['acmm-checklist']) refreshACMMChecklist(level);
+      if (!DASHBOARD_INTERVALS['acmm-checklist']) {
+        dashboardSetInterval('acmm-checklist', () => refreshACMMChecklist(acmmChecklistLevel), 5000);
+      }
+    }
+    (window._hiveRoleListeners = window._hiveRoleListeners || []).push(() => {
+      acmmChecklistDenied = false;
+      updateACMMChecklist(acmmChecklistLevel);
+    });
 
     function render(data) {
       if (!data || data.error || data.status === 'initializing') return;
@@ -511,6 +609,11 @@
       const prevWorkers = window._lastStatus && typeof stageTrackerWorkers === 'function' ? JSON.stringify(stageTrackerWorkers(window._lastStatus)) : '';
       window._lastStatus = data;
       applyDashboardFeatureVisibility();
+      // Getting-started gate and experience layer ride every status frame, so
+      // a step finishing opens the dashboard without a reload and an ACMM
+      // change re-resolves sections on the same tick.
+      if (typeof hiveApplyOnboardingGate === 'function') hiveApplyOnboardingGate(data.onboarding);
+      if (typeof hiveApplyExperienceLayer === 'function') hiveApplyExperienceLayer(data);
       // The tracker's hop cue reads which agent is on which item from this
       // payload; redraw the rows when that set changes (no extra fetch).
       if (typeof stageTrackerWorkers === 'function' && JSON.stringify(stageTrackerWorkers(data)) !== prevWorkers && typeof renderStageTracker === 'function') {
@@ -526,6 +629,7 @@
           window._lastStatus.acmmPackAgents = window._acmmOverride.packAgents;
         }
       }
+      updateACMMChecklist(Number(window._lastStatus.acmmLevel) || 0);
       window._lastBudget = data.budget || {};
       // Keep the fleet-breaker toggle in sync with server truth on every status
       // refresh (another operator may have engaged it, or a restart restored it).
@@ -542,10 +646,15 @@
       // Update Light health badge with hover detail
       renderNavbarHealthBadge(document.getElementById('oc-health'), data);
       renderProviderStrip(document.getElementById('oc-providers'), data.providers);
+      renderSettingsSkillsWarning(document.getElementById('oc-settings-skills-warn'), (data.platform || {}).skills);
       if (typeof subscriptionGaugeRefresh === 'function') subscriptionGaugeRefresh();
+      if (typeof accountIdentityRefresh === 'function') accountIdentityRefresh();
       renderGhRateLimits(data.ghRateLimits || {});
       renderGitHubAppBanner(data);
       renderRepoTargetBanner(data);
+      renderPRGateBanner(data);
+      renderClankerRequestedBanner(data);
+      renderGitHubReachabilityBanner(data);
       renderOnboardingGuideChip(data);
       renderIssuesDisabledBanner(data);
       renderCodeScanningBanner(data);

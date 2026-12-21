@@ -97,10 +97,11 @@ entry can override for one repository:
 | Forge (`project.forge`) | Instance setting | Token | Status |
 | --- | --- | --- | --- |
 | `github` (default) | `github.base_url` / `github.api_url` | GitHub App | Supported |
-| `gitlab` | `gitlab.gitlab_url` (default `https://gitlab.com`) | env var named by `gitlab.token_env` (default `GITLAB_TOKEN`) | Adapter only |
-| `gitea` (Gitea and Forgejo) | `gitea.gitea_url` (required) | env var named by `gitea.token_env` (default `GITEA_TOKEN`) | Adapter only |
+| `gitlab` | `gitlab.gitlab_url` (default `https://gitlab.com`) | env var named by `gitlab.token_env` (default `GITLAB_TOKEN`), or the file `gitlab.token_file` | Adapter only |
+| `gitea` | `gitea.gitea_url` (required) | env var named by `gitea.token_env` (default `GITEA_TOKEN`), or the file `gitea.token_file` | Adapter only |
+| `forgejo` | `forgejo.forgejo_url` (required) | env var named by `forgejo.token_env` (default `FORGEJO_TOKEN`), or the file `forgejo.token_file` | Adapter only |
 
-The GitLab and Gitea/Forgejo adapters read repos, issues and change requests,
+The GitLab, Gitea and Forgejo adapters read repos, issues and change requests,
 and can comment, label and set the `hold` gate; GitLab can also merge. A hive
 still cannot run on them, because enumeration, the merge gate and the agents'
 `gh` path are GitHub-only. Every work source above therefore still targets a
@@ -251,7 +252,10 @@ umbrella; the adapter's `Receipts()` and `Ready()` are the seams they read.
 
 No config needed. Enumerates open issues on `project.repos` via the existing
 GitHub client (`pkg/worksource/factory.go:17-18`). This is the only source
-type most hives ever need.
+type most hives ever need. GitHub issues carry no native priority; their
+labels resolve to the same normalized scale
+(`urgent`/`high`/`medium`/`low`/`none`) as Jira and Projects through
+`governor.labels.priority` (`docs/labels-and-control-signals.md`, #22215).
 
 ## `type: github_projects` — GitHub Projects (Projects v2)
 
@@ -397,6 +401,11 @@ governor:
       project_keys: [ENG, OPS]                    # used to build the default JQL
       # jql: "project in (ENG) AND statusCategory != Done"  # optional full override
       repo: your-org/default-repo                 # required for agents to know what to clone
+      repos:                                      # optional — route by component or label; first match wins
+        - component: Billing
+          repo: your-org/billing
+        - label: auth
+          repo: your-org/auth
       hold_labels: [hold, blocked]                # optional — Jira labels that gate an issue
       transitions:                                # optional design-mode status transitions
         design_requested: "Design Requested"
@@ -441,7 +450,8 @@ Config fields (`JiraSourceConfig`, `pkg/config/work_sources.go`):
 | `client_key` | `ClientKey` | No | Data Center only. Optional PEM private key for mTLS; set with `client_cert`. Dashboard responses expose only `client_key_set`. |
 | `project_keys` | `ProjectKeys` | No¹ | Project keys to enumerate, e.g. `["ENG","OPS"]`. Used to build the default JQL when `jql` is empty. |
 | `jql` | `JQL` | No | Full JQL override. When empty, the adapter builds `project in (<keys>) AND statusCategory != Done AND issuetype != Epic` (`jira.go:59-67`). |
-| `repo` | `Repo` | Yes in practice | GitHub `owner/name` repo agents clone to work these issues; every returned `Issue.Repo` is set to this single value (`jira.go:214`) — Jira source config maps to exactly one repo, unlike Linear's per-team repo map. |
+| `repo` | `Repo` | Yes in practice | GitHub `owner/name` repo agents clone to work these issues; the fallback for an issue that matches no `repos` rule. |
+| `repos` | `RepoRules` | No | Ordered rules `{component, label, repo}` that send an issue to another GitHub repo. A rule needs a `component`, a `label`, or both (an issue must then carry both); names match case-insensitively. The first matching rule sets `Issue.Repo`; an issue that matches none uses `repo`. A rule with no selector, or whose `repo` is not `owner/name`, is rejected by the dashboard and fails the source build when it comes from `hive.yaml`. Lets one Jira source feed several repositories, like Linear's per-team map. |
 | `hold_labels` | `HoldLabels` | No | Jira label values that gate an issue out of the work list, the Jira analogue of GitHub's `hold` label (`jira.go:33,143-153`). |
 | `transitions` | `Transitions` | No | Maps Hive design status names (for example `design_approved`) to Jira transition names or ids for Spektacular design mode. Empty means label-only. |
 

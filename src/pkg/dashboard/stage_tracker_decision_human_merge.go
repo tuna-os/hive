@@ -19,7 +19,7 @@ import (
 // default way to use it is to approve and let the hive perform the merge
 // through its own App — the merge sweep picks it up on its next tick once
 // CI is green, soak and the self-merge ban still apply, and the merge is
-// attributed to the approver. "Merge now as maintainer" merges at once
+// attributed to the approver. "Merge PR…" merges at once
 // through the App and stays available, but second. Both need the merger
 // or owner role; the SPA greys them out for anyone else.
 func decisionForHumanMerge(it StageTrackerItem, held bool) *StageTrackerDecision {
@@ -59,6 +59,9 @@ func decisionForHumanMerge(it StageTrackerItem, held bool) *StageTrackerDecision
 		d.Question = "@" + admitter + " approved it. Hive merges it on its next pass."
 		details = []string{"Admitted by @" + admitter + " (" + it.AdmittedBy + "). Hive merges this exact version once CI is green; a new push asks again."}
 	}
+	if blocker := decisionChangeRequestBlocker(it.ChangesRequestedBy); blocker != "" {
+		details = append(details, blocker)
+	}
 	if dco := decisionDCOBlocker(it); dco != "" {
 		details = append(details, dco)
 	}
@@ -77,6 +80,16 @@ func decisionForHumanMerge(it StageTrackerItem, held bool) *StageTrackerDecision
 		// it is queued (hivecommons/hive#15442): the merge-now click is the
 		// one path, so queueing is offered greyed with the reason.
 		queue.Enabled, queue.ReasonIfDisabled = false, "Hive never merges a breaking change; merge it now as maintainer"
+		if stageengineprstage.HumanMergeLabelOnly(it.Title, it.Labels) {
+			queue.ReasonIfDisabled = "Hive never merges a PR with the needs-owner-merge label; merge it now as maintainer"
+		}
+	}
+	if stageTrackerNeedsRebase(it) && queue.Enabled {
+		// A branch that conflicts with its base cannot enter the merge queue
+		// until it is rebased (hivecommons/hive#24311): the merge-now click
+		// folds the rebase in and leads, so the row never offers a merge Tide
+		// cannot take (decisionOfferRefusal enforces the same rule).
+		queue.Enabled, queue.ReasonIfDisabled = false, decisionWhyConflictingQueue
 	}
 	if it.DCOUnsigned > 0 {
 		mergeNow.Consequence += "; " + decisionDCOConsequence(it)
@@ -97,18 +110,30 @@ func decisionForHumanMerge(it StageTrackerItem, held bool) *StageTrackerDecision
 	return d
 }
 
+// decisionChangeRequestBlocker is the 090 card's line for a change request
+// GitHub still counts against the PR (StageTrackerItem.ChangesRequestedBy),
+// "" when none stands. The row is ready for a person's merge, yet GitHub
+// keeps that review blocking across pushes until its reviewer re-reviews or
+// it is dismissed, so the card names it as what holds the merge.
+func decisionChangeRequestBlocker(by []string) string {
+	if len(by) == 0 {
+		return ""
+	}
+	return "GitHub will not merge it yet: " + decisionReReviewNames(by) + " requested changes, and that review blocks the merge until they re-review or a maintainer dismisses it."
+}
+
 // decisionQueueMergeLabel is the lead merge-gate answer on a 090 row: the
 // maintainer approves and the hive's merge sweep merges on its next tick.
 const decisionQueueMergeLabel = "Approve and let hive merge"
 
 // decisionMergeNowLabel is the secondary answer: merge at once through the
 // hive's App, attributed to the maintainer.
-const decisionMergeNowLabel = "Merge now as maintainer"
+const decisionMergeNowLabel = "Merge PR…"
 
 // decisionHumanMergeLeadOptions orders the two merge-gate answers: "Approve
 // and let hive merge" leads whenever it can be clicked; only when queueing
 // is greyed out (a breaking change the lanes never merge, a head somebody
-// already admitted) does "Merge now as maintainer" step forward, so the
+// already admitted) does "Merge PR…" step forward, so the
 // lead is never a button nobody can press.
 func decisionHumanMergeLeadOptions(mergeNow, queue StageTrackerDecisionOption) []StageTrackerDecisionOption {
 	if !queue.Enabled && mergeNow.Enabled {
@@ -221,7 +246,7 @@ func decisionAdoptSignedOption(it StageTrackerItem, ref string, held bool) Stage
 	return o
 }
 
-// decisionMergeNowOption is "Merge now as maintainer", or — when the row
+// decisionMergeNowOption is "Merge PR…", or — when the row
 // wears needs-rebase, so a plain merge would be a GitHub 405 — "Rebase,
 // then merge as maintainer": the same click records the approval, has the
 // hive rebase the PR, and merges it on green (hivecommons/hive#14822).
@@ -260,7 +285,7 @@ func stageTrackerNeedsRebase(it StageTrackerItem) bool {
 // auto-merge is off (stageTrackerAutoMergeOffNew), whose merge verdict
 // says GitHub would take the merge. No lane stages or merges anything
 // there, so the row asks a person to merge, like 090 · auto-merge off:
-// Merge now as maintainer leads, and "Approve and let hive merge" is
+// Merge PR… leads, and "Approve and let hive merge" is
 // offered greyed, since no merge pass runs on the repo.
 func decisionForAutoMergeOffNew(it StageTrackerItem, held bool) *StageTrackerDecision {
 	ref := "#" + strconv.Itoa(it.Number)

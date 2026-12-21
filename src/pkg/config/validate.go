@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	cruxconfig "github.com/hivecommons/hive/crux/config"
+	cruxconfig "github.com/hivecommons/crux/config"
 	dashboardtheme "github.com/hivecommons/hive/pkg/dashboard/theme"
 )
 
@@ -31,14 +31,21 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if err := c.IntegrationOrchestration.Validate(); err != nil {
 		return err
 	}
+	if err := c.Governor.StackedPRs.Validate(); err != nil {
+		return err
+	}
 	if c.Project.Org == "" {
 		return fmt.Errorf("project.org is required")
 	}
 	// Repos can be empty — L1 inception starts with just an idea, no repo.
-	if opts.RequireAgents && len(c.Agents) == 0 {
+	// A hive whose only agents had reserved names must still boot.
+	if opts.RequireAgents && len(c.Agents) == 0 && !c.droppedReservedAgents {
 		return fmt.Errorf("at least one agent must be configured")
 	}
 	if err := ValidateWritingGuide(c.Project.WritingGuide); err != nil {
+		return err
+	}
+	if err := ValidateHiveDescription(c.Project.Description); err != nil {
 		return err
 	}
 	if err := validateWorkflowBindings(c.Project.WorkflowBindings); err != nil {
@@ -54,6 +61,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 		if err := ValidateRedMainThreshold(fmt.Sprintf("project.repo_policies: repo %q", rp.Repo), rp.RedMainThreshold); err != nil {
 			return err
 		}
+		if err := ValidateRedMainSettledLookback(fmt.Sprintf("project.repo_policies: repo %q", rp.Repo), rp.RedMainSettledLookback); err != nil {
+			return err
+		}
 		if err := ValidateMaxOpenHeldPRs(fmt.Sprintf("project.repo_policies: repo %q", rp.Repo), rp.MaxOpenHeldPRs); err != nil {
 			return err
 		}
@@ -63,6 +73,18 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 		if err := ValidateRepoWorkflowFenceScope(fmt.Sprintf("project.repo_policies: repo %q", rp.Repo), rp.WorkflowFenceScope); err != nil {
 			return err
 		}
+		if err := ValidateRepoIgnorePaths(fmt.Sprintf("project.repo_policies: repo %q", rp.Repo), rp.IgnorePaths); err != nil {
+			return err
+		}
+		if err := ValidateRepoPolicyClanker(rp); err != nil {
+			return err
+		}
+	}
+	// The reporter-trust block is validated at load as well as on the
+	// dashboard save, so a typo in hive.yaml cannot silently widen or narrow
+	// a trust set the running hive then acts on (#23935).
+	if err := ValidateReporterTrust(c.Project.IssueFilter.ReporterTrust); err != nil {
+		return err
 	}
 	if err := ValidateMergeFrontTimeout("project", c.Project.MergeFrontTimeout); err != nil {
 		return err
@@ -70,10 +92,19 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if err := ValidateRedMainThreshold("project", c.Project.RedMainThreshold); err != nil {
 		return err
 	}
+	if err := ValidateRedMainSettledLookback("project", c.Project.RedMainSettledLookback); err != nil {
+		return err
+	}
 	if err := c.validateReferenceRepos(); err != nil {
 		return err
 	}
 	if err := ValidateRemoteWriteIdentity(c.Project.RemoteWriteIdentity); err != nil {
+		return err
+	}
+	if err := c.Network.TunnelEgress.Validate(); err != nil {
+		return err
+	}
+	if err := c.Rossoctl.Validate(); err != nil {
 		return err
 	}
 	if _, err := c.Ioscan.Policy(); err != nil {
@@ -84,6 +115,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	}
 	if err := c.Ioscan.Classifier.ValidateCLI(); err != nil {
 		return err
+	}
+	if d := c.Ioscan.SourceMemoryDays; d != nil && *d < 0 {
+		return fmt.Errorf("ioscan.source_memory_days: %d is negative", *d)
 	}
 	// Deliberately a bare zero-test, NOT HasApp(): PlaceholderAppID exists
 	// precisely so a hive awaiting its real App can satisfy this check and boot
@@ -99,7 +133,11 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	// Forge() — Forge() INFERS public for a blank config, which would make an
 	// empty github block validate and silently boot a hive with no credentials
 	// at all. Only a forge the operator actually wrote counts.
-	if c.GitHub.Token == "" && c.GitHub.AppID == 0 &&
+	if c.AllReposOffGitHub() {
+		if err := c.validateForgeCredentials(); err != nil {
+			return err
+		}
+	} else if c.GitHub.Token == "" && c.GitHub.AppID == 0 &&
 		(strings.TrimSpace(c.GitHub.Forge_) == "" || c.GitHub.ResolvedAppID() == 0) {
 		return fmt.Errorf("github.token, github.app_id or github.forge is required")
 	}
@@ -114,6 +152,14 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	}
 	if c.TaskMCP.LaunchTokenTTL < 0 {
 		return fmt.Errorf("task_mcp.launch_token_ttl must be >= 0")
+	}
+	if err := c.validateGitHubIdentities(); err != nil {
+		return err
+	}
+	for i, a := range c.GitHub.AllowedInstallationAccounts {
+		if a.ID <= 0 {
+			return fmt.Errorf("github.allowed_installation_accounts[%d].id must be the account's positive numeric ID (logins can be renamed, so they are not matched)", i)
+		}
 	}
 	if c.GitHub.GraphQLPRBatchPageSize < 0 || c.GitHub.GraphQLPRBatchPageSize > 100 {
 		return fmt.Errorf("github.graphql_pr_batch_page_size must be between 1 and 100, or 0 for the default")
@@ -136,6 +182,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if err := c.Classifier.Validate(); err != nil {
 		return err
 	}
+	if err := c.Governor.Rotation.AuthFailover.Validate(c.Agents); err != nil {
+		return err
+	}
 	// hive#18533: warn loudly (not fail) on an api_key_file that will never be
 	// read. See GovernorConfig.APIKeyFileWarnings for why boot does not fail.
 	for _, w := range c.Governor.APIKeyFileWarnings() {
@@ -149,6 +198,15 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	}
 	if err := c.Governor.Labels.Author.Validate(); err != nil {
 		return err
+	}
+	if err := c.Governor.Labels.ValidatePriority(); err != nil {
+		return err
+	}
+	// hivecommons/hive#22215: warn loudly (not fail) when the new
+	// label-to-priority mapping shadows a legacy surface the operator may
+	// still expect to work.
+	for _, w := range c.Governor.Labels.PriorityWarnings() {
+		log.Printf("WARNING: %s", w)
 	}
 	if err := c.Governor.Labels.Stage.Engine.Validate(); err != nil {
 		return err
@@ -189,10 +247,22 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if err := c.Review.ValidatePendingReviewTTL(); err != nil {
 		return err
 	}
+	if err := c.Review.SpareCIPending.Validate(); err != nil {
+		return err
+	}
 	if err := c.Review.Reviewers.Autoscale.Validate(); err != nil {
 		return err
 	}
+	if err := c.Scanner.Autoscale.Validate(); err != nil {
+		return err
+	}
+	if err := c.ValidateAutoscaleLanes(); err != nil {
+		return err
+	}
 	if err := c.Review.ValidateDeltaMaxAge(); err != nil {
+		return err
+	}
+	if err := c.ValidateReviewPreflight(); err != nil {
 		return err
 	}
 	if err := c.Review.ValidatePendingFixTTL(); err != nil {
@@ -201,7 +271,13 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if err := c.Governor.validateReviewerBackend(); err != nil {
 		return err
 	}
+	if err := c.Review.AnalysisFactCheck.Validate(); err != nil {
+		return err
+	}
 	if err := c.validateReviewPerspectiveModels(); err != nil {
+		return err
+	}
+	if err := c.validateReviewFinalReview(); err != nil {
 		return err
 	}
 	if err := c.Review.VerdictLabels.Validate(); err != nil {
@@ -220,6 +296,24 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 		return err
 	}
 	if err := c.validateRepoForges(); err != nil {
+		return err
+	}
+	if err := c.validateForgeTokenTransport(); err != nil {
+		return err
+	}
+	if err := c.validateRepoOpenPRs(); err != nil {
+		return err
+	}
+	if err := c.validateRepoReviewEvent(); err != nil {
+		return err
+	}
+	if err := c.validateDraftFirst(); err != nil {
+		return err
+	}
+	if err := c.Forgejo.Integration.Validate(); err != nil {
+		return err
+	}
+	if err := c.Forgejo.ValidateContributorLogin(); err != nil {
 		return err
 	}
 	advisorWarnings, err := c.validateKnowledgeAdvisorLLM()
@@ -244,10 +338,25 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if err := c.AutoMerge.ValidateHumanMergePinOnly(); err != nil {
 		return err
 	}
+	if err := c.validateAutoMergePromotions(); err != nil {
+		return err
+	}
 	if err := c.AutoMerge.TrustedAuthors.Validate(); err != nil {
 		return err
 	}
+	if err := c.AutoMerge.DecisionGate.Validate(); err != nil {
+		return err
+	}
+	if err := c.AutoMerge.PRGate.Validate(); err != nil {
+		return err
+	}
+	if err := c.AutoMerge.ValidateQueueAwareBaseSync(); err != nil {
+		return err
+	}
 	if err := c.AutoMerge.ContributorLane.Validate(); err != nil {
+		return err
+	}
+	if err := c.AutoMerge.CIAwareness.Validate(); err != nil {
 		return err
 	}
 	if err := c.AutoMerge.ContributorTier.Validate(); err != nil {
@@ -296,6 +405,21 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if err := dashboardtheme.ValidateSelection(c.Dashboard.Theme, c.Dashboard.ThemeOverrides); err != nil {
 		return err
 	}
+	if err := ValidateDashboardSkinRef(c.Dashboard.Skin); err != nil {
+		return err
+	}
+	if err := ValidateDashboardSkinsPolicy(c.Dashboard.Skins); err != nil {
+		return err
+	}
+	if err := c.Dashboard.Skins.Validate(); err != nil {
+		return err
+	}
+	if err := ValidateDashboardOnboarding(c.Dashboard.Onboarding); err != nil {
+		return err
+	}
+	if err := ValidateDashboardPWADisplay(c.Dashboard.PWADisplay); err != nil {
+		return err
+	}
 	if normalized, err := NormalizeContributeHelpLinks(c.Contribute.HelpLinks); err != nil {
 		return err
 	} else {
@@ -338,6 +462,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if c.Governor.EvalIntervalMaxS > 0 && c.Governor.EvalIntervalS > 0 && c.Governor.EvalIntervalMaxS < c.Governor.EvalIntervalS {
 		return fmt.Errorf("governor.eval_interval_max_s must be greater than or equal to governor.eval_interval_s")
 	}
+	if err := validateCIPressure(c.Governor.CIPressureSetting); err != nil {
+		return err
+	}
 	if c.Governor.EvalIntervalWebhookS < 0 {
 		return fmt.Errorf("governor.eval_interval_webhook_s must be at least 0")
 	}
@@ -359,6 +486,12 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if c.Governor.MergeTrainStallWarnS < 0 {
 		return fmt.Errorf("governor.merge_train_stall_warn_s must be at least 0")
 	}
+	if c.Governor.MergeGateSelfSatisfySoak != nil && *c.Governor.MergeGateSelfSatisfySoak < 0 {
+		return fmt.Errorf("governor.merge_gate_self_satisfy_soak must be at least 0")
+	}
+	if c.Governor.MergeGateSelfSatisfyMaxPerPass < 0 {
+		return fmt.Errorf("governor.merge_gate_self_satisfy_max_per_pass must be at least 0")
+	}
 	if c.Governor.ConserveIntervalMultiplier < 0 {
 		return fmt.Errorf("governor.conserve_interval_multiplier must be at least 1")
 	}
@@ -367,6 +500,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	}
 	if c.Governor.Budget.USD < 0 {
 		return fmt.Errorf("governor.budget.usd must be non-negative")
+	}
+	if err := c.Governor.Budget.PaceOffloadPolicy.Validate(); err != nil {
+		return err
 	}
 	for backend, coin := range c.Governor.Budget.Coins {
 		name := strings.TrimSpace(backend)
@@ -388,6 +524,14 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 			if err := cadence.Validate(); err != nil {
 				return fmt.Errorf("governor mode %s cadence for %s: %w", modeName, agentName, err)
 			}
+		}
+		if err := validateModePolicies(modeName, mode.Policies); err != nil {
+			return err
+		}
+	}
+	for agentName, ac := range c.Agents {
+		if !ValidateQueueEffect(ac.QueueEffect) {
+			return fmt.Errorf("agent %s: invalid queue_effect %q (must be %s, or empty for the role default)", agentName, ac.QueueEffect, strings.Join(ValidQueueEffects, ", "))
 		}
 	}
 	// The hive-wide default goes through the SAME gate as the per-agent field.
@@ -473,6 +617,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 		// routes that agent through it, matched case-insensitively to mirror
 		// ResolveGateway.
 		label := agentSourceLabel(name, agent.SourceFile())
+		if err := ValidateAgentNameNotReserved(name); err != nil {
+			return fmt.Errorf("agent %s: %w", label, err)
+		}
 		if err := c.Governor.ValidateBackend(agent.Backend); err != nil {
 			return fmt.Errorf("agent %s: %w", label, err)
 		}
@@ -489,6 +636,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 				}
 				if strings.TrimSpace(entry.Model) == "" {
 					return fmt.Errorf("agent %s: review_models.pool[%d]: model is required", label, i)
+				}
+				if err := validateReviewModelEffort(entry.Backend, entry.Effort); err != nil {
+					return fmt.Errorf("agent %s: review_models.pool[%d]: %w", label, i, err)
 				}
 			}
 		}
@@ -508,6 +658,9 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 			return fmt.Errorf("agent %s: invalid cadence_scope %q (must be aggregate or per_repo)", name, agent.CadenceScope)
 		}
 		if err := ValidateExperimentEngine(effectiveRole(name, agent), agent.Engine); err != nil {
+			return fmt.Errorf("agent %s: %w", label, err)
+		}
+		if err := ValidateAutoCompactWindowTokens(agent.AutoCompactWindowTokens); err != nil {
 			return fmt.Errorf("agent %s: %w", label, err)
 		}
 		if agent.ContinuousCooldown < 0 {
@@ -563,6 +716,32 @@ func (c *Config) ValidateWithOptions(opts ValidateOptions) error {
 	if err := c.validateContributorFirst(); err != nil {
 		return err
 	}
+	// Clanker-run hive agents: both dimensions ship empty, so a grant that
+	// names an unpermitted role could never take effect (clanker_agents.go).
+	if err := c.validateClankerAgents(); err != nil {
+		return err
+	}
+	// External review verdict grants. Checked last so the api-reference
+	// citations above keep their line numbers.
+	if err := c.Review.ExternalVerdicts.Validate(); err != nil {
+		return err
+	}
+	// Admission limits are checked against the effective perspective set,
+	// because one perspective verdict costs one admission and a limit below
+	// the perspective count would make review completion impossible. A hive
+	// with no review.perspectives runs the built-in five, so it is checked
+	// against those rather than skipped.
+	if err := c.Review.ExternalVerdicts.ValidateLimits(c.Review.EffectivePerspectiveCount()); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidateAutoCompactWindowTokens checks the optional Claude compaction window.
+func ValidateAutoCompactWindowTokens(tokens int) error {
+	if tokens != 0 && tokens < 100000 {
+		return fmt.Errorf("auto_compact_window_tokens must be 0 (unset) or at least 100000")
+	}
 	return nil
 }
 
@@ -571,10 +750,19 @@ func (c *Config) validateJobAffinities() error {
 		if err := c.AgentSandbox.Job.GitHubReadProxy.Validate(); err != nil {
 			return err
 		}
+		if err := c.AgentSandbox.Job.InferenceProxy.Validate(); err != nil {
+			return err
+		}
 	}
 	if c.AgentSandbox.Job != nil {
 		if err := cruxconfig.ValidateSandboxJobAffinity(c.AgentSandbox.Job.Affinity); err != nil {
 			return fmt.Errorf("agent_sandbox.job.%w", err)
+		}
+		if err := cruxconfig.ValidateSandboxJobTransport(c.AgentSandbox.Job); err != nil {
+			return fmt.Errorf("agent_sandbox.%w", err)
+		}
+		if err := cruxconfig.ValidateSandboxJobMetadata(c.AgentSandbox.Job); err != nil {
+			return fmt.Errorf("agent_sandbox.%w", err)
 		}
 	}
 	names := make([]string, 0, len(c.Agents))
@@ -587,6 +775,16 @@ func (c *Config) validateJobAffinities() error {
 		if agent.Sandbox != nil && agent.Sandbox.Job != nil {
 			if err := cruxconfig.ValidateSandboxJobAffinity(agent.Sandbox.Job.Affinity); err != nil {
 				return fmt.Errorf("agents.%s.sandbox.job.%w", name, err)
+			}
+			if err := cruxconfig.ValidateSandboxJobTransport(agent.Sandbox.Job); err != nil {
+				return fmt.Errorf("agents.%s.sandbox.%w", name, err)
+			}
+			if err := cruxconfig.ValidateSandboxJobMetadata(agent.Sandbox.Job); err != nil {
+				return fmt.Errorf("agents.%s.sandbox.%w", name, err)
+			}
+			effective := agent.SandboxJob(c.AgentSandbox)
+			if err := cruxconfig.ValidateSandboxJobMetadata(&effective); err != nil {
+				return fmt.Errorf("agents.%s.sandbox effective %w", name, err)
 			}
 		}
 	}
@@ -859,6 +1057,112 @@ func (c *Config) validateReviewPerspectiveModels() error {
 		if strings.TrimSpace(entry.Model) == "" {
 			return fmt.Errorf("review.perspective_models[%s]: model is required", name)
 		}
+		if err := validateReviewModelEffort(entry.Backend, entry.Effort); err != nil {
+			return fmt.Errorf("review.perspective_models[%s]: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// validateReviewModelEffort checks a review model pin's effort. The effort is
+// an instruction to the review sub-agent, not a launch flag, so a backend
+// without a CLI effort control still accepts any level on
+// ReasoningEffortLadder; a backend with one must name a level it accepts.
+func validateReviewModelEffort(backend, effort string) error {
+	effort = strings.TrimSpace(effort)
+	if effort == "" {
+		return nil
+	}
+	backend = strings.TrimSpace(backend)
+	if _, closed := ReasoningEffortsByBackend[backend]; closed {
+		return ValidateReasoningEffort(backend, effort)
+	}
+	if ReasoningEffortRank(effort) < 0 || effort != strings.ToLower(effort) {
+		return fmt.Errorf("invalid reasoning effort %q (accepted: %s)", effort, strings.Join(ReasoningEffortLadder, ", "))
+	}
+	return nil
+}
+
+// validateReviewFinalReview checks review.final_review
+// (hivecommons/hive#21582). The model pin follows the perspective_models
+// rules. Two settings are refused alongside it because either would leave a
+// PR unable to ever receive the final pass: max_perspectives_per_pr caps a
+// head below the full set, and review heads ask every perspective of every
+// head with no plain reviewer left to hold one back.
+func (c *Config) validateReviewFinalReview() error {
+	if !c.Review.FinalReview.Enabled {
+		return nil
+	}
+	return c.finalReviewError(c.Review.FinalReview)
+}
+
+// FinalReviewEnableError reports why turning review.final_review on would
+// fail config load, or nil when it may be turned on. The dashboard toggle
+// asks before it persists, so a switch never writes an overlay the next
+// load refuses.
+func (c *Config) FinalReviewEnableError() error {
+	f := c.Review.FinalReview
+	f.Enabled = true
+	return c.finalReviewError(f)
+}
+
+func (c *Config) finalReviewError(f FinalReviewConfig) error {
+	backend, model := strings.TrimSpace(f.Backend), strings.TrimSpace(f.Model)
+	if model == "" {
+		if backend != "" || strings.TrimSpace(f.Effort) != "" {
+			return fmt.Errorf("review.final_review: backend and effort need a model")
+		}
+	} else {
+		if backend == "" {
+			return fmt.Errorf("review.final_review: backend is required with a model")
+		}
+		if err := c.Governor.ValidateBackend(backend); err != nil {
+			return fmt.Errorf("review.final_review: %w", err)
+		}
+		if err := validateReviewModelEffort(backend, f.Effort); err != nil {
+			return fmt.Errorf("review.final_review: %w", err)
+		}
+	}
+	if c.Review.MaxPerspectivesPerPR > 0 {
+		return fmt.Errorf("review.final_review: cannot be combined with review.max_perspectives_per_pr (%d): the cap would stop the final pass from ever being asked", c.Review.MaxPerspectivesPerPR)
+	}
+	if heads := c.ExpectedReviewHeads(); len(heads) > 0 {
+		return fmt.Errorf("review.final_review: not supported with review_heads (%s): head dispatch asks every perspective at once", strings.Join(heads, ", "))
+	}
+	return nil
+}
+
+// validateGitHubIdentities refuses github.identities shapes that would put a
+// reviewer App where it cannot work or would weaken the author/reviewer split
+// (#20559, phase 1 of #20153). Absent identities pass untouched.
+func (c *Config) validateGitHubIdentities() error {
+	ids := c.GitHub.Identities
+	if ids == nil {
+		return nil
+	}
+	if c.AllReposOffGitHub() {
+		return fmt.Errorf("github.identities: not supported when every repo is on a non-GitHub forge (project.forge %q)", c.Project.ForgeKind())
+	}
+	r := ids.Reviewer
+	if r == nil {
+		return nil
+	}
+	if r.AllowApprove != nil {
+		return fmt.Errorf("github.identities.reviewer.allow_approve: not supported; a reviewer APPROVE is always posted as COMMENT and merge stays on the author App - remove the key")
+	}
+	if r.AppID <= 0 {
+		return fmt.Errorf("github.identities.reviewer.app_id is required and must be positive")
+	}
+	if r.InstallationID <= 0 {
+		return fmt.Errorf("github.identities.reviewer.installation_id is required and must be positive")
+	}
+	// HasApp, not ResolvedAppID: the latter falls back to the forge's default
+	// App ID, which a PAT-only hive never actually authenticates as.
+	if !c.GitHub.HasApp() {
+		return fmt.Errorf("github.identities.reviewer requires the author GitHub App (github.app_id); PAT-only auth (github.token) cannot carry a reviewer App")
+	}
+	if r.AppID == c.GitHub.AppID {
+		return fmt.Errorf("github.identities.reviewer.app_id %d is the author App (github.app_id); the reviewer must be a separate App", r.AppID)
 	}
 	return nil
 }

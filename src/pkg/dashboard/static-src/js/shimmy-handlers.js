@@ -101,7 +101,7 @@
           ['nous-status', () => ensureNousPolling()],
           ['public-knowledge', () => fetchPublicKnowledgeSetting()],
           ['knowledge-stats', () => fetchKnowledgeStats().then(() => { dashboardSetInterval('knowledge-stats', fetchKnowledgeStats, KB_POLL_MS); })],
-          ['audit-log', () => fetchAuditLog().then(() => { dashboardSetInterval('audit-log', fetchAuditLog, AUDIT_POLL_MS); })],
+          ['audit-log', () => fetchAuditLog().then(() => { dashboardSetInterval('audit-log', auditPollTick, AUDIT_POLL_MS); })],
           ['review-queue', () => fetchReviewQueue().then(() => { dashboardSetInterval('review-queue', fetchReviewQueue, REVIEW_QUEUE_POLL_MS); })],
           ['review-pipeline', () => fetchReviewPipeline().then(() => { dashboardSetInterval('review-pipeline', fetchReviewPipeline, REVIEW_PIPELINE_POLL_MS); })],
           ['stage-tracker', () => fetchStageTracker().then(() => { dashboardSetInterval('stage-tracker', fetchStageTracker, STAGE_TRACKER_POLL_MS); })],
@@ -212,6 +212,37 @@
       },
       gh104: function (event, A) { markDirtyContributorLane(); },
       gh105: function (event, A) { markDirty('logging','readScanMaxMB',Math.max(0, Number(this.value) || 0)); },
+      // Review Gate → External review verdicts: the switch and grant editor
+      // stage the whole review.external_verdicts block, then repaint so the
+      // added or removed row is visible with the staged value.
+      gh106: function (event, A) {
+        const ev = externalVerdictsCurrent();
+        externalVerdictsStage({
+          enabled: !ev.enabled,
+          grants: ev.grants,
+          reviewer_limit_per_hour: ev.reviewer_limit_per_hour,
+          pr_limit_per_hour: ev.pr_limit_per_hour
+        }, { focus: '#rv-external-verdicts-switch' });
+      },
+      gh107: function (event, A) { markDirty('review', 'external_verdicts', externalVerdictsFromDOM()); },
+      gh112: function (event, A) { markDirty('review', 'external_verdicts', externalVerdictsFromDOM()); },
+      gh108: function (event, A) {
+        externalVerdictsStage(externalVerdictsWithoutGrant(externalVerdictsCurrent(), parseInt(A[0], 10)), { focus: '#rv-external-verdicts' });
+      },
+      gh109: function (event, A) {
+        externalVerdictsStage(externalVerdictsWithoutRepo(externalVerdictsCurrent(), parseInt(A[0], 10), A[1]));
+      },
+      gh110: function (event, A) {
+        const ev = externalVerdictsWithGrant(externalVerdictsCurrent(), '', []);
+        externalVerdictsStage(ev, { focus: `#rv-external-verdicts .ev-grant-row[data-index="${ev.grants.length - 1}"] .ev-grant-login` });
+      },
+      gh111: function (event, A) {
+        const index = parseInt(A[0], 10);
+        const input = document.getElementById(`ev-grant-repo-${index}`);
+        const next = externalVerdictsWithRepo(externalVerdictsCurrent(), index, input ? input.value : '');
+        if (!next) { showToast('Repositories are owner/name, e.g. hivecommons/hive', 'error'); return; }
+        externalVerdictsStage(next, { focus: `#ev-grant-repo-${index}` });
+      },
       gh95: function (event, A) {
         const input = document.getElementById('rv-new-perspective');
         const name = (input.value || '').trim().toLowerCase();
@@ -251,14 +282,29 @@
       gh11: function (event, A) { _kbSetupView='webhook';renderKnowledge(); },
       gh12: function (event, A) { _kbSetupView='none';renderKnowledge(); },
       gh13: function (event, A) { _kbSetupView='choose';renderKnowledge(); },
-      gh14: function (event, A) { _kbSelectedLayer='vault:'+A[0];kbSearchVault(A[0]); },
+      gh14: function (event, A) { kbSelectLayer('vault:' + A[0]); },
       gh15: function (event, A) { _kbSearchQuery=this.value;kbSearch(); },
       gh16: function (event, A) { _kbSearchQuery=this.value; },
-      gh17: function (event, A) { kbReadFact(A[0]); },
+      gh17: function (event, A) { kbReadFact(A[0], A[1] || undefined); },
       kbPreviousPage: function () { kbChangePage(-1); },
       kbNextPage: function () { kbChangePage(1); },
       gh18: function (event, A) { kbRemoveGitSource(A[0],A[1]); },
       gh19: function (event, A) { this.style.display='none'; },
+      /* A tracker row's clanker face that cannot load becomes the actor's own
+         glyph rather than a hole: the row must still say WHO is on it. The
+         image carries the glyph's class, kind and label (clankerFace), so the
+         fallback is byte-identical to a row that knows no login. */
+      hamFaceFallback: function () {
+        const svg = typeof stageTrackerIcon === 'function'
+          ? stageTrackerIcon(this.getAttribute('data-face-kind') || 'clanker',
+            this.getAttribute('data-face-class') || 'ham-ico ham-actor-ico',
+            this.getAttribute('data-face-label') || '')
+          : '';
+        if (!svg) { this.style.display = 'none'; return; }
+        const holder = document.createElement('span');
+        holder.innerHTML = svg;
+        this.replaceWith(holder.firstChild || holder);
+      },
       gh20: function (event, A) { this.style.borderColor='var(--blue)'; },
       gh21: function (event, A) { this.style.borderColor='var(--border)'; },
       gh22: function (event, A) { this.style.borderColor='var(--muted)'; },

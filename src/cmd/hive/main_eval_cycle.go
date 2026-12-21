@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/toolapprove"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/toolapprove"
 	"github.com/hivecommons/hive/pkg/advisory"
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/config"
@@ -23,6 +23,7 @@ import (
 	"github.com/hivecommons/hive/pkg/hub"
 	spoke "github.com/hivecommons/hive/pkg/hub/spoke"
 	"github.com/hivecommons/hive/pkg/ioscan"
+	"github.com/hivecommons/hive/pkg/kickoutcome"
 	"github.com/hivecommons/hive/pkg/loginscan"
 	"github.com/hivecommons/hive/pkg/notify"
 	"github.com/hivecommons/hive/pkg/planning"
@@ -559,11 +560,21 @@ func runEvalCycle(
 	// /api/gh-rate-limits unless a step below names itself more narrowly.
 	ctx = github.WithRESTCaller(ctx, "hive:eval_cycle")
 
+	// A hive whose repos are all on another forge (#19494) enumerates through
+	// pkg/forge and runs the rest of the cycle with no GitHub client, even if
+	// one is configured: no GitHub API call can be about one of its repos. A
+	// mixed hive keeps its GitHub client and serves its other repos from their
+	// own forge (enumerateActionableForCycle, #19703).
+	forgeOnly := cfg.AllReposOffGitHub()
+	if forgeOnly {
+		ghClient = nil
+	}
+
 	// A hive running without GitHub credentials (placeholder app_id, or a real
 	// App whose key could not be read) has nothing to enumerate. Return before
 	// the first API call rather than logging a misleading enumeration failure
 	// once per eval interval — the dashboard banner already states the cause.
-	if ghClient == nil {
+	if ghClient == nil && !forgeOnly {
 		logger.Debug("skipping eval cycle: hive is running without GitHub credentials")
 		return
 	}
@@ -584,6 +595,14 @@ func runEvalCycle(
 		logger.Info("eval cycle: no cached snapshot yet; enumerating")
 	}
 	ghClient.RecordAPIBudgetSkippedSteps(budgetDecision.SkippedSteps)
+
+	// CI pressure signal (#22649), observe only: probed with the optional
+	// steps so a conserving budget sheds its 2 list calls per repo.
+	if ghClient != nil && !budgetDecision.SkipOptional {
+		if pc := cfg.Governor.CIPressure(); pc.Mode != config.CIPressureModeOff {
+			github.SetCIPressure(observeCIPressureWithOrgJobs(ctx, pc, cfg.ActiveRepos(), ghClient.ProbeCIPressure, ghClient.ProbeCIPressureOrgJobs, time.Now(), logger))
+		}
+	}
 
 	// Re-ensure the pinned advisory issue whenever it is still unresolved, not
 	// only while the App banner is up (#4167). The startup ensure can fail for
@@ -633,8 +652,26 @@ func runEvalCycle(
 			"stale", actionable.Stale())
 	} else {
 		enumCtx, enumSpan := tracing.StartSpan(ctx, "governor.enumerate_actionable")
-		fresh, err := ghClient.EnumerateActionable(github.WithRESTCaller(enumCtx, "hive:enumerate_actionable"))
+		fresh, err := enumerateActionableForCycle(github.WithRESTCaller(enumCtx, "hive:enumerate_actionable"), cfg, ghClient, logger)
 		enumSpan.End()
+		if !cfg.AllReposOffGitHub() {
+			dashSrv.ObserveGitHubEnumerate(err)
+		}
+		if rec := activeRepoReconciler.Load(); rec != nil {
+			if err != nil && github.IsHTTPNotFound(err) {
+				go rec.ReconcileRepos(context.WithoutCancel(ctx), rec.EffectiveActiveRepos())
+			} else if fresh != nil && len(fresh.NotFoundRepos) > 0 {
+				var gh []string
+				for _, repo := range fresh.NotFoundRepos {
+					if cfg.RepoOnGitHub(repo) {
+						gh = append(gh, repo)
+					}
+				}
+				if len(gh) > 0 {
+					go rec.ReconcileRepos(context.WithoutCancel(ctx), gh)
+				}
+			}
+		}
 		var ok bool
 		actionable, ok = actionableAfterGitHubEnumerate(cfg, fresh, err, logger)
 		if !ok {
@@ -659,13 +696,17 @@ func runEvalCycle(
 		logger.Info("swarm priority boost applied", "repo", swarmRepo)
 	}
 
-	ghClient.EnrichCIStatus(ctx, actionable.PRs.Items)
+	// On a mixed hive (#19703) a PR on another forge gets no GitHub
+	// enrichment; a GitHub-only hive enriches the slice as before.
+	enrichGitHubPRs(cfg, actionable.PRs.Items, func(prs []github.PullRequest) { ghClient.EnrichCIStatus(ctx, prs) })
 	// Approve workflow runs GitHub holds behind its approve-workflows gate
 	// on trusted heads (hivecommons/hive#16603). An optional step: shed with
 	// the other enrichment steps, while EnrichCIStatus keeps the gate and any
 	// recorded permission refusal visible.
 	if !budgetDecision.SkipOptional {
-		ghClient.SweepWorkflowApprovals(ctx, actionable.PRs.Items, cfg.Governor.CI)
+		enrichGitHubPRs(cfg, actionable.PRs.Items, func(prs []github.PullRequest) {
+			ghClient.SweepWorkflowApprovals(ctx, prs, cfg.Governor.CI)
+		})
 	}
 	// Held PRs need CI status too, or a red held PR can never be repaired:
 	// the hold label kept it out of PRs.Items, so nothing ever learned it was
@@ -673,8 +714,12 @@ func runEvalCycle(
 	// enriches the held list ONLY for the repair path — held PRs still never
 	// reach the merge sweep, escalation or the queue counts.
 	if budgetMode != github.APIBudgetCritical {
-		ghClient.EnrichCIStatus(ctx, actionable.PRs.Held)
+		enrichGitHubPRs(cfg, actionable.PRs.Held, func(prs []github.PullRequest) { ghClient.EnrichCIStatus(ctx, prs) })
 	}
+	// A red layer of a GitHub native stack whose lower layer is red too
+	// waits on that lower layer: one fix per stack, for the lowest red
+	// layer (hivecommons/hive#22615).
+	ghClient.DeferNativeStackLayers(actionable)
 	// Stale drafts sit in the same dashboard PR column; they get the
 	// review/link signals only — no mergeability or check-run fetches, a
 	// draft is not a merge candidate (hivecommons/hive#8968).
@@ -688,7 +733,19 @@ func runEvalCycle(
 		// PR's `Fixes #N`) has no open row to borrow a title from; fill it
 		// once per issue, from a long-lived memo, so the activity monitor
 		// never shows a bare "#N".
-		ghClient.EnrichLinkedIssueTitles(ctx, actionable.WorkDetailsByRepo, actionable.PRs.Items, actionable.PRs.Held, actionable.PRs.StaleDrafts)
+		// Only GitHub PRs: a mixed hive's forge PR names no GitHub issue
+		// (hivecommons/hive#19709).
+		ghPRs := githubPRView(cfg, actionable)
+		ghClient.EnrichLinkedIssueTitles(ctx, actionable.WorkDetailsByRepo, ghPRs.PRs.Items, ghPRs.PRs.Held, ghPRs.PRs.StaleDrafts)
+	}
+
+	// Publish the closeness facts the saturated-CI admission gate ranks work
+	// by (#22651). Reads the enrichment immediately above; no API call.
+	if cfg.Governor.CIPressure().Mode != config.CIPressureModeOff {
+		publishCIPressureCloseness(actionable, cfg.Project.Org, func(repo string, number int) bool {
+			_, carried := ghClient.StackCarriedIn(repo, number)
+			return carried
+		})
 	}
 
 	// Publish the human-facing "what should I merge next?" digest. This reads
@@ -696,7 +753,15 @@ func runEvalCycle(
 	// after those two calls: Mergeable and the failing-check names it sorts on
 	// are populated by EnrichCIStatus, not by EnumerateActionable.
 	if !budgetDecision.SkipOptional {
-		postRecommendationsForCycle(ctx, cfg, ghClient, actionable, logger)
+		for _, prs := range [][]github.PullRequest{actionable.PRs.Items, actionable.PRs.Held} {
+			enrichGitHubPRs(cfg, prs, func(prs []github.PullRequest) {
+				ghClient.PostReviewConversationBlockers(ctx, prs)
+			})
+		}
+		// The digest is posted as a GitHub issue per repo: a mixed hive must
+		// not open one on a same-named GitHub repo for a forge repo's PRs
+		// (hivecommons/hive#19709).
+		postRecommendationsForCycle(ctx, cfg, ghClient, githubPRView(cfg, actionable), logger)
 	}
 
 	// Fold this pass's CI state into the fix-loop staleness clock BEFORE any
@@ -714,6 +779,7 @@ func runEvalCycle(
 	// closed (keeps the last known claims) when the GitHub API is unavailable.
 	if !budgetDecision.SkipOptional {
 		applyDuplicatePRGuard(github.WithRESTCaller(ctx, "hive:duplicate_pr_guard"), cfg, ghClient, actionable, logger)
+		syncForgeIssueStages(ctx, cfg, ghClient, actionable, logger)
 	}
 	// Every cycle, cached ones included: heal issue stage records the
 	// claim ledger says an open PR covers but the store still holds below
@@ -756,6 +822,17 @@ func runEvalCycle(
 	if !budgetDecision.SkipUnstick {
 		escalatedPRs = runEscalationSweep(github.WithRESTCaller(ctx, "hive:escalation_sweep"), cfg, governorForge(cfg, ghClient, logger), actionable, notifier, dashSrv, logger)
 		runDependencyBotConflictSweep(ctx, cfg, governorForge(cfg, ghClient, logger), ghClient, actionable, logger)
+		// A PR held with every check green past the threshold is raised
+		// once; a hold carrying the opt-in release label is released when
+		// green. A plain hold is never removed. A hold whose title pins a
+		// date that has passed is raised for reconciliation (#22014).
+		runStaleHoldSweep(ctx, cfg, actionable, staleHoldSweepDeps{
+			writer: governorForge(cfg, ghClient, logger),
+			send:   staleHoldNotifierSend(notifier),
+			rec:    dashSrv,
+			store:  getStaleHoldStore(),
+			dated:  getDatedHoldStore(),
+		}, logger)
 	}
 	runWaitEscalationSweep(cfg, dashSrv, logger)
 
@@ -763,11 +840,18 @@ func runEvalCycle(
 	reviewTargets := make([]review.PullRequest, 0, len(actionable.PRs.Items)+len(actionable.PRs.Held))
 	for _, items := range [][]github.PullRequest{actionable.PRs.Items, actionable.PRs.Held} {
 		for _, pr := range items {
-			reviewTargets = append(reviewTargets, review.PullRequest{Repo: fullRepoName(pr.Repo, cfg.Project.Org), Number: pr.Number})
+			// The clanker-requested close policy is still deciding on this PR
+			// (hivecommons/hive#23935): refresh no verdict until it lands.
+			if reviewClankerBlocked(fullRepoName(pr.Repo, cfg.Project.Org), pr.Number, pr.Labels) {
+				continue
+			}
+			// The login author and App authorship scope the fix cycle
+			// cap to PRs the hive did not open (reviewFixAttemptsFor).
+			reviewTargets = append(reviewTargets, review.PullRequest{Repo: fullRepoName(pr.Repo, cfg.Project.Org), Number: pr.Number, Author: pr.Author, AppAuthored: pr.AppAuthored})
 		}
 	}
 	refreshReviewVerdictsForPRs(cfg, reviewTargets, logger)
-	recordReviewOutcomes(ctx, cfg, ghClient, actionable, logger)
+	recordReviewOutcomes(ctx, cfg, reviewOutcomeStatesFor(cfg, ghClient), actionable, logger)
 	requiredCheckSet, _ := cfg.AutoMerge.RequiredCheckSetForRepo("")
 
 	// Hold guard (#5589): snapshot hold-gated PR heads, and when a hold lifts
@@ -786,13 +870,23 @@ func runEvalCycle(
 	// The per-PR verdicts come back so the dashboard's PR pills can be
 	// painted from the sweep's own classification rather than a looser
 	// reading of GitHub's mergeable flag (hivecommons/hive#7478).
-	mergeVerdicts := writeMergeEligible(actionable, actionable.Hold, cfg.Project.Org, escalatedPRs, cfg.Intent.Enforce, intentVerdicts, cfg.Review.RequireApproval, requiredCheckSet, holdDriftPRs, cfg, logger)
+	mergeVerdicts := writeMergeEligible(ctx, actionable, actionable.Hold, cfg.Project.Org, escalatedPRs, cfg.Intent.Enforce, intentVerdicts, cfg.Review.RequireApproval, requiredCheckSet, holdDriftPRs, cfg, logger)
+	if ctx.Err() != nil {
+		// Shutdown began mid-pass (hivecommons/hive#24638): the verdicts are
+		// partial and the rest of the cycle would only make more GitHub calls
+		// for a process that is exiting. Leave the last complete set in place.
+		logger.Info("eval cycle abandoned after merge-eligible pass: context done", "error", ctx.Err())
+		return
+	}
 	// Kept for the snapshots refreshDashboard rebuilds between eval cycles
 	// (config reload, dashboard mutations, rescan), so a hand-merge PR's
 	// your-turn marker does not vanish until the next cycle (#12378).
 	if lastMergeVerdicts != nil {
 		lastMergeVerdicts.Store(&mergeVerdicts)
 	}
+	// A green PR only a maintainer can merge reaches a person within 48h
+	// (hivecommons/hive#21367).
+	runMaintainerMergeSLA(readNeedsMaintainerMerge(mergeEligiblePath), getMaintainerMergeSLAStore(), staleHoldNotifierSend(notifier), time.Time{}, logger)
 
 	// Review-bot threads (hivecommons/hive#7360): list every unresolved
 	// external-review-bot thread on an open hive-authored PR into
@@ -800,7 +894,7 @@ func runEvalCycle(
 	// same way ci-failing.json is, so the scheduler can route each PR back
 	// to its author for a fix + in-thread replies before any new work.
 	if !budgetDecision.SkipOptional {
-		writeReviewThreads(ctx, ghClient, actionable, cfg.Project.Org, escalatedPRs, logger)
+		writeReviewThreads(ctx, ghClient, githubPRView(cfg, actionable), cfg.Project.Org, escalatedPRs, logger)
 	}
 
 	// PR follow-up session resume (hivecommons/hive#9583, default off): feed
@@ -808,7 +902,16 @@ func runEvalCycle(
 	// PR this hive opened back into the CLI session that authored it, while
 	// that session is still live. Anything it cannot resume stays on the
 	// fix-before-new path above, unchanged.
-	routePRFollowUps(github.WithRESTCaller(ctx, "hive:pr_follow_ups"), cfg, ghClient, actionable, escalatedPRs, agentMgr, logger)
+	// Its comment reads and branch updates go through the GitHub client, so a
+	// mixed hive hands it only the GitHub PRs (hivecommons/hive#19709).
+	routePRFollowUps(github.WithRESTCaller(ctx, "hive:pr_follow_ups"), cfg, ghClient, githubPRView(cfg, actionable), escalatedPRs, agentMgr, logger)
+
+	// Human review feedback on PRs the hive's agents opened (hivecommons/hive#19027):
+	// kick the authoring agent to verify and answer it, whatever the PR's draft
+	// state, hold labels or repo lane. Polling; no webhook needed.
+	if !budgetDecision.SkipOptional {
+		sweepReviewFeedback(ctx, cfg, ghClient, agentMgr, logger)
+	}
 
 	// Stuck-PR reaper (backstop): DELIVER a targeted FIX-BEFORE-NEW kick for any
 	// hive-authored PR that is red on a required check AND stale (its red head
@@ -877,37 +980,60 @@ func runEvalCycle(
 	// issues only, never PRs; the watermark and dedupe index live on the PVC.
 	runUpstreamWatch(ctx, cfg, ghClient, logger)
 
+	// Analysis fact-check (hivecommons/hive#19074), opt-in and default OFF:
+	// an independent reviewer agent re-verifies the analysis and report PRs
+	// the configured agents opened, the author revises, and the loop stops on
+	// a pass, the round limit, or a person reviewing. Polling; no webhook.
+	if !budgetDecision.SkipOptional {
+		sweepAnalysisFactCheck(ctx, cfg, ghClient, agentMgr, logger)
+	}
+
+	// Draft-first (hivecommons/hive#22937), default OFF: mark the App's
+	// draft-first drafts ready for review once their head has settled. The
+	// snapshot lists none unless a draft_first repo opened one, so with the
+	// setting off this does nothing. Not skipped under budget pressure: it
+	// costs GitHub calls only for a draft that is due, and a skipped tick
+	// would hold finished work back from review.
+	if ghClient != nil {
+		sweepDraftFirstReady(ctx, cfg, ghClient, actionable, logger, time.Now())
+	}
+
 	// Merge-hotspot advisor: at most hourly, score the files concurrent
 	// PRs keep colliding on (from the merge train's own records) and file
 	// one modularize issue per hotspot for the ci-maintainer lane through
 	// the writeback gate. Skipped with the other optional sweeps when the
 	// GitHub budget is tight.
 	if !budgetDecision.SkipOptional {
-		runHotspotAdvisor(ctx, cfg, ghClient, actionable, logger)
+		runHotspotAdvisor(ctx, cfg, ghClient, githubPRView(cfg, actionable), logger)
 	}
 
 	if !budgetDecision.SkipUnstick {
-		shaResult, shaErr := ghClient.EnforceSHAHold(ctx, github.SHAHoldConfig{
-			PrimaryRepo:     cfg.Project.PrimaryRepo,
-			AIAuthor:        cfg.Project.AIAuthor,
-			InternalAuthors: []string{"hivecommons-hive[bot]", "kubestellar-hive[bot]", "hivecommons-hive-ghe[bot]", "kubestellar-hive-ghe[bot]", "github-actions[bot]", "dependabot[bot]", "copilot-swe-agent[bot]"},
-			// Trusted reporters get the soft needs-sha label, not the hard
-			// hold (hivecommons/hive#12002).
-			TrustedAssociations: cfg.Project.IssueFilter.ReporterTrust.EffectiveTrustedAssociations(),
-			TrustedLabel:        cfg.Issues.EffectiveSHAHoldTrustedLabel(),
-		})
-		if shaErr != nil {
-			logger.Warn("SHA hold enforcement failed", "error", shaErr)
-		} else {
-			logger.Info("SHA hold enforcement complete",
-				"held", shaResult.Held,
-				"unheld", shaResult.Unheld,
-				"softened", shaResult.Softened,
-				"skipped", shaResult.Skipped,
-			)
-		}
+		enforceSHAHoldForCycle(ctx, cfg, ghClient, logger)
 		runHardSuppressReconcile(github.WithRESTCaller(ctx, "hive:hard_suppress_reconcile"), cfg, ghClient, logger)
 		runParkRecheck(github.WithRESTCaller(ctx, "hive:park_recheck"), cfg, ghClient, logger)
+		// Stale gate-proposal surfacing (hivecommons/hive#24267, RFC #24265
+		// item 2), opt-in via decisions.gate_proposal.stale_after (default
+		// off): past the configured age a gate proposal parked with no
+		// owner-only rationale and no implementing PR gets one note naming
+		// the implement-or-decide choice. Never un-parks, labels or closes.
+		runGateProposalStaleSweep(github.WithRESTCaller(ctx, "hive:gate_proposal_stale"), cfg, ghClient, logger)
+		// Filed-for-help close release (hivecommons/hive#24307, RFC #24265),
+		// opt-in via decisions.filed_for_help.release_on_close (default
+		// off): a closed issue's filed-for-help marker is moot, so the sweep
+		// strips it and posts one note; the PRs it held at stage/085 un-park
+		// on their own next pass. Never un-parks a PR, labels or closes.
+		runFiledForHelpCloseReleaseSweep(github.WithRESTCaller(ctx, "hive:filed_for_help_close_release"), cfg, ghClient, logger)
+	}
+	// Fix-loop stall detector (hivecommons/hive#24842), opt-in via
+	// decisions.fix_loop.stall_after (default off): a red hive PR whose head
+	// has not moved past the window gets a dashboard alert and one audit
+	// event. Reads the snapshot only; no GitHub calls, so it runs every cycle.
+	if dashSrv != nil {
+		var stallKicker fixLoopStallKicker
+		if agentMgr != nil {
+			stallKicker = agentKicker{mgr: agentMgr}
+		}
+		runFixLoopStallDetectorWith(cfg, actionable, dashSrv, fixLoopStalls, stallKicker, time.Now(), logger)
 	}
 
 	// Refresh budget spend from lifetime token totals before Evaluate so
@@ -944,6 +1070,11 @@ func runEvalCycle(
 	// now, so it withholds those agents' kicks and the hive's own budget is
 	// not spent on work a contributor is already doing.
 	gov.SetContributorCoverage(contributorRoleCoverage(dashSrv, time.Now()))
+
+	// Budget pace offload (#24945): report who could take a hive agent role
+	// and log the pace recommendation when it changes. Show-only for now.
+	gov.SetPaceOffloadRoster(paceOffloadRoster(dashSrv, time.Now()))
+	gov.ObservePaceOffload()
 
 	agentsDue := gov.EvaluateWithRepoDepths(
 		actionable.Issues.Count,
@@ -1003,6 +1134,7 @@ func runEvalCycle(
 		return ""
 	})
 	agentsDue, agentsSkipped = reviewerAutoscaler.withholdDrainingReviewers(agentsDue, agentsSkipped)
+	agentsDue, agentsSkipped = scannerAutoscaler.withholdDrainingScanners(agentsDue, agentsSkipped)
 
 	// PROVIDER SPEND REBUFF (#4294). When the inference gateway is refusing on a
 	// money limit, every kick launched this cycle is a run that cannot buy a
@@ -1128,32 +1260,60 @@ func runEvalCycle(
 	dueBeforeDeferral := append([]string(nil), agentsDue...)
 	agentsDue = sched.FilterFirstScanDeferredAgents(agentsDue)
 	agentsSkipped = append(agentsSkipped, firstScanDeferredSkips(dueBeforeDeferral, agentsDue)...)
-	reviewPlan := planReviewDispatchWith(ctx, cfg, actionable, agentMgr, beadStores, reviewPlannerGitHubFor(ghClient), logger)
+	reviewPlan := planReviewDispatchWith(ctx, cfg, actionable, agentMgr, beadStores, reviewPlannerReadsFor(cfg, ghClient, logger), logger)
+	// Before the cadence kicks are built: a queue-mode reviewer's ${PR_LIST}
+	// marks the heads the swarm has in flight, this cycle's kicks included,
+	// so the two never review the same head side by side. Only live rows of
+	// an active dispatch: with review dispatch off the planner leaves the
+	// state unpruned, so nothing is marked.
+	if contributorLaneReviewDispatched(cfg) {
+		sched.SetReviewDispatchPending(reviewPlan.LiveReviews(cfg.Review.PendingReviewTTL(), time.Now().UTC()), review.EffectivePendingReviewTTL(cfg.Review.PendingReviewTTL()))
+	} else {
+		sched.SetReviewDispatchPending(nil, 0)
+	}
 	emitReviewHumanEscalations(reviewPlan)
 	// Size the reviewer lane to what the planner just left waiting
 	// (hivecommons/hive#14685). A replica added here takes kicks from the
 	// next cycle on; a retire only lands once the reviewer is idle.
-	reviewerAutoscaler.Run(ctx, cfg, reviewPlan, agentMgr, gov, logger, time.Now())
+	reviewerAutoscaler.withAudit(dashSrv).Run(ctx, cfg, reviewPlan, agentMgr, gov, logger, time.Now())
+	// Size the scanner lane to the unclaimed actionable backlog
+	// (hivecommons/hive#21236), same controller and guard order as the
+	// reviewer lane above.
+	scannerAutoscaler.withAudit(dashSrv).RunScanner(ctx, cfg, actionable, agentMgr, gov, logger, time.Now())
 	auditWithheldReviewFixes(reviewPlan, dashSrv, logger)
 	if ghClient != nil {
-		postReviewAcknowledgements(ctx, ghClient, reviewPlan, logger)
+		postReviewAcknowledgements(ctx, reviewAckPosterFor(cfg, ghClient, logger), reviewPlan, logger)
 	}
 	applyHumanDecisionLabels(ctx, cfg, ghClient, actionable, reviewPlan, logger)
 	if ghClient != nil {
-		applyReviewPriorityLabels(ctx, cfg, ghClient, reviewQueue, logger)
-		applyReviewVerdictLabels(ctx, cfg, ghClient, actionable, reviewPlan, logger)
+		applyReviewPriorityLabels(ctx, cfg, ghClient, githubReviewQueue(cfg, reviewQueue), logger)
+		applyReviewVerdictLabels(ctx, cfg, ghClient, githubPRView(cfg, actionable), reviewPlan, logger)
 		sweepClosedPRVerdictLabels(ctx, cfg, ghClient, time.Now(), logger)
 	}
-	messages, messageSkips := sched.BuildKickMessagesWithSkips(kickActionable, agentsDue)
+	messages, messageSkips := sched.BuildKickMessagesWithSkips(kickActionable, agentsDue, func() map[string]struct{} {
+		return supervisorFaultSet(agentMgr.AllStatuses())
+	})
 	agentsSkipped = append(agentsSkipped, messageSkips...)
-	// Message construction can withhold a due kick (notably an idle reviewer
-	// lane). Report only assembled targets as due. Skipped targets dispatch
-	// nothing, so (as before) no LastKick is recorded for them and new lane
-	// work stays eligible on the next evaluation.
+	if limit := cfg.Governor.MaxOpenHivePRs; limit > 0 {
+		kept, withheld := gateKickMessagesForOpenPRBackpressure(messages, countOpenHivePRs(actionable), limit, openPRBackpressureExempt(cfg))
+		if len(withheld) > 0 {
+			logger.Warn("open hive PR backpressure: withholding agent kicks",
+				"open_prs", countOpenHivePRs(actionable), "limit", limit, "withheld", withheld)
+		}
+		messages = kept
+	}
+	if kept, withheld := gateKickMessagesForCIPressure(messages, ciPressureSaturatedGate, openPRBackpressureExempt(cfg)); len(withheld) > 0 {
+		logger.Warn("ci pressure saturated: withholding agent kicks", "withheld", withheld)
+		messages = kept
+	}
+	// Report only assembled targets as due. An idle reviewer lane or
+	// unchanged supervisor fault set dispatches nothing and records no
+	// LastKick, so a change can make the target eligible next evaluation.
 	assembledTargets := make([]string, 0, len(messages))
 	for _, msg := range messages {
 		assembledTargets = append(assembledTargets, config.CadenceTargetKey(msg.Agent, msg.Repo))
 	}
+	renderedAt := time.Now()
 	logger.Info("governor eval complete",
 		"mode", govState.Mode,
 		"issues", govState.QueueIssues,
@@ -1164,12 +1324,25 @@ func runEvalCycle(
 
 	reconcilePlannedFixQueue(gov, cfg.Project.Org, actionable, reviewPlan.FixKicks)
 	reviewKickByMessage := map[string]review.DispatchKick{}
+	reviewKickFiles := reviewFixChangedFiles(ctx, reviewPlannerReadsFor(cfg, ghClient, logger))
 	for _, k := range append(reviewPlan.ReviewKicks, reviewPlan.FixKicks...) {
 		if !gov.AgentEligibleForCELKick(k.Agent) || agentMgr.IsPaused(k.Agent) {
 			logger.Info("review swarm kick suppressed by governor gate", "agent", k.Agent, "pr", k.PRRef)
 			continue
 		}
-		messages = append(messages, scheduler.KickMessage{Agent: k.Agent, Message: k.Message, IssueRefs: []string{k.PRRef}})
+		// Advisory complexity delta for the head (hivecommons/hive#21516):
+		// both the reviewer and the author kick show it. Never blocks a kick.
+		k.Message = scheduler.PrimeComplexityDelta(k.Message, ghClient.ReviewComplexityDelta(k.Repo, k.Number, k.HeadSHA))
+		// Knowledge scoped to the files the PR changes (hivecommons/hive#24804),
+		// e.g. a repository's rule for checking calls against a real CLI.
+		// The changed files are read only when knowledge priming is on.
+		if reviewKickFiles != nil {
+			pr := review.PullRequest{Repo: k.Repo, Number: k.Number, HeadSHA: k.HeadSHA}
+			k.Message = sched.PrimeReviewKick(scheduler.KickMessage{Agent: k.Agent, Message: k.Message}, k.Repo, k.Number, func() ([]string, bool) {
+				return reviewKickFiles(pr)
+			}).Message
+		}
+		messages = append(messages, scheduler.KickMessage{Agent: k.Agent, Message: k.Message, IssueRefs: []string{k.PRRef}, HeadSHA: k.HeadSHA})
 		reviewKickByMessage[k.Agent+"\x00"+k.Message] = k
 	}
 	// Workflow-model hand-offs (cncf/techdocs#395): each owned item is
@@ -1188,6 +1361,10 @@ func runEvalCycle(
 		}
 		return workflowAgentTurnFrom(st)
 	}, logger) {
+		k.Message = sched.PrimeWorkflowDispatch(k.Message, k.Dispatch)
+		// Open-PRs provenance for workflow_only repos, with the exact text
+		// that will be sent (after priming) and before the send.
+		recordPlannedHandoffKick(workflowHandoffKicks, k, time.Now())
 		workflowMessages = append(workflowMessages, k.Message)
 		workflowKickByMessage[workflowDispatchKickKey(k.Message)] = k
 	}
@@ -1222,6 +1399,7 @@ func runEvalCycle(
 					"class", class,
 					"retry_in", remaining.Round(time.Second),
 					"error", line)
+				kickOutcomeBackoffWithheld(kickOutcomesFor(cfg, logger), msg.Agent, class, remaining, time.Now())
 				gov.RecordKickFailure(msg.Agent, fmt.Errorf("provider inference backoff (%s): %s", class, line), time.Now())
 				continue
 			}
@@ -1338,6 +1516,7 @@ func runEvalCycle(
 		dashSrv.SupersessionStatusOption(),
 		dashboard.WithMergeVerdicts(mergeVerdicts),
 		dashboard.WithMergeLaneTakesAuthor(mergeLaneTakesAuthorFunc(cfg, ghClient)),
+		dashboard.WithTrustedBotReviewAdvisory(trustedBotReviewAdvisoryFunc(cfg, ghClient)),
 	)
 	// Green on a PR pill means "the sweep would merge this now" — the
 	// verdict writeMergeEligible reached for this same actionable set a
@@ -1367,7 +1546,8 @@ func runEvalCycle(
 				auditLog:   dashSrv.AuditLog,
 				recordLeakBead: func(leak ioscan.CanaryLeak) {
 					if store, ok := beadStores[leak.Agent]; ok && store != nil {
-						if b, berr := store.Create("Canary token leaked via "+leak.Source, beads.TypeAdvisory, beads.PriorityCritical, leak.Agent, ""); berr == nil {
+						if b, berr := store.Create(canaryLeakBeadTitlePrefix+leak.Source, beads.TypeAdvisory, beads.PriorityCritical, leak.Agent, ""); berr == nil {
+							_ = store.MarkHiveFiled(b.ID)
 							_ = store.SetMetadata(b.ID, "rule", ioscan.CanaryLeakRule)
 							_ = store.SetMetadata(b.ID, "source", leak.Source)
 						}
@@ -1388,6 +1568,12 @@ func runEvalCycle(
 	// #18493: release topic claims whose PR merged or closed, and follow a
 	// claimed PR's renamed head branch.
 	syncTopicClaims(beadStores, actionable, logger)
+	// #20441: the supervisor's fault beads are written here, from the same
+	// buildAgentStatus hive-status faults reads, and before the digest so it
+	// shows them this cycle.
+	if agentMgr != nil {
+		syncSupervisorFaultBeads(agentMgr.AllStatuses(), beadStores, time.Now(), logger)
+	}
 
 	// Phase 4 Part B: `plan`/`epic` label trigger. An actionable issue carrying a
 	// plan label auto-mints an epic and requests decomposition — the same flow as
@@ -1401,12 +1587,24 @@ func runEvalCycle(
 		planFromLabeledIssues(actionable, beadStores, agentMgr, gov, dashSrv, logger, cfg, acmmLvl)
 	}
 
+	// Plan-child governor sweep (hivecommons/hive#24362): route approved,
+	// agent-suitable plan children out of the architect's store into an eligible
+	// worker's store so that worker's `bd ready` can claim them, and re-gate
+	// copies whose origin plan left "approved". Runs after the label trigger so
+	// a plan auto-approved this cycle can route in the same tick.
+	runPlanChildRoutingSweep(cfg, beadStores, agentMgr, dashSrv, logger, time.Now().UTC())
+
 	// Advisory digest: build from beads (the source of truth) before status broadcast.
 	primaryRepo := primaryAdvisoryRepo(cfg)
 	issueNum, hasPinnedAdvisoryIssue := advisoryIssueNumber(advisoryIssues, primaryRepo)
 	hasExistingPinnedIssueForEmptyDigest := hasPinnedAdvisoryIssue &&
 		primaryRepo == primaryRepoAtCycleStart &&
 		hadPinnedAdvisoryIssueAtCycleStart
+	// #23732: the advisory digest's GitHub post (below) is paced network
+	// write I/O; it runs after kick dispatch so a due kick is not held
+	// behind it. The digest itself is still built and published before
+	// dispatch, so the dashboard payload is unchanged.
+	var deferredAdvisoryPost func()
 	if shouldBuildAdvisoryDigest(beadStores, ghClient, hasExistingPinnedIssueForEmptyDigest) {
 		// Mark findings no agent has re-reported inside the staleness window
 		// BEFORE the digest is built, so stale evidence is captioned. Silence is
@@ -1497,179 +1695,186 @@ func runEvalCycle(
 			(advisoryTarget == config.AdvisoryTargetLinear && advisoryRouteErr == nil)
 		if shouldPostAdvisoryDigest(digest, ghClient, hasDigestHome) &&
 			advisoryPostDue(advCfg, primaryRepo, time.Now(), logger) {
-			bySeverity, agentNames := summarizeDigestForLog(digest)
-			logger.Info("advisory digest built",
-				"total_findings", digest.TotalCount,
-				"critical", bySeverity["critical"],
-				"high", bySeverity["high"],
-				"medium", bySeverity["medium"],
-				"low", bySeverity["low"],
-				"agents", agentNames,
-				"resolved_count", len(digest.RecentlyResolved),
-			)
-			if digest.TotalCount == 0 && len(digest.RecentlyResolved) == 0 {
-				logger.Info("advisory digest empty — posting freshness marker",
-					"repo", primaryRepo, "issue", issueNum)
-			}
+			deferredAdvisoryPost = func() {
+				bySeverity, agentNames := summarizeDigestForLog(digest)
+				logger.Info("advisory digest built",
+					"total_findings", digest.TotalCount,
+					"critical", bySeverity["critical"],
+					"high", bySeverity["high"],
+					"medium", bySeverity["medium"],
+					"low", bySeverity["low"],
+					"agents", agentNames,
+					"resolved_count", len(digest.RecentlyResolved),
+				)
+				if digest.TotalCount == 0 && len(digest.RecentlyResolved) == 0 {
+					logger.Info("advisory digest empty — posting freshness marker",
+						"repo", primaryRepo, "issue", issueNum)
+				}
 
-			md := advisory.FormatDigestMarkdown(digest, advisory.DigestOptions{
-				MaxFindings:  digestOpts.MaxFindings,
-				ShowAll:      digestOpts.ShowAll,
-				Org:          org,
-				ShowEmpty:    digest.TotalCount == 0 && len(digest.RecentlyResolved) == 0,
-				PrimaryRepo:  repoName,
-				Advice:       hiveAdvice,
-				DashboardURL: advisoryDashboardOrigin(cfg),
-			})
-			// The routing/classification decisions live in
-			// publishAdvisoryDigest (#7232); only the effects are wired here.
-			// The App is the sole advisory-digest writer (#1927): a user-token
-			// failure must never drive the App banner, so every banner hook
-			// below is fed exclusively by the App's own error.
-			// digest_min_interval is read live like the other advisory knobs
-			// (#17435): a dashboard edit applies from the next cycle.
-			ghClient.SetAdvisoryDigestMinInterval(advCfg.EffectiveDigestMinInterval())
-			publishAdvisoryDigest(ctx, md, digest, advisoryPublishRoute{
-				target:         advisoryTarget,
-				linearIssue:    advisoryLinearIssue,
-				routeErr:       advisoryRouteErr,
-				primaryRepo:    primaryRepo,
-				issueNum:       issueNum,
-				hasPinnedIssue: hasPinnedAdvisoryIssue,
-				ensureErr:      advisoryEnsureErr,
-			}, advisoryPublishDeps{
-				postGitHub: ghClient.PostAdvisoryDigest,
-				postLinear: func(ctx context.Context, linearIssue, md string) error {
-					return postAdvisoryDigestToLinear(ctx, cfg, linearIssue, md)
-				},
-				recordError: dashSrv.RecordAdvisoryError,
-				recordPosted: func(findings, overflow int) {
-					dashSrv.RecordAdvisoryPost(findings)
-					recordAdvisoryPostSuccess(primaryRepo, time.Now())
-					dashSrv.RecordAdvisoryOverflow(overflow)
-				},
-				onWriteForbidden: func(ctx context.Context) {
-					// App is installed (we found the issue) but a real WRITE
-					// was forbidden. #2353: attribute this honestly — surface
-					// a DISTINCT write-forbidden state naming the likeliest
-					// cause instead of faking a permission gap the diagnosis
-					// just disproved.
-					msg, state := classifyGitHubAppWriteForbidden(ctx, ghClient.AppAuth(), cfg.Project.Org, primaryRepo)
-					dashSrv.SetGitHubAppRequired(true)
-					dashSrv.SetGitHubAppPermIssue(msg)
-					dashSrv.SetGitHubAppState(state.String())
-					logger.Warn("GitHub App write failed — cannot write issue comments",
-						"repo", primaryRepo, "state", state.String(),
-						"operator_actionable", state.OperatorActionable(), "detail", msg)
-				},
-				onRepoMoved: func(ctx context.Context, moved *github.RepoMovedError) {
-					// #11791: the write was refused because the repository
-					// now lives under another owner. The installation is
-					// healthy, so the generic write-forbidden remedy would
-					// misdirect the operator; name the move instead.
-					dashSrv.SetGitHubAppRequired(true)
-					dashSrv.SetGitHubAppPermIssue(moved.Error())
-					dashSrv.SetGitHubAppState(github.AppStateRepoMoved.String())
-					logger.Warn("GitHub App write failed — repository transferred to another owner",
-						"configured", moved.Configured, "current", moved.Current)
-				},
-				recordRepoPaused: func(repo string) {
-					recordAdvisoryPostSuccess(repo, time.Now())
-				},
-				recordWriteForbidden: func(repo string) {
-					backoff := advCfg.PostRetryBackoff()
-					recordAdvisoryPostForbidden(repo, time.Now(), backoff)
-					if backoff > 0 {
-						logger.Warn("advisory digest write forbidden — pausing post attempts",
-							"repo", repo, "retry_after", backoff.String(),
-							"knob", "governor.advisory.post_retry_backoff_s")
-					}
-				},
-				onAuthFailure: func(ctx context.Context) {
-					// Same verdict function as boot and Re-check, so a healthy
-					// or unclassifiable probe cannot raise the banner here.
-					raise, msg, state := classifyGitHubAppFailure(ctx, ghClient.AppAuth(), cfg.Project.Org, logger)
-					if !raise {
-						return
-					}
-					dashSrv.SetGitHubAppRequired(true)
-					if msg != "" {
-						dashSrv.SetGitHubAppPermIssue(msg)
-					}
-					dashSrv.SetGitHubAppState(state.String())
-					logger.Warn("GitHub App authentication failed posting advisory digest",
-						"repo", primaryRepo, "state", state.String(),
-						"operator_actionable", state.OperatorActionable())
-				},
-				onWriteProven: func(ctx context.Context) {
-					// A successful write proves the app is installed AND has
-					// write access — clear BOTH the perm issue and the
-					// app-required flag, or the "Not Installed" banner sticks
-					// forever despite tokens working.
-					dashSrv.SetGitHubAppPermIssue("")
-					dashSrv.SetGitHubAppRequired(false)
-					dashSrv.ClearPendingGitHubAppInstall()
-					// The same proof retires stale ACCESS findings (#2575).
-					if healed := advisory.CloseHealedAppAuthFindings(beadStores); len(healed) > 0 {
-						logger.Info("closed healed GitHub App access findings after successful App digest post",
-							"count", len(healed), "titles", strings.Join(healed, "; "))
-					}
-					// Repo-ACCESS findings need their own proof: a digest post
-					// only proves issues:WRITE, so verify with a real
-					// advisor-scoped Contents read, memoized per repo.
-					readVerified := map[string]bool{}
-					canRead := func(ownerRepo string) bool {
-						target := ownerRepo
-						if target == "" {
-							target = primaryRepo
-						}
-						owner, name := cfg.Project.Org, target
-						if i := strings.LastIndex(target, "/"); i > 0 {
-							owner, name = target[:i], target[i+1:]
-						}
-						if owner == "" || name == "" {
-							return false
-						}
-						key := owner + "/" + name
-						if v, ok := readVerified[key]; ok {
-							return v
-						}
-						appAuth := ghClient.AppAuth()
-						if appAuth == nil {
-							// Static-token client: no advisor-tier token can be
-							// minted, so leave the finding open.
-							return false
-						}
-						err := appAuth.VerifyRepoRead(ctx, owner, name)
-						if err != nil {
-							logger.Info("repo-access finding left open: advisor read probe failed",
-								"repo", key, "error", err)
-						}
-						readVerified[key] = err == nil
-						return readVerified[key]
-					}
-					if healed := advisory.CloseHealedRepoAccessFindings(beadStores, canRead); len(healed) > 0 {
-						logger.Info("closed healed repo-access findings after verified advisory read path",
-							"count", len(healed), "titles", strings.Join(healed, "; "))
-					}
-				},
-			}, logger)
-			// Opt-in (#18448): the same digest goes to each other repo's own
-			// report, paced per repo by the post gate. Off, the list is empty.
-			if advisoryTarget == config.AdvisoryTargetGitHub {
-				postAdvisoryDigestToSecondaryRepos(ctx, md, advisoryIssues, advisoryPerRepoSecondaryRepos(cfg), advisoryRepoIssueGate, advisorySecondaryPostDeps{
-					post:   ghClient.PostAdvisoryDigest,
-					isOpen: ghClient.AdvisoryIssueOpen,
-					due: func(repo string) bool {
-						return advisoryPostDue(advCfg, repo, time.Now(), logger)
+				buildInfo, instrInfo := advisoryBuildFooter(cfg)
+				md := advisory.FormatDigestMarkdown(digest, advisory.DigestOptions{
+					MaxFindings:  digestOpts.MaxFindings,
+					ShowAll:      digestOpts.ShowAll,
+					Org:          org,
+					ShowEmpty:    digest.TotalCount == 0 && len(digest.RecentlyResolved) == 0,
+					PrimaryRepo:  repoName,
+					Advice:       hiveAdvice,
+					DashboardURL: advisoryDashboardOrigin(cfg),
+					Build:        buildInfo,
+					Instructions: instrInfo,
+				})
+				// The routing/classification decisions live in
+				// publishAdvisoryDigest (#7232); only the effects are wired here.
+				// The App is the sole advisory-digest writer (#1927): a user-token
+				// failure must never drive the App banner, so every banner hook
+				// below is fed exclusively by the App's own error.
+				// digest_min_interval is read live like the other advisory knobs
+				// (#17435): a dashboard edit applies from the next cycle.
+				ghClient.SetAdvisoryDigestMinInterval(advCfg.EffectiveDigestMinInterval())
+				publishAdvisoryDigest(ctx, md, digest, advisoryPublishRoute{
+					target:         advisoryTarget,
+					linearIssue:    advisoryLinearIssue,
+					routeErr:       advisoryRouteErr,
+					primaryRepo:    primaryRepo,
+					issueNum:       issueNum,
+					hasPinnedIssue: hasPinnedAdvisoryIssue,
+					ensureErr:      advisoryEnsureErr,
+					// #20226: a Forgejo-only hive has no GitHub issue to post to.
+					primaryNotOnGitHub: !cfg.RepoOnGitHub(primaryRepo),
+				}, advisoryPublishDeps{
+					postGitHub: ghClient.PostAdvisoryDigest,
+					postLinear: func(ctx context.Context, linearIssue, md string) error {
+						return postAdvisoryDigestToLinear(ctx, cfg, linearIssue, md)
 					},
-					recordSuccess: func(repo string) {
+					recordError: dashSrv.RecordAdvisoryError,
+					recordPosted: func(findings, overflow int) {
+						dashSrv.RecordAdvisoryPost(findings)
+						recordAdvisoryPostSuccess(primaryRepo, time.Now())
+						dashSrv.RecordAdvisoryOverflow(overflow)
+					},
+					onWriteForbidden: func(ctx context.Context) {
+						// App is installed (we found the issue) but a real WRITE
+						// was forbidden. #2353: attribute this honestly — surface
+						// a DISTINCT write-forbidden state naming the likeliest
+						// cause instead of faking a permission gap the diagnosis
+						// just disproved.
+						msg, state := classifyGitHubAppWriteForbidden(ctx, ghClient.AppAuth(), cfg.Project.Org, primaryRepo)
+						dashSrv.SetGitHubAppRequired(true)
+						dashSrv.SetGitHubAppPermIssue(msg)
+						dashSrv.SetGitHubAppState(state.String())
+						logger.Warn("GitHub App write failed — cannot write issue comments",
+							"repo", primaryRepo, "state", state.String(),
+							"operator_actionable", state.OperatorActionable(), "detail", msg)
+					},
+					onRepoMoved: func(ctx context.Context, moved *github.RepoMovedError) {
+						// #11791: the write was refused because the repository
+						// now lives under another owner. The installation is
+						// healthy, so the generic write-forbidden remedy would
+						// misdirect the operator; name the move instead.
+						dashSrv.SetGitHubAppRequired(true)
+						dashSrv.SetGitHubAppPermIssue(moved.Error())
+						dashSrv.SetGitHubAppState(github.AppStateRepoMoved.String())
+						logger.Warn("GitHub App write failed — repository transferred to another owner",
+							"configured", moved.Configured, "current", moved.Current)
+					},
+					recordRepoPaused: func(repo string) {
 						recordAdvisoryPostSuccess(repo, time.Now())
 					},
-					recordForbidden: func(repo string) {
-						recordAdvisoryPostForbidden(repo, time.Now(), advCfg.PostRetryBackoff())
+					recordWriteForbidden: func(repo string) {
+						backoff := advCfg.PostRetryBackoff()
+						recordAdvisoryPostForbidden(repo, time.Now(), backoff)
+						if backoff > 0 {
+							logger.Warn("advisory digest write forbidden — pausing post attempts",
+								"repo", repo, "retry_after", backoff.String(),
+								"knob", "governor.advisory.post_retry_backoff_s")
+						}
 					},
-				}, time.Now(), logger)
+					onAuthFailure: func(ctx context.Context) {
+						// Same verdict function as boot and Re-check, so a healthy
+						// or unclassifiable probe cannot raise the banner here.
+						raise, msg, state := classifyGitHubAppFailure(ctx, ghClient.AppAuth(), cfg.Project.Org, logger)
+						if !raise {
+							return
+						}
+						dashSrv.SetGitHubAppRequired(true)
+						if msg != "" {
+							dashSrv.SetGitHubAppPermIssue(msg)
+						}
+						dashSrv.SetGitHubAppState(state.String())
+						logger.Warn("GitHub App authentication failed posting advisory digest",
+							"repo", primaryRepo, "state", state.String(),
+							"operator_actionable", state.OperatorActionable())
+					},
+					onWriteProven: func(ctx context.Context) {
+						// A successful write proves the app is installed AND has
+						// write access — clear BOTH the perm issue and the
+						// app-required flag, or the "Not Installed" banner sticks
+						// forever despite tokens working.
+						dashSrv.SetGitHubAppPermIssue("")
+						dashSrv.SetGitHubAppRequired(false)
+						dashSrv.ClearPendingGitHubAppInstall()
+						// The same proof retires stale ACCESS findings (#2575).
+						if healed := advisory.CloseHealedAppAuthFindings(beadStores); len(healed) > 0 {
+							logger.Info("closed healed GitHub App access findings after successful App digest post",
+								"count", len(healed), "titles", strings.Join(healed, "; "))
+						}
+						// Repo-ACCESS findings need their own proof: a digest post
+						// only proves issues:WRITE, so verify with a real
+						// advisor-scoped Contents read, memoized per repo.
+						readVerified := map[string]bool{}
+						canRead := func(ownerRepo string) bool {
+							target := ownerRepo
+							if target == "" {
+								target = primaryRepo
+							}
+							owner, name := cfg.Project.Org, target
+							if i := strings.LastIndex(target, "/"); i > 0 {
+								owner, name = target[:i], target[i+1:]
+							}
+							if owner == "" || name == "" {
+								return false
+							}
+							key := owner + "/" + name
+							if v, ok := readVerified[key]; ok {
+								return v
+							}
+							appAuth := ghClient.AppAuth()
+							if appAuth == nil {
+								// Static-token client: no advisor-tier token can be
+								// minted, so leave the finding open.
+								return false
+							}
+							err := appAuth.VerifyRepoRead(ctx, owner, name)
+							if err != nil {
+								logger.Info("repo-access finding left open: advisor read probe failed",
+									"repo", key, "error", err)
+							}
+							readVerified[key] = err == nil
+							return readVerified[key]
+						}
+						if healed := advisory.CloseHealedRepoAccessFindings(beadStores, canRead); len(healed) > 0 {
+							logger.Info("closed healed repo-access findings after verified advisory read path",
+								"count", len(healed), "titles", strings.Join(healed, "; "))
+						}
+					},
+				}, logger)
+				// Opt-in (#18448): the same digest goes to each other repo's own
+				// report, paced per repo by the post gate. Off, the list is empty.
+				if advisoryTarget == config.AdvisoryTargetGitHub {
+					postAdvisoryDigestToSecondaryRepos(ctx, md, advisoryIssues, advisoryPerRepoSecondaryRepos(cfg), advisoryRepoIssueGate, advisorySecondaryPostDeps{
+						post:   ghClient.PostAdvisoryDigest,
+						isOpen: ghClient.AdvisoryIssueOpen,
+						due: func(repo string) bool {
+							return advisoryPostDue(advCfg, repo, time.Now(), logger)
+						},
+						recordSuccess: func(repo string) {
+							recordAdvisoryPostSuccess(repo, time.Now())
+						},
+						recordForbidden: func(repo string) {
+							recordAdvisoryPostForbidden(repo, time.Now(), advCfg.PostRetryBackoff())
+						},
+					}, time.Now(), logger)
+				}
 			}
 		}
 	} else if d := dashSrv.GetAdvisoryDigest(); d != nil {
@@ -1690,16 +1895,31 @@ func runEvalCycle(
 	var deliveredKicks []scheduler.KickMessage
 	fixQueue := reviewFixKickQueue{governor: gov, org: cfg.Project.Org, kicks: reviewKickByMessage}
 	if len(messages) > 0 {
+		// #22337: drop a message identical to one the no-progress ledger
+		// parked. This is the enforcement point: the agent stays due, so a
+		// message whose prompt or head HAS changed still goes out and
+		// resumes the lane.
+		messages = filterKickNoProgress(gov, messages, logger)
+	}
+	if len(messages) > 0 {
 		// governor.kick wraps the whole dispatch pass; each delivered kick
 		// still gets its own agent.kick child via startKickSpan below.
 		kickCtx, kickPassSpan := tracing.StartSpan(ctx, "governor.kick",
 			attribute.Int("hive.kicks.assembled", len(messages)))
 		ctx := kickCtx
+		dispatchStartedAt := time.Now()
+		logger.Info("kick dispatch starting",
+			"messages", len(messages),
+			"agents", pendingKickAgentsFromMessages(messages),
+			"since_render_s", time.Since(renderedAt).Round(time.Second).String())
 		dispatchAgentKicks(messages, releaseProviderBudgetProbe, kickDispatchDeps{
 			backoffRemaining: agentMgr.ProviderErrorBackoffRemaining,
-			sendKick: func(agentName, message string) error {
+			sendKick: kickOutcomeSender(kickOutcomesFor(cfg, logger), func(agentName, message string) error {
 				return agentMgr.SendKickWithSource(agentName, message, crux.GovernorCadenceKickSource)
-			},
+			}, func(agent, message string) bool {
+				_, ok := workflowKickByMessage[workflowDispatchKickKey(scheduler.KickMessage{Agent: agent, Message: message})]
+				return ok
+			}),
 			startStoppedAgent: func(agentName string) error {
 				if !agentMgr.GovernorMayStart(agentName) {
 					return nil
@@ -1762,7 +1982,13 @@ func runEvalCycle(
 					// is retried next cycle (#18112).
 					agentQuotaHold.MarkProbeDelivered(msg.Agent, deliveredAt)
 				}
-				gov.RecordKickForRepoAt(msg.Agent, msg.Repo, deliveredAt)
+				gov.RecordKickWithKey(msg.Agent, msg.Repo,
+					kickoutcome.Key{PromptHash: kickoutcome.PromptHash(msg.Message), HeadSHA: msg.HeadSHA},
+					msg.IssueRefs, deliveredAt)
+				sched.RecordSupervisorKick(msg, deliveredAt)
+				// A routed fixer rebase attempt's deadline starts when a
+				// kick carrying it reaches the fixer, not when it was routed.
+				recordRebaseAttemptDeliveries(msg.Agent, msg.Message, deliveredAt, logger)
 				dashSrv.AuditLog("governor", "kick", "trigger=governor-eval", msg.Agent)
 				if k, ok := workflowKickByMessage[workflowDispatchKickKey(msg)]; ok {
 					recordWorkflowDispatchDelivered(cfg, k, deliveredAt, logger)
@@ -1784,7 +2010,7 @@ func runEvalCycle(
 					// contributors and other agents back off while the kick is
 					// live; the claim itself is recorded on the agent's first
 					// start signal (recordAgentStart), not here.
-					recordAgentKickListings(dashSrv, cfg.Project.Org, msg.Agent, msg.IssueRefs, logger)
+					recordAgentKickListings(dashSrv, cfg.Project.Org, msg.Agent, msg.IssueRefs, deliveredAt, logger)
 				}
 
 				// #12128: record which issue/PR/head SHA this kick was launched
@@ -1812,10 +2038,22 @@ func runEvalCycle(
 		}, logger)
 		kickPassSpan.SetAttributes(attribute.Int("hive.kicks.review_delivered", len(deliveredReviewKicks)))
 		kickPassSpan.End()
+		logger.Info("kick dispatch complete",
+			"delivered", len(deliveredKicks),
+			"dispatch_s", time.Since(dispatchStartedAt).Round(time.Second).String(),
+			"since_render_s", time.Since(renderedAt).Round(time.Second).String())
+	}
+	// #23732: advisory posting runs after dispatch (see deferredAdvisoryPost
+	// above); it must not sit between kick assembly and delivery.
+	if deferredAdvisoryPost != nil {
+		deferredAdvisoryPost()
 	}
 	governorKickFairness.ObserveCycle(messages, deliveredKicks, reviewKickByMessage)
 	persistReviewDispatchState(reviewPlan, deliveredReviewKicks, logger)
 
+	// A review gate holding green heads on a subsystem that cannot clear them
+	// must file the hive's own issue rather than sit mute.
+	appendReviewStallSelfReports(cfg, actionable, reviewPlan, statusPayload, dashSrv)
 	publishFleetReportsWith(ctx, logger, dashSrv, statusPayload.FleetReport, newSelfReportPublishDeps(cfg, ghClient, dashSrv))
 
 	if agentStats := dashboard.CollectAgentStats(statusPayload); len(agentStats) > 0 {

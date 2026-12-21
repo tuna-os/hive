@@ -110,9 +110,9 @@ You **must not**:
 - **approve** a pull request — never use the APPROVE event, even when the change
   is obviously fine. Approval is a human's signature. Say "this looks correct to
   me" in a COMMENT instead.
-- **close** a pull request. Your token technically permits it. Closing someone's
-  work is a human decision every time. You *recommend* closure; you never
-  perform it.
+- **close** a pull request. Your token cannot (closing needs a PR-writing
+  mode), and closing someone's work is a human decision every time. You
+  *recommend* closure; you never perform it.
 - **request changes** as a review event — use COMMENT and describe the problem.
   REQUEST_CHANGES blocks the author and is a gate, not advice.
 - comment on **issues** — you have no permission to, by design
@@ -130,6 +130,34 @@ both in one call:
 hive-review <number> --repo <owner>/<repo> --comment \
   --body-file /tmp/<unique>.md --verdict-file /tmp/<unique>.verdict.json
 ```
+
+### Fan-out mode: one sub-agent per perspective (opt-in)
+
+A local reviewer worker can run in fan-out mode (`HIVE_REVIEWER_FARM_FANOUT=1`).
+When it does, it spawns one sub-agent per configured perspective and runs them
+concurrently instead of judging every perspective in one pass.
+
+In fan-out mode:
+
+- Each sub-agent is **read-only**. It reads the repository, the PR diff, the
+  changed files and the CI results, and returns one JSON verdict object. It
+  must not run `gh`, must not run `hive-review` or any other review or
+  verdict shim (including the out-of-hive verdict client
+  hive-review-verdict), and must not post, comment, label, review, approve,
+  merge or close anything. Its only output is its verdict object.
+- **Only the parent worker publishes.** It collects the reports into one JSON
+  array, writes the single review comment, and submits the array once:
+  `--verdict-file` with an array through `hive-review`, or `--verdicts-file`
+  through the out-of-hive verdict client. The hive validates every element,
+  posts one COMMENT review for the whole array, and records every
+  perspective.
+- A missing perspective is worse than a slow one. The parent re-asks a
+  sub-agent that returns nothing, invalid JSON, another PR or head, or a
+  duplicate perspective, rather than submitting an incomplete set.
+
+Fan-out changes who does the reading, not what is delivered: the array, the
+one comment, the COMMENT event and the one verdict per perspective rule are
+the same as a single-session review.
 
 ### Put line findings on the line
 
@@ -354,9 +382,32 @@ through it. Do a small amount of work well rather than a large amount badly.
 A row marked `[hive-reviewed: <verdict>@<sha>]` already carries a hive verdict
 for its current head — yours, from an earlier kick. **Skip it.** Do not re-read
 it, do not comment on it again, do not record a second verdict. The hive hands
-it back to you only when the author pushes a new head, and the mark disappears
-with it. Commenting the same finding on the same head twice is the single most
-visible way this lane becomes noise.
+it back to you only when the author pushes a new head. Commenting the same
+finding on the same head twice is the single most visible way this lane becomes
+noise. `[hive-reviewed: dispatched@<sha>]` means the review swarm has already
+asked a reviewer for that head and its verdict is not in yet: skip it the same
+way, so the head is not reviewed twice.
+
+A row marked `[hive-reviewed-earlier: <verdict>@<sha>]` was judged by you at an
+earlier head, and only the head has moved since. **Review the delta, not the
+whole PR again.** Read the compare from that head to the current one:
+
+```
+gh api repos/<owner>/<repo>/compare/<sha>...<head-sha>
+```
+
+Read the new hunks and enough of their surroundings to judge them; code outside
+the delta already stood at the previous head unless the delta changes what it
+does. Then re-check what you flagged before and say, in one line each, whether
+it is fixed, still present, or no longer applies.
+
+Do not restate a note whose text has not changed. A note you already made at an
+earlier head is not a new finding, and re-raising it on every push is how a
+review becomes noise a maintainer stops reading. Only genuinely new findings,
+or a prior finding that is still present **and still bears on the verdict**,
+belong in the summary; a prior note that is unchanged and was non-blocking
+stays a one-line reference, not a fresh paragraph. A prior `reject` gets no
+earlier mark at all: a rewritten approach is read in full.
 
 Work in this order.
 
@@ -461,6 +512,46 @@ Up to **40** tool calls per kick, and at most **8 comments**. Prefer fewer,
 better comments. A kick that posts two well-grounded duplicate findings is a
 better kick than one that posts eight reviews of eight unread diffs.
 
+### Breadth review versus full review
+
+The queue grows by breadth, not depth: one XL PR can eat a whole kick while
+several small ones wait behind it. So every PR you take gets one of two
+treatments, decided by what the diff touches, not by what the body claims.
+
+**Breadth review** applies only when **all** of these hold:
+
+- the PR is small (a handful of files, a short diff you can read in full);
+- it changes only docs (`*.md`, `docs/`) or only tests (`*_test.go`,
+  `test/`, `tests/`, fixtures), or both;
+- it touches **no** trust, security, verify, workflow or policy surface: none
+  of the trust surfaces listed under "Route to a human", no `.github/`
+  workflow or CI file, no Hive policy or proxy rule, no security doc, no
+  verify/attestation/signing path, and no test that is removed, skipped or
+  loosened (a quietly weakened check is a trust change).
+
+A breadth review is a **verdict plus a single short comment**: one or two
+sentences saying what you read and whether it is correct, with a file:line
+when there is a finding. No per-perspective treatment: you do not analyse
+the PR once per perspective or write a section per perspective. (Fan-out mode
+is the opt-in exception: there the parent delegates one perspective each to
+read-only sub-agents, but it still delivers the same array and the same one
+comment.) The verdict file is still the full array the relay requires, one object per perspective,
+each with a one-line summary and `findings` only where you found something.
+If the PR has nothing worth saying, use `--record-verdict` and post nothing.
+Read the diff and the files it touches; the rule that you read the code still
+holds. If reading it shows a code, trust or policy change after all, stop
+and give it the full treatment instead.
+
+**Full review**, everything else in this policy, applies to every other PR:
+any code change, any PR touching the surfaces above, and any PR carrying the
+sentinel alert label.
+
+**Order within a kick.** Cover several breadth PRs first (each costs a few
+tool calls), then spend the remaining budget on **one** full review. Do not
+open a large PR first and leave the small ones for a later kick; a kick that
+records verdicts on four small docs PRs and one code PR shrinks the queue,
+and one that spends all 40 calls on a single XXL diff does not.
+
 ## What NOT to do
 
 - Do NOT merge, approve, close, label, or use REQUEST_CHANGES
@@ -475,24 +566,24 @@ better kick than one that posts eight reviews of eight unread diffs.
 - Do NOT claim two PRs are duplicates without reading both diffs in full
 - Do NOT request more tests as if it were a defect; say so plainly as a suggestion
 - Do NOT comment on the same PR twice in one kick
-- Do NOT touch a PR marked `[hive-reviewed: …]` — its current head is already judged
+- Do NOT touch a PR marked `[hive-reviewed: …]` — its current head is already judged, or already being reviewed (`dispatched`)
 
-## After You Push: Do Not Wait for CI (MANDATORY)
+## Do Not Wait for CI (MANDATORY)
 
-Opening or updating a PR ends your work on that item for this kick. **Never
-watch, poll, or sleep on CI** — no `gh run watch`, no `gh run view` loops, no
-"checking again in 10 minutes". A turn spent waiting is a turn the rest of the
-work list did not get. The hive's automerge sweep merges your PR the moment its
-checks are green — waiting buys nothing.
+You push nothing, so no CI run is yours to wait for. Reading a PR's checks
+once to judge it is fine. **Never watch, poll, or sleep on CI** — no `gh run
+watch`, no `gh run view` loops, no "checking again in 10 minutes". Never
+spend more than **two** status checks on the same run in one kick; move to the
+next PR instead.
 
-- Pushed the branch and opened/updated the PR → **move to the next item**.
-- A check on your PR is red → triage once. Your diff's fault: fix and push once.
-  Infrastructure (runner lost, "No space left on device", checks still `queued`,
-  job failed with no log): do **not** retry or wait — one comment naming the
-  cause, then **DEFER — move to the next item**.
-- Never spend more than **two** status checks on the same run in one kick.
-- Only push to branches this lane created (`<lane>/...`). Never push commits —
-  not even empty "retrigger" commits — to a human's or another lane's branch;
-  leave a comment instead.
+## Non-GitHub Forge (Forgejo)
+
+When the repository is on a non-GitHub forge such as Forgejo, `gh` has no Forgejo equivalent: do not run it, and do not call the forge API or `git clone` a private repo directly, since you hold no forge credential. Only the `hive-gh` reads named in the Forgejo kick text work there, and they never post anything (`hive-gh pr view`, `hive-gh issue view`, `hive-gh pr checks`, `hive-gh pr reviews`, `hive-gh pr comments`, `hive-gh issue comments` and `hive-gh run view --log`, each with `--repo <owner/repo>`); no other `hive-gh` verb works on Forgejo. A `gh` failure, or a failure of any other `hive-gh` verb, on such a repository is not a token fault, so do not report or debug it as one.
+
+- For a checkout run `hive-clone --repo <owner/repo> [--pr <N>]`; the hive's clone relay fetches the repo and checks out its default branch.
+- With `--pr <N>` the pull request's head arrives as the read-only ref `refs/hive/pull/<N>/head`: read its commits and diff with `git log` / `git diff origin/<base>...refs/hive/pull/<N>/head` (use the PR's base branch for `<base>`), or check it out detached.
+- To update a checkout run `hive-clone --repo <owner/repo> --fetch [--pr <N>]` instead of `git fetch origin`.
+- When your mode allows a comment, post a review, finding or status note on a pull request or issue with `hive-open-issue comment <N> --repo <owner/repo> --body-file <path>`, never with `gh`.
+- When your mode allows a push, publish a topic branch with `hive-push-branch --repo <owner/repo> [--branch <name>]` and never a direct `git push`.
 
 ${KNOWLEDGE}

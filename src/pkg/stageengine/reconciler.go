@@ -64,9 +64,28 @@ type Options struct {
 	// label the current binding no longer declares may be deleted from the
 	// repository (workflow.label_gc). nil means true.
 	WorkflowLabelGC func() bool
-	Now             func() time.Time
-	Logger          *slog.Logger
-	Metrics         Metrics
+	// StickyLabels remembers whose-turn labels a person removed, and
+	// StickyLabelRemoval, read on every pass, says whether to honour that
+	// (workflow.sticky_label_removal). Either nil leaves the old behaviour:
+	// the reconciler re-adds a removed label. hivecommons/hive#20979.
+	StickyLabels       *StickyLabels
+	StickyLabelRemoval func() bool
+	// StickyRemovalActor resolves who took a label off an item, from the
+	// item's label timeline, when the reconciler records a new manual
+	// removal. nil, an empty actor or an error leaves the removal recorded
+	// without an actor rather than failing the pass.
+	// hivecommons/hive#20979.
+	StickyRemovalActor func(ctx context.Context, ref Ref, label string) (RemovalActor, error)
+	// StageLabelDebounce, read on every pass, is how long a PR's desired
+	// stage must hold before its stage-label move is written
+	// (governor.labels.stage.debounce, hivecommons/hive#22942). nil or 0
+	// writes every move at once, as before. A held pass reports
+	// Outcome.Debounced and writes every non-stage label as usual. See
+	// debounce.go.
+	StageLabelDebounce func() time.Duration
+	Now                func() time.Time
+	Logger             *slog.Logger
+	Metrics            Metrics
 }
 
 // ErrNoWriter is returned by an enforce-mode Reconcile with no Writer.
@@ -78,6 +97,9 @@ type reconciler struct {
 
 	locks  sync.Map // Ref.Key() → *sync.Mutex
 	writes sync.Map // Ref.Key() → stageWriteTransition; protected by the per-Ref lock
+	// pendingMoves holds the stage-label move a debounce is holding, per
+	// Ref.Key() → pendingStageMove; protected by the per-Ref lock.
+	pendingMoves sync.Map
 
 	mu        sync.Mutex
 	anomalies map[string]bool // key+from→to already logged
@@ -166,13 +188,18 @@ func (r *reconciler) Reconcile(ctx context.Context, f Facts) (Transition, error)
 	d := r.deriver(f.Ref.Kind).Derive(f)
 	if d.Abstain {
 		tr.Reason = d.Reason
+		// No opinion this pass: a pending hold must be seen holding on a
+		// pass that does have the same opinion, so it restarts there.
+		r.pendingMoves.Delete(f.Ref.Key())
 		return tr, nil
 	}
 	r.opts.Metrics.Derivation(f.Ref.Kind, d.Stage)
 	if mode == ModeShadow {
+		r.pendingMoves.Delete(f.Ref.Key())
 		return r.shadowOnly(tr, d), nil
 	}
 	if r.opts.Writer == nil {
+		r.pendingMoves.Delete(f.Ref.Key())
 		return tr, ErrNoWriter
 	}
 
@@ -185,9 +212,15 @@ func (r *reconciler) Reconcile(ctx context.Context, f Facts) (Transition, error)
 		// Restore the last written stage rather than retaining that reversal.
 		r.opts.Store.ObserveProgress(key, last.to, last.reason, false)
 		tr.Outcome.Suppressed = true
+		// The suppressed reversal was not the pass's applied opinion, so a
+		// held move must not keep its old window across this pass.
+		r.pendingMoves.Delete(key)
 		return tr, nil
 	}
-	if a := Anomaly(f.Ref.Kind, tr.From, tr.To); a != "" {
+	// A PR the lane only found in GitHub's merge queue going back to the
+	// person's hand-off when the entry leaves is not an undrawn fall
+	// (stagelabels.NativeQueueHandBack); every other 100 exit is checked.
+	if a := Anomaly(f.Ref.Kind, tr.From, tr.To); a != "" && !stagelabels.NativeQueueHandBack(prev, tr.To) {
 		tr.Anomaly = a
 		r.recordAnomaly(f.Ref, tr.From, tr.To, d.Reason, a)
 	}
@@ -199,15 +232,42 @@ func (r *reconciler) Reconcile(ctx context.Context, f Facts) (Transition, error)
 	if storeTr.Suppressed {
 		tr.From, tr.To, tr.Reason = prev.Stage, prev.Stage, prev.Reason
 		tr.Outcome.Suppressed = true
+		r.pendingMoves.Delete(key)
 		return tr, nil
 	}
 	noteCoveringPR(r.opts.Store, key, f, d.Stage)
 
-	out, err := r.opts.Writer.Apply(ctx, f.Ref, f.Labels, d.Desired())
+	// The record above moved at once; a debounce only holds the stage
+	// label. Everything else the pass would write (role, author kind,
+	// stage/stalled, DCO, merge method, model labels) is still written:
+	// only the stage label waits for the desired stage to hold
+	// (hivecommons/hive#22942).
+	want := d.Desired()
+	debounced := r.holdStageMove(f, d)
+	if debounced {
+		want = keepStage(want, stagelabels.Current(f.Labels), f.Labels)
+	}
+	pass := stickyPass(f, d)
+	sticky := r.stickyActive()
+	if sticky {
+		var dropped, recorded []string
+		want.ModelLabels, dropped, recorded = r.opts.StickyLabels.Filter(key, f.Merged, f.Labels, want.ModelLabels, pass, f.ObservedAt, r.opts.Now())
+		if len(dropped) > 0 {
+			r.opts.Logger.Info("stage engine: not re-adding labels a person removed", slog.String("ref", f.Ref.String()), slog.Any("labels", dropped))
+		}
+		r.recordStickyRemovers(ctx, key, f.Ref, pass, recorded)
+	}
+	out, err := r.opts.Writer.Apply(ctx, f.Ref, f.Labels, want)
 	tr.Outcome = out
-	if err == nil && !out.Suppressed {
+	tr.Outcome.Debounced = debounced
+	if sticky && err == nil {
+		r.opts.StickyLabels.Wrote(key, pass.Fingerprint, onlyLabels(out.Added, want.ModelLabels), out.Removed, r.opts.Now())
+	}
+	if err == nil && !out.Suppressed && !debounced {
 		// Use the writer's fresh-read removal, not Store: legacy callers
 		// can pre-observe a different opinion before entering Reconcile.
+		// A debounced pass wrote no stage move, so it arms no reversal
+		// guard (the next undebounced write records the real move).
 		if from := stagelabels.Current(out.Removed); from != stagelabels.None && from != out.Stage {
 			r.rememberStageWrite(f, from, out.Stage, d.Reason)
 		}
@@ -229,6 +289,48 @@ func (r *reconciler) Reconcile(ctx context.Context, f Facts) (Transition, error)
 		return tr, fmt.Errorf("stage engine: write %s: %w", f.Ref, err)
 	}
 	return tr, nil
+}
+
+// stickyActive reports whether manual label removals are honoured this pass.
+// Turning the setting off forgets what was recorded.
+func (r *reconciler) stickyActive() bool {
+	if r.opts.StickyLabels == nil {
+		return false
+	}
+	if r.opts.StickyLabelRemoval != nil && !r.opts.StickyLabelRemoval() {
+		r.opts.StickyLabels.Reset()
+		return false
+	}
+	return true
+}
+
+// recordStickyRemovers attributes each newly recorded removal to the actor
+// the item's timeline names. Best effort: a resolve error, a cancelled
+// context or an unresolved actor leaves the record without one and never
+// fails the pass.
+func (r *reconciler) recordStickyRemovers(ctx context.Context, key string, ref Ref, pass StickyPass, labels []string) {
+	if r.opts.StickyRemovalActor == nil {
+		return
+	}
+	for _, label := range labels {
+		actor, err := r.opts.StickyRemovalActor(ctx, ref, label)
+		if err != nil {
+			r.opts.Logger.Debug("stage engine: could not resolve who removed a label", slog.String("ref", ref.String()), slog.String("label", label), slog.Any("error", err))
+			continue
+		}
+		r.opts.StickyLabels.RecordRemover(key, label, pass, actor)
+	}
+}
+
+// onlyLabels keeps the entries of labels that are in keep, case-insensitively.
+func onlyLabels(labels, keep []string) []string {
+	var out []string
+	for _, l := range labels {
+		if slices.ContainsFunc(keep, func(k string) bool { return strings.EqualFold(k, l) }) {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // noteTriageCleared records on the issue's record that this write took the
@@ -269,13 +371,17 @@ func noteOpenPRLabelCleared(store *stagelabels.Store, key string, f Facts, remov
 // noteCoveringPR keeps the issue record's memory of its covering PR in
 // step with the stage just observed: the named PR while the issue is at
 // 040-covered-by-pr, nothing at any other stage. A 040 whose PR the facts
-// did not name leaves whatever was remembered in place.
+// did not name leaves whatever was remembered in place - except a 040 that
+// rests on the issue's covered remainder, which names no single PR and so
+// forgets any earlier one (hivecommons/hive#22571).
 func noteCoveringPR(store *stagelabels.Store, key string, f Facts, stage stagelabels.Stage) {
 	if store == nil || f.Issue == nil || f.Ref.Kind != stagelabels.IssueItem {
 		return
 	}
 	switch {
 	case stage != stagelabels.CoveredByPR:
+		store.SetCoveringPR(key, "")
+	case f.Issue.RemainderCovered:
 		store.SetCoveringPR(key, "")
 	case f.Issue.CoveringPR != nil && f.Issue.CoveringPR.Number > 0:
 		store.SetCoveringPR(key, f.Issue.CoveringPR.Key())
@@ -287,7 +393,9 @@ func noteCoveringPR(store *stagelabels.Store, key string, f Facts, stage stagela
 func (r *reconciler) shadowOnly(tr Transition, d Decision) Transition {
 	prev, _ := r.opts.Store.Get(tr.Ref.Key())
 	tr.From, tr.To, tr.Reason = prev.Stage, d.Stage, d.Reason
-	tr.Anomaly = Anomaly(tr.Ref.Kind, tr.From, tr.To)
+	if !stagelabels.NativeQueueHandBack(prev, tr.To) {
+		tr.Anomaly = Anomaly(tr.Ref.Kind, tr.From, tr.To)
+	}
 	return tr
 }
 

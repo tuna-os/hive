@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,9 +21,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
-	"github.com/hivecommons/hive/crux/claude"
+	"github.com/hivecommons/crux/claude"
+	"github.com/hivecommons/crux/sharedfile"
 	"github.com/hivecommons/hive/pkg/config"
 )
 
@@ -110,7 +113,11 @@ type Headroom struct {
 	// did not say". nil must never be read as recovery (#6833), so consumers
 	// that need a definite answer treat it as unknown.
 	OrdinaryUsageAllowed *bool `json:"ordinary_usage_allowed,omitempty"`
-	ProbeErr             error `json:"-"` // non-nil = measurement failed (NOT treated as exhausted)
+	// ExtraUsage is Claude's "extra usage" (usage credits that keep the
+	// account working past its plan limits), read-only. nil means the
+	// provider did not report it.
+	ExtraUsage *ExtraUsage `json:"extra_usage,omitempty"`
+	ProbeErr   error       `json:"-"` // non-nil = measurement failed (NOT treated as exhausted)
 	// ProbeErrCause categorizes ProbeErr so a dead adapter — one that parses
 	// nothing a real payload contains and would report `unknown` forever on a
 	// correctly configured host (kubestellar/hive#6986) — stays DISTINGUISHABLE
@@ -119,7 +126,15 @@ type Headroom struct {
 	// visible in diagnostics and the published reading. It never turns a hold
 	// into an admit. Empty when ProbeErr is nil.
 	ProbeErrCause ProbeErrorCause `json:"-"`
+	// AuthMode names a positively detected login that has no subscription
+	// windows to read (AuthModeAPIKey for a Codex API-key login,
+	// hivecommons/hive#19932). Empty for every windowed or failed reading.
+	AuthMode string `json:"auth_mode,omitempty"`
 }
+
+// AuthModeAPIKey marks a reading from a metered API-key login: the account
+// bills per token and has no five-hour or weekly window to protect.
+const AuthModeAPIKey = "api_key"
 
 // ProbeErrorCause categorizes why a probe produced no usable reading. The
 // motivating case (kubestellar/hive#6986): the Agy adapter reporting `unknown`
@@ -152,6 +167,20 @@ const (
 	// ProbeCauseProbeFailed: any other measurement failure (transport error,
 	// non-zero exit, unparseable transport).
 	ProbeCauseProbeFailed ProbeErrorCause = "probe_failed"
+	// ProbeCauseAPIKeyLogin: the CLI is logged in with a metered API key, which
+	// has no subscription windows to read (hivecommons/hive#19932). It is the
+	// one cause that is not a blind measurement: there is positively nothing to
+	// protect. Rotation still treats it as a failed probe (never a target), and
+	// only the contributor reading turns it into an admitted, windowless
+	// reading marked auth_mode "api_key".
+	ProbeCauseAPIKeyLogin ProbeErrorCause = "api_key_login" // #nosec G101 -- a probe-cause label, not a credential
+	// ProbeCauseUsageUnavailable: the provider answered with its known usage
+	// envelope, but every window in it was empty or null, so there is no
+	// figure to read (hivecommons/hive#23923: Claude's `/api/oauth/usage`
+	// answering `limits: []`, `five_hour: null`, `seven_day: null` for a
+	// signed-in account). It is not a schema drift, so it must not read as
+	// "changed its usage format". Like every cause it is still a hold.
+	ProbeCauseUsageUnavailable ProbeErrorCause = "usage_unavailable"
 )
 
 // causedError couples a probe error with its ProbeErrorCause so failOpen can
@@ -257,7 +286,8 @@ func sanitizeProbeError(msg string) string {
 
 // MarshalJSON includes the probe error text alongside the exported fields.
 // PlanType is emitted only when a probe reported one, so readings without a
-// plan (Claude's today) serialize exactly as before.
+// plan (Claude's today) serialize exactly as before; ExtraUsage likewise only
+// when the provider reported it.
 func (h Headroom) MarshalJSON() ([]byte, error) {
 	type alias struct {
 		Provider      string        `json:"provider"`
@@ -271,6 +301,8 @@ func (h Headroom) MarshalJSON() ([]byte, error) {
 		Error         string        `json:"error,omitempty"`
 		ProbeErrCause string        `json:"probe_error_cause,omitempty"`
 		PlanType      string        `json:"plan_type,omitempty"`
+		ExtraUsage    *ExtraUsage   `json:"extra_usage,omitempty"`
+		AuthMode      string        `json:"auth_mode,omitempty"`
 	}
 	return json.Marshal(alias{
 		Provider:      h.Provider,
@@ -284,6 +316,8 @@ func (h Headroom) MarshalJSON() ([]byte, error) {
 		Error:         h.ProbeError(),
 		ProbeErrCause: string(h.ProbeErrCause),
 		PlanType:      h.PlanType,
+		ExtraUsage:    h.ExtraUsage,
+		AuthMode:      h.AuthMode,
 	})
 }
 
@@ -369,6 +403,16 @@ type ClaudeProber struct {
 	Client *http.Client
 	// CredentialsPath overrides the default ~/.claude/.credentials.json.
 	CredentialsPath string
+	// RefreshExpired lets the probe redeem the refresh token itself when the
+	// access token has already expired, and write the new token set back to
+	// the credentials file. Only the standalone contributor publisher sets it
+	// (hivecommons/hive#23391): there no hive process refreshes the login and
+	// the relay holds the claude CLI while the reading is unknown, so waiting
+	// for the CLI to refresh on next use deadlocks. Server mode leaves it off
+	// because crux/agent is the one refresher of the shared grant (#18731).
+	RefreshExpired bool
+	// Refresh overrides claude.RefreshTokens (tests).
+	Refresh func(*claude.OAuthTokens) (*claude.OAuthTokens, error)
 }
 
 const claudeUsageBaseURL = "https://api.anthropic.com"
@@ -382,12 +426,206 @@ const sharedCLIHome = "/data/home"
 var sharedCLIHomePath = sharedCLIHome
 
 type claudeUsageResponse struct {
-	Limits []struct {
-		Kind     string            `json:"kind"`
-		Percent  *float64          `json:"percent"`
-		ResetsAt *time.Time        `json:"resets_at"`
-		Scope    *claudeUsageScope `json:"scope"`
-	} `json:"limits"`
+	// Limits stay raw so one window whose reset time or scope has an
+	// unexpected shape is skipped instead of failing the whole reading
+	// (claudeLimit). A window whose kind or percent is unreadable still makes
+	// the reading unknown: it may be the binding one.
+	Limits []json.RawMessage `json:"limits"`
+	// FiveHour and SevenDay are the top-level window objects the response
+	// carries beside `limits` ({"utilization": 37.0, "resets_at": "..."}).
+	// They are read only when no limits window carries a percent
+	// (claudeUtilizationWindows, hivecommons/hive#23923).
+	FiveHour json.RawMessage `json:"five_hour"`
+	SevenDay json.RawMessage `json:"seven_day"`
+	// Spend and ExtraUsage stay raw here and are decoded on their own
+	// (claudeExtraUsage), so an unexpected shape there can never fail the
+	// limits reading.
+	Spend      json.RawMessage `json:"spend"`
+	ExtraUsage json.RawMessage `json:"extra_usage"`
+}
+
+// claudeLimit is one entry of the response's `limits` array. ResetsAt and
+// Scope are decoded on their own (see claudeHeadroom): they only decorate a
+// window, so a shape this code does not know must not discard its percent.
+type claudeLimit struct {
+	Kind     string          `json:"kind"`
+	Percent  *float64        `json:"percent"`
+	ResetsAt json.RawMessage `json:"resets_at"`
+	Scope    json.RawMessage `json:"scope"`
+}
+
+// ExtraUsage is what /api/oauth/usage says about Claude's extra usage: whether
+// it is on, and how much of its monthly cap is spent, in minor currency units
+// (UsedMinor / 10^Exponent is the amount). Every pointer is tri-state: nil
+// means the provider did not say and must never be shown as 0 or off. The
+// response carries no purchased credit balance (spend.balance is null) and no
+// banked limit resets, so neither is read here.
+type ExtraUsage struct {
+	Enabled           *bool  `json:"enabled,omitempty"`
+	UsedMinor         *int64 `json:"used_minor,omitempty"`
+	LimitMinor        *int64 `json:"limit_minor,omitempty"`
+	Exponent          int    `json:"exponent"`
+	Currency          string `json:"currency,omitempty"`
+	SpendLimitReached *bool  `json:"spend_limit_reached,omitempty"`
+}
+
+// claudeMoney is the endpoint's money shape: {"amount_minor": 35000,
+// "currency": "USD", "exponent": 2}.
+type claudeMoney struct {
+	AmountMinor *float64 `json:"amount_minor"`
+	Currency    string   `json:"currency"`
+	Exponent    *int     `json:"exponent"`
+}
+
+// claudeSpend is the response's `spend` object, as far as the gauge reads it.
+type claudeSpend struct {
+	Used    *claudeMoney `json:"used"`
+	Limit   *claudeMoney `json:"limit"`
+	Enabled *bool        `json:"enabled"`
+}
+
+// claudeExtra is the response's `extra_usage` object; its amounts are in
+// cents (decimal_places says so).
+type claudeExtra struct {
+	IsEnabled         *bool    `json:"is_enabled"`
+	MonthlyLimit      *float64 `json:"monthly_limit"`
+	UsedCredits       *float64 `json:"used_credits"`
+	Currency          string   `json:"currency"`
+	DecimalPlaces     *int     `json:"decimal_places"`
+	SpendLimitReached *bool    `json:"spend_limit_reached"`
+}
+
+// claudeExtraUsage reads the extra-usage state from the response's `spend`
+// object (minor units plus exponent), falling back to the `extra_usage`
+// object (amounts in cents, decimal_places) for what spend does not carry. A
+// missing, null or malformed object contributes nothing; nil when neither
+// says anything.
+func claudeExtraUsage(spendRaw, extraRaw json.RawMessage) *ExtraUsage {
+	var spend claudeSpend
+	if len(spendRaw) == 0 || json.Unmarshal(spendRaw, &spend) != nil {
+		spend = claudeSpend{}
+	}
+	var extra claudeExtra
+	if len(extraRaw) == 0 || json.Unmarshal(extraRaw, &extra) != nil {
+		extra = claudeExtra{}
+	}
+	minor := func(v *float64) *int64 {
+		if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 {
+			return nil
+		}
+		n := int64(math.Round(*v))
+		return &n
+	}
+	validExp := func(e *int) bool { return e != nil && *e >= 0 && *e <= 6 }
+	eu := &ExtraUsage{Exponent: 2, Enabled: spend.Enabled, SpendLimitReached: extra.SpendLimitReached}
+	for _, m := range []*claudeMoney{spend.Limit, spend.Used} {
+		if m == nil {
+			continue
+		}
+		if validExp(m.Exponent) {
+			eu.Exponent = *m.Exponent
+		}
+		if eu.Currency == "" {
+			eu.Currency = strings.TrimSpace(m.Currency)
+		}
+	}
+	if spend.Used != nil {
+		eu.UsedMinor = minor(spend.Used.AmountMinor)
+	}
+	if spend.Limit != nil {
+		eu.LimitMinor = minor(spend.Limit.AmountMinor)
+	}
+	if eu.Enabled == nil {
+		eu.Enabled = extra.IsEnabled
+	}
+	// extra_usage's amounts are used only when spend gave neither, so the two
+	// are never mixed under different exponents.
+	if eu.UsedMinor == nil && eu.LimitMinor == nil && (extra.UsedCredits != nil || extra.MonthlyLimit != nil) {
+		eu.Exponent = 2
+		if validExp(extra.DecimalPlaces) {
+			eu.Exponent = *extra.DecimalPlaces
+		}
+		eu.UsedMinor = minor(extra.UsedCredits)
+		eu.LimitMinor = minor(extra.MonthlyLimit)
+	}
+	if eu.Currency == "" {
+		eu.Currency = strings.TrimSpace(extra.Currency)
+	}
+	if eu.Enabled == nil && eu.UsedMinor == nil && eu.LimitMinor == nil && eu.SpendLimitReached == nil {
+		return nil
+	}
+	return eu
+}
+
+// claudeCreditsPlanType is the plan note a credits-only login carries: the
+// login spends usage credits under a monthly cap, not a subscription
+// (hivecommons/hive#24360). The dashboard prefixes it with "Plan: ".
+const claudeCreditsPlanType = "usage credits (no subscription)" // #nosec G101 -- dashboard plan label, not a credential
+
+// claudeCreditsWindowID names the single window of a credits-only reading:
+// the monthly usage-credit cap. Kind "monthly" matches the Copilot and Kiro
+// adapters' monthly windows; like theirs it is not in the relay guard's
+// recognized kind set, so the guard enforces it through the BASE reserve via
+// the unrecognized-kind path (see src/docs/contributor-relay.md) rather than
+// growing the documented kind set (#6980's recorded decision).
+const claudeCreditsWindowID = "usage_credits"
+
+// claudeCreditsOnlyReading builds the reading for a login with no plan
+// windows (empty `limits`, null `five_hour`/`seven_day`) whose usage credits
+// are on with a monthly cap (hivecommons/hive#24360). Such a login is not
+// "no usage figures": the monthly credit cap is the binding limit, so the
+// reading carries it as its one window — the gauge draws a monthly dial, the
+// row header says the plan, and rotation treats the cap as exhausted when the
+// credits run out. ok=false when the response does not describe that login:
+// credits off, no cap, or no spent amount and no reached flag to derive a
+// percent from — those stay usage_unavailable rather than inventing a gauge.
+func claudeCreditsOnlyReading(provider string, thresholdPct int, spendRaw, extraRaw json.RawMessage) (Headroom, bool) {
+	extra := claudeExtraUsage(spendRaw, extraRaw)
+	if extra == nil || extra.Enabled == nil || !*extra.Enabled {
+		// Credits off (or unstated) is not a credits-only login.
+		return Headroom{}, false
+	}
+	if extra.LimitMinor == nil || *extra.LimitMinor <= 0 {
+		// No monthly cap: nothing binds, so there is no gauge to draw.
+		return Headroom{}, false
+	}
+	used := 0
+	switch {
+	case extra.SpendLimitReached != nil && *extra.SpendLimitReached:
+		// The cap is spent even when the used amount is missing or lags.
+		used = fullPct
+	case extra.UsedMinor != nil:
+		used = int(math.Round(float64(*extra.UsedMinor) / float64(*extra.LimitMinor) * fullPct))
+		if used < 0 {
+			used = 0
+		}
+		if used > fullPct {
+			used = fullPct
+		}
+	default:
+		// Neither a spent amount nor a reached flag: no honest percent
+		// exists for a dial or a rotation decision.
+		return Headroom{}, false
+	}
+	window := LimitWindow{
+		ID:           claudeCreditsWindowID,
+		Kind:         "monthly",
+		PercentUsed:  used,
+		PctRemaining: fullPct - used,
+	}
+	h := Headroom{
+		Provider:     provider,
+		Available:    used < thresholdPct,
+		PctRemaining: fullPct - used,
+		Limits:       []LimitWindow{window},
+		PlanType:     claudeCreditsPlanType,
+		ExtraUsage:   extra,
+	}
+	// Display only: whether usage credits would cover a plan limit. Nothing
+	// here turns them on or spends them.
+	enabled := *extra.Enabled
+	h.PaidCreditsAvailable = &enabled
+	return h, true
 }
 
 // claudeUsageScope names the model a weekly_scoped window counts, e.g.
@@ -455,7 +693,13 @@ func (p ClaudeProber) Probe(ctx context.Context) Headroom {
 	}
 	oauth := creds.ClaudeAIOAuth
 	if oauth.ExpiresAt > 0 && oauth.ExpiresAt < time.Now().UnixMilli() {
-		if oauth.RefreshToken != "" {
+		if oauth.RefreshToken != "" && p.RefreshExpired {
+			fresh, err := p.refreshExpired(credPath, oauth)
+			if err != nil {
+				return failOpen(p.Provider(), fmt.Errorf("claude access token expired; refresh failed: %w", err))
+			}
+			oauth = fresh
+		} else if oauth.RefreshToken != "" {
 			// Claude access tokens are short-lived. The CLI silently redeems the
 			// refresh token on its next real request, so sending the stale access
 			// token to /usage would manufacture a 401 that the watchdog mistakes
@@ -463,10 +707,11 @@ func (p ClaudeProber) Probe(ctx context.Context) Headroom {
 			// exactly like every other failed headroom measurement; it is not
 			// evidence of exhaustion or a need for human re-authentication.
 			return failOpen(p.Provider(), errors.New("claude access token expired; refresh token present, CLI will refresh on next use"))
+		} else {
+			// With no refresh grant, expiry is conclusive and the watchdog should
+			// preserve its high-severity re-authentication alert.
+			return failOpen(p.Provider(), errors.New("claude credentials: login expired (no refresh token)"))
 		}
-		// With no refresh grant, expiry is conclusive and the watchdog should
-		// preserve its high-severity re-authentication alert.
-		return failOpen(p.Provider(), errors.New("claude credentials: login expired (no refresh token)"))
 	}
 	base := p.BaseURL
 	if base == "" {
@@ -508,26 +753,255 @@ func (p ClaudeProber) Probe(ctx context.Context) Headroom {
 	return h
 }
 
+// ClaudeLauncherCredentialMarker is the suffix of the marker file the
+// contributor launcher (bin/contributor-agent.sh) creates beside a
+// .credentials.json it materialized itself from a delivered credential, or
+// that an isolated container opted in as its own login with
+// HIVE_CLAUDE_CREDENTIALS_CONTAINER_OWNED (hivecommons/hive#25243). Its
+// presence, owned by this uid, is what lets the standalone publisher treat the
+// login as one it may refresh (hivecommons/hive#23422).
+const ClaudeLauncherCredentialMarker = ".hive-launcher"
+
+// refreshExpired redeems prev's refresh token and stores the new token set at
+// credPath, for a standalone contributor whose access token expired while no
+// claude CLI ran (hivecommons/hive#23391).
+//
+// Only a credentials file the launcher created is ever refreshed. The
+// operator's personal ~/.claude login (`just contribute-hive claude local`,
+// where the publisher runs with the operator's HOME) carries no launcher
+// marker and is refused, as is a file reached through a symlink: either may be
+// a login other CLIs hold, and Anthropic rotates the refresh token on use, so
+// redeeming it here would kill the copy everyone else holds (#7922, #22403).
+//
+// Before writing, the file is read again and a token set that expires later (a
+// CLI refreshed in the meantime) wins, the same rule as the shared-login
+// refresher. The write merges only the claudeAiOauth block: every other key in
+// the file (mcpOAuth, fields hive does not know) survives as it was.
+func (p ClaudeProber) refreshExpired(credPath string, prev *claude.OAuthTokens) (*claude.OAuthTokens, error) {
+	if err := launcherOwnedCredentials(credPath); err != nil {
+		return nil, err
+	}
+	refresh := p.Refresh
+	if refresh == nil {
+		refresh = claude.RefreshTokens
+	}
+	fresh, err := refresh(prev)
+	if err != nil {
+		return nil, err
+	}
+	if fresh == nil || fresh.AccessToken == "" {
+		return nil, claude.ErrNoAccessToken
+	}
+	info, err := sharedfile.CheckLocation(credPath)
+	if err != nil {
+		return nil, err
+	}
+	if info == nil {
+		return nil, errors.New("credentials file disappeared during refresh")
+	}
+	raw, err := sharedfile.ReadNoFollow(credPath, 1<<20)
+	if err != nil {
+		return nil, err
+	}
+	if cur := claude.ParseTokens(raw); cur != nil && cur.AccessToken != "" && cur.ExpiresAt >= fresh.ExpiresAt {
+		return cur, nil
+	}
+	data, err := mergeClaudeOAuth(raw, fresh)
+	if err != nil {
+		return nil, err
+	}
+	if err := sharedfile.Replace(credPath, data, info.Mode().Perm(), sharedfile.Options{PreserveOwner: true}); err != nil {
+		return nil, fmt.Errorf("write credentials: %w", err)
+	}
+	return fresh, nil
+}
+
+// launcherOwnedCredentials reports why credPath is not a login this process
+// may refresh, or nil when it is: a regular file (not a symlink) owned by this
+// uid, with the launcher's marker beside it, also a regular file owned by
+// this uid.
+func launcherOwnedCredentials(credPath string) error {
+	info, err := os.Lstat(credPath)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("credentials file is not a regular file; leaving the refresh to the claude CLI")
+	}
+	if !ownedBySelf(info) {
+		return errors.New("credentials file is not owned by this user; leaving the refresh to the claude CLI")
+	}
+	marker, err := os.Lstat(credPath + ClaudeLauncherCredentialMarker)
+	if err != nil || !marker.Mode().IsRegular() || !ownedBySelf(marker) {
+		return errors.New("credentials file was not created by the contributor launcher (a personal login); leaving the refresh to the claude CLI")
+	}
+	return nil
+}
+
+func ownedBySelf(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Geteuid()
+}
+
+// mergeClaudeOAuth returns raw with its claudeAiOauth block updated from
+// fresh. Keys outside claudeAiOauth, and keys inside it that OAuthTokens does
+// not model, are kept byte for byte.
+func mergeClaudeOAuth(raw []byte, fresh *claude.OAuthTokens) ([]byte, error) {
+	top := map[string]json.RawMessage{}
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil, fmt.Errorf("claude credentials parse: %w", err)
+	}
+	inner := map[string]json.RawMessage{}
+	if prev, ok := top["claudeAiOauth"]; ok && len(prev) > 0 && string(prev) != "null" {
+		if err := json.Unmarshal(prev, &inner); err != nil {
+			return nil, fmt.Errorf("claude credentials parse: %w", err)
+		}
+	}
+	freshJSON, err := json.Marshal(fresh)
+	if err != nil {
+		return nil, err
+	}
+	freshKeys := map[string]json.RawMessage{}
+	if err := json.Unmarshal(freshJSON, &freshKeys); err != nil {
+		return nil, err
+	}
+	for k, v := range freshKeys {
+		inner[k] = v
+	}
+	block, err := json.Marshal(inner)
+	if err != nil {
+		return nil, err
+	}
+	top["claudeAiOauth"] = block
+	return json.MarshalIndent(top, "", "  ")
+}
+
+// claudeResetTime decodes a window's optional reset time. An unexpected shape
+// yields nil rather than an error: it only decorates a window.
+func claudeResetTime(raw json.RawMessage) *time.Time {
+	var t time.Time
+	if len(raw) == 0 || json.Unmarshal(raw, &t) != nil || t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+// claudeWindowDecor decodes the optional reset time and scope of a window. An
+// unexpected shape yields nil rather than an error: they only decorate a window.
+func claudeWindowDecor(l claudeLimit) (*time.Time, *claudeUsageScope) {
+	var scope *claudeUsageScope
+	var sc claudeUsageScope
+	if len(l.Scope) > 0 && json.Unmarshal(l.Scope, &sc) == nil {
+		scope = &sc
+	}
+	return claudeResetTime(l.ResetsAt), scope
+}
+
 // claudeHeadroom builds a normalized reading from an `/api/oauth/usage` payload
 // (kubestellar/hive#6965).
 //
+// The `limits` array is the primary source. When none of its windows carries a
+// percent, the top-level `five_hour` / `seven_day` utilization objects are read
+// instead: some accounts answer that way (hivecommons/hive#23923). A window-less
+// envelope whose usage credits are on with a monthly cap is a credits-only
+// login and yields a reading from the credit cap
+// (claudeCreditsOnlyReading, hivecommons/hive#24360).
+//
 // Like codexHeadroom, it reports an error rather than a permissive reading
 // whenever the payload carries no window it recognizes — an empty `limits`
-// array, or a schema that has moved on so nothing carries a percent. That must
-// surface as unknown so the caller enters the configured unknown-data
-// behaviour: a guard that silently reports full headroom off an unrecognized
-// schema is worse than no guard, because it manufactures confidence that Hive
-// will stop in time (#6833). Before this the same input returned a confident
-// 100%-remaining, healthy reading.
+// array with no top-level utilization, or a schema that has moved on so nothing
+// carries a percent. That must surface as unknown so the caller enters the
+// configured unknown-data behaviour: a guard that silently reports full
+// headroom off an unrecognized schema is worse than no guard, because it
+// manufactures confidence that Hive will stop in time (#6833). Before this the
+// same input returned a confident 100%-remaining, healthy reading. The error
+// then carries the response's shape (key names and JSON types, never values),
+// so the report says what came back.
 func claudeHeadroom(provider string, thresholdPct int, body []byte) (Headroom, error) {
 	var parsed claudeUsageResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return Headroom{}, withCause(ProbeCauseUnrecognizedSchema, err)
 	}
+	limits, unreadable := claudeLimitWindows(parsed.Limits)
+	if len(limits) == 0 && len(unreadable) == 0 {
+		limits, unreadable = claudeUtilizationWindows(parsed.FiveHour, parsed.SevenDay)
+	}
+	if len(unreadable) > 0 {
+		return Headroom{}, withCause(ProbeCauseUnrecognizedSchema, fmt.Errorf("claude usage: %d usage window(s) had an unreadable kind, percent or utilization, so the binding limit is unknown (%s)", len(unreadable), strings.Join(unreadable, "; ")))
+	}
+	if len(limits) == 0 {
+		if claudeUsageWindowsAllEmpty(body) {
+			// Before giving up, a window-less envelope may still describe a
+			// login that spends usage credits instead of a subscription
+			// (hivecommons/hive#24360): credits on with a monthly cap are a
+			// reading of their own, not "no figures".
+			if h, ok := claudeCreditsOnlyReading(provider, thresholdPct, parsed.Spend, parsed.ExtraUsage); ok {
+				return h, nil
+			}
+			// The known envelope with nothing in it: the account has no
+			// usage figures to report, which is not a schema change.
+			return Headroom{}, withCause(ProbeCauseUsageUnavailable, fmt.Errorf("claude usage: the response carried no usage figures (empty limits, null five_hour and seven_day); response shape %s", claudeUsageShape(body)))
+		}
+		return Headroom{}, withCause(ProbeCauseUnrecognizedSchema, fmt.Errorf("claude usage: no window carried a percent or utilization (unrecognized schema); response shape %s", claudeUsageShape(body)))
+	}
+	used, resetAt := claudeBindingWindow(limits)
+	extra := claudeExtraUsage(parsed.Spend, parsed.ExtraUsage)
+	h := Headroom{
+		Provider:     provider,
+		Available:    used < thresholdPct,
+		PctRemaining: fullPct - used,
+		ResetAt:      resetAt,
+		Limits:       limits,
+		ExtraUsage:   extra,
+	}
+	if extra != nil && extra.Enabled != nil {
+		// Display only: whether usage credits would cover a plan limit.
+		// Nothing here turns them on or spends them.
+		enabled := *extra.Enabled
+		h.PaidCreditsAvailable = &enabled
+	}
+	return h, nil
+}
+
+// claudeBindingWindow returns the percent used of the most-used window and
+// its reset time: reporting a roomier window would let an exhausted one pass
+// unnoticed.
+func claudeBindingWindow(limits []LimitWindow) (int, time.Time) {
 	used := 0
 	var resetAt time.Time
-	limits := make([]LimitWindow, 0, len(parsed.Limits))
-	for _, l := range parsed.Limits {
+	for _, w := range limits {
+		if w.PercentUsed > used {
+			used = w.PercentUsed
+			if !w.ResetAt.IsZero() {
+				resetAt = w.ResetAt
+			}
+		}
+	}
+	return used, resetAt
+}
+
+// claudeLimitWindows reads the response's `limits` array. It returns the
+// windows that carry a percent, and a description of each window whose kind or
+// percent is unreadable.
+func claudeLimitWindows(rawLimits []json.RawMessage) ([]LimitWindow, []string) {
+	limits := make([]LimitWindow, 0, len(rawLimits))
+	var unreadable []string
+	for i, rawLimit := range rawLimits {
+		var l claudeLimit
+		if err := json.Unmarshal(rawLimit, &l); err != nil {
+			// A window whose kind or percent is not the expected type may be
+			// the binding one, so it cannot be silently dropped: claudeHeadroom
+			// reports the reading unknown rather than confidently healthy (#6833).
+			// The decode error names the offending field and the expected
+			// type (never the value), so a report can say which one moved.
+			unreadable = append(unreadable, fmt.Sprintf("window %d: %v", i, err))
+			continue
+		}
+		resetsAt, scope := claudeWindowDecor(l)
+		if l.Percent != nil && (math.IsNaN(*l.Percent) || math.IsInf(*l.Percent, 0)) {
+			unreadable = append(unreadable, fmt.Sprintf("window %q: percent is not a finite number", l.Kind))
+			continue
+		}
 		if l.Percent == nil {
 			// Some kinds omit percent; they carry no usable reading and must
 			// not be counted as 0% used (the binding limit is the max percent
@@ -546,34 +1020,17 @@ func claudeHeadroom(provider string, thresholdPct int, body []byte) (Headroom, e
 			DurationMins: claudeWindowDurationMins(l.Kind),
 			PctRemaining: fullPct - pct,
 		}
-		if l.ResetsAt != nil {
-			lw.ResetAt = *l.ResetsAt
+		if resetsAt != nil {
+			lw.ResetAt = *resetsAt
 		}
-		if model := l.Scope.modelName(); model != "" {
+		if model := scope.modelName(); model != "" {
 			// The usage gauge labels this window with the model Claude Code's
 			// /usage names ("Current week (Fable)").
 			lw.Scope = map[string]string{"model": model}
 		}
 		limits = append(limits, lw)
-		// The binding window is the most-used one; reporting a roomier window
-		// would let an exhausted one pass unnoticed.
-		if pct > used {
-			used = pct
-			if l.ResetsAt != nil {
-				resetAt = *l.ResetsAt
-			}
-		}
 	}
-	if len(limits) == 0 {
-		return Headroom{}, withCause(ProbeCauseUnrecognizedSchema, errors.New("claude usage: no limit window carried a percent (unrecognized schema)"))
-	}
-	return Headroom{
-		Provider:     provider,
-		Available:    used < thresholdPct,
-		PctRemaining: fullPct - used,
-		ResetAt:      resetAt,
-		Limits:       limits,
-	}, nil
+	return limits, unreadable
 }
 
 func normalizeLimitKind(kind string) string {
@@ -828,13 +1285,130 @@ func (p CodexProber) Probe(ctx context.Context) Headroom {
 		err = errors.New("codex app-server: no rateLimits response")
 	}
 	if err != nil {
-		return failOpen(p.Provider(), classifyCodexProbeError(err))
+		err = classifyCodexProbeError(err)
+		// Only the app-server's "authentication required" refusal says the
+		// account has no ChatGPT login. A timeout, transport error or missing
+		// CLI says nothing about the auth mode and keeps holding.
+		if probeErrorCause(err) == ProbeCauseNoCredentials && codexAPIKeyLogin() {
+			return codexAPIKeyHeadroom(p.Provider())
+		}
+		return failOpen(p.Provider(), err)
 	}
 	h, err := codexHeadroomForModel(p.Provider(), p.ThresholdPct, result, p.Model)
 	if err != nil {
+		// A reply that parsed but carried no window at all is what an
+		// API-key account returns. A reply that did not parse is a schema
+		// problem and keeps holding.
+		if errors.Is(err, errCodexNoRateLimitWindows) && codexAPIKeyLogin() {
+			return codexAPIKeyHeadroom(p.Provider())
+		}
 		return failOpen(p.Provider(), err)
 	}
 	return h
+}
+
+// errCodexNoRateLimitWindows reports an account/rateLimits/read reply that
+// parsed but carried no window of any kind.
+var errCodexNoRateLimitWindows = errors.New("codex rateLimits: no primary, secondary, or rateLimitsByLimitId window (unrecognized schema)")
+
+// codexAPIKeyHeadroom is the reading for a Codex API-key login
+// (hivecommons/hive#19932). account/rateLimits/read reports ChatGPT
+// subscription windows, and an API-key account has none, so the probe fails or
+// comes back empty on every such host. The result stays a failed measurement
+// for rotation, which never places load on it, but carries
+// ProbeCauseAPIKeyLogin so the contributor reading can admit it instead of
+// holding as if quota were exhausted.
+func codexAPIKeyHeadroom(provider string) Headroom {
+	h := failOpen(provider, withCause(ProbeCauseAPIKeyLogin, errors.New("codex is logged in with an API key: no subscription quota windows to read; work spends metered API credits")))
+	h.CapturedAt = time.Now().UTC()
+	h.AuthMode = AuthModeAPIKey
+	return h
+}
+
+// codexAPIKeyEnvVars are the variables Codex reads an API key from.
+var codexAPIKeyEnvVars = []string{"CODEX_API_KEY", "OPENAI_API_KEY"}
+
+// codexAuthFilePath is the auth.json the probe's app-server reads: CODEX_HOME
+// when set (the app-server inherits it), else .codex under the HOME
+// codexAppServerRequest gives the app-server.
+func codexAuthFilePath() string {
+	if home := strings.TrimSpace(os.Getenv("CODEX_HOME")); home != "" {
+		return filepath.Join(home, "auth.json")
+	}
+	home := ""
+	if fi, err := os.Stat(sharedCLIHomePath); err == nil && fi.IsDir() {
+		home = sharedCLIHomePath
+	} else if h, err := os.UserHomeDir(); err == nil {
+		home = h
+	}
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".codex", "auth.json")
+}
+
+// CodexAuthFilePath is the auth.json the Codex usage probe reads, or "" when
+// no home is known. The dashboard reads the signed-in account's display
+// identity from it (#20897); nothing else in it leaves the process.
+func CodexAuthFilePath() string { return codexAuthFilePath() }
+
+// SharedCLIHomeDir is the home whose CLI sign-ins the agents share: the
+// durable shared CLI home when it exists, else the process's home.
+func SharedCLIHomeDir() string {
+	if fi, err := os.Stat(sharedCLIHomePath); err == nil && fi.IsDir() {
+		return sharedCLIHomePath
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		return h
+	}
+	return ""
+}
+
+// codexFileAuthModeAPIKey is the auth_mode Codex itself writes to auth.json
+// for an API-key login. Codex serializes its AuthMode enum with serde
+// rename_all = "lowercase", so ApiKey becomes "apikey" (and Chatgpt
+// "chatgpt"); see AuthDotJson in openai/codex codex-rs/login/src/auth/storage.rs.
+// It differs from hive's own published AuthModeAPIKey ("api_key").
+const codexFileAuthModeAPIKey = "apikey"
+
+// codexAPIKeyLogin requires evidence of an API-key login. An environment key
+// alone cannot rule out a ChatGPT login stored in the system keyring.
+func codexAPIKeyLogin() bool {
+	path := codexAuthFilePath()
+	if path == "" {
+		return false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var data map[string]any
+	if json.Unmarshal(b, &data) != nil || data == nil {
+		return false
+	}
+	mode, _ := data["auth_mode"].(string)
+	if mode != "" && mode != codexFileAuthModeAPIKey {
+		return false
+	}
+	if tokens, ok := data["tokens"].(map[string]any); ok {
+		for _, key := range []string{"access_token", "refresh_token", "id_token"} {
+			if v, ok := tokens[key].(string); ok && strings.TrimSpace(v) != "" {
+				return false
+			}
+		}
+	}
+	if v, ok := data["OPENAI_API_KEY"].(string); ok && strings.TrimSpace(v) != "" {
+		return true
+	}
+	if mode != codexFileAuthModeAPIKey {
+		return false
+	}
+	for _, name := range codexAPIKeyEnvVars {
+		if strings.TrimSpace(os.Getenv(name)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // errCodexAppServerNoResponse reports that the app-server closed its output
@@ -962,7 +1536,7 @@ func codexHeadroomForModel(provider string, thresholdPct int, result json.RawMes
 		return Headroom{}, withCause(ProbeCauseUnrecognizedSchema, err)
 	}
 	if res.RateLimits.Primary == nil && res.RateLimits.Secondary == nil && len(res.RateLimits.RateLimitsByLimitID) == 0 && len(res.RateLimitsByLimitID) == 0 {
-		return Headroom{}, errors.New("codex rateLimits: no primary, secondary, or rateLimitsByLimitId window (unrecognized schema)")
+		return Headroom{}, errCodexNoRateLimitWindows
 	}
 
 	h := Headroom{Provider: provider, PlanType: res.RateLimits.PlanType, OrdinaryUsageAllowed: res.OrdinaryUsageAllowed}
@@ -1586,6 +2160,18 @@ type Manager struct {
 	// codexModel is the explicitly selected Codex model (AGENT_MODEL); see
 	// SetCodexModel. Empty reads every bucket.
 	codexModel string
+
+	// observed is the per-backend availability the hive derived from real
+	// agent failures (#21342); see SetObservedAvailability.
+	observed map[string]string
+	// lastObservedExhausted records when each backend was last observed
+	// exhausted, so a strand on observation alone is held for the fallback
+	// hold window before auto-resume.
+	lastObservedExhausted map[string]time.Time
+	// fallbacks tracks agents currently parked on a fallback ladder target.
+	fallbacks map[string]FallbackAssignment
+	// now is the clock; nil means time.Now (tests override it).
+	now func() time.Time
 }
 
 // SetCodexModel scopes the openai (Codex) reading and the banked-reset
@@ -1621,6 +2207,7 @@ func NewManager(cfg config.RotationConfig) *Manager {
 		nextProbeAt:      make(map[string]time.Time),
 		lastProbeErrLog:  make(map[string]string),
 	}
+	m.initObserved()
 	threshold := cfg.EffectiveThreshold()
 	useCCLeft := cfg.EffectiveHeadroomSource() == config.RotationHeadroomSourceCCLeft
 	for name, pc := range cfg.Providers {
@@ -1869,7 +2456,7 @@ func (m *Manager) ShouldRotate(agentName, currentBackend string, cadenceS int) b
 	if provider == "" {
 		return false
 	}
-	h := m.HeadroomFor(provider)
+	h := m.effectiveHeadroom(provider)
 	if h.ProbeErr != nil {
 		// Never rotate on a failed measurement.
 		return false
@@ -1886,9 +2473,12 @@ func (m *Manager) ShouldRotate(agentName, currentBackend string, cadenceS int) b
 func (m *Manager) Exhausted(backend string) bool {
 	provider := m.providerForBackend(backend)
 	if provider == "" {
-		return false
+		// A fallback ladder target has no probe: it is available until its
+		// own agents are observed failing (#21342). Any other unmapped
+		// backend stays outside rotation, as before.
+		return m.isFallbackBackend(backend) && m.observedExhausted(backend)
 	}
-	h := m.HeadroomFor(provider)
+	h := m.effectiveHeadroom(provider)
 	return h.ProbeErr == nil && !h.Available
 }
 
@@ -1919,7 +2509,7 @@ func (m *Manager) nextBackend(agentName, currentBackend string, cadenceS int) st
 	// Probe errors remain fail-open and never trigger a rotation.
 	allowSubscriptionFailover := false
 	if current, ok := m.cfg.Providers[currentProvider]; ok && current.Class == ClassMetered {
-		h := m.HeadroomFor(currentProvider)
+		h := m.effectiveHeadroom(currentProvider)
 		allowSubscriptionFailover = h.ProbeErr == nil && !h.Available
 	}
 
@@ -1947,7 +2537,7 @@ func (m *Manager) nextBackend(agentName, currentBackend string, cadenceS int) st
 			// metered provider leaves this high-volume agent without service.
 			continue
 		}
-		h := m.HeadroomFor(name)
+		h := m.effectiveHeadroom(name)
 		// Only rotate ONTO a provider whose headroom was positively
 		// measured: never place new load on a fail-open (probe error) target.
 		if h.ProbeErr != nil || !h.Available {
@@ -1975,7 +2565,12 @@ func (m *Manager) StrandRecovered(backend string) bool {
 		return false
 	}
 	h := m.HeadroomFor(provider)
-	return h.ProbeErr == nil && h.Available
+	if h.ProbeErr == nil {
+		return h.Available
+	}
+	// A fail-open probe cannot report recovery; an observed exhaustion that
+	// has stayed clear for the hold window can (#21342).
+	return m.observedRecovered(m.cfg.Providers[provider].Backends)
 }
 
 // HeadroomResponse is the GET /api/providers/headroom payload.
@@ -1984,6 +2579,40 @@ type HeadroomResponse struct {
 	UpdatedAt time.Time  `json:"updated_at"`
 	Enabled   bool       `json:"enabled"`
 	Readings  bool       `json:"readings"`
+}
+
+// LowestPctRemaining is the smallest remaining quota across providers with a
+// reading, and false when none has one. A failed probe is no reading: its
+// PctRemaining is 0 but it means "could not measure", never "exhausted", so it
+// must not trip the provider floor. A stale last-good reading kept through a
+// rate limit still counts. This all-provider form is what
+// GET /api/review/capacity and the boost usage gauge read; the scanner and
+// reviewer lane guards read LowestPctRemainingFor with the lane's own
+// provider, so the two can differ (hivecommons/hive#25260).
+func (r HeadroomResponse) LowestPctRemaining() (float64, bool) {
+	return r.LowestPctRemainingFor("")
+}
+
+// LowestPctRemainingFor is LowestPctRemaining restricted to one provider
+// (Headroom.Provider, e.g. "anthropic"); "" means every provider. A provider
+// no agent spends must not hold a lane's floor (hivecommons/hive#25260).
+func (r HeadroomResponse) LowestPctRemainingFor(provider string) (float64, bool) {
+	lowest, found := 0.0, false
+	for _, h := range r.Providers {
+		if provider != "" && h.Provider != provider {
+			continue
+		}
+		if h.CapturedAt.IsZero() && !h.Available {
+			continue
+		}
+		if h.ProbeErr != nil && !h.Stale {
+			continue
+		}
+		if pct := float64(h.PctRemaining); !found || pct < lowest {
+			lowest, found = pct, true
+		}
+	}
+	return lowest, found
 }
 
 // HeadroomResponse snapshots the last known headroom for every provider.

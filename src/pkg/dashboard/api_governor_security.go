@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"reflect"
@@ -13,7 +14,7 @@ import (
 )
 
 // handleGovernorSecurity serves PUT /api/config/governor/security. It is
-// OWNER-ONLY: the body carries agentSandboxEnabled, ioscanFailMode and
+// OWNER-ONLY: the body carries agentSandboxEnabled, ioscanFailMode, ioscanClassifierFailMode and
 // intentEnforce, so an un-gated version let any read-write member turn the
 // agent sandbox off outright. Every sibling governor-config handler
 // (health/logging/hub/trajectory/thresholds/...) already calls requireOwnerRole;
@@ -37,9 +38,23 @@ func (s *Server) handleGovernorSecurity(w http.ResponseWriter, r *http.Request) 
 		IoscanClassifierBackend          *string `json:"ioscanClassifierBackend"`
 		IoscanClassifierCLIBudgetPerEval *int    `json:"ioscanClassifierCliBudgetPerEval"`
 		IoscanClassifierCLIDailyQuota    *int    `json:"ioscanClassifierCliDailyQuota"`
-		IntentEnforce                    *bool   `json:"intentEnforce"`
-		IntentShadow                     *bool   `json:"intentShadow"`
-		IntentAlignmentModel             *string `json:"intentAlignmentModel"`
+		// ioscan.classifier.endpoint_calls_per_eval: the per-pass call limit
+		// when the classifier uses a model endpoint (0 = default, #20765).
+		IoscanClassifierEndpointCallsPerEval *int `json:"ioscanClassifierEndpointCallsPerEval"`
+		// ioscan.classifier.timeout_s: the model endpoint request timeout in
+		// seconds (0 = default 20, otherwise 1 to 300, #20784).
+		IoscanClassifierTimeoutS *int `json:"ioscanClassifierTimeoutS"`
+		// ioscan.classifier.reasoning_effort: the OpenAI-compatible
+		// reasoning_effort sent on model endpoint requests ("" = endpoint
+		// default, #23258).
+		IoscanClassifierReasoningEffort *string `json:"ioscanClassifierReasoningEffort"`
+		// ioscan.classifier.model: the model the classifier asks for, on the
+		// model endpoint or the CLI backend ("" = the endpoint or gateway
+		// default model, or for a CLI backend the model its agents use).
+		IoscanClassifierModel *string `json:"ioscanClassifierModel"`
+		IntentEnforce         *bool   `json:"intentEnforce"`
+		IntentShadow          *bool   `json:"intentShadow"`
+		IntentAlignmentModel  *string `json:"intentAlignmentModel"`
 		// Intent classifier lists. An empty list restores the built-in
 		// defaults (nil), matching how the intent package treats them.
 		IntentTestPathPatterns      *[]string                      `json:"intentTestPathPatterns"`
@@ -65,6 +80,8 @@ func (s *Server) handleGovernorSecurity(w http.ResponseWriter, r *http.Request) 
 		SandboxJobClaimMount        *string                        `json:"agentSandboxJobWorkspaceClaimMount"`
 		SandboxJobEnvFromSecrets    *[]string                      `json:"agentSandboxJobEnvFromSecrets"`
 		SandboxSubstrate            *config.SandboxSubstrateConfig `json:"agentSandboxSubstrate"`
+		// Job scheduling, resources, preflight and the read relay (#19553).
+		sandboxJobDefaultsBody
 		// Sentinel (suspicious-activity alerts) is pointer-typed per field
 		// so an absent key means "unchanged" — a save that only toggled a
 		// behavior must not wipe the sensitive-path list.
@@ -84,6 +101,10 @@ func (s *Server) handleGovernorSecurity(w http.ResponseWriter, r *http.Request) 
 			// sensitivePaths again. Repositories it does not name keep their
 			// list; the hive-wide list is never changed here.
 			RepoSensitivePaths map[string]*[]string `json:"repoSensitivePaths"`
+			// sentinel.auto_refine (#22248): opt-in, default off.
+			AutoRefineEnabled     *bool `json:"autoRefineEnabled"`
+			AutoRefineMinReleases *int  `json:"autoRefineMinReleases"`
+			AutoRefineMaxShapes   *int  `json:"autoRefineMaxShapes"`
 		} `json:"sentinel"`
 	}
 	if err := decodeBody(r, &body); err != nil {
@@ -129,6 +150,15 @@ func (s *Server) handleGovernorSecurity(w http.ResponseWriter, r *http.Request) 
 		if body.Sentinel.MaxActions != nil {
 			sc.MaxActions = *body.Sentinel.MaxActions
 		}
+		if body.Sentinel.AutoRefineEnabled != nil {
+			sc.AutoRefine.Enabled = *body.Sentinel.AutoRefineEnabled
+		}
+		if body.Sentinel.AutoRefineMinReleases != nil {
+			sc.AutoRefine.MinReleases = *body.Sentinel.AutoRefineMinReleases
+		}
+		if body.Sentinel.AutoRefineMaxShapes != nil {
+			sc.AutoRefine.MaxShapes = *body.Sentinel.AutoRefineMaxShapes
+		}
 		if err := config.ValidateSentinel(sc); err != nil {
 			jsonError(w, err.Error(), http.StatusBadRequest)
 			return
@@ -173,6 +203,15 @@ func (s *Server) handleGovernorSecurity(w http.ResponseWriter, r *http.Request) 
 	if body.IoscanClassifierCLIDailyQuota != nil {
 		nextClassifier.CLIDailyQuota = *body.IoscanClassifierCLIDailyQuota
 	}
+	if body.IoscanClassifierEndpointCallsPerEval != nil {
+		nextClassifier.EndpointCallsPerEval = *body.IoscanClassifierEndpointCallsPerEval
+	}
+	if body.IoscanClassifierTimeoutS != nil {
+		nextClassifier.TimeoutS = *body.IoscanClassifierTimeoutS
+	}
+	if body.IoscanClassifierReasoningEffort != nil {
+		nextClassifier.ReasoningEffort = strings.ToLower(strings.TrimSpace(*body.IoscanClassifierReasoningEffort))
+	}
 	if err := nextClassifier.ValidateCLI(); err != nil {
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
@@ -181,6 +220,24 @@ func (s *Server) handleGovernorSecurity(w http.ResponseWriter, r *http.Request) 
 	if body.ReviewMaxParallel != nil && (*body.ReviewMaxParallel < 0 || *body.ReviewMaxParallel > 64) {
 		jsonError(w, "review max_parallel_reviews must be between 0 and 64", http.StatusBadRequest)
 		return
+	}
+	// Validated before anything changes, so a refused value leaves the whole
+	// request unapplied.
+	jobDefaults, err := body.sandboxJobDefaultsBody.parse(s.deps.Config.AgentSandbox)
+	if err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if jobDefaults.jobChanged {
+		next := s.deps.Config.AgentSandbox
+		next.Job = jobDefaults.job
+		for name, agent := range s.deps.Config.Agents {
+			effectiveJob := agent.SandboxJob(next)
+			if err := config.ValidateSandboxJobMetadata(&effectiveJob); err != nil {
+				jsonError(w, fmt.Sprintf("agent %s: %v", name, err), http.StatusBadRequest)
+				return
+			}
+		}
 	}
 
 	cfg := s.deps.Config
@@ -227,8 +284,14 @@ func (s *Server) handleGovernorSecurity(w http.ResponseWriter, r *http.Request) 
 	if body.IoscanClassifierBackend != nil {
 		cfg.Ioscan.Classifier.Backend = strings.TrimSpace(*body.IoscanClassifierBackend)
 	}
+	if body.IoscanClassifierModel != nil {
+		cfg.Ioscan.Classifier.Model = strings.TrimSpace(*body.IoscanClassifierModel)
+	}
 	cfg.Ioscan.Classifier.CLIBudgetPerEval = nextClassifier.CLIBudgetPerEval
 	cfg.Ioscan.Classifier.CLIDailyQuota = nextClassifier.CLIDailyQuota
+	cfg.Ioscan.Classifier.EndpointCallsPerEval = nextClassifier.EndpointCallsPerEval
+	cfg.Ioscan.Classifier.TimeoutS = nextClassifier.TimeoutS
+	cfg.Ioscan.Classifier.ReasoningEffort = nextClassifier.ReasoningEffort
 	if body.IoscanCanaries != nil {
 		cfg.Ioscan.Canaries = body.IoscanCanaries
 	}
@@ -302,6 +365,12 @@ func (s *Server) handleGovernorSecurity(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "sandbox timeouts must be >= 0", http.StatusBadRequest)
 		return
 	}
+	if body.SandboxTimeoutS != nil {
+		if err := config.ValidateSandboxTimeoutS(*body.SandboxTimeoutS); err != nil {
+			http.Error(w, "agent_sandbox."+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 	for _, f := range []struct {
 		in  *string
 		dst *string
@@ -320,6 +389,7 @@ func (s *Server) handleGovernorSecurity(w http.ResponseWriter, r *http.Request) 
 	if body.SandboxTimeoutS != nil {
 		cfg.AgentSandbox.TimeoutS = *body.SandboxTimeoutS
 	}
+	jobDefaults.apply(&cfg.AgentSandbox)
 	if body.SandboxJobServiceAccount != nil || body.SandboxJobSchedulerName != nil || body.SandboxJobTTLSeconds != nil ||
 		body.SandboxJobWorkspaceClaim != nil || body.SandboxJobClaimMount != nil || body.SandboxJobEnvFromSecrets != nil {
 		if cfg.AgentSandbox.Job == nil {
@@ -361,7 +431,9 @@ func (s *Server) handleGovernorSecurity(w http.ResponseWriter, r *http.Request) 
 		s.logger.Error("failed to persist config after security update", "error", err)
 	}
 	ioscanChanged := body.IoscanEnabled != nil || body.IoscanFailMode != nil || body.IoscanClassifierBackend != nil ||
-		body.IoscanClassifierCLIBudgetPerEval != nil || body.IoscanClassifierCLIDailyQuota != nil
+		body.IoscanClassifierFailMode != nil || body.IoscanClassifierCLIBudgetPerEval != nil || body.IoscanClassifierCLIDailyQuota != nil ||
+		body.IoscanClassifierEndpointCallsPerEval != nil || body.IoscanClassifierTimeoutS != nil ||
+		body.IoscanClassifierReasoningEffort != nil || body.IoscanClassifierModel != nil
 	if ioscanChanged && s.deps.IoscanConfigApplied != nil {
 		s.deps.IoscanConfigApplied()
 	}
@@ -475,7 +547,7 @@ func securitySectionResponse(cfg *config.Config) map[string]interface{} {
 	// sees what an unset variable means without reading the pod log.
 	credentialInjection := config.ResolveProxyInjectGHAuth(os.Getenv)
 
-	return map[string]interface{}{
+	out := map[string]interface{}{
 		"credentialWarnings":                 credentialWarnings,
 		"credentialInjection":                credentialInjection,
 		"ioscanEnabled":                      cfg.Ioscan.IsEnabled(),
@@ -523,6 +595,20 @@ func securitySectionResponse(cfg *config.Config) map[string]interface{} {
 		"sandboxWarnings":                    sandboxWarnings,
 		"sentinel":                           sentinelSectionResponse(cfg.Sentinel, cfg.SentinelSensitivePathsRepoOverrides()),
 	}
+	// ioscan.classifier.endpoint_calls_per_eval (0 = default, #20765).
+	out["ioscanClassifierEndpointCallsPerEval"] = cfg.Ioscan.Classifier.EndpointCallsPerEval
+	// ioscan.classifier.timeout_s as stored (0 = default) and the effective
+	// value the classifier uses, for the Input Defense card (#20784).
+	out["ioscanClassifierTimeoutS"] = cfg.Ioscan.Classifier.TimeoutS
+	out["ioscanClassifierEffectiveTimeoutS"] = cfg.Ioscan.Classifier.TimeoutSecondsOrDefault()
+	// ioscan.classifier.reasoning_effort (empty = omit / endpoint default, #23258).
+	out["ioscanClassifierReasoningEffort"] = cfg.Ioscan.Classifier.NormalizedReasoningEffort()
+	// ioscan.classifier.model (empty = endpoint/gateway default model).
+	out["ioscanClassifierModel"] = cfg.Ioscan.Classifier.Model
+	for k, v := range sandboxJobDefaultsResponse(cfg) {
+		out[k] = v
+	}
+	return out
 }
 
 // sentinelSectionResponse renders the suspicious-activity block. It sends
@@ -565,7 +651,28 @@ func sentinelSectionResponse(sc config.SentinelConfig, overrides []config.RepoSe
 		// This build takes sentinel.repoSensitivePaths on PUT; the admin MCP
 		// refuses to send it to a hive that does not say so.
 		"repoSensitivePathsSettable": true,
+		// sentinel.refinements: maintainer-confirmed (path, shape) pairs
+		// from the release-feedback loop (#22247), editable here only
+		// through the proposals panel's Confirm and Revert (the leaves are
+		// also valid by hand in hive.yaml).
+		"refinements": nonNilSentinelRefinements(sc.Refinements),
+		// sentinel.auto_refine.enabled / .min_releases / .max_shapes
+		// (#22248): opt-in auto-refinement after N releases at distinct
+		// heads, capped at max_shapes pairs (never above the ceiling).
+		"autoRefineEnabled":          sc.AutoRefine.Enabled,
+		"autoRefineMinReleases":      sc.AutoRefine.MinReleasesOrDefault(),
+		"autoRefineMaxShapes":        sc.AutoRefine.MaxShapesOrDefault(),
+		"autoRefineMaxShapesCeiling": config.MaxSentinelAutoRefineShapes,
 	}
+}
+
+// nonNilSentinelRefinements renders the confirmed refinements as a
+// non-nil slice so the JSON field is [] rather than null.
+func nonNilSentinelRefinements(in []config.SentinelRefinement) []config.SentinelRefinement {
+	if in == nil {
+		return []config.SentinelRefinement{}
+	}
+	return in
 }
 
 // intentDefaultsResponse lists the built-in intent patterns an empty

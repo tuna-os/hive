@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -75,6 +76,7 @@ func (s *HubServer) registerOAuth() {
 	s.mux.HandleFunc("GET /api/auth/callback", s.handleOAuthCallback)
 	s.mux.HandleFunc("GET /api/auth/user", s.handleAuthUser)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+	s.registerGitHubLinkRoutes()
 
 	names := make([]string, 0, s.authProviders.Count())
 	for _, p := range s.authProviders.Providers() {
@@ -779,6 +781,15 @@ func (s *HubServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// A GitHub link step (github_link.go, #19992) shares this callback. It is
+	// routed off first and verified against its own host-only state cookie;
+	// the sign-in path below never sees a link state, so it can never
+	// complete one as a GitHub login.
+	if isGitHubLinkState(r) {
+		s.handleGitHubLinkCallback(w, r, code)
+		return
+	}
+
 	// SECURITY (audit F11, CWE-352): verify the login started in THIS browser
 	// BEFORE exchanging the code or minting any session. A callback whose state
 	// does not match this browser's cookie is a login the victim never began —
@@ -1001,6 +1012,21 @@ func (s *HubServer) parseCallbackState(r *http.Request) (provider, redirect stri
 	return provider, redirect
 }
 
+// oauthTransportErrorAttrs returns log attributes for an OAuth HTTP transport
+// failure without the request URL. A *url.Error renders its full URL, query
+// included, so only the wrapped cause and the host are logged.
+func oauthTransportErrorAttrs(err error) []any {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		host := ""
+		if u, perr := url.Parse(urlErr.URL); perr == nil {
+			host = u.Host
+		}
+		return []any{"op", urlErr.Op, "host", host, "error", urlErr.Err}
+	}
+	return []any{"error", err}
+}
+
 // exchangeGitHubLogin runs the GitHub OAuth code→token→/user flow and returns the
 // login, avatar, and user access token. On any failure it writes the HTTP error
 // and returns ok=false. This is the original callback logic, factored out so the
@@ -1013,8 +1039,11 @@ func (s *HubServer) exchangeGitHubLogin(w http.ResponseWriter, code, codeVerifie
 	clientID := os.Getenv("HIVE_HUB_OAUTH_CLIENT_ID")
 	clientSecret := os.Getenv("HIVE_HUB_OAUTH_CLIENT_SECRET")
 
-	// Credentials and code go in the form body, never the URL, so proxy and
-	// request logs cannot retain them. See src/docs/hub-login-token.md.
+	// The client secret and the one-time code travel in the form body, never in
+	// the URL query: a *url.Error from a failed client.Do prints the full URL, so
+	// a query-borne secret would land in the hub log on any TLS, proxy or DNS
+	// failure (#20474). This matches the OIDC path in pkg/auth/oidc_provider.go;
+	// see src/docs/hub-login-token.md.
 	form := url.Values{}
 	form.Set("client_id", clientID)
 	form.Set("client_secret", clientSecret)
@@ -1028,7 +1057,7 @@ func (s *HubServer) exchangeGitHubLogin(w http.ResponseWriter, code, codeVerifie
 	client := &http.Client{Timeout: oauthTimeout}
 	resp, err := client.Do(tokenReq)
 	if err != nil {
-		s.logger.Warn("OAuth token exchange failed", "error", err)
+		s.logger.Warn("OAuth token exchange failed", oauthTransportErrorAttrs(err)...)
 		http.Error(w, "token exchange failed", http.StatusBadGateway)
 		return "", "", "", false
 	}
@@ -1132,9 +1161,9 @@ func (s *HubServer) mintSessionCookies(w http.ResponseWriter, r *http.Request, c
 	// as before, minus a `g:1` claim the Node proxy ignores. keyGenerations is
 	// nil only in hand-built test servers, which stay on the unmarked mint.
 	var cookieValue string
-	if s.keyGenerations != nil {
+	if gs := s.currentGenerations(); gs != nil {
 		cookieValue, _ = mintHubUserCookieValueV3ForGeneration(
-			s.keyGenerations, canonicalID, time.Now(), cookieSessionTTL)
+			gs, canonicalID, time.Now(), cookieSessionTTL)
 	} else {
 		cookieValue, _ = mintHubUserCookieValueV3(
 			s.sessionSigningSeed(), canonicalID, time.Now(), cookieSessionTTL)
@@ -1365,6 +1394,7 @@ func (s *HubServer) handleAuthUser(w http.ResponseWriter, r *http.Request) {
 	if u := loadSaaSUser(username); u != nil {
 		country = normalizeCountryCode(u.Country)
 	}
+	provider, _, _ := parseCanonical(username)
 	// Fold impersonation status into the auth payload the dashboard already
 	// fetches, so the "Viewing as … read-only" banner renders without a second
 	// round-trip. When an admin is impersonating, report the effective identity
@@ -1374,9 +1404,13 @@ func (s *HubServer) handleAuthUser(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"authenticated": true,
 		"login":         displayLogin,
+		"provider":      provider,
 		"avatar_url":    avatar,
 		"hub_admin":     isAdmin,
 		"root_admin":    isRootHubAdmin(username),
+		// HIVE_HUB_MODE (#20196), "hosted" or "self-hosted", so the dashboard
+		// can hide the hosted-fleet controls on a hub that hosts nothing.
+		"hub_mode": hubMode(),
 	}
 	// Only ship the key when there is a country to ship. An absent key and an
 	// empty string both render no flag, but omitting it keeps the payload for
@@ -1386,7 +1420,9 @@ func (s *HubServer) handleAuthUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if grant, ok := s.activeImpersonationGrant(r); ok {
 		targetLogin, targetAvatar := s.displayIdentity(grant.Target)
+		targetProvider, _, _ := parseCanonical(grant.Target)
 		payload["login"] = targetLogin
+		payload["provider"] = targetProvider
 		payload["avatar_url"] = targetAvatar
 		payload["hub_admin"] = false
 		payload["root_admin"] = false

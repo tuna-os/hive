@@ -115,10 +115,15 @@ var heartbeatMirrorFieldPolicy = map[string]mirrorFieldPolicy{
 	"Org":               mirrorFieldMirrored,
 	"Repos":             mirrorFieldMirrored,
 	"PrimaryRepo":       mirrorFieldMirrored,
+	"ProjectName":       mirrorFieldMirrored,
+	"Description":       mirrorFieldMirrored,
 	"AIAuthor":          mirrorFieldMirrored,
 	"AIAuthorEffective": mirrorFieldMirrored,
 	"GitHubAPIURL":      mirrorFieldMirrored,
 	"GitHubHost":        mirrorFieldMirrored,
+	"ForgeKind":         mirrorFieldMirrored,
+	"ForgeBaseURL":      mirrorFieldMirrored,
+	"ForgeLogin":        mirrorFieldMirrored,
 	"GitHubBaseURL":     mirrorFieldMirrored,
 	"Owner":             mirrorFieldMirrored,
 	"HiveType":          mirrorFieldMirrored,
@@ -142,6 +147,8 @@ var heartbeatMirrorFieldPolicy = map[string]mirrorFieldPolicy{
 	"Leaderboard":            mirrorFieldMirrored,
 	"OpenFDs":                mirrorFieldMirrored,
 	"FDSoftLimit":            mirrorFieldMirrored,
+	"DataVolume":             mirrorFieldMirrored,
+	"HubTunnel":              mirrorFieldMirrored,
 	"Health":                 mirrorFieldMirrored,
 	"DashboardURL":           mirrorFieldMirrored,
 	"SnapshotURL":            mirrorFieldMirrored,
@@ -171,6 +178,8 @@ var heartbeatMirrorFieldPolicy = map[string]mirrorFieldPolicy{
 	"GitHubAppErrorClass":      mirrorFieldMirrored,
 	"GitHubAppHTTPStatus":      mirrorFieldMirrored,
 	"GitHubAppState":           mirrorFieldMirrored,
+	"PRGateCause":              mirrorFieldMirrored,
+	"PRGateDependsOn":          mirrorFieldMirrored,
 	"GitHubAppID":              mirrorFieldMirrored,
 	"GitHubAppSlug":            mirrorFieldMirrored,
 	"GitHubInstallationID":     mirrorFieldMirrored,
@@ -187,6 +196,10 @@ var heartbeatMirrorFieldPolicy = map[string]mirrorFieldPolicy{
 	"UpgradePendingRestart": mirrorFieldMirrored,
 	"UpgradeDrain":          mirrorFieldMirrored,
 	"UpgradeDrainUntil":     mirrorFieldMirrored,
+	"SelfServiceUpgrade":    mirrorFieldDropped,
+	// Owner action acknowledgment (action ID).
+	"OwnerActionAck":    mirrorFieldMirrored,
+	"OwnerActionResult": mirrorFieldMirrored,
 	// Fleet contribution, repo activity and quadrant signals.
 	"PRsMerged90d":                 mirrorFieldMirrored,
 	"PRsRejected90d":               mirrorFieldMirrored,
@@ -215,6 +228,12 @@ var heartbeatMirrorFieldPolicy = map[string]mirrorFieldPolicy{
 	"ComponentReach":               mirrorFieldMirrored,
 	"Compliance":                   mirrorFieldMirrored,
 	"Evidence":                     mirrorFieldMirrored,
+	"Improve":                      mirrorFieldMirrored,
+	// Audit-log hash chain head (#19439): a seq and a public SHA-256, no
+	// secret. A mirror holding it is one more copy a spoke-side writer cannot
+	// rewrite.
+	"AuditChainSeq":  mirrorFieldMirrored,
+	"AuditChainHead": mirrorFieldMirrored,
 
 	// Dropped: credential-adjacent identifiers. The primary hub matches these
 	// against records it holds; a report-only hub has no such records and must
@@ -237,6 +256,11 @@ var heartbeatMirrorFieldPolicy = map[string]mirrorFieldPolicy{
 	"Activity": mirrorFieldDropped,
 	// Dropped: consent to receive flags, which only the primary may deliver.
 	"SelfExperimentsOptIn": mirrorFieldDropped,
+	// Dropped: skin marketplace reports (RFC #22969): installed skins, active
+	// usage and apply results are counted against the primary hub's catalogue;
+	// a mirrored copy would double-count them.
+	"Skins":       mirrorFieldDropped,
+	"SkinApplies": mirrorFieldDropped,
 }
 
 // heartbeatMirrorResponseHarmless names the HeartbeatResponse fields that
@@ -255,6 +279,8 @@ var heartbeatMirrorResponseHarmless = map[string]bool{
 	"SigVersion":        true,
 	"ActivityETag":      true,
 	"ActivityEventsAck": true,
+	// A version number only; the full manifest is fetched from the primary.
+	"PermissionsManifestVersion": true,
 }
 
 // mirrorHubConfig is the mirror's effective configuration, read from the

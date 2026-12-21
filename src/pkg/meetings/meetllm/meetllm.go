@@ -67,9 +67,13 @@ const (
 	EnvSlotsDir    = "HIVE_MEETING_LLM_SLOTS_DIR"
 	EnvMaxInFlight = "HIVE_MEETING_LLM_MAX_IN_FLIGHT"
 	EnvBackend     = "HIVE_MEETING_LLM_BACKEND"
-	EnvCLIBinary   = "HIVE_MEETING_LLM_CLI_BINARY"
-	EnvCLIHome     = "HIVE_MEETING_LLM_CLI_HOME"
-	EnvCABundle    = "HIVE_MEETING_LLM_CA_BUNDLE"
+	// EnvReasoningEffort is the configured reasoning effort (optional):
+	// sent as reasoning_effort on the OpenAI-compatible path and passed
+	// to the completion CLI the same way agent sessions pass theirs.
+	EnvReasoningEffort = "HIVE_MEETING_LLM_REASONING_EFFORT"
+	EnvCLIBinary       = "HIVE_MEETING_LLM_CLI_BINARY"
+	EnvCLIHome         = "HIVE_MEETING_LLM_CLI_HOME"
+	EnvCABundle        = "HIVE_MEETING_LLM_CA_BUNDLE"
 )
 
 const (
@@ -80,6 +84,10 @@ const (
 	maxResponseBytes = 1 << 20
 	// maxReplyTokens bounds the reply length.
 	maxReplyTokens = 512
+	// DefaultVoiceReplyTokens bounds a short spoken answer's reply: the JSON
+	// envelope plus two sentences of about 200 characters. A long reply is
+	// time a voice answer pays for and never speaks.
+	DefaultVoiceReplyTokens = 160
 	// slotPoll is how often a waiting call retries the slot locks.
 	slotPoll      = 20 * time.Millisecond
 	usageFileMode = 0o600
@@ -111,6 +119,9 @@ type Config struct {
 	Provider string
 	// Backend is the agent backend on ProviderAgentBackend.
 	Backend string
+	// ReasoningEffort is the configured model reasoning effort; empty
+	// leaves the model's own default.
+	ReasoningEffort string
 	// CLIBinary is the backend's CLI; empty runs the backend's name.
 	CLIBinary string
 	// CLIHome is the HOME the CLI runs with; empty inherits HOME.
@@ -134,6 +145,18 @@ type Config struct {
 	// CABundle is an optional PEM file of private CAs the endpoint is
 	// verified against, added to the system roots (`hive meeting-llm`).
 	CABundle string
+	// MaxReplyTokens bounds the reply; zero means maxReplyTokens. A spoken
+	// answer sets it to DefaultVoiceReplyTokens (bounded by the sentence
+	// caps anyway).
+	MaxReplyTokens int
+}
+
+// replyTokens is the reply cap for a call.
+func (c Config) replyTokens() int {
+	if c.MaxReplyTokens > 0 {
+		return c.MaxReplyTokens
+	}
+	return maxReplyTokens
 }
 
 func envInt(getenv func(string) string, name string, def int) int {
@@ -160,6 +183,7 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		Getenv:      getenv,
 		CABundle:    strings.TrimSpace(getenv(EnvCABundle)),
 	}
+	c.ReasoningEffort = strings.ToLower(strings.TrimSpace(getenv(EnvReasoningEffort)))
 	if c.Backend != "" {
 		c.Provider = ProviderAgentBackend
 		p, err := profileFor(c.Backend)
@@ -261,6 +285,9 @@ type chatRequest struct {
 	Model     string        `json:"model"`
 	Messages  []chatMessage `json:"messages"`
 	MaxTokens int           `json:"max_tokens"`
+	// ReasoningEffort is omitted when unset, so a gateway that rejects
+	// the field never sees it for a meetings call that did not ask.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 type chatMessage struct {
@@ -355,7 +382,7 @@ func complete(ctx context.Context, c Config, hc *http.Client, prompt string) (st
 		msgs = append(msgs, chatMessage{Role: "system", Content: c.System})
 	}
 	msgs = append(msgs, chatMessage{Role: "user", Content: prompt})
-	body, _ := json.Marshal(chatRequest{Model: c.Model, Messages: msgs, MaxTokens: maxReplyTokens})
+	body, _ := json.Marshal(chatRequest{Model: c.Model, Messages: msgs, MaxTokens: c.replyTokens(), ReasoningEffort: c.ReasoningEffort})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, chatURL(c.Endpoint), bytes.NewReader(body))
 	if err != nil {
 		return "", err
@@ -370,7 +397,15 @@ func complete(ctx context.Context, c Config, hc *http.Client, prompt string) (st
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("meeting-llm: model returned %d", resp.StatusCode)
+		base := &StatusError{Code: resp.StatusCode}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			// A 429 names the reset in Retry-After or X-RateLimit-Reset;
+			// the body sometimes repeats the provider's sentence.
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, maxCLIStderrBytes))
+			detail := "Retry-After: " + resp.Header.Get("Retry-After") + "\nX-RateLimit-Reset: " + resp.Header.Get("X-RateLimit-Reset") + "\n" + string(body)
+			return "", rateLimitError(c.Model, base, detail, time.Now())
+		}
+		return "", base
 	}
 	var cr chatResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&cr); err != nil {

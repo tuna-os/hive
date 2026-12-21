@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // createClaimFake mocks the create, claim-gate read, ownership label add and
@@ -20,10 +21,13 @@ type createClaimFake struct {
 	mu            sync.Mutex
 	created       int
 	createdBody   string
-	issueBody     string // body GET /issues/99 returns
+	issueBody     string    // body GET /issues/99 returns
+	issueCreated  time.Time // created_at GET /issues/99 returns; zero omits it
 	labelAdds     []string
 	helpRemoved   int
 	failLabelAdds bool
+	bodyEdits     []string // bodies PATCH /issues/99 received
+	comments      []string // comment bodies POSTed to /issues/99/comments
 }
 
 func (f *createClaimFake) server(t *testing.T) *httptest.Server {
@@ -44,10 +48,14 @@ func (f *createClaimFake) server(t *testing.T) *httptest.Server {
 			f.createdBody = in.Body
 			_, _ = io.WriteString(w, `{"id":990099,"number":99,"html_url":"https://github.example/o/r/issues/99"}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/99":
-			b, _ := json.Marshal(map[string]any{
+			issue := map[string]any{
 				"number": 99, "state": "open", "body": f.issueBody,
 				"labels": []map[string]string{{"name": "help wanted"}},
-			})
+			}
+			if !f.issueCreated.IsZero() {
+				issue["created_at"] = f.issueCreated.UTC().Format(time.RFC3339)
+			}
+			b, _ := json.Marshal(issue)
 			_, _ = w.Write(b)
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/issues/99/labels":
 			if f.failLabelAdds {
@@ -64,7 +72,19 @@ func (f *createClaimFake) server(t *testing.T) *httptest.Server {
 			_, _ = io.WriteString(w, `[]`)
 		case strings.Contains(r.URL.Path, "/labels"):
 			_, _ = io.WriteString(w, `{"name":"x"}`)
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/o/r/issues/99":
+			var in struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			f.bodyEdits = append(f.bodyEdits, in.Body)
+			_, _ = io.WriteString(w, `{"number":99}`)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
+			var in struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			f.comments = append(f.comments, in.Body)
 			_, _ = io.WriteString(w, `{"id":1}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -100,7 +120,7 @@ func TestIssueRequestWatcher_CreateWithClaimClaimsInSameRequest(t *testing.T) {
 	})
 
 	reqPath, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[scanner] stage 2 of my epic", Body: "next step", Agent: "scanner", Claim: true,
+		Repo: "o/r", Title: "[scanner] stage 2 of my epic", Body: "next step — additional report details", Agent: "scanner", Claim: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -116,8 +136,8 @@ func TestIssueRequestWatcher_CreateWithClaimClaimsInSameRequest(t *testing.T) {
 	if want := []string{"scanner o/r#99 " + AgentStartSignalFiledClaim}; strings.Join(starts, ";") != strings.Join(want, ";") {
 		t.Fatalf("agent start signals = %v, want %v", starts, want)
 	}
-	if strings.Join(f.labelAdds, ",") != claimOwnershipLabel("scanner") {
-		t.Fatalf("label adds on #99 = %v, want only %q", f.labelAdds, claimOwnershipLabel("scanner"))
+	if strings.Join(f.labelAdds, ",") != c.claimOwnershipLabel("scanner") {
+		t.Fatalf("label adds on #99 = %v, want only %q", f.labelAdds, c.claimOwnershipLabel("scanner"))
 	}
 	if f.helpRemoved != 1 {
 		t.Fatalf("help wanted removals = %d, want 1", f.helpRemoved)
@@ -144,7 +164,7 @@ func TestIssueRequestWatcher_CreateWithClaimReportsClaimFailure(t *testing.T) {
 	dir := withIssueDir(t)
 
 	reqPath, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[scanner] claim fails", Body: "next step", Agent: "scanner", Claim: true,
+		Repo: "o/r", Title: "[scanner] claim fails", Body: "next step — additional report details", Agent: "scanner", Claim: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +199,7 @@ func TestIssueRequestWatcher_CreateWithoutClaimMarksFiledForHelp(t *testing.T) {
 	dir := withIssueDir(t)
 
 	reqPath, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[scanner] outside help", Body: "someone take this", Agent: "scanner",
+		Repo: "o/r", Title: "[scanner] outside help", Body: "someone take this — additional report details", Agent: "scanner",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -207,7 +227,7 @@ func TestIssueRequestWatcher_CreateWithParentIsNotMarkedFiledForHelp(t *testing.
 	dir := withIssueDir(t)
 
 	if _, err := WriteIssueRequest(dir, IssueRequest{
-		Repo: "o/r", Title: "[scanner] child step", Body: "Part of #5", Agent: "scanner", Parent: 5,
+		Repo: "o/r", Title: "[scanner] child step", Body: "Part of #5 — additional report details", Agent: "scanner", Parent: 5,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -252,8 +272,8 @@ func TestIssueRequestWatcher_ClaimRefusedForOwnFiledForHelpIssue(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.ProcessIssueRequestsOnce(context.Background())
-	if strings.Join(f.labelAdds, ",") != claimOwnershipLabel("quality") {
-		t.Fatalf("another agent's claim label adds = %v, want %q", f.labelAdds, claimOwnershipLabel("quality"))
+	if strings.Join(f.labelAdds, ",") != c.claimOwnershipLabel("quality") {
+		t.Fatalf("another agent's claim label adds = %v, want %q", f.labelAdds, c.claimOwnershipLabel("quality"))
 	}
 	if _, err := os.Stat(otherPath); !os.IsNotExist(err) {
 		t.Errorf("another agent's claim should be consumed on success")
@@ -315,7 +335,7 @@ func TestIssueRequestWatcher_CreateWithoutClaimReplacesForeignMarker(t *testing.
 // filed-for-help marker is read only from an issue's own body, so the fold
 // comments carry none of it and leave no stray blank lines where it was.
 func TestFoldedFindingCommentsDropFiledForHelpMarker(t *testing.T) {
-	body := "finding text\n\n" + FiledForHelpMarker("scanner") + "\n\n— hive: agent=scanner"
+	body := "finding text\n\n" + FiledForHelpMarker("scanner") + "\n\n-- hive: agent=scanner"
 	for name, comment := range map[string]string{
 		"subject":   subjectMatchFindingComment("t", body),
 		"file_set":  consolidatedFindingComment("t", body, map[string]bool{"a.go": true}),
@@ -324,8 +344,102 @@ func TestFoldedFindingCommentsDropFiledForHelpMarker(t *testing.T) {
 		if ParseFiledForHelpMarker(comment) != "" {
 			t.Fatalf("%s fold comment carries the filed-for-help marker: %q", name, comment)
 		}
-		if !strings.HasSuffix(comment, "finding text\n\n— hive: agent=scanner") {
+		if !strings.HasSuffix(comment, "finding text\n\n-- hive: agent=scanner") {
 			t.Fatalf("%s fold comment body not preserved around the dropped marker: %q", name, comment)
 		}
+	}
+}
+
+// hivecommons/hive#24890: a filer that already has the fix on a pushed branch
+// files with ReadyBranch. The issue carries the ready-branch marker and no
+// filed-for-help marker, so the filer's later claim is admitted.
+func TestIssueRequestWatcher_CreateWithReadyBranchOmitsFiledForHelp(t *testing.T) {
+	f := &createClaimFake{}
+	srv := f.server(t)
+	defer srv.Close()
+	c := issueTestClient(t, srv.URL)
+	dir := withIssueDir(t)
+
+	if _, err := WriteIssueRequest(dir, IssueRequest{
+		Repo: "o/r", Title: "[quality] coverage gap", Body: "tests are written - additional report details", Agent: "quality", ReadyBranch: "quality/cover-gap",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.ProcessIssueRequestsOnce(context.Background())
+
+	if f.created != 1 {
+		t.Fatalf("expected 1 issue created, got %d", f.created)
+	}
+	if strings.Contains(f.createdBody, "hive:filed-for-help") {
+		t.Fatalf("a ready-branch create must not carry the filed-for-help marker: %q", f.createdBody)
+	}
+	if !strings.Contains(f.createdBody, "<!-- hive:ready-branch quality/cover-gap -->") {
+		t.Fatalf("a ready-branch create must carry the ready-branch marker: %q", f.createdBody)
+	}
+}
+
+// Without ReadyBranch the issue is still filed for outside help.
+func TestIssueRequestWatcher_CreateWithoutReadyBranchKeepsFiledForHelp(t *testing.T) {
+	f := &createClaimFake{}
+	srv := f.server(t)
+	defer srv.Close()
+	c := issueTestClient(t, srv.URL)
+	dir := withIssueDir(t)
+
+	if _, err := WriteIssueRequest(dir, IssueRequest{
+		Repo: "o/r", Title: "[quality] product bug", Body: "a bug the lane will not fix - additional report details", Agent: "quality",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.ProcessIssueRequestsOnce(context.Background())
+
+	if !strings.Contains(f.createdBody, "hive:filed-for-help quality") || strings.Contains(f.createdBody, "hive:ready-branch") {
+		t.Fatalf("expected the filed-for-help marker and no ready-branch marker: %q", f.createdBody)
+	}
+}
+
+// A ready-branch marker the agent wrote into its own body counts the same as
+// the request field: the issue is not filed for help, so the filer can claim.
+func TestIssueRequestWatcher_CreateWithBodyMarkerOmitsFiledForHelp(t *testing.T) {
+	f := &createClaimFake{}
+	srv := f.server(t)
+	defer srv.Close()
+	c := issueTestClient(t, srv.URL)
+	dir := withIssueDir(t)
+
+	if _, err := WriteIssueRequest(dir, IssueRequest{
+		Repo: "o/r", Title: "[quality] coverage gap", Agent: "quality",
+		Body: "tests are written - additional report details\n\n<!-- hive:ready-branch quality/in-body -->",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.ProcessIssueRequestsOnce(context.Background())
+
+	if f.created != 1 || strings.Contains(f.createdBody, "hive:filed-for-help") {
+		t.Fatalf("a body marker must not leave the filed-for-help marker: created=%d %q", f.created, f.createdBody)
+	}
+}
+
+// An invalid non-empty ready_branch is refused with an error, not filed for help.
+func TestIssueRequestWatcher_InvalidReadyBranchIsRefused(t *testing.T) {
+	f := &createClaimFake{}
+	srv := f.server(t)
+	defer srv.Close()
+	c := issueTestClient(t, srv.URL)
+	dir := withIssueDir(t)
+
+	reqPath, err := WriteIssueRequest(dir, IssueRequest{
+		Repo: "o/r", Title: "[quality] coverage gap", Body: "tests are written - additional report details", Agent: "quality", ReadyBranch: "fix thing",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ProcessIssueRequestsOnce(context.Background())
+
+	if f.created != 0 {
+		t.Fatalf("an invalid ready_branch must not create an issue, got %d", f.created)
+	}
+	if res := readIssueResult(t, reqPath); res.OK || !strings.Contains(res.Error, "ready_branch") {
+		t.Fatalf("expected a ready_branch error in the result, got %+v", res)
 	}
 }

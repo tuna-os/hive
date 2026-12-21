@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hivecommons/hive/internal/testutil"
 	"github.com/hivecommons/hive/pkg/keystore"
 )
 
@@ -41,11 +42,16 @@ import (
 // leaking traffic — the same "make it impossible, don't rely on discipline"
 // posture as TestMain in pkg/hub (#2287).
 func TestMain(m *testing.M) {
+	testutil.RefuseInAgentPane()
 	// Belt and braces: proxy env vars could otherwise route a dial that looks
 	// like loopback to an external proxy.
 	for _, v := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
 		os.Unsetenv(v)
 	}
+
+	// Keep any real tmux call off the caller's server (hivecommons/hive#24860).
+	os.Unsetenv("HIVE_AGENT_SESSION")
+	testutil.IsolateTmux()
 
 	tr, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -66,6 +72,9 @@ func TestMain(m *testing.M) {
 	}
 	http.DefaultTransport = guarded
 	http.DefaultClient.Transport = guarded
+	// validateGitHubToken dials through its own pinned transport (#19221);
+	// route its final connect through the same guard.
+	githubTokenDial = guarded.DialContext
 
 	// Filesystem counterpart of the network guard above: newAuditLog wires a
 	// lumberjack writer at the package-level auditLogPath (/data/audit.jsonl)
@@ -83,6 +92,9 @@ func TestMain(m *testing.M) {
 	}
 	auditLogPath = filepath.Join(testDataDir, "audit.jsonl")
 	contribAuditDirPath = filepath.Join(testDataDir, "contrib-audit")
+	// The first-delivery marker (#23269) lives on the data volume too; a
+	// test delivery must never write the REAL one on a hive host.
+	webhookDeliveredState.path = filepath.Join(testDataDir, "github-webhook-delivered")
 	// Prompt save/bake/import all persist templates through this one seam. Keep
 	// the production default in api.go, but point package tests at this run's
 	// private directory before any test can construct a dashboard server.
@@ -115,7 +127,7 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 	os.RemoveAll(testDataDir)
-	os.Exit(code)
+	os.Exit(testutil.FinishTmuxProbe(code))
 }
 
 // isLoopbackAddr reports whether a dial target is a loopback host, i.e. an

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/beads"
 )
 
@@ -88,7 +88,7 @@ func TestSandboxSpoolIssue_CreatesAttributedToManifestAgent(t *testing.T) {
 	})
 
 	reqPath := writeSignedSpoolKind(t, spool, "i.json", testSpoolKey("deps-bump"), crux.SandboxSpoolKindIssue,
-		IssueRequest{Repo: "o/r", Title: "dependency X breaks us", Body: "detail", Agent: "someone-else"})
+		IssueRequest{Repo: "o/r", Title: "dependency X breaks us", Body: "Dependency X breaks the build after upgrading.", Agent: "someone-else"})
 	c.ProcessReviewRequestsOnce(context.Background())
 
 	if created != 1 {
@@ -122,7 +122,7 @@ func TestSandboxSpoolIssue_DedupesByTitle(t *testing.T) {
 	c.SetSandboxSpoolRelays(func(string, int, string) error { return nil }, nil)
 
 	reqPath := writeSignedSpoolKind(t, spool, "i.json", testSpoolKey("deps-bump"), crux.SandboxSpoolKindIssue,
-		IssueRequest{Repo: "o/r", Title: "dependency X breaks us", Body: "detail"})
+		IssueRequest{Repo: "o/r", Title: "dependency X breaks us", Body: "Dependency X breaks the build after upgrading."})
 	c.ProcessReviewRequestsOnce(context.Background())
 
 	if created != 0 {
@@ -130,6 +130,51 @@ func TestSandboxSpoolIssue_DedupesByTitle(t *testing.T) {
 	}
 	if res := readIssueResultFile(t, reqPath); !res.OK || !res.AlreadyExisted || res.Number != 7 {
 		t.Errorf("result = %+v, want reuse of #7", res)
+	}
+}
+
+// The #25187 same-pass fold reaches spool-relayed requests too: a twin and
+// its fold request staged in one sweep share the tick's create memory, so
+// the second folds into the issue the first just created even though the
+// mock listing (like GitHub's, seconds after a create) never shows it.
+func TestSandboxSpoolIssue_FoldsIntoTwinCreatedInSameSweep(t *testing.T) {
+	m := &consolidationMock{}
+	srv := consolidationMockServer(t, nil, m)
+	defer srv.Close()
+	c := testClient(t, srv.URL)
+	c.appBotLogin = testBot
+	withReviewDir(t)
+	withIssueDir(t)
+	manifests := withSandboxSpools(t)
+	spool, _ := newSandboxSpool(t, manifests, "scanner", false)
+	c.SetSandboxSpoolRelays(func(string, int, string) error { return nil }, nil)
+
+	// Staged requests keep their spool names and are served in directory
+	// order, so "a" is the twin and "b" the request that must fold into it.
+	key := testSpoolKey("scanner")
+	twinPath := writeSignedSpoolKind(t, spool, "a-twin.json", key, crux.SandboxSpoolKindIssue, IssueRequest{
+		Repo: "o/r", Agent: "scanner",
+		Title: "[scanner] flaky retry assertion in client_test.go",
+		Body:  "TestRetry at pkg/foo/client_test.go:120 races the ticker",
+	})
+	foldPath := writeSignedSpoolKind(t, spool, "b-fold.json", key, crux.SandboxSpoolKindIssue, IssueRequest{
+		Repo: "o/r", Agent: "scanner",
+		Title: "[scanner] missing cleanup leaks goroutines in client_test.go",
+		Body:  "TestDial at pkg/foo/client_test.go:310 never cancels its context",
+	})
+	c.ProcessReviewRequestsOnce(context.Background())
+
+	if twin := readIssueResultFile(t, twinPath); !twin.OK || twin.Consolidated || twin.Number != 99 {
+		t.Fatalf("twin result = %+v, want a plain create of #99", twin)
+	}
+	if m.created != 1 {
+		t.Fatalf("created %d issues, want 1 — the second spooled request belongs on the issue the sweep just created", m.created)
+	}
+	if len(m.commentedOn) != 1 || m.commentedOn[0] != 99 {
+		t.Fatalf("comments posted on %v, want exactly one on #99", m.commentedOn)
+	}
+	if fold := readIssueResultFile(t, foldPath); !fold.OK || !fold.Consolidated || fold.ConsolidatedReason != "file_set" || fold.Number != 99 {
+		t.Errorf("fold result = %+v, want ok/consolidated(file_set) naming #99", fold)
 	}
 }
 
@@ -192,7 +237,7 @@ func TestSandboxSpoolIssue_GatesRefuse(t *testing.T) {
 			tc.setup(c)
 
 			reqPath := writeSignedSpoolKind(t, spool, "i.json", testSpoolKey("deps-bump"), crux.SandboxSpoolKindIssue,
-				IssueRequest{Repo: tc.repo, Title: "t", Body: "b"})
+				IssueRequest{Repo: tc.repo, Title: "dependency X breaks us", Body: "Dependency X breaks the build after upgrading."})
 			c.ProcessReviewRequestsOnce(context.Background())
 
 			if created != 0 {
@@ -220,13 +265,13 @@ func TestSandboxSpoolIssue_MACBindsKindAndRefusesReplay(t *testing.T) {
 	c.SetSandboxSpoolRelays(func(string, int, string) error { return nil }, nil)
 	key := testSpoolKey("deps-bump")
 
-	raw, _ := json.Marshal(IssueRequest{Repo: "o/r", Title: "t", Body: "b"})
+	raw, _ := json.Marshal(IssueRequest{Repo: "o/r", Title: "dependency X breaks us", Body: "Dependency X breaks the build after upgrading."})
 	crossKind, _ := json.Marshal(crux.SandboxReviewEnvelope{Kind: crux.SandboxSpoolKindIssue, Request: string(raw), MAC: crux.SandboxReviewMAC(key, raw)})
 	if err := os.WriteFile(filepath.Join(spool, "cross.json"), crossKind, 0o660); err != nil {
 		t.Fatal(err)
 	}
-	otherRun := writeSignedSpoolKind(t, spool, "other.json", testSpoolKey("other-run"), crux.SandboxSpoolKindIssue, IssueRequest{Repo: "o/r", Title: "t2", Body: "b"})
-	unknown := writeSignedSpoolKind(t, spool, "unknown.json", key, "merge", IssueRequest{Repo: "o/r", Title: "t3", Body: "b"})
+	otherRun := writeSignedSpoolKind(t, spool, "other.json", testSpoolKey("other-run"), crux.SandboxSpoolKindIssue, IssueRequest{Repo: "o/r", Title: "dependency X breaks us", Body: "Dependency X breaks the build after upgrading."})
+	unknown := writeSignedSpoolKind(t, spool, "unknown.json", key, "merge", IssueRequest{Repo: "o/r", Title: "dependency X breaks us", Body: "Dependency X breaks the build after upgrading."})
 	c.ProcessReviewRequestsOnce(context.Background())
 
 	if created != 0 {
@@ -238,7 +283,7 @@ func TestSandboxSpoolIssue_MACBindsKindAndRefusesReplay(t *testing.T) {
 		}
 	}
 
-	first := writeSignedSpoolKind(t, spool, "first.json", key, crux.SandboxSpoolKindIssue, IssueRequest{Repo: "o/r", Title: "t", Body: "b"})
+	first := writeSignedSpoolKind(t, spool, "first.json", key, crux.SandboxSpoolKindIssue, IssueRequest{Repo: "o/r", Title: "dependency X breaks us", Body: "Dependency X breaks the build after upgrading."})
 	copied, _ := os.ReadFile(first)
 	c.ProcessReviewRequestsOnce(context.Background())
 	if created != 1 {
@@ -480,5 +525,74 @@ func TestSandboxSpool_StagedNameIsUniqueAcrossKinds(t *testing.T) {
 	}
 	if stagingFor(staging, crux.SandboxSpoolKindReview) != staging {
 		t.Error("reviews must stay at the staging root")
+	}
+}
+
+func TestSandboxSpoolStep_DispatchAndFailure(t *testing.T) {
+	for _, forge := range []bool{false, true} {
+		name := "github"
+		if forge {
+			name = "forge"
+		}
+		t.Run(name, func(t *testing.T) {
+			manifests := withSandboxSpools(t)
+			spool, _ := newSandboxSpool(t, manifests, "trusted-agent", false)
+			key := testSpoolKey("trusted-agent")
+			c := testClient(t, "http://localhost")
+			run := func() {
+				if forge {
+					c.ServeSandboxSpools(context.Background(), time.Now, func(context.Context, string, string) {})
+				} else {
+					c.processSandboxReviewSpools(context.Background(), time.Now)
+				}
+			}
+			calls := 0
+			c.SetSandboxStepHandler(func(path, agent string) {
+				calls++
+				if agent != "trusted-agent" {
+					t.Errorf("agent = %q, want manifest agent", agent)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var req map[string]string
+				if err := json.Unmarshal(data, &req); err != nil || req["agent"] != "forged-agent" {
+					t.Fatalf("staged request = %s, error %v", data, err)
+				}
+				if err := writeRequestFile(strings.TrimSuffix(path, ".json")+".result.json", []byte(`{"ok":true}`)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			})
+			path := writeSignedSpoolKind(t, spool, "step.json", key, crux.SandboxSpoolKindStep, map[string]string{"agent": "forged-agent"})
+			raw := []byte(`{"agent":"forged-agent"}`)
+			forged, _ := json.Marshal(crux.SandboxReviewEnvelope{Kind: crux.SandboxSpoolKindStep, Request: string(raw), MAC: crux.SandboxReviewMAC(key, raw)})
+			badPath := filepath.Join(spool, "bad.json")
+			if err := os.WriteFile(badPath, forged, 0o660); err != nil {
+				t.Fatal(err)
+			}
+			run()
+			if calls != 1 {
+				t.Fatalf("handler calls = %d, want 1", calls)
+			}
+			result := readTopicResultFile(t, path)
+			if !result.OK {
+				t.Fatalf("mirrored result = %+v, want success", result)
+			}
+			if _, err := os.Stat(badPath + ".rejected"); err != nil {
+				t.Fatalf("mis-signed request not rejected: %v", err)
+			}
+
+			c.SetSandboxStepHandler(nil)
+			missing := writeSignedSpoolKind(t, spool, "missing.json", key, crux.SandboxSpoolKindStep, map[string]string{"agent": "another"})
+			run()
+			result = readTopicResultFile(t, missing)
+			if result.OK || result.Error == "" {
+				t.Fatalf("missing handler result = %+v, want failure", result)
+			}
+		})
 	}
 }

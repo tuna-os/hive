@@ -59,7 +59,11 @@ const STAGE_TRACKER_PAGE_SIZES = [25, 50, 100];
 const STAGE_TRACKER_DEFAULT_PAGE_SIZE = 50;
 const STAGE_TRACKER_AGE_MS = { '1h': 3600000, '1d': 86400000, '1w': 604800000 };
 const STAGE_TRACKER_ACTED_FILTERS = ['any', 'awaiting', 'acted', 'stuck'];
-const STAGE_TRACKER_SORTS = ['furthest', 'waiting', 'newest', 'number', 'finisher'];
+const STAGE_TRACKER_SORTS = ['furthest', 'waiting', 'newest', 'number', 'finisher', 'column'];
+// The Your turn sub-filter vocabulary, verbatim from the spoke's
+// tracker-waiting.js: the shared view asset normalises am.* filter state
+// against it, so both hosts must draw the same list.
+const STAGE_TRACKER_YOUR_TURN_FILTERS = [ { id: 'all', label: 'All', kinds: [] }, { id: 'decisions', label: 'Decisions', kinds: ['needs-decision'] }, { id: 'triage', label: 'Triage', kinds: ['triage'] }, { id: 'review-merge', label: 'Review & merge', kinds: ['ready-for-human-merge', 're-review-requested', 'approve-needed'] }, { id: 'release', label: 'Release to agent', kinds: ['returned-to-contributor', 'returned-to-contributor-offline'] } ];
 const STAGE_TRACKER_GROUPS = ['hive', 'none'];
 const STAGE_TRACKER_GROUP_DEFAULT = 'hive';
 // The view kind every playlist entry on this page is: the Fleet activity
@@ -106,20 +110,24 @@ function activityViewHref(href, filter, group) {
   return stageTrackerViewUrl(href, filter, group);
 }
 
-// The am.* keys a filter sets that this board cannot apply: the digest
-// carries no labels, needs-human/on-hold/attention verdicts, acted state or
-// creation time. They stay in the URL (so a spoke link keeps working there)
-// and are listed on the board instead of silently ignored.
+// Recognize the spoke's author search syntax. The digest has author kinds,
+// not GitHub logins, so the board cannot apply these searches.
+const ACTIVITY_AUTHOR_QUERY = /^author:@?[\w-]+(?:\[bot\])?$/i;
+
+// Keep unsupported am.* filters in the URL for the spoke and list them on
+// the board instead of silently ignoring them.
 function activityUnappliedKeys(filter) {
   const f = stageTrackerNormalizeFilter(filter);
   const out = [];
   if (f.labels.length) out.push('am.labels');
+  if (f.filedBy) out.push('am.filedBy');
+  if (ACTIVITY_AUTHOR_QUERY.test(f.q.trim())) out.push('am.q');
   if (f.needsHuman) out.push('am.needsHuman');
   if (f.onHold) out.push('am.onHold');
   if (f.attention) out.push('am.attention');
   if (f.age !== 'any') out.push('am.age');
   if (f.acted !== 'any') out.push('am.acted');
-  if (f.sort === 'newest') out.push('am.sort');
+  if (f.sort === 'newest' || f.sort === 'column') out.push('am.sort');
   return out;
 }
 
@@ -155,8 +163,9 @@ function activityAttentionTier(it) {
 // The spoke's sort orders (stageTrackerSort) on the digest's fields:
 // furthest strip column first, attention tier, then longest in stage;
 // longest in stage; or repo + number. dir flips the column and age order,
-// never the tier. newest needs a creation time the digest lacks, so it sorts
-// as furthest (and activityUnappliedKeys says so).
+// never the tier. newest needs a creation time the digest lacks, and column
+// needs the spoke's strip lanes, so both sort as furthest (and
+// activityUnappliedKeys says so).
 function activitySortItems(items, f) {
   const sign = f.dir === 'asc' ? -1 : 1;
   const since = function (it) { return Date.parse(it.since || '') || Infinity; };
@@ -176,6 +185,7 @@ function activitySortItems(items, f) {
 // itself is never changed, so a rotation re-renders without a refetch.
 function activityVisibleView(view, filter) {
   const f = stageTrackerNormalizeFilter(filter);
+  if (ACTIVITY_AUTHOR_QUERY.test(f.q.trim())) f.q = '';
   const items = (view.items || []).filter(function (it) { return activityItemMatches(it, f); });
   return Object.assign({}, view, { items: activitySortItems(items, f) });
 }
