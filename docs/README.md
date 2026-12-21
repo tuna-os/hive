@@ -15,6 +15,7 @@ there unless you are looking for one of the pages below.
 
 - [Agent backend setup](backend-setup.md) — setup notes for the agent CLI backends.
 - [Inference backends](inference-backends.md) — routing agents through OpenAI-compatible model gateways.
+- [Cloudflare Workers AI credentials](cloudflare-workers-ai-auth.md) — refreshing `cf` OAuth credentials for Workers AI.
 - [Running Goose unattended at scale with Hive](goose-at-scale.md)
 - [Hive Hub — Backup & Disaster Recovery](HUB_DISASTER_RECOVERY.md)
 - [Runs](runs.md) — how a run is represented as a staged task lease.
