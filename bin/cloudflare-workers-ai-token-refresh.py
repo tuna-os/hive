@@ -147,7 +147,6 @@ def write_config(path, lines, account_id, token):
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if parent.is_symlink() or not parent.is_dir():
         raise RefreshError(f"config directory must be a real directory: {parent}")
-    os.chmod(parent, 0o700)
     if path.is_symlink():
         raise RefreshError(f"refusing to replace a symlink config file: {path}")
     if path.exists() and not path.is_file():

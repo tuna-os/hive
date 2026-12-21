@@ -48,6 +48,17 @@ assert "# keep this comment" in text and "OTHER_SETTING=kept" in text
 assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
 PY
 
+mkdir "$TMP/custom-parent"
+chmod 755 "$TMP/custom-parent"
+FAKE_CF_CREDENTIALS="$TMP/credentials.json" python3 "$ROOT/bin/cloudflare-workers-ai-token-refresh.py" --config "$TMP/custom-parent/custom.env" --cf-command "$TMP/cf"
+python3 - "$TMP/custom-parent" <<'PY'
+import os
+import stat
+import sys
+
+assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o755
+PY
+
 printf 'CLOUDFLARE_ACCOUNT_ID=0123456789abcdef0123456789abcdef\nCLOUDFLARE_API_TOKEN=durable.token\n' > "$TMP/durable.env"
 chmod 600 "$TMP/durable.env"
 FAKE_CF_FAIL=1 python3 "$ROOT/bin/cloudflare-workers-ai-token-refresh.py" --config "$TMP/durable.env" --cf-command "$TMP/cf"
