@@ -44,6 +44,7 @@ Most production scripts are installed under `/usr/local/bin` by `bin/hive-deploy
 | Script | Stage | Purpose |
 |---|---|---|
 | `gh-app-token.sh` | Credentials | Generates and caches (0600, hub-only) a GitHub App installation token; `--export` prints shell exports for callers; `--scoped <tier> [repos]` prints a JSON tier-scoped token for a contributor agent and never touches the shared cache. |
+| `cloudflare-workers-ai-token-refresh.py` | Credentials | Refreshes file-backed Cloudflare `cf` OAuth credentials into `~/.config/hive-claude/cloudflare-ai.env` with mode 0600; durable `CLOUDFLARE_API_TOKEN` values take precedence. See [`docs/cloudflare-workers-ai-auth.md`](../docs/cloudflare-workers-ai-auth.md). |
 | `git-credential-hive.sh` | Credentials | Git credential helper that serves cached GitHub App tokens and honors the host requested by Git. |
 | `repo-toolchain.sh` | Contributor runtime | Installs a task repository's declared `.hive/tools` `pip` requirements into the container's venv before the relay types the prompt (#7925). Bounded: PEP 508 name/extras/version only, `apt` lines recorded not installed (no root), devcontainer `postCreateCommand` ignored, time-boxed, exit 0 always. |
 | `gh-wrapper.sh` | Enforcement | `gh` wrapper that injects App tokens and enforces global/per-agent restriction rules from `/etc/hive/restrictions/<agent-id>.json`. |
