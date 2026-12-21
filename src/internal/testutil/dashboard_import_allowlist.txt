@@ -18,6 +18,7 @@
 # output (hivecommons/hive#11942).
 # mergelane: serialized lane state view reads the merge-lane store (hivecommons/hive#10892).
 # crux/agent: the v6 Spek hub executor (spek_hub_executor.go) launches headless agents through crux/agent Headless*/UIDMap/proxy-env helpers; counted by the crux boundary ratchet (hivecommons/hive#14340 forward-merge), follow-up to lift those leaves onto crux.
+# crux/proxy: dashboard shared-token checks use Crux's loopback socket UID lookup to reject tokens held by agent users.
 # crux/logscrub: pkg/logscrub moved into the Crux module with the cut (hivecommons/hive#13950).
 # search: GET /api/repos/{owner}/{repo}/health serves the report-only repo health score the search indexer computes (search.Health), wired through a setter so the dashboard never builds or walks the index (hivecommons/hive#14638).
 # search: GET /api/search reads the portfolio search Backend the indexer publishes; pkg/search is a leaf (no dashboard deps) (hivecommons/hive#14637).
@@ -28,9 +29,40 @@
 # askai: the Ask AI help routes (/api/ask*) and the shared panel assets run the same consent, limits, credential-shape refusal, source filtering and hub-relay client the hub uses, so the hub and hive cannot drift (hivecommons/hive#19183).
 # buildcontains: GET /api/version/contains answers "does the running build contain PR #N" through the same dependency-free ancestry resolver the hub uses (yes/no/unknown, never a guess); a leaf package importing only the standard library (hivecommons/hive#18915).
 # forgejwt: the opt-in served forgejo.integration key list (/.well-known/openid-configuration, /jwks.json) renders the public keys with the same KeyList the hive forge key-list command uses, so the served and hosted documents cannot drift (hivecommons/hive#19996).
+# agentmode: the GitHub App pack preflight uses the scheduler's shared mode capabilities and role-to-token-tier mapping to report required permissions and workflow limitations without duplicating policy.
+# apphealth: the App permission preflight (#22441) uses the same table-driven requirement set and settings-URL builder the App health classifiers use, so the banner and the 412 remedy cannot drift; a leaf importing only config and github.
+# atomicfile: the merged ledger persists through the one shared stdlib-only temp-file + fsync + rename write instead of its own drifted copy (hivecommons/hive#20136).
+# auditchain: the dependency-free RFC 8785 hash-chain leaf the /data/audit.jsonl writer seals each row with, shared with `hive audit-verify` so writer and verifier hash identically (hivecommons/hive#19439).
+# pkg/autobalance: queue-effect classes, Drain mode state and the deterministic
+# suggestion pass the /api/producers/hold and /api/flow-balance handlers use
+# (hivecommons/hive#22459); same justification as the count ratchet bump.
+# cipressure: the contribute hub's fix queue ranks a saturated repo's work by
+# the closeness facts the eval cycle publishes, through a leaf package that
+# reads no config and calls no API (hivecommons/hive#22651); same justification
+# as the count ratchet bump.
+# consolediag: GET /api/logs/read?source=contributor-console serves the dashboard view, the dashboard download and the admin MCP log_read from the one bounded contributor console diagnostics store, so the three cannot drift (hivecommons/hive#22612).
+# holdguard: dashboard releases record the reviewed head in the governor's shared hold-guard ledger (hivecommons/hive#20164).
+# pkg/inbox: Inbox triage API (hivecommons/hive#17876) — dashboard routes
+# /api/inbox* wrap the inbox service; no existing seam covers it.
+# pkg/keystore: every secret VALUE the dashboard writes to the data volume
+# (LiteLLM, Bob, gateway and backup keys, the Copilot login, the NPS relay
+# identity) is sealed at rest through the keystore's WriteFile/ReadFile
+# (hivecommons/hive#18214); no existing seam carries a secret-file write.
+# mailallow, mailin (only its stdlib-only wire subpackage): the email-in
+# endpoints (/api/meetings/invites, calendar-emails, /api/inbox/email) read
+# hive-mx deliveries and the calendar email allowlist (#18395).
+# pkg/netguard: isPrivateURL delegates to the one shared address classifier for server-side fetchers, a stdlib-only leaf package also used by pkg/hub (hivecommons/hive#18991).
+# repoagents: /api/agents/discovered* handlers list and approve the .hive/agents/ discoverer's entries; the discoverer itself routes through Dependencies.RepoAgents (hivecommons/hive#18491).
+# reviewrules: the ACMM cross-session-knowledge credit reads the review-rules channel through reviewrules.VaultDir so it resolves the same vault the review-feedback sweep writes; a leaf importing no other hive package (hivecommons/hive#20128).
+# taskworkflow: the /api/task-workflows handlers validate specs, render drafts and answer runs and run-trigger tokens from the task workflow engine handed over by SetTaskWorkflows; a package importing only workflowmodel, netguard and keystore (hivecommons/hive#20645).
+# skinlib: the verified-install store behind the marketplace install, rollback
+# and auto-update routes (RFC #22969 S-38); a leaf importing only the skin
+# document package and pkg/spoke, wired through Dependencies.SkinLibrary.
+# spoke: the skin-signature contract (pkg/spoke) verified-install checks
+# bundle signatures against, shared with the hub so both sides cannot drift
+# (RFC #22969 S-33).
 github.com/hivecommons/crux
 github.com/hivecommons/crux/agent
-# agentmode: the GitHub App pack preflight uses the scheduler's shared mode capabilities and role-to-token-tier mapping to report required permissions and workflow limitations without duplicating policy.
 github.com/hivecommons/crux/agentmode
 github.com/hivecommons/crux/agentsmd
 github.com/hivecommons/crux/claude
@@ -40,6 +72,7 @@ github.com/hivecommons/crux/kubejob
 github.com/hivecommons/crux/logread
 github.com/hivecommons/crux/logscrub
 github.com/hivecommons/crux/paneclass
+github.com/hivecommons/crux/proxy
 github.com/hivecommons/crux/sandbox
 github.com/hivecommons/crux/skillreg
 github.com/hivecommons/crux/taskmcp
@@ -55,32 +88,21 @@ github.com/hivecommons/hive/pkg/adminmcp
 github.com/hivecommons/hive/pkg/advisor
 github.com/hivecommons/hive/pkg/advisory
 github.com/hivecommons/hive/pkg/agentaudit
-# apphealth: the App permission preflight (#22441) uses the same table-driven requirement set and settings-URL builder the App health classifiers use, so the banner and the 412 remedy cannot drift; a leaf importing only config and github.
 github.com/hivecommons/hive/pkg/apphealth
 github.com/hivecommons/hive/pkg/askai
-# atomicfile: the merged ledger persists through the one shared stdlib-only temp-file + fsync + rename write instead of its own drifted copy (hivecommons/hive#20136).
 github.com/hivecommons/hive/pkg/atomicfile
-# auditchain: the dependency-free RFC 8785 hash-chain leaf the /data/audit.jsonl writer seals each row with, shared with `hive audit-verify` so writer and verifier hash identically (hivecommons/hive#19439).
 github.com/hivecommons/hive/pkg/auditchain
-# pkg/autobalance: queue-effect classes, Drain mode state and the deterministic
-# suggestion pass the /api/producers/hold and /api/flow-balance handlers use
-# (hivecommons/hive#22459); same justification as the count ratchet bump.
 github.com/hivecommons/hive/pkg/autobalance
 github.com/hivecommons/hive/pkg/beads
 github.com/hivecommons/hive/pkg/blocker
 github.com/hivecommons/hive/pkg/buildcontains
 github.com/hivecommons/hive/pkg/celtrigger
-# cipressure: the contribute hub's fix queue ranks a saturated repo's work by
-# the closeness facts the eval cycle publishes, through a leaf package that
-# reads no config and calls no API (hivecommons/hive#22651); same justification
-# as the count ratchet bump.
 github.com/hivecommons/hive/pkg/cipressure
 github.com/hivecommons/hive/pkg/claims
 github.com/hivecommons/hive/pkg/classify
 github.com/hivecommons/hive/pkg/codescanning
 github.com/hivecommons/hive/pkg/compliance
 github.com/hivecommons/hive/pkg/config
-# consolediag: GET /api/logs/read?source=contributor-console serves the dashboard view, the dashboard download and the admin MCP log_read from the one bounded contributor console diagnostics store, so the three cannot drift (hivecommons/hive#22612).
 github.com/hivecommons/hive/pkg/consolediag
 github.com/hivecommons/hive/pkg/convergence
 github.com/hivecommons/hive/pkg/dashboard
@@ -98,34 +120,23 @@ github.com/hivecommons/hive/pkg/github
 github.com/hivecommons/hive/pkg/governor
 github.com/hivecommons/hive/pkg/hiveadvisor
 github.com/hivecommons/hive/pkg/hivestate
-# holdguard: dashboard releases record the reviewed head in the governor's shared hold-guard ledger (hivecommons/hive#20164).
 github.com/hivecommons/hive/pkg/holdguard
 github.com/hivecommons/hive/pkg/hooks
 github.com/hivecommons/hive/pkg/housestyle
 github.com/hivecommons/hive/pkg/hub
 github.com/hivecommons/hive/pkg/hubactivity
 github.com/hivecommons/hive/pkg/hubbackup
-# pkg/inbox: Inbox triage API (hivecommons/hive#17876) — dashboard routes
-# /api/inbox* wrap the inbox service; no existing seam covers it.
 github.com/hivecommons/hive/pkg/inbox
 github.com/hivecommons/hive/pkg/inferencehealth
 github.com/hivecommons/hive/pkg/ioscan
-# pkg/keystore: every secret VALUE the dashboard writes to the data volume
-# (LiteLLM, Bob, gateway and backup keys, the Copilot login, the NPS relay
-# identity) is sealed at rest through the keystore's WriteFile/ReadFile
-# (hivecommons/hive#18214); no existing seam carries a secret-file write.
 github.com/hivecommons/hive/pkg/keystore
 github.com/hivecommons/hive/pkg/knowledge
-# mailallow, mailin (only its stdlib-only wire subpackage): the email-in
-# endpoints (/api/meetings/invites, calendar-emails, /api/inbox/email) read
-# hive-mx deliveries and the calendar email allowlist (#18395).
 github.com/hivecommons/hive/pkg/mailallow
 github.com/hivecommons/hive/pkg/mailin
 github.com/hivecommons/hive/pkg/maintainernotes
 github.com/hivecommons/hive/pkg/mention
 github.com/hivecommons/hive/pkg/mergelane
 github.com/hivecommons/hive/pkg/modelfamily
-# pkg/netguard: isPrivateURL delegates to the one shared address classifier for server-side fetchers, a stdlib-only leaf package also used by pkg/hub (hivecommons/hive#18991).
 github.com/hivecommons/hive/pkg/netguard
 github.com/hivecommons/hive/pkg/notify
 github.com/hivecommons/hive/pkg/nous
@@ -141,21 +152,15 @@ github.com/hivecommons/hive/pkg/prnotice
 github.com/hivecommons/hive/pkg/promptsrc
 github.com/hivecommons/hive/pkg/rebasemerge
 github.com/hivecommons/hive/pkg/releasenotes
-# repoagents: /api/agents/discovered* handlers list and approve the .hive/agents/ discoverer's entries; the discoverer itself routes through Dependencies.RepoAgents (hivecommons/hive#18491).
 github.com/hivecommons/hive/pkg/repoagents
 github.com/hivecommons/hive/pkg/resolve
 github.com/hivecommons/hive/pkg/retro
 github.com/hivecommons/hive/pkg/review
-# reviewrules: the ACMM cross-session-knowledge credit reads the review-rules channel through reviewrules.VaultDir so it resolves the same vault the review-feedback sweep writes; a leaf importing no other hive package (hivecommons/hive#20128).
-# taskworkflow: the /api/task-workflows handlers validate specs, render drafts and answer runs and run-trigger tokens from the task workflow engine handed over by SetTaskWorkflows; a package importing only workflowmodel, netguard and keystore (hivecommons/hive#20645).
 github.com/hivecommons/hive/pkg/reviewrules
 github.com/hivecommons/hive/pkg/rotation
 github.com/hivecommons/hive/pkg/runtimeobs
 github.com/hivecommons/hive/pkg/scheduler
 github.com/hivecommons/hive/pkg/search
-# skinlib: the verified-install store behind the marketplace install, rollback
-# and auto-update routes (RFC #22969 S-38); a leaf importing only the skin
-# document package and pkg/spoke, wired through Dependencies.SkinLibrary.
 github.com/hivecommons/hive/pkg/skinlib
 # spekmarker: Publish spec keeps the first well-formed spek:publish marker by
 # re-rendering it with the same Parse/Format the claim and stage paths read, so

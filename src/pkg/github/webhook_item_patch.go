@@ -41,6 +41,10 @@ type WebhookItemPatch struct {
 	Issue  *Issue            `json:"issue,omitempty"`
 	PR     *PullRequest      `json:"pr,omitempty"`
 	Hold   *HoldItem         `json:"hold,omitempty"`
+	// DraftFirst carries the PR row for an App-authored draft-first draft
+	// (Bucket is WebhookBucketSidelined alongside WorkPR) so webhook
+	// re-reads keep it in ActionableResult.PRs.DraftFirst.
+	DraftFirst *PullRequest `json:"draft_first,omitempty"`
 	// WorkIssue / WorkPR are the display-only records for a sidelined item.
 	WorkIssue *RepoWorkIssue `json:"work_issue,omitempty"`
 	WorkPR    *RepoWorkPR    `json:"work_pr,omitempty"`
@@ -252,13 +256,19 @@ func (c *Client) classifyWebhookPR(repo string, pr *gh.PullRequest, labels []str
 		row.CarriedIn = cp.Stack
 		return WebhookItemPatch{Bucket: WebhookBucketSidelined, WorkPR: &row}
 	}
-	if c.isExempt(labels) {
+	if c.isExempt(labels) && !c.isDraftExemptOnlyByWIPMirror(pr.GetDraft(), labels) {
 		row := c.repoWorkPR(repo, pr, labels, hasAttr, workBucketPRFiltered, "Exempt label")
 		return WebhookItemPatch{Bucket: WebhookBucketSidelined, WorkPR: &row}
 	}
 	if pr.GetDraft() {
 		row := c.repoWorkPR(repo, pr, labels, hasAttr, workBucketPRDraft, "Draft")
-		return WebhookItemPatch{Bucket: WebhookBucketSidelined, WorkPR: &row}
+		patch := WebhookItemPatch{Bucket: WebhookBucketSidelined, WorkPR: &row}
+		if c.isDraftFirstPR(author, pr.GetBody()) {
+			df := full
+			df.NativeStack = c.nativeStackPtr(repo, pr.GetNumber())
+			patch.DraftFirst = &df
+		}
+		return patch
 	}
 	return WebhookItemPatch{Bucket: WebhookBucketActionable, PR: &full}
 }
@@ -562,6 +572,10 @@ func (r *ActionableResult) applyWebhookItem(snap WebhookItemSnapshot) bool {
 			r.addWorkPR(repoKey, *p.WorkPR)
 			added = true
 		}
+		if snap.IsPR && p.DraftFirst != nil {
+			r.PRs.DraftFirst = append(r.PRs.DraftFirst, *p.DraftFirst)
+			added = true
+		}
 	default:
 		if !wasListed {
 			// Unknown bucket, never listed: an `opened` delivery for an
@@ -629,12 +643,21 @@ func (r *ActionableResult) restoreUnknown(snap WebhookItemSnapshot, prev removed
 		it.Title, it.Labels, it.Draft, it.UpdatedAt = snap.Title, append([]string(nil), snap.Labels...), snap.Draft, snap.UpdatedAt
 		r.addWorkPR(prev.repoKey, it)
 	}
+	if prev.draftFirst != nil {
+		it := *prev.draftFirst
+		it.Title, it.Labels, it.Draft, it.UpdatedAt = snap.Title, append([]string(nil), snap.Labels...), snap.Draft, snap.UpdatedAt
+		if strings.TrimSpace(snap.HeadSHA) != "" {
+			it.HeadSHA = snap.HeadSHA
+		}
+		r.PRs.DraftFirst = append(r.PRs.DraftFirst, it)
+	}
 	r.recount()
 	return true
 }
 
-// withLinkedIssues returns the patch with known carried onto its PR and
-// WorkPR rows when the single read left them without closing references.
+// withLinkedIssues returns the patch with known carried onto its PR,
+// DraftFirst and WorkPR rows when the single read left them without closing
+// references.
 // The webhook re-read is one REST GET and cannot see GitHub's
 // closingIssuesReferences (those come from the per-repo GraphQL query in
 // EnrichReviewSignalsAndWorkPRs), so a PR that moves bucket keeps the linked
@@ -649,6 +672,11 @@ func (p WebhookItemPatch) withLinkedIssues(known []PRLinkedIssue) WebhookItemPat
 		pr := *p.PR
 		pr.LinkedIssues = known
 		p.PR = &pr
+	}
+	if p.DraftFirst != nil && len(p.DraftFirst.LinkedIssues) == 0 {
+		df := *p.DraftFirst
+		df.LinkedIssues = known
+		p.DraftFirst = &df
 	}
 	if p.WorkPR != nil && len(p.WorkPR.LinkedIssues) == 0 {
 		w := *p.WorkPR
@@ -737,6 +765,7 @@ type removedItem struct {
 	issue        *Issue
 	pr           *PullRequest
 	prHeld       bool
+	draftFirst   *PullRequest
 	hold         *HoldItem
 	workIssue    *RepoWorkIssue
 	workPR       *RepoWorkPR
@@ -802,6 +831,8 @@ func (r *ActionableResult) removeItem(repo string, number int, isPR bool) (remov
 			found = true
 		})
 		r.PRs.DraftFirst = filterPRs(r.PRs.DraftFirst, repo, number, func(pr PullRequest) {
+			cp := pr
+			rem.draftFirst = &cp
 			rem.noteLinkedIssues(pr.LinkedIssues)
 			found = true
 		})

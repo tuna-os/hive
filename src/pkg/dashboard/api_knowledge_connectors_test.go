@@ -131,7 +131,7 @@ func TestKnowledgeConnectorsListAndSync(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("sync did not finish: %+v", st)
 		}
-		time.Sleep(10 * time.Millisecond)
+		<-time.After(10 * time.Millisecond)
 	}
 	if got := decodeConnectorList(t, s); got[0].Pages != 1 || got[0].LastSync.IsZero() {
 		t.Fatalf("listed status after sync = %+v", got[0])

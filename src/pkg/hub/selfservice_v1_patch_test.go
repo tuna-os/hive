@@ -15,7 +15,7 @@ import (
 // answers admin for alice/lab, alice/tools and alice/bulk-*, not-admin for
 // alice/readonly and 404 for anything else.
 
-func (env *selfServiceTestEnv) v1Patch(t *testing.T, user, id, ifMatch, body string) *httptest.ResponseRecorder {
+func (env *selfServiceTestEnv) v1PatchLegacy(t *testing.T, user, id, ifMatch, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	var headers map[string]string
 	if ifMatch != "" {
@@ -55,7 +55,7 @@ func TestHubV1PatchAddRepoKeepsKeyAndProvesOnlyTheAddedRepo(t *testing.T) {
 	calls := env.countProofs()
 	*env.now = env.now.Add(time.Hour)
 
-	rec := env.v1Patch(t, selfServiceTestUser, id, etag, `{"repos":{"add":["alice/bulk-01"]}}`)
+	rec := env.v1PatchLegacy(t, selfServiceTestUser, id, etag, `{"repos":{"add":["alice/bulk-01"]}}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("patch: %d %s", rec.Code, rec.Body.String())
 	}
@@ -98,7 +98,7 @@ func TestHubV1PatchAddRepoKeepsKeyAndProvesOnlyTheAddedRepo(t *testing.T) {
 		t.Fatalf("audit line missing or leaking: %s", logs)
 	}
 	// The stale ETag from before the edit no longer applies.
-	if stale := env.v1Patch(t, selfServiceTestUser, id, etag, `{"repos":{"add":["alice/bulk-02"]}}`); stale.Code != http.StatusPreconditionFailed || stale.Header().Get("ETag") != newETag {
+	if stale := env.v1PatchLegacy(t, selfServiceTestUser, id, etag, `{"repos":{"add":["alice/bulk-02"]}}`); stale.Code != http.StatusPreconditionFailed || stale.Header().Get("ETag") != newETag {
 		t.Fatalf("stale PATCH: %d etag %q", stale.Code, stale.Header().Get("ETag"))
 	}
 }
@@ -108,7 +108,7 @@ func TestHubV1PatchReplaceAndRemoveNeedNoProof(t *testing.T) {
 	id, key := env.registerHappy(t)
 	calls := env.countProofs()
 
-	rec := env.v1Patch(t, selfServiceTestUser, id, env.etagOf(t, id), `{"repos":["alice/lab"]}`)
+	rec := env.v1PatchLegacy(t, selfServiceTestUser, id, env.etagOf(t, id), `{"repos":["alice/lab"]}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("replace: %d %s", rec.Code, rec.Body.String())
 	}
@@ -116,7 +116,7 @@ func TestHubV1PatchReplaceAndRemoveNeedNoProof(t *testing.T) {
 	if !sameStrings(view.Repos, []string{"alice/lab"}) || len(view.RepoProofs) != 1 {
 		t.Fatalf("after replace: repos %v proofs %v", view.Repos, view.RepoProofs)
 	}
-	rec = env.v1Patch(t, selfServiceTestUser, id, rec.Header().Get("ETag"), `{"repos":{"add":["alice/tools"],"remove":["ALICE/LAB"]}}`)
+	rec = env.v1PatchLegacy(t, selfServiceTestUser, id, rec.Header().Get("ETag"), `{"repos":{"add":["alice/tools"],"remove":["ALICE/LAB"]}}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("swap: %d %s", rec.Code, rec.Body.String())
 	}
@@ -141,7 +141,7 @@ func TestHubV1PatchDashboardURL(t *testing.T) {
 	id, _ := env.registerHappy(t)
 	calls := env.countProofs()
 
-	rec := env.v1Patch(t, selfServiceTestUser, id, env.etagOf(t, id), `{"dashboard_url":"https://new.example.org/dash"}`)
+	rec := env.v1PatchLegacy(t, selfServiceTestUser, id, env.etagOf(t, id), `{"dashboard_url":"https://new.example.org/dash"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("set: %d %s", rec.Code, rec.Body.String())
 	}
@@ -151,7 +151,7 @@ func TestHubV1PatchDashboardURL(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatal("a dashboard_url edit made a GitHub call")
 	}
-	rec = env.v1Patch(t, selfServiceTestUser, id, rec.Header().Get("ETag"), `{"dashboard_url":""}`)
+	rec = env.v1PatchLegacy(t, selfServiceTestUser, id, rec.Header().Get("ETag"), `{"dashboard_url":""}`)
 	if rec.Code != http.StatusOK || decodeV1Registration(t, rec).DashboardURL != "" {
 		t.Fatalf("clear: %d %s", rec.Code, rec.Body.String())
 	}
@@ -163,7 +163,7 @@ func TestHubV1PatchDashboardURL(t *testing.T) {
 		"number":      `{"dashboard_url":7}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			bad := env.v1Patch(t, selfServiceTestUser, id, env.etagOf(t, id), body)
+			bad := env.v1PatchLegacy(t, selfServiceTestUser, id, env.etagOf(t, id), body)
 			if bad.Code != http.StatusBadRequest {
 				t.Fatalf("%s: %d %s", name, bad.Code, bad.Body.String())
 			}
@@ -178,7 +178,7 @@ func TestHubV1PatchRequiresAFreshIfMatch(t *testing.T) {
 	calls := env.countProofs()
 	body := `{"repos":{"add":["alice/bulk-01"]}}`
 
-	missing := env.v1Patch(t, selfServiceTestUser, id, "", body)
+	missing := env.v1PatchLegacy(t, selfServiceTestUser, id, "", body)
 	if missing.Code != http.StatusPreconditionRequired || missing.Header().Get("ETag") != etag {
 		t.Fatalf("missing If-Match: %d etag %q", missing.Code, missing.Header().Get("ETag"))
 	}
@@ -186,7 +186,7 @@ func TestHubV1PatchRequiresAFreshIfMatch(t *testing.T) {
 		"wrong tag": `"0000000000000000000000000"`,
 		"weak tag":  "W/" + etag,
 	} {
-		rec := env.v1Patch(t, selfServiceTestUser, id, header, body)
+		rec := env.v1PatchLegacy(t, selfServiceTestUser, id, header, body)
 		if rec.Code != http.StatusPreconditionFailed || rec.Header().Get("ETag") != etag {
 			t.Fatalf("%s: %d etag %q", name, rec.Code, rec.Header().Get("ETag"))
 		}
@@ -198,7 +198,7 @@ func TestHubV1PatchRequiresAFreshIfMatch(t *testing.T) {
 		t.Fatalf("a refused PATCH changed the repos: %v", after.Repos)
 	}
 	// A list of tags is accepted when one matches.
-	if rec := env.v1Patch(t, selfServiceTestUser, id, `"abc", `+etag, body); rec.Code != http.StatusOK {
+	if rec := env.v1PatchLegacy(t, selfServiceTestUser, id, `"abc", `+etag, body); rec.Code != http.StatusOK {
 		t.Fatalf("tag list: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -207,8 +207,8 @@ func TestHubV1PatchTwoEditorsOneWins(t *testing.T) {
 	env := newHubV1TestEnv(t)
 	id, _ := env.registerHappy(t)
 	etag := env.etagOf(t, id)
-	first := env.v1Patch(t, selfServiceTestUser, id, etag, `{"dashboard_url":"https://one.example.org/"}`)
-	second := env.v1Patch(t, selfServiceTestUser, id, etag, `{"dashboard_url":"https://two.example.org/"}`)
+	first := env.v1PatchLegacy(t, selfServiceTestUser, id, etag, `{"dashboard_url":"https://one.example.org/"}`)
+	second := env.v1PatchLegacy(t, selfServiceTestUser, id, etag, `{"dashboard_url":"https://two.example.org/"}`)
 	if first.Code != http.StatusOK || second.Code != http.StatusPreconditionFailed {
 		t.Fatalf("first %d, second %d", first.Code, second.Code)
 	}
@@ -231,7 +231,7 @@ func TestHubV1PatchWildcardStillRefusesAConcurrentRepoChange(t *testing.T) {
 			t.Errorf("concurrent edit: %v", err)
 		}
 	}
-	rec := env.v1Patch(t, selfServiceTestUser, id, "*", `{"repos":{"add":["alice/bulk-01"]}}`)
+	rec := env.v1PatchLegacy(t, selfServiceTestUser, id, "*", `{"repos":{"add":["alice/bulk-01"]}}`)
 	if rec.Code != http.StatusPreconditionFailed {
 		t.Fatalf("PATCH after a concurrent repo change: %d %s", rec.Code, rec.Body.String())
 	}
@@ -253,7 +253,7 @@ func TestHubV1PatchNoChangeKeepsTheETag(t *testing.T) {
 		"same list":               `{"repos":["alice/lab","alice/tools"]}`,
 		"empty delta":             `{"repos":{}}`,
 	} {
-		rec := env.v1Patch(t, selfServiceTestUser, id, etag, body)
+		rec := env.v1PatchLegacy(t, selfServiceTestUser, id, etag, body)
 		if rec.Code != http.StatusOK || rec.Header().Get("ETag") != etag {
 			t.Fatalf("%s: %d etag %q (%s)", name, rec.Code, rec.Header().Get("ETag"), rec.Body.String())
 		}
@@ -266,7 +266,7 @@ func TestHubV1PatchNoChangeKeepsTheETag(t *testing.T) {
 	}
 }
 
-func TestHubV1PatchRefusals(t *testing.T) {
+func TestHubV1PatchRefusalsLegacy(t *testing.T) {
 	env := newHubV1TestEnv(t)
 	id, _ := env.registerHappy(t)
 	cases := []struct {
@@ -275,8 +275,8 @@ func TestHubV1PatchRefusals(t *testing.T) {
 		status int
 		want   string
 	}{
-		{"org is not editable", `{"org":"someone-else"}`, http.StatusBadRequest, "org cannot be changed"},
-		{"org with a valid field", `{"org":"x","dashboard_url":""}`, http.StatusBadRequest, "org cannot be changed"},
+		{"org is not editable", `{"org":"someone-else"}`, http.StatusBadRequest, "org is not editable"},
+		{"org with a valid field", `{"org":"x","dashboard_url":""}`, http.StatusBadRequest, "org is not editable"},
 		{"owner", `{"owner":"bob"}`, http.StatusBadRequest, `"owner" cannot be changed`},
 		{"key", `{"key":"anything"}`, http.StatusBadRequest, `"key" cannot be changed`},
 		{"empty object", `{}`, http.StatusBadRequest, "send"},
@@ -296,7 +296,7 @@ func TestHubV1PatchRefusals(t *testing.T) {
 	calls := env.countProofs()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := env.v1Patch(t, selfServiceTestUser, id, env.etagOf(t, id), tc.body)
+			rec := env.v1PatchLegacy(t, selfServiceTestUser, id, env.etagOf(t, id), tc.body)
 			if rec.Code != tc.status || !strings.Contains(decodeError(t, rec)["error"], tc.want) {
 				t.Fatalf("%s: %d %s, want %d containing %q", tc.name, rec.Code, rec.Body.String(), tc.status, tc.want)
 			}
@@ -319,11 +319,11 @@ func TestHubV1PatchOwnershipProofFailures(t *testing.T) {
 	id, _ := env.registerHappy(t)
 	etag := env.etagOf(t, id)
 
-	rec := env.v1Patch(t, selfServiceTestUser, id, etag, `{"repos":{"add":["alice/readonly"]}}`)
+	rec := env.v1PatchLegacy(t, selfServiceTestUser, id, etag, `{"repos":{"add":["alice/readonly"]}}`)
 	if rec.Code != http.StatusForbidden || decodeError(t, rec)["repo"] != "alice/readonly" {
 		t.Fatalf("not admin: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = env.v1Patch(t, selfServiceTestUser, id, etag, `{"repos":{"add":["alice/bulk-01","alice/unknown"]},"dashboard_url":"https://moved.example.org/"}`)
+	rec = env.v1PatchLegacy(t, selfServiceTestUser, id, etag, `{"repos":{"add":["alice/bulk-01","alice/unknown"]},"dashboard_url":"https://moved.example.org/"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("one unproven repo in a batch: %d %s", rec.Code, rec.Body.String())
 	}
@@ -350,7 +350,7 @@ func TestHubV1PatchOverTheRepoCap(t *testing.T) {
 		"delta":       `{"repos":{"add":["alice/bulk-01"]}}`,
 		"replacement": `{"repos":["alice/lab","alice/tools","alice/bulk-01"]}`,
 	} {
-		rec := env.v1Patch(t, selfServiceTestUser, id, etag, body)
+		rec := env.v1PatchLegacy(t, selfServiceTestUser, id, etag, body)
 		var resp struct {
 			Limit    string `json:"limit"`
 			MaxRepos int    `json:"max_repos"`
@@ -366,7 +366,7 @@ func TestHubV1PatchOverTheRepoCap(t *testing.T) {
 		t.Fatal("an over-cap PATCH reached GitHub")
 	}
 	// Staying at the cap is fine: swap one repo for another.
-	rec := env.v1Patch(t, selfServiceTestUser, id, etag, `{"repos":{"add":["alice/bulk-01"],"remove":["alice/tools"]}}`)
+	rec := env.v1PatchLegacy(t, selfServiceTestUser, id, etag, `{"repos":{"add":["alice/bulk-01"],"remove":["alice/tools"]}}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("swap at the cap: %d %s", rec.Code, rec.Body.String())
 	}
@@ -379,14 +379,14 @@ func TestHubV1PatchIsOwnerSessionOnly(t *testing.T) {
 	body := `{"dashboard_url":"https://other.example.org/"}`
 
 	for name, user := range map[string]string{"another user": selfServiceTestOther, "hub admin who is not the owner": selfServiceTestAdmin} {
-		if rec := env.v1Patch(t, user, id, etag, body); rec.Code != http.StatusNotFound {
+		if rec := env.v1PatchLegacy(t, user, id, etag, body); rec.Code != http.StatusNotFound {
 			t.Fatalf("%s: %d, want 404", name, rec.Code)
 		}
 	}
-	if rec := env.v1Patch(t, "", id, etag, body); rec.Code != http.StatusUnauthorized {
+	if rec := env.v1PatchLegacy(t, "", id, etag, body); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous: %d, want 401", rec.Code)
 	}
-	if rec := env.v1Patch(t, selfServiceTestUser, "byo-alice--missing", etag, body); rec.Code != http.StatusNotFound {
+	if rec := env.v1PatchLegacy(t, selfServiceTestUser, "byo-alice--missing", etag, body); rec.Code != http.StatusNotFound {
 		t.Fatalf("missing hive: %d, want 404", rec.Code)
 	}
 	// The registration key is not a credential for PATCH.
@@ -427,7 +427,7 @@ func (env *selfServiceTestEnv) registerHappy2(t *testing.T) (string, string) {
 func TestHubV1PatchIsVisibleThroughTheLegacyList(t *testing.T) {
 	env := newHubV1TestEnv(t)
 	id, _ := env.registerHappy(t)
-	rec := env.v1Patch(t, selfServiceTestUser, id, env.etagOf(t, id), `{"repos":{"add":["alice/bulk-01"]},"dashboard_url":"https://moved.example.org/"}`)
+	rec := env.v1PatchLegacy(t, selfServiceTestUser, id, env.etagOf(t, id), `{"repos":{"add":["alice/bulk-01"]},"dashboard_url":"https://moved.example.org/"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("patch: %d %s", rec.Code, rec.Body.String())
 	}

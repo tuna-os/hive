@@ -192,6 +192,7 @@ behavior. [Maintenance limitations](#keeping-this-reference-current) still apply
 | `HIVE_WORK_DIR` | No | `/data/agents` | Agent manager working directory. |
 | `HIVE_SHA` | No | build SHA | Passed to launched agents and used in hub upgrade/status paths. |
 | `HIVE_ADVISORY_ISSUE` | No | none | Passed to launched agents so advisory findings can target a configured issue. |
+| `HIVE_TTYD_SOCKET` | No | (unset) | Unix socket path for the web terminal (ttyd) used by the terminal proxy. |
 | `HIVE_TTYD_PORT` | No | `7681` | Web terminal port used by the entrypoint and terminal proxy. |
 
 | `HIVE_TTYD_TRANSPORT` | No | `socket` | The web terminal's transport, decided by the entrypoint and exported before the Go dashboard and the Node proxy start so all three processes agree: `socket` (ttyd listens on a Unix socket in a `0700` directory only the hive's own uid can traverse, no credential) or `tcp`. `HIVE_TTYD_BIND` set to anything forces TCP. |

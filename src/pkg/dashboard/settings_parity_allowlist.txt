@@ -336,6 +336,13 @@ good_first_issue.exclude_labels[] # advanced scorer tuning; yaml-only (#12185)
 good_first_issue.repos[] # advanced scorer tuning; yaml-only (#12185)
 governor.first_timer_welcome.enabled # first-time contributor welcome; yaml-only
 governor.first_timer_welcome.template_path # first-time contributor welcome; yaml-only
+governor.freeze_windows[].agents[] # tuna-os pilot (lane freeze windows); yaml-only
+governor.freeze_windows[].anchor # tuna-os pilot (lane freeze windows); yaml-only
+governor.freeze_windows[].cycle_days # tuna-os pilot (lane freeze windows); yaml-only
+governor.freeze_windows[].end_day # tuna-os pilot (lane freeze windows); yaml-only
+governor.freeze_windows[].name # tuna-os pilot (lane freeze windows); yaml-only
+governor.freeze_windows[].start_day # tuna-os pilot (lane freeze windows); yaml-only
+governor.freeze_windows[].tz # tuna-os pilot (lane freeze windows); yaml-only
 governor.max_open_hive_prs # open-PR backpressure limit; yaml-only
 governor.ci.rerun_queue_limit # CI re-run back-off (#22615); yaml-only
 governor.stacked_prs.body_convention # stacked PRs (#22615); yaml-only
@@ -696,6 +703,12 @@ repos.<key>.agents_md_max_bytes # TODO #18495 (per-repo AGENTS.md cap; Settings 
 repos.<key>.agents_md_pin # TODO #24005 (per-repo remote AGENTS.md pin; Settings control pending)
 retro.lesson_confidence_cap # TODO #11854
 retro.lesson_confidence_step # TODO #11854
+revert_sheriff.confirm_timeout # tuna-os pilot (revert sheriff); yaml-only
+revert_sheriff.hold # tuna-os pilot (revert sheriff); yaml-only
+revert_sheriff.lookback # tuna-os pilot (revert sheriff); yaml-only
+revert_sheriff.max_per_day # tuna-os pilot (revert sheriff); yaml-only
+revert_sheriff.mode # tuna-os pilot (revert sheriff); yaml-only
+revert_sheriff.repos[] # tuna-os pilot (revert sheriff); yaml-only
 repos.<key>.review_preflight.block_severity # TODO #19069 (review preflight; Settings control pending)
 repos.<key>.review_preflight.cache_ttl # TODO #19069 (review preflight; Settings control pending)
 repos.<key>.review_preflight.dependencies # TODO #19069 (review preflight; Settings control pending)

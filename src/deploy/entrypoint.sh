@@ -3186,6 +3186,26 @@ hive_ensure_terminal_signing_key() {
 }
 hive_ensure_terminal_signing_key
 
+# ── ttyd socket ──────────────────────────────────────────────────────────
+# ttyd is a writable terminal into every agent's session. On loopback TCP every
+# local user could connect to it, agents included, so its password had to be
+# on its command line (-c), and every user in the container can read that in
+# /proc/<pid>/cmdline. That password was the dashboard token, the owner
+# credential on the dashboard API. Instead ttyd listens on a unix socket in a
+# directory only this user (dev) can enter: the Node proxy and the Go
+# dashboard, both dev, reach it, and no agent user can, so no password is
+# needed. Exported before the Go binary and the Node proxy start, because
+# both connect to it. HIVE_TTYD_BIND keeps the old loopback/TCP mode for an
+# operator who sets it on purpose.
+if [ -z "${HIVE_TTYD_BIND:-}" ] && [ -z "${HIVE_TTYD_SOCKET:-}" ]; then
+  if _ttyd_dir="$(mktemp -d /tmp/hive-ttyd.XXXXXXXX)" && chmod 700 "$_ttyd_dir"; then
+    HIVE_TTYD_SOCKET="${_ttyd_dir}/ttyd.sock"
+    export HIVE_TTYD_SOCKET
+  else
+    echo "[entrypoint] ERROR: could not create a private directory for the ttyd socket; the browser terminal is disabled" >&2
+  fi
+fi
+
 # Per-boot attach key for user-session terminals. ttyd listens on loopback and
 # its credential (when any) is on its command line, which a session uid can
 # read in /proc, so session attaches are gated instead by a per-session token
@@ -3368,6 +3388,7 @@ echo "[entrypoint] Starting ttyd on ${TTYD_DESC}"
 # (`trap ':' HUP`) keeps the loop alive the same way, but a caught signal
 # resets to its default disposition on exec, so ttyd's children see SIGHUP.
 TTYD_RESPAWN_DELAY_SECS=5
+TTYD_PID=""
 (
   trap ':' HUP
   while true; do

@@ -15,7 +15,7 @@ package hub
 //     ownership checks (GET /repos/{owner}/{repo}, and GET /user for the
 //     github-user-token proof) at create and PATCH.
 //   - Every write carries an ETag precondition check inside the store lock, so
-//     two operators acting at once get 412, never a silent overwrite.
+//     two operators editing at once get 412, never a silent overwrite.
 
 import (
 	"bytes"
@@ -219,6 +219,8 @@ func (s *HubServer) handleHubV1Get(w http.ResponseWriter, r *http.Request) {
 	writeHubV1JSON(w, http.StatusOK, etag, map[string]any{"registration": s.hubV1View(h)})
 }
 
+// decodeStrict decodes a JSON body rejecting unknown fields and trailing
+// data. Shared by the v1 handlers here and in selfservice_v1_patch.go.
 func decodeStrict(data []byte, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -231,10 +233,6 @@ func decodeStrict(data []byte, v any) error {
 	return nil
 }
 
-// handleHubV1RotateKey is POST /api/hub/v1/registrations/{id}/keys: the v6
-// rotation (the previous key keeps working for the current rotation policy's
-// window, selfservice_key_grace.go) with an optional If-Match. A caller-chosen grace window is rollout step 3,
-// so a body asking for one is refused rather than silently ignored.
 func (s *HubServer) handleHubV1RotateKey(w http.ResponseWriter, r *http.Request) {
 	if !s.requireSelfServiceEnabled(w) {
 		return

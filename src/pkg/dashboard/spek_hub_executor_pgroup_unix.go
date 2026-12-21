@@ -41,5 +41,7 @@ func spekHubKillGroup(pgid int, userSpec string) error {
 	if userSpec == "" {
 		return syscall.Kill(-pgid, syscall.SIGKILL)
 	}
-	return exec.Command("su-exec", userSpec, "sh", "-c", `kill -KILL -- "-$1"`, "sh", strconv.Itoa(pgid)).Run()
+	kill := exec.Command("su-exec", userSpec, "sh", "-c", `kill -KILL -- "-$1"`, "sh", strconv.Itoa(pgid))
+	kill.Env = suExecHelperEnv()
+	return kill.Run()
 }

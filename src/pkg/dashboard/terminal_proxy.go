@@ -22,7 +22,7 @@ const defaultTtydPort = 7681
 // before this server started: "socket" (ttyd listens on a Unix socket in a
 // 0700 directory, no credential — GHSA-4gvf-ww8h-xwq9) or "tcp". Absent (this
 // server started outside the entrypoint, or an image that predates the
-// decision) keeps the historical TCP behavior.
+// decision) keeps historical TCP behavior unless HIVE_TTYD_SOCKET is set.
 const ttydTransportEnv = "HIVE_TTYD_TRANSPORT"
 
 // defaultTtydSocket is where the container's ttyd process listens in socket
@@ -64,12 +64,18 @@ func ttydCredential() (user, pass string, ok bool) {
 
 // ttydSocketMode reports whether ttyd listens on a Unix socket: the
 // entrypoint's exported decision, with HIVE_TTYD_BIND (the legacy TCP
-// override) always winning.
+// override) always winning. Before the transport variable was introduced, an
+// explicit socket path selected socket mode; retain that behavior when no
+// transport decision was exported.
 func ttydSocketMode() bool {
 	if strings.TrimSpace(os.Getenv("HIVE_TTYD_BIND")) != "" {
 		return false
 	}
-	return strings.TrimSpace(os.Getenv(ttydTransportEnv)) == "socket"
+	transport := strings.TrimSpace(os.Getenv(ttydTransportEnv))
+	if transport == "" {
+		return strings.TrimSpace(os.Getenv("HIVE_TTYD_SOCKET")) != ""
+	}
+	return transport == "socket"
 }
 
 // ttydSocketPath is the Unix socket ttyd listens on in socket mode.
@@ -92,6 +98,7 @@ func ttydDialTransport() http.RoundTripper {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", sock)
 		},
+		DisableKeepAlives: true,
 	}
 }
 

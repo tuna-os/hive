@@ -1,0 +1,1 @@
+- CI: pull requests and pushes to `tuna/v6` now run `v2 Tests` (Go) and `v2 CI` (build, vet, proxy tests), so the fleet line has a test gate ([#205](https://github.com/tuna-os/hive/issues/205)). `.github/release-lines.yml` lists `tuna/v6` for both workflows so `release-lines-in-sync` stays green.

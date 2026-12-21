@@ -979,7 +979,9 @@ func spekHubGrantGroupWrite(dir, skip string) error {
 // so worktree reuse and sweeping keep working as the hive uid.
 func (e *SpekHubExecutor) reclaimFromExecUser(userSpec, worktree, home string) {
 	script := `find "$@" -user "$(id -u)" \( -type d -o -type f \) -exec chmod g+rwX {} +`
-	out, err := exec.Command("su-exec", userSpec, "sh", "-c", script, "sh", worktree, home).CombinedOutput()
+	reclaim := exec.Command("su-exec", userSpec, "sh", "-c", script, "sh", worktree, home)
+	reclaim.Env = suExecHelperEnv()
+	out, err := reclaim.CombinedOutput()
 	if err != nil {
 		e.log().Warn("[spektacular] restoring group access to executor files failed", "worktree", worktree, "error", err, "output", tailString(string(out), spekHubOutputTailBytes))
 	}

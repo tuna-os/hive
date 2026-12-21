@@ -92,7 +92,7 @@ func hubV1PlanPatch(ctx context.Context, h SelfServiceHive, data []byte) (hubV1P
 		switch name {
 		case hubV1PatchFieldRepos, hubV1PatchFieldDashboardURL:
 		case hubV1PatchFieldOrg:
-			return plan, hubV1Refuse(http.StatusBadRequest, "org cannot be changed on a registration: changing it would mean proving every repo again; delete the registration and register it again")
+			return plan, hubV1Refuse(http.StatusBadRequest, "org is not editable; delete and re-register")
 		default:
 			return plan, hubV1Refuse(http.StatusBadRequest, "field %q cannot be changed; a registration accepts %q and %q", name, hubV1PatchFieldRepos, hubV1PatchFieldDashboardURL)
 		}

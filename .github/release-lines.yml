@@ -53,6 +53,9 @@ release_lines: [v5, v6, v7]
 # somebody has to justify, and a new release line still has to be added or
 # explicitly excluded here before the guard goes green again.
 pinned:
+  # Fork-only binary artifacts for the Spindle pilot (tuna-os); builds the
+  # tuna/v6 fork line only. No upstream release channel or image publication.
+  tuna-pilot-binary.yml: [tuna/v6, -v4, -v5, -v6]
   # PR-level guard for the changelog.d/ fragment convention (#5675). v4 only:
   # changelog.d/ and src/scripts/compile-changelog.sh exist only on v4, v2 is
   # sunset, and a PR targeting v2 runs the v2 merge-ref's workflows anyway,
@@ -167,8 +170,8 @@ pinned:
   static-security.yml: []
   testutil-guard.yml: []
   # The merge queue validates each batch on a disposable buzzsaw/queue/** branch, so both also push-trigger there.
-  v2-ci.yml: ['buzzsaw/queue/**']
-  v2-tests.yml: ['buzzsaw/queue/**']
+  v2-ci.yml: [tuna/v6, 'buzzsaw/queue/**']
+  v2-tests.yml: [tuna/v6, 'buzzsaw/queue/**']
   # Automated v4 -> v5 forward-merge cadence (#7297). Its only branch filter is
   # the `workflow_run` trigger, which names the line whose RELEASES it reacts
   # to — v4, the source of every top-up. v2 is sunset and cuts no releases to

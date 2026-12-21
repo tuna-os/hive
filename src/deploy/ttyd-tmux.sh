@@ -194,6 +194,17 @@ default_socket_candidates() {
   done
 }
 
+# AGENT_CLIENT_ENV is the whole environment of a tmux client this script runs
+# as an agent's user. ttyd, and so this script, has the hive's environment,
+# with the dashboard token (the owner credential on the dashboard API) and the
+# hub secret in it. A process running as the agent's user exposes its
+# environment to that agent in /proc/<pid>/environ, and the attach client lives
+# as long as the browser terminal is open. `env -i` runs as this script's user,
+# before su-exec, so no process owned by the agent ever holds those values.
+AGENT_CLIENT_ENV=("PATH=${PATH}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-C.UTF-8}")
+[ -n "${LC_ALL:-}" ] && AGENT_CLIENT_ENV+=("LC_ALL=${LC_ALL}")
+[ -n "${TZ:-}" ] && AGENT_CLIENT_ENV+=("TZ=${TZ}")
+
 # Per-agent UID isolation gives every agent its own uid (uid-map.json, written
 # by the entrypoint; the runtime copy is /var/run/hive/uid-map.json and the
 # durable one /data/.hive/uid-map.json). The socket lookup below walks every
@@ -282,12 +293,13 @@ socket_has_session() {
   local socket="$1"
   local owner_uid owner_gid owner_spec current_uid
   local run=()
+  socket_owner_allows_session "$socket" || return 1
   owner_uid=$(stat -c '%u' "$socket" 2>/dev/null || echo "")
   owner_gid=$(stat -c '%g' "$socket" 2>/dev/null || echo "")
   current_uid=$(id -u)
   if [ -n "$owner_uid" ] && [ "$owner_uid" != "$current_uid" ] && command -v su-exec >/dev/null 2>&1; then
     owner_spec="${owner_uid}:${owner_gid}"
-    run=(su-exec "$owner_spec")
+    run=(env -i "${AGENT_CLIENT_ENV[@]}" su-exec "$owner_spec")
   fi
   "${run[@]}" tmux -S "$socket" has-session -t "$SESSION" 2>/dev/null
 }
@@ -577,7 +589,7 @@ elif [ -n "$SOCK_OWNER_UID" ] && [ "$SOCK_OWNER_UID" != "$CURRENT_UID" ] && comm
   # not control, so it must not carry the hive process's environment (its
   # credentials included). Scrub it to the same minimal set the user-session
   # attach uses.
-  attach_with su-exec "$SOCK_OWNER_SPEC" env -i "PATH=${PATH}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-C.UTF-8}"
+  attach_with env -i "${AGENT_CLIENT_ENV[@]}" su-exec "$SOCK_OWNER_SPEC"
   exit $?
 else
   attach_with

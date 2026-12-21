@@ -1,0 +1,1 @@
+- Keep draft-first PR rows in `ActionableResult.PRs.DraftFirst` across webhook re-reads and patch replays so inbound PR events do not reset the ready-sweep settle window.

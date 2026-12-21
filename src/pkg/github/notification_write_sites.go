@@ -112,6 +112,7 @@ var notificationWriteSites = map[string]NotificationWriteSite{
 	"github.(*Client).planOrCreateIssue":                     {Class: NotificationClassAttention},
 	"github.(*Client).handleOneIssueRequestFrom":             {Class: NotificationClassAttention},
 	"github.(*Client).noteDuplicateGuardOnIssues":            {Class: NotificationClassAttention},
+	"github.(*Client).openRevertPR":                          {Class: NotificationClassAttention},
 	"github.(*Client).parkClankerPR":                         {Class: NotificationClassAttention},
 	"github.(*Client).closeClankerPR":                        {Class: NotificationClassAttention},
 	"github.(*Client).parkUnansweredNoPRIssue":               {Class: NotificationClassAttention},

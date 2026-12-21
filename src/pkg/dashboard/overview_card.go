@@ -892,7 +892,7 @@ func cardIssueVerdictBand(row cardIssueRow, v cardVerdict, in cardInputs) Overvi
 	r := item.Reason
 	code := "verdict:" + r
 	switch r {
-	case withheldReasonCooldown, withheldReasonFailureCooldown, withheldReasonRepoUnmintable, withheldReasonLiveGate:
+	case withheldReasonCooldown, withheldReasonFailureCooldown, withheldReasonRepoUnmintable, contributorAdmissionReasonOpenPRGuardRateLimited, withheldReasonLiveGate:
 		what := "In a cooldown"
 		if r == withheldReasonRepoUnmintable {
 			what = "Its repository is excluded after a GitHub App token mint failure"

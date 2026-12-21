@@ -68,8 +68,7 @@ const (
 	// bound on the calls one request can trigger.
 	selfServiceMaxReposEnv = "HIVE_HUB_SELFSERVICE_MAX_REPOS"
 	// selfServiceMaxReposDefault is the cap when the env is unset; it is the
-	// previous fixed cap, so behaviour does not change until an operator
-	// raises it.
+	// v6 fixed cap, so behaviour does not change until an operator raises it.
 	selfServiceMaxReposDefault = 20
 	// selfServiceMaxReposCeiling clamps a configured cap so a typo cannot turn
 	// one request into thousands of GitHub calls.
@@ -142,8 +141,8 @@ func selfServiceMaxRepos() int {
 	return min(positiveIntEnv(selfServiceMaxReposEnv, selfServiceMaxReposDefault), selfServiceMaxReposCeiling)
 }
 
-// selfServiceRequestBodyLimit bounds a registration body so the largest legal
-// body at the configured repo cap still fits.
+// selfServiceRequestBodyLimit bounds a registration or PATCH body so the
+// largest legal body at the configured repo cap still fits.
 func selfServiceRequestBodyLimit() int64 {
 	floor := int64(selfServiceMaxRequestBody)
 	perRepo := int64(selfServiceRequestBodyPerRepo)
@@ -704,7 +703,7 @@ func (s *HubServer) selfServiceRegisterCore(w http.ResponseWriter, r *http.Reque
 		return SelfServiceHive{}, "", false
 	}
 
-	now := time.Now().UTC()
+	now := s.selfService.clock().UTC()
 	// The cap is enforced again inside the store, under the lock that inserts
 	// the record: the count above ran before up to selfServiceMaxRepos() GitHub
 	// calls, so concurrent POSTs from one user could all have passed it.
