@@ -435,7 +435,7 @@ func (s *reachSpan) SetStatus(code codes.Code, description string) {
 	case codes.Ok:
 		s.status.Store(int32(codes.Ok))
 	case codes.Error:
-		if codes.Code(s.status.Load()) != codes.Ok {
+		if s.status.Load() != int32(codes.Ok) {
 			s.status.Store(int32(codes.Error))
 		}
 	}
@@ -445,7 +445,7 @@ func (s *reachSpan) SetStatus(code codes.Code, description string) {
 // End counts the error exactly once even if a defer and an explicit call both
 // End the span, then delegates.
 func (s *reachSpan) End(options ...trace.SpanEndOption) {
-	if s.ended.CompareAndSwap(false, true) && codes.Code(s.status.Load()) == codes.Error {
+	if s.ended.CompareAndSwap(false, true) && s.status.Load() == int32(codes.Error) {
 		recordReachError(s.component)
 	}
 	s.Span.End(options...)

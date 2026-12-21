@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hivecommons/hive/internal/testutil"
 	"github.com/hivecommons/hive/pkg/beads"
 )
 
@@ -76,6 +77,18 @@ func setupStalledPlan(t *testing.T, store *beads.Store, replans string) string {
 		t.Fatal(err)
 	}
 	return epic.ID
+}
+
+func waitForStallAge(t *testing.T, store *beads.Store, threshold time.Duration) {
+	t.Helper()
+	testutil.Eventually(t, time.Second, func() bool {
+		for _, bead := range SnapshotFromStore(store) {
+			if bead.ParentEpic != "" && time.Since(bead.UpdatedAt) >= threshold {
+				return true
+			}
+		}
+		return false
+	}, "child activity did not age past the stall threshold")
 }
 
 // oldStall is a threshold small enough that any real store timestamp (now)
@@ -236,7 +249,7 @@ func TestReplanLane_Run_PerformsReplan(t *testing.T) {
 	// Threshold of 0/nanosecond so the just-created child reads as stalled at now.
 	lane := NewReplanLane(map[string]*beads.Store{"m": store}, k, r, s,
 		ReplanLaneConfig{IntervalS: 1, Stall: StallConfig{StallThreshold: time.Nanosecond, MaxReplans: 3}}, nil)
-	time.Sleep(2 * time.Millisecond) // ensure now-updatedAt > threshold
+	waitForStallAge(t, store, time.Nanosecond)
 	if n := lane.Run(context.Background()); n != 1 {
 		t.Fatalf("expected 1 replan, got %d", n)
 	}
@@ -258,7 +271,7 @@ func TestReplanLane_SuppressesInactiveIssueSourceAndClearsAlert(t *testing.T) {
 		ReplanLaneConfig{IntervalS: 1, Stall: StallConfig{StallThreshold: time.Nanosecond, MaxReplans: 3}}, nil)
 	lane.SetActiveIssueRefs(map[string]struct{}{"gh-acme/widgets#8": {}}, map[string]struct{}{"acme/widgets": {}}, "acme")
 
-	time.Sleep(2 * time.Millisecond)
+	waitForStallAge(t, store, time.Nanosecond)
 	if n := lane.Run(context.Background()); n != 0 {
 		t.Fatalf("inactive source issue should not replan, got %d", n)
 	}
@@ -283,7 +296,7 @@ func TestReplanLane_FailsOpenWhenSourceRepoNotCovered(t *testing.T) {
 		ReplanLaneConfig{IntervalS: 1, Stall: StallConfig{StallThreshold: time.Nanosecond, MaxReplans: 3}}, nil)
 	lane.SetActiveIssueRefs(map[string]struct{}{}, map[string]struct{}{"other/repo": {}}, "acme")
 
-	time.Sleep(2 * time.Millisecond)
+	waitForStallAge(t, store, time.Nanosecond)
 	lane.Run(context.Background())
 	if len(s.alerts) != 1 {
 		t.Fatalf("repo with incomplete issue coverage should fail open and keep alert, got %+v", s.alerts)

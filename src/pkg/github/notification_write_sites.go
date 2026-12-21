@@ -111,7 +111,6 @@ var notificationWriteSites = map[string]NotificationWriteSite{
 	"github.(*Client).commentOnHumanFiledTwin":               {Class: NotificationClassAttention},
 	"github.(*Client).planOrCreateIssue":                     {Class: NotificationClassAttention},
 	"github.(*Client).handleOneIssueRequestFrom":             {Class: NotificationClassAttention},
-	"github.(*Client).parkClankerRequestedPR":                {Class: NotificationClassAttention},
 	"github.(*Client).openRevertPR":                          {Class: NotificationClassAttention},
 	"github.(*Client).noteDuplicateGuardOnIssues":            {Class: NotificationClassAttention},
 	"github.(*Client).parkClankerPR":                         {Class: NotificationClassAttention},
