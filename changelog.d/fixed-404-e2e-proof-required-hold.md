@@ -1,1 +1,1 @@
-- Every auto-merge lane now holds PRs labelled `e2e-proof-required` as well as `needs-e2e`, so escape-hatch PRs awaiting E2E proof are never merged early (#404).
+- Every auto-merge lane now waits for a successful `e2e-proof-gate` on PRs labelled `needs-e2e` or `e2e-proof-required`, regardless of CI-awareness settings, so escape-hatch PRs awaiting E2E proof are never merged early (#404).

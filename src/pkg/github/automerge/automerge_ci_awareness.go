@@ -226,15 +226,20 @@ func (c *Engine) currentCIAwarenessPolicy() CIAwarenessPolicy {
 // set with a reason when GitHub could not be read; the gate fails closed.
 func (c *Engine) ciAwarenessGate(ctx context.Context, owner, repo string, pr *gh.PullRequest, head string) (ciAwarenessVerdict, error) {
 	policy := c.currentCIAwarenessPolicy()
-	if !policy.Enabled || strings.TrimSpace(head) == "" {
+	if strings.TrimSpace(head) == "" {
 		return ciAwarenessVerdict{}, nil
 	}
 	if pr != nil {
-		if reason, err := c.e2eProofGateHoldReason(ctx, owner, repo, pr, head, policy); err != nil {
+		if reason, err := c.e2eProofGateHoldReason(ctx, owner, repo, pr, head); err != nil {
 			return ciAwarenessVerdict{Reason: prstage.CIAwarenessReasonUnreadable}, err
 		} else if reason != "" {
 			return ciAwarenessVerdict{Reason: reason}, nil
 		}
+	}
+	if !policy.Enabled {
+		return ciAwarenessVerdict{}, nil
+	}
+	if pr != nil {
 		if reason := mergeHoldMarkerReason(pr, policy); reason != "" {
 			return ciAwarenessVerdict{Reason: reason}, nil
 		}
@@ -251,21 +256,11 @@ func (c *Engine) ciAwarenessGate(ctx context.Context, owner, repo string, pr *gh
 
 // e2eProofGateHoldReason holds a labelled PR until its latest proof-gate check
 // on this head has completed successfully.
-func (c *Engine) e2eProofGateHoldReason(ctx context.Context, owner, repo string, pr *gh.PullRequest, head string, policy CIAwarenessPolicy) (string, error) {
+func (c *Engine) e2eProofGateHoldReason(ctx context.Context, owner, repo string, pr *gh.PullRequest, head string) (string, error) {
 	var heldLabel string
 	for _, l := range pr.Labels {
 		name := strings.ToLower(strings.TrimSpace(l.GetName()))
 		if name != "needs-e2e" && name != "e2e-proof-required" {
-			continue
-		}
-		heldByPolicy := false
-		for _, hold := range policy.HoldLabels {
-			if strings.EqualFold(name, strings.TrimSpace(hold)) {
-				heldByPolicy = true
-				break
-			}
-		}
-		if !heldByPolicy {
 			continue
 		}
 		if heldLabel == "" {

@@ -643,6 +643,21 @@ func TestCIAwarenessHoldMarkersAtTheMergeStep(t *testing.T) {
 			t.Fatalf("reason=%q err=%v merged=%v, want merge-hold:label:needs-e2e and no merge", reason, err, merged)
 		}
 	})
+	t.Run("e2e-proof-required label holds when ci awareness is disabled", func(t *testing.T) {
+		var merged []int
+		inner := newSelfAuthoredAutoMergeAPI(t, []selfAuthoredPR{{
+			number: 11, author: testHiveAppBotLogin, mergeableState: "clean", extraLabels: []string{"e2e-proof-required"},
+			statusState: "success", checkStatus: "completed", checkConclusion: "success",
+		}}, &merged)
+		defer inner.Close()
+		api := (&ciRunsFake{}).wrap(t, inner)
+		e := newAutoMergeSweepClient(api.URL)
+		enableCIAwareness(e, CIAwarenessPolicy{})
+		_, reason, err := e.trySweepSelfAuthoredPR(context.Background(), "widget", "acme", "widget", 11, true)
+		if reason != "merge-hold:label:e2e-proof-required" || err != nil || len(merged) != 0 {
+			t.Fatalf("reason=%q err=%v merged=%v, want merge-hold:label:e2e-proof-required and no merge", reason, err, merged)
+		}
+	})
 	for _, label := range []string{"needs-e2e", "e2e-proof-required"} {
 		t.Run(label+" label is released by a passing proof check", func(t *testing.T) {
 			var merged []int
