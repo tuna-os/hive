@@ -330,6 +330,11 @@ func TestTrustedAuthorPolicyHelpers(t *testing.T) {
 	if !defaults.Enabled || defaults.RequireRole != "merger" || !defaults.ExcludeLabels["hold"] {
 		t.Fatalf("currentTrustedAuthorPolicy defaults = %+v", defaults)
 	}
+	for _, label := range []string{"needs-e2e", "e2e-proof-required"} {
+		if defaults.ExcludeLabels[label] {
+			t.Errorf("trusted-author fallback excludes %s before the proof gate", label)
+		}
+	}
 	if decision := engine.trustedAuthorDecision("alice", "owner"); !decision.Allowed || decision.Role != "owner" {
 		t.Fatalf("trustedAuthorDecision = %+v, want allowed owner", decision)
 	}

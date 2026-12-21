@@ -2500,16 +2500,17 @@ and the Prow self-satisfy pass before it applies `lgtm` + `approved`. The gate
 
 | Reason | When |
 | --- | --- |
-| `merge-hold:label:<label>` | The PR carries a hold label (`hold_labels`, default `needs-e2e`). Stage 085. |
+| `merge-hold:label:<label>` | The PR carries a configured hold label; `needs-e2e` and `e2e-proof-required` always hold until `e2e-proof-gate` succeeds, even when `ci_awareness` is off or `hold_labels` is empty. Stage 085. |
 | `merge-hold:title:<marker>` | The title contains a hold marker (`hold_title_markers`, default "do not merge" / "do-not-merge", case-insensitive, so `[DO NOT MERGE]` holds). Stage 085. |
 | `ci-in-flight:<workflows>` | Any workflow run on the head SHA — or on the head branch, created after the head was pushed, from the PR's own head repository — is `queued`, `waiting`, `requested`, `pending` or `in_progress`, whatever its event (`pull_request`, `push`, `workflow_dispatch`, `schedule`, …). Stage 060 ("CI running"). |
 | `ci-failed-run:<workflow>=<conclusion>` | The **latest** run of any workflow on the head concluded `failure`, `cancelled`, `timed_out` or `startup_failure` (`block_on_failed_runs`, default on). A later green run of the same workflow on the same head clears it; a `pull_request_target` run GitHub's default block refused before any job is GitHub's refusal and does not count. |
 | `ci-runs-unreadable` / `ci-awareness-deferred` | GitHub refused the listing (fail closed, retried next pass), or GitHub is pacing the hive and the head's runs are not cached (no cold read under rate-limit caution). |
 
 `ignore_workflows` names workflows the gate neither waits for nor blocks on
-(a labeler, a stale-bot). `needs-e2e` is also in the default
-`contributor_lane.exclude_labels` and `trusted_authors.exclude_labels`, so
-those lanes stop it at admission as `label:needs-e2e` too.
+(a labeler, a stale-bot). `needs-e2e` and `e2e-proof-required` always wait at
+the merge step for a successful `e2e-proof-gate`, even when `ci_awareness` is
+off or `hold_labels` is empty. They are not admission excludes, so those lanes
+can proceed after the proof check passes.
 
 **Adaptive soak.** The contributor lane's soak stretches to how long the
 repository's CI usually takes. Per workflow the gate takes the `percentile`
