@@ -1,0 +1,1 @@
+- Spoke repository reconciliation now checks configured repositories on startup, daily, and on 404 responses to follow GitHub 301 renames into runtime config, automatically mark archived repositories inactive, and pause polling with a dashboard alert on persistent 404s ([#243](https://github.com/tuna-os/hive/issues/243)).

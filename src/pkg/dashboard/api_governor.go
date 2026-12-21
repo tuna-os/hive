@@ -452,6 +452,9 @@ func (s *Server) contributeAvailableRepos() []string {
 	s.statusMu.RLock()
 	if s.status != nil {
 		for _, repo := range s.status.Repos {
+			if repo.Inactive {
+				continue
+			}
 			name := repo.Full
 			if name == "" {
 				name = repo.Name
@@ -3585,6 +3588,7 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 	prevReporterTrustHold := s.deps.Config.GitHub.ReporterTrustHold
 	prevProject := s.deps.Config.Project
 	prevProject.Repos = append([]string(nil), prevProject.Repos...)
+	prevProject.InactiveRepos = append([]string(nil), prevProject.InactiveRepos...)
 	prevProject.RepoPolicies = cloneGovernorRepoPolicies(prevProject.RepoPolicies)
 	prevProject.LabelDrivenApprovalLabels = append([]string(nil), prevProject.LabelDrivenApprovalLabels...)
 	prevProject.LabelDrivenTrustedBots = append([]string(nil), prevProject.LabelDrivenTrustedBots...)
@@ -3605,7 +3609,7 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 		s.deps.Config.GitHub.ReporterTrustHold = prevReporterTrustHold
 		if s.deps.GHClient != nil {
 			s.deps.GHClient.SetOrg(prevOrg)
-			s.deps.GHClient.SetRepos(prevRepos)
+			s.deps.GHClient.SetRepos(s.deps.Config.Project.ActiveRepos())
 		}
 	}
 
@@ -3679,7 +3683,7 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 		}
 		s.deps.Config.Project.Repos = stripped
 		if s.deps.GHClient != nil {
-			s.deps.GHClient.SetRepos(stripped)
+			s.deps.GHClient.SetRepos(s.deps.Config.Project.ActiveRepos())
 		}
 	}
 
@@ -3767,6 +3771,9 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 		s.deps.Config.AutoMerge.SetCurrentBaseOverride(full, value)
 	}
 	s.deps.Config.PruneRepoPoliciesToWatched()
+	if s.deps.Config.Project.PruneInactiveRepos() && s.deps.GHClient != nil {
+		s.deps.GHClient.SetRepos(s.deps.Config.Project.ActiveRepos())
+	}
 
 	// Applied after the repo guards (which roll back on failure) so a rejected
 	// repo change cannot persist a cap edit that arrived in the same request.
@@ -3792,8 +3799,15 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 	if primaryRepoChanged && s.deps.AdvisoryResetFunc != nil {
 		go s.deps.AdvisoryResetFunc(primaryRepoForReset)
 	}
-	if s.deps.EnumerateFunc != nil {
-		go s.deps.EnumerateFunc()
+	if s.deps.OnReposUpdated != nil || s.deps.EnumerateFunc != nil {
+		go func() {
+			if s.deps.OnReposUpdated != nil {
+				s.deps.OnReposUpdated()
+			}
+			if s.deps.EnumerateFunc != nil {
+				s.deps.EnumerateFunc()
+			}
+		}()
 	}
 	reposDetail := auditDetail("section", "repos")
 	if body.RepoClankerRequested != nil {

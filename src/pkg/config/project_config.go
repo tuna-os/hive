@@ -9,12 +9,15 @@ import (
 )
 
 type ProjectConfig struct {
-	Org         string   `yaml:"org"`
-	Name        string   `yaml:"name"`
-	Repos       []string `yaml:"repos"`
-	AIAuthor    string   `yaml:"ai_author"`
-	PrimaryRepo string   `yaml:"primary_repo"`
-	OpenPRs     *bool    `yaml:"open_prs,omitempty"`
+	Org   string   `yaml:"org"`
+	Name  string   `yaml:"name"`
+	Repos []string `yaml:"repos"`
+	// InactiveRepos lists repos in Repos that hive stops polling (archived on
+	// GitHub). Maintained by the repo reconciler.
+	InactiveRepos []string `yaml:"inactive_repos,omitempty" json:"inactive_repos,omitempty"`
+	AIAuthor      string   `yaml:"ai_author"`
+	PrimaryRepo   string   `yaml:"primary_repo"`
+	OpenPRs       *bool    `yaml:"open_prs,omitempty"`
 	// PlainTextAgentFooter omits emoji from agent attribution footers.
 	PlainTextAgentFooter bool `yaml:"plain_text_agent_footer,omitempty" json:"plain_text_agent_footer,omitempty"`
 	// Forge selects the source forge for this project: "github" (default) or

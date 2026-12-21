@@ -283,7 +283,7 @@ func initGitHubAuth(ctx context.Context, cfg *config.Config, logger *slog.Logger
 		// Hooks (hold labels, #6203 repo pause, #6204 agent scope, and the
 		// rest) are installed by bootGitHub through configureGitHubClient, the
 		// same function every rebuild path uses (#9614).
-		out.Client = github.NewClientFromAppWithBotLogin(out.AppAuth, cfg.Project.Org, cfg.Project.Repos, logger, cfg.GitHub.BotLogin())
+		out.Client = github.NewClientFromAppWithBotLogin(out.AppAuth, cfg.Project.Org, cfg.Project.ActiveRepos(), logger, cfg.GitHub.BotLogin())
 		startDocsTokenRefresh(ctx, cfg, appKeyFile, logger)
 		startReviewerIdentity(ctx, cfg, out.Client, logger)
 		return out
@@ -295,7 +295,7 @@ func initGitHubAuth(ctx context.Context, cfg *config.Config, logger *slog.Logger
 	}
 	switch {
 	case ghToken != "":
-		out.Client = github.NewClient(ghToken, cfg.Project.Org, cfg.Project.Repos, logger, cfg.GitHub.ResolvedAPIURL()) // hooks: see the App branch above
+		out.Client = github.NewClient(ghToken, cfg.Project.Org, cfg.Project.ActiveRepos(), logger, cfg.GitHub.ResolvedAPIURL()) // hooks: see the App branch above
 		// PAT path only: introspect the token's granted scopes ONCE, here, so a
 		// too-narrow token is named at boot instead of surfacing hours later as
 		// a generic 403 inside an agent — or, worse, as an empty backlog that

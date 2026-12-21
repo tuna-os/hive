@@ -657,6 +657,21 @@ func runEvalCycle(
 		if !cfg.AllReposOffGitHub() {
 			dashSrv.ObserveGitHubEnumerate(err)
 		}
+		if rec := activeRepoReconciler.Load(); rec != nil {
+			if err != nil && github.IsHTTPNotFound(err) {
+				go rec.ReconcileRepos(context.WithoutCancel(ctx), rec.EffectiveActiveRepos())
+			} else if fresh != nil && len(fresh.NotFoundRepos) > 0 {
+				var gh []string
+				for _, repo := range fresh.NotFoundRepos {
+					if cfg.RepoOnGitHub(repo) {
+						gh = append(gh, repo)
+					}
+				}
+				if len(gh) > 0 {
+					go rec.ReconcileRepos(context.WithoutCancel(ctx), gh)
+				}
+			}
+		}
 		var ok bool
 		actionable, ok = actionableAfterGitHubEnumerate(cfg, fresh, err, logger)
 		if !ok {
