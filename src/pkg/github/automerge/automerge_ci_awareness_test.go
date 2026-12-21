@@ -665,7 +665,7 @@ func TestCIAwarenessHoldMarkersAtTheMergeStep(t *testing.T) {
 				number: 11, author: testHiveAppBotLogin, mergeableState: "clean", extraLabels: []string{label},
 				statusState: "success", checkStatus: "completed", checkConclusion: "success",
 				extraChecks: []map[string]string{{
-					"id": "2", "name": "e2e-proof-gate", "status": "completed", "conclusion": "success",
+					"name": "e2e-proof-gate", "status": "completed", "conclusion": "success",
 				}},
 			}}, &merged)
 			defer inner.Close()
