@@ -26,7 +26,7 @@ func TestSearchPaneRegisteredAsSection(t *testing.T) {
 		}
 	}
 	render := jsFunctionBody(t, html, "function renderRepos(repos)")
-	for _, want := range []string{"repoHealthEnsure(cardRepo);", "${pausedPill}${repoHealthSlotHTML(cardRepo)}</span>"} {
+	for _, want := range []string{"repoHealthEnsure(cardRepo);", "${pausedPill}${inactiveBadge}${repoHealthSlotHTML(cardRepo)}</span>"} {
 		if !strings.Contains(render, want) {
 			t.Errorf("renderRepos does not render the repo health badge in the card header: missing %q", want)
 		}

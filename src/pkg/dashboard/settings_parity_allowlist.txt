@@ -657,6 +657,7 @@ project.issue_filter.reporter_trust.trusted_associations[] # TODO #11854
 project.issue_filter.reporter_trust.trusted_logins[] # TODO #11854
 project.issue_filter.reporter_trust.untrusted_require_labels[] # TODO #11854
 project.issue_filter.require_labels[] # TODO #11854
+project.inactive_repos[] # repo reconciler run-state: archived repos marked inactive automatically, shown on repo cards; yaml-only (#243)
 project.label_driven_supersede_park_actors[] # TODO #11854
 project.paused_repos[].at # TODO #11854
 project.paused_repos[].by # TODO #11854
