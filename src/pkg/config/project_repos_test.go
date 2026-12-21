@@ -96,3 +96,44 @@ func TestProjectConfig_RenameRepo(t *testing.T) {
 		t.Fatalf("Repos = %v, want [installer]", p2.Repos)
 	}
 }
+
+func TestProjectConfig_InactiveRepoEmptyAndNilCases(t *testing.T) {
+	var nilProject *ProjectConfig
+	if nilProject.MarkRepoInactive("repo") ||
+		nilProject.MarkRepoActive("repo") ||
+		nilProject.PruneInactiveRepos() ||
+		nilProject.RenameRepo("old", "new") {
+		t.Fatal("inactive-repository helpers should not modify a nil project")
+	}
+
+	var empty ProjectConfig
+	if empty.IsRepoInactive("repo") || empty.IsRepoInactive("") {
+		t.Fatal("an empty project should not have inactive repositories")
+	}
+	if empty.ActiveRepos() != nil {
+		t.Fatalf("ActiveRepos = %v, want nil for an empty project", empty.ActiveRepos())
+	}
+	if empty.MarkRepoInactive("") || empty.MarkRepoActive("repo") ||
+		empty.PruneInactiveRepos() || empty.RenameRepo("", "new") ||
+		empty.RenameRepo("repo", "REPO") {
+		t.Fatal("empty or equivalent repo references should not modify the project")
+	}
+
+	p := ProjectConfig{Org: "tuna-os", Repos: []string{"hive"}}
+	active := p.ActiveRepos()
+	if !reflect.DeepEqual(active, p.Repos) {
+		t.Fatalf("ActiveRepos = %v, want %v", active, p.Repos)
+	}
+	active[0] = "changed"
+	if p.Repos[0] != "hive" {
+		t.Fatalf("ActiveRepos aliases configured repos: %v", p.Repos)
+	}
+
+	p.InactiveRepos = []string{"removed"}
+	if p.IsRepoInactive("") || p.IsRepoInactive("hive") {
+		t.Fatal("blank and unlisted repos should not be reported inactive")
+	}
+	if !p.PruneInactiveRepos() || len(p.InactiveRepos) != 0 {
+		t.Fatalf("PruneInactiveRepos should remove inactive repos absent from Repos: %v", p.InactiveRepos)
+	}
+}
