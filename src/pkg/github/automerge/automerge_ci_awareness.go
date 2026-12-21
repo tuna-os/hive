@@ -16,7 +16,7 @@ package automerge
 // relay and the Prow self-satisfy pass) and holds the merge when:
 //
 //   - a maintainer put a hold on the pull request itself: a hold label
-//     (default `needs-e2e`) or a title marker (default "do not merge",
+//     (default `needs-e2e`/`e2e-proof-required`) or a title marker (default "do not merge",
 //     case-insensitive) — reason `merge-hold:label:<l>` / `merge-hold:title:<m>`;
 //   - any workflow run on the head SHA, or on the head branch since the head
 //     was pushed, is queued, waiting or in progress, whatever its event

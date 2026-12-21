@@ -1500,7 +1500,7 @@ const DefaultContributorLaneSoakMinutes = 30
 
 // DefaultContributorLaneExcludeLabels is the contributor-lane exclude set when
 // auto_merge.contributor_lane.exclude_labels is unset.
-var DefaultContributorLaneExcludeLabels = []string{"hold", "do-not-merge", "needs-human", "blocked", "needs-rebase", "needs-e2e"}
+var DefaultContributorLaneExcludeLabels = []string{"hold", "do-not-merge", "needs-human", "blocked", "needs-rebase", "needs-e2e", "e2e-proof-required"}
 
 func (c ContributorLaneAutoMergeConfig) IsEnabled() bool {
 	return c.Enabled == nil || *c.Enabled
@@ -1641,7 +1641,7 @@ var KnownBotAuthors = []string{
 	"github-actions[bot]",
 }
 
-var DefaultTrustedAuthorExcludeLabels = []string{"hold", "do-not-merge", "needs-human", "needs-e2e"}
+var DefaultTrustedAuthorExcludeLabels = []string{"hold", "do-not-merge", "needs-human", "needs-e2e", "e2e-proof-required"}
 
 // TrustedBotAuthorSet returns the lower-cased membership set of bot logins the
 // self-authored sweep may merge. nil TrustedBotAuthors → DefaultTrustedBotAuthors;

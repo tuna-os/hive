@@ -29,8 +29,10 @@ func TestCIAwarenessDefaultsAreSafe(t *testing.T) {
 		t.Fatal("no workflow is ignored by default")
 	}
 	for name, set := range map[string][]string{"contributor_lane": DefaultContributorLaneExcludeLabels, "trusted_authors": DefaultTrustedAuthorExcludeLabels} {
-		if !slices.Contains(set, "needs-e2e") {
-			t.Errorf("%s default exclude labels %v lack needs-e2e", name, set)
+		for _, want := range []string{"needs-e2e", "e2e-proof-required"} {
+			if !slices.Contains(set, want) {
+				t.Errorf("%s default exclude labels %v lack %s", name, set, want)
+			}
 		}
 	}
 }
