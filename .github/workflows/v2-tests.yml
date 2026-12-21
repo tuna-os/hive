@@ -10,15 +10,16 @@ on:
   merge_group:
     types: [checks_requested]
   schedule:
-    # Hourly, at :30 — deliberately offset from coverage-hourly.yml's :00 run
-    # so the two scheduled nets alternate every half hour instead of firing
-    # together. This schedule is the post-merge safety net for the default
-    # branch (there is no push trigger; pull_request below is the real gate),
-    # and it is what keeps create-issue-on-failure armed. It ran every 15
-    # minutes until #4650: ~96 runs/day at ~3m15s each — ~5 runner-hours/day —
-    # almost all on an unchanged, already-gated SHA, while coverage-hourly
-    # re-ran the identical suite with the same floors every hour anyway.
-    - cron: '30 * * * *'
+    # Every 6 hours, at :13 — offset from refs-sweep (:00), ci-benchmark (:17),
+    # coverage-hourly (:23), cache-prune/v7-sync (:37) and quality-report (:53);
+    # no other workflow uses minute 13. This schedule is the
+    # safety net for the default branch (push and pull_request are the
+    # per-commit gates) and keeps create-issue-on-failure armed.
+    # It was hourly (and every 15 minutes until #4650), almost always on an
+    # unchanged, already-gated SHA; the required-context-scope job now also
+    # skips a scheduled run when this workflow already succeeded on the SHA
+    # (#400). Other events never skip.
+    - cron: '13 */6 * * *'
   workflow_dispatch:
   # Gate PRs, not just the cron. `go test ./pkg/...` runs nowhere else — v2-ci.yml
   # builds and vets but never runs the unit tests — so before this, a Go
@@ -80,13 +81,15 @@ env:
 
 # Cancel superseded PR runs only (#4623). A new push to a PR makes the
 # in-flight run's verdict irrelevant, so cancelling it is pure runner-minute
-# savings. Scheduled and workflow_dispatch runs must NEVER be cancelable:
-# the scheduled run feeds create-issue-on-failure (the merge-race/flake
-# auto-filer) — cancelling one blinds it for that window. Keying the non-PR
-# group on run_id gives every such run its own group, so they can neither
-# cancel each other nor queue behind one another.
+# savings. In-progress scheduled and workflow_dispatch runs are never
+# cancelled (cancel-in-progress is false for them): the scheduled run feeds
+# create-issue-on-failure (the merge-race/flake auto-filer). The non-PR group
+# is per workflow and ref (#400) for schedule and workflow_dispatch only, so those queue
+# instead of piling up. Push, merge_group and workflow_call runs keep a unique
+# run_id key: GitHub keeps one pending run per group, and a shared key would
+# drop the middle push's v2-tests verdict that stable promotion needs.
 concurrency:
-  group: ${{ inputs.integration_candidate && 'integration-tests' || github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  group: ${{ inputs.integration_candidate && 'integration-tests' || github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref || github.run_id }}
   cancel-in-progress: ${{ !inputs.integration_candidate && github.event_name == 'pull_request' }}
 
 # ── Sharding layout (#4118) ──────────────────────────────────────────────────
@@ -178,6 +181,9 @@ jobs:
     name: required context scope
     runs-on: ${{ !inputs.integration_candidate && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.HIVE_RUNNER_LABELS_OKE && fromJSON(vars.HIVE_RUNNER_OKE_SHARE || '0') >= (endsWith(github.run_id, '0') && 10 || endsWith(github.run_id, '1') && 20 || endsWith(github.run_id, '2') && 30 || endsWith(github.run_id, '3') && 40 || endsWith(github.run_id, '4') && 50 || endsWith(github.run_id, '5') && 60 || endsWith(github.run_id, '6') && 70 || endsWith(github.run_id, '7') && 80 || endsWith(github.run_id, '8') && 90 || 100) && vars.HIVE_RUNNER_LABELS_OKE || vars.HIVE_RUNNER_LABELS || '["ubuntu-latest"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       run-tests: ${{ steps.scope.outputs.run-tests }}
     steps:
@@ -186,12 +192,30 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.integration_candidate }}" = true ] &&
              { [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [[ "$GITHUB_REF" != refs/tags/hive-integration/* ]]; }; then
             echo "::error::Integration candidates require an explicitly dispatched immutable candidate tag"
             exit 1
+          fi
+          if [ "${{ github.event_name }}" = schedule ]; then
+            # Scheduled runs only: skip when a push run of this workflow (one
+            # that ran the suite, unlike a docs-only PR run) already succeeded on
+            # this SHA. A SHA with no green run still runs in full; an API
+            # failure also runs in full.
+            api_root="${GITHUB_API_URL:-https://api.github.com}"
+            ok=$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json" \
+              "${api_root}/repos/${GITHUB_REPOSITORY}/actions/workflows/v2-tests.yml/runs?head_sha=${SHA}&status=success&event=push&per_page=1" \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin).get("total_count",0))' 2>/dev/null || echo 0)
+            if [ "${ok:-0}" -gt 0 ]; then
+              echo "run-tests=false" >> "$GITHUB_OUTPUT"
+              echo "v2-tests already succeeded on ${SHA}; scheduled run skips the suite."
+            else
+              echo "run-tests=true" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
           fi
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "run-tests=true" >> "$GITHUB_OUTPUT"
