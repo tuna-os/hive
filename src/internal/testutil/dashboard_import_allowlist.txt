@@ -40,6 +40,8 @@ github.com/hivecommons/crux/kubejob
 github.com/hivecommons/crux/logread
 github.com/hivecommons/crux/logscrub
 github.com/hivecommons/crux/paneclass
+# proxy: shared-token peer checks use the proxy module's local socket owner lookup.
+github.com/hivecommons/crux/proxy
 github.com/hivecommons/crux/sandbox
 github.com/hivecommons/crux/skillreg
 github.com/hivecommons/crux/taskmcp

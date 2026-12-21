@@ -14,10 +14,8 @@ import (
 
 const (
 	dashboardImportPrefix = "github.com/hivecommons/hive/pkg/"
-	// dashboardCruxImportPrefix is the nested Crux module (hivecommons/hive#13536
-	// Stage 2): github.com/hivecommons/hive/crux is the runtime surface and
-	// github.com/hivecommons/hive/crux/<x> its packages. Each counts as one
-	// top-level dependency the same way pkg/<x> does.
+	// dashboardCruxImportPrefix is the external Crux module. Each top-level
+	// Crux package counts as one dependency the same way pkg/<x> does.
 	dashboardCruxImportPrefix = "github.com/hivecommons/crux"
 )
 
