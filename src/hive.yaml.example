@@ -12,6 +12,7 @@ project:
   repos:                                 # Repositories to manage
     - repo-one
     - repo-two
+  # inactive_repos: []                   # Repos paused automatically when archived on GitHub
   ai_author: your-bot-user               # Login agents author as. Leave unset on App-authenticated hives (the App bot is used). Never a maintainer's own login: Hive treats this account as itself and ignores its /hive commands.
   primary_repo: repo-one                 # Main repo for priority routing
   # plain_text_agent_footer: true       # Omit emoji from agent attribution footers (default: false)

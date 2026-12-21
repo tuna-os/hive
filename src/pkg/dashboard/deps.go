@@ -480,7 +480,10 @@ type Dependencies struct {
 	// disables recording, enforcement and the /api/claims routes.
 	IssueClaims *claims.Ledger
 	HookFire    func(context.Context, hooks.Payload)
-	CELTrigger  func(context.Context, celtrigger.NormalizedEvent, string)
+	// OnReposUpdated runs after the repo list is saved from the dashboard so
+	// the reconciler re-syncs and re-checks the new list.
+	OnReposUpdated func()
+	CELTrigger     func(context.Context, celtrigger.NormalizedEvent, string)
 	// RunBurndown optionally projects cheap convergence progress for one run
 	// detail page. It is intentionally absent from the list path; sources may
 	// need to inspect a graph or in-memory campaign state for the requested key.

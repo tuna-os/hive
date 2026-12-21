@@ -1501,6 +1501,10 @@ func (b *boot) wireBootClosures() {
 				b.syncMentionRuntime()
 				configureEscalationDispatcher(b.ctx, b.cfg, b.notifier, b.dashSrv.AgentAuditSink(), b.logger)
 			},
+			OnReposUpdated: func() {
+				b.syncRepoList()
+				activeRepoReconciler.Load().ReconcileAll(b.ctx)
+			},
 			EnumerateFunc: func() {
 				runEvalCycle(b.evalContext(), b.cfg, b.ghClient, b.gov, b.sched, b.agentMgr, b.dashSrv, b.notifier, b.beadStores, b.tokenCollector, b.metricsCollector, b.nousState, &b.lastActionable, &b.lastMergeVerdicts, b.advisoryStore, b.advisoryIssues, nil, b.approvalDesk, evalSourceEnumerate, b.logger)
 			},
@@ -1625,6 +1629,7 @@ func (b *boot) bootGitHubWith(deps bootGitHubDeps) {
 	// Long-lived consumers read the client through this provider, never a
 	// captured b.ghClient, so every rebuild reaches them (#9621).
 	b.publishGitHubClient(b.ghClient)
+	b.bootRepoReconciler()
 }
 
 // bootGovernor constructs the governor and scheduler, wires the prompt and
@@ -2868,7 +2873,7 @@ func (b *boot) bootStateWith(deps bootStateDeps) {
 		}
 		if b.saved.ConfigOverrides != nil {
 			applyConfigOverrides(b.cfg, b.saved.ConfigOverrides)
-			b.ghClient.SetRepos(b.cfg.Project.Repos)
+			b.syncRepoList()
 			b.observeWritebackRepos()
 			b.ghClient.SetHoldLabels(b.githubHoldLabels())
 			b.reconcileClankerModeEntries()
@@ -4563,7 +4568,7 @@ func (b *boot) bootWatchersWith(deps bootWatchersDeps) {
 		nextACMMLevel = b.cfg.ACMMLevelOrZero()
 
 		// Re-sync subsystems that cache config values
-		b.ghClient.SetRepos(b.cfg.Project.Repos)
+		b.syncRepoList()
 		// project.reference_repos: the file carries only the hand-written
 		// entries, so the derived ones are merged back now and re-listed
 		// from the request issues in the background (hivecommons/hive#18159).
@@ -4730,6 +4735,7 @@ func (b *boot) bootWatchersWith(deps bootWatchersDeps) {
 	// (hivecommons/hive#19561).
 	config.SetExternalChangeObserver(func(string) { b.configWatcher.Trigger() })
 	deps.startConfigWatcher(b.ctx, b.configWatcher)
+	b.startRepoReconcileLoop()
 
 	// Persist operator pause/resume into the on-disk config so it survives
 	// restarts and upgrades. Without this, a pod restart rebuilt every agent
@@ -7017,7 +7023,7 @@ func (b *boot) bootHeartbeatWith(deps bootHeartbeatDeps) {
 				// config-watcher reload path). The issue filter is cached the same
 				// way, so re-install it too — a hub-delivered filter must take
 				// effect on the next enumeration, not the next restart.
-				b.ghClient.SetRepos(b.cfg.Project.Repos)
+				b.syncRepoList()
 				b.observeWritebackRepos()
 				if b.metricsCollector != nil {
 					b.metricsCollector.SetProjectScope(b.cfg.Project.Org, metricsPrimaryRepo(b.cfg.Project), b.cfg.Project.Repos, b.cfg.EffectiveAIAuthor())

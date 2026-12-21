@@ -1926,7 +1926,10 @@ type ActionableResult struct {
 	Clusters            []IssueCluster               `json:"clusters,omitempty"`
 	TotalByRepo         map[string]RepoCounts        `json:"total_by_repo,omitempty"`
 	WorkBreakdownByRepo map[string]RepoWorkBreakdown `json:"work_breakdown_by_repo,omitempty"`
-	WorkDetailsByRepo   map[string]RepoWorkDetails   `json:"work_details_by_repo,omitempty"`
+	// NotFoundRepos lists configured repos whose fetch returned HTTP 404 this
+	// pass; the repo reconciler follows renames or raises an alert for them.
+	NotFoundRepos     []string                   `json:"not_found_repos,omitempty"`
+	WorkDetailsByRepo map[string]RepoWorkDetails `json:"work_details_by_repo,omitempty"`
 	// StaleRepos lists repos whose fetch GitHub refused transiently this pass
 	// (rate limit, 429, 5xx) and whose share of the result is the previous
 	// successful enumeration instead (enumerate_lastgood.go). Consumers must
@@ -2359,6 +2362,18 @@ func (c *Client) EnumerateActionable(ctx context.Context) (*ActionableResult, er
 	var lastFetchErr error
 	var staleRepos []string
 	var staleSince time.Time
+	var notFoundRepos []string
+	notFoundSeen := make(map[string]struct{})
+	recordNotFound := func(repo string, err error) {
+		if !IsHTTPNotFound(err) {
+			return
+		}
+		if _, dup := notFoundSeen[repo]; dup {
+			return
+		}
+		notFoundSeen[repo] = struct{}{}
+		notFoundRepos = append(notFoundRepos, repo)
+	}
 	// appendRepo folds one repo's enumeration into the aggregate; shared by
 	// the fresh path and the last-good substitution path so both produce the
 	// same shape.
@@ -2414,6 +2429,7 @@ func (c *Client) EnumerateActionable(ctx context.Context) (*ActionableResult, er
 			if !serveLastGood(repo, "issues", err) {
 				c.logger.Warn("failed to fetch issues", "repo", repo, "error", err)
 			}
+			recordNotFound(repo, err)
 			continue
 		}
 
@@ -2430,6 +2446,7 @@ func (c *Client) EnumerateActionable(ctx context.Context) (*ActionableResult, er
 				continue
 			}
 			c.logger.Warn("failed to fetch PRs", "repo", repo, "error", err)
+			recordNotFound(repo, err)
 			allIssues = append(allIssues, issues...)
 			holdItems = append(holdItems, held...)
 			continue
@@ -2538,6 +2555,7 @@ func (c *Client) EnumerateActionable(ctx context.Context) (*ActionableResult, er
 		Items:  holdItems,
 	}
 	result.TotalByRepo = totalByRepo
+	result.NotFoundRepos = notFoundRepos
 	result.WorkBreakdownByRepo = workBreakdownByRepo
 	result.WorkDetailsByRepo = workDetailsByRepo
 	result.StaleRepos = staleRepos

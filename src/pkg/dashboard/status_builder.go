@@ -2788,6 +2788,7 @@ func buildReposWithForge(cfg *config.Config, actionable *github.ActionableResult
 			PRs:                  prCount,
 			WorkBreakdown:        workBreakdown,
 			Mode:                 repoMode(govState, repoName, full),
+			Inactive:             cfg.Project.IsRepoInactive(repoName),
 			ActionableIssues:     issuesByRepo[repoName],
 			OpenPrs:              prsByRepo[repoName],
 			HeldIssues:           heldIssuesByRepo[repoName],

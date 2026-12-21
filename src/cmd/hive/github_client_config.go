@@ -73,7 +73,7 @@ func (b *boot) configureGitHubClient(client *github.Client) {
 // TestGitHubClientRebuildSitesUseSharedConstructor) is what keeps a rebuilt
 // client from starting life with fewer policy hooks than the one it replaces.
 func (b *boot) newConfiguredGitHubAppClient(auth *github.AppAuth) *github.Client {
-	client := github.NewClientFromAppWithBotLogin(auth, b.cfg.Project.Org, b.cfg.Project.Repos, b.logger, b.cfg.GitHub.BotLogin())
+	client := github.NewClientFromAppWithBotLogin(auth, b.cfg.Project.Org, b.cfg.Project.ActiveRepos(), b.logger, b.cfg.GitHub.BotLogin())
 	b.configureGitHubClient(client)
 	return client
 }
@@ -82,7 +82,7 @@ func (b *boot) newConfiguredGitHubAppClient(auth *github.AppAuth) *github.Client
 // newConfiguredGitHubAppClient: the boot constructor plus configureGitHubClient,
 // used when a config reload delivers a rotated github.token.
 func (b *boot) newConfiguredGitHubPATClient(token string) *github.Client {
-	client := github.NewClient(token, b.cfg.Project.Org, b.cfg.Project.Repos, b.logger, b.cfg.GitHub.ResolvedAPIURL())
+	client := github.NewClient(token, b.cfg.Project.Org, b.cfg.Project.ActiveRepos(), b.logger, b.cfg.GitHub.ResolvedAPIURL())
 	b.configureGitHubClient(client)
 	return client
 }
