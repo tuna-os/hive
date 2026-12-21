@@ -86,36 +86,35 @@ const (
 // has to carry a second copy of this vocabulary (the #6902 "one admission path"
 // rule applies to the WORDS as much as to the decisions).
 var withheldReasonLabels = map[string]string{
-	contributorAdmissionReasonOpenPRClaim:            "An open pull request already claims this issue",
-	contributorAdmissionReasonOpenPRLinked:           "An open pull request already links this issue (claim skipped)",
-	contributorAdmissionReasonOpenPRGuardRateLimited: "GitHub rate limit: the open-PR check is deferred until it resets",
-	contributorAdmissionReasonIssueClaim:             "Someone has claimed this issue; the claim expires on its own",
-	contributorAdmissionReasonMergedClaimStale:       "Fixed by a merged pull request; the issue is still open — close it or say what remains",
-	contributorAdmissionReasonMergedPRClaim:          "Fixed by a merged pull request; waiting for the issue to be closed",
-	contributorAdmissionReasonClosesOnNextRun:        "Waiting for the repository's workflow, which closes it after its next passing run",
-	contributorAdmissionReasonIssueChurn:             "Too many pull requests on one issue — needs maintainer triage",
-	contributorAdmissionReasonWorkflowBlocked:        "Workflow label: blocked",
-	contributorAdmissionReasonLabelSkipped:           "Contribute skip label",
-	contributorAdmissionReasonDependencyBlocked:      "A dependency is still open",
-	contributorAdmissionReasonDependencyUnknown:      "A dependency could not be resolved",
-	contributorAdmissionReasonOwnerGrace:             "Filed by an owner or maintainer moments ago; they claim first",
-	contributorAdmissionReasonCoveringPRStalled:      "The open pull request covering this issue has stalled — close it or take it over; the owner decides",
-	contributorAdmissionReasonHeld:                   "On hold: a maintainer put a hold label on this issue",
-	contributorAdmissionReasonAwaitingTriage:         "Waiting for maintainer triage (reporter trust)",
-	withheldReasonDisabledRepo:                       "Repository is disabled for contribution",
-	filterUnsupportedForge:                           "Repository forge is not supported for contributor work",
-	withheldReasonRepoUnmintable:                     "Repository excluded after a GitHub App token mint failure",
-	withheldReasonTracker:                            "Tracker / umbrella issue",
-	withheldReasonUmbrella:                           "Umbrella issue: the owner and the hive coordinate it, its children carry the work",
-	withheldReasonHumanOnly:                          "Owner-only: needs a person, not a contributor",
-	withheldReasonCooldown:                           "Completion cooldown",
-	withheldReasonNoWorkNeeded:                       "Previous no_work_needed verdict",
-	completionVerdictNeedsDecision:                   "Waiting on a maintainer decision",
-	withheldReasonFailureCooldown:                    "Failure cooldown",
-	withheldReasonInFlight:                           "Already in flight",
-	withheldReasonContributorFilter:                  "Rejected by a contributor filter",
-	withheldReasonAssignedToOther:                    "Assigned to another contributor",
-	withheldReasonLiveGate:                           "Live check refused this issue moments ago",
+	contributorAdmissionReasonOpenPRClaim:       "An open pull request already claims this issue",
+	contributorAdmissionReasonOpenPRLinked:      "An open pull request already links this issue (claim skipped)",
+	contributorAdmissionReasonIssueClaim:        "Someone has claimed this issue; the claim expires on its own",
+	contributorAdmissionReasonMergedClaimStale:  "Fixed by a merged pull request; the issue is still open — close it or say what remains",
+	contributorAdmissionReasonMergedPRClaim:     "Fixed by a merged pull request; waiting for the issue to be closed",
+	contributorAdmissionReasonClosesOnNextRun:   "Waiting for the repository's workflow, which closes it after its next passing run",
+	contributorAdmissionReasonIssueChurn:        "Too many pull requests on one issue — needs maintainer triage",
+	contributorAdmissionReasonWorkflowBlocked:   "Workflow label: blocked",
+	contributorAdmissionReasonLabelSkipped:      "Contribute skip label",
+	contributorAdmissionReasonDependencyBlocked: "A dependency is still open",
+	contributorAdmissionReasonDependencyUnknown: "A dependency could not be resolved",
+	contributorAdmissionReasonOwnerGrace:        "Filed by an owner or maintainer moments ago; they claim first",
+	contributorAdmissionReasonCoveringPRStalled: "The open pull request covering this issue has stalled — close it or take it over; the owner decides",
+	contributorAdmissionReasonHeld:              "On hold: a maintainer put a hold label on this issue",
+	contributorAdmissionReasonAwaitingTriage:    "Waiting for maintainer triage (reporter trust)",
+	withheldReasonDisabledRepo:                  "Repository is disabled for contribution",
+	filterUnsupportedForge:                      "Repository forge is not supported for contributor work",
+	withheldReasonRepoUnmintable:                "Repository excluded after a GitHub App token mint failure",
+	withheldReasonTracker:                       "Tracker / umbrella issue",
+	withheldReasonUmbrella:                      "Umbrella issue: the owner and the hive coordinate it, its children carry the work",
+	withheldReasonHumanOnly:                     "Owner-only: needs a person, not a contributor",
+	withheldReasonCooldown:                      "Completion cooldown",
+	withheldReasonNoWorkNeeded:                  "Previous no_work_needed verdict",
+	completionVerdictNeedsDecision:              "Waiting on a maintainer decision",
+	withheldReasonFailureCooldown:               "Failure cooldown",
+	withheldReasonInFlight:                      "Already in flight",
+	withheldReasonContributorFilter:             "Rejected by a contributor filter",
+	withheldReasonAssignedToOther:               "Assigned to another contributor",
+	withheldReasonLiveGate:                      "Live check refused this issue moments ago",
 }
 
 // withheldReasonLabel returns the operator-facing prose for a reason code,
@@ -265,7 +264,6 @@ func isConvergenceWithheldReason(reason string) bool {
 	switch reason {
 	case contributorAdmissionReasonOpenPRClaim,
 		contributorAdmissionReasonOpenPRLinked,
-		contributorAdmissionReasonOpenPRGuardRateLimited,
 		contributorAdmissionReasonIssueClaim,
 		contributorAdmissionReasonMergedClaimStale,
 		contributorAdmissionReasonMergedPRClaim,
@@ -513,10 +511,6 @@ func withheldFromAdmissionDecision(c withheldCandidate, d contributorAdmissionDe
 		if d.openPR.PRNumber > 0 {
 			item.Detail = fmt.Sprintf("Claim skipped: open pull request #%d already links this issue", d.openPR.PRNumber)
 		}
-		return item
-	case contributorAdmissionReasonOpenPRGuardRateLimited:
-		item := newWithheldItem(c, d.reason)
-		item.Detail = fmt.Sprintf("GitHub rate-limited the open-PR listing; dispatch deferred until %s", formatRunTime(d.openPR.RateLimitedUntil))
 		return item
 	case contributorAdmissionReasonMergedClaimStale:
 		item := newWithheldItem(c, d.reason)

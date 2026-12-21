@@ -1,0 +1,1 @@
+- golangci-lint now blocks new Go functions over 150 lines on v7; existing offenders remain allowlisted ([#320](https://github.com/hivecommons/hive/issues/320), per [#182](https://github.com/hivecommons/hive/issues/182)).

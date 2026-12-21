@@ -3186,26 +3186,6 @@ hive_ensure_terminal_signing_key() {
 }
 hive_ensure_terminal_signing_key
 
-# ── ttyd socket ──────────────────────────────────────────────────────────
-# ttyd is a writable terminal into every agent's session. On loopback TCP every
-# local user could connect to it, agents included, so its password had to be
-# on its command line (-c), and every user in the container can read that in
-# /proc/<pid>/cmdline. That password was the dashboard token, the owner
-# credential on the dashboard API. Instead ttyd listens on a unix socket in a
-# directory only this user (dev) can enter: the Node proxy and the Go
-# dashboard, both dev, reach it, and no agent user can, so no password is
-# needed. Exported before the Go binary and the Node proxy start, because
-# both connect to it. HIVE_TTYD_BIND keeps the old loopback/TCP mode for an
-# operator who sets it on purpose.
-if [ -z "${HIVE_TTYD_BIND:-}" ] && [ -z "${HIVE_TTYD_SOCKET:-}" ]; then
-  if _ttyd_dir="$(mktemp -d /tmp/hive-ttyd.XXXXXXXX)" && chmod 700 "$_ttyd_dir"; then
-    HIVE_TTYD_SOCKET="${_ttyd_dir}/ttyd.sock"
-    export HIVE_TTYD_SOCKET
-  else
-    echo "[entrypoint] ERROR: could not create a private directory for the ttyd socket; the browser terminal is disabled" >&2
-  fi
-fi
-
 # Per-boot attach key for user-session terminals. ttyd listens on loopback and
 # its credential (when any) is on its command line, which a session uid can
 # read in /proc, so session attaches are gated instead by a per-session token
@@ -3337,21 +3317,6 @@ cd /opt/hive/proxy && node server.js &
 PROXY_PID=$!
 
 TTYD_PORT="${HIVE_TTYD_PORT:-7681}"
-# SECURITY: ttyd is a WRITABLE terminal into the container that holds the GitHub
-# credentials, so it must NEVER be reachable directly — the only path to it is
-# the Node proxy's /terminal route (or the Go dashboard's), which authenticates
-# first (cookie on hosted hives, ?token= on self-hosted).
-#
-# By default it listens on the unix socket HIVE_TTYD_SOCKET (see "ttyd socket"
-# above): -i with a path ending in .sock. Only dev can enter its directory, so
-# neither the pod network nor an agent user can connect, and ttyd runs without
-# a credential: there is nothing secret on its command line.
-#
-# With HIVE_TTYD_BIND set, ttyd listens on that address and port as before and
-# is credentialed when a dashboard token is available. Any local user can then
-# read that credential from /proc/<pid>/cmdline, so set HIVE_TTYD_CREDENTIAL to
-# a value that is not the dashboard token if you need this mode.
-TTYD_BIND="${HIVE_TTYD_BIND:-}"
 # The ttyd launch. The transport was decided and exported above (before the
 # Go binary and the proxy started); this half only renders the flags.
 TTYD_CRED=""
@@ -3403,7 +3368,6 @@ echo "[entrypoint] Starting ttyd on ${TTYD_DESC}"
 # (`trap ':' HUP`) keeps the loop alive the same way, but a caught signal
 # resets to its default disposition on exec, so ttyd's children see SIGHUP.
 TTYD_RESPAWN_DELAY_SECS=5
-TTYD_PID=""
 (
   trap ':' HUP
   while true; do

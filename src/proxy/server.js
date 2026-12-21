@@ -6,7 +6,6 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { installOutputLog } from './output_log.js';
-import { peerIsAgentUser } from './peer_uid.js';
 
 // Keep everything this proxy prints as the "proxy" log source (#11944); it
 // still goes to the container's stdout/stderr unchanged.
@@ -25,17 +24,14 @@ const TTYD_PORT = parseInt(process.env.HIVE_TTYD_PORT || '7681', 10);
 // /proc/<ttyd-pid>/cmdline). HIVE_TTYD_BIND forces the legacy TCP mode with
 // the credential below; HIVE_TTYD_TRANSPORT is the entrypoint's exported
 // decision so this proxy and the Go dashboard pick the same transport.
-const TTYD_TRANSPORT = (process.env.HIVE_TTYD_TRANSPORT || '').trim();
-const TTYD_SOCKET = (process.env.HIVE_TTYD_SOCKET || '/var/run/hive/ttyd.sock').trim();
-const HAS_TTYD_SOCKET_OVERRIDE = Boolean((process.env.HIVE_TTYD_SOCKET || '').trim());
-const TTYD_SOCKET_MODE = !process.env.HIVE_TTYD_BIND
-  && (TTYD_TRANSPORT === 'socket' || (!TTYD_TRANSPORT && HAS_TTYD_SOCKET_OVERRIDE));
+const TTYD_SOCKET_MODE = !process.env.HIVE_TTYD_BIND && process.env.HIVE_TTYD_TRANSPORT === 'socket';
+const TTYD_SOCKET = process.env.HIVE_TTYD_SOCKET || '/var/run/hive/ttyd.sock';
 // In socket mode the target is an OBJECT carrying socketPath: a string target
 // is URL-parsed on its way to the proxy engine, which drops the socket path
 // and dials TCP instead. The object form reaches http.request's options
 // verbatim, for both requests and websocket upgrades.
 const TTYD_TARGET = TTYD_SOCKET_MODE
-  ? { socketPath: TTYD_SOCKET, protocol: 'http:', host: 'localhost' }
+  ? { socketPath: TTYD_SOCKET }
   : `http://127.0.0.1:${TTYD_PORT}`;
 const DASHBOARD_TOKEN = process.env.HIVE_DASHBOARD_TOKEN || '';
 // The basic-auth credential ttyd itself was started with — the same precedence
@@ -1083,14 +1079,6 @@ app.use((req, res, next) => {
   // to a verified owner — including GET /api/config/download, which returns
   // the raw hive.yaml verbatim (issue #7695).
   req.hiveTokenVerified = bearerTokenMatches(req.headers.authorization);
-  // The token is the owner credential. From a process running as an agent's
-  // user it is refused: see peer_uid.js. The Authorization header is dropped
-  // too, or the Go API would accept the same bearer from this proxy.
-  if (req.hiveTokenVerified && peerIsAgentUser(req.socket)) {
-    console.warn(`[SECURITY] dashboard token presented by an agent user from ${req.socket.remoteAddress}:${req.socket.remotePort}; refused`);
-    req.hiveTokenVerified = false;
-    delete req.headers.authorization;
-  }
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
     if (PUBLIC_POST_PATHS.some(p => req.url.startsWith(p))) return next();
     if (PUBLIC_EXACT_POST_PATHS.includes(req.url.split('?')[0])) return next();

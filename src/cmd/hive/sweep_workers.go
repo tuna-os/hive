@@ -219,9 +219,6 @@ func (b *boot) sweepJobs() []sweepJob {
 	// Initialize shared hook state before any worker starts.
 	gfi, first, coverage, notify := b.gfiState(), b.firstTimerState(), b.rfcCoverageState(), b.rfcNotifyState()
 	var unparkLast time.Time
-	// revertSheriffLast spaces the revert sheriff (tuna-os pilot), which
-	// rides the red_main job.
-	var revertSheriffLast time.Time
 	sharedCIIssues := github.NewSharedCIIssueTracker()
 	return []sweepJob{
 		{"automerge", fixed(autoMergeSweepInterval), sweepEssential, func(ctx context.Context, gh *github.Client, cfg *config.Config) {
@@ -248,9 +245,6 @@ func (b *boot) sweepJobs() []sweepJob {
 		}},
 		{"red_main", fixed(redMainSweepInterval), sweepUnstick, func(ctx context.Context, gh *github.Client, cfg *config.Config) {
 			runRedMainSweepIfDue(ctx, gh, nil, b.logger)
-			// The revert sheriff (tuna-os pilot) reads the red-main tracker,
-			// so it runs right after red_main in the same pass.
-			runRevertSheriffSweepIfDue(ctx, gh, cfg, b.dashSrv, &revertSheriffLast, b.logger)
 		}},
 		// Reads the last snapshot; files a [shared-ci] issue for a check
 		// failing across a repository when no agent has.

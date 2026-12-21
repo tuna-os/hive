@@ -123,7 +123,6 @@ Documentation for the current Hive line (branch `v5`; the code and docs live und
 - [Agent self-healing watchdog](agent-watchdog.md) — **Observe mode by default:** diagnose stalled/crashing agents and review proposed restarts before enabling repair.
 - [Audit log format](audit-log.md) — parse action records, actors, targets, and rotation limits; lookback varies with log volume.
 - [Per-repo agent pause](repo-pause.md) — pause one repository, understand enforcement, and see what reads/operator actions remain allowed.
-- [Revert sheriff (tuna-os pilot)](revert-sheriff.md) — opt-in `revert_sheriff`: when a merge turns a required check red on the default branch, find that merge, re-run its failing job once to rule out a flake, and in `propose` mode open a held `hive/revert` + `fixes-main` revert PR; shadow mode, gates and limits.
 - [Token-access audit log](token-access-log.md) — **Owner reference:** inspect credential-access records and understand retention and coverage gaps.
 - [Per-repo agents](per-repo-agents.md) — scope specialists to repositories, preserve operator-owned scopes, and understand enforcement limits.
 

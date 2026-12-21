@@ -194,49 +194,6 @@ default_socket_candidates() {
   done
 }
 
-# AGENT_CLIENT_ENV is the whole environment of a tmux client this script runs
-# as an agent's user. ttyd, and so this script, has the hive's environment,
-# with the dashboard token (the owner credential on the dashboard API) and the
-# hub secret in it. A process running as the agent's user exposes its
-# environment to that agent in /proc/<pid>/environ, and the attach client lives
-# as long as the browser terminal is open. `env -i` runs as this script's user,
-# before su-exec, so no process owned by the agent ever holds those values.
-AGENT_CLIENT_ENV=("PATH=${PATH}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-C.UTF-8}")
-[ -n "${LC_ALL:-}" ] && AGENT_CLIENT_ENV+=("LC_ALL=${LC_ALL}")
-[ -n "${TZ:-}" ] && AGENT_CLIENT_ENV+=("TZ=${TZ}")
-
-# AGENT_UID_MAP is the table entrypoint.sh writes (root-owned) before any agent
-# starts: agent name -> the uid that agent runs as.
-AGENT_UID_MAP="${HIVE_UID_MAP_RUNTIME:-/var/run/hive/uid-map.json}"
-
-# socket_owner_agent UID prints the agent the uid map gives UID to, or nothing
-# when that uid is not an agent's. With no map there are no per-agent uids and
-# it prints nothing. A map that exists but cannot be read is an error (exit 2):
-# the caller then cannot tell whose server a socket is.
-socket_owner_agent() {
-  [ -e "$AGENT_UID_MAP" ] || return 0
-  python3 -c 'import json, sys
-agents = json.load(open(sys.argv[1])).get("agents") or {}
-for name, uid in agents.items():
-    if str(uid) == sys.argv[2]:
-        print(name)
-        break' "$AGENT_UID_MAP" "$1" 2>/dev/null || return 2
-}
-
-# socket_may_serve_session SOCKET: a server that runs as an agent's uid answers
-# for that agent's own session (hive-<agent>) and for no other name. Every
-# agent owns /tmp/tmux-<its uid>/ and can start a server there under any socket
-# and session name it likes, and the lookup below takes the first match in
-# directory order. Without this check an agent could stand in for another
-# agent's terminal, or for a user session, and read what the operator types
-# there. The hive's own servers (this script's uid) and uids the map does not
-# name are not agents' and are left to the checks that follow.
-socket_may_serve_session() {
-  local socket="$1" owner_uid owner_agent
-  owner_uid=$(stat -c '%u' "$socket" 2>/dev/null || echo "")
-  [ "$owner_uid" = "$(id -u)" ] && return 0
-  owner_agent=$(socket_owner_agent "$owner_uid") || return 1
-  [ -z "$owner_agent" ] || [ "hive-${owner_agent}" = "$SESSION" ]
 # Per-agent UID isolation gives every agent its own uid (uid-map.json, written
 # by the entrypoint; the runtime copy is /var/run/hive/uid-map.json and the
 # durable one /data/.hive/uid-map.json). The socket lookup below walks every
@@ -325,13 +282,12 @@ socket_has_session() {
   local socket="$1"
   local owner_uid owner_gid owner_spec current_uid
   local run=()
-  socket_may_serve_session "$socket" || return 1
   owner_uid=$(stat -c '%u' "$socket" 2>/dev/null || echo "")
   owner_gid=$(stat -c '%g' "$socket" 2>/dev/null || echo "")
   current_uid=$(id -u)
   if [ -n "$owner_uid" ] && [ "$owner_uid" != "$current_uid" ] && command -v su-exec >/dev/null 2>&1; then
     owner_spec="${owner_uid}:${owner_gid}"
-    run=(env -i "${AGENT_CLIENT_ENV[@]}" su-exec "$owner_spec")
+    run=(su-exec "$owner_spec")
   fi
   "${run[@]}" tmux -S "$socket" has-session -t "$SESSION" 2>/dev/null
 }
@@ -617,7 +573,11 @@ if [ "$IS_USER_SESSION" -eq 1 ]; then
   attach_with su-exec "$SOCK_OWNER_SPEC" env -i "PATH=${PATH}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-C.UTF-8}"
   exit $?
 elif [ -n "$SOCK_OWNER_UID" ] && [ "$SOCK_OWNER_UID" != "$CURRENT_UID" ] && command -v su-exec >/dev/null 2>&1; then
-  attach_with env -i "${AGENT_CLIENT_ENV[@]}" su-exec "$SOCK_OWNER_SPEC"
+  # The tmux client runs as the agent's uid, a uid whose process the hive does
+  # not control, so it must not carry the hive process's environment (its
+  # credentials included). Scrub it to the same minimal set the user-session
+  # attach uses.
+  attach_with su-exec "$SOCK_OWNER_SPEC" env -i "PATH=${PATH}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-C.UTF-8}"
   exit $?
 else
   attach_with

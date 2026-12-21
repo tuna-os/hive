@@ -15,7 +15,7 @@ package hub
 //     ownership checks (GET /repos/{owner}/{repo}, and GET /user for the
 //     github-user-token proof) at create and PATCH.
 //   - Every write carries an ETag precondition check inside the store lock, so
-//     two operators editing at once get 412, never a silent overwrite.
+//     two operators acting at once get 412, never a silent overwrite.
 
 import (
 	"bytes"

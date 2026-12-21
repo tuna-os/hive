@@ -112,24 +112,6 @@ jobs:
           git rev-parse --verify "${HEAD_SHA}^{commit}" >/dev/null
           git rev-parse --verify "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}" >/dev/null
 
-      # Fork sync PRs (tuna-os): a merge-method/merge PR into a tuna/* fork
-      # line carries upstream hivecommons/hive v6 commits unchanged. Upstream
-      # already ran this gate on them, under their authors' own sign-offs, so
-      # they count as landed like default-branch commits. Commits authored in
-      # the fork are not reachable from upstream v6 and are still checked.
-      - name: Treat upstream v6 history as landed on fork sync PRs
-        id: upstream
-        if: >-
-          github.repository != 'hivecommons/hive'
-          && startsWith(github.event.pull_request.base.ref, 'tuna/')
-          && contains(github.event.pull_request.labels.*.name, 'merge-method/merge')
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --filter=blob:none https://github.com/hivecommons/hive.git \
-            "+refs/heads/v6:refs/remotes/upstream/v6"
-          git rev-parse --verify "refs/remotes/upstream/v6^{commit}" >/dev/null
-          echo "landed=refs/remotes/upstream/v6" >> "$GITHUB_OUTPUT"
-
       - name: Check sign-off attribution across the PR's commits
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -140,17 +122,18 @@ jobs:
           # them and the gate would re-flag bot/other-author sign-offs that
           # already passed on their own v5 PRs (the same reason the script
           # hardcodes the v4 exclusion). Include v5's landed line too.
-          LANDED_REFS: origin/${{ github.event.repository.default_branch }} origin/v5 ${{ steps.upstream.outputs.landed }}
+          LANDED_REFS: origin/${{ github.event.repository.default_branch }} origin/v5
           # contents: read (workflow permissions) also covers the commit
           # author-login lookup in lib-dco-identity.sh. Tokenless, that call
           # is rate-limited from the runner's shared IP and returns nothing,
           # which used to degrade the verdict to a pass on a different
           # person's sign-off (#21119, the squash of #21104).
           GITHUB_TOKEN: ${{ github.token }}
-          # The hive labels a PR whose head mixes the contributor's commits
-          # with self-signed fixes from a trusted role or merger (#12897,
-          # #24908) and merges it with a merge commit; the script then accepts
-          # a commit authored and signed off by its own author, bot or human
+          # The hive labels a PR whose head mixes authors — its own
+          # self-signed fix commits beside the contributor's (#12897), or a
+          # trusted merger's self-signed fix on someone else's PR (#24908) —
+          # and merges it with a merge commit; the script then accepts a
+          # commit authored and signed off by its own author, bot or human
           # (and nothing else) because nothing is squashed. Labels need
           # triage on the repo, so a contributor cannot set this themselves.
           PR_MERGE_METHOD: ${{ contains(github.event.pull_request.labels.*.name, 'merge-method/merge') && 'merge' || '' }}

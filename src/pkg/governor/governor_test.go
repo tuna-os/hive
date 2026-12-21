@@ -252,7 +252,10 @@ func TestEvaluate_ExpiredCadenceIsDue(t *testing.T) {
 	g := New(cfg, agents, testLogger())
 
 	g.Evaluate(15, 0, 0, 0)
-	g.RecordKickForRepoAt("worker", "", time.Now().Add(-5*time.Millisecond))
+	g.RecordKick("worker")
+
+	// Wait longer than the 1ms cadence.
+	time.Sleep(5 * time.Millisecond)
 
 	due := g.Evaluate(15, 0, 0, 0)
 	found := false
@@ -284,6 +287,7 @@ func TestEvaluate_PausedAgentNeverDue(t *testing.T) {
 	}
 	g := New(cfg, agents, testLogger())
 
+	time.Sleep(5 * time.Millisecond)
 	due := g.Evaluate(15, 0, 0, 0)
 
 	for _, a := range due {
@@ -390,10 +394,10 @@ func TestRecordKick_OverwritesPreviousKick(t *testing.T) {
 	cfg, agents := standardConfig("agent-b")
 	g := New(cfg, agents, testLogger())
 
-	first := time.Now().Add(-time.Second)
-	g.mu.Lock()
-	g.state.LastKick["agent-b"] = first
-	g.mu.Unlock()
+	g.RecordKick("agent-b")
+	first := g.GetState().LastKick["agent-b"]
+
+	time.Sleep(2 * time.Millisecond)
 	g.RecordKick("agent-b")
 	second := g.GetState().LastKick["agent-b"]
 

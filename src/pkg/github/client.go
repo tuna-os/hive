@@ -31,7 +31,6 @@ import (
 	"github.com/hivecommons/hive/pkg/issueclaim"
 	"github.com/hivecommons/hive/pkg/prgate"
 	"github.com/hivecommons/hive/pkg/redmain"
-	"github.com/hivecommons/hive/pkg/revertsheriff"
 	"github.com/hivecommons/hive/pkg/review"
 	"github.com/hivecommons/hive/pkg/spekmarker"
 	"github.com/hivecommons/hive/pkg/stageengine"
@@ -445,10 +444,6 @@ type Client struct {
 	// hivecommons/hive#13645). Guarded by openHeldMu.
 	openHeld   openHeldPRState
 	openHeldMu sync.Mutex
-	// revertSheriff holds the revert sheriff's cases (revert_sheriff.go);
-	// created once by revertSheriffLedger.
-	revertSheriff     *revertsheriff.Ledger
-	revertSheriffOnce sync.Once
 	// sharedCIRerunForbidden records when the App was last refused a rerun in
 	// a repo (403 "Resource not accessible by integration"), keyed
 	// "owner/repo". Guarded by sharedCIRerunMu.
