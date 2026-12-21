@@ -18,6 +18,7 @@
 # output (hivecommons/hive#11942).
 # mergelane: serialized lane state view reads the merge-lane store (hivecommons/hive#10892).
 # crux/agent: the v6 Spek hub executor (spek_hub_executor.go) launches headless agents through crux/agent Headless*/UIDMap/proxy-env helpers; counted by the crux boundary ratchet (hivecommons/hive#14340 forward-merge), follow-up to lift those leaves onto crux.
+# crux/proxy: dashboard shared-token checks use Crux's loopback socket UID lookup to reject tokens held by agent users.
 # crux/logscrub: pkg/logscrub moved into the Crux module with the cut (hivecommons/hive#13950).
 # search: GET /api/repos/{owner}/{repo}/health serves the report-only repo health score the search indexer computes (search.Health), wired through a setter so the dashboard never builds or walks the index (hivecommons/hive#14638).
 # search: GET /api/search reads the portfolio search Backend the indexer publishes; pkg/search is a leaf (no dashboard deps) (hivecommons/hive#14637).
@@ -71,6 +72,7 @@ github.com/hivecommons/crux/kubejob
 github.com/hivecommons/crux/logread
 github.com/hivecommons/crux/logscrub
 github.com/hivecommons/crux/paneclass
+github.com/hivecommons/crux/proxy
 github.com/hivecommons/crux/sandbox
 github.com/hivecommons/crux/skillreg
 github.com/hivecommons/crux/taskmcp
