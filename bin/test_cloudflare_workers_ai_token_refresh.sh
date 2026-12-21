@@ -30,7 +30,10 @@ printf '# keep this comment\nOTHER_SETTING=kept\n' > "$TMP/oauth.env"
 chmod 600 "$TMP/oauth.env"
 output="$(FAKE_CF_CREDENTIALS="$TMP/credentials.json" python3 "$ROOT/bin/cloudflare-workers-ai-token-refresh.py" --config "$TMP/oauth.env" --cf-command "$TMP/cf")"
 [[ "$output" == *"Updated Cloudflare Workers AI credentials"* ]]
-! grep -q 'oauth.fresh-token' <<< "$output"
+if grep -q 'oauth.fresh-token' <<< "$output"; then
+  echo "OAuth token leaked in refresh output" >&2
+  exit 1
+fi
 python3 - "$TMP/oauth.env" <<'PY'
 import os
 import stat
@@ -58,6 +61,9 @@ if FAKE_CF_FAIL=1 FAKE_CF_CREDENTIALS="$TMP/credentials.json" python3 "$ROOT/bin
   exit 1
 fi
 cmp "$TMP/failure.expected" "$TMP/failure.env"
-! grep -q 'old.token' "$TMP/failure.err"
+if grep -q 'old.token' "$TMP/failure.err"; then
+  echo "existing token leaked in refresh error" >&2
+  exit 1
+fi
 
 echo "Cloudflare Workers AI token refresh tests passed"
