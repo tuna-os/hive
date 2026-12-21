@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/proxy"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/proxy"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/reviewfeedback"
@@ -187,7 +187,10 @@ func recordRefusedReviewReply(store *reviewfeedback.Store, owner func(repo strin
 		r.Number = n
 	}
 	key := reviewfeedback.Key(r.Repo, r.Number)
-	err := store.RecordBlockedReply(key, reviewfeedback.ReplyDraft{InReplyTo: r.InReplyTo, Body: r.Body, Agent: r.Agent, At: r.At, Reason: r.Reason, Transient: r.Transient})
+	// The draft is quoted in a public needs-human note, so it is redacted
+	// before it is stored: a credential-bearing draft never reaches the
+	// store or the note (GHSA-5jfc-9x64-jv63).
+	err := store.RecordBlockedReply(key, reviewfeedback.ReplyDraft{InReplyTo: r.InReplyTo, Body: reviewfeedback.RedactReplyBody(r.Body, r.Reason), Agent: r.Agent, At: r.At, Reason: r.Reason, Transient: r.Transient})
 	if err != nil {
 		logger.Warn("review feedback: refused reply not kept for the needs-human note", "repo", r.Repo, "pr", r.Number, "agent", r.Agent, "error", err)
 		return
@@ -415,6 +418,7 @@ func (s reviewFeedbackSweep) run(ctx context.Context, parse func(key string) (re
 		n = len(keys)
 	}
 	res.NextCursor = (start + n) % len(keys)
+	busyAgents := map[string]error{}
 	for i := 0; i < n; i++ {
 		key := keys[(start+i)%len(keys)]
 		repo, number, ok := parse(key)
@@ -490,14 +494,17 @@ func (s reviewFeedbackSweep) run(ctx context.Context, parse func(key string) (re
 				}
 				continue
 			}
+			if busyErr, busy := busyAgents[route.Agent]; busy {
+				logSweepKickUndeliverable(ctx, s.Logger, "review feedback: kick undeliverable, retrying next pass", repo, number, route.Agent, busyErr)
+				continue
+			}
 			prov := reviewfeedback.Authorship(route.Agent, fb.AuthorLogin, fb.Body)
 			brief := reviewfeedback.BuildBriefWithRules(repo, number, fb.HeadRef, s.WritingGuide, prov, d.Items, recorded, s.Rules != nil)
 			if err := s.Kicker.Kick(route.Agent, brief); err != nil {
-				level := slog.LevelWarn
-				if isSharedPoolBusyErr(err) {
-					level = slog.LevelInfo
+				if isKickBackpressureErr(err) {
+					busyAgents[route.Agent] = err
 				}
-				s.Logger.Log(ctx, level, "review feedback: kick undeliverable, retrying next pass", "repo", repo, "pr", number, "agent", route.Agent, "error", err)
+				logSweepKickUndeliverable(ctx, s.Logger, "review feedback: kick undeliverable, retrying next pass", repo, number, route.Agent, err)
 				continue
 			}
 			if err := s.Store.RecordKickRouted(key, d.Items, fb.HeadSHA, route.Agent, s.Now); err != nil {

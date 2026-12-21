@@ -705,6 +705,7 @@ func EvaluateCommitCI(ctx context.Context, client *gh.Client, owner, repo, sha s
 		}
 	}
 
+	var pendingReporting []*gh.CheckRun
 	// checkRunsForPR above already dropped the foreign runs that must not hide
 	// a required red; a non-required check keeps the newest run of any suite.
 	for _, cr := range latestCheckRunsByNameAndApp(allCheckRuns) {
@@ -751,6 +752,9 @@ func EvaluateCommitCI(ctx context.Context, client *gh.Client, owner, repo, sha s
 				block("required-check-pending:" + name)
 			} else {
 				block("check-pending")
+			}
+			if opts.PRNumber > 0 && (st.Reason == "check-pending" || strings.HasPrefix(st.Reason, "required-check-pending:")) {
+				pendingReporting = append(pendingReporting, cr)
 			}
 			continue
 		}
@@ -851,14 +855,8 @@ func EvaluateCommitCI(ctx context.Context, client *gh.Client, owner, repo, sha s
 		}
 	}
 	st.Green = st.Reason == ""
-	if !st.Green && strings.HasPrefix(st.Reason, "required-check-pending:") && opts.PRNumber > 0 {
-		var pending []*gh.CheckRun
-		for _, check := range latestCheckRunsByNameAndApp(allCheckRuns) {
-			if required[check.GetName()] && check.GetStatus() != "completed" {
-				pending = append(pending, check)
-			}
-		}
-		st.Reporting = sharedCIReportingCache.observe(ctx, client, owner, repo, sha, opts, pending)
+	if len(pendingReporting) > 0 {
+		st.Reporting = sharedCIReportingCache.observe(ctx, client, owner, repo, sha, opts, pendingReporting)
 		if reason := ciReportingReason(st.Reporting); reason != "" {
 			st.Reason = reason
 		}
@@ -1237,9 +1235,11 @@ func latestCheckRunsByNameAndApp(checks []*gh.CheckRun) []*gh.CheckRun {
 // check semantics for a known PR: a newer run of the same name and app from a
 // different check suite (another event or branch, e.g. a workflow_dispatch on a
 // canary branch) must not hide a red run unless GitHub links that run to the
-// PR. A re-run inside the same suite still supersedes (#21002).
+// PR. A re-run inside the same suite still supersedes (#21002). A cancelled
+// unexpanded matrix placeholder with expanded siblings is dropped first
+// (dropSupersededMatrixPlaceholders, #23645).
 func latestCheckRunsForPR(checks []*gh.CheckRun, prNumber int) []*gh.CheckRun {
-	groups := groupedCheckRuns(checks)
+	groups := groupedCheckRuns(dropSupersededMatrixPlaceholders(checks))
 	var out []*gh.CheckRun
 	for _, group := range groups {
 		// Fold oldest first: the foreign-suite rule only stops a newer run
@@ -1586,7 +1586,7 @@ func activityCheckRunsByNameAndApp(checks []*gh.CheckRun) []*gh.CheckRun {
 // latestCheckRunsForPR so ci_activity agrees with the enforced run (#21002).
 func activityCheckRunsForPR(checks []*gh.CheckRun, prNumber int) []*gh.CheckRun {
 	var out []*gh.CheckRun
-	for key, group := range groupedCheckRuns(checks) {
+	for key, group := range groupedCheckRuns(dropSupersededMatrixPlaceholders(checks)) {
 		ambiguous := key.appID == 0
 		for _, check := range group {
 			ambiguous = ambiguous || check.GetID() <= 0

@@ -72,6 +72,12 @@ const (
 	// withheldReasonAssignedToOther: the issue is assigned to someone else and
 	// the skip-assigned toggle is on.
 	withheldReasonAssignedToOther = "assigned_to_other"
+	// withheldReasonLiveGate: the live assign gate refused this issue on a
+	// recent forge read (a hold, a lost triage label, a closed issue, a skip
+	// label added since the snapshot, or a failed read) and the remembered
+	// refusal is still in force, so selection skips it without another read.
+	// The value is the filtered-map key the gate already counted under.
+	withheldReasonLiveGate = filterLiveGate
 )
 
 // withheldReasonLabels renders each code as the one-line English an operator
@@ -109,6 +115,7 @@ var withheldReasonLabels = map[string]string{
 	filterUnsupportedForge:                           "Repository forge is not supported for contributor work",
 	withheldReasonUmbrella:                           "Umbrella issue: the owner and the hive coordinate it, its children carry the work",
 	withheldReasonHumanOnly:                          "Owner-only: needs a person, not a contributor",
+	withheldReasonLiveGate:                           "Live check refused this issue moments ago",
 }
 
 // withheldReasonLabel returns the operator-facing prose for a reason code,
@@ -132,35 +139,36 @@ func withheldReasonLabel(reason string) string {
 // (withheldLabelTag); the entries here are their fallback for a row that did
 // not record which label matched.
 var withheldReasonTags = map[string]string{
-	contributorAdmissionReasonOpenPRClaim:       "Open PR covers it",
-	contributorAdmissionReasonOpenPRLinked:      "Open PR covers it",
-	contributorAdmissionReasonIssueClaim:        "Claimed by someone",
-	contributorAdmissionReasonMergedClaimStale:  "Fixed, still open",
-	contributorAdmissionReasonMergedPRClaim:     "Merged PR covers it",
-	contributorAdmissionReasonClosesOnNextRun:   "Workflow closes it",
-	contributorAdmissionReasonIssueChurn:        "Several PRs merged",
-	contributorAdmissionReasonWorkflowBlocked:   "Blocked",
-	contributorAdmissionReasonLabelSkipped:      "Skip label",
-	contributorAdmissionReasonDependencyBlocked: "Waiting on another issue",
-	contributorAdmissionReasonDependencyUnknown: "Dependency unclear",
-	contributorAdmissionReasonOwnerGrace:        "Owner's first pick",
-	contributorAdmissionReasonCoveringPRStalled: "Stalled PR covers it",
+	contributorAdmissionReasonOpenPRClaim:            "Open PR covers it",
+	contributorAdmissionReasonOpenPRLinked:           "Open PR covers it",
+	contributorAdmissionReasonIssueClaim:             "Claimed by someone",
+	contributorAdmissionReasonMergedClaimStale:       "Fixed, still open",
+	contributorAdmissionReasonMergedPRClaim:          "Merged PR covers it",
+	contributorAdmissionReasonClosesOnNextRun:        "Workflow closes it",
+	contributorAdmissionReasonIssueChurn:             "Several PRs merged",
+	contributorAdmissionReasonWorkflowBlocked:        "Blocked",
+	contributorAdmissionReasonLabelSkipped:           "Skip label",
+	contributorAdmissionReasonDependencyBlocked:      "Waiting on another issue",
+	contributorAdmissionReasonDependencyUnknown:      "Dependency unclear",
+	contributorAdmissionReasonOwnerGrace:             "Owner's first pick",
+	contributorAdmissionReasonCoveringPRStalled:      "Stalled PR covers it",
 	contributorAdmissionReasonOpenPRGuardRateLimited: "GitHub rate limited",
-	contributorAdmissionReasonHeld:              "On hold",
-	contributorAdmissionReasonAwaitingTriage:    "Awaiting triage",
-	filterUnsupportedForge:                      "Forge not supported",
-	withheldReasonDisabledRepo:                  "Repo switched off",
-	withheldReasonRepoUnmintable:                "Repo access failed",
-	withheldReasonTracker:                       "Epic or tracker",
-	withheldReasonUmbrella:                      "Umbrella issue",
-	withheldReasonHumanOnly:                     "Owner only",
-	withheldReasonCooldown:                      "Worked recently",
-	withheldReasonNoWorkNeeded:                  "Nothing to do",
-	completionVerdictNeedsDecision:              "Needs a decision",
-	withheldReasonFailureCooldown:               "Failed recently",
-	withheldReasonInFlight:                      "Agent working",
-	withheldReasonContributorFilter:             "Filtered out",
-	withheldReasonAssignedToOther:               "Assigned to someone",
+	contributorAdmissionReasonHeld:                   "On hold",
+	contributorAdmissionReasonAwaitingTriage:         "Awaiting triage",
+	filterUnsupportedForge:                           "Forge not supported",
+	withheldReasonDisabledRepo:                       "Repo switched off",
+	withheldReasonRepoUnmintable:                     "Repo access failed",
+	withheldReasonTracker:                            "Epic or tracker",
+	withheldReasonUmbrella:                           "Umbrella issue",
+	withheldReasonHumanOnly:                          "Owner only",
+	withheldReasonCooldown:                           "Worked recently",
+	withheldReasonNoWorkNeeded:                       "Nothing to do",
+	completionVerdictNeedsDecision:                   "Needs a decision",
+	withheldReasonFailureCooldown:                    "Failed recently",
+	withheldReasonInFlight:                           "Agent working",
+	withheldReasonContributorFilter:                  "Filtered out",
+	withheldReasonAssignedToOther:                    "Assigned to someone",
+	withheldReasonLiveGate:                           "Live check refused",
 	// A dependency refusal's row carries the convergence Decision's own reason
 	// (withheldItemFromDecision), not dependency_blocked / dependency_unknown.
 	convergence.ReasonWaitingForDependency: "Waiting on another issue",
@@ -278,7 +286,8 @@ func isConvergenceWithheldReason(reason string) bool {
 		withheldReasonFailureCooldown,
 		withheldReasonInFlight,
 		withheldReasonContributorFilter,
-		withheldReasonAssignedToOther:
+		withheldReasonAssignedToOther,
+		withheldReasonLiveGate:
 		return false
 	}
 	// What remains is the convergence vocabulary: dependency_blocked,

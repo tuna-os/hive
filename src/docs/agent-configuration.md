@@ -164,6 +164,8 @@ The dashboard API can update this field through [`POST /api/effort/{agent}/{effo
 
 The dashboard shows a reasoning-effort dropdown next to the model picker for every method that has an effort control (`codex`, `agy`, `claude`, `omp`, `litellm`, and `copilot`). The value is validated at set time against the method's own set, so a `codex`-only level such as `minimal` is refused for a `claude` agent rather than stored and dropped at launch. For `omp`, the dropdown is per selected model: Hive reads `omp models --json` and uses that model's `thinking` levels, hiding the control for models that report no thinking support. For `litellm`, the dropdown is also per selected model: Hive reads the gateway's `/model/info` and offers the dropdown for models whose `supported_openai_params` include `reasoning_effort` (or that list `reasoning_effort_levels`), using the advertised `reasoning_effort_levels` or `low`, `medium` and `high` when that list is empty. The chosen value is sent as `reasoning_effort` on each of that agent's gateway requests, so two agents on the same gateway model can run at different efforts ([#21416](https://github.com/hivecommons/hive/issues/21416)); other models keep the current UI with no dropdown. For `copilot`, the dropdown is per selected concrete model too: Hive keeps the `supportedReasoningEfforts` and `defaultReasoningEffort` the Copilot SDK catalog reports for each model, offers exactly those levels (not Claude Code's), labels `default` with the model's advertised default, and launches the next session with `--reasoning-effort <level>`. The effort only applies to a new session, so setting it restarts the agent. `auto`, shown as **Copilot Fusion (Auto)**, has no effort dropdown: Fusion picks the model per task, and the Fusion tier and Auto routing profile are separate Copilot settings, not reasoning efforts. Switching a `copilot` agent to a model that does not offer its stored effort (or to Fusion (Auto)) clears the effort and says so in the response warning. A backend override that moves an agent configured for another method onto `copilot` does not carry that method's effort, so the session runs at the model's own default. When the CLI catalog has not been discovered yet, setting an effort is refused with that reason rather than stored unverified ([#23087](https://github.com/hivecommons/hive/issues/23087)). Picking `default` clears the stored value; for `claude` and `omp` that means no effort flag at all and the CLI's own default, and for `litellm` it omits `reasoning_effort` so the gateway's default applies. The dropdown persists through the same path as the model picker (`hive.yaml` plus the per-agent overlay under `agents_dir`), which is the durable path on a hosted spoke: a hand edit of the agent's file is reverted by the next sync, the dashboard write is not. Each dropdown change is recorded in the audit trail as `set_reasoning_effort` with the new value, like the other per-agent setting changes. The effort the agent was actually launched with is what the run rows and the `- hive:` PR trailer report, so a `claude` agent at `xhigh` shows `effort=xhigh` there and an agent with no stored effort shows none.
 
+**agy Orchestrator planner and executor.** An `agy` Orchestrator model id (`gemini-pro-orchestrator`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator-argon`) runs a planner model and an executor model, each with its own effort. In agy 1.5.30 these are not CLI options: they are saved agy settings, chosen with `/model` inside agy (pick the Planner, then press Tab for the Executor, agy 1.5.14 and later) or in the Antigravity app, and stored under `~/.gemini/antigravity-cli/`. That directory is bridged from every per-agent HOME to the shared `/data/home` copy (see [Per-agent homes: what is shared and what is private](#per-agent-homes-what-is-shared-and-what-is-private)), so the saved planner and executor are shared fleet-wide by default: a `/model` change made as any agent applies to every `agy` agent on the hive. Hive has no planner or executor setting of its own, because agy exposes no flag for them. To change them, run `agy` (as any agent, or as the shared `/data/home` user) and use `/model` there. The hive records the saved pair on the attribution trailer (`orchestrator_planner`, `orchestrator_executor` and their efforts; a literal `unknown` when the pair could not be read, never a guess) and shows it in model stats as `Orchestrator (<planner> planner, <executor> executor)`, so `Neon + Hydrogen` and `Opus + Sonnet` runs are counted separately ([#23594](https://github.com/hivecommons/hive/pull/23594)). For review independence an Orchestrator run's families are its planner's and executor's families when both are recorded: a Claude planner or executor makes a Claude reviewer same-family, and the run counts as Gemini only when both members are Gemini. With no recorded pair the family is `unknown` (never `gemini`), because the saved planner or executor may be a different vendor's model ([#23588](https://github.com/hivecommons/hive/pull/23588)).
+
 #### Claude setup-token
 
 For `backend: claude`, an operator can use a long-lived token instead of the
@@ -252,7 +254,9 @@ normalized vendor prefix before the first dash (`claude`, `gpt`, `gemini`,
 `anthropic/claude-opus-5-5` and `claude-sonnet-5` are the same family. A bare
 CLI alias counts as the family it resolves to: `opus`, `sonnet`, `haiku` and
 `fable` are `claude`, and `pro`, `flash` and `flash-lite` are `gemini`; `auto`
-has no known family. If no pool entry is eligible, `fallback` is `pinned` (use the
+and agy Orchestrator ids without a recorded planner/executor pair have no known family, so with `exclude_author_family`
+enabled an unknown author or candidate family fails closed to `fallback`; an Orchestrator id whose trailer recorded both pair models compares as the pair's families instead (a candidate matching either member's family is excluded). If no
+pool entry is eligible, `fallback` is `pinned` (use the
 agent's configured `model`), `skip` (omit the PR from that kick), or
 `requires_human` (keep the PR visible with a human-review marker). Reviewers
 record the delegated sub-agent's model as `review_model` in the verdict artifact,
@@ -506,7 +510,7 @@ The `claude` backend, and the inference backends that launch through it, load ev
 
 Hive skips other schemes. For an HTTP server with `auth.type: env`, the entry gets `"headers": {"Authorization": "Bearer ${ENV_VAR}"}`. Hive exports the variable from its own environment into the agent's tmux session with `tmux set-environment`. The Claude CLI expands `${ENV_VAR}` when it connects. The token never appears in the launch command, the pane, or the logs. `auth.type: file` is not applied to MCP connections. A stdio server inherits the agent's environment, so it can read the exported variable itself.
 
-Other backends (copilot, codex, gemini, …) ignore `type: mcp` connections for now.
+The `bob` backend gets the same connections as a workspace `.bob/mcp.json` that Hive writes at launch, with secrets as `${env:VAR}` references and `tools` deny rules translated to Bob's own settings; see [restricting a Bob agent](bob-agent-restrictions.md). Other backends (copilot, codex, gemini, …) ignore `type: mcp` connections for now.
 
 ### Replicated agents
 
@@ -1046,7 +1050,7 @@ An agent whose backend is a model gateway (OpenRouter, LiteLLM, vLLM, llm-d, wat
 Static lists drift as vendors ship models, so two checks keep them honest:
 
 - `TestStaticModelListsShape` (in `src/pkg/dashboard`) fails a PR if any static list is empty or has duplicates, or if a first-paint copy in `static/index.html` disagrees with its Go list.
-- The weekly [Static model list freshness](../../.github/workflows/static-model-freshness.yml) workflow compares the lists with public, keyless sources. The OpenRouter catalog is used directly for the curated OpenRouter suggestions, and for Claude, Gemini and OpenAI ids mapped onto `anthropic/`, `google/` and `openai/`. npm release versions of the CLIs are included as context. The workflow keeps one tracking issue (label `static-model-freshness`) up to date. Catalogs that need auth (Claude OAuth `/v1/models`, the Copilot SDK, the Codex app server, Kiro, agy, omp, goose, bob) are not compared; the CLIs are probed live at runtime instead.
+- The weekly [Static model list freshness](../../.github/workflows/static-model-freshness.yml) workflow compares the lists with public, keyless sources. It reports on every release line that ships the lists, one section per line: v5 (which owns `candidate`, `:latest` and `stable`) and the repository's default branch (which owns `edge`), so drift on the branch new work lands on is never hidden by a hardcoded checkout. The OpenRouter catalog is used directly for the curated OpenRouter suggestions, and for Claude, Gemini and OpenAI ids mapped onto `anthropic/`, `google/` and `openai/`. A curated OpenRouter id missing from that catalog is verified drift and keeps the tracking issue actionable; a miss or a newer same-family id in a CLI fallback list is only a hint, because confirming it needs the CLI's own catalog, so it appears under "Needs a human check (not actionable)" and does not count as drift. npm release versions of the CLIs are included as context. The workflow keeps one tracking issue (label `static-model-freshness`) up to date. Catalogs that need auth (Claude OAuth `/v1/models`, the Copilot SDK, the Codex app server, Kiro, agy, omp, goose, bob) are not compared; the CLIs are probed live at runtime instead.
 
 ### Model pinning and auto-switching
 
@@ -1303,6 +1307,42 @@ agents:
 - **Live control.** The owner-only `GET`/`PUT`
   `/api/config/governor/cadence-scope` routes read and set the hive-level
   scope at runtime; see the [API reference](api-reference.md).
+
+### Budget pace offload
+
+When the inference budget is on pace to run out before the window resets, the
+governor can hand a hive agent role to an eligible contributor and hand it back
+once the pace recovers ([#24945](https://github.com/hivecommons/hive/issues/24945)).
+
+```yaml
+governor:
+  budget:
+    pace_offload: recommend      # off | recommend | on; default recommend
+    pace_offload_policy:
+      upper_ratio: 1.2           # offload while actual / expected spend is above this
+      lower_ratio: 1.0           # hand back below this; must be below upper_ratio
+      max_roles: 2               # roles offloaded at once
+      min_step_minutes: 30       # minimum time between two automatic steps
+      never_offload: [ci-maintainer] # roles kept on the hive
+      stopped: false             # kill switch for automatic steps
+      min_elapsed_pct: 5         # no pace before this much of the window has passed
+      role_cooldown_steps: 4     # step cool-downs before a handed-back role goes again
+```
+
+The pace compares the spend so far with the spend expected at this point of the
+window (`governor.budget.total_tokens` over `period_days`): a ratio of 1 is on
+pace, 1.5 is spending half as fast again. Each tick the governor ranks hive
+agent roles by spend (the supervisor is never offered) and picks the connected
+contributor relays that could take one: online, with a model the hive accepts,
+in an approved tier (`trusted`, `merger` or `advisor`) and not already working
+that role. It logs the step it recommends whenever that changes.
+
+**Show-only for now.** In every mode, `on` included, the governor only shows
+the recommendation; it does not yet assign roles. Read it at
+`GET /api/governor/budget-pace` or with the admin MCP's `budget_pace_read`;
+`acting` is `false` and, under `on`, `note` says so. With no token budget
+(`total_tokens: 0`) there is no pace yet, because the subscription usage gauge
+does not report its window.
 
 ## Queue-effect classes, Drain mode and the auto-balancer
 
@@ -1684,9 +1724,9 @@ project:
 
 ### Releasing a filed-for-help issue to its filer (`project.filed_for_help_release_after`)
 
-An agent that files an issue without `--claim` marks it `<!-- hive:filed-for-help <agent> -->`, and the hive then refuses that agent's own claim of it ([#17299](https://github.com/hivecommons/hive/issues/17299)): the issue is left for outside help. On a hive with no outside contributors nobody else takes it, so it waits for a maintainer to remove the marker by hand. `project.filed_for_help_release_after` lets the hive hand it back ([#23105](https://github.com/hivecommons/hive/issues/23105)):
+An agent that files an issue without `--claim` marks it `<!-- hive:filed-for-help <agent> -->`, and the hive then refuses that agent's own claim of it ([#17299](https://github.com/hivecommons/hive/issues/17299)): the issue is left for outside help. On a hive with no outside contributors nobody else takes it, so it waits for a maintainer to release it: **Let \<agent\> work on this** on its activity monitor row posts a note and removes the marker ([#24141](https://github.com/hivecommons/hive/issues/24141)), or the marker can be removed from the issue body by hand. `project.filed_for_help_release_after` lets the hive hand it back ([#23105](https://github.com/hivecommons/hive/issues/23105)):
 
-- empty (the default): today's behaviour; only a maintainer removing the marker lets the filer claim it.
+- empty (the default): today's behaviour; only a maintainer's release (the activity monitor action, or removing the marker) lets the filer claim it.
 - a Go duration such as `24h`: once the issue is that old, the filing agent's own claim is admitted. Another holder's live claim still refuses the filer through the claim ledger, so the filer only gets an issue nobody else is working. Until then the filer's refusal names the release time and tells the agent to wait rather than ask a maintainer to remove the marker.
 - `off`: the marker is not written, and a marker already on an issue binds nobody, so a self-filed issue is the filer's to claim at once.
 
@@ -1813,7 +1853,7 @@ Both polarities are enforced at **enumeration** — the point where GitHub issue
 
 ### Agent-filed direction proposals
 
-By default, an issue filed by the Hive app or another bot is held out of the actionable queue when it has an `agent/strategist` or `agent/outreach` label, or its title starts with `[strategist]` or `[outreach]`. Labels match exactly and title prefixes match from the start, both case-insensitively. Human-filed issues and agent-filed issues without these markers are unaffected. A proposal becomes eligible when it has `approved-direction`, a human assignee, or an acknowledged split parent, subject to the other admission rules. Filtered proposals show the reason **Agent proposal awaiting approved-direction**.
+By default, an issue filed by the Hive app or another bot is held out of the actionable queue when it has an `agent/strategist` or `agent/outreach` label, or its title starts with `[strategist]` or `[outreach]`. Labels match exactly and title prefixes match from the start, both case-insensitively. Human-filed issues and agent-filed issues without these markers are unaffected. A proposal becomes eligible when it has `approved-direction`, a human assignee, or an acknowledged split parent, subject to the other admission rules. Filtered proposals show the reason **Agent proposal awaiting approved-direction**. The filter applies only while the self-authorization hold is on for the repo: at ACMM L6, or where a per-repo override lifts the hold, the hive takes its own turn on proposals and they are admitted like any other issue, matching the *your turn* rule ([#25240](https://github.com/hivecommons/hive/issues/25240)).
 
 Set `project.issue_filter.agent_proposal` to replace the default markers; architect is opt-in:
 
@@ -1852,6 +1892,32 @@ github:
 - **Admission.** GitHub reports an `author_association` on every issue. A reporter in `trusted_associations` (or whose login is in `trusted_logins`) has their issues admitted by the ordinary rules. Anyone else's issue is not actionable until a maintainer adds one of `untrusted_require_labels`. On the first excluded enumeration, the core `github.Client.fetchIssues` poller posts one `<!-- hive:reporter-trust-wait ... -->` comment explaining the gate and applies `awaiting_label` (default `needs-triage`) so the wait is visible; later scans do not repeat the comment. This is a poller-side write, not an agent prompt, and is capped at 10 new notices per poll. Once a maintainer adds the required label, the same poll loop removes the awaiting label only if that marker records that Hive added it, then admits the issue. This runs after the hold/exempt checks and **before** `require_labels`, so the ordinary allow-list still applies to trusted reporters afterwards — "everyone needs an approval label" stays expressible exactly as before. Hive- and bot-filed issues are not judged here; the [#5117 self-authorization gate](labels-and-control-signals.md) owns those on the PR side. An unknown reporter (no login, or no association in the payload) is treated as untrusted.
 - **Merge.** A PR whose rationale (its closing or referencing links, or the request's declared issue list) traces to an untrusted reporter's issue without any `untrusted_require_labels` acceptance label receives `hold` at **every** ACMM level, including L6, together with a marked notice naming the issue reporter (not the PR author). Any one unaccepted untrusted citation holds. A configured acceptance label supplies maintainer sign-off, so accepted issues do not trigger a new reporter-trust PR hold. A human removes the label; Hive never auto-releases a reporter-trust hold — the level-hold release path recognises the notice and leaves the label, and holdguard re-holds on a new head SHA. `github.reporter_trust_hold` follows `reporter_trust.enabled` unless set explicitly; `project.repo_policies[].reporter_trust_hold` overrides per repo; `HIVE_REPORTER_TRUST_HOLD` locks it from the environment, exactly like the #5117 knobs.
 - **Where you see it.** Both halves are edited in the dashboard: **Settings → Labels → Reporter trust** (the switch, the association checkboxes, extra logins, triage labels) and **Settings → Repos** (the hold, with the same all-repos default / per-repo override / inherit rows as #5117). An active gate is stated in the read-only note under **Projects**, and each repo card counts issues **needs triage** separately from generic filter refusals. The issue itself carries `needs-triage` while waiting when Hive had to add it. The Overview card shows such an issue in **Admit**, except a design proposal (`stage/018-open-for-discussion`), which is **Decide**, and one whose newest comment by a person is a maintainer's (younger than the dashboard's stale period), which waits on someone else; this is display only and never admits the issue. Holds carry the reason in the PR notice and in the `agent_pr_created` audit entry (`reporter_trust_held`, `reporter_login`, `reporter_association`).
+
+#### Clanker-requested PRs: outside PRs that skip the relay
+
+The same `reporter_trust` block carries the opt-in clanker-requested policy, which acts on PRs from authors the hive has not approved and that did not come through the contributor relay. The full behaviour, the report-first rollout and the backlog close are in [Steering outside PRs to the relay](contributor-relay.md#steering-outside-prs-to-the-relay-clanker_requested); this is the key reference.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `project.issue_filter.reporter_trust.clanker_requested` | `false` | Hive-wide switch. Off: repositories that inherit do nothing. |
+| `…reporter_trust.clanker_requested_label` | `clanker-requested` | The policy's label; joins the hold labels while any repository has the policy active. Must not be blank. |
+| `…reporter_trust.clanker_requested_addendum` | `""` | Text appended to the issue comment and both PR notices; max 1000 bytes. |
+| `…reporter_trust.clanker_requested_action` | `park` | Hive-wide action: `park`, `close` or `report`. There is no hive-wide `off`. |
+| `…reporter_trust.clanker_requested_approved_tiers` | `[trusted, merger, advisor]` when omitted | Contributor tiers that approve a verified, non-revoked author. `[]` means no tier approves. |
+| `…reporter_trust.clanker_requested_approved_users` | none | Approved accounts as `{id, login}`; matched on `id`, so a rename keeps the approval. |
+| `…reporter_trust.clanker_requested_close_message` | built-in wording | Close notice; `{linked_issues}` and `{relay_setup_url}` placeholders; max 4000 bytes. |
+| `…reporter_trust.clanker_requested_park_message` | built-in wording | Park notice; same placeholders and limit. |
+| `project.repo_policies[].clanker_requested_action` | inherit | `off`, `park`, `close` or `report` for this repository; runs even while the hive-wide switch is off. |
+| `project.repo_policies[].clanker_requested_approved_tiers` | inherit | Replaces the hive-wide tier set here; `[]` means no tier approves in this repository. |
+| `project.repo_policies[].clanker_requested_approved_users` | none | Adds accounts for this repository; never removes a hive-wide one. |
+| `project.repo_policies[].clanker_requested_close_message` | inherit | Close notice override for this repository. |
+| `project.repo_policies[].clanker_requested_park_message` | inherit | Park notice override for this repository. |
+
+- **Actions.** `park` labels, holds and posts one park notice. `close` posts one close notice and closes the PR, at most 60 automatic closes per repository per hour (beyond that the PR is parked). `report` changes nothing on GitHub and writes a `clanker_requested_would_close` audit entry. Only PRs opened after a repository enters `close` or `report` are closed or reported; older ones are parked in `close` and ignored in `report`.
+- **Approval.** Any one source approves: a trusted association or trusted login (as for issues), an approved tier with a verified login, or an approved account. These sources do not change issue admission or the reporter-trust merge hold.
+- **Always exempt.** The hive's App and identities, GitHub bot accounts, and PRs that came through the relay. No repository setting removes these or association approval.
+- **Validation.** Unknown actions and tiers, over-long notices and malformed or duplicate account entries are refused at load and on save.
+- **Hub-managed hives.** Upgrade the hub first. The hub's configuration sync replaces the whole issue filter, and an older hub drops these fields on its next re-save.
 
 ### Notification mode: how much of the hive's bookkeeping becomes email
 
@@ -2030,7 +2096,10 @@ A relay counts as covering the role only when all of these hold:
   for) for two minutes is connected but working nothing, so it stops covering.
   An idle relay asks again about every 30 seconds, so one empty answer between
   two tasks never drops it. A task or a fix-pr task handed to the relay ends
-  the idle stretch at once.
+  the idle stretch at once. An `app_not_installed` answer (the GitHub App is
+  missing on the hub) does not count as idle: it is a hub configuration state
+  an operator has to fix, not an empty queue, so the relay keeps covering
+  until the App is installed.
 
 A relay that is busy on a task still counts, including one holding its
 tier's `max_concurrent` tasks.

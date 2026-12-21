@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/hive/crux/keystore"
+	"github.com/hivecommons/crux/keystore"
 	"gopkg.in/yaml.v3"
 )
 
@@ -303,6 +303,16 @@ func (c *Config) writeLocked() error {
 	// failure mode instead of letting every caller raise a false
 	// "will be lost on restart" alert on every save.
 	if runtimeErr == nil && overlayErr == nil {
+		// The source still holds the bytes we loaded, not the bytes we tried
+		// to write. Re-anchor the overlay so a reload of a read-only seed
+		// does not discard the saved changes. A later primary edit still wins.
+		if IsKubernetesPod() && c.disk != nil {
+			if base, ok := c.disk.sums[ResolvedConfigPath(c.SourcePath)]; ok {
+				if err := c.saveDashboardOverlayFor(&base); err != nil {
+					return err
+				}
+			}
+		}
 		log.Printf("[config] primary config path %s is not writable (%v) — state persisted to the PVC layers instead and will survive restarts (see RuntimeConfigFile)", c.SourcePath, srcErr)
 		return nil
 	}
@@ -684,6 +694,14 @@ func (c *Config) dashboardOverlayBytes() ([]byte, error) {
 		if v := readDashboardAuthTokenFile(); v != "" && cp.Dashboard.AuthToken == v {
 			cp.Dashboard.AuthToken = ""
 		}
+	}
+	// A hosted spoke's token comes from the k8s Secret and is authoritative
+	// (applyBootstrapEnv overrides a static config value with it on every
+	// load). Never persist a static token in the overlay in that case — not
+	// even one that differs from the Secret — so a stale/hand-edited value
+	// cannot survive a restart and reintroduce the hub<->spoke proof mismatch.
+	if dashboardTokenFromSecret() != "" {
+		cp.Dashboard.AuthToken = ""
 	}
 	cp = *cp.redactedForPersist()
 	data, err := yaml.Marshal(&cp)

@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/taskmcp"
-	"github.com/hivecommons/hive/crux/toolapprove"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/taskmcp"
+	"github.com/hivecommons/crux/toolapprove"
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/celtrigger"
 	"github.com/hivecommons/hive/pkg/claims"
@@ -31,6 +31,7 @@ import (
 	"github.com/hivecommons/hive/pkg/knowledge"
 	"github.com/hivecommons/hive/pkg/mention"
 	"github.com/hivecommons/hive/pkg/nous"
+	"github.com/hivecommons/hive/pkg/prnotice"
 	"github.com/hivecommons/hive/pkg/repoagents"
 	"github.com/hivecommons/hive/pkg/review/autoscale"
 	"github.com/hivecommons/hive/pkg/review/eventdispatch"
@@ -64,6 +65,12 @@ type ChatPoll struct {
 
 type Dependencies struct {
 	Config *config.Config
+	// OwnerLogin reports whether a login is one of this hive's owners for the
+	// delegated-decision PR context (Input.OwnerAuthor). The composition root
+	// wires the same grace-aware check the stage-label policy uses, so a login
+	// the hub's list dropped moments ago still counts as an owner
+	// (hivecommons/hive#25018). Nil falls back to dashboard.authorized_users.
+	OwnerLogin func(login string) bool
 	// WorkflowStore serves the workflow-model library (hivecommons/hive#17620).
 	// Nil disables the /api/workflows endpoints.
 	WorkflowStore *wfstore.Store
@@ -127,6 +134,12 @@ type Dependencies struct {
 	Governor              *governor.Governor
 	GHClient              *ghpkg.Client
 	GHAppAuth             *ghpkg.AppAuth
+	// PRNoticeStore returns the durable operator-notice store the delivery
+	// engine owns, for the PR notification preference and follow routes
+	// (hivecommons/hive#25216). A func, not a pointer: the engine is built
+	// after the dashboard's dependencies are assembled, and a config reload
+	// rewrites it. Nil, or a nil return, answers those routes 503.
+	PRNoticeStore func() *prnotice.Store
 	// Sessions is the interactive-session runtime behind /api/sessions
 	// (dashboard.sessions.enabled). Nil keeps the feature unavailable.
 	Sessions SessionRuntime
@@ -363,6 +376,20 @@ type Dependencies struct {
 	// repo is tried in the same spelling the ledger keys on (the config repo
 	// form); a nil func means "no claim data" and disables the check.
 	IssueClaimed func(repo string, number int) (ghpkg.IssueClaim, bool)
+	// IssueStateLabels reads one issue's CURRENT labels and whether it is
+	// still open, for the release rule that must not act on a stale
+	// enumeration (hivecommons/hive#24247). A PR-held claim is released only
+	// when the issue closed or every covering PR merged and the issue is not
+	// hive/partially-addressed, so the sweep needs the labels as they are
+	// now. ok=false means the read failed or no client is wired: unknown is
+	// not a verdict, and the claim is kept. Nil disables the release sweep
+	// (claims then run to their own TTL).
+	IssueStateLabels func(repo string, number int) (labels []string, open, ok bool)
+	// IssueReopenedAt reports the post-merge reopen instant that voided the
+	// merged PR claim on (repo, number), if any (hivecommons/hive#24084).
+	// Used as a restart/crash-window backstop so a persisted completion
+	// cooldown from before the reopen cannot survive across a hub restart.
+	IssueReopenedAt func(repo string, number int) (time.Time, bool)
 	// OpenPRLinkingIssue is the live companion to IssueClaimed
 	// (hivecommons/hive#14799): it asks the forge — one cached open-PR
 	// listing per repo per sweep — whether an OPEN pull request already
@@ -455,7 +482,10 @@ type Dependencies struct {
 	// disables recording, enforcement and the /api/claims routes.
 	IssueClaims *claims.Ledger
 	HookFire    func(context.Context, hooks.Payload)
-	CELTrigger  func(context.Context, celtrigger.NormalizedEvent, string)
+	// OnReposUpdated runs after the repo list is saved from the dashboard so
+	// the reconciler re-syncs and re-checks the new list.
+	OnReposUpdated func()
+	CELTrigger     func(context.Context, celtrigger.NormalizedEvent, string)
 	// RunBurndown optionally projects cheap convergence progress for one run
 	// detail page. It is intentionally absent from the list path; sources may
 	// need to inspect a graph or in-memory campaign state for the requested key.
@@ -515,6 +545,13 @@ type Dependencies struct {
 	// repo is the configured slug. It must not block the webhook response.
 	// Nil leaves PRs to the sentinel's reconcile cadence.
 	SentinelPREvent func(repo string, number int)
+	// ClankerPREvent evaluates one PR with the clanker-requested policy after
+	// a verified `pull_request` opened/reopened delivery named it
+	// (hivecommons/hive#23935); repo is the repository slug and sender the
+	// delivery actor. It must not block the webhook response and reports
+	// whether the PR was queued (false: already pending or queue full). Nil
+	// leaves PRs to the governor poll's backstop.
+	ClankerPREvent func(repo string, number int, event, sender string) bool
 	// CIFailureKick reacts to one webhook CI-failure signal on a
 	// hive-authored PR: attributes it to the owning agent and, when the
 	// agent is enabled, unpaused, governor-eligible and outside the per-head

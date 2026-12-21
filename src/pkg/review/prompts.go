@@ -59,6 +59,14 @@ type PullRequest struct {
 	// author/reviewer model pair is recorded even on a hive with no pool.
 	// Empty when the PR carries no trailer (a person's PR).
 	AuthorModel string
+	// AuthorOrchestratorPlanner and AuthorOrchestratorExecutor are the
+	// trailer's orchestrator_* planner and executor models when
+	// AuthorModel is an agy Orchestrator id (hivecommons/hive#23577): the
+	// id alone names no family, so review_models exclusions compare
+	// candidates against the pair's families. "unknown" or empty means
+	// the pair could not be read and the run's family stays unknown.
+	AuthorOrchestratorPlanner  string
+	AuthorOrchestratorExecutor string
 	// MergeBase is the commit the reviewer should ground its reading in. When
 	// set, the prompt instructs the reviewer to read the repository at this
 	// commit rather than reasoning from the diff alone — see groundingSection
@@ -109,6 +117,16 @@ type PullRequest struct {
 	// PR has a prior verdict at another head. nil means not fetched: the
 	// reviewer still gets the delta instruction, but no trivial skip.
 	DeltaDiff *DeltaDiff
+	// Held is true when the PR came from the enumeration's hold class
+	// (actionable.PRs.Held): the hive is holding it for a reason, so its head
+	// is never settled for merge by a label alone (SettledForMerge).
+	Held bool
+	// ReviewerPassedHead is the escalation ledger's ReviewerPassedSHA for this
+	// PR: the head the reviewer lane left its pass on, or "" when the lane has
+	// never passed on it. SettledForMerge reads the `reviewer-passed` label as
+	// an approval only when this equals HeadSHA, because the label alone is
+	// not bound to a commit.
+	ReviewerPassedHead string
 	// MergeReady is true when the verdict is the only thing between this PR
 	// and a merge: CI green, mergeable, not a draft. CIPending is true while
 	// CI has not settled on HeadSHA. The planner spends reviewer slots on
@@ -331,6 +349,10 @@ type PromptOptions struct {
 	// hive has not named any, and the prompt says nothing about bot threads.
 	ReviewBotLogins      []string
 	ReviewBotMinPriority string
+	// BlockAt is review.severity.block_at. Under P3 the reviewer is told low
+	// and info findings block, not to approve them as notes
+	// (nonBlockingFindingsGuidanceFor).
+	BlockAt string
 	// VerifyOwnBlockingNotes asks the reviewer to re-check the hive's own
 	// open blocking notes at this head (buildOwnBlockingNotesInstruction).
 	// Set while review.own_threads.resolve_fixed_blocking is on; false says
@@ -404,6 +426,7 @@ func BuildPerspectivePromptWith(p Perspective, pr PullRequest, opts PromptOption
 	b.WriteString(modelStampInstruction(pr, opts))
 	b.WriteString(findingSchemaInstruction)
 	b.WriteString("Use approve only when this perspective finds no IN-SCOPE blocker. Use changes_requested for agent-fixable in-scope issues. Use requires_human for ambiguous/high-risk in-scope judgment. Use reject for fundamentally unsuitable or harmful PRs. Out-of-scope findings alone must not lower the verdict.\n")
+	b.WriteString(nonBlockingFindingsGuidanceFor(opts.BlockAt))
 	b.WriteString("For Hive-authored PRs, resolve sequencing, naming, config-shape, scope, and land-now-vs-later questions yourself: prefer approve with an advisory note, or changes_requested only for a concrete in-scope fix. Use requires_human only for risk a human must own: security, data loss, irreversible or public-facing behavior, policy/governance, licensing, spend, or when you could not read the diff.\n")
 	b.WriteString(permissionsTighteningGuidance)
 	b.WriteString(hiveSupersedingGuidance)

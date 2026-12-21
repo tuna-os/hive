@@ -15,11 +15,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/agentsmd"
-	"github.com/hivecommons/hive/crux/paneclass"
-	"github.com/hivecommons/hive/crux/skillreg"
-	"github.com/hivecommons/hive/crux/watchdog"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/agentsmd"
+	"github.com/hivecommons/crux/paneclass"
+	"github.com/hivecommons/crux/skillreg"
+	"github.com/hivecommons/crux/watchdog"
 	"github.com/hivecommons/hive/pkg/autobalance"
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/config"
@@ -336,7 +336,17 @@ type AgentStatusPayload struct {
 	Timestamp        string                    `json:"timestamp"`
 	Agents           []FrontendAgent           `json:"agents"`
 	ConfiguredAgents []FrontendConfiguredAgent `json:"configuredAgents"`
-	GovMode          string                    `json:"govMode"`
+	// ClankerAgents lists the hive agents currently being run by a Clanker,
+	// keyed by connection so the hive's own agent of the same role is never
+	// relabelled. Server-derived; the broadcast paths stamp it.
+	ClankerAgents []FrontendClankerAgent `json:"clankerAgents,omitempty"`
+	// Doctors lists the Clanker-run hive doctors currently connected. It is
+	// server-derived from admitted connections (see ContributeWSHub.ClankerDoctors)
+	// and is deliberately NOT filled by BuildAgentOnlyStatus, which has no hub:
+	// the broadcast paths stamp it. Each entry names the USER running the
+	// Clanker, not a synthetic agent name.
+	Doctors []FrontendDoctor `json:"doctors,omitempty"`
+	GovMode string           `json:"govMode"`
 	// HiddenAgents is diagnostic-only (#6581): runtime entries the manager
 	// reports that were left out of Agents, and why. See HiddenAgentInfo.
 	HiddenAgents []HiddenAgentInfo `json:"hiddenAgents,omitempty"`
@@ -365,6 +375,8 @@ type statusOptions struct {
 	hub                  *ContributeWSHub
 	mergeVerdicts        map[string]github.MergeVerdict
 	mergeLaneTakesAuthor func(repo, author string) bool
+	// trustedBotReviewAdvisory: see ownershipEnv.trustedBotReviewAdvisory.
+	trustedBotReviewAdvisory func(repo, author string) bool
 }
 
 // StatusOption adjusts BuildFrontendStatus.
@@ -388,6 +400,13 @@ func WithMergeLaneTakesAuthor(takes func(repo, author string) bool) StatusOption
 	return func(o *statusOptions) { o.mergeLaneTakesAuthor = takes }
 }
 
+// WithTrustedBotReviewAdvisory lets the your-turn decision ask whether the
+// merge sweeps treat the review verdict as advisory for a PR's author
+// (automerge.Engine.TrustedBotReviewAdvisory).
+func WithTrustedBotReviewAdvisory(advisory func(repo, author string) bool) StatusOption {
+	return func(o *statusOptions) { o.trustedBotReviewAdvisory = advisory }
+}
+
 // stageStore is the store BuildFrontendStatus stamps suppressed stages from:
 // the hub's server's (Server.stageStoreOrShared), not the hub's own injected
 // store, so the build and the publish (UpdateStatusIfFresh) stamp from one
@@ -404,7 +423,14 @@ func (o statusOptions) stageStore() *stagelabels.Store {
 // environment.
 func (o statusOptions) ownershipEnvAdjust(env *ownershipEnv) {
 	env.mergeLaneTakesAuthor = o.mergeLaneTakesAuthor
+	env.trustedBotReviewAdvisory = o.trustedBotReviewAdvisory
 	env.supersededPR = o.supersededPR
+	if o.hub != nil && o.hub.server != nil {
+		server := o.hub.server
+		env.stuckDelegatedDecision = func(repo string, number int) (string, bool) {
+			return checkStuckDelegatedDecision(server, repo, number)
+		}
+	}
 }
 
 func BuildFrontendStatus(
@@ -495,6 +521,7 @@ func BuildFrontendStatus(
 		Platform:              buildPlatform(cfg),
 		Security:              buildSecurity(cfg),
 		ReleaseLineLag:        buildReleaseLineLag(),
+		RequestWatcher:        buildRequestWatcher(ghClient),
 		Providers:             buildProviderStatus(agents, cfg),
 	}
 	payload.ListedAt = statusListedAt(actionable)
@@ -1220,6 +1247,13 @@ func buildAgentsWithHidden(statuses map[string]*crux.Process, cfg *config.Config
 		}
 
 		agentCfg := proc.Config
+		// Provenance for the getting-started gate: prefer the live effective
+		// config so an owner's pick is visible before the agent restarts, and
+		// fall back to the launch-time snapshot the process carries.
+		modelOwner, backendOwner := agentCfg.ModelOwner, agentCfg.BackendOwner
+		if current, ok := cfg.Agents[name]; ok {
+			modelOwner, backendOwner = current.ModelOwner, current.BackendOwner
+		}
 		var sandboxRun *FrontendSandboxRun
 		if agentCfg.SandboxEnabled(cfg.AgentSandbox) {
 			sr := sandboxRunHealth(proc, cadenceValue, agentCfg.OnDemand || onDemandSet[name], time.Now())
@@ -1272,6 +1306,8 @@ func buildAgentsWithHidden(statuses map[string]*crux.Process, cfg *config.Config
 			NoCadence:       noCadence,
 			CLI:             cli,
 			Model:           model,
+			ModelOwner:      modelOwner,
+			BackendOwner:    backendOwner,
 			ReasoningEffort: agentCfg.ReasoningEffort,
 			Cadence:         cadence,
 			PinnedCli:       pinnedCli,
@@ -1586,6 +1622,8 @@ func buildMissingRuntimeAgent(name string, agentCfg config.AgentConfig, cfg *con
 		NoCadence:       noCadence,
 		CLI:             cli,
 		Model:           model,
+		ModelOwner:      agentCfg.ModelOwner,
+		BackendOwner:    agentCfg.BackendOwner,
 		ReasoningEffort: agentCfg.ReasoningEffort,
 		Cadence:         cadenceDisplay(cadenceValue),
 		Continuous:      agentCfg.ContinuousInMode(currentMode, cadenceValue),
@@ -2750,6 +2788,7 @@ func buildReposWithForge(cfg *config.Config, actionable *github.ActionableResult
 			PRs:                  prCount,
 			WorkBreakdown:        workBreakdown,
 			Mode:                 repoMode(govState, repoName, full),
+			Inactive:             cfg.Project.IsRepoInactive(repoName),
 			ActionableIssues:     issuesByRepo[repoName],
 			OpenPrs:              prsByRepo[repoName],
 			HeldIssues:           heldIssuesByRepo[repoName],
@@ -2806,7 +2845,7 @@ func buildReposWithForge(cfg *config.Config, actionable *github.ActionableResult
 		if st, ok := agentsmd.StatusFor(full); ok {
 			r.AgentsMd = &st
 		}
-		if actionable != nil && !r.Paused && !countsPresent {
+		if !r.Paused && !countsPresent {
 			r.CountsIncomplete = true
 		}
 		r.ownershipDataMissing = actionable == nil
@@ -3003,6 +3042,15 @@ func copyHealthMap(m map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+// buildRequestWatcher reads the issue-request watcher's fold counter; nil
+// without a GitHub client, where no watcher runs.
+func buildRequestWatcher(ghClient *github.Client) *FrontendRequestWatcher {
+	if ghClient == nil {
+		return nil
+	}
+	return &FrontendRequestWatcher{Consolidated: ghClient.IssueFoldCount()}
 }
 
 func buildHealth(ghClient *github.Client, ctx context.Context) map[string]any {

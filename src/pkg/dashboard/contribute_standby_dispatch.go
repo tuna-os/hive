@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 	ghpkg "github.com/hivecommons/hive/pkg/github"
 	standbypkg "github.com/hivecommons/hive/pkg/standby"
@@ -236,7 +236,9 @@ func (h *ContributeWSHub) pickStandbyCandidate(cfg *config.Config, lane, repo st
 			continue
 		}
 		conn.mu.Lock()
-		if conn.currentTask != nil {
+		// #24113 / #24191: a relay pending its model, or held on a refused
+		// one, is not a candidate.
+		if conn.currentTask != nil || conn.modelHeldLocked() {
 			conn.mu.Unlock()
 			continue
 		}
@@ -322,7 +324,7 @@ func (h *ContributeWSHub) assignStandbyTask(c *ContributorConnection, item Ready
 	c.mu.Unlock()
 
 	h.recordLeaseForKey(identityOf(c), taskID, item.Repo, item.Number, item.identityKey(), c.profile.TrustTier, gen, assignedAt)
-	h.recordAssignment(identityOf(c), assignedAt)
+	h.recordAssignment(accountOf(c), assignedAt)
 	h.selectMu.Unlock()
 
 	ghToken, err := h.mintScopedToken(c.profile.TrustTier, item.Repo)

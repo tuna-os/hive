@@ -37,12 +37,16 @@
       } else {
         body.innerHTML = renderGateRegressionBanner() + renderGovernorTab(tabId);
         settingsAnnotateRows(body);
-        if (tabId === 'Hub') { fetchQueueCount(); fetchAutoUpdateStatus(); }
+        if (tabId === 'Hub') { fetchQueueCount(); fetchAutoUpdateStatus(); loadModelExceptions(); }
         if (tabId === 'Agents') govBulkInit((_configState.data || {}).agents || []);
         // The escalation breaker lives at the top level of hive.yaml, so the
         // Health tab loads it from its own endpoint.
         if (tabId === 'Health') { loadEscalationConfig(); loadWatchdogActivity(); }
         if (tabId === 'Channels') loadChannelsConfig();
+        // The operator PR notices panel renders its shell synchronously, then
+        // loads the hive-wide switch (owner), the caller's own per-event
+        // preferences, watched PRs and recent audit rows (#25218).
+        if (tabId === 'Notifications' && typeof prnInitPanel === 'function') prnInitPanel();
         // Settings → Skills renders a shell synchronously, then lists the
         // server's /data/skills registry (hosted users cannot read it themselves).
         if (tabId === 'Skills') loadSkillsPanel();
@@ -473,6 +477,12 @@
           '<textarea id="skills-default" rows="4" placeholder="company-context">' + esc((data.default || []).join('\n')) + '</textarea>' +
           '<div class="config-help">Defaults apply first, so an agent gets them even when added later by a level pack. Names may refer to a repo-local skill.</div>' +
         '</div>' +
+        '<div class="config-subgroup">Skill bundle sources ' + yamlHint('skills.sources[]') + '</div>' +
+        '<div class="config-field"><label>One source per line: name url [ref] [path]</label>' +
+          '<textarea id="skills-sources" rows="3" placeholder="ace-skills https://github.com/org/skills main skills">' + esc((data.sources || []).map(x => [x.name, x.url, x.ref || '', x.path || ''].join(' ').trim()).join('\n')) + '</textarea>' +
+          '<div class="config-help">Each subdirectory holding a <code>SKILL.md</code> is imported unmodified (scripts and references included) into the registry directory, re-synced periodically. Name it in a skill list above like any other skill.</div>' +
+          '<div class="config-help">Fields: <code>skills.sources[].name</code>, <code>skills.sources[].url</code>, <code>skills.sources[].ref</code>, <code>skills.sources[].path</code>. Re-sync cadence is <code>skills.sync_interval</code> in hive.yaml (default 30m).</div>' +
+        '</div>' +
         '<div class="config-subgroup">Per-agent skills ' + yamlHint('agents.<key>.skills[]') + '</div>' +
         (agentRows || '<p class="text-muted fs-sm">No agents configured.</p>') +
         '<div class="mt-3"><button class="hv-btn btn-primary btn-sm" data-action="skillsSaveDeclarations">Save assignments</button></div>';
@@ -596,7 +606,14 @@
     }
 
     async function skillsSaveDeclarations() {
-      const payload = { default: splitConfigLines(document.getElementById('skills-default').value || ''), agents: {} };
+      const payload = {
+        default: splitConfigLines(document.getElementById('skills-default').value || ''),
+        sources: splitConfigLines(document.getElementById('skills-sources').value || '').map(line => {
+          const [name, url, ref, path] = line.split(/\s+/);
+          return { name: name, url: url || '', ref: ref || '', path: path || '' };
+        }),
+        agents: {},
+      };
       document.querySelectorAll('[data-skills-agent]').forEach(el => {
         payload.agents[el.dataset.skillsAgent] = splitConfigLines(el.value || '');
       });

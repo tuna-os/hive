@@ -8,6 +8,113 @@ import (
 	"github.com/hivecommons/hive/pkg/governor"
 )
 
+// clankerDoctorRole is the role name a Clanker runs to appear as a hive
+// doctor (hivecommons/hive#24939). The section that lists doctors is
+// data-driven: it renders whoever the server reports, and this is the one
+// place the role name is decided.
+const clankerDoctorRole = "hive-doctor"
+
+// clankerAgentRunsLocked lists the live Clanker-run agents. Caller holds
+// h.mu.RLock. Each entry is a CONNECTION (login plus role), never a role name:
+// the hive's own in-process agent of that role is a different runner and must
+// not inherit the label.
+//
+// A connection counts while its heartbeat is fresh and it holds a role. That
+// is deliberately NOT the same test as the admission gate: a contributor
+// relay can hold a delegatable role without ever asking for the granted-agent
+// path, and it is still an agent running on someone's laptop, which is what
+// the operator asked to see (a hired grant with nothing connected stays
+// invisible, because liveness is required either way). Admission only decides
+// whether the live grant is re-checked: an admitted connection is dropped as
+// soon as the role or grant behind it is revoked, so revocation still stops
+// the row on the next build rather than at the relay's next reconnect.
+// Admitted distinguishes the two on the row itself.
+func (h *ContributeWSHub) clankerAgentRunsLocked(now time.Time) []FrontendClankerAgent {
+	var out []FrontendClankerAgent
+	for _, c := range h.connections {
+		if c == nil {
+			continue
+		}
+		c.mu.Lock()
+		role := normalizeAgentRole(c.role)
+		fresh := now.Sub(c.lastPong) <= wsHeartbeatTimeout
+		login := ""
+		contributorID := ""
+		if c.profile != nil {
+			login = strings.TrimSpace(c.profile.GitHubUsername)
+			contributorID = strings.TrimSpace(c.profile.ContributorID)
+		}
+		since := ""
+		if !c.connectedAt.IsZero() {
+			since = c.connectedAt.UTC().Format(time.RFC3339)
+		}
+		clanker := c.clankerAgent
+		// RevalidateClankerAgents clears clankerAgent on a revoked Clanker and
+		// leaves the socket registered until cleanup. clankerAgentAdmitted
+		// survives that, so a demoted connection is a revoked Clanker, never an
+		// ordinary relay role holder, and must not be listed as one.
+		demoted := c.clankerAgentAdmitted && !c.clankerAgent
+		c.mu.Unlock()
+		if role == "" || !fresh || login == "" || demoted {
+			continue
+		}
+		// No-op for a connection that never took the granted-agent path; a
+		// live-grant recheck for one that did.
+		if ok, _ := h.clankerAgentStillAllowed(c); !ok {
+			continue
+		}
+		out = append(out, FrontendClankerAgent{
+			Login:         login,
+			Role:          role,
+			Since:         since,
+			ContributorID: contributorID,
+			Admitted:      clanker,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Role != out[j].Role {
+			return out[i].Role < out[j].Role
+		}
+		return out[i].Login < out[j].Login
+	})
+	return out
+}
+
+// ClankerAgents reports the live Clanker-run agents, keyed by connection.
+func (h *ContributeWSHub) ClankerAgents(now time.Time) []FrontendClankerAgent {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.clankerAgentRunsLocked(now)
+}
+
+// ClankerDoctors reports the hive doctors currently connected: live
+// Clanker-run agents whose role is clankerDoctorRole. Each entry names the
+// authenticated person, so one person can be both an ordinary agent's runner
+// and a doctor without either row impersonating the other.
+func (h *ContributeWSHub) ClankerDoctors(now time.Time) []FrontendDoctor {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	runs := h.clankerAgentRunsLocked(now)
+	h.mu.RUnlock()
+	out := make([]FrontendDoctor, 0, len(runs))
+	for _, run := range runs {
+		// A doctor's authority is the owner's per-contributor grant, not a role
+		// claim. clankerAgentRunsLocked intentionally lists ordinary role
+		// holders for All agents, so the admission rule that keeps a non-doctor
+		// out of THIS list belongs here, not there.
+		if run.Role != clankerDoctorRole || !run.Admitted {
+			continue
+		}
+		out = append(out, FrontendDoctor{Login: run.Login, Role: run.Role, Since: run.Since})
+	}
+	return out
+}
+
 // RoleCoverage reports which connected contributor relays are acting as which
 // agent role right now, keyed by role, for the governor's contributor-first
 // gate (`agents.<name>.contributor_first`; see pkg/governor/contributor_first.go).
@@ -34,6 +141,10 @@ import (
 //     Observed on 2026-11-08: a relay held at 15% of its weekly window kept
 //     the scanner lane "covered" while nobody worked it. A relay too old to
 //     send quota_hold is still counted, as before;
+//   - it has not reported an expired login (login_hold, capability
+//     login_hold_v1): the CLI refuses every prompt until someone signs in, so
+//     the relay is connected and covering nothing. A relay too old to send
+//     login_hold is still counted, as before;
 //   - it has not reported that it is busy on another hive (busy_elsewhere,
 //     capability busy_elsewhere_v1) while holding no task from this one. A
 //     relay subscribed to several hives works one task at a time; while that
@@ -79,13 +190,15 @@ import (
 // relay busy on another hive that this hub has also handed a task or a fix-pr
 // task: it is working this lane too.) Whether
 // the relay is ALLOWED the role (trust tier, grants, the delegatable list) was
-// settled when the hub set c.role; nothing is re-derived here.
+// settled when the hub set c.role. The one exception is a Clanker-run
+// connection: its grant is re-derived here, so a revoked Clanker stops covering
+// a lane on the next coverage sample instead of waiting for its heartbeat.
 func (h *ContributeWSHub) RoleCoverage(now time.Time) map[string]governor.ContributorCoverage {
 	if h == nil || h.contributionsSuspended() {
 		return nil
 	}
 	type candidate struct {
-		role, login, identity, tier string
+		role, login, identity, account, tier string
 	}
 	var candidates []candidate
 	h.mu.RLock()
@@ -101,13 +214,26 @@ func (h *ContributeWSHub) RoleCoverage(now time.Time) map[string]governor.Contri
 			login = strings.TrimSpace(c.profile.GitHubUsername)
 			tier = c.profile.TrustTier
 		}
-		notTakingWork := c.standbyDeclared || len(c.standby) > 0 || c.quotaHeld || c.busyElsewhereLocked()
+		notTakingWork := c.standbyDeclared || len(c.standby) > 0 || c.quotaHeld || c.loginHeld || c.busyElsewhereLocked()
 		queueEmpty := c.noWorkForWindowLocked(now)
+		// clankerAgent is cleared by a dashboard revoke before the connection is
+		// cleaned up; clankerAgentAdmitted survives that so this loop still
+		// applies the Clanker admission instead of treating the demoted
+		// connection as an ordinary relay (which the flag-only check would).
+		admittedClanker := c.clankerAgent || c.clankerAgentAdmitted
 		c.mu.Unlock()
 		if role == "" || !fresh || login == "" || notTakingWork || queueEmpty {
 			continue
 		}
-		candidates = append(candidates, candidate{role: role, login: login, identity: identityOf(c), tier: tier})
+		// A Clanker-run connection must still hold the grant that admitted it.
+		// The heartbeat re-check usually closes it first; this keeps a coverage
+		// report sampled in that window from counting a revoked Clanker.
+		if admittedClanker {
+			if ok, _ := h.roleClaimAllowedForRunner(c, role, true); !ok {
+				continue
+			}
+		}
+		candidates = append(candidates, candidate{role: role, login: login, identity: identityOf(c), account: accountOf(c), tier: tier})
 	}
 	h.mu.RUnlock()
 
@@ -131,7 +257,7 @@ func (h *ContributeWSHub) RoleCoverage(now time.Time) map[string]governor.Contri
 		if _, held := h.contributorQuotaHoldActive(cand.identity, now); held {
 			continue
 		}
-		if h.tierRateLimitReached(cand.identity, cand.tier, now).Reason != "" {
+		if h.tierRateLimitReached(cand.account, cand.tier, now).Reason != "" {
 			continue
 		}
 		if byRole[cand.role] == nil {

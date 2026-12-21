@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/inbox"
 )
 
@@ -70,6 +70,11 @@ type sessionSeed struct {
 	user    string
 	files   []sessionSeedFile
 	waiting []inbox.Item
+	// repo is the repository a session created for this seed opens in,
+	// when the items unanimously name a managed one (their spek_rfc route
+	// repository): sessionSeedDefaultRepo. Empty means no default, and
+	// the create falls back to the hive's configured workspace repo.
+	repo string
 	// guidance is the spek guidance Send (api_sessions_guidance.go) of a
 	// session created with this seed. It is sent in the same Send as the
 	// seed instruction, ahead of it, so the agent's first message already
@@ -133,11 +138,22 @@ func (s *Server) prepareSessionSeed(w http.ResponseWriter, r *http.Request, user
 	ctx, cancel := context.WithTimeout(r.Context(), sessionSeedReadTimeout)
 	defer cancel()
 	items, listErr := svc.Items(ctx)
+	viewer := s.inboxViewer(r)
+	fs := svc.Folders()
+	if fs != nil {
+		fs.ApplyTo(items, user)
+		fs.ApplyMailState(items, user)
+		items = fs.VisibleItems(viewer, items)
+	}
 	byKey := make(map[string]inbox.Item, len(items))
 	for _, it := range items {
+		if fs == nil && !viewer.HasReadWrite() {
+			continue
+		}
 		byKey[it.Key()] = it
 	}
 	seed := &sessionSeed{user: user}
+	var itemRepos []string
 	seen := map[string]bool{}
 	now := time.Now().UTC()
 	for _, ref := range refs {
@@ -163,6 +179,9 @@ func (s *Server) prepareSessionSeed(w http.ResponseWriter, r *http.Request, user
 			jsonError(w, msg, http.StatusNotFound)
 			return nil, false
 		}
+		if st := it.Routes[inbox.DestSpekRFC]; st != nil && strings.TrimSpace(st.Repo) != "" {
+			itemRepos = append(itemRepos, st.Repo)
+		}
 		c, err := svc.Content(ctx, it)
 		if err != nil {
 			jsonError(w, "reading "+key+": "+err.Error(), http.StatusBadGateway)
@@ -185,7 +204,33 @@ func (s *Server) prepareSessionSeed(w http.ResponseWriter, r *http.Request, user
 		}
 		seed.files = append(seed.files, s.renderSessionSeedFile(it, c, user, now))
 	}
+	seed.repo = s.sessionSeedDefaultRepo(itemRepos)
 	return seed, true
+}
+
+// sessionSeedDefaultRepo returns the one repository every seeded item
+// names (its spek_rfc route repository) when that repository is one the
+// hive offers sessions in, in the hive's canonical spelling. Items that
+// name no repository do not block a default; items that disagree, or name
+// a repository the hive does not manage, yield "" so the create keeps its
+// configured default rather than guessing.
+func (s *Server) sessionSeedDefaultRepo(repos []string) string {
+	if s == nil || s.deps == nil || s.deps.Config == nil {
+		return ""
+	}
+	canonical := ""
+	for _, repo := range repos {
+		managed, ok := s.deps.Config.NormalizeSessionsWorkspaceRepo(repo)
+		if !ok {
+			return ""
+		}
+		if canonical == "" {
+			canonical = managed
+		} else if canonical != managed {
+			return ""
+		}
+	}
+	return canonical
 }
 
 // sessionSeedCanWait reports whether an item without text will get one from

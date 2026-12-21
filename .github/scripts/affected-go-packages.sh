@@ -19,10 +19,22 @@
 #      "../../cmd/hive/main.go"), or
 #   4. it is in ALWAYS_PKGS below (tests that walk the whole source tree).
 #
-# Anything this script cannot reason about falls back to `all`: a change
-# outside src/ (workflows, CI scripts, bin/, config/, Justfile, Makefile,
+# Dashboard assets are the one non-Go exception: a non-Go file under
+# src/pkg/dashboard/ (embedded static assets, widgets, JS tests) or the
+# top-level dashboard/ widget tree (not openapi.json, which stays a fallback,
+# nor any testdata/) selects every package in the src/pkg/dashboard tree plus
+# their reverse dependencies, and rule 3 below still selects any test that
+# names the file. The static tree is go:embed'ed into that package only.
+#
+# A change under .github/workflows/ (other than the v2/go-security/integration
+# harness workflows) or bin/ selects only the packages whose tests read those
+# trees (GITHUB_READERS / BIN_READERS below, measured by hiding the trees on a
+# CI runner), plus the literal rule and the always-on packages.
+#
+# Anything else this script cannot reason about falls back to `all`: a change
+# outside src/ (harness workflows, CI scripts, bin/ via crux-scope, config/, Justfile, Makefile,
 # dashboard/openapi.json — all read or executed by tests or shards), go.mod,
-# go.sum, go.work or the nested Crux module's crux/go.mod and crux/go.sum,
+# go.sum or go.work,
 # src/scripts/, the shared test harness under src/internal/, any
 # non-Go file under src/ (embedded static assets, docs, policies, fixtures —
 # several are read across packages), any testdata/ file, a .go file whose
@@ -69,28 +81,73 @@ git rev-parse -q --verify "${head}^{commit}" >/dev/null || full "head revision $
 changed=$(git diff --no-renames --name-only "$base" "$head") || full "git diff $base $head failed"
 [ -n "$changed" ] || full "empty changed-file list"
 
-# src/go.work puts the go tool in workspace mode: `go list -m` prints every
-# workspace module and `./...` covers the root module only, so the nested
-# Crux module (src/crux, #13536) is addressed explicitly as ./crux/... .
+# Crux is consumed as the external module github.com/hivecommons/crux, so the
+# only in-repo module is the root module and ./... covers all of it.
 mod_path=$(GOWORK=off go list -m 2>/dev/null) || full "go list -m failed"
 
 # Directory -> import path for every package in the module.
-dir_map=$(go list -f '{{.Dir}}|{{.ImportPath}}' ./... ./crux/... 2>/dev/null) || full "go list ./... ./crux/... failed"
-[ -n "$dir_map" ] || full "go list ./... ./crux/... returned no packages"
+dir_map=$(go list -f '{{.Dir}}|{{.ImportPath}}' ./... 2>/dev/null) || full "go list ./... failed"
+[ -n "$dir_map" ] || full "go list ./... returned no packages"
 
 seeds=""
 rdep_seeds=""
 literals=""
+
+# Packages whose tests read files under .github/workflows (or bin/), found by
+# hiding those trees on a CI runner and running the whole module; every package
+# that changed result is listed. KEEP IN SYNC when a test starts reading them
+# (push and schedule runs are always full and catch a stale entry).
+GITHUB_READERS=(pkg/dashboard pkg/github pkg/firsttimer pkg/prgate pkg/oktotest pkg/config internal/testutil)
+BIN_READERS=(pkg/dashboard pkg/github pkg/nousdeps pkg/stageengine pkg/config crux/agent crux/logscrub)
+
+add_reader_pkgs() {
+  local f=$1 rel pkg
+  shift
+  for rel in "$@"; do
+    pkg=$(awk -F'|' -v d="$repo_root/src/$rel" '$1 == d { print $2; exit }' <<<"$dir_map")
+    [ -n "$pkg" ] || full "$f: reader package src/$rel not found"
+    seeds="$seeds$pkg"$'\n'
+  done
+  literals="$literals$(basename "$f")\""$'\n'
+}
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   case "$f" in
     changelog.d/*|CHANGELOG.md|docs/*) continue ;;  # never read by Go tests
     src/*) ;;
+    dashboard/openapi.json) full "$f is read by tests across packages" ;;
+    dashboard/*) ;;
+    # Measured readers (full-suite run with .github and bin hidden, CI run
+    # 49866219719): only these packages' tests read workflow or bin/ files.
+    # Harness workflows stay on the full suite: they define the lanes and the
+    # generated integration entrypoints.
+    .github/workflows/v2-tests.yml|.github/workflows/v2-ci.yml|.github/workflows/go-security-analysis.yml|.github/workflows/integration-*) full "$f is CI harness" ;;
+    .github/workflows/*) add_reader_pkgs "$f" "${GITHUB_READERS[@]}"; continue ;;
+    bin/*) add_reader_pkgs "$f" "${BIN_READERS[@]}"; continue ;;
     *) full "$f is outside src/" ;;
+  esac
+  case "$f" in
+    dashboard/*|src/pkg/dashboard/*)
+      case "$f" in
+        */testdata/*|*.go) ;;
+        *)
+          # Dashboard asset: seed the whole src/pkg/dashboard package tree.
+          dash=$(awk -F'|' -v d="$repo_root/src/pkg/dashboard" '$1 == d || index($1, d "/") == 1 { print $2 }' <<<"$dir_map")
+          [ -n "$dash" ] || full "$f: no src/pkg/dashboard packages found"
+          seeds="$seeds$dash"$'\n'
+          rdep_seeds="$rdep_seeds$dash"$'\n'
+          literals="$literals$(basename "$f")\""$'\n'
+          continue
+          ;;
+      esac
+      ;;
+  esac
+  case "$f" in
+    dashboard/*) full "$f is a Go file outside src/" ;;
   esac
   rel=${f#src/}
   case "$rel" in
-    go.mod|go.sum|go.work|go.work.sum|crux/go.mod|crux/go.sum) full "$f changes the module graph" ;;
+    go.mod|go.sum|go.work|go.work.sum) full "$f changes the module graph" ;;
     scripts/*) full "$f is a repository script" ;;
     internal/*) full "$f is part of the shared test harness" ;;
     testdata/*|*/testdata/*) full "$f is a test fixture (fixtures are read across packages)" ;;
@@ -119,7 +176,7 @@ if [ -n "$seeds" ]; then
   # Every package, test variant ("p [p.test]", "p_test [p.test]") and test
   # binary ("p.test") with its transitive deps; a line's owning package is its
   # import path with the variant/binary decoration stripped.
-  graph=$(go list -test -f '{{.ImportPath}}|{{join .Deps "|"}}' ./... ./crux/... 2>/dev/null) || full "go list -test ./... ./crux/... failed"
+  graph=$(go list -test -f '{{.ImportPath}}|{{join .Deps "|"}}' ./... 2>/dev/null) || full "go list -test ./... failed"
   printf '%s' "$seeds" >> "$selected"
   awk -F'|' '
     NR == FNR { if ($0 != "") seed[$0] = 1; next }
@@ -151,7 +208,7 @@ if [ -n "$seeds" ]; then
 fi
 
 # Bound the answer by the package set the shards actually test.
-universe=$(go list ./pkg/... ./cmd/... ./internal/... ./crux/... 2>/dev/null) || full "go list of the tested package set failed"
+universe=$(go list ./pkg/... ./cmd/... ./internal/... 2>/dev/null) || full "go list of the tested package set failed"
 LC_ALL=C sort -u "$selected" | grep -Fx -f <(printf '%s\n' "$universe") > "$out" || true
 
 echo "affected-go-packages: $(grep -c . "$out" || true) of $(printf '%s\n' "$universe" | grep -c .) tested packages selected" >&2

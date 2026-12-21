@@ -74,7 +74,7 @@ are enabled on a given hive.
 | Forced egress through the proxy (iptables) | proxy bypass | `src/deploy/entrypoint.sh` | boot log; no `HIVE_PROXY_ADVISORY_OK` |
 | Tiered GitHub tokens per agent mode | blast radius of a leaked token | `src/crux/agentmode`, `src/crux/agent/manager_tokens.go` | token tier on the agent card |
 | Proxy-side credential injection (opt-in) | token theft | `HIVE_PROXY_INJECT_GH_AUTH` | `security.credentialInjection` in governor config |
-| Sandbox Job GitHub read relay (opt-in) | anonymous 60/hr API cap; token in the Job | `agent_sandbox.job.github_read_proxy` | `sandbox GitHub read relay enabled` boot line |
+| Sandbox Job GitHub read relay (on by default where configured) | anonymous 60/hr API cap; token in the Job | `agent_sandbox.job.github_read_proxy` | `sandbox GitHub read relay enabled` boot line |
 | Sandbox Job inference listener (opt-in) | gateway key in the Job | `agent_sandbox.job.inference_proxy` | `sandbox inference listener enabled` boot line |
 | Inference-key placeholder swap | provider key theft | `src/pkg/apiproxy` | agent env shows `sk-hive-<agent>` |
 | `gh` wrapper with per-agent restrictions | denied commands | `bin/gh-wrapper.sh` | `gh` resolves to `/usr/local/bin/gh` |
@@ -288,7 +288,7 @@ that gives the named person's profile the matching GitHub activity.
 
 One part of this section is a request your browser makes, not the hive. The list
 shows a GitHub picture for each person with a confirmed GitHub login. Your
-browser asks `github.com/<login>.png` over https for the people on screen. It does
+browser asks `avatars.githubusercontent.com/<login>` over https for the people on screen. It does
 this late, only for rows you can see, and it sends no referrer. GitHub learns
 your IP address and which logins were asked for. So it can tell you have those
 GitHub users in your customer list. It learns nothing else about them. The hive
@@ -1124,7 +1124,8 @@ found in a session home was adopted into the shared login; session id,
 trigger, the preserved file's path and, for Codex and OpenCode, the vendor and
 file, never token material), `session_created`, `session_started` (the
 outcome of the background start), `session_autostart` (how the startup auto-answer ended and which
-screens it answered), `session_closed`, `session_renamed`, `session_input` and
+screens it answered), `session_closed`, `session_renamed`, `session_archived` (an archive or unarchive of a
+finished session; detail `archived=true` or `archived=false`), `session_input` and
 `session_upload` record the user and session id (never input text).
 `session_publish` records the user, session id, repository, the branch and
 commit pushed, the issues filed and the outcome (or the refused repository).

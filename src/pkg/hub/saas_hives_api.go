@@ -26,10 +26,11 @@ type MyHiveEntry struct {
 	// self-registered spoke, whose heartbeat-reported owner shows as "owner"
 	// but holds no hub access rights (#19653). Always sent, so "" means no
 	// access rather than an older hub that never set it.
-	AccessRole  string `json:"accessRole"`
-	ProvError   string `json:"provError,omitempty"`
-	ProvStatus  string `json:"provStatus,omitempty"`
-	AutoUpgrade bool   `json:"autoUpgrade"`
+	AccessRole   string `json:"accessRole"`
+	AskViaTunnel bool   `json:"askViaTunnel,omitempty"`
+	ProvError    string `json:"provError,omitempty"`
+	ProvStatus   string `json:"provStatus,omitempty"`
+	AutoUpgrade  bool   `json:"autoUpgrade"`
 	// OwnerName is the resolved human display label for an opaque OIDC Owner
 	// identity ("ibmid:5500…" → "Jane Doe"), stamped at serve time from the
 	// stored user record. Empty when Owner is already the best label (GitHub
@@ -61,10 +62,13 @@ type MyHiveEntry struct {
 	AutoUpgradeMode string `json:"autoUpgradeMode,omitempty"`
 	// AutoUpgradeSchedule is the EFFECTIVE schedule: the configured mode, or
 	// "candidate-bypass" when a candidate-channel hive ignores the window.
-	AutoUpgradeSchedule string `json:"autoUpgradeSchedule,omitempty"`
-	NextUpdateAt        string `json:"nextUpdateAt,omitempty"`
-	NextUpdateStatus    string `json:"nextUpdateStatus,omitempty"`
-	UpgradeWhyNotNow    string `json:"upgradeWhyNotNow,omitempty"`
+	AutoUpgradeSchedule      string `json:"autoUpgradeSchedule,omitempty"`
+	NextUpdateAt             string `json:"nextUpdateAt,omitempty"`
+	NextUpdateStatus         string `json:"nextUpdateStatus,omitempty"`
+	UpgradeWhyNotNow         string `json:"upgradeWhyNotNow,omitempty"`
+	CanStartScheduledUpgrade bool   `json:"canStartScheduledUpgrade,omitempty"`
+	CanRescheduleUpgrade     bool   `json:"canRescheduleUpgrade,omitempty"`
+	UpgradeRescheduledAt     string `json:"upgradeRescheduledAt,omitempty"`
 	// UpgradeState is the derived upgrade state machine for this hive
 	// (scheduled / draining / pulling / rolling / verifying / done / missed)
 	// with the drain countdown and the agents holding it; UpgradeHistory is
@@ -662,6 +666,7 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 			return
 		}
 		entry.ProvStatus = sh.Status
+		entry.RegistryEntry.ProvStatus = sh.Status
 		entry.HubProvisioned = true
 		// The tracked release channel comes from meta, never the registry: the
 		// spoke's heartbeat rewrites GitBranch with the image's baked-in branch
@@ -924,6 +929,8 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 	}
 	for i := range result {
 		result[i].AccessRole = hubAccessRole(username, user.Hives, result[i].ID, isAdmin, saasByID[result[i].ID], repaired)
+		result[i].AskViaTunnel = result[i].HubTunnel != nil && !user.Blocked && !s.tunnels.Disabled &&
+			s.askTunnelAllowed(result[i].ID, username)
 	}
 
 	// Read the user roster ONCE for the access hover rather than per row —
@@ -1104,7 +1111,17 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 			}
 		}
 
-		result[i].UpgradeState, result[i].UpgradeHistory = s.upgradeProgressForRow(&result[i].RegistryEntry, saasByID[result[i].ID], result[i].TrackedChannel, journeyNow)
+		sh := saasByID[result[i].ID]
+		channel := spokeReleaseChannel(result[i].ImageRef, result[i].TrackedChannel)
+		result[i].UpgradeState, result[i].UpgradeHistory = s.upgradeProgressForRow(&result[i].RegistryEntry, sh, channel, journeyNow)
+		if sh != nil && sh.AutoUpgrade {
+			decision, moved := hiveUpgradeSchedule(sh, channel, journeyNow)
+			result[i].CanRescheduleUpgrade = scheduledWindowToday(sh.AutoUpgradeMode, sh.AutoUpgradeLastFired, channel, journeyNow).FireDate != ""
+			result[i].CanStartScheduledUpgrade = decision.FireDate != "" && result[i].UpgradeState.State == spoke.UpgradeStateDelayed
+			if moved != nil {
+				result[i].UpgradeRescheduledAt = moved.At.UTC().Format(time.RFC3339)
+			}
+		}
 		if _, ok := s.upgradeInterrupts.pending(result[i].ID, journeyNow); ok && result[i].Upgrading {
 			result[i].UpgradeInterruptPending = true
 		}
@@ -1369,6 +1386,15 @@ func (s *HubServer) buildMyHivesResponse(username string, queryValues url.Values
 		// memberships and roles, so it must stay inside this branch. A non-admin
 		// caller never receives provision_requests at all.
 		resp["provision_requests"] = enrichProvisionRequests(listProvisionRequests())
+		// #25035: an unreadable user record holds every hive's access list for
+		// a bounded time; once that bound passes, this alert says so and names
+		// the file to repair (or says the lists are still held, when the whole
+		// user store directory is unreadable). Absent once a scan completes, which is
+		// also how the dashboard banner clears. Admin-only: only an operator
+		// can repair the user store.
+		if alert := hubAccessListHold.alertView(); alert != nil {
+			resp["user_store_alert"] = alert
+		}
 		// Who is logged into their hive RIGHT NOW, for the green-dashed avatar
 		// treatment. Presence data about other users → admin-only, same as the
 		// engagement stats it complements.
@@ -1967,7 +1993,13 @@ func (s *HubServer) handleToggleVisibility(w http.ResponseWriter, r *http.Reques
 
 	h := loadSaaSHive(id)
 	if h == nil {
-		http.Error(w, `{"error":"hive not found — only hosted hives can be toggled from here"}`, http.StatusNotFound)
+		// Self-service (byo-) hives have no SaaS record; their owner toggles
+		// visibility on the self-service record instead (#23411).
+		if IsSelfServiceHiveID(id) {
+			s.toggleSelfServiceVisibility(w, r, id, username)
+			return
+		}
+		http.Error(w, `{"error":"hive not found"}`, http.StatusNotFound)
 		return
 	}
 	if !userIsHiveOwner(username, h) {

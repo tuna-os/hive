@@ -132,7 +132,7 @@ type IssueStageResult struct {
 	// `hive/claimed-by-*` labels rewritten to the holder's label (see
 	// healBackendClaimedByLabels).
 	ClaimedByHealed int
-	// ClaimedByLapsed counts this hive's agent `hive/claimed-by-<agent>`
+	// ClaimedByLapsed counts this hive's agent and contributor
 	// labels removed from issues with no live claim (see
 	// removeLapsedClaimedByLabels).
 	ClaimedByLapsed int
@@ -224,6 +224,11 @@ type IssueStageInput struct {
 	// no `task=`: the issue is a Spek-published RFC (spektacular#114), an
 	// umbrella like `epic`, so a claim on it is never staged.
 	SpekUmbrella bool
+	// BundleDirective is the body's maintainer bundle directive
+	// (ParseBundleDirective). Carried on work-detail rows, which have no
+	// body, so closeDecomposedParent sees a consolidated root on either row
+	// shape (hivecommons/hive#24210).
+	BundleDirective string
 	// Held is set for an issue the enumeration put in the Hold list
 	// (Client.isHeld: the hive's hold-label matcher, including the
 	// configured hive-pause/<id> label). IssueStageFor also reads the
@@ -484,18 +489,50 @@ func issueDiscussionSignal(labels []string, title string) string {
 
 // isRFCTitle reports whether title opens with "[RFC]" or "RFC:"
 // (case-insensitive) once any leading emoji, punctuation or whitespace is
-// skipped, so "📝 [RFC] v6 ..." and "RFC: ..." both count.
+// skipped, so "📝 [RFC] v6 ..." and "RFC: ..." both count. A leading filer
+// tag such as "[dashboard] " (the origin CreateIssue prefixes) is skipped
+// too, so an RFC published from the dashboard still reads as one
+// (hivecommons/hive#23558).
 func isRFCTitle(title string) bool {
-	rest := strings.TrimLeftFunc(title, func(r rune) bool {
-		return r != '[' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	})
-	rest = strings.ToLower(rest)
+	trim := func(s string) string {
+		return strings.TrimLeftFunc(s, func(r rune) bool {
+			return r != '[' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		})
+	}
+	rest := strings.ToLower(trim(title))
+	if tagged, ok := stripFilerTag(rest); ok {
+		rest = trim(tagged)
+	}
 	for _, p := range rfcTitlePrefixes {
 		if strings.HasPrefix(rest, p) {
 			return true
 		}
 	}
 	return false
+}
+
+// stripFilerTag returns s without one leading filer tag: a bracketed
+// identifier (letters, digits, '-', '_', '.', '/') followed by a space, as
+// in "[dashboard] RFC: ...". "[rfc] " is the RFC marker itself, never a
+// filer tag, so it is left in place.
+func stripFilerTag(s string) (string, bool) {
+	if !strings.HasPrefix(s, "[") {
+		return s, false
+	}
+	end := strings.IndexByte(s, ']')
+	if end <= 1 || !strings.HasPrefix(s[end+1:], " ") {
+		return s, false
+	}
+	tag := s[1:end]
+	if strings.EqualFold(tag, "rfc") {
+		return s, false
+	}
+	for _, r := range tag {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '_' && r != '.' && r != '/' {
+			return s, false
+		}
+	}
+	return s[end+1:], true
 }
 
 // issueAuthorKind is the stage input's author kind from the enumeration's
@@ -529,7 +566,7 @@ func forgeIssueLabels(labels []string, claim *IssueClaimContext) []string {
 
 // issueStageInputFrom is the stage input for one actionable issue.
 func issueStageInputFrom(issue Issue) IssueStageInput {
-	return IssueStageInput{Repo: issue.Repo, Number: issue.Number, Labels: forgeIssueLabels(issue.Labels, issue.ClaimContext), Title: issue.Title, Body: issue.Body, ClaimKind: issue.ClaimKind, ClaimedBy: issue.ClaimedBy, PRStarted: issue.ClaimPRStarted, Claim: issue.ClaimContext, Children: issue.Children, AuthorKind: issueAuthorKind(issue), AuthorTrusted: issue.AuthorTrusted, DelegatesWork: hasUnfinishedDelegatedWork(issue.Body), TrackerSignal: trackerSignal(issue.Title, issue.Labels, issue.Body), SpekUmbrella: spekmarker.IsUmbrella(issue.Body), UpdatedAt: issue.UpdatedAt, Assignees: issue.Assignees}
+	return IssueStageInput{Repo: issue.Repo, Number: issue.Number, Labels: forgeIssueLabels(issue.Labels, issue.ClaimContext), Title: issue.Title, Body: issue.Body, ClaimKind: issue.ClaimKind, ClaimedBy: issue.ClaimedBy, PRStarted: issue.ClaimPRStarted, Claim: issue.ClaimContext, Children: issue.Children, AuthorKind: issueAuthorKind(issue), AuthorTrusted: issue.AuthorTrusted, DelegatesWork: hasUnfinishedDelegatedWork(issue.Body), TrackerSignal: trackerSignal(issue.Title, issue.Labels, issue.Body), SpekUmbrella: spekmarker.IsUmbrella(issue.Body), BundleDirective: ParseBundleDirective(issue.Body), UpdatedAt: issue.UpdatedAt, Assignees: issue.Assignees}
 }
 
 // IssueStageInputs flattens an enumeration result into one row per open
@@ -568,7 +605,7 @@ func IssueStageInputs(result *ActionableResult) []IssueStageInput {
 			if row.Number <= 0 {
 				continue
 			}
-			out = append(out, IssueStageInput{Repo: row.Repo, Number: row.Number, Labels: forgeIssueLabels(row.Labels, row.ClaimContext), Title: row.Title, Bucket: row.Bucket, Reason: row.Reason, ClaimKind: row.ClaimKind, ClaimedBy: row.ClaimedBy, PRStarted: row.ClaimPRStarted, Claim: row.ClaimContext, Children: row.Children, AuthorTrusted: row.AuthorTrusted, UpdatedAt: row.UpdatedAt, Assignees: row.Assignees})
+			out = append(out, IssueStageInput{Repo: row.Repo, Number: row.Number, Labels: forgeIssueLabels(row.Labels, row.ClaimContext), Title: row.Title, Bucket: row.Bucket, Reason: row.Reason, ClaimKind: row.ClaimKind, ClaimedBy: row.ClaimedBy, PRStarted: row.ClaimPRStarted, Claim: row.ClaimContext, Children: row.Children, AuthorTrusted: row.AuthorTrusted, SpekUmbrella: row.SpekUmbrella, BundleDirective: row.BundleDirective, UpdatedAt: row.UpdatedAt, Assignees: row.Assignees})
 		}
 	}
 	return out
@@ -685,10 +722,19 @@ func SyncIssueStageLabelsWith(ctx context.Context, client *Client, result *Actio
 			in.Labels = removeIssueLabel(in.Labels, LikelyDoneLabel)
 		}
 		res.ClaimedByLapsed += removeLapsedClaimedByLabels(ctx, client, in, policy.AgentNames, now, logger)
+		if client.reconcileExpiredContributorClaim(ctx, in, now, logger) {
+			res.ClaimedByLapsed++
+			in.Labels = removeIssueLabel(in.Labels, claimedByHumanLabel)
+		}
 		// A decomposed parent is waiting on its children, not on itself
 		// (hivecommons/hive#12857): all closed → close it; any open → it
 		// keeps its stage but is never marked stalled.
 		awaitingChildren := false
+		// Tick the parent's checklist box for each child that closed as
+		// completed (hivecommons/hive#23562), before a possible close.
+		if in.Children != nil && in.Children.Completed > 0 && client.tickParentChecklist(ctx, in, key, logger) {
+			res.Writes++
+		}
 		if in.Children != nil && in.Children.Total > 0 {
 			if in.Children.AllClosed() && client.closeDecomposedParent(ctx, in, store, key, logger) {
 				res.ParentsClosed++
@@ -1064,6 +1110,12 @@ func handleMergedPRIssueStage(ctx context.Context, client *Client, in IssueStage
 	if mergedPRIssueStageHeldForOpenChildren(client, in, logger) {
 		return false, false
 	}
+	// A reopen after the merge overrides the claim: the reporter is saying the
+	// fix did not take. Never close the issue again for this PR, and write no
+	// "Fixed by" note either (tuna-os/hive#183).
+	if mergedPRIssueReopenedAfterMerge(ctx, client, in, logger) {
+		return false, false
+	}
 	marker := mergedPRClosedStageMarkerFor(in.Claim.PRNumber)
 	// Close-on-merge's own "Fixed by #N" (CloseOnMergeMarker) counts as the
 	// closing comment too: one per issue, never both (hivecommons/hive#15727
@@ -1101,12 +1153,55 @@ func handleMergedPRIssueStage(ctx context.Context, client *Client, in IssueStage
 			}
 			return true, commented
 		}
+		if errors.Is(err, ErrSnapshotStaleForDecision) {
+			// The guard deferred the close because this repo's share of the
+			// sweep's snapshot is last-good data served after a GitHub
+			// refusal: refusing to act on it is the guard working as
+			// designed, not a fault, and the stale repo is already logged at
+			// WARN once per pass where it is produced. Repeating it here at
+			// WARN on every pass the snapshot stayed stale filed this as an
+			// unclassified_error_repeated self-report (hivecommons/hive#24062).
+			// The next sweep retries once the snapshot is fresh.
+			if logger != nil {
+				logger.Debug("issue stage labels: merged full-fix PR issue close deferred (stale snapshot)", "repo", in.Repo, "issue", in.Number, "pr", in.Claim.PRNumber, "error", err)
+			}
+			return false, commented
+		}
 		if logger != nil {
 			logger.Warn("issue stage labels: merged full-fix PR issue close failed", "repo", in.Repo, "issue", in.Number, "pr", in.Claim.PRNumber, "error", err)
 		}
 		return false, commented
 	}
 	return true, commented
+}
+
+// mergedPRIssueReopenedAfterMerge reports whether the issue has a reopened
+// event, by anyone but the hive itself, later than the claiming PR's merge.
+// The claim ledger voids a merged claim on a reopen it has seen, but the sweep
+// can run before the ledger notices, so the close re-reads the timeline. A
+// failed read holds the close: a retry next pass costs nothing, a wrong close
+// removes the issue from every open-work view.
+func mergedPRIssueReopenedAfterMerge(ctx context.Context, client *Client, in IssueStageInput, logger *slog.Logger) bool {
+	if !in.Claim.ReopenedAt.IsZero() {
+		return true
+	}
+	if in.Claim.MergedAt.IsZero() {
+		return false
+	}
+	events, err := client.IssueTimelineSince(WithRESTCaller(ctx, "hive:issue_stage_merged_close"), in.Repo, in.Number, in.Claim.MergedAt)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("issue stage labels: could not read issue timeline before merged-PR close; holding the close", "repo", in.Repo, "issue", in.Number, "pr", in.Claim.PRNumber, "error", err)
+		}
+		return true
+	}
+	if _, reopened := reopenedAfterMergeAt(events, client.getHiveIdentity()); !reopened {
+		return false
+	}
+	if logger != nil {
+		logger.Info("issue stage labels: issue was reopened after the merged PR; not closing it again", "repo", in.Repo, "issue", in.Number, "pr", in.Claim.PRNumber)
+	}
+	return true
 }
 
 func ensureIssueStagePRLink(ctx context.Context, client *Client, in IssueStageInput, store *stagelabels.Store, key string, logger *slog.Logger) (edited, commented, paused bool, pauseReason string) {
@@ -1242,7 +1337,9 @@ func (c *Client) noteArchivedLabelRefusal(key string, err error) {
 // write to an archived, read-only repository and reports whether it was one
 // (hivecommons/hive#14177, #14213).
 func (c *Client) noteArchivedWrite(key string, err error) bool {
-	if githubStatusError(err, http.StatusForbidden) && strings.Contains(strings.ToLower(err.Error()), "archived") {
+	var refusal *gh.ErrorResponse
+	if errors.As(err, &refusal) && refusal.Response != nil && refusal.Response.StatusCode == http.StatusForbidden &&
+		strings.Contains(strings.ToLower(refusal.Message), "repository was archived") {
 		c.stageArchived.mark(key)
 		return true
 	}

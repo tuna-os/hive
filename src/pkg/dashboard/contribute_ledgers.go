@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -108,10 +110,21 @@ var noPRStreaksFile = "/data/contributors/no-pr-streaks.json"
 // discarded once it is older than noPRStreakResetAfter — enforced lazily on
 // advance, on save, and on load, so a hub bounce cannot resurrect a stale
 // streak and the map cannot grow without bound.
+//
+// Contributors lists the distinct contributor accounts whose idle no-PR
+// completions are in the streak (hivecommons/hive#23906). Only
+// markIdleNoPRCompletionFor fills it; it decides when an idle drop is the
+// "nobody can do this" signal that earns the escalating global hold.
 type noPRStreakRecord struct {
-	Count  int       `json:"count"`
-	LastAt time.Time `json:"last_at"`
+	Count        int       `json:"count"`
+	LastAt       time.Time `json:"last_at"`
+	Contributors []string  `json:"contributors,omitempty"`
 }
+
+// noPRStreakMaxContributors bounds noPRStreakRecord.Contributors. The ladder
+// reaches the with-PR ceiling long before this many accounts have dropped one
+// issue, so a longer list would change nothing.
+const noPRStreakMaxContributors = 16
 
 func (h *ContributeWSHub) loadNoPRStreaks() {
 	if h != nil && !h.persistTaskLedgers {
@@ -142,36 +155,16 @@ func (h *ContributeWSHub) loadNoPRStreaks() {
 }
 
 func (h *ContributeWSHub) saveNoPRStreaks() {
-	if h != nil && !h.persistTaskLedgers {
-		return
-	}
-	h.completedMu.Lock()
-	saved := make(map[string]noPRStreakRecord, len(h.noPRStreaks))
-	for k, rec := range h.noPRStreaks {
-		if time.Since(rec.LastAt) >= noPRStreakResetAfter {
-			continue
+	saveContributorLedger(h, &h.noPRStreaksSaveMu, h.noPRStreaksPath, func() map[string]noPRStreakRecord {
+		saved := make(map[string]noPRStreakRecord, len(h.noPRStreaks))
+		for k, rec := range h.noPRStreaks {
+			if time.Since(rec.LastAt) >= noPRStreakResetAfter {
+				continue
+			}
+			saved[k] = rec
 		}
-		saved[k] = rec
-	}
-	h.completedMu.Unlock()
-	data, err := json.Marshal(saved)
-	if err != nil {
-		h.logger.Warn("[contribute-ws] no-PR streaks marshal failed", "error", err)
-		return
-	}
-	path := h.noPRStreaksPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		h.logger.Warn("[contribute-ws] no-PR streaks directory creation failed", "error", err)
-		return
-	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
-		h.logger.Warn("[contribute-ws] no-PR streaks write failed", "error", err)
-		return
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		h.logger.Warn("[contribute-ws] no-PR streaks rename failed", "error", err)
-	}
+		return saved
+	})
 }
 
 func (h *ContributeWSHub) noPRStreaksPath() string {
@@ -201,9 +194,15 @@ func (h *ContributeWSHub) advanceNoPRStreakLocked(key string, ceiling time.Durat
 	rec.Count++
 	rec.LastAt = time.Now()
 	h.noPRStreaks[key] = rec
+	return noPRLadderCooldown(rec.Count, ceiling)
+}
 
+// noPRLadderCooldown is the no-PR ladder's rung (1-based):
+// completedNoPRCooldownHours doubled per rung above the first, capped at
+// ceiling.
+func noPRLadderCooldown(rung int, ceiling time.Duration) time.Duration {
 	cooldown := completedNoPRCooldownHours * time.Hour
-	for i := 1; i < rec.Count; i++ {
+	for i := 1; i < rung; i++ {
 		if cooldown >= ceiling {
 			break
 		}
@@ -213,6 +212,26 @@ func (h *ContributeWSHub) advanceNoPRStreakLocked(key string, ceiling time.Durat
 		cooldown = ceiling
 	}
 	return cooldown
+}
+
+// advanceNoPRContributorStreakLocked books account's idle no-PR completion in
+// key's streak and returns how many distinct accounts the streak now holds.
+// Callers must hold completedMu.
+func (h *ContributeWSHub) advanceNoPRContributorStreakLocked(key, account string, now time.Time) int {
+	if h.noPRStreaks == nil {
+		h.noPRStreaks = make(map[string]noPRStreakRecord)
+	}
+	rec := h.noPRStreaks[key]
+	if rec.Count > 0 && now.Sub(rec.LastAt) >= noPRStreakResetAfter {
+		rec = noPRStreakRecord{}
+	}
+	rec.Count++
+	rec.LastAt = now
+	if !slices.Contains(rec.Contributors, account) && len(rec.Contributors) < noPRStreakMaxContributors {
+		rec.Contributors = append(slices.Clone(rec.Contributors), account)
+	}
+	h.noPRStreaks[key] = rec
+	return len(rec.Contributors)
 }
 
 // noWorkVerdictsFileName is the on-disk ledger for no_work_needed completion
@@ -309,36 +328,16 @@ func (h *ContributeWSHub) loadNoWorkVerdicts() {
 }
 
 func (h *ContributeWSHub) saveNoWorkVerdicts() {
-	if h != nil && !h.persistTaskLedgers {
-		return
-	}
-	h.completedMu.Lock()
-	saved := make(map[string]noWorkVerdictRecord, len(h.noWorkVerdicts))
-	for k, rec := range h.noWorkVerdicts {
-		if time.Since(rec.RecordedAt) >= rec.suppressWindow() {
-			continue
+	saveContributorLedger(h, &h.noWorkVerdictsSaveMu, h.noWorkVerdictsPath, func() map[string]noWorkVerdictRecord {
+		saved := make(map[string]noWorkVerdictRecord, len(h.noWorkVerdicts))
+		for k, rec := range h.noWorkVerdicts {
+			if time.Since(rec.RecordedAt) >= rec.suppressWindow() {
+				continue
+			}
+			saved[k] = rec
 		}
-		saved[k] = rec
-	}
-	h.completedMu.Unlock()
-	data, err := json.Marshal(saved)
-	if err != nil {
-		h.logger.Warn("[contribute-ws] no-work verdicts marshal failed", "error", err)
-		return
-	}
-	path := h.noWorkVerdictsPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		h.logger.Warn("[contribute-ws] no-work verdicts directory creation failed", "error", err)
-		return
-	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
-		h.logger.Warn("[contribute-ws] no-work verdicts write failed", "error", err)
-		return
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		h.logger.Warn("[contribute-ws] no-work verdicts rename failed", "error", err)
-	}
+		return saved
+	})
 }
 
 // normalizeCompletionVerdict maps the client-reported verdict plus the
@@ -566,6 +565,15 @@ func issueUpdatedAtFromMap(issue map[string]any) time.Time {
 	return t
 }
 
+// issueEndUserFromMap reads the enumerated issue's end_user flag: the
+// author is a person the hive classifies as an end user (the customers
+// `end-user` tag, stamped by the enumeration). Absent or non-bool reads
+// false, so an older snapshot offers the issue as ordinary work.
+func issueEndUserFromMap(issue map[string]any) bool {
+	endUser, _ := issue["end_user"].(bool)
+	return endUser
+}
+
 // issueAuthorTrustedFromMap reads the enumerated issue's author_trusted
 // (github.Issue.AuthorTrusted). Absent or malformed reads as false: an
 // unknown author is not trusted, so the reporter-trust awaiting label keeps
@@ -632,37 +640,13 @@ func (h *ContributeWSHub) loadFailedTasks() {
 }
 
 func (h *ContributeWSHub) saveFailedTasks() {
-	if h != nil && !h.persistTaskLedgers {
-		return
-	}
-	h.completedMu.Lock()
-	saved := make(map[string]failedTaskRecord, len(h.failedTasks))
-	for k, t := range h.failedTasks {
-		rec := failedTaskRecord{FailedAt: t}
-		if h.consecutiveFailures != nil {
-			rec.ConsecutiveFailures = h.consecutiveFailures[k]
+	saveContributorLedger(h, &h.failedTasksSaveMu, h.failedTasksPath, func() map[string]failedTaskRecord {
+		saved := make(map[string]failedTaskRecord, len(h.failedTasks))
+		for k, t := range h.failedTasks {
+			saved[k] = failedTaskRecord{FailedAt: t, ConsecutiveFailures: h.consecutiveFailures[k]}
 		}
-		saved[k] = rec
-	}
-	h.completedMu.Unlock()
-	data, err := json.Marshal(saved)
-	if err != nil {
-		h.logger.Warn("[contribute-ws] failed tasks marshal failed", "error", err)
-		return
-	}
-	path := h.failedTasksPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		h.logger.Warn("[contribute-ws] failed tasks directory creation failed", "error", err)
-		return
-	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
-		h.logger.Warn("[contribute-ws] failed tasks write failed", "error", err)
-		return
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		h.logger.Warn("[contribute-ws] failed tasks rename failed", "error", err)
-	}
+		return saved
+	})
 }
 
 func (h *ContributeWSHub) failedTasksPath() string {
@@ -724,41 +708,50 @@ func (h *ContributeWSHub) loadCompletedTasks() {
 }
 
 func (h *ContributeWSHub) saveCompletedTasks() {
-	if h != nil && !h.persistTaskLedgers {
+	saveContributorLedger(h, &h.completedTasksSaveMu, h.completedTasksPath, func() map[string]completedTaskRecord {
+		saved := make(map[string]completedTaskRecord, len(h.completedTasks))
+		for k, t := range h.completedTasks {
+			saved[k] = completedTaskRecord{
+				CompletedAt:   t,
+				CooldownHours: h.completedTaskCooldown[k].Hours(),
+				PRURL:         h.completedTaskPRURL[k],
+			}
+		}
+		return saved
+	})
+}
+
+// saveContributorLedger takes the file's save lock before taking a snapshot
+// under completedMu. It keeps the save lock through publication so an older
+// snapshot cannot replace a newer one, without holding completedMu during I/O.
+func saveContributorLedger[T any](h *ContributeWSHub, saveMu *sync.Mutex, pathFor func() string, snapshot func() T) {
+	if !h.persistTaskLedgers || h.draining.Load() {
+		return
+	}
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	// The replacement hub can already be serving on the shared PVC. Don't
+	// publish a queued save from this hub after the shutdown drain starts.
+	if h.draining.Load() {
 		return
 	}
 	h.completedMu.Lock()
-	saved := make(map[string]completedTaskRecord, len(h.completedTasks))
-	for k, t := range h.completedTasks {
-		rec := completedTaskRecord{CompletedAt: t}
-		if h.completedTaskCooldown != nil {
-			if d, ok := h.completedTaskCooldown[k]; ok {
-				rec.CooldownHours = d.Hours()
-			}
-		}
-		if h.completedTaskPRURL != nil {
-			rec.PRURL = h.completedTaskPRURL[k]
-		}
-		saved[k] = rec
-	}
+	saved := snapshot()
 	h.completedMu.Unlock()
+
 	data, err := json.Marshal(saved)
 	if err != nil {
-		h.logger.Warn("[contribute-ws] completed tasks marshal failed", "error", err)
+		h.logger.Warn("[contribute-ws] contributor ledger marshal failed", "path", pathFor(), "error", err)
 		return
 	}
-	path := h.completedTasksPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		h.logger.Warn("[contribute-ws] completed tasks directory creation failed", "error", err)
+	// An atomic write already in progress may finish; the urgent socket
+	// drain must not wait on disk I/O.
+	if h.draining.Load() {
 		return
 	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
-		h.logger.Warn("[contribute-ws] completed tasks write failed", "error", err)
-		return
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		h.logger.Warn("[contribute-ws] completed tasks rename failed", "error", err)
+	path := pathFor()
+	if err := writeFileAtomicUnique(path, data); err != nil {
+		h.logger.Warn("[contribute-ws] contributor ledger save failed", "path", path, "error", err)
 	}
 }
 
@@ -1064,6 +1057,88 @@ func (h *ContributeWSHub) markTaskCompletedVerdictKeySignal(key string, prURL, v
 		h.saveIdleCompletions()
 	}
 	if failureCleared {
+		h.saveFailedTasks()
+	}
+}
+
+// markIdleNoPRCompletionFor books a no-PR idle completion reported by a known
+// contributor (hivecommons/hive#23906).
+//
+// The four-hour no-PR cooldown is global: it held a freshly filed issue from
+// every relay because ONE relay dropped it, often a minute after the claim
+// with "agent exited without a conclusion". Its only purpose was to stop the
+// same contributor getting the issue straight back, and the per-contributor
+// reclaim cooldown (governor.claims.reclaim_cooldown_s) already does exactly
+// that. So a known contributor's idle no-PR completion books:
+//
+//   - the reclaim cooldown for that contributor, keeping them off the item;
+//   - only the short failedTaskCooldownMinutes hold for everyone else;
+//   - the escalating global ladder only once DIFFERENT contributors have
+//     dropped the item: the second distinct account starts it at
+//     completedNoPRCooldownHours, each further one doubles it. Repeat drops
+//     by one account do not climb it.
+//
+// An evidence-less completion (isEvidenceLessCompletion: no conclusion
+// inferred from idle chrome, or a bare `complete` with no PR) is a failure in
+// all but name, so it is booked like task_failed: the short hold plus one
+// step toward consecutive-failure quarantine, and no ladder step. Failure
+// history is otherwise cleared and kept exactly as markTaskCompletedVerdictKeySignal
+// does.
+//
+// With no identity, or with the reclaim cooldown turned off, there is no
+// per-contributor hold to lean on, so the completion is booked the old way.
+func (h *ContributeWSHub) markIdleNoPRCompletionFor(identity, account, key, reporter, reason, signal string) {
+	if key == "" {
+		return
+	}
+	if identity == "" || account == "" || h.configuredReclaimCooldown() <= 0 {
+		h.markTaskCompletedVerdictKeySignal(key, "", completionVerdictIdle, reporter, reason, signal)
+		return
+	}
+	withPRCooldown := h.configuredWithPRCooldown()
+	evidenceLess := isEvidenceLessCompletion("", completionVerdictIdle, signal)
+	now := time.Now()
+	cooldown := failedTaskCooldownMinutes * time.Minute
+	h.completedMu.Lock()
+	failureDirty := false
+	if evidenceLess {
+		h.failedTasks[key] = now
+		h.consecutiveFailures[key]++
+		failureDirty = true
+	} else {
+		if distinct := h.advanceNoPRContributorStreakLocked(key, account, now); distinct > 1 {
+			cooldown = noPRLadderCooldown(distinct-1, withPRCooldown)
+		}
+		if _, ok := h.failedTasks[key]; ok {
+			delete(h.failedTasks, key)
+			failureDirty = true
+		}
+		if _, ok := h.consecutiveFailures[key]; ok {
+			delete(h.consecutiveFailures, key)
+			failureDirty = true
+		}
+	}
+	if cooldown > withPRCooldown {
+		cooldown = withPRCooldown
+	}
+	idleLedgerDirty := h.bookIdleCompletionLocked(key, "", completionVerdictIdle, reporter, reason, signal)
+	h.completedTasks[key] = now
+	if h.completedTaskCooldown != nil {
+		h.completedTaskCooldown[key] = cooldown
+	}
+	if h.completedTaskPRURL != nil {
+		h.completedTaskPRURL[key] = ""
+	}
+	h.completedMu.Unlock()
+	h.bookReclaimCooldownAt(identity, key, now)
+	h.saveCompletedTasks()
+	if !evidenceLess {
+		h.saveNoPRStreaks()
+	}
+	if idleLedgerDirty {
+		h.saveIdleCompletions()
+	}
+	if failureDirty {
 		h.saveFailedTasks()
 	}
 }

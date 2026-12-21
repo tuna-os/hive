@@ -12,8 +12,8 @@ import (
 // WebhookItemBucket is where a re-read item belongs in the actionable
 // snapshot, decided from the same label gates the full enumeration applies
 // (fetchIssues / fetchPRsWithDetails). The list-wide passes that need the
-// whole repository in view (split-parent inheritance, "blocked by" edges,
-// reporter-trust parking, clanker parking, claim annotation) are not
+// whole repository in view (split-parent inheritance, mutual "blocked by"
+// cycles, reporter-trust parking, clanker parking, claim annotation) are not
 // repeated here: the next reconcile pass is authoritative for those.
 type WebhookItemBucket string
 
@@ -120,9 +120,9 @@ func (c *Client) classifyWebhookIssue(repo string, issue *gh.Issue, blockedBy in
 	if !issueFilter.Admits(labels) {
 		return sidelined("filtered", issueFilterReason)
 	}
-	// Parent acknowledgement needs the list-wide pass. Defer placement, but
-	// provide a display row for a newly observed proposal.
-	if c.isKnownNonHumanAuthor(issue.GetUser()) && !c.issueHasCheapHumanAcknowledgement(issue) {
+	// Parent acknowledgement needs the list-wide pass (hold on only, #25240).
+	// Defer placement, but provide a display row for a newly observed proposal.
+	if c.isKnownNonHumanAuthor(issue.GetUser()) && !c.issueHasCheapHumanAcknowledgement(issue) && c.selfAuthorizationHoldActive(repo) {
 		if gate, ok := issueFilter.(AgentProposalGate); ok && gate.IsAgentProposal(labels, issue.GetTitle()) {
 			row := c.workIssue(repo, issue, labels, "filtered", agentProposalFilterReason)
 			return WebhookItemPatch{Bucket: WebhookBucketUnknown, WorkIssue: &row}
@@ -135,6 +135,7 @@ func (c *Client) classifyWebhookIssue(repo string, issue *gh.Issue, blockedBy in
 		Body:              issue.GetBody(),
 		Author:            author,
 		AuthorIsHuman:     authorIsHuman,
+		EndUser:           authorIsHuman && EndUserAuthor(author),
 		AuthorTrusted:     c.issueAuthorTrusted(issue),
 		AuthorAssociation: strings.TrimSpace(issue.GetAuthorAssociation()),
 		HumanAcknowledged: c.issueHasCheapHumanAcknowledgement(issue),
@@ -161,48 +162,53 @@ func (c *Client) classifyWebhookPR(repo string, pr *gh.PullRequest, labels []str
 	headRef, headRepo, fromFork := prHeadOrigin(pr)
 	reqLogins, reqTeams := prRequestedReviews(pr)
 	full := PullRequest{
-		Repo:                      repo,
-		Number:                    pr.GetNumber(),
-		Title:                     pr.GetTitle(),
-		Author:                    author,
-		AppAuthored:               strings.EqualFold(author, c.appBotLogin) && c.appBotLogin != "",
-		AuthorAssociation:         pr.GetAuthorAssociation(),
-		AuthorNonHuman:            !c.isHumanAuthor(pr.GetUser()),
-		Labels:                    labels,
-		Draft:                     pr.GetDraft(),
-		CreatedAt:                 pr.GetCreatedAt().Time,
-		UpdatedAt:                 pr.GetUpdatedAt().Time,
-		State:                     pr.GetState(),
-		URL:                       pr.GetHTMLURL(),
-		ReviewClass:               ClassifyReviewClass(pr.GetTitle(), labels),
-		HiveAttributed:            hasAttr,
-		HiveAgent:                 attrMeta.Agent,
-		HiveBackend:               attrMeta.Backend,
-		HiveModel:                 attrMeta.Model,
-		HiveEffort:                attrMeta.Effort,
-		HiveAdvisor:               attrMeta.AdvisorModel,
-		HiveAdvisorEffort:         attrMeta.AdvisorEffort,
-		HivePrewalkPlanner:        attrMeta.PrewalkPlannerModel,
-		HivePrewalkPlannerEffort:  attrMeta.PrewalkPlannerEffort,
-		HivePrewalkExecutor:       attrMeta.PrewalkExecutorModel,
-		HivePrewalkExecutorEffort: attrMeta.PrewalkExecutorEffort,
-		HiveRun:                   runKey,
-		HivePlan:                  planRef,
-		ScopeContract:             scopeContract,
-		BodyDigest:                review.PullRequestBodyDigest(pr.GetTitle(), pr.GetBody()),
-		Supersedes:                prSupersedesNumberOrZero(pr.GetBody()),
-		Reverts:                   PRRevertsReference(pr.GetBody()),
-		MergeableState:            pr.GetMergeableState(),
-		HeadSHA:                   prHeadSHA(pr),
-		HeadRef:                   headRef,
-		HeadRepo:                  headRepo,
-		FromFork:                  fromFork,
-		MaintainerCanModify:       pr.GetMaintainerCanModify(),
-		BaseRef:                   prBaseRef(pr),
-		RequestedReviewers:        reqLogins,
-		RequestedTeams:            reqTeams,
-		ReferencedIssues:          PRReferencedIssues(pr.GetTitle(), pr.GetBody(), repo, pr.GetNumber()),
-		DependsOn:                 ParseDependsOn(pr.GetBody(), repo),
+		Repo:                           repo,
+		Number:                         pr.GetNumber(),
+		Title:                          pr.GetTitle(),
+		Author:                         author,
+		AppAuthored:                    strings.EqualFold(author, c.appBotLogin) && c.appBotLogin != "",
+		AuthorAssociation:              pr.GetAuthorAssociation(),
+		AuthorNonHuman:                 !c.isHumanAuthor(pr.GetUser()),
+		Labels:                         labels,
+		Draft:                          pr.GetDraft(),
+		CreatedAt:                      pr.GetCreatedAt().Time,
+		UpdatedAt:                      pr.GetUpdatedAt().Time,
+		State:                          pr.GetState(),
+		URL:                            pr.GetHTMLURL(),
+		ReviewClass:                    ClassifyReviewClass(pr.GetTitle(), labels),
+		HiveAttributed:                 hasAttr,
+		HiveAgent:                      attrMeta.Agent,
+		HiveBackend:                    attrMeta.Backend,
+		HiveModel:                      attrMeta.Model,
+		HiveEffort:                     attrMeta.Effort,
+		HiveAdvisor:                    attrMeta.AdvisorModel,
+		HiveAdvisorEffort:              attrMeta.AdvisorEffort,
+		HivePrewalkPlanner:             attrMeta.PrewalkPlannerModel,
+		HivePrewalkPlannerEffort:       attrMeta.PrewalkPlannerEffort,
+		HivePrewalkExecutor:            attrMeta.PrewalkExecutorModel,
+		HivePrewalkExecutorEffort:      attrMeta.PrewalkExecutorEffort,
+		HiveOrchestratorPlanner:        attrMeta.OrchestratorPlannerModel,
+		HiveOrchestratorPlannerEffort:  attrMeta.OrchestratorPlannerEffort,
+		HiveOrchestratorExecutor:       attrMeta.OrchestratorExecutorModel,
+		HiveOrchestratorExecutorEffort: attrMeta.OrchestratorExecutorEffort,
+		HiveRun:                        runKey,
+		HivePlan:                       planRef,
+		ScopeContract:                  scopeContract,
+		BodyDigest:                     review.PullRequestBodyDigest(pr.GetTitle(), pr.GetBody()),
+		Credits:                        ParseCreditMarker(pr.GetBody()),
+		Supersedes:                     prSupersedesNumberOrZero(pr.GetBody()),
+		Reverts:                        PRRevertsReference(pr.GetBody()),
+		MergeableState:                 pr.GetMergeableState(),
+		HeadSHA:                        prHeadSHA(pr),
+		HeadRef:                        headRef,
+		HeadRepo:                       headRepo,
+		FromFork:                       fromFork,
+		MaintainerCanModify:            pr.GetMaintainerCanModify(),
+		BaseRef:                        prBaseRef(pr),
+		RequestedReviewers:             reqLogins,
+		RequestedTeams:                 reqTeams,
+		ReferencedIssues:               PRReferencedIssues(pr.GetTitle(), pr.GetBody(), repo, pr.GetNumber()),
+		DependsOn:                      ParseDependsOn(pr.GetBody(), repo),
 	}
 	if pr.GetBase() != nil {
 		full.BaseSHA = pr.GetBase().GetSHA()

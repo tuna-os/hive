@@ -845,8 +845,8 @@ func generateStageGoldens() map[string][]stageGoldenCase {
 				Prev: &stageGoldenRecord{Stage: "070-fixing", Reason: stagelabels.LaneReasonChangesRequested, ActivityHead: goldenHead}},
 		},
 		{
-			Name:  "regression/12538-red-optional-check-never-merge-queue",
-			Note:  "hivecommons/hive#12538 (#12457): a red non-required check on a contributor's head is the repair stage, never 100.",
+			Name:  "regression/24214-contributor-optional-red-check-soaks",
+			Note:  "hivecommons/hive#24214: an admitted contributor head stays in soak when only a non-required check fails.",
 			Input: stageGoldenInput{Observations: single(stageLaneContributor, contributorLaneReasonSoaking+"(remaining=10m)", stageGoldenDetail{RedChecks: []string{"docs-link-check"}, RedChecksHead: goldenHead}), AuthorKind: string(authorkind.Clanker)},
 		},
 		{
@@ -1132,7 +1132,7 @@ func decisionCause(reason string) string {
 			if kind == prstage.LinkedIssueReasonHoldPrefix {
 				return "issue " + ref + ", which this PR closes, is on hold (`" + label + "`); remove `" + label + "` from " + ref + " to release this PR"
 			}
-			return "issue " + ref + ", which this PR closes, is parked for a decision (`" + label + "`); once it is decided, remove `" + label + "` from " + ref + " to release this PR"
+			return "issue " + ref + ", which this PR works on, is parked for a decision (`" + label + "`); once it is decided, remove `" + label + "` from " + ref + " to release this PR"
 		}
 	case reason == "":
 		return ""

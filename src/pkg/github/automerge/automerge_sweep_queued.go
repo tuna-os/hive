@@ -181,12 +181,18 @@ func (c *Engine) trySweepQueuedPR(ctx context.Context, displayRepo, owner, repo 
 	if humanReason, err := c.humanMergePathGate(ctx, displayRepo, owner, repo, pr); err != nil || humanReason != "" {
 		return AutoMergeSweepEvent{}, humanReason, err
 	}
+	ctx = hgithub.WithPRCommitList(ctx, owner, repo, number)
 	// A hold on an issue the PR closes outranks the merger queue, as a hold
 	// on the PR does.
 	if linkedReason, err := c.linkedIssueGate(ctx, owner, repo, pr); err != nil {
 		return AutoMergeSweepEvent{}, linkedReason, err
 	} else if linkedReason != "" {
 		return reject(linkedReason)
+	}
+	if reason, err := c.contributorDCOGate(ctx, owner, repo, pr); err != nil {
+		return AutoMergeSweepEvent{}, reason, err
+	} else if reason != "" {
+		return reject(reason)
 	}
 
 	// Approval desk (RFC #4000) for the trusted human merge-queue lane.
@@ -213,6 +219,11 @@ func (c *Engine) trySweepQueuedPR(ctx context.Context, displayRepo, owner, repo 
 	requiredNative, integrationReason, integrationErr := c.routeIntegrationMerge(ctx, pr, mergeClaim)
 	if integrationReason != "" || integrationErr != nil {
 		return AutoMergeSweepEvent{}, integrationReason, integrationErr
+	}
+	// A queue approval vouches for the change, not for runs still going on
+	// its head (auto_merge.ci_awareness).
+	if reason, err := c.ciAwarenessMergeGate(ctx, owner, repo, pr, headSHA); reason != "" || err != nil {
+		return AutoMergeSweepEvent{}, reason, err
 	}
 	if serialized {
 		if requiredNative {
@@ -472,6 +483,7 @@ func (c *Engine) commitCIForPRSkippingWith(ctx context.Context, owner, repo, bra
 	if prNumber > 0 {
 		c.noteStageRedChecks(owner, repo, prNumber, sha, st.FailingNonRequired)
 		c.noteStageDCOGate(owner, repo, prNumber, sha, required, st.Observed)
+		c.rememberDCOGate(owner, repo, prNumber, sha, required, st.Observed)
 	}
 	if configKnown && actualKnown {
 		c.warnRequiredChecksMismatch(owner, repo, configRequired, actualRequired, st.Observed)

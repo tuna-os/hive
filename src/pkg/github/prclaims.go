@@ -1017,14 +1017,40 @@ func claimsFromPR(pr *gh.PullRequest, repo string, identity HiveIdentity, now ti
 	// re-listed here, so no claim that existed before changes target or
 	// strength — this only adds weak ones, each bounded by
 	// weakClaimDeferWindow exactly as a lone reference always was.
-	strong := make(map[string]bool, len(refs))
+	// hivecommons/hive#23769: a strong claim the text explicitly leaves
+	// open — "#838 stays open", or a partial Refs line — with no
+	// GitHub-form closing keyword downgrades to the reference tier, the
+	// same override #12144 gives an explicit non-closing reference over a
+	// branch-name claim. Without it the prose-gap match in "**Review fix
+	// — #838 stays open:** `Refs #838`" graded the PR as closing #838, the
+	// link sweep added a Development closing link, and the issue closed
+	// on merge. A genuine `Fixes #N` (GitHub form) keeps its strong claim;
+	// bodyExplicitlyLeavesIssueOpen returns false for it and the
+	// ClosingContradictions merge gate owns that contradiction.
+	var strongRefs []ClaimedRef
+	var referenced []ClaimedRef
+	seenRef := make(map[string]bool, len(refs)+len(referencedRefs))
 	for _, ref := range refs {
+		k := claimKey(ref.Repo, ref.Issue)
+		if seenRef[k] {
+			continue
+		}
+		seenRef[k] = true
+		if bodyExplicitlyLeavesIssueOpen(text, ref.Repo, ref.Issue) {
+			referenced = append(referenced, ref)
+			continue
+		}
+		strongRefs = append(strongRefs, ref)
+	}
+	strong := make(map[string]bool, len(strongRefs))
+	for _, ref := range strongRefs {
 		strong[claimKey(ref.Repo, ref.Issue)] = true
 	}
-	var referenced []ClaimedRef
 	for _, ref := range referencedRefs {
-		if !strong[claimKey(ref.Repo, ref.Issue)] {
+		k := claimKey(ref.Repo, ref.Issue)
+		if !strong[k] && !seenRef[k] {
 			referenced = append(referenced, ref)
+			seenRef[k] = true
 		}
 	}
 
@@ -1046,7 +1072,7 @@ func claimsFromPR(pr *gh.PullRequest, repo string, identity HiveIdentity, now ti
 			Reference:       reference,
 		})
 	}
-	for _, ref := range refs {
+	for _, ref := range strongRefs {
 		add(ref, false, refsAreClosing)
 	}
 	for _, ref := range referenced {
@@ -1800,6 +1826,7 @@ func (l *ClaimLedger) MarkIssueReopened(repo string, issue int, at time.Time) bo
 	if rec := issueReopenRecorder(); rec != nil {
 		rec(c, at)
 	}
+	notifyIssueReopenCooldown(c, at)
 	return true
 }
 
@@ -2438,7 +2465,11 @@ func pendingReleaseOwnerSteps(ctx context.Context, client *Client, result *Actio
 		open, err := client.pendingReleaseOwnerStep(ctx, issue)
 		if err != nil {
 			if logger != nil {
-				logger.Warn("checking release owner step failed; keeping issue actionable",
+				level := slog.LevelWarn
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					level = slog.LevelInfo
+				}
+				logger.Log(ctx, level, "checking release owner step failed; keeping issue actionable",
 					"repo", issue.Repo, "issue", issue.Number, "error", err)
 			}
 			continue
@@ -2643,29 +2674,32 @@ func filterClaimedIssues(result *ActionableResult, ledger *ClaimLedger, redStale
 	return suppressed
 }
 
-// logPRClaimLinkError keeps expected GitHub backoff out of repeated-error
+// logPRClaimLinkError keeps expected GitHub backoff and interrupted sweeps out of repeated-error
 // self-reports, while retaining warnings for defects and permission failures.
 // It reports whether the caller should defer all remaining link work this sweep.
 func logPRClaimLinkError(logger *slog.Logger, message, repo string, issue, pr int, err error) bool {
 	limited := isRateLimitErr(err)
+	interrupted := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 	if logger != nil {
 		if limited {
 			logger.Info("PR claim links deferred by GitHub rate limit; will retry next sweep", "repo", repo, "issue", issue, "pr", pr, "error", err)
+		} else if interrupted {
+			logger.Info("PR claim links interrupted; will retry next sweep", "repo", repo, "issue", issue, "pr", pr, "error", err)
 		} else {
 			logger.Warn(message, "repo", repo, "issue", issue, "pr", pr, "error", err)
 		}
 	}
-	return limited
+	return limited || interrupted
 }
 
-// logPRClaimLabelError treats GitHub backoff as expected while preserving
+// logPRClaimLabelError treats GitHub backoff and context interruption as expected while preserving
 // warnings for permission failures and other reconciliation errors.
 func logPRClaimLabelError(logger *slog.Logger, message string, err error, args ...any) {
 	if logger == nil {
 		return
 	}
 	args = append(args, "error", err)
-	if isRateLimitErr(err) {
+	if isRateLimitErr(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		logger.Info(message, args...)
 	} else {
 		logger.Warn(message, args...)
@@ -2679,10 +2713,10 @@ func SyncIssuePRClaimLabels(ctx context.Context, client *Client, result *Actiona
 	if result == nil || ledger == nil {
 		return
 	}
-	// A primary or secondary limit applies to the whole client, not just one
-	// PR. Keep annotating claims and reconciling labels, but defer further link
-	// lookups/writes until the next sweep instead of repeating a known refusal.
-	linksRateLimited := false
+	// Rate limits and context interruption can affect every subsequent link.
+	// Keep annotating claims and reconciling labels, but defer further link
+	// lookups/writes until the next sweep instead of repeating the failure.
+	linksDeferred := false
 	for i := range result.Issues.Items {
 		issue := &result.Issues.Items[i]
 		originalLabels := append([]string(nil), issue.Labels...)
@@ -2694,7 +2728,7 @@ func SyncIssuePRClaimLabels(ctx context.Context, client *Client, result *Actiona
 			continue
 		}
 		coveredWanted := ok && claim.PRNumber > 0 && !claim.MergedPR
-		if !linksRateLimited && coveredWanted && (claim.PRRepo == "" || strings.EqualFold(claim.PRRepo, issue.Repo)) {
+		if !linksDeferred && coveredWanted && (claim.PRRepo == "" || strings.EqualFold(claim.PRRepo, issue.Repo)) {
 			// Every claim that earns the covered-by-PR label also gets its
 			// Development-sidebar link (hivecommons/hive#11888), whether the
 			// PR was opened by the hive-open-pr relay or outside it, and
@@ -2723,17 +2757,17 @@ func SyncIssuePRClaimLabels(ctx context.Context, client *Client, result *Actiona
 					ExternalAuthor: claim.ExternalAuthor,
 					Reference:      true,
 				}); err != nil {
-					linksRateLimited = logPRClaimLinkError(logger, "retrofitting reference-only Hive PR body for issue-list link failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
+					linksDeferred = logPRClaimLinkError(logger, "retrofitting reference-only Hive PR body for issue-list link failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
 				} else if res.EditedBody {
 					if logger != nil {
 						logger.Info("retrofitted reference-only Hive PR body with closing keyword so GitHub shows the issue-list link", "repo", issue.Repo, "issue", issue.Number, "pr", claim.PRNumber, "base", res.Base)
 					}
 					continue
 				}
-				// Do not follow a rate-limited lookup with a retraction lookup.
-				if !linksRateLimited {
+				// Do not follow a deferred lookup with a retraction lookup.
+				if !linksDeferred {
 					if res, err := client.RetractHiveClosingIssueLink(ctx, issue.Repo, claim.PRNumber, issue.Number); err != nil {
-						linksRateLimited = logPRClaimLinkError(logger, "retracting hive closing link on reference-only PR failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
+						linksDeferred = logPRClaimLinkError(logger, "retracting hive closing link on reference-only PR failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
 					} else if res.Retracted && logger != nil {
 						logger.Info("retracted hive closing link: PR only references the issue, so merging it must not close the issue", "repo", issue.Repo, "issue", issue.Number, "pr", claim.PRNumber, "linked_by", res.LinkedBy)
 					} else if res.Skipped == "not-hive-linked" && logger != nil {
@@ -2751,7 +2785,7 @@ func SyncIssuePRClaimLabels(ctx context.Context, client *Client, result *Actiona
 					logger.Debug("not linking issue to PR that covers it only by upstream ref", "repo", issue.Repo, "issue", issue.Number, "pr", claim.PRNumber, "upstream_ref", claim.UpstreamRef)
 				}
 			} else if res, err := client.EnsureClosingIssueLink(ctx, issue.Repo, claim.PRNumber, issue.Number); err != nil {
-				linksRateLimited = logPRClaimLinkError(logger, "linking issue to covering PR failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
+				linksDeferred = logPRClaimLinkError(logger, "linking issue to covering PR failed; will retry next sweep", issue.Repo, issue.Number, claim.PRNumber, err)
 			} else if res.Linked && logger != nil {
 				logger.Info("linked issue to covering PR so the issue list shows it", "repo", issue.Repo, "issue", issue.Number, "pr", claim.PRNumber, "base", res.Base, "closing_claim", claim.Closing)
 			}

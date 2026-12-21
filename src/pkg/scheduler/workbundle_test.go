@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
@@ -383,6 +384,65 @@ func TestBundleDecisionIsVisibleInTheLaneLog(t *testing.T) {
 	}
 }
 
+// The renewal case from hivecommons/hive#25196: a bundle delivered on an
+// earlier render was logged only once, so the kick that actually carried it
+// (a renewal of the held bundle) had no lane-log trace. Every render must
+// log the package with its delivery state.
+func TestBundleRenewalIsVisibleInTheLaneLog(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	cfg := &config.Config{Project: config.ProjectConfig{Org: "test-org", Repos: []string{"test-org/console"}}}
+	s := New(cfg, logger)
+	issues := bundleFamily(t, "",
+		bundleChild(101, 20, "min-sample threshold in "+bundleFamilyFile),
+		bundleChild(102, 10, "rows split in "+bundleFamilyFile),
+	)
+	first := &bundleLease{holder: "fixer", now: leaseT0}
+	if _, bundles := s.bundleWorkPackagesLeased(issues, first); len(bundles) != 1 {
+		t.Fatalf("first render bundles = %+v, want one", bundles)
+	}
+	if !strings.Contains(buf.String(), "work bundle: same-file children grouped into one work package") ||
+		!strings.Contains(buf.String(), "delivery=delivered") {
+		t.Fatalf("first render must log the grouping as delivered:\n%s", buf.String())
+	}
+
+	// Second render of the same held bundle: same list, nothing joined.
+	buf.Reset()
+	second := &bundleLease{holder: "fixer", now: leaseT0.Add(5 * time.Minute)}
+	if _, bundles := s.bundleWorkPackagesLeased(issues, second); len(bundles) != 1 {
+		t.Fatalf("renewal bundles = %+v, want the held bundle re-offered", bundles)
+	}
+	for _, want := range []string{
+		"work bundle: held bundle renewed",
+		"root=test-org/console#100",
+		"children=test-org/console#101,test-org/console#102",
+		"children edit overlapping file sets",
+		"delivery=delivered",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("renewal lane log missing %q:\n%s", want, buf.String())
+		}
+	}
+
+	// A renewal whose children are all in flight (only the root is offered)
+	// is withheld from the list, and the log says so.
+	buf.Reset()
+	third := &bundleLease{holder: "fixer", now: leaseT0.Add(10 * time.Minute)}
+	if _, bundles := s.bundleWorkPackagesLeased(issues[:1], third); len(bundles) != 0 {
+		t.Fatalf("in-flight renewal bundles = %+v, want none offered", bundles)
+	}
+	for _, want := range []string{
+		"work bundle: held bundle renewed",
+		"root=test-org/console#100",
+		"children=test-org/console#101,test-org/console#102",
+		"delivery=withheld",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("in-flight renewal lane log missing %q:\n%s", want, buf.String())
+		}
+	}
+}
+
 func TestBundleWorkPackages_ProseDirectiveOnRootIsHonored(t *testing.T) {
 	s := newSchedulerWithIoscan(false)
 	// The plain-language form a maintainer writes by hand, as on #22310.
@@ -485,5 +545,23 @@ func TestBundleWorkPackages_SplitFamilyYieldsOnePackagePerFileGroup(t *testing.T
 	}
 	if packages != 2 {
 		t.Fatalf("bundleEntries offered %d packages, want 2", packages)
+	}
+}
+
+func TestBundleCreditMarker_GrowsAndKeepsEarlierCredits(t *testing.T) {
+	w := WorkBundle{
+		Root: github.Issue{Number: 100},
+		Children: []github.Issue{
+			{Number: 101, Body: "x\n\n<!-- hive:credit=spektacular,decomposer:scanner -->"},
+			{Number: 102, Body: "y\n\n<!-- hive:credit=spektacular,decomposer:scanner -->"},
+		},
+	}
+	want := "<!-- hive:credit=spektacular,decomposer:scanner,consolidator:bundle -->"
+	if got := bundleCreditMarker(w); got != want {
+		t.Fatalf("bundleCreditMarker = %q, want %q", got, want)
+	}
+	bare := WorkBundle{Root: github.Issue{Number: 1}, Children: []github.Issue{{Number: 2}}}
+	if got := bundleCreditMarker(bare); got != "<!-- hive:credit=consolidator:bundle -->" {
+		t.Fatalf("bare bundle marker = %q", got)
 	}
 }

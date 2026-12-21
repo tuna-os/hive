@@ -85,9 +85,12 @@ function ccIssueURL() { return ''; }
 function rel() { return 'now'; }
 ` + extractJSFunc(t, page, "function esc(s){") + "\n" +
 		jsFunc(t, page, "ccEffortWithSource") + "\n" +
+		jsFunc(t, page, "ccModelWithSource") + "\n" +
 		jsFunc(t, page, "ccAdvisorLabel") + "\n" +
 		jsFunc(t, page, "ccFmtDuration") + "\n" +
 		jsFunc(t, page, "ccScenarioLabel") + "\n" +
+		jsFunc(t, page, "ccAuthorLink") + "\n" +
+		jsFunc(t, page, "ccPRAuthorNote") + "\n" +
 		jsFunc(t, page, "ccRenderRuns") + "\nconst data = " + rr.Body.String() + `;
 const rendered = {};
 for (const run of data.runs) {

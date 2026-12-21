@@ -31,6 +31,9 @@ func Normalize(value string) string {
 		v = strings.TrimSpace(v[:i])
 	}
 	v = strings.Trim(v, "`'\"“”‘’")
+	// A trailing full stop is hand-typed punctuation, not part of the id
+	// ("gpt-6.2-sol." is "gpt-6.2-sol", hivecommons/hive#24041).
+	v = strings.TrimRight(v, ".")
 	switch v {
 	case "", "auto", "<agent>", "<backend>", "<model>", "...", "…", "placeholder":
 		return Unknown
@@ -42,15 +45,23 @@ func Normalize(value string) string {
 // per-model statistics aggregate: Normalize, then drop a provider prefix
 // ("openai-codex/gpt-6.1-sol" → "gpt-6.1-sol", "anthropic/claude-opus-5" →
 // "claude-opus-5"), a ":variant" suffix ("gpt-5.6-sol:high" → "gpt-5.6-sol"),
-// a dash between two digits ("claude-opus-5-5" → "claude-opus-5.5") and an
+// a dash between two digits ("claude-opus-5-5" → "claude-opus-5.5"), an
 // effort tier a CLI bakes into the id ("gemini-4-neon-medium" →
-// "gemini-4-neon", see tierSuffixes). Unknown stays Unknown.
+// "gemini-4-neon", see tierSuffixes) and a trailing quantization or file
+// format suffix ("ornith-1.5-35b-a3b-gguf-q6-k" → "ornith-1.5-35b-a3b", see
+// StripQuantSuffix). Unknown stays Unknown.
 func Canonical(model string) string {
 	m := Normalize(model)
 	if m == Unknown {
 		return Unknown
 	}
-	m = stripTierSuffix(canonicalID(m))
+	// A quant run may follow an effort tier ("…-low-gguf") or sit before
+	// one ("…-gguf-q6-k-low"): fold a trailing quant run, then the tier,
+	// then any quant run the tier uncovered.
+	m = StripQuantSuffix(canonicalID(m))
+	if tiered := stripTierSuffix(m); tiered != m {
+		m = StripQuantSuffix(tiered)
+	}
 	if m == "" {
 		return Unknown
 	}
@@ -62,6 +73,125 @@ func Canonical(model string) string {
 // deliberately absent: it names distinct models ("qwen4-max",
 // "gpt-5.1-codex-max"), not an effort tier of the base model.
 var tierSuffixes = map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true}
+
+// quantFormatSegments are file-format names a local deployment appends to a
+// model id ("-gguf", "-gptq"); they name how the weights are stored, not
+// which model they are, so Canonical folds them away (see
+// StripQuantSuffix).
+var quantFormatSegments = map[string]bool{"gguf": true, "gptq": true, "awq": true, "exl2": true, "marlin": true}
+
+// quantPrecisionSegments are bit-width spellings appended after a format
+// segment ("-f16", "-bf16"); same deployment-only status as the formats.
+var quantPrecisionSegments = map[string]bool{"f16": true, "f32": true, "bf16": true, "fp16": true, "fp8": true, "int4": true, "int8": true}
+
+// isQuantSegment reports whether one dash segment is a quantization or
+// format token: a format or precision name above, a "q<digit>…" level
+// ("q4", "q6", "q4km"), or a truncated format/level fusion a contributor
+// typed by hand ("g6" for "gguf-q6", hivecommons/hive#24041).
+func isQuantSegment(p string) bool {
+	if quantFormatSegments[p] || quantPrecisionSegments[p] {
+		return true
+	}
+	if len(p) >= 2 && (p[0] == 'q' || p[0] == 'g') && isDigit(p[1]) {
+		for i := 2; i < len(p); i++ {
+			if p[i] < 'a' || p[i] > 'z' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// isQuantTailLetter reports whether p is the single-letter level tail of a
+// quantization suffix once underscores became dashes ("q4_k_m" segments to
+// q4, k, m).
+func isQuantTailLetter(p string) bool {
+	switch p {
+	case "k", "m", "s", "xs":
+		return true
+	}
+	return false
+}
+
+// StripQuantSuffix drops a trailing quantization/format suffix from an id:
+// a run of quant segments, optionally closed by single-letter tails, at the
+// end of the dash segments ("ornith-1.5-35b-a3b-gguf-q6-k" →
+// "ornith-1.5-35b-a3b", "…-a3b-g6-k" likewise). The run must contain a real
+// quant segment, so a model merely ending in "-k" or "-m" keeps its name,
+// and at least two segments must remain, mirroring stripTierSuffix. It is
+// only the trailing run: a format name in the middle of an id is left
+// alone.
+func StripQuantSuffix(id string) string {
+	parts := strings.Split(id, "-")
+	i := len(parts)
+	hasQuant := false
+	for i > 0 {
+		p := parts[i-1]
+		if isQuantSegment(p) {
+			hasQuant = true
+			i--
+			continue
+		}
+		if isQuantTailLetter(p) || allDigits(p) {
+			// allDigits covers the "0" a hand-typed "q8_0" segments to.
+			i--
+			continue
+		}
+		break
+	}
+	if !hasQuant || i == len(parts) || i < 2 {
+		return id
+	}
+	return strings.Join(parts[:i], "-")
+}
+
+// ProbableDuplicateOf reports whether child reads as parent with one or two
+// parameter-count segments dropped: the same family and second segment, and
+// child's segments a proper subsequence of parent's where every segment
+// parent adds is a parameter count ("ornith-1.5-35b" for "ornith-1.5-35b-a3b",
+// hivecommons/hive#24041). That segment may be architecture (a3b is the
+// active-parameter count), so this never folds the two ids together — it only
+// names the suspicion, for callers to show instead of ranking the shorter
+// spelling as its own model. A dropped segment of any other shape ("-pro",
+// "-max") names a different model, so "gpt-6.2-sol" is not a probable
+// duplicate of "gpt-6.2-sol-pro".
+func ProbableDuplicateOf(child, parent string) bool {
+	c, p := Canonical(child), Canonical(parent)
+	if c == Unknown || p == Unknown || c == p {
+		return false
+	}
+	cs, ps := strings.Split(c, "-"), strings.Split(p, "-")
+	if len(cs) < 3 || len(ps) <= len(cs) || len(ps)-len(cs) > 2 {
+		return false
+	}
+	if cs[0] != ps[0] || cs[1] != ps[1] {
+		return false
+	}
+	j := 0
+	for _, seg := range ps {
+		if j < len(cs) && seg == cs[j] {
+			j++
+			continue
+		}
+		if !isParamCountSegment(seg) {
+			return false
+		}
+	}
+	return j == len(cs)
+}
+
+// isParamCountSegment reports whether p is a parameter-count segment: a total
+// ("35b", "1.5b") or active ("a3b") size in billions.
+func isParamCountSegment(p string) bool {
+	p = strings.TrimPrefix(p, "a")
+	n, ok := strings.CutSuffix(p, "b")
+	if !ok {
+		return false
+	}
+	whole, frac, dotted := strings.Cut(n, ".")
+	return allDigits(whole) && (!dotted || allDigits(frac))
+}
 
 // stripTierSuffix drops a trailing tierSuffixes segment from a canonical id
 // when at least two segments remain, so a bare vendor-tier name such as
@@ -183,12 +313,15 @@ func Resolve(model, reportedProvider string) Resolved {
 			effort = m[i+1:]
 		}
 	}
-	id := canonicalID(m)
+	// A quant run may sit before the effort tier ("…-low-gguf") or after
+	// it ("…-gguf-q6-k-low"): strip it before reading the tier and again
+	// when dropping the tier uncovers another.
+	id := StripQuantSuffix(canonicalID(m))
 	if parts := strings.Split(id, "-"); len(parts) > 1 && effortLabels[parts[len(parts)-1]] {
 		if effort == "" {
 			effort = parts[len(parts)-1]
 		}
-		id = strings.Join(parts[:len(parts)-1], "-")
+		id = StripQuantSuffix(strings.Join(parts[:len(parts)-1], "-"))
 	}
 	if o, ok := canonicalOverrides[id]; ok {
 		id = o
@@ -279,10 +412,11 @@ func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 // claude, "flash" → gemini; see cliAliasFamilies), so independence checks
 // and review-model exclusion see an aliased author as its real family.
 // Canonical is unchanged: per-model statistics keep the alias as its own id.
-// Unknown stays Unknown.
+// Unknown stays Unknown. An agy Orchestrator id is Unknown too (see
+// isOrchestrator): its planner and executor are not in the id.
 func Family(model string) string {
 	m := Canonical(model)
-	if m == Unknown {
+	if m == Unknown || isOrchestrator(m) {
 		return Unknown
 	}
 	if f, ok := cliAliasFamily(model); ok {
@@ -292,6 +426,23 @@ func Family(model string) string {
 		return m[:i]
 	}
 	return m
+}
+
+// isOrchestrator reports whether a canonical id is an agy Orchestrator id
+// ("gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", ...). One
+// Orchestrator run uses a planner and an executor chosen in agy's saved
+// settings, which can be Claude models, so the "gemini" prefix does not name
+// the run's family. Until the pair is recorded the family is Unknown, which
+// keeps review-independence checks from treating the run as gemini-only.
+// IsOrchestrator reports whether model names an agy Orchestrator id, in any
+// spelling Canonical accepts. The attribution resolver uses it to decide when
+// to record the run's planner and executor (hivecommons/hive#23583).
+func IsOrchestrator(model string) bool {
+	return isOrchestrator(Canonical(model))
+}
+
+func isOrchestrator(canonical string) bool {
+	return strings.HasPrefix(canonical, "gemini-") && strings.Contains(canonical, "-orchestrator")
 }
 
 // Bucket folds a model's family into the fixed set the accuracy card shows:
@@ -318,4 +469,58 @@ func SameFamily(a, b string) (same, known bool) {
 		return false, false
 	}
 	return fa == fb, true
+}
+
+// RunFamilies is the set of vendor families one run used: a single model
+// contributes its own family, and an agy Orchestrator run contributes the
+// families of its recorded planner and executor (hivecommons/hive#23577).
+// It returns nil when the run's family cannot be known: an unknown model,
+// or an Orchestrator run whose planner or executor is unknown (including
+// no recorded pair at all, which is how a pre-recording trailer reads).
+// A mixed pair (Claude planner, Gemini executor) returns both families.
+func RunFamilies(model, planner, executor string) []string {
+	if !IsOrchestrator(model) {
+		if f := Family(model); f != Unknown {
+			return []string{f}
+		}
+		return nil
+	}
+	pf, ef := Family(planner), Family(executor)
+	if pf == Unknown || ef == Unknown {
+		return nil
+	}
+	if pf == ef {
+		return []string{pf}
+	}
+	return []string{pf, ef}
+}
+
+// RunFamily is the one family a run belongs to when plural families would
+// be guessing: the sole entry of RunFamilies, or Unknown when the run used
+// several families or its families are not known.
+func RunFamily(model, planner, executor string) string {
+	if fams := RunFamilies(model, planner, executor); len(fams) == 1 {
+		return fams[0]
+	}
+	return Unknown
+}
+
+// SameFamilyRun reports whether the run (model plus, for an Orchestrator
+// id, its recorded planner and executor) and other share a family. The
+// second result is false when either side's family is not known, so an
+// Orchestrator run with an unknown pair is "cannot say", never gemini-only,
+// while a recorded Claude planner makes a Claude reviewer same-family and
+// a pair of two Gemini models makes a Gemini reviewer same-family.
+func SameFamilyRun(model, planner, executor, other string) (same, known bool) {
+	fams := RunFamilies(model, planner, executor)
+	of := Family(other)
+	if len(fams) == 0 || of == Unknown {
+		return false, false
+	}
+	for _, f := range fams {
+		if f == of {
+			return true, true
+		}
+	}
+	return false, true
 }

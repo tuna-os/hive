@@ -756,6 +756,53 @@ func TestHubV1LegacyRoutesUnchanged(t *testing.T) {
 		})
 	}
 
+	// Byte-for-byte: the legacy view of the stored record is exactly the
+	// pre-v1 selfServiceHiveView encoding, in the register and list bodies.
+	stored, ok := env.s.selfService.get(hubV1TestID)
+	if !ok {
+		t.Fatal("registered hive missing")
+	}
+	encode := func(v any) string {
+		var b strings.Builder
+		if err := json.NewEncoder(&b).Encode(v); err != nil {
+			t.Fatal(err)
+		}
+		return b.String()
+	}
+	wantView := encode(selfServiceView(stored, false))
+	var created struct {
+		Hive json.RawMessage `json:"hive"`
+	}
+	if err := json.Unmarshal(reg.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(created.Hive) + "\n"; got != wantView {
+		t.Fatalf("legacy register view changed:\n got %s want %s", got, wantView)
+	}
+	wantList := encode(map[string]any{"hives": []selfServiceHiveView{selfServiceView(stored, false)}})
+	if list.Body.String() != wantList {
+		t.Fatalf("legacy list body changed:\n got %s want %s", list.Body.String(), wantList)
+	}
+	viewKeys := map[string]struct{}{}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(created.Hive, &m); err != nil {
+		t.Fatal(err)
+	}
+	for k := range m {
+		viewKeys[k] = struct{}{}
+	}
+	for _, k := range []string{"id", "owner", "org", "repos", "dashboard_url", "is_public", "created_at", "ownership_checked_at", "online"} {
+		if _, ok := viewKeys[k]; !ok {
+			t.Errorf("legacy view lost %q", k)
+			continue
+		}
+		delete(viewKeys, k)
+	}
+	delete(viewKeys, "last_accepted_heartbeat_at")
+	if len(viewKeys) != 0 {
+		t.Fatalf("legacy view gained fields: %v", viewKeys)
+	}
+
 	// A v1 PATCH is visible through the v6 list, and the v6 rotate and delete
 	// still answer as before.
 	if rec := env.v1Patch(t, selfServiceTestUser, hubV1TestID, env.etagOf(t, hubV1TestID), `{"repos":{"add":["alice/docs"]}}`); rec.Code != http.StatusOK {

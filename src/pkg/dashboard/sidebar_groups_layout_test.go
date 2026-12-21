@@ -184,7 +184,7 @@ func TestSidebarAgentPagesOutsideCollapsibleTree(t *testing.T) {
 	if !strings.Contains(body, `All agents <span id="oc-agent-tree-count" class="oc-tree-count">(0)</span>`) {
 		t.Error(`the toggle must read "All agents (n)" with a live count span`)
 	}
-	if !strings.Contains(jsFunc(t, page, "ocUpdateSidebarAgents"), `count.textContent = '(' + agents.length + ')';`) {
+	if !strings.Contains(jsFunc(t, page, "ocUpdateSidebarAgents"), `count.textContent = '(' + (agents.length + clankerAgents.length) + ')';`) {
 		t.Error("ocUpdateSidebarAgents must keep the All agents count in step with the rendered agents")
 	}
 	if !strings.Contains(page, `localStorage.setItem('hive-agent-tree-collapsed'`) {
@@ -253,5 +253,69 @@ func TestTopbarHelpMenuMirrorsSidebarHelp(t *testing.T) {
 		if !strings.Contains(page, want) {
 			t.Errorf("Help menu wiring missing %q", want)
 		}
+	}
+}
+
+// TestSidebarGroupsHaveUniqueStableIDs pins that every top-level sidebar
+// group carries its own id, so a saved group order can key on it (#23546).
+func TestSidebarGroupsHaveUniqueStableIDs(t *testing.T) {
+	want := map[string]string{
+		"Dashboard":       "dashboard-section-nav-group",
+		"Collaborate":     "collaborate-nav-group",
+		"Agents":          "oc-agent-nav-group",
+		"Resources":       "resources-nav-group",
+		"Intelligence":    "intelligence-nav-group",
+		"Pull requests":   "pull-requests-nav-group",
+		"Usage":           "usage-nav-group",
+		"Troubleshooting": "troubleshooting-nav-group",
+		"Help":            "help-nav-group",
+		"Community":       "community-nav-group",
+	}
+	groups := parseSidebarGroups(t, indexHTML(t))
+	seen := map[string]string{}
+	for _, g := range groups {
+		if g.id == "" {
+			t.Errorf("sidebar group %q has no id", g.label)
+			continue
+		}
+		if prev, dup := seen[g.id]; dup {
+			t.Errorf("sidebar group id %q is shared by %q and %q", g.id, prev, g.label)
+		}
+		seen[g.id] = g.label
+	}
+	for label, id := range want {
+		if got := sidebarGroupByLabel(t, groups, label).id; got != id {
+			t.Errorf("%s group id = %q, want %q", label, got, id)
+		}
+	}
+}
+
+// TestNavGroupDefaultOrderMatchesSidebarMarkup pins that the nav-groups
+// default order (the order a reset or an old saved layout restores, #23545)
+// is the static sidebar's own group order, and that the static markup ships
+// every group expanded with a plain heading: collapse state and the heading
+// controls come only from js/nav-groups.js and the viewer's saved layout.
+func TestNavGroupDefaultOrderMatchesSidebarMarkup(t *testing.T) {
+	page := indexHTML(t)
+	m := regexp.MustCompile(`(?s)var NAV_GROUP_DEFAULT_ORDER = \[(.*?)\];`).FindStringSubmatch(page)
+	if m == nil {
+		t.Fatal("NAV_GROUP_DEFAULT_ORDER not found in the generated dashboard")
+	}
+	var defaults []string
+	for _, id := range regexp.MustCompile(`'([^']+)'`).FindAllStringSubmatch(m[1], -1) {
+		defaults = append(defaults, id[1])
+	}
+	var markup []string
+	for _, g := range parseSidebarGroups(t, page) {
+		markup = append(markup, g.id)
+		if strings.Contains(g.body, "oc-nav-group-collapsed") || strings.Contains(g.body, "data-nav-group-toggle") {
+			t.Errorf("static %q group must start expanded with a plain heading", g.label)
+		}
+		if g.label == "" {
+			t.Errorf("static group %q has no plain .oc-nav-label heading", g.id)
+		}
+	}
+	if !reflect.DeepEqual(defaults, markup) {
+		t.Fatalf("NAV_GROUP_DEFAULT_ORDER = %v, want the sidebar markup order %v", defaults, markup)
 	}
 }

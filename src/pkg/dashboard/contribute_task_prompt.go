@@ -167,7 +167,7 @@ func contributorPRClosingInstruction(issueRef string) string {
 	if short == "" {
 		return ""
 	}
-	return " When the PR targets the repository's default branch, include a GitHub closing keyword for this task's issue in the PR body: 'Closes " + short + "' (or 'Fixes " + short + "' for a bug). Do not leave only 'Refs " + short + "' or a bare " + short + ": GitHub will not close the issue on merge. Use 'Refs " + short + "' only when the PR is deliberately partial or the issue must stay open, and say what remains on that same line."
+	return " When the PR targets the repository's default branch, include a GitHub closing keyword for this task's issue in the PR body: 'Closes " + short + "' (or 'Fixes " + short + "' for a bug). For a deliberately partial PR or an issue that must stay open, use 'Refs " + short + " (partial)' and state what remains on that same line."
 }
 
 func shortIssueRef(issueRef string) string {
@@ -923,10 +923,11 @@ func promptInvocationMeta(c *ContributorConnection) ghpkg.InvocationMeta {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	meta := ghpkg.InvocationMeta{
-		Agent:   c.role,
-		Backend: c.cliBackend,
-		Model:   ghpkg.RequestedModel(c.cliBackend, c.model),
-		Effort:  c.reasoningEffort,
+		Agent:      c.role,
+		Backend:    c.cliBackend,
+		Model:      ghpkg.RequestedModel(c.cliBackend, c.model),
+		Effort:     c.reasoningEffort,
+		FusionTier: c.fusionTier,
 	}
 	if c.currentTask != nil {
 		meta.StandbyLane = c.currentTask.StandbyLane

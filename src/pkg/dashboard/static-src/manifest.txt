@@ -13,6 +13,7 @@ css/governor.css
 css/advisory-lifecycle.css
 css/evidence.css
 css/throughput.css
+css/buzzsaw.css
 css/repos.css
 css/label-filter.css
 css/overview.css
@@ -90,6 +91,8 @@ html/faq.html
 html/skin-coach.html
 glue/main-script-open.html
 js/core.js
+js/session-expired.js
+js/acmm-state.js
 js/charts.js
 js/widgets.js
 js/progressive.js
@@ -102,6 +105,7 @@ js/kick-outcomes.js
 js/agent-detail.js
 js/agent-queue-effect.js
 js/sidebar.js
+js/nav-groups.js
 js/history-sparklines.js
 js/cost-trend.js
 js/stats.js
@@ -116,6 +120,7 @@ js/tracker-stage-icons.js
 js/tracker-row-strip.js
 js/tracker-workflows.js
 js/tracker-row-acted.js
+js/tracker-row-producer.js
 js/tracker-human-attention.js
 js/tracker-row-layout.js
 js/tracker-row-title.js
@@ -158,13 +163,18 @@ js/backends-tokens.js
 js/cost.js
 js/acmm-lifecycle.js
 js/throughput.js
+js/buzzsaw.js
 js/evidence.js
 js/approvals.js
 js/nous.js
 js/knowledge.js
 js/email-in.js
 js/inbox.js
+js/inbox-folders.js
+js/inbox-privacy.js
+js/inbox-mail.js
 js/inbox-delete.js
+js/inbox-rename.js
 js/inbox-recorder.js
 js/inbox-mail-log.js
 js/inbox-note.js
@@ -192,6 +202,7 @@ js/usage-mini.js
 js/account-identity.js
 js/sessions.js
 js/debug-logs.js
+js/security-advisories.js
 js/tooltips-dialogs.js
 js/plan-agent-controls.js
 js/acmm.js
@@ -210,6 +221,7 @@ js/config-webhooks.js
 js/config-hub.js
 js/config-agent.js
 js/config-governor.js
+js/config-pr-notifications.js
 js/config-governor-bulk.js
 js/config-parent-autoclose.js
 js/config-review-rules.js
@@ -233,6 +245,7 @@ js/config-helpers.js
 js/linear-repos-save.js
 js/chat.js
 js/gh-auth.js
+js/linux-widgets.js
 js/topbar-strip.js
 js/nps.js
 js/welcome.js

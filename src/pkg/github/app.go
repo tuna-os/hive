@@ -16,8 +16,8 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	gh "github.com/google/go-github/v72/github"
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/agentmode"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/agentmode"
 	"github.com/hivecommons/hive/pkg/config"
 )
 
@@ -335,6 +335,20 @@ type TokenTier = agentmode.TokenTier
 // cached — each call creates a fresh token.
 func (a *AppAuth) ScopedToken(ctx context.Context, tier agentmode.TokenTier) (string, error) {
 	return a.ScopedTokenForRepos(ctx, tier, nil)
+}
+
+// RevokeToken revokes one installation token this App minted
+// (hivecommons/hive#25022). A 401 means the token is already dead and counts
+// as success.
+func (a *AppAuth) RevokeToken(ctx context.Context, token string) error {
+	if token == "" {
+		return nil
+	}
+	resp, err := newTokenClient(token, a.apiURL).Apps.RevokeInstallationToken(ctx)
+	if err != nil && resp != nil && resp.Response != nil && resp.StatusCode == http.StatusUnauthorized {
+		return nil
+	}
+	return err
 }
 
 // ScopedTokenForRepos creates a short-lived installation token with permissions

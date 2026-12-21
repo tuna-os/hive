@@ -37,6 +37,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	spokesig "github.com/hivecommons/hive/pkg/spoke"
 )
 
 // selfServiceStorePath is the DEFAULT on-disk self-service registry. A var so
@@ -77,6 +79,41 @@ var (
 	errSelfServiceStale = errors.New("self-service hive changed since it was read")
 )
 
+// PendingOwnerAction tracks an owner-queued management action for a self-service
+// hive. It is stored in the self-service registry and delivered at most once
+// via the heartbeat response.
+type PendingOwnerAction struct {
+	ID           string                        `json:"id"`
+	Kind         OwnerActionKind               `json:"kind"`
+	Args         map[string]string             `json:"args,omitempty"`
+	RequestedBy  string                        `json:"requested_by"`
+	RequestedAt  string                        `json:"requested_at"`
+	Acknowledged bool                          `json:"acknowledged"`
+	Approval     *spokesig.OwnerActionApproval `json:"approval,omitempty"`
+	// Result and CompletedAt are the spoke's report from its next heartbeat.
+	Result      string `json:"result,omitempty"`
+	CompletedAt string `json:"completed_at,omitempty"`
+}
+
+// OwnerActionRequest is the request body for queuing an owner action.
+type OwnerActionRequest struct {
+	ID       string                        `json:"id,omitempty"`
+	Kind     OwnerActionKind               `json:"kind"`
+	Args     map[string]string             `json:"args,omitempty"`
+	Approval *spokesig.OwnerActionApproval `json:"approval,omitempty"`
+}
+
+// OwnerActionKind is the type of management action an owner can queue.
+type OwnerActionKind string
+
+const (
+	OwnerActionUpgrade            OwnerActionKind = "upgrade"
+	OwnerActionSwitchChannel      OwnerActionKind = "switch_channel"
+	OwnerActionRestart            OwnerActionKind = "restart"
+	OwnerActionBreaker            OwnerActionKind = "breaker"
+	OwnerActionResetAgentRestarts OwnerActionKind = "reset_agent_restarts"
+)
+
 // SelfServiceHive is one owner-registered hive. Only hashes of its keys are
 // ever stored; the raw key exists in memory for the duration of the register
 // or rotate call that minted it.
@@ -87,6 +124,13 @@ type SelfServiceHive struct {
 	// Repos the owner proved admin permission on at OwnershipCheckedAt.
 	Repos        []string `json:"repos,omitempty"`
 	DashboardURL string   `json:"dashboard_url,omitempty"`
+	// IsPublic is the owner's public-directory choice (#23411). Nil on
+	// records written before the field existed: no hub-side choice yet, so
+	// the spoke's self-report stands at ingest. Registrations always store
+	// a resolved value (public unless the owner registers private), and
+	// the visibility toggle updates it; when set, it is authoritative over
+	// the spoke's report, mirroring the SaaS store overlay.
+	IsPublic *bool `json:"is_public,omitempty"`
 	// KeyHash is the SHA-256 (hex) of the current heartbeat key.
 	KeyHash string `json:"key_hash"`
 	// PrevKeyHash is the hash of the key before the last rotation; it keeps
@@ -116,6 +160,9 @@ type SelfServiceHive struct {
 	// written before the field existed load as 0, which is still a valid
 	// revision.
 	Revision int64 `json:"revision,omitempty"`
+	// PendingOwnerActions tracks management actions queued by the owner.
+	// Keyed by action ID. Delivered at most once via heartbeat response.
+	PendingOwnerActions map[string]*PendingOwnerAction `json:"pending_owner_actions,omitempty"`
 }
 
 // selfServiceProofTimes returns the per-repo proof map for repos: repos in

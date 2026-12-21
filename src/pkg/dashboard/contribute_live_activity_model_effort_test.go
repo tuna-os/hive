@@ -93,7 +93,7 @@ func TestContributePage_LoadoutFormattingPresence(t *testing.T) {
 	if !strings.Contains(body, "const cliModel=feedLoadout(e,'feed-cli');") {
 		t.Error("onboarding activity feed does not use the shared loadout formatter")
 	}
-	if !strings.Contains(body, "<b>'+feedEsc(e.username)+'</b>") {
+	if !strings.Contains(body, "<b class=\"person-link\" role=\"button\" tabindex=\"0\" data-person=\"'+feedEsc(e.username)+'\">'+feedEsc(e.username)+'</b>") {
 		t.Error("onboarding activity feed does not escape username")
 	}
 	if !strings.Contains(body, "feedEsc(e.task)") || !strings.Contains(body, "feedEsc(e.role)") {
@@ -154,6 +154,7 @@ func TestCCFormatLoadout_Behaviour(t *testing.T) {
 
 	script := extractJSFunc(t, page, "function esc(s){") + "\n" +
 		extractJSFunc(t, page, "function ccEffortWithSource(o){") + "\n" +
+		extractJSFunc(t, page, "function ccModelWithSource(o,model){") + "\n" +
 		extractJSFunc(t, page, "function ccAdvisorLabel(o){") + "\n" +
 		extractJSFunc(t, page, "function ccPrewalkLabel(o){") + "\n" +
 		extractJSFunc(t, page, "function ccFormatLoadout(e,cls){") + "\n" +

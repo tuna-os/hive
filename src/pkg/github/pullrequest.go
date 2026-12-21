@@ -12,8 +12,8 @@ import (
 	"sync"
 
 	gh "github.com/google/go-github/v72/github"
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/logscrub"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/logscrub"
 	"github.com/hivecommons/hive/pkg/effects"
 	"github.com/hivecommons/hive/pkg/forgestate"
 	"github.com/hivecommons/hive/pkg/prosefilter"
@@ -763,6 +763,7 @@ func (c *Client) updateBranch(ctx context.Context, repo string, number int, expe
 		return fmt.Errorf("updating branch for PR %s/%s#%d: %w", owner, repo, number, err)
 	}
 	c.emitBranchUpdated(owner+"/"+repo, number, expectedHeadSHA)
+	RecordStackRefreshHead(owner + "/" + repo)
 	return nil
 }
 

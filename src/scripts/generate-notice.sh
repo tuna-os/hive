@@ -134,11 +134,11 @@ render_report() {
     # reports Hive packages as unlicensed. Hive's own code does not belong in
     # a THIRD-PARTY notice regardless, so excluding it is the correct scope.
     "${GO_LICENSES_BIN}" report --template="${REPORT_TEMPLATE}" \
-      --ignore github.com/hivecommons/hive ./... ./crux/...
+      --ignore github.com/hivecommons/hive ./...
   # Preserve the complete text while normalizing insignificant end-of-line
   # whitespace from upstream license files, so the committed output passes
   # repository whitespace checks and stays stable across tooling/editors.
-  ) | sed 's/[[:space:]]\+$//' > "$1"
+  ) | sed -E 's/[[:space:]]+$//' > "$1"
 }
 
 # Re-run the walk when any Source URL came back unresolved: the module cache

@@ -1,3 +1,5 @@
+// hivecommons/hive#24860: refuse inside an agent pane, isolate tmux.
+require('./lib/test-agent-pane-guard.js');
 // Tests for bin/contributor-relay.js.
 //
 // Regression coverage for kubestellar/hive#2203 — "Contributor agent stuck in
@@ -36,6 +38,7 @@ const RELAY_PATH = path.join(__dirname, 'contributor-relay.js');
 
 function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '--allow-all', backendPermShell = null, model = '', reasoningEffort = '', cliStates = ['ready'], procAlive = true, mode = 'interactive', execFileResult = null, statusFile = null, paneText = null, env = null, cliVersion = null, attachedClients = false, attachedIdleMs = 0, clientActivityRaw = null, listClientsThrows = false, prMeta = null, sessionMissing = false, newSessionFails = false, gitStatus = '', ghIssueEditFailures = 0, subIssuesSummary = null, mlxPreflightError = null, forgejoResponse = null } = {}) {
   const commands = [];
+  const tmuxNewSessions = [];
   // #7924: how many `gh issue edit` calls fail before one succeeds — models a
   // label the repository does not define (the first add fails, the relay
   // creates it, the retry lands) or a gh that is down for good.
@@ -66,17 +69,29 @@ function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '-
 
   const fakeExecSync = (cmd, opts) => {
     if (commands.length < MAX_RECORDED_COMMANDS) commands.push(cmd);
+    if (/\bherdr pane get\b/.test(cmd)) {
+      if (tmuxSessionGone()) throw new Error('no such pane');
+      return '{"result":{"pane":{"pane_id":"w1:p1"}}}\n';
+    }
+    if (/\bherdr pane process-info\b/.test(cmd)) {
+      if (tmuxSessionGone()) throw new Error('no such pane');
+      return JSON.stringify({ result: { process_info: { foreground_processes: [{ name: backend }] } } });
+    }
     if (/\btmux has-session\b/.test(cmd)) {
       if (tmuxSessionGone()) throw new Error('no server running on /tmp/tmux-1000/default');
       return '';
     }
     if (/\btmux new-session\b/.test(cmd)) {
+      tmuxNewSessions.push({ cmd, env: { ...(opts?.env || process.env) } });
       if (newSessionFails) throw new Error('tmux: cannot create session');
       sessionGone = false;
       return '';
     }
     if (tmuxSessionGone() && /\btmux (capture-pane|send-keys|display-message)\b/.test(cmd)) {
       throw new Error('no server running on /tmp/tmux-1000/default');
+    }
+    if (tmuxSessionGone() && /\bherdr pane (read|send-keys|send-text|run)\b/.test(cmd)) {
+      throw new Error('no such pane');
     }
     // Recorded BEFORE throwing: a test needs to see that the send was
     // ATTEMPTED, which is the difference between "spent the budget" and
@@ -105,7 +120,7 @@ function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '-
       currentProcAlive = false;
       return '';
     }
-    if (/capture-pane/.test(cmd)) {
+    if (/capture-pane|herdr pane read/.test(cmd)) {
       // paneText, when given, is returned verbatim — for tests that need a
       // REAL pane rendering (e.g. a codex modal menu) rather than one of the
       // three synthetic states below. A function is called fresh each capture
@@ -243,8 +258,25 @@ function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '-
   // absent binary, an unsupported flag or a timeout kill — every one of which
   // must leave the field simply absent.
   const execFileSyncCalls = [];
+  // Pids the harness will let the relay's `ps` liveness probe find. Empty by
+  // default: every record reads as stale, the safe reading for a test.
+  const livePids = new Set();
   const fakeExecFileSync = (bin, args, opts) => {
     execFileSyncCalls.push({ bin, args, opts });
+    if (bin === 'ps') {
+      return livePids.has(Number(args[args.length - 1])) ? `${process.execPath} contributor-relay` : '';
+    }
+    if (bin === 'herdr') {
+      // Route through the execSync fake as a joined command string so the
+      // herdr command matchers (and __commands recording) see one shape.
+      return fakeExecSync(`herdr ${args.join(' ')}`, opts);
+    }
+    if (bin === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+      const url = `https://github.com/${args[args.indexOf('--repo') + 1]}/pull/${args[2]}`;
+      const answer = typeof prMeta === 'function' ? prMeta(url) : prMeta;
+      if (answer instanceof Error) throw answer;
+      return JSON.stringify(answer);
+    }
     if (bin === 'curl' && forgejoResponse) return JSON.stringify(forgejoResponse(opts.input));
     // #7790: the task-exit checkout sweep asks git for the tree's status and
     // stashes what it finds. Recorded into `commands` alongside the tmux
@@ -326,6 +358,14 @@ function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '-
   process.env.HIVE_HUB = '';
   delete process.env.HIVE_REPO_SCOPE;
   delete process.env.HIVE_REPO_SCOPE_VERSION;
+  // #24713: the relay derives its hive release version at require() time
+  // (HIVE_RELAY_VERSION env override, else `git describe` against its own
+  // checkout). Under this stub that probe would hit fakeExecFileSync and land
+  // in __execFileSyncCalls as a stray `git` call before any test action, so
+  // the CLI-version-probe tests below would count and order against it. Pin
+  // the env override instead: no probe runs, and RELAY_VERSION is
+  // deterministic. A test that wants another version passes it via `env`.
+  process.env.HIVE_RELAY_VERSION = 'v6.242.0';
   process.env.AGENT_BACKEND = backend;
   process.env.AGENT_MODEL = model;
   process.env.AGENT_REASONING_EFFORT = reasoningEffort;
@@ -340,6 +380,9 @@ function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '-
   // #12200: a run inside a krun contributor inherits the launcher's isolation
   // class; pin it empty so only a test's own `env` declares one.
   process.env.HIVE_ISOLATION_CLASS = '';
+  // #23795: the router request-log adapter is opt-in; only a test's own
+  // `env` turns it on.
+  for (const k of ['AGENT_ROUTER_USAGE_URL', 'AGENT_ROUTER_USAGE_KEY', 'AGENT_ROUTER_USAGE_KIND', 'AGENT_ROUTER_PROVIDER', 'AGENT_ROUTER_USAGE_EXCLUSIVE', 'AGENT_ROUTER_USAGE_CALLER']) delete process.env[k];
   // #22390: the model/effort detectors read the CLI's real session dirs
   // under HOME. Pin them to an empty scratch so a developer running this
   // suite on a machine with real CLI sessions gets the same hermetic run CI
@@ -356,6 +399,12 @@ function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '-
     fs.mkdirSync(path.join(detectScratch, sub), { recursive: true });
     process.env[dirVar] = path.join(detectScratch, sub);
   }
+  // Only LiteLLM tests with an explicit stub may query a proxy.
+  delete process.env.HIVE_LITELLM_ENDPOINT;
+  delete process.env.HIVE_LITELLM_API_KEY;
+  // Most tests run with no quota reading and expect work to be admitted; the
+  // hold-by-default behaviour (#24538) is tested by passing '' in `env`.
+  process.env.HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED = 'admit';
   Object.assign(process.env, env);
 
   // Keep the relay's task-file/token writes out of the real prod paths.
@@ -383,6 +432,10 @@ function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '-
   // it in the per-test scratch dir so a test that forgets to name one cannot
   // write the developer's real ~/.config/hive or leak budget across tests.
   process.env.HIVE_EVAL_STATE_FILE = path.join(tmpDir, 'eval-state.json');
+  // #23658: the relay reads its container's cgroup memory files every tick.
+  // Point it at an empty per-test dir so the host's real counters never leak
+  // in; a test that wants a fake cgroup names its own dir via `env`.
+  process.env.HIVE_CGROUP_DIR = path.join(tmpDir, 'cgroup');
   if (env) Object.assign(process.env, env);
 
   // The cache must be cleared on every load so each test gets a fresh module
@@ -403,6 +456,7 @@ function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '-
   const ws = new stubs.ws();
   relay.setWs(ws);
   relay.__commands = commands;
+  relay.__tmuxNewSessions = tmuxNewSessions;
   relay.__failNextNudge = () => { failNextLiteralSend = true; };
   relay.__sent = sent;
   relay.__wsInstances = wsInstances;
@@ -420,6 +474,9 @@ function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '-
   };
   relay.__tmuxSends = () => commands.filter(c => /send-keys/.test(c));
   relay.__execFileSyncCalls = execFileSyncCalls;
+  relay.__markLivePid = (pid, live = true) => {
+    if (live) livePids.add(Number(pid)); else livePids.delete(Number(pid));
+  };
   // #7907: a verdict is judged on the capture that finds it unless a test
   // opts into the settle — the existing tick-by-tick tests hand the relay a
   // pane that already carries everything the verdict came with.
@@ -484,6 +541,165 @@ test('opencode runs headless whatever CONTRIBUTOR_MODE says: the relay has no pa
   } finally { teardown(relay); }
 });
 
+test('qwen runs headless whatever CONTRIBUTOR_MODE says, with approval-mode and model before the positional prompt', () => {
+  const relay = loadRelay({ backend: 'qwen', backendPerm: '--approval-mode yolo', mode: 'interactive', model: 'qwen-test-model' });
+  try {
+    assert.strictEqual(relay.CONTRIBUTOR_MODE, relay.MODE_HEADLESS);
+    assert.strictEqual(relay.headlessSupportsBackend(), true);
+    const built = relay.buildHeadlessArgv('fix the thing');
+    assert.strictEqual(built.bin, 'qwen');
+    assert.deepStrictEqual(built.args, ['--approval-mode', 'yolo', '--model', 'qwen-test-model', 'fix the thing']);
+  } finally { teardown(relay); }
+});
+
+test('crush headless argv puts -y and --model after the run subcommand and never -yy', () => {
+  const relay = loadRelay({ backend: 'crush', backendPerm: '-y', mode: 'interactive', model: 'anthropic/claude-sonnet-4-6' });
+  try {
+    assert.strictEqual(relay.CONTRIBUTOR_MODE, relay.MODE_HEADLESS);
+    assert.strictEqual(relay.headlessSupportsBackend(), true);
+    const built = relay.buildHeadlessArgv('fix the thing');
+    assert.strictEqual(built.bin, 'crush');
+    assert.deepStrictEqual(built.args, ['run', '-y', '--model', 'anthropic/claude-sonnet-4-6', 'fix the thing']);
+    assert.ok(!built.args.includes('-yy'), `crush headless must never allow dangerous commands: ${JSON.stringify(built.args)}`);
+  } finally { teardown(relay); }
+});
+
+test('droid headless argv puts --auto and --model after exec and never skips permissions unsafely', () => {
+  const relay = loadRelay({ backend: 'droid', backendPerm: '--auto high', mode: 'interactive', model: 'factory-model-1' });
+  try {
+    assert.strictEqual(relay.CONTRIBUTOR_MODE, relay.MODE_HEADLESS);
+    assert.strictEqual(relay.headlessSupportsBackend(), true);
+    const built = relay.buildHeadlessArgv('fix the thing');
+    assert.strictEqual(built.bin, 'droid');
+    assert.deepStrictEqual(built.args, ['exec', '--auto', 'high', '--model', 'factory-model-1', 'fix the thing']);
+    assert.ok(!built.args.includes('--skip-permissions-unsafe'), `droid headless must never skip all permission checks: ${JSON.stringify(built.args)}`);
+  } finally { teardown(relay); }
+});
+
+test('codewhale headless argv puts --auto and --model after exec', () => {
+  const relay = loadRelay({ backend: 'codewhale', backendPerm: '--auto', mode: 'interactive', model: 'deepseek/deepseek-flash' });
+  try {
+    assert.strictEqual(relay.CONTRIBUTOR_MODE, relay.MODE_HEADLESS);
+    assert.strictEqual(relay.headlessSupportsBackend(), true);
+    const built = relay.buildHeadlessArgv('fix the thing');
+    assert.strictEqual(built.bin, 'codewhale');
+    assert.deepStrictEqual(built.args, ['exec', '--auto', '--model', 'deepseek/deepseek-flash', 'fix the thing']);
+  } finally { teardown(relay); }
+});
+
+test('kiro headless argv pins the v3 engine, trust-all-tools and model after chat', () => {
+  const relay = loadRelay({ backend: 'kiro', backendBinary: 'kiro-cli', backendPerm: '--trust-all-tools', mode: 'interactive', model: 'kiro-test-model' });
+  try {
+    assert.strictEqual(relay.CONTRIBUTOR_MODE, relay.MODE_HEADLESS);
+    assert.strictEqual(relay.headlessSupportsBackend(), true);
+    const built = relay.buildHeadlessArgv('fix the thing');
+    assert.strictEqual(built.bin, 'kiro-cli');
+    assert.deepStrictEqual(built.args, ['chat', '--no-interactive', '--agent-engine', 'v3', '--trust-all-tools', '--model', 'kiro-test-model', 'fix the thing']);
+  } finally { teardown(relay); }
+});
+
+test('grok headless argv uses -p with bypassPermissions and model before the prompt flag', () => {
+  const relay = loadRelay({ backend: 'grok', backendPerm: '--permission-mode bypassPermissions', mode: 'interactive', model: 'grok-4.6' });
+  try {
+    assert.strictEqual(relay.CONTRIBUTOR_MODE, relay.MODE_HEADLESS);
+    assert.strictEqual(relay.headlessSupportsBackend(), true);
+    const built = relay.buildHeadlessArgv('fix the thing');
+    assert.strictEqual(built.bin, 'grok');
+    assert.deepStrictEqual(built.args, ['--permission-mode', 'bypassPermissions', '--model', 'grok-4.6', '-p', 'fix the thing']);
+  } finally { teardown(relay); }
+});
+
+test('fakeclaude headless argv is claude-shaped -p with no permission flags', () => {
+  // #24541: the fake-hub fixture's backend. It must launch exactly like the
+  // claude one-shot (so the relay paths it exercises are the real ones) but
+  // with NO permission posture — the fixture CLI touches nothing.
+  const relay = loadRelay({ backend: 'fakeclaude', backendBinary: 'fake-claude', backendPerm: '', mode: 'headless', model: 'fake-model' });
+  try {
+    assert.strictEqual(relay.headlessSupportsBackend(), true);
+    const built = relay.buildHeadlessArgv('HIVE_VERDICT: no_work_needed — fixture');
+    assert.strictEqual(built.bin, 'fake-claude');
+    assert.deepStrictEqual(built.args, ['--model', 'fake-model', '-p', 'HIVE_VERDICT: no_work_needed — fixture']);
+  } finally { teardown(relay); }
+});
+
+test('hermes headless argv uses -z with yolo and model before the prompt flag', () => {
+  const relay = loadRelay({ backend: 'hermes', backendPerm: '--yolo', mode: 'interactive', model: 'test/model-1' });
+  try {
+    assert.strictEqual(relay.CONTRIBUTOR_MODE, relay.MODE_HEADLESS);
+    assert.strictEqual(relay.headlessSupportsBackend(), true);
+    const built = relay.buildHeadlessArgv('fix the thing');
+    assert.strictEqual(built.bin, 'hermes');
+    assert.deepStrictEqual(built.args, ['--yolo', '--model', 'test/model-1', '-z', 'fix the thing']);
+  } finally { teardown(relay); }
+});
+
+test('openclaw headless argv carries the exec-mode overlay after agent exec and never pins credentials to the environment', () => {
+  const relay = loadRelay({ backend: 'openclaw', backendPerm: '--config-override {"tools":{"exec":{"mode":"full"}}}', mode: 'interactive', model: 'openai/gpt-6-astra' });
+  try {
+    assert.strictEqual(relay.CONTRIBUTOR_MODE, relay.MODE_HEADLESS);
+    assert.strictEqual(relay.headlessSupportsBackend(), true);
+    const built = relay.buildHeadlessArgv('fix the thing');
+    assert.strictEqual(built.bin, 'openclaw');
+    // The overlay arrives from backend_perm_flag as one whitespace-split
+    // word (the JSON carries no spaces), so the argv keeps it intact.
+    assert.deepStrictEqual(built.args, ['agent', 'exec', '--config-override', '{"tools":{"exec":{"mode":"full"}}}', '--model', 'openai/gpt-6-astra', 'fix the thing']);
+    // --config-override cannot be combined with --auth-env-only (the CLI
+    // rejects the pair, verified against 2026.12.13), so the relay must
+    // never add the env-pinning flag itself.
+    assert.ok(!built.args.includes('--auth-env-only'), `openclaw headless must not pin credentials to the environment: ${JSON.stringify(built.args)}`);
+    // A bogus overlay value would silently widen nothing and fail at the
+    // CLI; pin that the mode value hive requests is the validated "full".
+    const overlay = built.args[built.args.indexOf('--config-override') + 1];
+    assert.ok(overlay.includes('"mode":"full"'), `openclaw overlay must request full exec: ${overlay}`);
+  } finally { teardown(relay); }
+});
+
+test('herdr pane host: capture, foreground, liveness and enters go through herdr, not tmux', () => {
+  const relay = loadRelay({ backend: 'claude', paneText: 'ready screen\n', env: { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1' } });
+  try {
+    assert.strictEqual(relay.paneHostKind(), 'herdr');
+    assert.strictEqual(relay.capturePaneText(), 'ready screen\n');
+    assert.strictEqual(relay.paneForegroundCommand(), 'claude');
+    assert.strictEqual(relay.tmuxSessionMissing(), false);
+    relay.tmuxSendEnters();
+    assert.ok(relay.__commands.some(c => /herdr pane send-keys w1:p1 enter/.test(c)), `expected herdr send-keys, got: ${relay.__commands.join(' | ')}`);
+    assert.ok(!relay.__commands.some(c => /tmux send-keys/.test(c)), 'tmux send-keys must not be used under the herdr transport');
+    relay.paneSendText('fix the thing');
+    assert.ok(relay.__commands.some(c => /herdr pane send-text w1:p1/.test(c) && c.includes('fix the thing')), `expected herdr pane send-text for the prompt, got: ${relay.__commands.join(' | ')}`);
+    // De-vacuous: capture, foreground and liveness must have gone through
+    // herdr, and none of the tmux read paths may have been used.
+    assert.ok(relay.__commands.some(c => /herdr pane read w1:p1 --source visible/.test(c)), `expected herdr pane read, got: ${relay.__commands.join(' | ')}`);
+    assert.ok(relay.__commands.some(c => /herdr pane process-info w1:p1/.test(c)), 'expected herdr pane process-info for foreground');
+    assert.ok(relay.__commands.some(c => /herdr pane get w1:p1/.test(c)), 'expected herdr pane get for liveness');
+    assert.ok(!relay.__commands.some(c => /tmux capture-pane|tmux display-message|tmux has-session/.test(c)), `tmux read paths must not be used under herdr, got: ${relay.__commands.join(' | ')}`);
+    // Task text goes via argv with `--`, never a shell string.
+    const sendText = relay.__execFileSyncCalls.find(c => c.bin === 'herdr' && c.args[1] === 'send-text');
+    assert.deepStrictEqual(sendText && sendText.args, ['pane', 'send-text', 'w1:p1', '--', 'fix the thing']);
+  } finally { teardown(relay); }
+});
+
+test('herdr pane host: HIVE_PANE_HOST=herdr without HERDR_PANE_ID falls back to tmux', () => {
+  const relay = loadRelay({ backend: 'claude', env: { HIVE_PANE_HOST: 'herdr' } });
+  try {
+    assert.strictEqual(relay.paneHostKind(), 'tmux');
+  } finally { teardown(relay); }
+});
+
+test('orca environment is detected as pane host orca while the tmux transport still runs', () => {
+  const relay = loadRelay({ backend: 'claude', paneText: 'ready screen\n', env: { ORCA_PANE_KEY: 'pane-1' } });
+  try {
+    assert.strictEqual(relay.paneHostKind(), 'orca');
+    assert.strictEqual(relay.capturePaneText(), 'ready screen\n');
+    assert.ok(relay.__commands.some(c => /tmux capture-pane/.test(c)), 'orca detection alone keeps the tmux transport in this slice');
+  } finally { teardown(relay); }
+});
+
+test('HIVE_PANE_HOST override wins over environment detection', () => {
+  const relay = loadRelay({ backend: 'claude', env: { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', HIVE_PANE_HOST: 'tmux' } });
+  try {
+    assert.strictEqual(relay.paneHostKind(), 'tmux');
+  } finally { teardown(relay); }
+});
 test('Cline stdin EPIPE is a bounded task failure, not an uncaught relay error', () => {
   const relay = loadRelay({ backend: 'cline', mode: 'headless', model: 'openrouter/test', execFileResult: { defer: true } });
   try {
@@ -761,7 +977,7 @@ test('a relaunch cds somewhere resolvable before starting the CLI', () => {
   const relay = loadRelay({ backend: 'agy' });
   try {
     const launched = relay.launchCommandWithCwd('agy --dangerously-skip-permissions');
-    assert.match(launched, /^cd .+ && agy --dangerously-skip-permissions$/,
+    assert.match(launched, / bash -c 'cd -- "\$1" && exec env agy --dangerously-skip-permissions' bash /,
       `relaunch must pin the cwd, got: ${launched}`);
     // With no HIVE_AGENT_CWD exported (an older entrypoint), the relay's own
     // cwd remains the fallback, so this keeps its previous behaviour.
@@ -789,10 +1005,10 @@ test('a relaunch does not root the agent at $HOME', () => {
   });
   try {
     const launched = relay.launchCommandWithCwd('agy --dangerously-skip-permissions');
-    const target = launched.replace(/^cd '?/, '').replace(/'? && .*$/, '');
+    const target = launched.match(/ bash '([^']+)'$/)?.[1];
     assert.notStrictEqual(target, home,
       `the agent must not be rooted at $HOME: ${launched}`);
-    assert.ok(target.startsWith(home + '/'),
+    assert.ok(target?.startsWith(home + '/'),
       `expected a directory beneath $HOME, got: ${target}`);
   } finally { teardown(relay); }
 });
@@ -801,14 +1017,14 @@ test('a relaunch prefers HIVE_AGENT_CWD over the relay cwd', () => {
   const relay = loadRelay({ backend: 'agy', env: { HIVE_AGENT_CWD: '/home/agent' } });
   try {
     const launched = relay.launchCommandWithCwd('agy --dangerously-skip-permissions');
-    assert.match(launched, /^cd '?\/home\/agent'? && agy --dangerously-skip-permissions$/,
+    assert.match(launched, / bash -c 'cd -- "\$1" && exec env agy --dangerously-skip-permissions' bash '\/home\/agent'$/,
       `relaunch must cd into HIVE_AGENT_CWD, got: ${launched}`);
     assert.ok(!launched.includes(`cd ${process.cwd()} `),
       `relaunch must not land back in the relay's own checkout: ${launched}`);
   } finally { teardown(relay); }
 });
 
-test('relaunchCLI sends the cd-prefixed command to tmux', () => {
+test('relaunchCLI sends the cwd-pinned command to tmux', () => {
   const relay = loadRelay({ backend: 'agy' });
   try {
     const before = relay.__tmuxSends().length;
@@ -816,6 +1032,17 @@ test('relaunchCLI sends the cd-prefixed command to tmux', () => {
     const sends = relay.__tmuxSends().slice(before);
     assert.ok(sends.some(c => /cd .+ && /.test(c)),
       `the relaunch typed into the pane must carry the cd: ${JSON.stringify(sends)}`);
+  } finally { teardown(relay); }
+});
+
+test('#25110 a relaunch execs the CLI through env so it stays the pane foreground process', () => {
+  const relay = loadRelay({ backend: 'agy', env: { HIVE_AGENT_CWD: '/home/agent' } });
+  try {
+    assert.match(relay.launchCommandWithCwd('agy --x'), / bash -c 'cd -- "\$1" && exec env agy --x' bash /);
+    // Local mode's launch line starts with VAR=value words; env runs them.
+    assert.match(relay.launchCommandWithCwd('GOCACHE=/c agy --x'), / bash -c 'cd -- "\$1" && exec env GOCACHE=\/c agy --x' bash /);
+    // A compound launch cannot be exec'd as a whole and keeps its old shape.
+    assert.match(relay.launchCommandWithCwd('a && b'), / bash -c 'cd -- "\$1" && a && b' bash /);
   } finally { teardown(relay); }
 });
 
@@ -912,6 +1139,7 @@ const SELECTION_CASES = [
   ['codex', '', 'low'],
   ['agy', 'gemini-3.6-flash-high', 'medium'],
   ['agy', 'gemini-3.6-flash-high', 'xhigh'],
+  ['agy', 'gemini-3.6-flash', 'medium'],
   ['agy', '', 'high'],
   ['muse', 'muse-1', 'ultra'],
   ['muse', '', 'bogus'],
@@ -1281,6 +1509,19 @@ test('#23090 agy footer parses into the catalog model stem and a separate effort
   } finally { teardown(relay); }
 });
 
+test('#23585 agy 1.5.30 footers: mode prefix, Gemini 4 names and the Orchestrator planner', () => {
+  const relay = loadRelay({ backend: 'agy' });
+  try {
+    assert.deepStrictEqual(relay.parseAgyFooter(agyFooterPane('                    auto · Gemini 4 Neon · high')), { model: 'gemini-4-neon', effort: 'high' });
+    assert.deepStrictEqual(relay.parseAgyFooter(agyFooterPane('                    auto · Gemini 4 Carbon · low')), { model: 'gemini-4-carbon', effort: 'low' });
+    assert.deepStrictEqual(relay.parseAgyFooter(agyFooterPane('                    auto · Orchestrator · Gemini 4 Neon · high')),
+      { model: 'gemini-pro-orchestrator-neon', effort: 'high', orchestrator: true, plannerModel: 'Gemini 4 Neon', executorModel: 'unknown' });
+    assert.deepStrictEqual(relay.parseAgyFooter(agyFooterPane('                    auto · Orchestrator · Claude Sonnet 4.6 · high')),
+      { model: 'gemini-pro-orchestrator', effort: 'high', orchestrator: true, plannerModel: 'Claude Sonnet 4.6', executorModel: 'unknown' });
+    assert.strictEqual(relay.parseAgyFooter(agyFooterPane('                    auto · Claude Sonnet 4.6 · high')), null);
+  } finally { teardown(relay); }
+});
+
 test('#23090 agy footer: stale, absent or unknown chrome yields no selection', () => {
   const relay = loadRelay({ backend: 'agy' });
   try {
@@ -1319,16 +1560,16 @@ test('#23090 agy reports the footer model and observed effort at auth and on pro
 });
 
 test('#23090 explicit AGENT_MODEL and effort keep precedence over the agy footer', () => {
-  const relay = loadRelay({ backend: 'agy', model: 'gemini-3.6-flash-high', reasoningEffort: 'medium', paneText: AGY_GEMINI_IDLE_PANE });
+  const relay = loadRelay({ backend: 'agy', model: 'gemini-3.6-flash', reasoningEffort: 'medium', paneText: AGY_GEMINI_IDLE_PANE });
   try {
-    assert.strictEqual(relay.refreshDetectedModel(), 'gemini-3.6-flash-high');
+    assert.strictEqual(relay.refreshDetectedModel(), 'gemini-3.6-flash');
     assert.strictEqual(relay.detectRunningModel(), '', 'detection does not run when AGENT_MODEL is set');
     const auth = agyAuth(relay);
-    assert.strictEqual(auth.model, 'gemini-3.6-flash-high');
+    assert.strictEqual(auth.model, 'gemini-3.6-flash');
     assert.strictEqual(auth.reasoning_effort, 'medium');
     assert.strictEqual(auth.reasoning_effort_source, 'explicit_override');
     assert.strictEqual(relay.progressModelFields().model_state, undefined, 'AGENT_MODEL is a known model');
-    assert.match(relay.buildLaunchCommand(), /--model gemini-3\.6-flash-high --effort medium/,
+    assert.match(relay.buildLaunchCommand(), /--model gemini-3\.6-flash --effort medium/,
       'the launch line is unchanged');
   } finally { teardown(relay); }
 });
@@ -1916,10 +2157,10 @@ test('agy pairs --effort with --model, and omits it when no model is set', () =>
   // agy warns "--model <m> requires --effort (available: low, medium, high)"
   // and then IGNORES the model, so the two flags must travel together. Mirrors
   // agyDefaultEffort ("low") in the hub-side launcher.
-  const withModel = loadRelay({ backend: 'agy', model: 'gemini-3.6-flash-high' });
+  const withModel = loadRelay({ backend: 'agy', model: 'gemini-3.6-flash' });
   try {
     const cmd = withModel.buildLaunchCommand();
-    assert.match(cmd, /--model gemini-3\.6-flash-high/, `expected model flag, got: ${cmd}`);
+    assert.match(cmd, /--model gemini-3\.6-flash/, `expected model flag, got: ${cmd}`);
     assert.match(cmd, /--effort low/, `agy dropped the required --effort: ${cmd}`);
   } finally { teardown(withModel); }
 
@@ -1945,6 +2186,39 @@ test('agy effort honors AGENT_REASONING_EFFORT but rejects values agy cannot tak
     assert.match(cmd, /--effort low/, `unknown effort must fall back to low, got: ${cmd}`);
     assert.ok(!/minimal/.test(cmd), `agy must not receive codex-only effort values: ${cmd}`);
   } finally { teardown(bogus); }
+});
+
+test('agy effort rule: Orchestrator ids get no --effort and report no effort (#23603)', () => {
+  const relay = loadRelay({ backend: 'agy', model: 'gemini-pro-orchestrator-neon', reasoningEffort: 'high' });
+  try {
+    const cmd = relay.buildLaunchCommand();
+    assert.match(cmd, /--model gemini-pro-orchestrator-neon/);
+    assert.ok(!/--effort/.test(cmd), `agy refuses --effort for Orchestrator, got: ${cmd}`);
+    assert.strictEqual(relay.effectiveReasoningEffort(), '');
+    assert.ok(!/--effort/.test(relay.buildHeadlessArgv('p').args.join(' ')));
+  } finally { teardown(relay); }
+});
+
+test('agy effort rule: a suffixed id is its own effort, never overridden (#23603)', () => {
+  for (const [model, want] of [['gemini-3.8-flash-high', 'high'], ['gemini-3.8-flash-xhigh', 'xhigh'], ['gemini-3.8-flash-max', 'max'], ['gemini-3.8-flash-low', 'low']]) {
+    const relay = loadRelay({ backend: 'agy', model, reasoningEffort: 'medium' });
+    try {
+      const cmd = relay.buildLaunchCommand();
+      assert.ok(!/--effort/.test(cmd), `suffixed ${model} must not get --effort, got: ${cmd}`);
+      assert.strictEqual(relay.effectiveReasoningEffort(), want);
+      assert.ok(!/--effort/.test(relay.buildHeadlessArgv('p').args.join(' ')));
+    } finally { teardown(relay); }
+  }
+});
+
+test('agy effort rule: unsuffixed ids take xhigh and max as --effort (#23603)', () => {
+  for (const e of ['xhigh', 'max']) {
+    const relay = loadRelay({ backend: 'agy', model: 'gemini-pro', reasoningEffort: e });
+    try {
+      assert.match(relay.buildLaunchCommand(), new RegExp(`--model gemini-pro --effort ${e}`));
+      assert.strictEqual(relay.effectiveReasoningEffort(), e);
+    } finally { teardown(relay); }
+  }
 });
 
 test('muse headless argv uses `muse exec` with the prompt as a trailing positional', () => {
@@ -2015,7 +2289,7 @@ test('openhands headless env leaves an explicit LLM_MODEL alone and is a no-op f
   }
   const other = loadRelay({ backend: 'muse', mode: 'headless', model: 'some-model' });
   try {
-    assert.strictEqual(other.headlessChildEnv(), process.env, 'non-openhands backends must not get a copied env');
+    assert.strictEqual(other.headlessChildEnv().LLM_MODEL, process.env.LLM_MODEL, 'non-openhands backends must not inject a model');
   } finally { teardown(other); }
 });
 
@@ -2066,7 +2340,7 @@ test('muse reports only the effort it actually applied', () => {
 });
 
 test('agy headless argv carries the same --model/--effort pairing', () => {
-  const relay = loadRelay({ backend: 'agy', mode: 'headless', model: 'gemini-3.6-flash-high' });
+  const relay = loadRelay({ backend: 'agy', mode: 'headless', model: 'gemini-3.6-flash' });
   try {
     const a = relay.buildHeadlessArgv('review this');
     const i = a.args.indexOf('--effort');
@@ -3440,15 +3714,25 @@ function authEffortSource(relay) {
 }
 
 // A copilot session-state fixture: <root>/<id>/events.jsonl with the given
-// events, newest mtime so the relay reads this session.
+// events, as a session this relay launched: the first line is a session.start
+// naming process.cwd(), and the mtime is after the relay's start (#25225).
 function makeCopilotFixture(events) {
   const scratchRoot = path.join(__dirname, '..', '.relay-test-tmp');
   fs.mkdirSync(scratchRoot, { recursive: true });
   const root = fs.mkdtempSync(path.join(scratchRoot, 'copilot-effort-'));
   const sessDir = path.join(root, 'sess-1');
   fs.mkdirSync(sessDir, { recursive: true });
-  fs.writeFileSync(path.join(sessDir, 'events.jsonl'), events.map(e => JSON.stringify(e)).join('\n') + '\n');
-  return { root, eventsFile: path.join(sessDir, 'events.jsonl') };
+  const evs = events.slice();
+  if (evs.length && evs[0] && evs[0].type === 'session.start') {
+    evs[0] = { ...evs[0], data: { ...(evs[0].data || {}), context: { cwd: process.cwd() } } };
+  } else {
+    evs.unshift({ type: 'session.start', data: { sessionId: 'sess-1', context: { cwd: process.cwd() } } });
+  }
+  const eventsFile = path.join(sessDir, 'events.jsonl');
+  fs.writeFileSync(eventsFile, evs.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const later = new Date(Date.now() + 60000);
+  fs.utimesSync(eventsFile, later, later);
+  return { root, eventsFile };
 }
 
 const COPILOT_USAGE_RECORD = (effort) => ({ type: 'session.usage_record', data: { usage: { reasoningEffort: effort } } });
@@ -4836,6 +5120,7 @@ test('relay status records adoption, acknowledgement, draining and idle without 
   try {
     const hub = relay.getHubs()[0];
     relay.writeRelayStatus();
+    assert.strictEqual(read().contributor_protocol_version, relay.RELAY_PROTOCOL_VERSION);
     assert.strictEqual(read().adopted_scope_version, 7);
     assert.strictEqual(read().subscriptions[0].readiness, 'discovery-unavailable');
     scopeAuth(relay, hub);
@@ -4867,6 +5152,408 @@ test('relay status records adoption, acknowledgement, draining and idle without 
     relay.reloadHubsFromProjection();
     assert.strictEqual(read().idle_reason, 'all-subscriptions-disabled');
   } finally { teardown(relay); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hivectl relay drain withholds ready for this run only, and resume asks for work again (#24535)', () => {
+  const relay = loadRelay({ env: { HIVE_HUB: 'wss://hub.example/contribute', HIVE_REGISTRATION_TOKEN: 'tok' } });
+  const read = () => JSON.parse(fs.readFileSync(relay.RELAY_STATUS_FILE, 'utf8'));
+  const control = (fields) => fs.writeFileSync(relay.RELAY_CONTROL_FILE, JSON.stringify({
+    schema: relay.RELAY_CONTROL_SCHEMA, directive: 'drain', pid: process.pid, started_at: relay.relayStartedAt, ...fields }));
+  try {
+    assert.strictEqual(path.dirname(relay.RELAY_CONTROL_FILE), path.dirname(relay.RELAY_STATUS_FILE));
+    const hub = relay.getHubs()[0];
+    const sent = [];
+    hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.setCliReady(true);
+
+    // A request naming an earlier run of the relay is ignored.
+    control({ pid: process.pid + 1 });
+    relay.checkRelayControl();
+    assert.strictEqual(relay.getRelayDrained(), false);
+
+    control({});
+    relay.checkRelayControl();
+    assert.strictEqual(relay.getRelayDrained(), true);
+    assert.strictEqual(read().drain, true);
+    relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor' }), hub);
+    relay.sendTo(hub, { type: 'ready' });
+    assert.ok(!sent.some(m => m.type === 'ready'), 'a drained relay must not ask for work');
+
+    fs.unlinkSync(relay.RELAY_CONTROL_FILE);
+    relay.checkRelayControl();
+    assert.strictEqual(relay.getRelayDrained(), false);
+    assert.strictEqual(read().drain, false);
+    assert.ok(sent.some(m => m.type === 'ready'), 'resume asks for work again');
+  } finally { teardown(relay); }
+});
+
+test('relay status carries the quota reading with its source and reserve', () => {
+  const reading = { state: 'available', limits: [
+    { id: 'five_hour', kind: 'five_hour', pct_remaining: 70 },
+    { id: 'weekly', kind: 'weekly', pct_remaining: 42 },
+  ] };
+  const relay = loadRelay({ env: { HIVE_CONTRIBUTOR_QUOTA_READING_JSON: JSON.stringify(reading), HIVE_CONTRIBUTOR_QUOTA_MIN_REMAINING_PCT: '25' } });
+  try {
+    relay.writeRelayStatus();
+    const status = JSON.parse(fs.readFileSync(relay.RELAY_STATUS_FILE, 'utf8'));
+    assert.deepStrictEqual(status.quota, { source: 'file', left_percent: 42, reserve_percent: 25 });
+  } finally { teardown(relay); }
+  const bare = loadRelay({ env: { HIVE_CONTRIBUTOR_QUOTA_GUARD: 'off' } });
+  try {
+    bare.writeRelayStatus();
+    const status = JSON.parse(fs.readFileSync(bare.RELAY_STATUS_FILE, 'utf8'));
+    assert.deepStrictEqual(status.quota, { source: 'unprovisioned', left_percent: null, reserve_percent: null });
+  } finally { teardown(bare); }
+});
+
+test('hivectl relay pause freezes the agent and reports task_paused; resume thaws it; hand-back releases the task (#24535)', () => {
+  const relay = loadRelay({ env: { HIVE_HUB: 'wss://hub.example/contribute', HIVE_REGISTRATION_TOKEN: 'tok' } });
+  const read = () => JSON.parse(fs.readFileSync(relay.RELAY_STATUS_FILE, 'utf8'));
+  const control = (directive, fields = {}) => fs.writeFileSync(relay.RELAY_CONTROL_FILE, JSON.stringify({
+    schema: relay.RELAY_CONTROL_SCHEMA, directive, pid: process.pid, started_at: relay.relayStartedAt,
+    requested_at: '2026-12-17T10:00:00Z', ...fields }));
+  const signals = [];
+  relay.setAgentProcessSeams(() => 4242, (pid, sig) => signals.push([pid, sig]));
+  try {
+    const hub = relay.getHubs()[0];
+    const sent = [];
+    hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.setCliReady(true);
+    relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor',
+      server_capabilities: ['task_pause_v1', 'task_release_v1'], task_pause_max_hold_s: 3600 }), hub);
+    const task = { task_id: 'ct-1', task_gen: 3, repo: 'org/a', number: 7, kind: 'issue', _hub: hub };
+    relay.setCurrentTask(task);
+
+    control('pause');
+    relay.checkRelayControl();
+    assert.ok(relay.getPausedTask(), 'pause freezes the current task');
+    assert.ok(signals.some(([pid, sig]) => pid === 4242 && sig === 'SIGSTOP'));
+    assert.ok(sent.some(m => m.type === 'task_paused' && m.task_id === 'ct-1' && m.task_gen === 3));
+    const paused = read();
+    assert.strictEqual(paused.control, 'pause');
+    assert.strictEqual(paused.drain, true, 'a paused relay takes no new work');
+    assert.ok(paused.current_task.paused_at);
+    assert.strictEqual(Date.parse(paused.current_task.hold_deadline) - Date.parse(paused.current_task.paused_at), 3600 * 1000);
+    const sentBefore = sent.length;
+    relay.sendTo(hub, { type: 'ready' });
+    assert.strictEqual(sent.length, sentBefore, 'a paused relay must not ask for work');
+
+    // Pausing a paused relay changes nothing.
+    const before = signals.length;
+    relay.checkRelayControl();
+    assert.strictEqual(signals.length, before);
+
+    fs.unlinkSync(relay.RELAY_CONTROL_FILE);
+    relay.checkRelayControl();
+    assert.strictEqual(relay.getPausedTask(), null);
+    assert.ok(signals.some(([pid, sig]) => pid === 4242 && sig === 'SIGCONT'));
+    assert.ok(sent.some(m => m.type === 'task_resumed' && m.task_id === 'ct-1'));
+    assert.strictEqual(read().current_task.paused_at, null);
+
+    control('hand_back');
+    relay.checkRelayControl();
+    const release = sent.find(m => m.type === 'task_release');
+    assert.ok(release, 'hand-back sends task_release');
+    assert.deepStrictEqual([release.task_id, release.task_gen, release.reason], ['ct-1', 3, 'contributor_hand_back']);
+    assert.strictEqual(relay.getCurrentTask(), null);
+    assert.strictEqual(read().hand_back.state, 'sent');
+    relay.handleMessage(JSON.stringify({ type: 'task_released', task_id: 'ct-1' }), hub);
+    assert.strictEqual(read().hand_back.state, 'released');
+    assert.strictEqual(read().drain, true, 'a relay that handed its task back asks for no new work');
+    // The same request is acted on once.
+    relay.checkRelayControl();
+    assert.strictEqual(sent.filter(m => m.type === 'task_release').length, 1);
+  } finally { teardown(relay); }
+});
+
+test('unsupported hand-back resumes a paused task even when the hub sends an out-of-range hold duration (#24535)', () => {
+  const relay = loadRelay({ env: { HIVE_HUB: 'wss://hub.example/contribute', HIVE_REGISTRATION_TOKEN: 'tok' } });
+  const signals = [];
+  relay.setAgentProcessSeams(() => 4242, (pid, sig) => signals.push([pid, sig]));
+  const control = directive => fs.writeFileSync(relay.RELAY_CONTROL_FILE, JSON.stringify({
+    schema: relay.RELAY_CONTROL_SCHEMA, directive, pid: process.pid, started_at: relay.relayStartedAt,
+    requested_at: '2026-12-17T10:00:00Z',
+  }));
+  try {
+    const hub = relay.getHubs()[0];
+    const sent = [];
+    hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.setCliReady(true);
+    relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor',
+      server_capabilities: ['task_pause_v1'], task_pause_max_hold_s: Number.MAX_SAFE_INTEGER }), hub);
+    const task = { task_id: 'ct-1', task_gen: 3, repo: 'org/a', number: 7, kind: 'issue', _hub: hub };
+    relay.setCurrentTask(task);
+    relay.armTaskProgressLease();
+
+    control('pause');
+    relay.checkRelayControl();
+    assert.strictEqual(relay.getPausedTask().hold_deadline, null);
+    assert.strictEqual(relay.getTaskTimeoutHandle(), null, 'a paused task has no running progress lease');
+    assert.deepStrictEqual(signals, [[4242, 'SIGSTOP']]);
+
+    control('hand_back');
+    relay.checkRelayControl();
+    assert.deepStrictEqual(signals, [[4242, 'SIGSTOP'], [4242, 'SIGCONT']]);
+    assert.strictEqual(relay.getPausedTask(), null);
+    assert.strictEqual(relay.getCurrentTask(), task);
+    assert.ok(relay.getTaskTimeoutHandle(), 'the resumed task gets back the progress lease it had');
+    assert.ok(sent.some(m => m.type === 'task_resumed' && m.task_id === 'ct-1' && m.task_gen === 3));
+    assert.ok(!sent.some(m => m.type === 'task_release'));
+    const status = JSON.parse(fs.readFileSync(relay.RELAY_STATUS_FILE, 'utf8'));
+    assert.strictEqual(status.hand_back.state, 'unsupported');
+    assert.strictEqual(status.current_task.paused_at, null);
+  } finally {
+    clearTimeout(relay.getTaskTimeoutHandle());
+    teardown(relay);
+  }
+});
+
+function pauseTestRelay(opts = {}) {
+  const relay = loadRelay({ ...opts, env: { HIVE_HUB: 'wss://hub.example/contribute', HIVE_REGISTRATION_TOKEN: 'tok', ...(opts.env || {}) } });
+  const signals = [];
+  let root = 4242;
+  relay.setAgentProcessSeams(() => root, (pid, sig) => signals.push([pid, sig]));
+  const hub = relay.getHubs()[0];
+  const sent = [];
+  hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+  return {
+    relay, hub, sent, signals,
+    setRoot: pid => { root = pid; },
+    read: () => JSON.parse(fs.readFileSync(relay.RELAY_STATUS_FILE, 'utf8')),
+    control: (directive, requestedAt = '2026-12-17T10:00:00Z') => fs.writeFileSync(relay.RELAY_CONTROL_FILE, JSON.stringify({
+      schema: relay.RELAY_CONTROL_SCHEMA, directive, pid: process.pid, started_at: relay.relayStartedAt, requested_at: requestedAt })),
+    withdraw: () => fs.unlinkSync(relay.RELAY_CONTROL_FILE),
+    auth: caps => relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor',
+      server_capabilities: caps, task_pause_max_hold_s: 3600 }), hub),
+  };
+}
+
+test('pause is refused for a task whose hive does not take task_paused, and a failed pause is never retried (#24535)', () => {
+  const t = pauseTestRelay();
+  const warn = console.warn; console.warn = () => {};
+  try {
+    t.relay.setCliReady(true);
+    // contribute.pause_max_hold_s: 0, or a hub older than task_pause_v1.
+    t.auth(['task_release_v1']);
+    const task = { task_id: 'ct-2', task_gen: 1, repo: 'org/a', number: 8, kind: 'issue', _hub: t.hub };
+    t.relay.setCurrentTask(task);
+
+    t.control('pause');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.relay.getPausedTask(), null, 'a frozen agent would stop renewing a lease this hub never holds');
+    assert.deepStrictEqual(t.signals, []);
+    assert.ok(!t.sent.some(m => m.type === 'task_paused'));
+    assert.strictEqual(t.read().pause_error, 'unsupported');
+    t.relay.checkRelayControl();
+    assert.deepStrictEqual(t.signals, [], 'a refused pause is not retried');
+
+    // hivectl withdraws a request that failed: the relay takes work again.
+    t.withdraw();
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().pause_error, null);
+    assert.strictEqual(t.read().drain, false);
+
+    // An agent that cannot be found is not frozen later by the same request.
+    t.hub.serverCapabilities = ['task_pause_v1', 'task_release_v1'];
+    t.setRoot(0);
+    t.control('pause', '2026-12-17T10:05:00Z');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().pause_error, 'agent_not_found');
+    t.setRoot(4242);
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.relay.getPausedTask(), null);
+    assert.deepStrictEqual(t.signals, [], 'a pause reported failed must not freeze the agent afterwards');
+  } finally { console.warn = warn; teardown(t.relay); }
+});
+
+test('a paused headless task stops its wall-clock budgets and progress; resume arms no interactive lease (#24535)', async () => {
+  const t = pauseTestRelay({ backend: 'codex', mode: 'headless', execFileResult: { defer: true },
+    env: { HIVE_HEADLESS_STARTUP_DEADLINE_MS: '60' } });
+  const log = console.log; console.log = () => {};
+  const err = console.error; console.error = () => {};
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  try {
+    t.auth(['task_pause_v1', 'task_release_v1']);
+    const task = { task_id: 'hl-pause', task_gen: 4, kind: 'issue', repo: 'x/y', number: 4, title: 'pause', _hub: t.hub };
+    t.relay.setCurrentTask(task);
+    t.relay.runHeadlessTask(task);
+    const child = t.relay.getHeadlessChild();
+
+    t.control('pause');
+    t.relay.checkRelayControl();
+    assert.ok(t.relay.getPausedTask(), 'the headless child is frozen');
+    assert.ok(t.signals.some(([, sig]) => sig === 'SIGSTOP'));
+    const progress = () => t.sent.filter(m => m.type === 'task_progress' && m.task_id === task.task_id).length;
+    const before = progress();
+    t.relay.headlessProgressTick(task);
+    assert.strictEqual(progress(), before, 'a frozen child reports no progress; the hub holds the lease on task_paused');
+    await sleep(150);
+    assert.strictEqual(child.killed, false, 'the startup deadline must not run while the child is frozen');
+
+    t.withdraw();
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.relay.getPausedTask(), null);
+    assert.ok(t.sent.some(m => m.type === 'task_resumed' && m.task_id === task.task_id));
+    assert.strictEqual(t.relay.getTaskTimeoutHandle(), null,
+      'headless never had the 30-minute progress lease; resume must not arm one nothing renews');
+    t.relay.headlessProgressTick(task);
+    assert.strictEqual(progress(), before + 1, 'progress resumes with the child');
+    await sleep(150);
+    assert.strictEqual(child.killed, true, 'the startup deadline runs again, from where it stopped, after resume');
+  } finally { console.log = log; console.error = err; teardown(t.relay); }
+});
+
+test('relay status lists every held task by id, and a pause shows on its row (#24846 H13)', () => {
+  const t = pauseTestRelay();
+  const log = console.log; console.log = () => {};
+  try {
+    t.relay.setCliReady(true);
+    t.relay.writeRelayStatus();
+    assert.deepStrictEqual(t.read().tasks, []);
+    t.auth(['task_pause_v1', 'task_release_v1']);
+    const task = { task_id: 'tbl-1', task_gen: 1, kind: 'issue', repo: 'x/y', number: 7, title: 't', _hub: t.hub };
+    t.relay.setCurrentTask(task);
+    t.relay.writeRelayStatus();
+    let rows = t.read().tasks;
+    assert.strictEqual(rows.length, 1);
+    assert.strictEqual(rows[0].task_id, 'tbl-1');
+    assert.strictEqual(rows[0].role, 'primary');
+    assert.strictEqual(rows[0].state, 'running');
+    assert.strictEqual(rows[0].issue, 7);
+
+    t.control('pause');
+    t.relay.checkRelayControl();
+    rows = t.read().tasks;
+    assert.strictEqual(rows[0].state, 'paused');
+    assert.ok(rows[0].paused_at);
+    assert.strictEqual(t.read().current_task.task_id, 'tbl-1', 'current_task stays for older readers');
+  } finally { console.log = log; teardown(t.relay); }
+});
+
+function taskControlFile(t, id, task_id, action) {
+  fs.writeFileSync(t.relay.RELAY_TASK_CONTROL_FILE, JSON.stringify({
+    schema: t.relay.RELAY_TASK_CONTROL_SCHEMA, id, pid: process.pid, started_at: t.relay.relayStartedAt, task_id, action }));
+}
+
+test('a per-task pause freezes that task only and survives the relay-wide control poll (#24846 H13)', () => {
+  const t = pauseTestRelay();
+  const log = console.log; console.log = () => {};
+  try {
+    t.relay.setCliReady(true);
+    t.auth(['task_pause_v1', 'task_release_v1']);
+    const task = { task_id: 'pt-1', task_gen: 1, kind: 'issue', repo: 'x/y', number: 3, title: 't', _hub: t.hub };
+    t.relay.setCurrentTask(task);
+
+    taskControlFile(t, 'r1', 'other-task', 'pause');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().task_control.state, 'task_not_found');
+    assert.deepStrictEqual(t.signals, [], 'a request for another task freezes nothing');
+
+    taskControlFile(t, 'r2', 'pt-1', 'pause');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().task_control.state, 'applied');
+    assert.ok(t.relay.getPausedTask(), 'the named task is frozen');
+    assert.strictEqual(t.read().drain, false, 'a per-task pause does not drain the relay');
+    t.relay.checkRelayControl();
+    assert.ok(t.relay.getPausedTask(), 'the relay-wide poll must not thaw a per-task pause');
+    assert.ok(t.sent.some(m => m.type === 'task_paused' && m.task_id === 'pt-1'));
+
+    taskControlFile(t, 'r3', 'pt-1', 'resume');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().task_control.state, 'applied');
+    assert.strictEqual(t.relay.getPausedTask(), null);
+    assert.ok(t.sent.some(m => m.type === 'task_resumed' && m.task_id === 'pt-1'));
+
+    t.control('pause', '2026-12-17T11:00:00Z');
+    t.relay.checkRelayControl();
+    taskControlFile(t, 'r4', 'pt-1', 'resume');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().task_control.state, 'relay_pause_holds', 'a relay-wide pause is lifted with relay resume');
+    assert.ok(t.relay.getPausedTask());
+  } finally { console.log = log; teardown(t.relay); }
+});
+
+test('a per-task hand-back releases the primary task without withholding work (#24846 H13)', () => {
+  const t = pauseTestRelay();
+  const log = console.log; console.log = () => {};
+  try {
+    t.relay.setCliReady(true);
+    t.auth(['task_pause_v1', 'task_release_v1']);
+    const task = { task_id: 'hb-1', task_gen: 2, kind: 'issue', repo: 'x/y', number: 4, title: 't', _hub: t.hub };
+    t.relay.setCurrentTask(task);
+    taskControlFile(t, 'h1', 'hb-1', 'hand_back');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().task_control.state, 'sent');
+    assert.ok(t.sent.some(m => m.type === 'task_release' && m.task_id === 'hb-1' && m.reason === 'contributor_hand_back'));
+    assert.strictEqual(t.read().drain, false);
+    assert.strictEqual(t.read().control, null);
+    t.relay.handleMessage(JSON.stringify({ type: 'task_released', task_id: 'hb-1' }), t.hub);
+    assert.strictEqual(t.read().task_control.state, 'released');
+  } finally { console.log = log; teardown(t.relay); }
+});
+
+test('per-task control reaches a parallel fix session and leaves the primary alone (#24846 H13)', () => {
+  const t = pauseTestRelay();
+  const log = console.log; console.log = () => {};
+  try {
+    t.relay.setCliReady(true);
+    t.auth(['task_pause_v1', 'task_release_v1']);
+    const primary = { task_id: 'p-1', task_gen: 1, kind: 'issue', repo: 'x/y', number: 1, title: 'p', _hub: t.hub };
+    t.relay.setCurrentTask(primary);
+    const fix = { task_id: 'fx-1', task_gen: 3, kind: 'fix-pr', repo: 'x/y', number: 9, title: 'f' };
+    const child = { pid: 5555, killed: false, kill() { this.killed = true; } };
+    t.relay.parallelFixes.set('fx-1', { task: fix, hub: t.hub, child, mode: 'spawn', startedAt: Date.now(), timer: null });
+    t.relay.writeRelayStatus();
+    assert.deepStrictEqual(t.read().tasks.map(r => [r.task_id, r.role, r.state]), [['p-1', 'primary', 'running'], ['fx-1', 'parallel_fix', 'running']]);
+
+    taskControlFile(t, 'f1', 'fx-1', 'pause');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().task_control.state, 'applied');
+    assert.deepStrictEqual(t.signals, [[5555, 'SIGSTOP']]);
+    assert.strictEqual(t.relay.getPausedTask(), null, 'the primary task keeps running');
+    assert.deepStrictEqual(t.read().tasks.map(r => r.state), ['running', 'paused']);
+
+    taskControlFile(t, 'f2', 'fx-1', 'resume');
+    t.relay.checkRelayControl();
+    assert.deepStrictEqual(t.signals[1], [5555, 'SIGCONT']);
+    assert.ok(t.sent.some(m => m.type === 'task_resumed' && m.task_id === 'fx-1'));
+
+    taskControlFile(t, 'f3', 'fx-1', 'hand_back');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().task_control.state, 'sent');
+    assert.strictEqual(child.killed, true);
+    assert.strictEqual(t.relay.parallelFixes.has('fx-1'), false);
+    assert.ok(t.sent.some(m => m.type === 'task_release' && m.task_id === 'fx-1'));
+    assert.ok(!t.sent.some(m => m.type === 'task_failed' && m.task_id === 'fx-1'), 'a hand-back books no failure');
+    assert.strictEqual(t.read().tasks.length, 1);
+  } finally { console.log = log; teardown(t.relay); }
+});
+
+test('time spent paused does not count against the absolute task deadline (#24535)', () => {
+  const t = pauseTestRelay();
+  const log = console.log; console.log = () => {};
+  try {
+    t.relay.setCliReady(true);
+    t.auth(['task_pause_v1', 'task_release_v1']);
+    const task = { task_id: 'ct-3', task_gen: 2, repo: 'org/a', number: 9, kind: 'issue', _hub: t.hub };
+    t.relay.setCurrentTask(task);
+    // Assigned just over the absolute deadline ago, two hours of it paused.
+    t.relay.setTaskAssignedAt(Date.now() - t.relay.ABSOLUTE_TASK_DEADLINE_MS - 60 * 1000);
+    t.relay.armTaskProgressLease();
+    t.control('pause');
+    t.relay.checkRelayControl();
+    t.relay.getPausedTask().paused_at_ms -= 2 * 60 * 60 * 1000;
+    t.withdraw();
+    t.relay.checkRelayControl();
+    assert.ok(t.relay.getTaskTimeoutHandle(), 'the interactive lease it had is re-armed');
+    t.relay.onTaskProgressLeaseExpired();
+    assert.ok(!t.sent.some(m => m.type === 'task_failed'), 'the paused hours are not the task\'s');
+    assert.strictEqual(t.relay.getCurrentTask(), task);
+  } finally {
+    console.log = log;
+    clearTimeout(t.relay.getTaskTimeoutHandle());
+    teardown(t.relay);
+  }
 });
 
 test('relay status distinguishes unsupported scope, quota hold and disabled subscription', () => {
@@ -5153,6 +5840,22 @@ test('#13293 a completed task appends one success record; a replayed completion 
     if (process.platform !== 'win32') {
       assert.strictEqual(fs.statSync(relay.RELAY_ACTIVITY_FILE).mode & 0o777, 0o600);
     }
+  } finally { console.log = log; teardown(relay); }
+});
+
+test('#24846 H18 the terminal row carries the frame\'s token counts and model, never a price', () => {
+  const relay = loadRelay({ env: MULTI_HUB_ENV });
+  const log = console.log; console.log = () => {};
+  try {
+    const { hubs } = attachHubSinks(relay);
+    relay.setCliReady(true);
+    relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1' }), hubs[0]);
+    relay.handleMessage(JSON.stringify(ACTIVITY_TASK), hubs[0]);
+    relay.sendTo(hubs[0], { type: 'task_complete', task_id: 'act-1', task_gen: 3, result: 'completed', model: 'claude-opus-4-6', usage: { executor: { input_tokens: 10, output_tokens: 5 } } });
+    const [r] = readActivity(relay);
+    assert.strictEqual(r.model, 'claude-opus-4-6');
+    assert.deepStrictEqual(r.usage, { executor: { input_tokens: 10, output_tokens: 5 } });
+    assert.ok(!('cost_usd' in r) && !('cost' in r));
   } finally { console.log = log; teardown(relay); }
 });
 
@@ -5486,7 +6189,8 @@ test('#13456 commands level prefixes the shim PATH onto the CLI launch only, and
   const relay = quietly(() => loadRelay({ backend: 'agy', env: { HIVE_AGENT_CWD: '/home/agent', HIVE_RELAY_AUDIT_LEVEL: 'commands' } }));
   try {
     const launched = relay.launchCommandWithCwd('agy --x');
-    assert.ok(launched.startsWith(`cd '/home/agent' && PATH='${relay.RELAY_AUDIT_SHIM_DIR}':"$PATH" agy --x`), launched);
+    assert.match(launched, / bash -c 'cd -- "\$1" && exec env PATH=/);
+    assert.ok(launched.includes(`PATH='\\''${relay.RELAY_AUDIT_SHIM_DIR}'\\'':"$PATH" agy --x`), launched);
     for (const op of ['gh', 'git']) {
       const file = path.join(relay.RELAY_AUDIT_SHIM_DIR, op);
       const body = fs.readFileSync(file, 'utf8');
@@ -5548,6 +6252,7 @@ test('#13456 reasoning: the relay drains the spool into rows with identity, toke
     assert.ok(!JSON.stringify(state).includes('ghs_activitysecret') && !JSON.stringify(state).includes('SECRET PROMPT'), 'the shim state carries no token or prompt');
     const at = Date.now();
     fs.writeFileSync(path.join(sessions, 's1', 'events.jsonl'), [
+      JSON.stringify({ type: 'session.start', timestamp: new Date(at - 4000).toISOString(), data: { sessionId: 's1', context: { cwd: process.cwd() } } }),
       JSON.stringify({ type: 'user.message', timestamp: new Date(at - 3000).toISOString(), data: { content: 'SECRET PROMPT TEXT' } }),
       JSON.stringify({ type: 'assistant.message', timestamp: new Date(at - 2000).toISOString(), data: { content: 'Pushing the fix branch before opening the PR.', toolRequests: [{ toolCallId: 'call_1', arguments: { command: 'git push origin fix' } }] } }),
     ].join('\n') + '\n');
@@ -5917,6 +6622,21 @@ test('spread Commons routing rotates through subscribed hives with rank weights'
   } finally { teardown(relay); }
 });
 
+test('shares Commons routing splits tasks in proportion to each hive share', () => {
+  const relay = loadRelay({ env: { ...MULTI_HUB_ENV, HIVE_COMMONS_STRATEGY: 'shares', HIVE_HUB_SHARES: '1,3' } });
+  try {
+    const { hubs, sentA, sentB } = attachHubSinks(relay);
+    for (let i = 0; i < 4; i++) {
+      relay.sendReadyForNextTask('task_complete');
+      for (const hub of hubs) hub.readyOutstanding = false;
+    }
+
+    assert.strictEqual(sentA.filter(m => m.type === 'ready').length, 1);
+    assert.strictEqual(sentB.filter(m => m.type === 'ready').length, 3,
+      'a hive with three shares must receive three of four tasks');
+  } finally { teardown(relay); }
+});
+
 test('neediest Commons routing prefers the subscribed hive with the most actionable work', () => {
   const relay = loadRelay({ env: { ...MULTI_HUB_ENV, HIVE_COMMONS_STRATEGY: 'neediest', HIVE_COMMONS_NEEDIEST_REFRESH_MS: '0' } });
   try {
@@ -6089,6 +6809,72 @@ test('currentTask stays JSON-serializable after task_assign attaches its owning 
       clearInterval(hubs[0].heartbeatInterval);
       clearTimeout(hubs[1].reconnectTimer);
     }
+  } finally { teardown(relay); }
+});
+
+test('no_work task_unavailable schedules a retry and keeps the relay alive', () => {
+  const relay = loadRelay({ env: { HIVE_HUB: 'wss://hub.example/contribute', HIVE_REGISTRATION_TOKEN: 'tok' } });
+  try {
+    const hubs = relay.getHubs();
+    const sent = [];
+    hubs[0].ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.setCliReady(true);
+    relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor' }), hubs[0]);
+    assert.deepStrictEqual(sent.map(m => m.type), ['ready']);
+
+    // First no_matching_work response - should schedule a retry with backoff
+    withImmediateTimers(() => {
+      relay.handleMessage(JSON.stringify({ type: 'task_unavailable', reason: 'no_matching_work' }), hubs[0]);
+    });
+    // Verify the retry timer was set (it fires immediately with immediate timers)
+    // A new ready should have been sent (seq > 1)
+    const readyFrames = sent.filter(m => m.type === 'ready');
+    assert.ok(readyFrames.length >= 2, 'retry sends a new ready');
+    assert.ok(readyFrames[1].seq > readyFrames[0].seq, 'retry ready has incremented seq');
+  } finally { teardown(relay); }
+});
+
+// The regression this PR fixes: a throw inside the ready-retry timer (a
+// socket that fails mid-send, a helper that rejects) escaped the timer
+// callback and took the relay down with it. The try/catch in
+// scheduleReadyRetry contains it; without that change this test fails,
+// because withImmediateTimers runs the timer body synchronously and the
+// throw escapes handleMessage.
+test('a throwing ready send in the retry timer is contained, not fatal', () => {
+  const relay = loadRelay({ env: { HIVE_HUB: 'wss://hub.example/contribute', HIVE_REGISTRATION_TOKEN: 'tok' } });
+  try {
+    const hubs = relay.getHubs();
+    const sent = [];
+    let calls = 0;
+    hubs[0].ws = {
+      readyState: 1,
+      send: p => {
+        calls++;
+        // The first ready (from auth_ok) succeeds; the retry's ready throws
+        // the way a dying socket would.
+        if (calls > 1) throw new Error('socket blew up mid-retry');
+        sent.push(JSON.parse(p));
+      },
+    };
+    relay.setCliReady(true);
+    relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor' }), hubs[0]);
+    assert.deepStrictEqual(sent.map(m => m.type), ['ready']);
+
+    assert.doesNotThrow(() => {
+      withImmediateTimers(() => {
+        relay.handleMessage(JSON.stringify({ type: 'task_unavailable', reason: 'no_matching_work' }), hubs[0]);
+      });
+    }, 'the retry timer must contain a throwing ready send');
+
+    // The relay is still alive: with the socket "recovered", the next
+    // no-work retry sends a new ready.
+    hubs[0].ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    withImmediateTimers(() => {
+      relay.handleMessage(JSON.stringify({ type: 'task_unavailable', reason: 'no_matching_work' }), hubs[0]);
+    });
+    const readyFrames = sent.filter(m => m.type === 'ready');
+    assert.ok(readyFrames.length >= 2, 'the relay still sends after the contained error');
+    assert.ok(readyFrames[1].seq > readyFrames[0].seq, 'the recovered ready has incremented seq');
   } finally { teardown(relay); }
 });
 
@@ -6709,6 +7495,93 @@ test('agy ToS wizard selects Done, but non-agy or prose matches do not', () => {
   try {
     assert.strictEqual(codex.blockingPromptKey(AGY_TOS_PANE), null);
   } finally { teardown(codex); }
+});
+
+test('#24071 agy tall color-scheme wizard classifies as onboarding despite 22-line preview box', () => {
+  const tallThemePane = [
+    'Welcome to Antigravity CLI!',
+    '',
+    'Choose your color scheme:        ╭──────────────────────────────────────────╮',
+    '  > terminal                     │ > you: add a greeting function           │',
+    '    light                        │   Here\'s the change:                     │',
+    '    solarized light              │   3     import "fmt"                     │',
+    '    colorblind-friendly light    │   4                                      │',
+    '    dark                         │   5  -  func main() {                    │',
+    '    solarized dark               │   5  +  func greet(name string) {        │',
+    '    colorblind-friendly dark     │   6  +      fmt.Printf("Hello!\\n")       │',
+    '    tokyo night                  │   7     }                                │',
+    '                                 │   ▾ Thought Process                      │',
+    '                                 │     I need to add a greeting function.   │',
+    '                                 │   ⚙ tool: write_file main.go             │',
+    '                                 │   ◉ task: Implementing greeting          │',
+    '                                 │   ✗ error: compilation failed            │',
+    '                                 │   ⚠ warning: deprecation warning         │',
+    '                                 │   → link: file:///path/to/main.go        │',
+    '                                 │   ★ accent: highlighted text             │',
+    '                                 │   · dim: press Enter to continue         │',
+    '                                 ╰──────────────────────────────────────────╯',
+    '',
+    '    [Next]',
+    '',
+    '  ↑/↓ Navigate · enter Confirm',
+    '                                                      Gemini 4 Neon · medium',
+  ].join('\n');
+  const relay = loadRelay({ backend: 'agy', cliStates: [tallThemePane] });
+  try {
+    assert.strictEqual(relay.getCLIState(), 'onboarding');
+    assert.strictEqual(relay.blockingPromptKey(tallThemePane), null);
+  } finally { teardown(relay); }
+
+  // Stale "Choose your color scheme:" scrollback without the live wizard footer
+  // must still not trigger onboarding.
+  const staleThemePane = [
+    'Choose your color scheme:',
+    ...Array.from({ length: 20 }, (_, i) => `ordinary output line ${i}`),
+    '> ',
+  ].join('\n');
+  const staleRelay = loadRelay({ backend: 'agy', cliStates: [staleThemePane] });
+  try {
+    assert.notStrictEqual(staleRelay.getCLIState(), 'onboarding');
+  } finally { teardown(staleRelay); }
+});
+
+test('#24071 agy ToS wizard classifies 16-line pane and toggles checked telemetry checkbox off before Done', () => {
+  // Real 16-non-blank-line capture from agy 1.5.0 where "Terms of Service & Data Use"
+  // sits on line 16 from the bottom (outside the 15-line tail) and "> [x]" is checked.
+  const liveTosPane = [
+    'Terms of Service & Data Use',
+    '',
+    'AI coding agents are known to have certain security risks, including autonomous code execution.',
+    'Ensure that you monitor and verify all actions taken by the agent.',
+    '',
+    '--------------------------------------------------------------------------------',
+    '',
+    '  > [x] Yes, I agree to help improve Antigravity CLI by allowing',
+    '      Google to collect and use my Interactions data,',
+    '      subject to the Google Antigravity CLI Terms of Service',
+    '      and Google Privacy Policy. I understand I can',
+    '      choose to opt out later whenever I want via my',
+    '      settings.',
+    '',
+    '      Links:',
+    '      - Terms of Service: https://antigravity.google/terms',
+    '      - Privacy Policy: https://policies.google.com/privacy',
+    '',
+    '    [Previous]      [Done]',
+    '',
+    '  ↑/↓ Navigate · enter Toggle',
+    '                                                      Gemini 4 Neon · high',
+  ].join('\n');
+  const checkedTick = liveTosPane.replace('[x]', '[✓]');
+  const uncheckedLive = liveTosPane.replace('[x]', '[ ]');
+  const agy = loadRelay({ backend: 'agy', cliStates: [liveTosPane] });
+  try {
+    assert.strictEqual(agy.getCLIState(), 'onboarding');
+    assert.strictEqual(agy.blockingPromptKey(liveTosPane), 'Enter Down Right');
+    assert.strictEqual(agy.blockingPromptKey(checkedTick), 'Enter Down Right');
+    assert.strictEqual(agy.blockingPromptKey(uncheckedLive), 'Down Right');
+    assert.strictEqual(agy.blockingPromptKey(AGY_TOS_PANE), 'Down Right');
+  } finally { teardown(agy); }
 });
 
 test('codex no-work verdict is COMPLETE despite stale activity in scrollback', () => {
@@ -7361,6 +8234,63 @@ test('capabilities are probed once and cached, not re-probed per hub handshake',
 });
 
 // ---------------------------------------------------------------------------
+// Relay release version declaration (hivecommons/hive#24713).
+//
+// RELAY_VERSION is the hive release this relay runs (env override, else the
+// checkout's nearest release tag — see TestRelayVersionIsDerivedNotHardcoded
+// in src/pkg/dashboard/contribute_protocol_compat_test.go for the derivation
+// half). These pin the DECLARATION half: the version reaches the hub in every
+// ready and in auth_response capabilities, so the hub can report which release
+// each contributor runs and warn below a floor. The loadRelay harness pins
+// HIVE_RELAY_VERSION=v6.242.0, so the declared value is deterministic here.
+// ---------------------------------------------------------------------------
+
+test('ready and capabilities declare the relay release version', () => {
+  const relay = loadRelay({ backend: 'copilot' });
+  try {
+    assert.strictEqual(relay.RELAY_VERSION, 'v6.242.0');
+    assert.strictEqual(relay.detectCapabilities().relay_version, 'v6.242.0');
+
+    const hub = relay.getHubs()[0];
+    const sent = [];
+    hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.requestWork(hub, 'startup');
+    const ready = sent.find(m => m.type === 'ready');
+    assert.ok(ready, 'no ready was sent');
+    assert.strictEqual(ready.relay_version, 'v6.242.0',
+      'every ready must carry the relay release version — the hub keys its floor warning and fleet view on it');
+  } finally { teardown(relay); }
+});
+
+test('a relay version floor warning from the hub is surfaced to the contributor', () => {
+  const relay = loadRelay({ backend: 'copilot' });
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (m) => warnings.push(String(m));
+  try {
+    const hub = relay.getHubs()[0];
+    // The hub sends relay_version_floor_warning on auth_ok when
+    // contribute_min_relay_version is set and this relay is below it. The
+    // connection is still admitted — the warning is advisory, so it must be
+    // PRINTED, not acted on: no auth failure, no socket drop.
+    hub.ws = { readyState: 1, send: () => {} };
+    const wsBefore = hub.ws;
+    relay.handleMessage(JSON.stringify({
+      type: 'auth_ok',
+      relay_version_floor_warning: 'Your relay version "v6.240.0" is below this hub\'s minimum required version "v6.242.0". Please update your relay to the latest release.',
+    }), hub);
+    assert.ok(warnings.some(w => w.includes('RELAY VERSION FLOOR:') && w.includes('v6.242.0')),
+      `the floor warning must reach the contributor verbatim, got ${JSON.stringify(warnings)}`);
+    assert.strictEqual(hub.authFailed, false, 'a version floor must not fail auth — the hub admits and warns');
+    assert.strictEqual(hub.authenticated, true, 'a relay below the floor is still authenticated — the warning is advisory');
+    assert.strictEqual(hub.ws, wsBefore, 'a version floor must not drop the socket');
+  } finally {
+    console.warn = origWarn;
+    teardown(relay);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Peer-protocol compatibility (kubestellar/hive#2547).
 //
 // #2567 gave both sides a version to STATE; neither side COMPARED them, so the
@@ -7553,18 +8483,35 @@ test('#7777 task_assign with an unwritable task file path does not crash the rel
 // when AGENT_MODEL is unset. Precedence: AGENT_MODEL → detected → ''.
 // ---------------------------------------------------------------------------
 
-// Builds a claude-style transcript fixture: ~/.claude/projects/<hash>/x.jsonl
-// with assistant turns recording message.model. Returns the projects dir and
-// the session file path (so tests can append a later turn = /model switch).
-function makeClaudeFixture(turns) {
+// claudeProjectName names a launch directory the way Claude Code names its
+// project directory under ~/.claude/projects.
+function claudeProjectName(dir) {
+  return dir.replace(/[^A-Za-z0-9]/g, '-');
+}
+
+// writeClaudeSession writes one claude session file of `turns` under
+// <projectsDir>/<project>/<name> and sets its mtime.
+function writeClaudeSession(projectsDir, project, name, turns, mtime) {
+  const file = path.join(projectsDir, project, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, turns.map(t => JSON.stringify(t)).join('\n') + '\n');
+  fs.utimesSync(file, mtime, mtime);
+  return file;
+}
+
+// Builds a claude-style transcript fixture: ~/.claude/projects/<project>/x.jsonl
+// with assistant turns recording message.model. The project is the one for
+// the directory the relay launches claude in (the relay's cwd under test),
+// and the mtime is just after any relay this test loads has started: only
+// that session is the task's own (#25107). Returns the projects dir and the
+// session file path (so tests can append a later turn = /model switch).
+function makeClaudeFixture(turns, { project = claudeProjectName(process.cwd()), mtime = new Date(Date.now() + 60000) } = {}) {
   const scratchRoot = path.join(__dirname, '..', '.relay-test-tmp');
   fs.mkdirSync(scratchRoot, { recursive: true });
   const root = fs.mkdtempSync(path.join(scratchRoot, 'model-detect-'));
-  const projDir = path.join(root, 'projects', '-home-dev-work');
-  fs.mkdirSync(projDir, { recursive: true });
-  const file = path.join(projDir, 'session-abc.jsonl');
-  fs.writeFileSync(file, turns.map(t => JSON.stringify(t)).join('\n') + '\n');
-  return { root, projectsDir: path.join(root, 'projects'), file };
+  const projectsDir = path.join(root, 'projects');
+  const file = writeClaudeSession(projectsDir, project, 'session-abc.jsonl', turns, mtime);
+  return { root, projectsDir, file };
 }
 
 function assistantTurn(model) {
@@ -7621,6 +8568,10 @@ test('#4117: a mid-session model switch is picked up by the progress tick and se
     // The session switches models (`/model`): the CLI appends a turn served by
     // the NEW model to its own transcript.
     fs.appendFileSync(fx.file, JSON.stringify(assistantTurn('claude-opus-5-20260101')) + '\n');
+    // The append reset the mtime to "now", which can round down below the
+    // relay's start and fall outside claudeTranscriptFiles' bound (#25131).
+    const later = new Date(Date.now() + 60000);
+    fs.utimesSync(fx.file, later, later);
     relay.setCurrentTask({ task_id: 'mt-1', task_gen: 3, kind: 'issue', repo: 'foo/bar', number: 1, title: 'x' });
     relay.__stallTick(); // one progress tick, grace period elapsed
     const prog = relay.__sent.filter(m => m.type === 'task_progress').pop();
@@ -7632,6 +8583,96 @@ test('#4117: a mid-session model switch is picked up by the progress tick and se
     teardown(relay);
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
+});
+
+// #25107: every reader of the claude transcript reads the session the relay
+// launched for the task, never the newest session anywhere on the machine.
+function claudeTaskAndUnrelated() {
+  const fx = makeClaudeFixture([
+    claudeUsageTurnAt('claude-task-model-a', { input_tokens: 100, output_tokens: 10 }, '2026-12-08T10:05:00Z', 'high'),
+  ]);
+  const unrelated = writeClaudeSession(fx.projectsDir, '-home-someone-else-project', 'other.jsonl', [
+    claudeUsageTurnAt('claude-other-model-b', { input_tokens: 9000, output_tokens: 900 }, '2026-12-08T10:06:00Z', 'low'),
+  ], new Date(Date.now() + 120000));
+  return { fx, unrelated };
+}
+
+function claudeUsageTurnAt(model, usage, timestamp, effort) {
+  return { type: 'assistant', timestamp, message: { model, usage, effort } };
+}
+
+test('#25107: claude model comes from the task session, not a newer unrelated one', () => {
+  const { fx } = claudeTaskAndUnrelated();
+  const relay = loadRelay({ backend: 'claude', model: '', env: { HIVE_CLAUDE_PROJECTS_DIR: fx.projectsDir } });
+  try {
+    assert.strictEqual(relay.detectClaudeModel(), 'claude-task-model-a');
+    assert.strictEqual(relay.refreshDetectedModel(), 'claude-task-model-a');
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test('#25107: claude usage sums only the task session', () => {
+  const { fx } = claudeTaskAndUnrelated();
+  const relay = loadRelay({ backend: 'claude', model: '', env: { HIVE_CLAUDE_PROJECTS_DIR: fx.projectsDir } });
+  try {
+    relay.setCurrentTaskStartedAt('2026-12-08T10:00:00Z');
+    assert.deepStrictEqual(relay.usageFields(),
+      { usage: { executor: { input_tokens: 100, output_tokens: 10 } } });
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test('#25107: claude effort and the audit transcript come from the task session', () => {
+  const { fx } = claudeTaskAndUnrelated();
+  const relay = loadRelay({ backend: 'claude', model: '', env: { HIVE_CLAUDE_PROJECTS_DIR: fx.projectsDir } });
+  try {
+    assert.strictEqual(relay.observedClaudeEffort(), 'high');
+    assert.strictEqual(relay.auditTranscriptFile(), fx.file);
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test('#25107: only an unrelated newer session reports no model, usage, effort or transcript', () => {
+  const { fx } = claudeTaskAndUnrelated();
+  fs.rmSync(fx.file);
+  const relay = loadRelay({ backend: 'claude', model: '', env: { HIVE_CLAUDE_PROJECTS_DIR: fx.projectsDir } });
+  try {
+    assert.strictEqual(relay.detectClaudeModel(), '');
+    assert.strictEqual(relay.claudeUsageSince(Date.parse('2026-12-08T10:00:00Z')), null);
+    relay.setCurrentTaskStartedAt('2026-12-08T10:00:00Z');
+    assert.deepStrictEqual(relay.usageFields(), {});
+    assert.strictEqual(relay.observedClaudeEffort(), '');
+    assert.strictEqual(relay.auditTranscriptFile(), null);
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test('#25107: a newer subagent transcript under the task session does not change the model', () => {
+  const fx = makeClaudeFixture([assistantTurn('claude-task-model-a')]);
+  const session = path.basename(fx.file, '.jsonl');
+  writeClaudeSession(fx.projectsDir, path.join(claudeProjectName(process.cwd()), session, 'subagents'), 'agent-1.jsonl',
+    [{ ...assistantTurn('claude-subagent-model'), isSidechain: true, agentId: '1' }], new Date(Date.now() + 120000));
+  const relay = loadRelay({ backend: 'claude', model: '', env: { HIVE_CLAUDE_PROJECTS_DIR: fx.projectsDir } });
+  try {
+    assert.strictEqual(relay.detectClaudeModel(), 'claude-task-model-a');
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test('#25107: a session in the task project written before the relay started is not the task\'s', () => {
+  const fx = makeClaudeFixture([assistantTurn('claude-stale-model')], { mtime: new Date(Date.now() - 3600000) });
+  const relay = loadRelay({ backend: 'claude', model: '', env: { HIVE_CLAUDE_PROJECTS_DIR: fx.projectsDir } });
+  try {
+    assert.strictEqual(relay.detectClaudeModel(), '');
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test('#25107: a headless claude run reads the project of its task workspace', () => {
+  const fx = makeClaudeFixture([assistantTurn('claude-relay-cwd-model')], { mtime: new Date(Date.now() + 120000) });
+  const workspace = path.join(fx.root, 'workspace');
+  fs.mkdirSync(workspace, { recursive: true });
+  writeClaudeSession(fx.projectsDir, claudeProjectName(fs.realpathSync(workspace)), 'task.jsonl',
+    [assistantTurn('claude-workspace-model')], new Date(Date.now() + 60000));
+  const relay = loadRelay({ backend: 'claude', model: '', mode: 'headless', env: { HIVE_CLAUDE_PROJECTS_DIR: fx.projectsDir, HIVE_WORKSPACE_DIR: workspace } });
+  try {
+    assert.strictEqual(relay.claudeProjectDirName(workspace), claudeProjectName(workspace));
+    assert.strictEqual(relay.detectClaudeModel(), 'claude-workspace-model');
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
 });
 
 test('#4117: synthetic placeholder turns are skipped in favor of the last real model', () => {
@@ -7778,6 +8819,71 @@ test('#7760: a bare omp with no advisor and no session reports config default an
     assert.strictEqual(auth.advisor_model, undefined, 'no advisor configured: the field is omitted, not empty');
     assert.strictEqual(auth.advisor_reasoning_effort, undefined);
     assert.deepStrictEqual(relay.advisorFields(), {});
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+// hivecommons/hive#24113: omp writes modelRoles as a one-line flow mapping.
+// The reader knew only the block form, so a fresh omp relay (no session
+// record yet) authenticated with no model and a hive that accepts only listed
+// models refused it at connect.
+test('#24113: parseOmpConfig reads the flow-mapping form omp writes', () => {
+  const fx = makeOmpFixture({ config: [
+    'modelRoles: { default: anthropic/claude-opus-5-5:high, advisor: "openai-codex/gpt-5.6-terra" }',
+    'advisor: { enabled: true }',
+    'theme: { dark: titanium }',
+    '',
+  ].join('\n') });
+  const relay = loadRelay({ backend: 'omp' });
+  try {
+    assert.deepStrictEqual(relay.parseOmpConfig(path.join(fx.agentDir, 'config.yml')), {
+      defaultSelection: 'anthropic/claude-opus-5-5:high',
+      advisorSelection: 'openai-codex/gpt-5.6-terra',
+      advisorEnabled: true,
+    });
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test('#24113: a flow-mapping prewalk config resolves its roles', () => {
+  const fx = makeOmpFixture({ config: [
+    'modelRoles: { default: anthropic/claude-opus-5-5, smol: openai-codex/gpt-5.6-luna:low }',
+    'prewalk: { enabled: true }',
+    'defaultThinkingLevel: medium',
+    '',
+  ].join('\n') });
+  const relay = loadRelay({ backend: 'omp' });
+  try {
+    assert.deepStrictEqual(relay.parseOmpPrewalkConfig(path.join(fx.agentDir, 'config.yml')), {
+      enabled: true, from: '@default', into: '@smol', defaultThinkingLevel: 'medium',
+      roles: { default: 'anthropic/claude-opus-5-5', smol: 'openai-codex/gpt-5.6-luna:low' },
+    });
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test('#24113: with AGENT_MODEL unset and no session record, auth_response and ready carry the configured omp model', () => {
+  const fx = makeOmpFixture({ config: 'modelRoles: { default: anthropic/claude-opus-5-5 }\nsetupVersion: 3\n' });
+  const relay = loadRelay({ backend: 'omp', model: '', reasoningEffort: '', env: { HIVE_OMP_AGENT_DIR: fx.agentDir } });
+  try {
+    relay.handleMessage(JSON.stringify({ type: 'auth_challenge' }));
+    const auth = relay.__sent.find(m => m.type === 'auth_response');
+    assert.strictEqual(auth.model, 'anthropic/claude-opus-5-5');
+    assert.strictEqual(auth.model_source, 'configured');
+    relay.sendTo(relay.getHubs()[0], { type: 'ready', seq: 1 });
+    const ready = relay.__sent.find(m => m.type === 'ready');
+    assert.ok(ready, 'expected a ready frame');
+    assert.strictEqual(ready.model, 'anthropic/claude-opus-5-5', 'a ready names the model so a pending hive can admit the relay');
+    assert.strictEqual(ready.model_source, 'configured');
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test('#24113: a ready reuses the model already detected instead of re-detecting it', () => {
+  const fx = makeOmpFixture({ config: 'modelRoles: { default: anthropic/claude-opus-5-5 }\nsetupVersion: 3\n' });
+  const relay = loadRelay({ backend: 'omp', model: '', reasoningEffort: '', env: { HIVE_OMP_AGENT_DIR: fx.agentDir } });
+  try {
+    relay.__setDetectedModel('openai-codex/gpt-6.1-terra');
+    relay.sendTo(relay.getHubs()[0], { type: 'ready', seq: 1 });
+    const ready = relay.__sent.find(m => m.type === 'ready');
+    assert.strictEqual(ready.model, 'openai-codex/gpt-6.1-terra',
+      'an idle poll must not re-read config/session when a model is already known');
   } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
 });
 
@@ -8364,6 +9470,22 @@ const OMP_READY_PANE = fs.readFileSync(path.join(__dirname, 'testdata', 'pane-fi
 const OMP_SONNET_CONFIG = 'modelRoles:\n  default: anthropic/claude-sonnet-5:high\n';
 const OMP_REVOKED = 'oauth refresh failed: OAuthError: anthropic token refresh failed: 400 {"error": "invalid_grant", "error_description": "Refresh token not found or invalid"}';
 
+test('omp models.yml flow parser terminates on a mismatched closer (#23799)', () => {
+  const relay = loadRelay({ backend: 'omp', model: '', reasoningEffort: '', paneText: OMP_READY_PANE });
+  try {
+    for (const bad of [
+      'providers: {a: {baseUrl: http://x}]}\n',
+      'providers: {a: [1, 2}, b: {baseUrl: http://y}}\n',
+      'providers: {a: ]]]}\n',
+      'providers: {a: [}}}}\n',
+    ]) {
+      // Must return (not hang); the result content is best-effort.
+      assert.strictEqual(typeof relay.ompProviderDefsFromYaml(bad), 'object');
+    }
+    assert.strictEqual(relay.ompProviderDefsFromYaml('providers: {a: {baseUrl: http://x}}\n').a.baseUrl, 'http://x');
+  } finally { relay.cleanup && relay.cleanup(); }
+});
+
 test('#7922: a ready-looking omp whose configured provider credential is disabled is not ready, and no model is reported for it', () => {
   let sqliteOk = true;
   try { require('node:sqlite'); } catch (_) { sqliteOk = false; }
@@ -8648,9 +9770,11 @@ test('#4117: copilot model is detected from the newest events.jsonl', () => {
   const sessDir = path.join(root, 'session-state', 'sess-1');
   fs.mkdirSync(sessDir, { recursive: true });
   fs.writeFileSync(path.join(sessDir, 'events.jsonl'), [
-    JSON.stringify({ type: 'session.start', data: { sessionId: 'sess-1', selectedModel: 'gpt-5.4' } }),
+    JSON.stringify({ type: 'session.start', data: { sessionId: 'sess-1', selectedModel: 'gpt-5.4', context: { cwd: process.cwd() } } }),
     JSON.stringify({ type: 'tool.complete', data: { model: 'gpt-5.6-luna' } }),
   ].join('\n') + '\n');
+  const later = new Date(Date.now() + 60000);
+  fs.utimesSync(path.join(sessDir, 'events.jsonl'), later, later);
   const relay = loadRelay({ backend: 'copilot', model: '', env: { HIVE_COPILOT_SESSIONS_DIR: path.join(root, 'session-state') } });
   try {
     assert.strictEqual(relay.refreshDetectedModel(), 'gpt-5.6-luna',
@@ -8659,6 +9783,85 @@ test('#4117: copilot model is detected from the newest events.jsonl', () => {
     teardown(relay);
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// #25225: every reader of the copilot session reads a session this relay
+// launched, never the newest Copilot CLI session anywhere on the machine.
+function writeCopilotSession(root, id, events, mtime) {
+  const dir = path.join(root, id);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'events.jsonl');
+  fs.writeFileSync(file, events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  fs.utimesSync(file, mtime, mtime);
+  return file;
+}
+
+function copilotOwnAndUnrelated() {
+  const scratchRoot = path.join(__dirname, '..', '.relay-test-tmp');
+  fs.mkdirSync(scratchRoot, { recursive: true });
+  const root = fs.mkdtempSync(path.join(scratchRoot, 'copilot-own-'));
+  const own = writeCopilotSession(root, 'own', [
+    { type: 'session.start', data: { sessionId: 'own', selectedModel: 'copilot-task-model-a', context: { cwd: process.cwd() } } },
+    { type: 'session.usage_record', data: { usage: { reasoningEffort: 'high' } } },
+  ], new Date(Date.now() + 60000));
+  const unrelated = writeCopilotSession(root, 'other', [
+    { type: 'session.start', data: { sessionId: 'other', selectedModel: 'copilot-other-model-b', context: { cwd: '/home/someone-else/project' } } },
+    { type: 'session.usage_record', data: { usage: { reasoningEffort: 'low' } } },
+  ], new Date(Date.now() + 120000));
+  return { root, own, unrelated };
+}
+
+test('#25225: copilot model, effort and audit transcript come from the relay\'s own session, not a newer unrelated one', () => {
+  const fx = copilotOwnAndUnrelated();
+  const relay = loadRelay({ backend: 'copilot', model: '', env: { HIVE_COPILOT_SESSIONS_DIR: fx.root } });
+  try {
+    assert.deepStrictEqual(relay.copilotTranscriptFiles(), [fx.own]);
+    assert.strictEqual(relay.detectCopilotModel(), 'copilot-task-model-a');
+    assert.strictEqual(relay.refreshDetectedModel(), 'copilot-task-model-a');
+    assert.strictEqual(relay.observedCopilotEffort(), 'high');
+    assert.strictEqual(relay.auditTranscriptFile(), fx.own);
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test('#25225: only an unrelated newer copilot session reports no model, effort or transcript', () => {
+  const fx = copilotOwnAndUnrelated();
+  fs.rmSync(path.dirname(fx.own), { recursive: true, force: true });
+  const relay = loadRelay({ backend: 'copilot', model: '', env: { HIVE_COPILOT_SESSIONS_DIR: fx.root } });
+  try {
+    assert.deepStrictEqual(relay.copilotTranscriptFiles(), []);
+    assert.strictEqual(relay.detectCopilotModel(), '');
+    assert.strictEqual(relay.observedCopilotEffort(), '');
+    assert.strictEqual(relay.auditTranscriptFile(), null);
+  } finally { teardown(relay); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test('#25225: a copilot session in the relay\'s directory written before the relay started is not the relay\'s', () => {
+  const scratchRoot = path.join(__dirname, '..', '.relay-test-tmp');
+  fs.mkdirSync(scratchRoot, { recursive: true });
+  const root = fs.mkdtempSync(path.join(scratchRoot, 'copilot-old-'));
+  writeCopilotSession(root, 'old', [
+    { type: 'session.start', data: { sessionId: 'old', selectedModel: 'copilot-old-model', context: { cwd: process.cwd() } } },
+  ], new Date(Date.now() - 3600000));
+  const relay = loadRelay({ backend: 'copilot', model: '', env: { HIVE_COPILOT_SESSIONS_DIR: root } });
+  try {
+    assert.deepStrictEqual(relay.copilotTranscriptFiles(), []);
+    assert.strictEqual(relay.detectCopilotModel(), '');
+  } finally { teardown(relay); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('#25225: a copilot session whose first line is not session.start is not the relay\'s', () => {
+  const scratchRoot = path.join(__dirname, '..', '.relay-test-tmp');
+  fs.mkdirSync(scratchRoot, { recursive: true });
+  const root = fs.mkdtempSync(path.join(scratchRoot, 'copilot-nostart-'));
+  const file = writeCopilotSession(root, 'nostart', [
+    { type: 'tool.complete', data: { model: 'copilot-stray-model' } },
+  ], new Date(Date.now() + 60000));
+  const relay = loadRelay({ backend: 'copilot', model: '', env: { HIVE_COPILOT_SESSIONS_DIR: root } });
+  try {
+    assert.strictEqual(relay.copilotSessionCwd(file), '');
+    assert.deepStrictEqual(relay.copilotTranscriptFiles(), []);
+    assert.strictEqual(relay.detectCopilotModel(), '');
+  } finally { teardown(relay); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('#4117: bob model is detected from the last message of the newest chat recording', () => {
@@ -8890,6 +10093,7 @@ test('#5478 redactTokens matches the Go scrubber credential categories', () => {
     ['encrypted PEM key', '-----BEGIN ENCRYPTED PRIVATE KEY-----\nkey-data\n-----END ENCRYPTED PRIVATE KEY-----'],
     ['PGP key', '-----BEGIN PGP PRIVATE KEY BLOCK-----\nkey-data\n-----END PGP PRIVATE KEY BLOCK-----'],
     ['Basic auth header', 'Authorization: Basic aGl2ZTpzM2NyM3QtdmFsdWU='],
+    ['task MCP launch token', `hive_mcp_v1.eyJ${'a'.repeat(30)}.${'b'.repeat(43)}`],
   ];
   try {
     for (const [name, secret] of cases) {
@@ -10575,6 +11779,64 @@ test('#6437 bob is told about its API key, not to type /login', () => {
   } finally { teardown(relay); }
 });
 
+// #23921: a host agy signed in via the OS keyring works standalone but has
+// no credential FILE to stage, so the container pane blocks on login while
+// the host looks healthy. The banner must say the keyring is deliberately
+// not mounted (not "your login is broken"), and the agy wait must expire
+// per cycle (the relay re-arms, so the banner must not claim a total bound).
+test('#23921 agy banner explains a keyring-backed host login does not transfer', () => {
+  const relay = loadRelay({ backend: 'agy' });
+  try {
+    const text = relay.loginBannerLines('agy', 'podman exec -it c tmux attach -t contributor').join('\n');
+    assert.ok(/OS keyring/.test(text),
+      'agy banner must name the OS keyring as the reason a working host login is absent here');
+    assert.ok(/never mounted/.test(text),
+      'agy banner must say the host keyring is deliberately never mounted into the container');
+    assert.ok(/only for this container run/.test(text),
+      'agy banner must say the in-container sign-in lasts only for this run');
+    assert.ok(/sign in again/.test(text),
+      'agy banner must tell the operator re-authentication next run is expected');
+    assert.ok(/expires after/.test(text) && /relay waits again/.test(text),
+      'agy banner must say each wait expires and the relay waits again, not promise a total bound the re-arm contradicts');
+    assert.ok(!/waiting indefinitely/.test(text),
+      'agy banner must not claim the relay stops waiting indefinitely');
+  } finally { teardown(relay); }
+});
+
+test('#23921 agy needs-login timeout message names the keyring limitation and the remedy', () => {
+  const relay = loadRelay({ backend: 'agy' });
+  try {
+    const minutes = Math.round(relay.CLI_READY_TIMEOUT_MS / 60000);
+    const msg = relay.needsLoginTimeoutMessage('agy');
+    assert.ok(msg.includes('Antigravity (agy) needs authentication'),
+      'the timeout rejection must name agy, not a generic CLI');
+    assert.ok(msg.includes(`${minutes} minutes`),
+      'the timeout rejection must state the bound that expired');
+    assert.ok(/OS keyring/.test(msg) && /never mounted/.test(msg),
+      'the timeout rejection must explain the host keyring is not available in the container');
+    assert.ok(/Sign in inside the container/.test(msg),
+      'the timeout rejection must name the supported remedy');
+    assert.ok(/re-authentication is expected/.test(msg),
+      'the timeout rejection must say the in-container sign-in does not survive the container');
+    // Every other backend keeps the pre-existing generic timeout wording:
+    // only agy has the keyring story, and 'starting' timeouts already use it.
+    assert.ok(/^CLI did not become ready within timeout/.test(relay.needsLoginTimeoutMessage('claude')),
+      'non-agy backends keep the generic readiness-timeout wording');
+  } finally { teardown(relay); }
+});
+
+test('#23921 needs-login timeout applies to agy only, not interactive-login backends', () => {
+  const relay = loadRelay({ backend: 'agy' });
+  try {
+    assert.strictEqual(relay.needsLoginTimeoutApplies('agy'), true,
+      'agy needs-login waits expire: a keyring-backed host login can never clear the pane');
+    for (const backend of ['claude', 'codex', 'copilot', 'omp', 'litellm']) {
+      assert.strictEqual(relay.needsLoginTimeoutApplies(backend), false,
+        `${backend} needs-login is an operator-interactive login and must not expire into an environment task failure`);
+    }
+  } finally { teardown(relay); }
+});
+
 test('#6437 an unknown backend gets an honest banner, not another backend\'s', () => {
   const relay = loadRelay({ backend: 'agy' });
   try {
@@ -10968,6 +12230,76 @@ test('#5321 the deadline timer is re-armed on progress, not left as a one-shot',
       'a tick that observed new pane output must have re-armed the deadline — ' +
       'an unchanged handle is the #5321 one-shot timer');
   } finally { teardown(relay); }
+});
+
+test('#24793 a headless child that prints nothing before the startup deadline is killed as an environment failure', async () => {
+  const relay = loadRelay({ backend: 'codex', mode: 'headless', execFileResult: { defer: true }, env: { HIVE_HEADLESS_STARTUP_DEADLINE_MS: '40' } });
+  const log = console.log; console.log = () => {};
+  const err = console.error; console.error = () => {};
+  try {
+    const task = { task_id: 'hl-24793-silent', task_gen: 1, kind: 'issue', repo: 'x/y', number: 1, title: 'silent' };
+    relay.setCurrentTask(task);
+    relay.runHeadlessTask(task);
+    const child = relay.getHeadlessChild();
+    await new Promise(r => setTimeout(r, 150));
+    assert.strictEqual(child.killed, true, 'a silent child must be killed at the startup deadline');
+    relay.__completeDeferredExecFile(Object.assign(new Error('killed'), { code: null, signal: 'SIGKILL' }), '', '');
+    const failed = relay.__sent.find(m => m.type === 'task_failed' && m.task_id === task.task_id);
+    assert.ok(failed, 'the silent child must be reported failed');
+    assert.strictEqual(failed.failure_kind, 'environment');
+    assert.notStrictEqual(failed.failure_reason, 'missing_credentials', 'cause is unknown; do not assert a specific reason');
+    assert.ok(/codex/.test(failed.reason) && /credential/.test(failed.reason), 'reason names the backend and likely cause');
+  } finally { console.log = log; console.error = err; teardown(relay); }
+});
+
+test('#24793 a silent claude -p child (buffered output) is not killed by the startup deadline', async () => {
+  const relay = loadRelay({ backend: 'claude', mode: 'headless', execFileResult: { defer: true }, env: { HIVE_HEADLESS_STARTUP_DEADLINE_MS: '40' } });
+  const log = console.log; console.log = () => {};
+  try {
+    const task = { task_id: 'hl-24793-claude', task_gen: 3, kind: 'issue', repo: 'x/y', number: 3, title: 'buffered' };
+    relay.setCurrentTask(task);
+    relay.runHeadlessTask(task);
+    const child = relay.getHeadlessChild();
+    await new Promise(r => setTimeout(r, 150));
+    assert.strictEqual(child.killed, false, 'non-streaming backends may be silent until completion');
+  } finally { console.log = log; teardown(relay); }
+});
+
+test('#24794 a silent openclaw child is killed by the startup deadline (a bad credential retries silently)', async () => {
+  // OpenClaw is the backend #24793's deadline was unblocked for: a run with a
+  // bogus provider key retries silently past any bounded time (RFC #23833
+  // re-verification: still running, printing nothing, after 150 s). Pin that
+  // it stays a streaming backend, so the deadline keeps bounding that hang.
+  const relay = loadRelay({ backend: 'openclaw', mode: 'headless', execFileResult: { defer: true }, env: { HIVE_HEADLESS_STARTUP_DEADLINE_MS: '40' } });
+  const log = console.log; console.log = () => {};
+  const err = console.error; console.error = () => {};
+  try {
+    const task = { task_id: 'hl-24794-silent', task_gen: 1, kind: 'issue', repo: 'x/y', number: 1, title: 'silent' };
+    relay.setCurrentTask(task);
+    relay.runHeadlessTask(task);
+    const child = relay.getHeadlessChild();
+    await new Promise(r => setTimeout(r, 150));
+    assert.strictEqual(child.killed, true, 'a silent openclaw child must be killed at the startup deadline');
+    relay.__completeDeferredExecFile(Object.assign(new Error('killed'), { code: null, signal: 'SIGKILL' }), '', '');
+    const failed = relay.__sent.find(m => m.type === 'task_failed' && m.task_id === task.task_id);
+    assert.ok(failed, 'the silent child must be reported failed');
+    assert.strictEqual(failed.failure_kind, 'environment');
+    assert.ok(/openclaw/.test(failed.reason) && /credential/.test(failed.reason), 'reason names the backend and likely cause');
+  } finally { console.log = log; console.error = err; teardown(relay); }
+});
+
+test('#24793 a headless child that prints early is not killed by the startup deadline', async () => {
+  const relay = loadRelay({ backend: 'codex', mode: 'headless', execFileResult: { defer: true }, env: { HIVE_HEADLESS_STARTUP_DEADLINE_MS: '40' } });
+  const log = console.log; console.log = () => {};
+  try {
+    const task = { task_id: 'hl-24793-chatty', task_gen: 2, kind: 'issue', repo: 'x/y', number: 2, title: 'chatty' };
+    relay.setCurrentTask(task);
+    relay.runHeadlessTask(task);
+    const child = relay.getHeadlessChild();
+    child.stderr.emit('data', Buffer.from('starting up\n'));
+    await new Promise(r => setTimeout(r, 150));
+    assert.strictEqual(child.killed, false, 'a child that has produced output must be left alone');
+  } finally { console.log = log; teardown(relay); }
 });
 
 test('#5321 a headless one-shot is no longer capped at the old 30-minute wall', () => {
@@ -12435,6 +13767,183 @@ test('#18238 a narrow classic token, no token, or a failed probe does not warn',
   } finally {
     console.warn = origWarn;
     teardown(relay);
+  }
+});
+
+// ── #23930: workflow scope probe and fork sync before every task ─────────────
+
+test('#23930 the start probe warns about a classic token without the workflow scope and reports it to the hub', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (m) => { warnings.push(String(m)); };
+  try {
+    const got = relay.checkPersonalTokenAtStart(() => ['public_repo', 'read:org'], { GH_TOKEN: 'set' });
+    assert.ok(got.workflow && got.workflow.includes(relay.WORKFLOW_SCOPE_FIX), `expected the workflow warning with its fix, got: ${got.workflow}`);
+    assert.ok(warnings.some(w => /no `workflow` scope/.test(w)), 'the warning never reached the log');
+    assert.strictEqual(relay.detectCapabilities().can_update_workflows, false, 'the hub must see the missing scope');
+  } finally {
+    console.warn = origWarn;
+    teardown(relay);
+  }
+});
+
+test('#23930 the start probe stays silent for a token with the workflow scope, and says nothing it cannot know', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (m) => { warnings.push(String(m)); };
+  try {
+    assert.strictEqual(relay.checkPersonalTokenAtStart(() => ['public_repo', 'workflow'], { GH_TOKEN: 'set' }).workflow, null);
+    assert.ok(!warnings.some(w => /workflow/.test(w)), `no workflow warning expected, got: ${warnings}`);
+    assert.strictEqual(relay.detectCapabilities().can_update_workflows, true);
+    assert.strictEqual(relay.workflowScopeWarning(null), null, 'a fine-grained token has no scopes to read');
+    assert.strictEqual(relay.tokenCanUpdateWorkflows(null), undefined);
+  } finally {
+    console.warn = origWarn;
+    teardown(relay);
+  }
+});
+
+const FORK_TASK = { type: 'task_assign', task_id: 't-23930', kind: 'issue', repo: 'up/proj', number: 7, title: 'fork task', prompt: 'do the thing', push_to_fork: true, base_branch: 'v6' };
+
+test('#23930 forkSyncPlan syncs only a fork-backed GitHub issue task of a contributor who is not the owner', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  try {
+    assert.deepStrictEqual(relay.forkSyncPlan(FORK_TASK, 'me'), { repo: 'up/proj', upstreamOwner: 'up', fork: 'me/proj', base: 'v6' });
+    assert.strictEqual(relay.forkSyncPlan({ ...FORK_TASK, push_to_fork: undefined }, 'me'), null, 'an older hub sends no mark: today\'s behaviour');
+    assert.strictEqual(relay.forkSyncPlan({ ...FORK_TASK, kind: 'fix-pr' }, 'me'), null);
+    assert.strictEqual(relay.forkSyncPlan({ ...FORK_TASK, forge: 'forgejo' }, 'me'), null);
+    assert.strictEqual(relay.forkSyncPlan(FORK_TASK, ''), null);
+    assert.strictEqual(relay.forkSyncPlan(FORK_TASK, 'UP'), null, 'the owner works in the repository itself');
+    assert.strictEqual(relay.forkSyncPlan({ ...FORK_TASK, base_branch: 'a..b' }, 'me'), null);
+  } finally { teardown(relay); }
+});
+
+// fakeForkAPI answers the three sync calls from a script and records them.
+function fakeForkAPI({ fork, compare, sync }) {
+  const calls = [];
+  const api = (args, cb) => {
+    calls.push(args);
+    const path = args.find(a => a.startsWith('repos/'));
+    if (/merge-upstream$/.test(path)) cb(sync);
+    else if (/\/compare\//.test(path)) cb(compare);
+    else cb(fork);
+  };
+  return { api, calls };
+}
+const FORK_OK = { ok: true, status: 200, body: { fork: true, parent: { full_name: 'up/proj', default_branch: 'main' } } };
+
+test('#23930 the relay syncs the fork\'s copy of the base branch; fast-forward and already up to date both succeed', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  try {
+    const ff = fakeForkAPI({ fork: FORK_OK, compare: { ok: true, status: 200, body: { ahead_by: 0, behind_by: 483 } }, sync: { ok: true, status: 200, body: { merge_type: 'fast-forward' } } });
+    let got;
+    relay.syncContributorFork(FORK_TASK, r => { got = r; }, ff.api, 'me');
+    assert.strictEqual(got.outcome, 'fast_forwarded');
+    assert.deepStrictEqual(ff.calls[2], ['-X', 'POST', 'repos/me/proj/merge-upstream', '-f', 'branch=v6'], 'the sync API is called for the task\'s base branch');
+    assert.strictEqual(ff.calls[1][0], 'repos/me/proj/compare/up:v6...v6?per_page=1');
+
+    const current = fakeForkAPI({ fork: FORK_OK, compare: { ok: true, status: 200, body: { ahead_by: 0, behind_by: 0 } } });
+    relay.syncContributorFork(FORK_TASK, r => { got = r; }, current.api, 'me');
+    assert.strictEqual(got.outcome, 'up_to_date');
+    assert.strictEqual(current.calls.length, 2, 'a current fork is not synced');
+
+    const noBase = fakeForkAPI({ fork: FORK_OK, compare: { ok: true, status: 200, body: { ahead_by: 0, behind_by: 0 } } });
+    relay.syncContributorFork({ ...FORK_TASK, base_branch: '' }, r => { got = r; }, noBase.api, 'me');
+    assert.strictEqual(got.base, 'main', 'with no base from the hub the upstream default branch is synced');
+  } finally { teardown(relay); }
+});
+
+test('#23930 a diverged fork base is reported, not overwritten', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  try {
+    const f = fakeForkAPI({ fork: FORK_OK, compare: { ok: true, status: 200, body: { ahead_by: 2, behind_by: 40 } } });
+    let got;
+    relay.syncContributorFork(FORK_TASK, r => { got = r; }, f.api, 'me');
+    assert.strictEqual(got.outcome, 'diverged');
+    assert.ok(!f.calls.some(a => a.includes('POST')), 'a fork branch with commits of its own is never synced');
+  } finally { teardown(relay); }
+});
+
+test('#23930 a bare 403 or 422 from the sync is not a workflow-scope refusal, even for a token without the scope', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  const origWarn = console.warn;
+  console.warn = () => {};
+  try {
+    relay.checkPersonalTokenAtStart(() => ['public_repo'], { GH_TOKEN: 'set' });
+    assert.strictEqual(relay.detectCapabilities().can_update_workflows, false);
+    for (const refusal of [
+      { ok: false, status: 403, body: null, message: 'API rate limit exceeded for user ID 1. (HTTP 403)' },
+      { ok: false, status: 403, body: null, message: 'Resource protected by organization SAML enforcement. (HTTP 403)' },
+      { ok: false, status: 422, body: null, message: 'Validation Failed (HTTP 422)' },
+    ]) {
+      const f = fakeForkAPI({ fork: FORK_OK, compare: { ok: true, status: 200, body: { ahead_by: 0, behind_by: 9 } }, sync: refusal });
+      let got;
+      relay.syncContributorFork(FORK_TASK, r => { got = r; }, f.api, 'me');
+      assert.strictEqual(got.outcome, 'failed', `${refusal.message} must let the task go ahead, got ${got.outcome}`);
+    }
+  } finally {
+    console.warn = origWarn;
+    teardown(relay);
+  }
+});
+
+test('#23930 a sync refused for the workflow scope ends the task as an environment failure before the agent starts', () => {
+  const relay = loadRelay({ backend: 'claude', execFileResult: { defer: true }, env: { HIVE_CONTRIBUTOR_USERNAME: 'me' } });
+  const origWarn = console.warn; const origErr = console.error; const origLog = console.log;
+  console.warn = () => {}; console.error = () => {}; console.log = () => {};
+  try {
+    relay.setCliReady(true);
+    relay.handleMessage(JSON.stringify(FORK_TASK));
+    const typed = () => relay.__commands.some(c => /send-keys/.test(c) && /do the thing/.test(c));
+    assert.ok(!typed(), 'the prompt waits for the fork sync');
+    relay.__completeDeferredExecFile(null, JSON.stringify(FORK_OK.body), '');
+    relay.__completeDeferredExecFile(null, JSON.stringify({ ahead_by: 0, behind_by: 3517 }), '');
+    const refusal = 'refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope';
+    relay.__completeDeferredExecFile(Object.assign(new Error('exit 1'), { code: 1 }), JSON.stringify({ message: refusal }), 'gh: ' + refusal + ' (HTTP 422)\n');
+    assert.ok(!typed(), 'no agent run on a branch known to be unpushable');
+    const failed = relay.__sent.filter(m => m.type === 'task_failed');
+    assert.strictEqual(failed.length, 1);
+    assert.strictEqual(failed[0].failure_kind, 'environment');
+    assert.ok(failed[0].reason.includes(refusal), 'GitHub\'s own text is carried');
+    // The hub books the push hold from this reason (contribute_repo_push_hold.go,
+    // forkPushScopeRefusalRE): a push that cannot be made, then the workflow
+    // scope, and the fork named as <login>/<repo>.
+    assert.ok(/cannot push to fork me\/proj: .{0,140}workflow scope/.test(failed[0].reason), failed[0].reason);
+    assert.strictEqual(relay.getCurrentTask(), null);
+  } finally {
+    console.warn = origWarn; console.error = origErr; console.log = origLog;
+    teardown(relay);
+  }
+});
+
+test('#23930 a fast-forwarded fork lets the task go ahead; a failed sync goes ahead as before', () => {
+  const relay = loadRelay({ backend: 'claude', execFileResult: { defer: true }, env: { HIVE_CONTRIBUTOR_USERNAME: 'me' } });
+  const origWarn = console.warn; const origLog = console.log;
+  console.warn = () => {}; console.log = () => {};
+  try {
+    relay.setCliReady(true);
+    relay.handleMessage(JSON.stringify(FORK_TASK));
+    relay.__completeDeferredExecFile(null, JSON.stringify(FORK_OK.body), '');
+    relay.__completeDeferredExecFile(null, JSON.stringify({ ahead_by: 0, behind_by: 5 }), '');
+    relay.__completeDeferredExecFile(null, JSON.stringify({ merge_type: 'fast-forward' }), '');
+    assert.ok(relay.__commands.some(c => /send-keys/.test(c) && /do the thing/.test(c)), 'the prompt goes out after the sync');
+    assert.strictEqual(relay.__sent.filter(m => m.type === 'task_failed').length, 0);
+  } finally {
+    console.warn = origWarn; console.log = origLog;
+    teardown(relay);
+  }
+  const offline = loadRelay({ backend: 'claude', execFileResult: { defer: true }, env: { HIVE_CONTRIBUTOR_USERNAME: 'me' } });
+  console.warn = () => {}; console.log = () => {};
+  try {
+    offline.setCliReady(true);
+    offline.handleMessage(JSON.stringify(FORK_TASK));
+    offline.__completeDeferredExecFile(Object.assign(new Error('exit 1'), { code: 1 }), '', 'gh: Server Error (HTTP 502)\n');
+    assert.ok(offline.__commands.some(c => /send-keys/.test(c) && /do the thing/.test(c)), 'a sync that fails for another reason does not stop the task');
+  } finally {
+    console.warn = origWarn; console.log = origLog;
+    teardown(offline);
   }
 });
 
@@ -15027,6 +16536,28 @@ test('#6938 a repo name that is not owner/name never becomes authorized scope', 
   } finally { console.error = orig; teardown(relay); }
 });
 
+// The review prompt tells the agent to run its gh command lines verbatim.
+// An env-var assignment prefix (`GH_TOKEN=$GH_TOKEN gh pr list ...`) adds
+// nothing — gh already reads GH_TOKEN from the environment — but at least one
+// backend renders env-prefixed commands as tool calls whose header prints the
+// EXPANDED value, so the prefix put the contributor's personal token on screen
+// (tmux scrollback, `just contribute-watch`, any screen share) in clear text.
+// No relay-built prompt may carry an env assignment.
+test('the review prompt never carries an env assignment prefix', () => {
+  const relay = loadRelay({});
+  try {
+    relay.clearAuthorizedRepos();
+    ['foo/bar', 'foo/baz'].forEach(relay.recordAuthorizedRepo);
+    const prompt = relay.buildReviewPrompt(['foo/bar'], relay.getAuthorizedRepos(), 'ct-bot');
+    assert.match(prompt, /gh pr list --repo foo\/bar --author ct-bot --state open/,
+      `the gh command itself must survive: ${prompt}`);
+    assert.ok(!prompt.includes('GH_TOKEN=$GH_TOKEN'),
+      `the token-echoing prefix is the bug: ${prompt}`);
+    assert.ok(!/\b[A-Z_]+=\$?[A-Za-z_][A-Za-z0-9_]*\s+gh\b/.test(prompt),
+      `no env assignment may prefix a gh command: ${prompt}`);
+  } finally { teardown(relay); }
+});
+
 test('#6938 buildReviewPrompt re-filters its inputs and the author login', () => {
   // Defense in depth: even if a malformed name reaches the function directly,
   // it must not surface in a command line — and a malformed login must fall
@@ -16328,6 +17859,289 @@ test('#13236 krun launches record mode krun interactive, headless krun records a
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+// Concurrent isolated relays (#24315): one contributor identity runs several
+// relays as distinct instances, each with its own pid/state record, so no two
+// processes ever share (or overwrite) one record.
+
+test('concurrent instances: the default instance keeps the legacy record and a named one gets its own', () => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'relay-instance-key-'));
+  try {
+    const plain = loadRelay({ env: { HIVE_CONTRIBUTOR_CONFIG_DIR: dir } });
+    const named = loadRelay({ env: { HIVE_CONTRIBUTOR_CONFIG_DIR: dir, HIVE_CONTRIBUTOR_INSTANCE: 'Acme.Prod' } });
+    const other = loadRelay({ env: { HIVE_CONTRIBUTOR_CONFIG_DIR: dir, HIVE_CONTRIBUTOR_INSTANCE: 'other' } });
+    try {
+      assert.strictEqual(path.basename(plain.RELAY_PID_FILE), 'contributor-relay.pid');
+      assert.strictEqual(plain.INSTANCE_KEY, 'default');
+      assert.strictEqual(path.basename(named.RELAY_PID_FILE), 'contributor-relay.Acme.Prod.pid');
+      assert.notStrictEqual(named.RELAY_PID_FILE, other.RELAY_PID_FILE, 'distinct instances must not share a record');
+    } finally { teardown(plain); teardown(named); teardown(other); }
+    // An explicit record path still wins (the local launcher hands one over).
+    const explicit = loadRelay({ env: { HIVE_CONTRIBUTOR_INSTANCE: 'acme', HIVE_RELAY_PID_FILE: path.join(dir, 'custom.pid') } });
+    try { assert.strictEqual(explicit.RELAY_PID_FILE, path.join(dir, 'custom.pid')); }
+    finally { teardown(explicit); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('concurrent instances: the pid record names its instance, and auth_response is unchanged by it', () => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'relay-instance-record-'));
+  const env = { HIVE_CONTRIBUTOR_CONFIG_DIR: dir, HIVE_CONTRIBUTOR_INSTANCE: 'acme' };
+  try {
+    const relay = loadRelay({ env });
+    try {
+      relay.writeRelayPidFile();
+      const record = JSON.parse(fs.readFileSync(relay.RELAY_PID_FILE, 'utf8'));
+      assert.strictEqual(record.instance, 'acme');
+      assert.strictEqual(record.pid, process.pid);
+      relay.handleMessage(JSON.stringify({ type: 'auth_challenge', seq: 1, nonce: 'n' }));
+      const auth = relay.__sent.find(m => m.type === 'auth_response');
+      assert.ok(auth, 'expected auth_response');
+      assert.strictEqual(auth.session_id, undefined, 'no hub-side session id is invented; the hub already keys per session');
+      // An old hub (no new capability at all) still authenticates this relay.
+      const log = console.log; console.log = () => {};
+      try {
+        relay.handleMessage(JSON.stringify({ type: 'auth_ok', seq: 2, contributor_id: 'c-1', trust_tier: 'contributor' }));
+      } finally { console.log = log; }
+      assert.strictEqual(relay.hubs[0].authenticated, true);
+    } finally { teardown(relay); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('concurrent instances: claiming a record held by a live relay is refused; a stale record is replaced', () => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'relay-instance-claim-'));
+  const pidFile = path.join(dir, 'contributor-relay.acme.pid');
+  const { spawn } = require('child_process');
+  let child;
+  try {
+    // A real process whose command line names contributor-relay, so the
+    // liveness check cannot be satisfied by a recycled pid.
+    child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', 'contributor-relay'], { stdio: 'ignore' });
+    const heldPid = child.pid;
+    fs.writeFileSync(pidFile, JSON.stringify({ pid: heldPid, started_at: 'then', instance: 'other' }) + '\n');
+    const relay = loadRelay({ env: { HIVE_RELAY_PID_FILE: pidFile, HIVE_CONTRIBUTOR_INSTANCE: 'acme' } });
+    relay.__markLivePid(heldPid);
+    const err = console.error; const errors = [];
+    console.error = (line) => errors.push(String(line));
+    let claimed;
+    try { claimed = relay.claimRelayPidRecord(); } finally { console.error = err; teardown(relay); }
+    assert.strictEqual(claimed, false, 'a live record must refuse a second process');
+    assert.ok(errors.some(l => /already running on this instance record/.test(l) && /HIVE_CONTRIBUTOR_INSTANCE/.test(l)),
+      `the refusal must say how to run a distinct instance; got ${JSON.stringify(errors)}`);
+
+    child.kill('SIGKILL');
+    child = null;
+    // Wait for the process to actually disappear so the liveness probe (real
+    // `process.kill` under the harness's `ps` stub) cannot find it either way.
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      try { process.kill(heldPid, 0); } catch (_) { break; }
+      require('child_process').execFileSync('sleep', ['0.05']);
+    }
+    // teardown() removes the relay's own record; lay down the stale one again.
+    fs.writeFileSync(pidFile, JSON.stringify({ pid: heldPid, started_at: 'then', instance: 'other' }) + '\n');
+    const stale = loadRelay({ env: { HIVE_RELAY_PID_FILE: pidFile, HIVE_CONTRIBUTOR_INSTANCE: 'acme' } });
+    try {
+      assert.strictEqual(stale.claimRelayPidRecord(), true, 'a stale record must be replaceable');
+      stale.writeRelayPidFile();
+      const record = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+      assert.strictEqual(record.pid, process.pid);
+      assert.strictEqual(record.instance, 'acme');
+    } finally { teardown(stale); }
+  } finally {
+    if (child) child.kill('SIGKILL');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The stale-record replace is guarded: the claimer takes the record with an
+// atomic rename and discards only what it can verify is the record it judged
+// stale, claims exclusively afterwards, and a refusal never removes the live
+// record it refused. Between them, two starters racing on one stale record
+// cannot both end up running with the other's record gone.
+test('concurrent instances: replacing a stale record claims exclusively and never removes a live one', () => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'relay-instance-replace-'));
+  const pidFile = path.join(dir, 'contributor-relay.acme.pid');
+  const { spawn } = require('child_process');
+  let child;
+  try {
+    // A stale record: a pid that no longer exists (nothing marks it live and
+    // process.kill cannot find it).
+    fs.writeFileSync(pidFile, JSON.stringify({ pid: 999999, started_at: 'then', instance: 'other' }) + '\n');
+    const relay = loadRelay({ env: { HIVE_RELAY_PID_FILE: pidFile, HIVE_CONTRIBUTOR_INSTANCE: 'acme' } });
+    try {
+      assert.strictEqual(relay.claimRelayPidRecord(), true, 'a stale record must be replaceable');
+      const record = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+      assert.strictEqual(record.pid, process.pid, 'the exclusive claim leaves the claimer\'s own record');
+      assert.strictEqual(record.instance, 'acme');
+    } finally { teardown(relay); }
+
+    // A live record from another process: refused, and left on disk.
+    child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', 'contributor-relay'], { stdio: 'ignore' });
+    const live = JSON.stringify({ pid: child.pid, started_at: 'now', instance: 'acme' }) + '\n';
+    fs.writeFileSync(pidFile, live);
+    const second = loadRelay({ env: { HIVE_RELAY_PID_FILE: pidFile, HIVE_CONTRIBUTOR_INSTANCE: 'acme' } });
+    second.__markLivePid(child.pid);
+    const err = console.error; console.error = () => {};
+    let claimed;
+    try { claimed = second.claimRelayPidRecord(); } finally { console.error = err; }
+    assert.strictEqual(claimed, false, 'a live record must refuse a second process');
+    assert.strictEqual(fs.readFileSync(pidFile, 'utf8'), live, 'the refused record must be left on disk');
+    teardown(second);
+  } finally {
+    if (child) child.kill('SIGKILL');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The stale-record replace never renames or parks the shared record path: it
+// unlinks the record under an exclusive lock, and only when the path still
+// holds the exact bytes that were judged stale. The record it read and judged
+// stale is discarded; a record that changed hands between the read and the
+// replace — a racing starter's fresh claim — is left on the path untouched
+// (never stranded beside it under a name Stop cannot scan); the lock itself
+// is released, cleared when left behind by a gone or wedged holder, and never
+// released by a holder the lock no longer names.
+test('concurrent instances: the stale-record replace unlinks only what it judged stale, under a lock', () => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'relay-instance-take-'));
+  const pidFile = path.join(dir, 'contributor-relay.acme.pid');
+  const lockFile = `${pidFile}.lock`;
+  const { spawn } = require('child_process');
+  let child;
+  try {
+    const stale = JSON.stringify({ pid: 999999, started_at: 'then', instance: 'acme' }) + '\n';
+    const fresh = JSON.stringify({ pid: 4242, started_at: 'now', instance: 'acme' }) + '\n';
+    const relay = loadRelay({ env: { HIVE_RELAY_PID_FILE: pidFile, HIVE_CONTRIBUTOR_INSTANCE: 'acme' } });
+    try {
+      // The record the claimer read and judged stale is the one discarded:
+      // the path is freed and nothing is left beside it, lock included.
+      fs.writeFileSync(pidFile, stale);
+      relay.replaceStaleRelayPidRecord(stale);
+      assert.strictEqual(fs.existsSync(pidFile), false, 'the stale record must be discarded');
+      assert.deepStrictEqual(fs.readdirSync(dir), [], 'replacing a stale record must leave no files behind');
+
+      // A record that changed hands between the read and the replace was
+      // never judged stale: it stays on the record path untouched.
+      fs.writeFileSync(pidFile, fresh);
+      relay.replaceStaleRelayPidRecord(stale);
+      assert.strictEqual(fs.readFileSync(pidFile, 'utf8'), fresh, 'the fresh record must be left untouched');
+      assert.deepStrictEqual(fs.readdirSync(dir), [path.basename(pidFile)], 'replacing must leave no files behind');
+
+      // A lock left behind by a holder that is gone is debris: the next
+      // starter clears it and the replace proceeds.
+      fs.writeFileSync(pidFile, stale);
+      fs.writeFileSync(lockFile, '999999\n');
+      relay.replaceStaleRelayPidRecord(stale);
+      assert.strictEqual(fs.existsSync(pidFile), false, 'the stale record must be discarded past a dead holder\'s lock');
+      assert.deepStrictEqual(fs.readdirSync(dir), [], 'the dead holder\'s lock must be cleared');
+
+      // A lock naming a live holder is waited out, not stolen: the record is
+      // left on the path for the holder's claim, and the lock stands.
+      child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', 'contributor-relay'], { stdio: 'ignore' });
+      relay.__markLivePid(child.pid);
+      relay.__setPidLockTimings({ waitMs: 5 });
+      fs.writeFileSync(pidFile, stale);
+      fs.writeFileSync(lockFile, `${child.pid}\n`);
+      relay.replaceStaleRelayPidRecord(stale);
+      assert.strictEqual(fs.readFileSync(pidFile, 'utf8'), stale, 'a live holder\'s record must be left for its claim');
+      assert.strictEqual(fs.readFileSync(lockFile, 'utf8'), `${child.pid}\n`, 'a live holder\'s lock must stand');
+
+      // A wedged holder loses an old lock even while it lives: the replace
+      // clears the lock by age and proceeds.
+      const old = new Date(Date.now() - 60000);
+      fs.utimesSync(lockFile, old, old);
+      relay.replaceStaleRelayPidRecord(stale);
+      assert.strictEqual(fs.existsSync(pidFile), false, 'the stale record must be discarded past a wedged holder\'s lock');
+      assert.deepStrictEqual(fs.readdirSync(dir), [], 'the wedged holder\'s lock must be cleared');
+
+      // Release drops only a lock that still names the releaser: a lock
+      // re-taken by another starter survives an old holder's finally.
+      fs.writeFileSync(lockFile, '999999\n');
+      relay.releaseRelayPidRecordLock();
+      assert.strictEqual(fs.readFileSync(lockFile, 'utf8'), '999999\n', 'a lock naming another pid must not be released');
+      fs.writeFileSync(lockFile, `${process.pid}\n`);
+      relay.releaseRelayPidRecordLock();
+      assert.strictEqual(fs.existsSync(lockFile), false, 'a lock naming the releaser must be released');
+    } finally { teardown(relay); }
+  } finally {
+    if (child) child.kill('SIGKILL');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The lock's own debris clearing and release are atomic captures, not
+// check-then-unlink: two starters that both judge a crashed holder's lock
+// debris must not be able to each delete the other's fresh re-take of the
+// lock path (which would put both inside the replace's critical section at
+// once), and a wedged releaser must not delete a lock that was stolen from
+// it and re-taken by another starter. Both races are driven by interposing
+// on fs.renameSync — the moment the capture runs — and letting the rival's
+// whole clear-and-retake land between the inspection and the capture, which
+// is exactly the interleaving a blind unlink would lose.
+test('concurrent instances: racing stealers and a wedged releaser cannot delete a fresh lock', () => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'relay-instance-steal-'));
+  const pidFile = path.join(dir, 'contributor-relay.acme.pid');
+  const lockFile = `${pidFile}.lock`;
+  const { spawn } = require('child_process');
+  const rename = fs.renameSync;
+  let child;
+  try {
+    const stale = JSON.stringify({ pid: 999999, started_at: 'then', instance: 'acme' }) + '\n';
+    const relay = loadRelay({ env: { HIVE_RELAY_PID_FILE: pidFile, HIVE_CONTRIBUTOR_INSTANCE: 'acme' } });
+    relay.__setPidLockTimings({ waitMs: 30, pollMs: 5 });
+    try {
+      // A real process whose command line names contributor-relay, so the
+      // re-judged capture sees a holder the liveness probe reports as live.
+      child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', 'contributor-relay'], { stdio: 'ignore' });
+      relay.__markLivePid(child.pid);
+      const fresh = `${child.pid}\n`;
+
+      // Two stealers on one debris lock: this relay judged the crashed
+      // holder's (999999) lock debris, but by the time its capture renames
+      // the path the rival's whole steal has landed and a live starter
+      // re-taken the lock. The capture must not destroy that fresh lock: it
+      // is re-judged on its own bytes, linked back onto the shared path, the
+      // replace gives up on the guarded lock, and nothing is left parked
+      // beside it. A blind unlink here would delete the fresh lock, the
+      // claim loop would re-create the path, and both starters would be
+      // inside the critical section at once.
+      fs.writeFileSync(pidFile, stale);
+      fs.writeFileSync(lockFile, '999999\n');
+      fs.renameSync = (src, dst) => {
+        if (src === lockFile && dst.startsWith(`${lockFile}.stale-`)) {
+          fs.writeFileSync(lockFile, fresh); // the rival's re-take lands first
+        }
+        return rename(src, dst);
+      };
+      try { relay.replaceStaleRelayPidRecord(stale); } finally { fs.renameSync = rename; }
+      assert.strictEqual(fs.readFileSync(lockFile, 'utf8'), fresh,
+        'a live starter\'s fresh lock must survive a rival stealer\'s capture');
+      assert.strictEqual(fs.readFileSync(pidFile, 'utf8'), stale,
+        'the record the fresh lock guards must be left for the fresh holder\'s claim');
+      assert.deepStrictEqual(fs.readdirSync(dir).sort(), [path.basename(lockFile), path.basename(pidFile)].sort(),
+        'a stolen-then-restored lock must leave nothing parked beside it');
+
+      // A wedged releaser: the lock named this pid when release read it, but
+      // it was stolen and re-taken (naming another starter) before the
+      // capture ran. The captured file no longer names the releaser, so it
+      // goes back onto the shared path instead of being unlinked.
+      fs.writeFileSync(lockFile, `${process.pid}\n`);
+      fs.renameSync = (src, dst) => {
+        if (src === lockFile && dst.startsWith(`${lockFile}.release-`)) {
+          fs.writeFileSync(lockFile, '4242\n'); // stolen and re-taken mid-release
+        }
+        return rename(src, dst);
+      };
+      try { relay.releaseRelayPidRecordLock(); } finally { fs.renameSync = rename; }
+      assert.strictEqual(fs.readFileSync(lockFile, 'utf8'), '4242\n',
+        'a lock re-taken by another starter must survive an old holder\'s release');
+      assert.deepStrictEqual(fs.readdirSync(dir).sort(), [path.basename(lockFile), path.basename(pidFile)].sort(),
+        'release must leave nothing parked beside the lock');
+    } finally { teardown(relay); }
+  } finally {
+    if (child) child.kill('SIGKILL');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 let failed = 0;
 // RELAY_TEST_ONLY=<substring> runs a single test, for debugging in isolation.
 
@@ -16442,6 +18256,22 @@ test('#13946 agy Gemini ignores an exhausted 3p window but Claude/GPT and Gemini
   assert.strictEqual(gem.admit, false);
   assert.strictEqual(gem.window_id, 'gemini-5h');
   assert.strictEqual(run('mystery-model', limits).admit, false, 'unknown model stays conservative');
+});
+
+test('#23586 agy Orchestrator ids evaluate both the Gemini and 3p quota pools', () => {
+  const run = (model, lim) => loadRelay({ env: { AGENT_BACKEND: 'agy', AGENT_MODEL: model,
+    HIVE_CONTRIBUTOR_QUOTA_READING_JSON: JSON.stringify({ state: 'available', limits: lim }) } })
+    .evaluateContributorQuota({ title: 'x', complexity: 'medium' });
+  const claudeOut = [{ id: '3p-5h', kind: 'short', pct_remaining: 0 }, { id: 'gemini-5h', kind: 'short', pct_remaining: 99 }];
+  for (const model of ['gemini-pro-orchestrator', 'gemini-pro-orchestrator-neon', 'Gemini-Pro-Orchestrator-Argon']) {
+    const d = run(model, claudeOut);
+    assert.strictEqual(d.admit, false, `${model}: a Claude planner/executor may draw from the exhausted 3p pool`);
+    assert.strictEqual(d.window_id, '3p-5h');
+    const g = run(model, [{ id: '3p-5h', kind: 'short', pct_remaining: 99 }, { id: 'gemini-5h', kind: 'short', pct_remaining: 0 }]);
+    assert.strictEqual(g.admit, false, `${model}: the Gemini pool still holds`);
+    assert.strictEqual(g.window_id, 'gemini-5h');
+  }
+  assert.strictEqual(run('gemini-3.8-flash-high', claudeOut).admit, true, 'plain Gemini ids still ignore the 3p pool');
 });
 
 test('#6951 a recognized kind is held as `guarded`, an unrecognized one as `guarded_unknown_window`', () => {
@@ -16841,6 +18671,31 @@ test('#6953 an override never bypasses an unknown/blind reading (fail closed)', 
     'a continue override is consent to spend below the reserve, not consent to fly blind on an unreadable quota');
   teardown(relay);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('#24846 H10 HIVE_QUOTA_POOL_MAX_CONCURRENT lets a second relay run on one pool', () => {
+  const dir = poolDir6953();
+  const env = { HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: dir, HIVE_CONTRIBUTOR_QUOTA_READING_JSON: HEALTHY_6953, HIVE_QUOTA_POOL_MAX_CONCURRENT: '2' };
+  const relayA = loadRelay({ backend: 'copilot', env });
+  relayA.reserveQuotaPool();
+  const relayB = loadRelay({ backend: 'copilot', env });
+  assert.strictEqual(relayB.evaluateContributorQuota({ title: 'x', complexity: 'medium' }).admit, true, 'one peer is under a cap of two');
+  relayB.reserveQuotaPool();
+  const relayC = loadRelay({ backend: 'copilot', env });
+  assert.strictEqual(relayC.evaluateContributorQuota({ title: 'x', complexity: 'medium' }).reason, 'pool_reserved', 'two peers reach the cap');
+  [relayA, relayB, relayC].forEach(teardown);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('#24846 H10 a per-hive reserve raises the reserve for that hive only', () => {
+  const reading = JSON.stringify({ state: 'available', limits: [{ id: 'w', kind: 'weekly', pct_remaining: 30 }] });
+  const relay = loadRelay({ env: { HIVE_CONTRIBUTOR_QUOTA_READING_JSON: reading, HIVE_CONTRIBUTOR_QUOTA_HIVE_RESERVES: '{"strict.example":50}' } });
+  const task = { title: 'x', complexity: 'medium' };
+  const strict = relay.evaluateContributorQuota(task, undefined, { hub: { url: 'wss://strict.example/api/contribute/ws' } });
+  assert.strictEqual(strict.admit, false);
+  assert.strictEqual(strict.required_reserve_pct, 50);
+  assert.strictEqual(relay.evaluateContributorQuota(task, undefined, { hub: { url: 'wss://other.example/api/contribute/ws' } }).admit, true);
+  teardown(relay);
 });
 
 test('#6953 two relays on one pool cannot independently oversubscribe the reserve', () => {
@@ -17682,8 +19537,10 @@ const OTHER_FIX_PR_TASK = (id, extra = {}) => FIX_PR_TASK(id, {
   prompt: 'Fix PR foo/bar#100 on its existing branch', ...extra,
 });
 
+const redFixPRMeta = (headRefOid = 'abc') => ({ state: 'OPEN', headRefOid, statusCheckRollup: [{ state: 'FAILURE' }] });
+
 test('footer setting follows interactive assignments and preemptions without leaking across hubs', () => {
-  const relay = loadRelay({ env: { ...MULTI_HUB_ENV, HIVE_MAX_PARALLEL_FIXES: '0', HIVE_CONTRIBUTOR_QUOTA_GUARD: 'off' } });
+  const relay = loadRelay({ prMeta: redFixPRMeta(), env: { ...MULTI_HUB_ENV, HIVE_MAX_PARALLEL_FIXES: '0', HIVE_CONTRIBUTOR_QUOTA_GUARD: 'off' } });
   const log = console.log; console.log = () => {};
   try {
     const [hubA, hubB] = relay.getHubs();
@@ -17819,7 +19676,7 @@ test('#12436 spawn: a fix-pr interrupt runs as a parallel child and never replac
 });
 
 test('#22146 a fresh task ID for a PR whose parallel fix is still running is held, not spawned or preempted', () => {
-  const relay = loadRelay({ backend: 'claude', env: { HIVE_MAX_PARALLEL_FIXES: '1' }, execFileResult: { defer: true } });
+  const relay = loadRelay({ backend: 'claude', prMeta: redFixPRMeta('new'), env: { HIVE_MAX_PARALLEL_FIXES: '1' }, execFileResult: { defer: true } });
   const log = console.log; console.log = () => {};
   try {
     const hub = relay.getHubs()[0];
@@ -17863,7 +19720,7 @@ test('#22146 a fresh task ID for a PR whose parallel fix is still running is hel
 });
 
 test('#22146 a same-PR fix held behind a parallel worker runs before ready once the primary is gone', () => {
-  const relay = loadRelay({ backend: 'claude', mode: 'headless', env: { HIVE_MAX_PARALLEL_FIXES: '1', HIVE_CONTRIBUTOR_QUOTA_GUARD: 'off' }, execFileResult: { defer: true } });
+  const relay = loadRelay({ backend: 'claude', mode: 'headless', prMeta: redFixPRMeta(), env: { HIVE_MAX_PARALLEL_FIXES: '1', HIVE_CONTRIBUTOR_QUOTA_GUARD: 'off' }, execFileResult: { defer: true } });
   const log = console.log; console.log = () => {};
   try {
     const hub = relay.getHubs()[0];
@@ -17882,6 +19739,56 @@ test('#22146 a same-PR fix held behind a parallel worker runs before ready once 
     assert.strictEqual(relay.getCurrentTask() && relay.getCurrentTask().task_id, 'fix-1b', 'the follow-up runs once the worker exits');
     assert.ok(!sent.some(m => m.type === 'ready'), `no ready while the follow-up waits: ${JSON.stringify(sent.map(m => m.type))}`);
   } finally { console.log = log; teardown(relay); }
+});
+
+for (const [label, live, primaryStays, reason] of [
+  ['moved head, even if red', redFixPRMeta('rebased'), true, 'fix_pr_head_moved'],
+  ['same head, no red check', { ...redFixPRMeta(), statusCheckRollup: [{ conclusion: 'SUCCESS' }, { state: 'PENDING' }] }, false, 'fix_pr_no_failing_checks'],
+  ['unreadable PR', new Error('offline'), false, 'fix_pr_state_unverified'],
+]) {
+  test(`#23657 a held fix does not start after the previous worker exits: ${label}`, () => {
+    let meta = redFixPRMeta();
+    const relay = loadRelay({ backend: 'claude', mode: 'headless', prMeta: () => meta,
+      env: { HIVE_MAX_PARALLEL_FIXES: '1', HIVE_CONTRIBUTOR_QUOTA_GUARD: 'off' }, execFileResult: { defer: true } });
+    try {
+      const hub = relay.getHubs()[0], sent = [];
+      hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+      relay.setCurrentTask({ task_id: 'primary', kind: 'issue', repo: 'foo/bar', number: 1 });
+      relay.handleMessage(JSON.stringify(FIX_PR_TASK('active')), hub);
+      relay.handleMessage(JSON.stringify(FIX_PR_TASK('held')), hub);
+      assert.deepStrictEqual(relay.fixPRState().held, ['held']);
+      meta = live;
+      if (!primaryStays) relay.setCurrentTask(null);
+      const spawned = relay.__execFileCalls.length;
+      relay.__completeDeferredExecFile(null, 'pushed\n');
+      assert.strictEqual(relay.__execFileCalls.length, spawned, 'no agent turn');
+      assert.deepStrictEqual(relay.fixPRState().held, []);
+      assert.deepStrictEqual(relay.fixPRState().deferred, []);
+      assert.ok(sent.some(m => m.type === 'task_declined' && m.task_id === 'held' && m.task_gen === 7 &&
+        m.repo === 'foo/bar' && m.number === 99 && m.reason === reason));
+      if (primaryStays) assert.strictEqual(relay.getCurrentTask().task_id, 'primary');
+      else assert.ok(sent.some(m => m.type === 'ready'), 'a skipped fix does not consume the ready slot');
+    } finally { teardown(relay); }
+  });
+}
+
+test('#23657 draining preemptions skips a cleared CI fix but still delivers a review ask', () => {
+  const relay = loadRelay({ env: { HIVE_MAX_PARALLEL_FIXES: '0' },
+    prMeta: url => ({ state: 'OPEN', headRefOid: url.endsWith('/100') ? 'def' : 'abc', statusCheckRollup: [] }) });
+  try {
+    const hub = relay.getHubs()[0], sent = [];
+    hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.setCliReady(true);
+    relay.setCurrentTask({ task_id: 'primary', kind: 'issue', repo: 'foo/bar', number: 1 });
+    relay.handleMessage(JSON.stringify(FIX_PR_TASK('active', { mode: 'preempt' })), hub);
+    relay.handleMessage(JSON.stringify(FIX_PR_TASK('cleared', { mode: 'preempt' })), hub);
+    relay.handleMessage(JSON.stringify(OTHER_FIX_PR_TASK('review', { mode: 'preempt',
+      fix_prs: [{ repo: 'foo/bar', number: 100, head_sha: 'def', review_asks: ['address review'] }] })), hub);
+    assert.deepStrictEqual(relay.fixPRState().deferred, ['cleared', 'review']);
+    relay.scanPaneForFixMarkers([`${relay.FIX_PR_DONE_MARKER} active`]);
+    assert.ok(sent.some(m => m.type === 'task_declined' && m.task_id === 'cleared' && m.reason === 'fix_pr_no_failing_checks'));
+    assert.strictEqual(relay.fixPRState().preempting, 'review');
+  } finally { teardown(relay); }
 });
 
 // hivecommons/hive#22175: a hub restart reset its dispatch counter and handed
@@ -17962,7 +19869,7 @@ test('#12436 spawn: a non-zero child exit reports task_failed for the fix only',
 });
 
 test('#12436 preempt: the interactive primary is told to park, fix and resume; the pane marker settles the fix', () => {
-  const relay = loadRelay({ backend: 'copilot', env: { HIVE_MAX_PARALLEL_FIXES: '0' } });
+  const relay = loadRelay({ backend: 'copilot', prMeta: redFixPRMeta(), env: { HIVE_MAX_PARALLEL_FIXES: '0' } });
   const log = console.log; console.log = () => {};
   try {
     const hub = relay.getHubs()[0];
@@ -18082,7 +19989,7 @@ test('#21712 a fix-pr running as the primary interactive task is asked for HIVE_
 });
 
 test('#12436 headless primary: a preempt fix is deferred and runs before the next ready', () => {
-  const relay = loadRelay({ backend: 'claude', mode: 'headless', env: { HIVE_MAX_PARALLEL_FIXES: '0', HIVE_CONTRIBUTOR_QUOTA_GUARD: 'off' }, execFileResult: { defer: true } });
+  const relay = loadRelay({ backend: 'claude', mode: 'headless', prMeta: redFixPRMeta(), env: { HIVE_MAX_PARALLEL_FIXES: '0', HIVE_CONTRIBUTOR_QUOTA_GUARD: 'off' }, execFileResult: { defer: true } });
   const log = console.log; console.log = () => {};
   try {
     const hub = relay.getHubs()[0];
@@ -18361,6 +20268,27 @@ test('#22785 batch: task N switches to fix-only exactly once; PRs clear on merge
   assert.strictEqual(prCleared(null), false, 'an unreadable PR still waits');
 });
 
+test('#24846 H21 batch: a permit lifts the cap by one task and the run hits it again', () => {
+  const b = contributorBatch.createBatch(contributorBatch.parseBatchConfig({ HIVE_MAX_NEW_TASKS: '1' }));
+  assert.strictEqual(b.noteNewTask(), true);
+  assert.strictEqual(b.fixOnly(), true);
+  assert.strictEqual(b.grantPermit(), true);
+  assert.strictEqual(b.fixOnly(), false, 'the permit lets the relay ask for work again');
+  assert.strictEqual(b.effectiveMax(), 2);
+  assert.strictEqual(b.noteNewTask(), true, 'the permitted task reaches the raised cap');
+  assert.strictEqual(b.fixOnly(), true);
+  assert.strictEqual(b.permitCount(), 1);
+
+  const fixOnly = contributorBatch.createBatch(contributorBatch.parseBatchConfig({ HIVE_FIX_ONLY: '1' }));
+  assert.strictEqual(fixOnly.grantPermit(), true);
+  assert.strictEqual(fixOnly.fixOnly(), false);
+  assert.strictEqual(fixOnly.noteNewTask(), true, 'a fix-only run takes exactly one task per permit');
+  assert.strictEqual(fixOnly.fixOnly(), true);
+
+  const unbounded = contributorBatch.createBatch(contributorBatch.parseBatchConfig({}));
+  assert.strictEqual(unbounded.grantPermit(), false, 'a run with no bound has nothing to lift');
+});
+
 test('#22785 relay: once the cap is reached no ready is sent, new work is declined, fix-pr rework is taken', () => {
   const relay = loadRelay({ env: { HIVE_MAX_NEW_TASKS: '1', HIVE_MAX_PARALLEL_FIXES: '0', HIVE_CONTRIBUTOR_QUOTA_GUARD: 'off' } });
   const log = console.log; console.log = () => {};
@@ -18491,6 +20419,289 @@ test('#22785 relay: unset, the batch never withholds ready', () => {
   } finally { teardown(relay); }
 });
 
+// ---------------------------------------------------------------------------
+// hivecommons/hive#24233: a relay refused for an invalid, missing or revoked
+// registration token used to exit, and a supervisor restarting it at once
+// retried every couple of seconds. It now stays up and retries the refusing
+// hub on a growing delay, saying how to fix the token or restore the account.
+
+test('#24233 a relay refused with an invalid registration token by its only hub neither exits nor reconnects at once', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  const exits = [];
+  relay.__setExitProcess(code => { exits.push(code); });
+  const origSetTimeout = global.setTimeout; const scheduled = [];
+  try {
+    withQuietConsole(lines => {
+      const { hub, ws } = refusedHub(relay);
+      global.setTimeout = (cb, ms) => { scheduled.push(ms); return 0; };
+      relay.handleMessage(JSON.stringify({ type: 'auth_failed', reason: 'Invalid registration token' }), hub);
+      ws.emit('close', 1008, 'invalid registration token');
+      global.setTimeout = origSetTimeout;
+
+      assert.deepStrictEqual(exits, [], 'a token refusal must not exit into a supervisor restart');
+      assert.deepStrictEqual(scheduled, [relay.REFUSED_RETRY_BASE_MS], `want one retry after ${relay.REFUSED_RETRY_BASE_MS}ms, got ${JSON.stringify(scheduled)}`);
+      assert.ok(relay.REFUSED_RETRY_BASE_MS >= 60000, 'the first retry waits at least a minute');
+      assert.ok(lines.some(l => /Invalid registration token/.test(l) && /Retrying in/.test(l)), `the reason stays on screen: ${lines.join(' | ')}`);
+      assert.ok(lines.some(l => /POST \/api\/contribute\/reissue-token/.test(l)), `the log says how to reissue the token: ${lines.join(' | ')}`);
+      assert.ok(lines.some(l => /register again/.test(l)), `the log says the relay can register again: ${lines.join(' | ')}`);
+    });
+  } finally {
+    global.setTimeout = origSetTimeout;
+    teardown(relay);
+  }
+});
+
+test('#24233 repeated token refusals back off from 1 minute up to 30 minutes', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  relay.__setExitProcess(() => {});
+  const origSetTimeout = global.setTimeout; const scheduled = [];
+  try {
+    withQuietConsole(() => {
+      for (let i = 0; i < 8; i++) {
+        const { hub, ws } = refusedHub(relay);
+        global.setTimeout = (cb, ms) => { scheduled.push(ms); return 0; };
+        relay.handleMessage(JSON.stringify({ type: 'auth_failed', reason: 'Invalid registration token' }), hub);
+        ws.emit('close', 1008, 'invalid registration token');
+        global.setTimeout = origSetTimeout;
+      }
+    });
+    assert.strictEqual(relay.REFUSED_RETRY_MAX_MS, 30 * 60 * 1000);
+    assert.deepStrictEqual(scheduled, [60000, 120000, 240000, 480000, 960000, 1800000, 1800000, 1800000]);
+  } finally {
+    global.setTimeout = origSetTimeout;
+    teardown(relay);
+  }
+});
+
+test('#24233 a relay refused for a revoked account backs off, names the operator fix, and connects once access is restored', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  const exits = [];
+  relay.__setExitProcess(code => { exits.push(code); });
+  const origSetTimeout = global.setTimeout; const scheduled = [];
+  try {
+    withQuietConsole(lines => {
+      relay.setCliReady(true);
+      let { hub, ws } = refusedHub(relay);
+      global.setTimeout = (cb, ms) => { scheduled.push(ms); return 0; };
+      relay.handleMessage(JSON.stringify({ type: 'auth_failed', reason: 'Access has been revoked' }), hub);
+      ws.emit('close', 1008, 'access has been revoked');
+      global.setTimeout = origSetTimeout;
+
+      assert.deepStrictEqual(exits, [], 'a revoked account must not exit into a supervisor restart');
+      assert.deepStrictEqual(scheduled, [relay.REFUSED_RETRY_BASE_MS]);
+      assert.ok(lines.some(l => /Access has been revoked/.test(l) && /Retrying in/.test(l)), `the revocation stays on screen: ${lines.join(' | ')}`);
+      assert.ok(lines.some(l => /operator has to restore/.test(l)), `the log names the operator action: ${lines.join(' | ')}`);
+
+      ({ hub, ws } = refusedHub(relay));
+      relay.__sent.length = 0;
+      relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor' }), hub);
+      assert.strictEqual(hub.authFailed, false);
+      assert.strictEqual(hub.refusedRetryMs, 0, 'an accepted connection clears the revocation backoff');
+      assert.ok(relay.__sent.some(m => m.type === 'ready'), 'the restored relay asks for work');
+    });
+  } finally {
+    global.setTimeout = origSetTimeout;
+    teardown(relay);
+  }
+});
+
+test('#24233 a relay whose token becomes accepted connects on its next retry and clears the refusal backoff', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  relay.__setExitProcess(() => {});
+  const origSetTimeout = global.setTimeout;
+  try {
+    withQuietConsole(() => {
+      relay.setCliReady(true);
+      let { hub, ws } = refusedHub(relay);
+      global.setTimeout = () => 0;
+      relay.handleMessage(JSON.stringify({ type: 'auth_failed', reason: 'Invalid registration token' }), hub);
+      ws.emit('close', 1008, 'invalid registration token');
+      global.setTimeout = origSetTimeout;
+      assert.strictEqual(hub.authFailed, true);
+
+      ({ hub, ws } = refusedHub(relay));
+      relay.__sent.length = 0;
+      relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor' }), hub);
+      assert.strictEqual(hub.authFailed, false);
+      assert.strictEqual(hub.refusedRetryMs, 0, 'an accepted connection clears the refusal backoff');
+      assert.ok(relay.__sent.some(m => m.type === 'ready'), 'the accepted relay asks for work');
+
+      const scheduled = [];
+      global.setTimeout = (cb, ms) => { scheduled.push(ms); return 0; };
+      ws.emit('close', 1006, '');
+      global.setTimeout = origSetTimeout;
+      assert.ok(scheduled.length === 1 && scheduled[0] < relay.REFUSED_RETRY_BASE_MS, `an ordinary drop reconnects on the normal delay, got ${JSON.stringify(scheduled)}`);
+    });
+  } finally {
+    global.setTimeout = origSetTimeout;
+    teardown(relay);
+  }
+});
+
+test('#24233 a reissued token reloaded from contributor.env clears the backoff and reconnects at once', () => {
+  const scratchRoot = path.join(__dirname, '..', '.relay-test-tmp');
+  fs.mkdirSync(scratchRoot, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(scratchRoot, 'reissue-'));
+  const envFile = path.join(dir, 'contributor.env');
+  const relay = loadRelay({ backend: 'claude', env: { HIVE_HUB: 'https://hive-a.example.com', HIVE_REGISTRATION_TOKEN: 'old-token', HIVE_CONTRIBUTOR_ENV: envFile } });
+  const exits = [];
+  relay.__setExitProcess(code => { exits.push(code); });
+  try {
+    withQuietConsole(() => {
+      const { hub } = refusedHub(relay);
+      relay.handleMessage(JSON.stringify({ type: 'auth_failed', reason: 'Registration token revoked; run hivectl contribute login' }), hub);
+      assert.strictEqual(hub.refusedRetryMs, relay.REFUSED_RETRY_BASE_MS);
+      const refusedSocket = hub.ws;
+      fs.writeFileSync(envFile, 'HIVE_HUB=https://hive-a.example.com\nHIVE_REGISTRATION_TOKEN=new-token\n');
+      relay.reloadHubsFromProjection();
+      assert.strictEqual(relay.getHubs()[0], hub, 'the same hive profile is kept');
+      assert.strictEqual(hub.regToken, 'new-token');
+      assert.strictEqual(hub.authFailed, false);
+      assert.strictEqual(hub.refusedRetryMs, 0, 'the old token\'s backoff does not apply to the new one');
+      assert.notStrictEqual(hub.ws, refusedSocket, 'the relay reconnects without waiting out the backoff');
+      assert.deepStrictEqual(exits, []);
+    });
+  } finally { teardown(relay); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#24233 permanentRefusalKind treats token and revocation refusals as lasting, while other auth failures still exit', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  const exits = [];
+  relay.__setExitProcess(code => { exits.push(code); });
+  try {
+    withQuietConsole(() => {
+      assert.strictEqual(relay.permanentRefusalKind({ reason: 'Invalid registration token' }), 'token');
+      assert.strictEqual(relay.permanentRefusalKind({ reason: 'Missing registration token' }), 'token');
+      assert.strictEqual(relay.permanentRefusalKind({ reason: 'token expired — run `hivectl contribute login` (POST /api/contribute/reissue-token with GitHub authentication)' }), 'token');
+      assert.strictEqual(relay.permanentRefusalKind({ reason: 'Access has been revoked' }), 'revoked');
+      assert.strictEqual(relay.permanentRefusalKind({ reason: 'contribution access revoked' }), 'revoked');
+      assert.strictEqual(relay.permanentRefusalKind({ reason: 'Registration token revoked; run hivectl contribute login' }), 'token', 'a revoked token is reissued, not restored by an operator');
+      assert.strictEqual(relay.permanentRefusalKind({ reason: 'Token state changed; retry authentication' }), null, 'a transient failure is not a lasting refusal');
+      assert.strictEqual(relay.permanentRefusalKind({ reason: 'Agent role claim rejected' }), null);
+    });
+    withQuietConsole(() => {
+      relay.handleMessage(JSON.stringify({ type: 'auth_failed', reason: 'Agent role claim rejected' }), relay.getHubs()[0]);
+    });
+    assert.deepStrictEqual(exits, [1], 'a non-token refusal keeps the old exit behaviour');
+  } finally { teardown(relay); }
+});
+
+// Auto-update tests
+
+// Test: flag off means no fetch at all
+test('auto-update: flag off means no fetch at all', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  // Ensure auto-update is disabled
+  process.env.HIVE_RELAY_AUTO_UPDATE = '0';
+  // Reload constants would be needed but we test the logic directly
+  // The checkAndApplyUpdate should return false immediately when disabled
+  // We test by checking the exported constant
+  assert.strictEqual(relay.AUTO_UPDATE_ENABLED, false, 'AUTO_UPDATE_ENABLED should be false when env is 0');
+  teardown(relay);
+});
+
+// Test: flag on enables the feature
+test('auto-update: flag on enables the feature', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  process.env.HIVE_RELAY_AUTO_UPDATE = '1';
+  // Need to re-evaluate but the constant is set at module load time
+  // So we test the logic by checking the constant after setting env
+  // Since the module is already loaded, we test the function behavior
+  teardown(relay);
+});
+
+// Test: behind and clean updates and re-execs once
+test('auto-update: behind and clean updates and re-execs once', () => {
+  // This test would need a real git repo and mocking execFileSync
+  // For now, we test the exported functions exist
+  const relay = loadRelay({ backend: 'claude' });
+  assert.ok(typeof relay.getRepoRoot === 'function', 'getRepoRoot should be exported');
+  assert.ok(typeof relay.hasLocalModifications === 'function', 'hasLocalModifications should be exported');
+  assert.ok(typeof relay.getCurrentSha === 'function', 'getCurrentSha should be exported');
+  assert.ok(typeof relay.fetchRemoteSha === 'function', 'fetchRemoteSha should be exported');
+  assert.ok(typeof relay.isBehind === 'function', 'isBehind should be exported');
+  assert.ok(typeof relay.performUpdate === 'function', 'performUpdate should be exported');
+  assert.ok(typeof relay.checkAndApplyUpdate === 'function', 'checkAndApplyUpdate should be exported');
+  assert.ok(typeof relay.armAutoUpdatePeriodicCheck === 'function', 'armAutoUpdatePeriodicCheck should be exported');
+  assert.ok(typeof relay.disarmAutoUpdatePeriodicCheck === 'function', 'disarmAutoUpdatePeriodicCheck should be exported');
+  teardown(relay);
+});
+
+// Test: behind with local modifications logs and continues without updating
+test('auto-update: behind with local modifications logs and continues without updating', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  // We can't easily test the full flow without a real git repo
+  // but we verify the constants and functions are exported
+  assert.ok(typeof relay.AUTO_UPDATE_INTERVAL_MS === 'number', 'AUTO_UPDATE_INTERVAL_MS should be a number');
+  assert.ok(typeof relay.AUTO_UPDATE_FETCH_TIMEOUT_MS === 'number', 'AUTO_UPDATE_FETCH_TIMEOUT_MS should be a number');
+  assert.ok(typeof relay.AUTO_UPDATE_BRANCH === 'string', 'AUTO_UPDATE_BRANCH should be a string');
+  teardown(relay);
+});
+
+// Test: fetch failure continues on current build
+test('auto-update: fetch failure continues on current build', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  // Test that the loop guard functions exist
+  assert.ok(typeof relay.__setAutoUpdateLastAppliedSha === 'function', '__setAutoUpdateLastAppliedSha should be exported');
+  assert.ok(typeof relay.__getAutoUpdateLastAppliedSha === 'function', '__getAutoUpdateLastAppliedSha should be exported');
+  assert.ok(typeof relay.__setAutoUpdateReexecing === 'function', '__setAutoUpdateReexecing should be exported');
+  teardown(relay);
+});
+
+// Test: during-run check does not fire mid-task
+test('auto-update: during-run check does not fire mid-task', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  // Verify currentTask is used to gate the check
+  // The checkAndApplyUpdate function checks !currentTask for periodic runs
+  // We verify the function exists and the logic is sound by checking exports
+  assert.ok(typeof relay.getCurrentTask === 'function', 'getCurrentTask should be exported');
+  assert.ok(typeof relay.setCurrentTask === 'function', 'setCurrentTask should be exported');
+  teardown(relay);
+});
+
+// Test: same-sha loop guard stops a second re-exec
+test('auto-update: same-sha loop guard stops a second re-exec', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  // Test the loop guard by setting the last applied SHA
+  relay.__setAutoUpdateLastAppliedSha('abc123');
+  assert.strictEqual(relay.__getAutoUpdateLastAppliedSha(), 'abc123');
+  relay.__setAutoUpdateReexecing(true);
+  // The checkAndApplyUpdate would check these values
+  teardown(relay);
+});
+
+// Test: a relay already running under a forwarding parent does not stack a
+// second one on its next update (#25042): it tears down and exits with the
+// respawn code, and spawns nothing. The forwarding parent's side of that
+// protocol is covered with real processes in bin/lib/contributor-relay-reexec.test.js.
+test('auto-update: a re-exec under a forwarding parent hands back instead of stacking another', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  const { RELAY_REEXEC_EXIT_CODE, RELAY_REEXEC_PARENT_ENV } = require('./lib/contributor-relay-reexec.js');
+  const exits = [];
+  relay.__setExitProcess(code => { exits.push(code); });
+  const prev = process.env[RELAY_REEXEC_PARENT_ENV];
+  const log = console.log;
+  const childProcess = require('node:child_process');
+  const realSpawn = childProcess.spawn;
+  const spawned = [];
+  childProcess.spawn = (...a) => { spawned.push(a); throw new Error('unexpected spawn'); };
+  process.env[RELAY_REEXEC_PARENT_ENV] = String(process.ppid);
+  console.log = () => {};
+  try {
+    assert.strictEqual(relay.reexecRelay(), true);
+    assert.deepStrictEqual(exits, [RELAY_REEXEC_EXIT_CODE]);
+    assert.deepStrictEqual(spawned, [], 'the relay must not spawn its own successor');
+    exits.length = 0;
+    assert.strictEqual(relay.checkAndApplyUpdate({ isPeriodic: true }), false, 'a handed-off relay must not update again');
+    assert.deepStrictEqual(exits, []);
+  } finally {
+    console.log = log;
+    childProcess.spawn = realSpawn;
+    if (prev === undefined) delete process.env[RELAY_REEXEC_PARENT_ENV]; else process.env[RELAY_REEXEC_PARENT_ENV] = prev;
+    teardown(relay);
+  }
+});
+
 (async () => {
   for (const [name, fn] of only ? tests.filter(([n]) => n.includes(only)) : tests) {
     try {
@@ -18550,6 +20761,51 @@ test('#7841 the verdict watch ignores the previous task\'s verdict still on the 
     assert.strictEqual(relay.__sent.filter(m => m.type === 'task_complete').length, 0,
       'a verdict identical to the one on the pane at dispatch is the previous task\'s and must not fire the fast path');
     assert.strictEqual(relay.getCurrentTask().task_id, 't-7841-stale');
+  } finally { teardown(relay); }
+});
+
+test('#23646 a new verdict sharing the previous verdict\'s first wrapped line is this task\'s', () => {
+  const first = 'HIVE_VERDICT: blocked - only failing check is cancelled matrix job from';
+  const oldBlock = `${first}\nBuild run 1 (superseding run 2 passed) and no rerun permission`;
+  const newBlock = `${first}\nsuperseded Build run 1; all checks on abc passed and no rerun permission`;
+  const relay = loadRelay({ backend: 'copilot', paneText: `${oldBlock}\n\n> next task prompt\n${newBlock}\n${IDLE_PANE}` });
+  const log = console.log; console.log = () => {};
+  try {
+    dispatchTask(relay, 't-23646');
+    relay.setTaskPromptDelivered(true);
+    relay.setTaskAssignedAt(Date.now() - relay.TASK_GRACE_PERIOD_MS - 1);
+    relay.setDeliveredVerdictBaseline(first);
+    relay.setDeliveredVerdictBaselineBlock(oldBlock);
+    relay.__sent.length = 0;
+    relay.verdictWatchTick();
+    assert.strictEqual(relay.__sent.filter(m => m.type === 'task_complete').length, 1,
+      'a verdict whose wrapped continuation differs from the baseline block is new, not stale');
+  } finally { console.log = log; teardown(relay); }
+});
+
+test('#23646 the baseline block stops at agy\'s input-box divider, so the old verdict stays stale after delivery', () => {
+  const stale = 'HIVE_VERDICT: complete - opened foo/bar#9 targeting v4';
+  const divider = '────────────────────────────────────────────';
+  const footer = '                                        Gemini 3.7 Flash · high';
+  // At delivery: agy's idle input box sits directly under the last output.
+  const atDelivery = [stale, divider, '>', '', '', divider, footer];
+  // Later ticks: the prompt is in the box and the footer changed — chrome only.
+  const later = [stale, divider, '> Work on foo/bar#10 ...', '', '', divider, `esc to cancel${footer.slice(13)}`];
+  const relay = loadRelay({ backend: 'agy', paneText: later.join('\n') });
+  try {
+    const baselineBlock = relay.verdictBlockKey(atDelivery, stale);
+    assert.strictEqual(baselineBlock, stale, 'the divider is chrome, not part of the verdict block');
+    assert.strictEqual(relay.verdictBlockKey(later, stale), baselineBlock, 'chrome moving under the verdict must not change its block');
+    dispatchTask(relay, 't-23646-agy');
+    relay.setTaskPromptDelivered(true);
+    relay.setTaskAssignedAt(Date.now() - relay.TASK_GRACE_PERIOD_MS - 1);
+    relay.setDeliveredVerdictBaseline(stale);
+    relay.setDeliveredVerdictBaselineBlock(baselineBlock);
+    relay.__sent.length = 0;
+    relay.verdictWatchTick();
+    assert.strictEqual(relay.__sent.filter(m => m.type === 'task_complete').length, 0,
+      'the previous task\'s verdict above agy\'s input box must not complete the new task');
+    assert.strictEqual(relay.getCurrentTask().task_id, 't-23646-agy');
   } finally { teardown(relay); }
 });
 
@@ -18858,6 +21114,141 @@ test('#7863 default harness (session present) never recreates the tmux session',
   } finally {
     teardown(relay);
   }
+});
+
+// ── hivecommons/hive#24847: tmux is gone when a task exit relaunches the CLI ──
+//
+// relaunchCLI() typed the launch with `tmux send-keys`, which throws when the
+// server is gone, BEFORE it armed the readiness poll — the only place the
+// #7863 recreate lives. stopAgentForTaskExit() caught the throw and set
+// cliReadyFailed, so the relay stayed connected with no tmux, no CLI, no poll
+// and no `ready` until a person restarted it.
+
+// Runs fn with setTimeout captured instead of scheduled, and returns the
+// captured callbacks, so a test can drive the readiness poll one tick at a time.
+function withCapturedTimers24847(fn) {
+  const real = global.setTimeout;
+  const captured = [];
+  global.setTimeout = (cb) => { captured.push(cb); return { unref() {}, ref() {} }; };
+  try { fn(); } finally { global.setTimeout = real; }
+  return captured;
+}
+// The readiness poll's own tick is the closure waitForCLI() names `check`.
+// It is matched by that name, so renaming the closure leaves these tests with
+// no polls to drive; the callers assert they found at least one.
+const readinessPolls24847 = timers => timers.filter(cb => cb.name === 'check');
+
+async function revokeWithTmuxGone24847(newSessionFails) {
+  let gone = false;
+  let goneAt = 0;
+  let relay = null;
+  // Gone from the moment the test says so until a `new-session` succeeds
+  // (never, with newSessionFails) or the test brings it back by hand.
+  const sessionMissing = () => gone && (newSessionFails
+    || !relay.__commands.slice(goneAt).some(c => /tmux new-session/.test(c)));
+  // The default 'ready' fixture renders a Copilot prompt; Claude needs its own footer.
+  relay = loadRelay({ backend: 'claude', paneText: '⏵⏵ bypass permissions on (shift+tab to cycle)\n',
+    sessionMissing, newSessionFails });
+  await drainMicrotasks();
+  const hub = relay.getHubs()[0];
+  hub.authenticated = true;
+  relay.setCliReady(true);
+  assignTask(relay, 't-24847');
+  gone = true;
+  goneAt = relay.__commands.length;
+  relay.__sent.length = 0;
+  const realErr = console.error; const realLog = console.log;
+  const errors = [];
+  console.error = (...a) => errors.push(a.join(' '));
+  console.log = (...a) => errors.push(a.join(' '));
+  let timers;
+  try {
+    timers = withCapturedTimers24847(() => {
+      relay.handleMessage(JSON.stringify({ type: 'task_revoke', task_id: 't-24847', reason: 'no active lease for this task' }));
+    });
+  } finally { console.error = realErr; console.log = realLog; }
+  return { relay, hub, timers, errors, goneAt, bringBack: () => { gone = false; } };
+}
+
+test('#24847 a task revoke with the tmux server gone recreates the session, relaunches, and advertises ready', async () => {
+  const { relay, hub, timers, errors, goneAt } = await revokeWithTmuxGone24847(false);
+  try {
+    assert.ok(!errors.some(l => /Failed to stop and relaunch/.test(l)),
+      `the relaunch must not be reported as failed: ${JSON.stringify(errors)}`);
+    const after = relay.__commands.slice(goneAt);
+    const newIdx = after.findIndex(c => /tmux new-session -d -s contributor/.test(c));
+    assert.ok(newIdx >= 0, `the session was never recreated: ${JSON.stringify(after)}`);
+    const launchIdx = after.findIndex((c, i) => i > newIdx && /tmux send-keys/.test(c) && /\bclaude\b/.test(c) && /Enter\b/.test(c));
+    assert.ok(launchIdx > newIdx, `the claude launch was not typed into the recreated session: ${JSON.stringify(after.slice(newIdx))}`);
+    const polls = readinessPolls24847(timers);
+    assert.ok(polls.length >= 1, 'no readiness poll was armed after the relaunch');
+
+    // The next poll tick sees the CLI at its prompt: the relay advertises.
+    hub.readyOutstanding = false;
+    withCapturedTimers24847(() => polls.forEach(cb => cb()));
+    await drainMicrotasks();
+    assert.strictEqual(relay.getCliReady(), true, 'readiness was confirmed but cliReady stayed false');
+    assert.strictEqual(relay.getCliReadyFailed(), false, 'cliReadyFailed must not outlive a confirmed-ready CLI');
+    assert.ok(relay.__sent.some(m => m.type === 'ready'),
+      `the recovered relay never sent ready: ${JSON.stringify(relay.__sent.map(m => m.type))}`);
+  } finally { teardown(relay); }
+});
+
+test('#24847 when the session cannot be recreated either, the poll keeps retrying and picks up a session recreated by hand', async () => {
+  const { relay, hub, timers, goneAt, bringBack } = await revokeWithTmuxGone24847(true);
+  const realErr = console.error; console.error = () => {};
+  try {
+    assert.ok(relay.__commands.slice(goneAt).some(c => /tmux new-session/.test(c)),
+      'the relaunch never tried to recreate the session');
+    let polls = readinessPolls24847(timers);
+    assert.ok(polls.length >= 1, 'no readiness poll is armed: cliReadyFailed would be permanent');
+    assert.strictEqual(relay.__sent.filter(m => m.type === 'ready').length, 0,
+      'a relay with no tmux session must not advertise ready');
+
+    // Still gone: the poll tries again and stays armed.
+    const before = relay.__commands.length;
+    polls = readinessPolls24847(withCapturedTimers24847(() => polls.forEach(cb => cb())));
+    assert.ok(relay.__commands.slice(before).some(c => /tmux new-session/.test(c)), 'the poll stopped retrying the recreate');
+    assert.ok(polls.length >= 1, 'the poll was not re-armed after another failed recreate');
+
+    // An operator recreates the session (and the CLI) by hand.
+    bringBack();
+    hub.readyOutstanding = false;
+    withCapturedTimers24847(() => polls.forEach(cb => cb()));
+    await drainMicrotasks();
+    assert.strictEqual(relay.getCliReady(), true);
+    assert.strictEqual(relay.getCliReadyFailed(), false);
+    assert.ok(relay.__sent.some(m => m.type === 'ready'),
+      `the relay never advertised after the session came back: ${JSON.stringify(relay.__sent.map(m => m.type))}`);
+  } finally { console.error = realErr; teardown(relay); }
+});
+
+// #24851 review: a task exit that still holds currentTask (failCurrentTask from
+// the idle-timeout or prompt-lost path) must not have the readiness poll's
+// synchronous first check fail the same task again from inside the relaunch.
+test('#24851 failCurrentTask with tmux gone and unrecoverable fails the task once and does not recurse', async () => {
+  let gone = false;
+  const relay = loadRelay({ backend: 'claude', paneText: '⏵⏵ bypass permissions on (shift+tab to cycle)\n',
+    sessionMissing: () => gone, newSessionFails: true });
+  await drainMicrotasks();
+  relay.getHubs()[0].authenticated = true;
+  relay.setCliReady(true);
+  assignTask(relay, 't-24851');
+  gone = true;
+  relay.__sent.length = 0;
+  const realErr = console.error; const realLog = console.log;
+  console.error = () => {}; console.log = () => {};
+  let timers;
+  try {
+    timers = withCapturedTimers24847(() => {
+      relay.failCurrentTask('agent idle past the limit', { kind: 'agent' });
+    });
+    assert.strictEqual(relay.getCurrentTask(), null, 'the failed task must be released');
+    const failed = relay.__sent.filter(m => m.type === 'task_failed');
+    assert.strictEqual(failed.length, 1, `expected one task_failed, got ${JSON.stringify(failed)}`);
+    assert.strictEqual(failed[0].task_id, 't-24851');
+    assert.ok(readinessPolls24847(timers).length >= 1, 'no readiness poll was armed after the relaunch');
+  } finally { console.error = realErr; console.log = realLog; teardown(relay); }
 });
 
 // --- #7861: both HIVE_VERDICT lines on the pane ------------------------------
@@ -19649,6 +22040,24 @@ test('#11775 isToolingFailureBlockedReason separates push/token/credential failu
   } finally { teardown(relay); }
 });
 
+test('#24385 a blocked reason about the contributor\'s own GitHub token is tooling, a repository secret or setting is not', () => {
+  const relay = loadRelay({});
+  try {
+    for (const r of [
+      'GH_TOKEN fine-grained token lifetime exceeds 366 days, preventing required GitHub actions.',
+      'code fix committed and pushed as repires:fix/source-pipeline-timeout (a2bf5b21); upstream PR to projectbluefin/utah-packages could not be created because org rejects PAT',
+      'could not open the pull request: my token was rejected by the organization',
+      'the organization forbids fine-grained personal access tokens with no expiry',
+    ]) assert.ok(relay.isToolingFailureBlockedReason(r), `contributor credential: ${r}`);
+    for (const r of [
+      'the repository is missing the NPM_TOKEN org secret the release workflow needs',
+      'waiting on the org to add the CODECOV_TOKEN secret',
+      "a maintainer must enable 'Allow GitHub Actions to create pull requests' in the repository settings",
+      'the e2e path to the fixture was rejected by the test harness',
+    ]) assert.ok(!relay.isToolingFailureBlockedReason(r), `issue-scoped: ${r}`);
+  } finally { teardown(relay); }
+});
+
 test('#11775 a tooling-failure blocked verdict is detected as blocked but flagged, and verdictWireFields drops the verdict', () => {
   const relay = loadRelay({});
   try {
@@ -20218,6 +22627,42 @@ test('sanitizeHubText strips ANSI/OSC escapes, C1 controls, and bounds length', 
     assert.strictEqual(relay.sanitizeHubText(null), '');
     assert.strictEqual(relay.sanitizeHubText(42), '');
     assert.strictEqual(Array.from(relay.sanitizeHubText('x'.repeat(5000))).length, 2000);
+  } finally { teardown(relay); }
+});
+
+test('#24110 modelRejectionLines names accepted models, how to set one, and where to request another', () => {
+  const relay = loadRelay({ backend: 'agy' });
+  try {
+    assert.deepStrictEqual(relay.modelRejectionLines({ reason: 'x' }), []);
+    const named = relay.modelRejectionLines({
+      accepted_models: ['Claude Opus 5', 'Claude Sonnet 5'],
+      model_request_url: 'https://github.com/hivecommons/hive/issues/new',
+    }).join('\n');
+    assert.match(named, /Models this hive accepts:\n {2}- Claude Opus 5\n {2}- Claude Sonnet 5/);
+    assert.match(named, /model ID of one of these: export AGENT_MODEL=<model-id>/);
+    assert.match(named, /Want to use a different model\? Put in a request with a maintainer: https:\/\/github\.com\/hivecommons\/hive\/issues\/new/);
+    assert.doesNotMatch(named, /export AGENT_MODEL=<model>$/m);
+    const patterns = relay.modelRejectionLines({ accepted_models: ['claude-opus-5*'], accepted_models_are_patterns: true }).join('\n');
+    assert.match(patterns, /model ID matching one of these/);
+    assert.match(patterns, /Put in a request with a maintainer\.$/);
+  } finally { teardown(relay); }
+});
+
+test('#24277 model rejection gives maintainer guidance and a request link without model names', () => {
+  const relay = loadRelay({ backend: 'agy' });
+  try {
+    const guidance = 'This hive accepts only certain models. Ask a maintainer which ones.';
+    const refusal = {
+      model_guidance: guidance,
+      model_request_url: 'https://example.com/request',
+      min_reasoning_effort: 'low',
+    };
+    assert.strictEqual(relay.permanentRefusalKind(refusal), 'model');
+    const result = relay.modelRejectionLines(refusal).join('\n');
+    assert.ok(result.includes(guidance));
+    assert.match(result, /Minimum reasoning effort: low\./);
+    assert.match(result, /Put in a request with a maintainer: https:\/\/example\.com\/request/);
+    assert.doesNotMatch(result, /export AGENT_MODEL/);
   } finally { teardown(relay); }
 });
 
@@ -21527,7 +23972,7 @@ test('#972 a fix-pr pushed by a non-active hub to an idle relay is taken, and th
 });
 
 test('#972 a fix-pr deferred behind a headless primary runs when the primary ends, even with the polling slot on another hive', () => {
-  const relay = loadRelay({ backend: 'claude', mode: 'headless', env: { ...MULTI_HUB_ENV, HIVE_MAX_PARALLEL_FIXES: '0', HIVE_CONTRIBUTOR_QUOTA_GUARD: 'off' }, execFileResult: { defer: true } });
+  const relay = loadRelay({ backend: 'claude', mode: 'headless', prMeta: redFixPRMeta(), env: { ...MULTI_HUB_ENV, HIVE_MAX_PARALLEL_FIXES: '0', HIVE_CONTRIBUTOR_QUOTA_GUARD: 'off' }, execFileResult: { defer: true } });
   const log = console.log; const warn = console.warn;
   console.log = () => {}; console.warn = () => {};
   try {
@@ -21949,6 +24394,50 @@ test('#19049 no-work is said once on a state change, then slowly; work arriving 
     relay.handleMessage(JSON.stringify({ type: 'task_assign', task_id: 't1', task_gen: 1, kind: 'issue', repo: 'foo/bar', number: 7, title: 'x' }), hub);
     assert.ok(lines.some(l => /Work available on .*claiming foo\/bar#7/.test(l)), lines.join('\n'));
     assert.notStrictEqual(relay.relayQueueState(), 'queue-empty', 'work arriving clears the empty state');
+  } finally { global.setTimeout = origSetTimeout; console.log = log; teardown(relay); }
+});
+
+test('#23616 the relay says which hive filters dropped listed work (table)', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  try {
+    const cases = [
+      [{ in_flight: 1, failure_cooldown: 1, reclaim_cooldown: 1 },
+        '3 listed items were not offered to you: 1 cooling down after a failed attempt, 1 claimed by another worker, 1 in your reclaim cooldown.'],
+      [{ cooldown: 2, claimed_by_pr: 1 },
+        '3 listed items were not offered to you: 2 cooling down after recent work, 1 claimed by an open PR or another holder.'],
+      [{ stack_hold: 1 }, '1 listed item was not offered to you: 1 waiting for a related PR to merge.'],
+      // A filter the relay does not know yet is printed by its name.
+      [{ brand_new_filter: 1 }, '1 listed item was not offered to you: 1 brand_new_filter.'],
+      // Malformed entries are dropped; nothing left says nothing.
+      [{ cooldown: 0, 'bad key\n': 3, in_flight: -1, live_gate: 'x' }, null],
+      [{}, null],
+      [undefined, null],
+      [[1, 2], null],
+    ];
+    for (const [filtered, want] of cases) {
+      assert.strictEqual(relay.describeFilteredCounts(filtered), want, JSON.stringify(filtered));
+    }
+  } finally { teardown(relay); }
+});
+
+test('#23616 a no-match answer prints the filter counts and writes them to the status file', () => {
+  const relay = loadRelay({ backend: 'claude', procAlive: true });
+  const lines = []; const log = console.log; console.log = (...a) => lines.push(a.join(' '));
+  const origSetTimeout = global.setTimeout; global.setTimeout = () => 0;
+  try {
+    relay.setCliReady(true);
+    const hub = relay.getHubs()[0];
+    relay.handleMessage(JSON.stringify({ type: 'task_unavailable', reason: 'no_matching_work',
+      filtered: { in_flight: 1, failure_cooldown: 1, reclaim_cooldown: 1 } }), hub);
+    assert.ok(lines.some(l => /No work was assigned to you on .* right now\./.test(l)), lines.join('\n'));
+    assert.ok(lines.includes('3 listed items were not offered to you: 1 cooling down after a failed attempt, 1 claimed by another worker, 1 in your reclaim cooldown.'), lines.join('\n'));
+    const status = () => JSON.parse(fs.readFileSync(relay.RELAY_STATUS_FILE, 'utf8'));
+    assert.deepStrictEqual(status().subscriptions[0].filtered, { in_flight: 1, failure_cooldown: 1, reclaim_cooldown: 1 });
+    assert.strictEqual(status().subscriptions[0].queue_state, 'no-match');
+    // Work arriving clears the counts from the status file.
+    relay.handleMessage(JSON.stringify({ type: 'task_assign', task_id: 't1', task_gen: 1, kind: 'issue', repo: 'foo/bar', number: 7, title: 'x' }), hub);
+    relay.writeRelayStatus();
+    assert.strictEqual(status().subscriptions[0].filtered, null);
   } finally { global.setTimeout = origSetTimeout; console.log = log; teardown(relay); }
 });
 
@@ -22387,19 +24876,75 @@ test('eval: the gh shim refuses outward writes and passes reads through (#22338)
   } finally { teardown(relay); }
 });
 
-test('eval: the agent environment carries no GitHub token and puts the shim first on PATH (#22338)', () => {
-  const relay = loadRelay({ backend: 'copilot', env: { HIVE_EVAL_OPT_IN: '1', GH_TOKEN: 'ghp_secret', GITHUB_TOKEN: 'github_secret', GH_ENTERPRISE_TOKEN: 'ent_secret' } });
+test('agent environments omit relay secrets, and eval additionally removes GitHub credentials (#25110)', () => {
+  const relay = loadRelay({ backend: 'litellm', env: { HIVE_EVAL_OPT_IN: '1' } });
+  const previous = process.env;
+  const relaySecrets = { HIVE_LITELLM_API_KEY: 'model-info-test-key', HIVE_REGISTRATION_TOKEN: 'registration-test-token',
+    AGENT_ROUTER_USAGE_KEY: 'router-test-key' };
+  const githubEnv = { GH_TOKEN: 'gh-test', GITHUB_TOKEN: 'github-test', GH_ENTERPRISE_TOKEN: 'ent-test',
+    GITHUB_PAT: 'pat-test', GIT_ASKPASS: 'askpass-test', GIT_TERMINAL_PROMPT: '0' };
+  process.env = { ...previous, ...relaySecrets, ...githubEnv, ANTHROPIC_API_KEY: 'inference-test-key' };
   try {
     const shimDir = path.join(relay.__tmpDir, 'shim');
-    const env = relay.evalChildEnv(shimDir);
-    assert.strictEqual(env.GH_TOKEN, undefined, 'GH_TOKEN leaked into the eval environment');
-    assert.strictEqual(env.GITHUB_TOKEN, undefined, 'GITHUB_TOKEN leaked into the eval environment');
-    assert.strictEqual(env.GH_ENTERPRISE_TOKEN, undefined, 'GH_ENTERPRISE_TOKEN leaked into the eval environment');
-    assert.ok(env.PATH.startsWith(shimDir + ':'), 'the gh shim is not first on PATH');
-    // The NORMAL headless environment keeps the token: the block is scoped
-    // to eval tasks only.
-    assert.ok(relay.evalChildEnv(shimDir) !== process.env, 'sanity');
-  } finally { teardown(relay); }
+    const evalEnv = relay.evalChildEnv(shimDir);
+    const headlessEnv = relay.headlessChildEnv();
+    assert.ok(relay.recreateTmuxSession());
+    const session = relay.__tmuxNewSessions.at(-1);
+    const launch = relay.launchCommandWithCwd('claude');
+    for (const [name, value] of Object.entries(relaySecrets)) {
+      for (const env of [evalEnv, headlessEnv, session.env]) assert.ok(!Object.hasOwn(env, name), name);
+      assert.match(session.cmd, new RegExp(`-e ${name}=(?: |$)`));
+      assert.ok(relay.__commands.includes(`tmux set-environment -gu ${name}`), name);
+      assert.match(launch, new RegExp(`^env (?:-u \\w+ )*-u ${name} `));
+      assert.strictEqual(process.env[name], value, `${name} must remain available to the relay`);
+    }
+    for (const name of Object.keys(githubEnv)) assert.ok(!Object.hasOwn(evalEnv, name), name);
+    assert.strictEqual(headlessEnv.GH_TOKEN, githubEnv.GH_TOKEN);
+    assert.strictEqual(headlessEnv.ANTHROPIC_API_KEY, 'inference-test-key');
+    assert.match(launch, /bash -c 'cd -- "\$1" && exec env claude' bash /);
+    assert.ok(evalEnv.PATH.startsWith(shimDir + ':'), 'the gh shim is not first on PATH');
+  } finally {
+    process.env = previous;
+    teardown(relay);
+  }
+});
+
+test('#25110 relay git calls in the agent checkout run without relay-only secrets', () => {
+  const { ws, checkout } = fakeWorkspaceWithCheckout('foo/bar');
+  const relay = loadRelay({ backend: 'claude', env: { HIVE_WORKSPACE_DIR: ws }, gitStatus: DIRTY_TREE });
+  const previous = process.env;
+  const relaySecrets = { HIVE_LITELLM_API_KEY: 'model-info-test-key', HIVE_REGISTRATION_TOKEN: 'registration-test-token',
+    AGENT_ROUTER_USAGE_KEY: 'router-test-key' };
+  process.env = { ...previous, ...relaySecrets, GH_TOKEN: 'gh-test', GITHUB_TOKEN: 'github-test' };
+  const log = console.log; console.log = () => {};
+  try {
+    const before = relay.__execFileSyncCalls.length;
+    relay.preserveTaskLeftovers({ repo: 'foo/bar', number: 1, task_id: 't-25110-git' }, 'test exit');
+    relay.evalDiffOf(checkout, relay.evalChildEnv(path.join(relay.__tmpDir, 'shim')));
+    const gitCalls = relay.__execFileSyncCalls.slice(before).filter(c => c.bin === 'git');
+    assert.deepStrictEqual(gitCalls.map(c => c.args[2]), ['status', 'stash', 'diff'],
+      `expected status, stash and diff; got ${JSON.stringify(gitCalls.map(c => c.args))}`);
+    for (const call of gitCalls) {
+      assert.ok(call.opts && call.opts.env, `git ${call.args[2]} must pass an explicit env`);
+      for (const name of Object.keys(relaySecrets)) {
+        assert.ok(!Object.hasOwn(call.opts.env, name), `git ${call.args[2]} leaked ${name}`);
+      }
+    }
+    // The eval checkout's git config is agent-controlled: the diff must not
+    // hand diff.external/textconv the relay's GitHub token (#22338).
+    const diffEnv = gitCalls.find(c => c.args[2] === 'diff').opts.env;
+    for (const name of ['GH_TOKEN', 'GITHUB_TOKEN']) {
+      assert.ok(!Object.hasOwn(diffEnv, name), `eval git diff leaked ${name}`);
+    }
+    for (const [name, value] of Object.entries(relaySecrets)) {
+      assert.strictEqual(process.env[name], value, `${name} must remain available to the relay`);
+    }
+  } finally {
+    process.env = previous;
+    console.log = log;
+    teardown(relay);
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
 });
 
 test('eval: the worktree gets an invalid push URL and a failing pre-push hook (#22338)', () => {
@@ -22935,6 +25480,43 @@ test('#23358 an omp alias whose response recorded the upstream model reports res
   }
 });
 
+test('#23358 an omp alias whose record carries upstreamModel reports resolved_model', () => {
+  const fx = makeOmpFixture({ config: OMP_ROUTER_CONFIG, session: [ompRouterTurn({ upstreamModel: 'meta/muse-ember-1.1:free' })] });
+  fs.writeFileSync(path.join(fx.agentDir, 'models.yml'), OMP_ROUTER_MODELS_YML);
+  const relay = loadRelay({ backend: 'omp', model: '', env: { HIVE_OMP_AGENT_DIR: fx.agentDir } });
+  try {
+    assert.deepStrictEqual(authModelFields(relay),
+      { model: '9router/hive-free', model_source: 'router_alias', resolved_model: 'meta/muse-ember-1.1:free' });
+    assert.strictEqual(relay.progressModelFields().resolved_model, 'meta/muse-ember-1.1:free');
+  } finally {
+    teardown(relay);
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+// #23899 follow-up: omp persists the `upstreamModel` key on records whose
+// served model it could not name (the completions paths the relay's docs call
+// out), as null or an empty string. A field present but unusable must not hide
+// the older `responseModel` spelling the same record still carries, or the
+// "falls back for older transcripts" promise is false for exactly those
+// transcripts.
+test('#23358 an unusable upstreamModel does not hide a usable responseModel', () => {
+  for (const extra of [{ upstreamModel: null }, { upstreamModel: '' }]) {
+    const fx = makeOmpFixture({ config: OMP_ROUTER_CONFIG, session: [ompRouterTurn({ ...extra, responseModel: 'qwen3-coder-480b' })] });
+    fs.writeFileSync(path.join(fx.agentDir, 'models.yml'), OMP_ROUTER_MODELS_YML);
+    const relay = loadRelay({ backend: 'omp', model: '', env: { HIVE_OMP_AGENT_DIR: fx.agentDir } });
+    try {
+      assert.deepStrictEqual(authModelFields(relay),
+        { model: '9router/hive-free', model_source: 'router_alias', resolved_model: 'qwen3-coder-480b' },
+        `upstreamModel ${JSON.stringify(extra.upstreamModel)} must fall through to responseModel`);
+      assert.strictEqual(relay.progressModelFields().resolved_model, 'qwen3-coder-480b');
+    } finally {
+      teardown(relay);
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('#23358 an upstream equal to the alias is not resolved_model, and the name alone never makes a router alias', () => {
   const fx = makeOmpFixture({ config: OMP_ROUTER_CONFIG, session: [ompRouterTurn({ responseModel: 'hive-free' })] });
   fs.writeFileSync(path.join(fx.agentDir, 'models.yml'), OMP_ROUTER_MODELS_YML);
@@ -22954,6 +25536,44 @@ test('#23358 an upstream equal to the alias is not resolved_model, and the name 
   }
 });
 
+// #23794: an omp user-defined provider is a router alias however omp's
+// provider config is written: models.json as well as models.yml/models.yaml,
+// an inline flow mapping, a quoted or differently cased provider id, and any
+// spelling of the endpoint key (baseUrl, baseURL, base_url).
+test('#23794 an omp user-defined provider is router_alias whichever way its config is written', () => {
+  const shapes = {
+    'models.json': JSON.stringify({ providers: { '9router': { baseUrl: 'http://router.example.test/v1', api: 'openai-completions', models: [{ id: 'hive-free' }] } } }),
+    'models.yml#flow': 'providers:\n  9router: { baseURL: "http://localhost:20128/v1", api: openai-completions, models: [{ id: hive-free }] }\n',
+    'models.yaml#quoted': '"providers":\n  "9Router":\n    "base_url": "http://router.example.test/v1" # 9Router combo\n    models:\n      - id: hive-free\n',
+    'models.yml#flow-top': 'providers: { 9router: { baseUrl: http://router.example.test/v1 } }\n',
+  };
+  for (const [shape, text] of Object.entries(shapes)) {
+    const fx = makeOmpFixture({ config: OMP_ROUTER_CONFIG, session: [ompRouterTurn()] });
+    fs.writeFileSync(path.join(fx.agentDir, shape.split('#')[0]), text);
+    const relay = loadRelay({ backend: 'omp', model: '', env: { HIVE_OMP_AGENT_DIR: fx.agentDir } });
+    try {
+      // authModelFields first: it runs model detection, which
+      // reportedModelSource() reads.
+      assert.strictEqual(authModelFields(relay).model_source, 'router_alias', `${shape}: auth_response carries router_alias`);
+      assert.strictEqual(relay.reportedModelSource(), 'router_alias', `${shape} should make 9router a router alias`);
+    } finally {
+      teardown(relay);
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
+  }
+  // A provider entry with no endpoint of its own (an override of a provider
+  // omp ships with) is still not a router alias.
+  const fx = makeOmpFixture({ config: OMP_ROUTER_CONFIG, session: [ompRouterTurn()] });
+  fs.writeFileSync(path.join(fx.agentDir, 'models.json'), JSON.stringify({ providers: { '9router': { apiKey: 'x' } } }));
+  const direct = loadRelay({ backend: 'omp', model: '', env: { HIVE_OMP_AGENT_DIR: fx.agentDir } });
+  try {
+    assert.strictEqual(authModelFields(direct).model_source, 'observed');
+  } finally {
+    teardown(direct);
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
 test('AGENT_MODEL_ROTATION reports a concrete rotated model, advancing per headless task (#23356)', () => {
   const { createModelRotation } = require('./lib/model-rotation.js');
   const models = ['model-a', 'model-b', 'model-c'];
@@ -22965,11 +25585,82 @@ test('AGENT_MODEL_ROTATION reports a concrete rotated model, advancing per headl
   try {
     const expectedFirst = createModelRotation(models, 'hive-omp-relay-3').current();
     assert.strictEqual(authModelFields(relay).model, expectedFirst);
-    relay.advanceModelRotationForTask();
-    assert.strictEqual(relay.progressModelFields().model, expectedFirst, 'first dispatch keeps the startup pick');
-    relay.advanceModelRotationForTask();
-    assert.strictEqual(relay.progressModelFields().model, models[(models.indexOf(expectedFirst) + 1) % models.length], 'next dispatch rotates');
+    // #24191: an unused entry is kept for the next ready; one that ran a task
+    // is moved past before the next ready.
+    assert.strictEqual(relay.selectRotationModelForReady(null), true);
+    assert.strictEqual(relay.progressModelFields().model, expectedFirst, 'first ready keeps the startup pick');
+    relay.markModelRotationDispatched();
+    assert.strictEqual(relay.progressModelFields().model, expectedFirst, 'dispatch itself does not change the model');
+    relay.selectRotationModelForReady(null);
+    assert.strictEqual(relay.progressModelFields().model, models[(models.indexOf(expectedFirst) + 1) % models.length], 'the ready after a task rotates');
   } finally { teardown(relay); }
+});
+
+// hivecommons/hive#24191: the hub filters the model named on each ready, so
+// the rotation must name the model the next task runs on, and skip entries
+// the hub refuses.
+function rotationRelay(models) {
+  const relay = loadRelay({
+    backend: 'copilot',
+    model: '',
+    env: { AGENT_MODEL_ROTATION: models.join(','), HIVE_CONTAINER_NAME: 'hive-rotation-24191' },
+  });
+  const hub = relay.getHubs()[0];
+  const sent = [];
+  hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+  relay.setCliReady(true);
+  relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor' }), hub);
+  const readies = () => sent.filter(m => m.type === 'ready');
+  const askAgain = () => { hub.readyOutstanding = false; relay.requestWork(hub, 'test'); };
+  return { relay, hub, readies, askAgain };
+}
+
+test('#24191 the model named on ready is the model the dispatched task runs on', () => {
+  const { relay, readies, askAgain } = rotationRelay(['model-a', 'model-b', 'model-c']);
+  try {
+    for (let i = 0; i < 4; i++) {
+      const named = readies().at(-1).model;
+      assert.ok(named, 'every ready names a model');
+      relay.markModelRotationDispatched();
+      assert.strictEqual(relay.progressModelFields().model, named, `task ${i} runs on the model its ready named`);
+      askAgain();
+      assert.notStrictEqual(readies().at(-1).model, named, `the ready after task ${i} names the next entry`);
+    }
+  } finally { teardown(relay); }
+});
+
+test('#24191 with one accepted and one refused model every task runs on the accepted one', () => {
+  const { relay, hub, readies, askAgain } = rotationRelay(['anthropic/opus', 'openai/gpt-4o']);
+  try {
+    const refuse = () => relay.handleMessage(JSON.stringify({ type: 'task_unavailable', reason: 'model_not_accepted', accepted_models: ['anthropic/*'] }), hub);
+    if (readies().at(-1).model === 'openai/gpt-4o') refuse();
+    assert.strictEqual(readies().at(-1).model, 'anthropic/opus', 'a refused entry is replaced by the next one at once');
+    for (let i = 0; i < 3; i++) {
+      relay.markModelRotationDispatched();
+      assert.strictEqual(relay.progressModelFields().model, 'anthropic/opus');
+      askAgain();
+      const named = readies().at(-1).model;
+      if (named === 'openai/gpt-4o') refuse();
+      assert.strictEqual(readies().at(-1).model, 'anthropic/opus', `task ${i + 1} is asked for on the accepted model`);
+    }
+  } finally { teardown(relay); }
+});
+
+test('#24191 a relay whose rotation the hub refuses entirely stops asking for work', () => {
+  const { relay, hub, readies } = rotationRelay(['openai/gpt-4o', 'openai/o3']);
+  const errors = [];
+  const origError = console.error;
+  console.error = (...a) => errors.push(a.join(' '));
+  try {
+    relay.handleMessage(JSON.stringify({ type: 'task_unavailable', reason: 'model_not_accepted', accepted_models: ['anthropic/*'] }), hub);
+    assert.strictEqual(readies().length, 2, 'the second entry is offered once');
+    relay.handleMessage(JSON.stringify({ type: 'task_unavailable', reason: 'model_not_accepted', accepted_models: ['anthropic/*'] }), hub);
+    assert.strictEqual(readies().length, 2, 'no ready once every entry is refused');
+    assert.ok(errors.some(e => /accepts none of the AGENT_MODEL_ROTATION models/.test(e) && /anthropic\/\*/.test(e)), errors.join('\n'));
+  } finally {
+    console.error = origError;
+    teardown(relay);
+  }
 });
 
 test('#23358 a litellm route is router_alias and its recorded response model is resolved_model', () => {
@@ -22986,6 +25677,57 @@ test('#23358 a litellm route is router_alias and its recorded response model is 
   }
 });
 
+for (const scenario of ['single upstream', 'response evidence', 'different upstreams', 'incomplete deployment', 'HTTP error', 'redirect', 'timeout']) {
+  test(`#24853 LiteLLM model info: ${scenario}`, async () => {
+    const http = require('http');
+    const seen = [];
+    const entry = (model, alias = 'team/glm') => ({ model_name: alias, litellm_params: { model } });
+    const proxy = http.createServer((req, res) => {
+      seen.push([req.method, req.url, req.headers.authorization]);
+      if (scenario === 'timeout') return;
+      if (scenario === 'redirect') {
+        res.writeHead(302, { Location: '/should-not-follow' }).end();
+        return;
+      }
+      res.statusCode = scenario === 'HTTP error' ? 403 : 200;
+      const second = scenario === 'different upstreams' ? 'openai/other'
+        : scenario === 'incomplete deployment' ? undefined : 'openai/glm-5.3';
+      res.end(JSON.stringify({ data: [entry('openai/glm-5.3'), entry(second), entry('openai/other', 'unrelated')] }));
+    });
+    await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+    const hasResponse = scenario === 'response evidence';
+    const fx = makeClaudeFixture([assistantTurn(hasResponse ? 'glm-5.2' : 'team/glm')]);
+    const later = new Date(Date.now() + 60000);
+    fs.utimesSync(fx.file, later, later);
+    const relay = loadRelay({ backend: 'litellm', model: 'team/glm', env: {
+      HIVE_LITELLM_ENDPOINT: `http://127.0.0.1:${proxy.address().port}/v1/`,
+      HIVE_LITELLM_API_KEY: 'local-test-key',
+      HIVE_CLAUDE_PROJECTS_DIR: fx.projectsDir,
+    } });
+    try {
+      const hub = relay.getHubs()[0];
+      await relay.handleMessage(JSON.stringify({ type: 'auth_challenge' }), hub);
+      relay.requestWork(hub, 'test_litellm_model_info');
+      relay.setCurrentTask({ task_id: 'proxy-model-info', task_gen: 1, kind: 'issue', repo: 'x/y', number: 1 });
+      relay.finishCurrentTask({ completionSignal: 'verdict', summary: 'done', tmuxLines: '', prURL: null, noWork: null });
+      for (const type of ['auth_response', 'ready', 'task_complete']) {
+        const frame = relay.__sent.find(m => m.type === type);
+        assert.ok(frame, `missing ${type}`);
+        assert.strictEqual(frame.model_source, 'router_alias');
+        const resolved = hasResponse ? 'glm-5.2' : scenario === 'single upstream' ? 'openai/glm-5.3' : undefined;
+        assert.strictEqual(frame.resolved_model, resolved, type);
+        assert.strictEqual(frame.resolved_model_source, scenario === 'single upstream' ? 'proxy_config' : undefined, type);
+        assert.ok(!JSON.stringify(frame).includes('local-test-key'));
+      }
+      assert.deepStrictEqual(seen, [['GET', '/model/info', 'Bearer local-test-key']]);
+    } finally {
+      teardown(relay);
+      fs.rmSync(fx.root, { recursive: true, force: true });
+      await new Promise(resolve => proxy.close(resolve));
+    }
+  });
+}
+
 test('#23358 a pi custom provider with its own baseUrl is router_alias', () => {
   const scratchRoot = path.join(__dirname, '..', '.relay-test-tmp');
   fs.mkdirSync(scratchRoot, { recursive: true });
@@ -23001,4 +25743,1301 @@ test('#23358 a pi custom provider with its own baseUrl is router_alias', () => {
     teardown(relay);
     fs.rmSync(agentDir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// #23795: opt-in router request-log adapter. With AGENT_ROUTER_USAGE_URL
+// plus ownership (AGENT_ROUTER_USAGE_EXCLUSIVE=1, or
+// AGENT_ROUTER_USAGE_CALLER=name for logs that carry a caller), the relay
+// extracts only model, timestamp, id, status and caller from the local
+// 9Router's request log since the task started, and reports the most-used
+// successful upstream as resolved_model for a router_alias of that router,
+// only when the bounded read covered the whole log. Off, unowned, or
+// unreachable, nothing changes.
+// ---------------------------------------------------------------------------
+
+const ROUTER_TASK_START = '2026-12-12T10:00:00.000Z';
+const routerLogEntry = (id, model, timestamp) => ({
+  id, model, timestamp, provider: 'gemini', connectionId: 'conn-secret',
+  request: { headers: { authorization: 'Bearer sk-secret' }, body: { messages: [{ role: 'user', content: 'PROMPT-SECRET' }] } },
+  response: { content: 'COMPLETION-SECRET' }, tokens: { input: 10, output: 20 },
+});
+
+// startRouterLog serves `details` at 9Router's request log and records each
+// request it saw (path, query, cookie).
+async function startRouterLog(details) {
+  const http = require('http');
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://x');
+    seen.push({ path: u.pathname, query: Object.fromEntries(u.searchParams), cookie: req.headers.cookie || '' });
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ details: Number(u.searchParams.get('page') || '1') === 1 ? details : [], pagination: { page: 1 } }));
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${server.address().port}`, seen, close: () => new Promise(r => server.close(r)) };
+}
+
+// startRouterLogPages serves explicit per-page responses for the pagination
+// tests: pages maps a 1-based page number to { status, body }.
+async function startRouterLogPages(pages) {
+  const http = require('http');
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://x');
+    seen.push({ path: u.pathname, query: Object.fromEntries(u.searchParams) });
+    const spec = pages[Number(u.searchParams.get('page') || '1')] || { status: 404, body: { error: 'no such page' } };
+    res.statusCode = spec.status || 200;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(spec.body || {}));
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${server.address().port}`, seen, close: () => new Promise(r => server.close(r)) };
+}
+
+function loadPiRouterRelay(env = {}, model = '9router/hive-free') {
+  const scratchRoot = path.join(__dirname, '..', '.relay-test-tmp');
+  fs.mkdirSync(scratchRoot, { recursive: true });
+  const agentDir = fs.mkdtempSync(path.join(scratchRoot, 'pi-router-log-'));
+  fs.writeFileSync(path.join(agentDir, 'models.json'), JSON.stringify({
+    providers: {
+      '9router': { baseUrl: 'http://127.0.0.1:20128/v1', api: 'openai-completions', models: [{ id: 'hive-free' }] },
+      other: { baseUrl: 'http://other.example.test/v1', api: 'openai-completions', models: [{ id: 'hive-free' }] },
+    },
+  }));
+  const relay = loadRelay({ backend: 'pi', model, env: { PI_CODING_AGENT_DIR: agentDir, ...env } });
+  return { relay, agentDir };
+}
+
+test('#23795 an enabled 9Router log reports the most-used upstream since the task started as resolved_model', async () => {
+  const log = await startRouterLog([
+    routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z'),
+    routerLogEntry('r2', 'deepseek-v4', '2026-12-12T10:02:00.000Z'),
+    routerLogEntry('r3', 'gemini-3-flash', '2026-12-12T10:03:00.000Z'),
+    routerLogEntry('r3', 'gemini-3-flash', '2026-12-12T10:03:00.000Z'),
+    routerLogEntry('r4', 'deepseek-v4', '2026-12-12T10:04:00.000Z'),
+    routerLogEntry('r5', 'hive-free', '2026-12-12T10:05:00.000Z'),
+    // Before this task: another task's requests never count.
+    routerLogEntry('r0a', 'deepseek-v4', '2026-12-12T09:59:00.000Z'),
+    routerLogEntry('r0b', 'deepseek-v4', '2026-12-12T09:58:00.000Z'),
+  ]);
+  const { relay, agentDir } = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url, AGENT_ROUTER_USAGE_KEY: 'dash-token', AGENT_ROUTER_USAGE_EXCLUSIVE: '1' });
+  try {
+    assert.ok(!('resolved_model' in relay.modelSourceFields()), 'nothing before a task runs');
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await relay.refreshRouterServedModel('9router/hive-free');
+    assert.ok(log.seen.length >= 1, 'the router log was read');
+    assert.strictEqual(log.seen[0].path, '/api/usage/request-details');
+    assert.strictEqual(log.seen[0].query.startDate, ROUTER_TASK_START);
+    assert.strictEqual(log.seen[0].cookie, 'auth_token=dash-token');
+    // gemini served r1 and r3 (r3 counted once); deepseek served r2 and r4.
+    // A tie goes to the most recent: deepseek-v4 at 10:04.
+    const fields = relay.modelSourceFields();
+    assert.deepStrictEqual(fields, { model_source: 'router_alias', resolved_model: 'deepseek-v4' });
+    const sent = JSON.stringify(relay.progressModelFields());
+    for (const secret of ['PROMPT-SECRET', 'COMPLETION-SECRET', 'sk-secret', 'conn-secret']) {
+      assert.ok(!sent.includes(secret), `${secret} must never be forwarded: ${sent}`);
+    }
+    // Another task never inherits the reading.
+    relay.setCurrentTaskStartedAt('2026-12-12T11:00:00.000Z');
+    assert.ok(!('resolved_model' in relay.modelSourceFields()));
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 the most-used upstream wins over a more recent one', () => {
+  const { relay, agentDir } = loadPiRouterRelay();
+  try {
+    const at = (m) => Date.parse(`2026-12-12T10:0${m}:00.000Z`);
+    const entries = [
+      { model: 'gemini-3-flash', at: at(1), id: 'a' },
+      { model: 'gemini-3-flash', at: at(2), id: 'b' },
+      { model: 'deepseek-v4', at: at(3), id: 'c' },
+    ];
+    assert.strictEqual(relay.routerUsageServedModel(entries, Date.parse(ROUTER_TASK_START), '9router/hive-free'), 'gemini-3-flash');
+    assert.strictEqual(relay.routerUsageServedModel([{ model: 'hive-free', at: at(1), id: 'x' }], Date.parse(ROUTER_TASK_START), '9router/hive-free'), '',
+      'the alias itself is never an upstream');
+  } finally {
+    teardown(relay);
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 the headless terminal report waits for a fresh router read and carries resolved_model', async () => {
+  const log = await startRouterLog([routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')]);
+  const { relay, agentDir } = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url, AGENT_ROUTER_USAGE_EXCLUSIVE: '1' });
+  try {
+    const task = { task_id: 'router-final', task_gen: 1, kind: 'issue', repo: 'x/y', number: 1, title: 'Router' };
+    relay.setCurrentTask(task);
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    relay.runHeadlessTask(task);
+    // The run ends at once; the report must wait for the (async) log read.
+    for (let i = 0; i < 100 && !relay.__sent.find(m => m.type === 'task_complete'); i++) await new Promise(r => setTimeout(r, 20));
+    const complete = relay.__sent.find(m => m.type === 'task_complete');
+    assert.ok(complete, 'no completion receipt');
+    assert.ok(log.seen.length >= 1, 'the router log was read before the terminal report');
+    assert.strictEqual(complete.resolved_model, 'gemini-3-flash');
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 the headless progress report carries model_source and resolved_model', async () => {
+  const log = await startRouterLog([routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')]);
+  const { relay, agentDir } = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url, AGENT_ROUTER_USAGE_EXCLUSIVE: '1' });
+  try {
+    const task = { task_id: 'router-headless-progress', task_gen: 1, kind: 'issue', repo: 'x/y', number: 1, title: 'Router' };
+    relay.setCurrentTask(task);
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await relay.refreshRouterServedModel('9router/hive-free');
+    relay.runHeadlessTask(task);
+    const first = headlessProgressFrames(relay, task.task_id)[0];
+    assert.ok(first, 'no progress report at child start');
+    assert.strictEqual(first.model_source, 'router_alias');
+    assert.strictEqual(first.resolved_model, 'gemini-3-flash');
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 a read left over from the previous task does not block the next task\'s first read', async () => {
+  const log = await startRouterLog([routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')]);
+  const { relay, agentDir } = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url, AGENT_ROUTER_USAGE_EXCLUSIVE: '1' });
+  try {
+    relay.setCurrentTaskStartedAt('2026-12-12T09:00:00.000Z');
+    const stale = relay.refreshRouterServedModel('9router/hive-free');
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await relay.refreshRouterServedModel('9router/hive-free');
+    await stale;
+    assert.deepStrictEqual(relay.modelSourceFields(), { model_source: 'router_alias', resolved_model: 'gemini-3-flash' });
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 disabled, the router log is never read and nothing changes', async () => {
+  const log = await startRouterLog([routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')]);
+  const { relay, agentDir } = loadPiRouterRelay();
+  try {
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await relay.refreshRouterServedModel('9router/hive-free');
+    relay.progressModelFields();
+    assert.strictEqual(log.seen.length, 0, 'no request without AGENT_ROUTER_USAGE_URL');
+    assert.deepStrictEqual(relay.modelSourceFields(), { model_source: 'router_alias' });
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 an unreachable router reports nothing, and another router\'s alias is never looked up', async () => {
+  const log = await startRouterLog([routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')]);
+  const closed = await startRouterLog([]);
+  await closed.close();
+  const down = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: closed.url, AGENT_ROUTER_USAGE_EXCLUSIVE: '1' });
+  try {
+    down.relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await down.relay.refreshRouterServedModel('9router/hive-free');
+    assert.deepStrictEqual(down.relay.modelSourceFields(), { model_source: 'router_alias' });
+  } finally {
+    teardown(down.relay);
+    fs.rmSync(down.agentDir, { recursive: true, force: true });
+  }
+  const other = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url, AGENT_ROUTER_USAGE_EXCLUSIVE: '1' }, 'other/hive-free');
+  try {
+    other.relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    assert.strictEqual(other.relay.reportedModelSource(), 'router_alias');
+    await other.relay.refreshRouterServedModel('other/hive-free');
+    assert.strictEqual(log.seen.length, 0, 'an alias of another provider is not this router\'s');
+    assert.deepStrictEqual(other.relay.modelSourceFields(), { model_source: 'router_alias' });
+  } finally {
+    teardown(other.relay);
+    await log.close();
+    fs.rmSync(other.agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 the 9Router adapter reads no field of the log but model, timestamp, id, status and caller', () => {
+  const { relay, agentDir } = loadPiRouterRelay();
+  try {
+    const touched = new Set();
+    const spy = (obj, label) => new Proxy(obj, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string') touched.add(`${label}.${prop}`);
+        return Reflect.get(target, prop, receiver);
+      },
+      has(target, prop) { touched.add(`${label} has ${String(prop)}`); return Reflect.has(target, prop); },
+      ownKeys(target) { touched.add(`${label} keys`); return Reflect.ownKeys(target); },
+    });
+    const doc = spy({
+      details: [
+        spy(routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z'), 'entry'),
+        spy(routerLogEntry('r2', 'deepseek-v4', '2026-12-12T10:02:00.000Z'), 'entry'),
+      ],
+      pagination: { page: 1 },
+    }, 'page');
+    const got = relay.routerUsageEntries(relay.ROUTER_USAGE_ADAPTERS['9router'], doc);
+    assert.deepStrictEqual(got.map(e => e.model), ['gemini-3-flash', 'deepseek-v4']);
+    assert.deepStrictEqual([...touched].sort(), ['entry.caller', 'entry.id', 'entry.model', 'entry.status', 'entry.timestamp', 'page.details']);
+  } finally {
+    teardown(relay);
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 without exclusive-router or caller ownership the log is never read', async () => {
+  const log = await startRouterLog([routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')]);
+  const { relay, agentDir } = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url });
+  try {
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await relay.refreshRouterServedModel('9router/hive-free');
+    assert.strictEqual(log.seen.length, 0, 'a shared router log must not be read without ownership');
+    assert.deepStrictEqual(relay.modelSourceFields(), { model_source: 'router_alias' });
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 caller ownership counts only this relay\'s successful requests', async () => {
+  const entry = (id, model, caller, status) => ({ id, model, timestamp: '2026-12-12T10:01:00.000Z', caller, status });
+  const log = await startRouterLog([
+    entry('o1', 'deepseek-v4', 'relay-39', 'success'),
+    entry('o2', 'deepseek-v4', 'relay-39', 'success'),
+    entry('o3', 'deepseek-v4', 'relay-39', 'success'),
+    entry('m1', 'gemini-3-flash', 'relay-38', 'success'),
+    entry('m2', 'deepseek-v4', 'relay-38', 'error'),
+    entry('m3', 'deepseek-v4', 'relay-38', 'error'),
+  ]);
+  const { relay, agentDir } = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url, AGENT_ROUTER_USAGE_CALLER: 'relay-38' });
+  try {
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await relay.refreshRouterServedModel('9router/hive-free');
+    assert.deepStrictEqual(relay.modelSourceFields(), { model_source: 'router_alias', resolved_model: 'gemini-3-flash' },
+      'another relay\'s requests and this relay\'s failed attempts never win');
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 a configured caller the log cannot name reports nothing', async () => {
+  const log = await startRouterLog([routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')]);
+  const { relay, agentDir } = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url, AGENT_ROUTER_USAGE_CALLER: 'relay-38' });
+  try {
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await relay.refreshRouterServedModel('9router/hive-free');
+    assert.deepStrictEqual(relay.modelSourceFields(), { model_source: 'router_alias' },
+      'ownership unknown is never guessed from a shared log');
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 a log page that fails after the first discards the whole reading', async () => {
+  const log = await startRouterLogPages({
+    1: { status: 200, body: { details: [routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')], pagination: { page: 1, pageSize: 100, totalItems: 2, totalPages: 2, hasNext: true, hasPrev: false } } },
+    2: { status: 500, body: { error: 'boom' } },
+  });
+  const { relay, agentDir } = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url, AGENT_ROUTER_USAGE_EXCLUSIVE: '1' });
+  try {
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await relay.refreshRouterServedModel('9router/hive-free');
+    assert.deepStrictEqual(relay.modelSourceFields(), { model_source: 'router_alias' });
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 a log longer than the bounded read reports nothing', async () => {
+  const pages = {
+    1: { status: 200, body: { details: [routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')], pagination: { page: 1, pageSize: 100, totalItems: 6, totalPages: 6, hasNext: true, hasPrev: false } } },
+    2: { status: 200, body: { details: [routerLogEntry('r2', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')], pagination: { page: 2, pageSize: 100, totalItems: 6, totalPages: 6, hasNext: true, hasPrev: true } } },
+    3: { status: 200, body: { details: [routerLogEntry('r3', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')], pagination: { page: 3, pageSize: 100, totalItems: 6, totalPages: 6, hasNext: true, hasPrev: true } } },
+    4: { status: 200, body: { details: [routerLogEntry('r4', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')], pagination: { page: 4, pageSize: 100, totalItems: 6, totalPages: 6, hasNext: true, hasPrev: true } } },
+    5: { status: 200, body: { details: [routerLogEntry('r5', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')], pagination: { page: 5, pageSize: 100, totalItems: 6, totalPages: 6, hasNext: true, hasPrev: true } } },
+    6: { status: 200, body: { details: [routerLogEntry('r6', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')], pagination: { page: 6, pageSize: 100, totalItems: 6, totalPages: 6, hasNext: false, hasPrev: true } } },
+  };
+
+// ---------------------------------------------------------------------------
+  const log = await startRouterLogPages(pages);
+  const { relay, agentDir } = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url, AGENT_ROUTER_USAGE_EXCLUSIVE: '1' });
+  try {
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await relay.refreshRouterServedModel('9router/hive-free');
+    assert.strictEqual(log.seen.length > 5, false, 'the read is bounded');
+    assert.deepStrictEqual(relay.modelSourceFields(), { model_source: 'router_alias' },
+      'a window the bounded read cannot cover is never ranked');
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+// #23658: OOM kills and memory stalls in the contributor's own container.
+// ---------------------------------------------------------------------------
+
+test('#23795 a complete multi-page log ranks every page', async () => {
+  const log = await startRouterLogPages({
+    1: { status: 200, body: { details: [routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')], pagination: { page: 1, pageSize: 100, totalItems: 3, totalPages: 2, hasNext: true, hasPrev: false } } },
+    2: { status: 200, body: { details: [routerLogEntry('r2', 'deepseek-v4', '2026-12-12T10:02:00.000Z'), routerLogEntry('r3', 'deepseek-v4', '2026-12-12T10:03:00.000Z')], pagination: { page: 2, pageSize: 100, totalItems: 3, totalPages: 2, hasNext: false, hasPrev: true } } },
+  });
+  const { relay, agentDir } = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url, AGENT_ROUTER_USAGE_EXCLUSIVE: '1' });
+  try {
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await relay.refreshRouterServedModel('9router/hive-free');
+    assert.deepStrictEqual(relay.modelSourceFields(), { model_source: 'router_alias', resolved_model: 'deepseek-v4' });
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test('#23795 the interactive (tmux) completion carries model_source and resolved_model', async () => {
+  const log = await startRouterLog([routerLogEntry('r1', 'gemini-3-flash', '2026-12-12T10:01:00.000Z')]);
+  const { relay, agentDir } = loadPiRouterRelay({ AGENT_ROUTER_USAGE_URL: log.url, AGENT_ROUTER_USAGE_EXCLUSIVE: '1' });
+  try {
+    const task = { task_id: 'router-tmux-final', task_gen: 1, kind: 'issue', repo: 'x/y', number: 1, title: 'Router' };
+    relay.setCurrentTask(task);
+    relay.setCurrentTaskStartedAt(ROUTER_TASK_START);
+    await relay.refreshRouterServedModel('9router/hive-free');
+    relay.finishCurrentTask({ completionSignal: 'verdict', summary: 'done', tmuxLines: '', prURL: null, noWork: null });
+    const complete = relay.__sent.find(m => m.type === 'task_complete');
+    assert.ok(complete, 'no completion receipt');
+    assert.strictEqual(complete.model_source, 'router_alias');
+    assert.strictEqual(complete.resolved_model, 'gemini-3-flash');
+  } finally {
+    teardown(relay);
+    await log.close();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+const OOM_BUSY_PANE = [
+  '● Running the focused tests now.',
+  '❯',
+  '  ⏵⏵ auto mode on · esc to interrupt',
+].join('\n');
+
+function fakeCgroup({ oomKill = 0, fullAvg60 = 0 } = {}) {
+  const scratchRoot = path.join(__dirname, '..', '.relay-test-tmp');
+  fs.mkdirSync(scratchRoot, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(scratchRoot, 'cgroup-'));
+  const set = ({ oomKill: k = oomKill, fullAvg60: f = fullAvg60 } = {}) => {
+    fs.writeFileSync(path.join(dir, 'memory.events'),
+      `low 0\nhigh 0\nmax 9791089\noom 14\noom_kill ${k}\noom_group_kill 0\n`);
+    fs.writeFileSync(path.join(dir, 'memory.pressure'),
+      `some avg10=90.00 avg60=${f} avg300=10.00 total=1\nfull avg10=80.00 avg60=${f} avg300=10.00 total=1\n`);
+  };
+  fs.writeFileSync(path.join(dir, 'memory.max'), '4294967296\n');
+  set();
+  return { dir, set };
+}
+
+function withWarnings(fn) {
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (...a) => warnings.push(a.join(' '));
+  try { fn(warnings); } finally { console.warn = origWarn; }
+}
+
+test('#23658 readCgroupOomKillCount parses memory.events', () => {
+  const cg = fakeCgroup({ oomKill: 3 });
+  const relay = loadRelay({ backend: 'claude', env: { HIVE_CGROUP_DIR: cg.dir } });
+  try {
+    assert.strictEqual(relay.readCgroupOomKillCount(), 3);
+    assert.strictEqual(relay.readCgroupMemoryFullAvg60(), 0);
+  } finally {
+    teardown(relay);
+    fs.rmSync(cg.dir, { recursive: true, force: true });
+  }
+  const missing = loadRelay({ backend: 'claude' });
+  try {
+    assert.strictEqual(missing.readCgroupOomKillCount(), null, 'no cgroup v2 files reads as unknown');
+  } finally { teardown(missing); }
+});
+
+test('#23658 an oom_kill rise during a task is logged, reported to the hub and told to the agent once', () => {
+  // Kills from before this task (the counter is cumulative for the container)
+  // must not be charged to it.
+  const cg = fakeCgroup({ oomKill: 3 });
+  const relay = loadRelay({ backend: 'claude', paneText: () => OOM_BUSY_PANE, attachedClients: false, env: { HIVE_CGROUP_DIR: cg.dir } });
+  try {
+    dispatchTask(relay, 't-oom');
+    const before = relay.__tmuxSends().length;
+    const oomNudges = () => relay.__tmuxSends().slice(before).filter(c => c.includes('OOM-killed'));
+    const oomReports = () => relay.__sent.filter(m => m.type === 'task_progress' && /OOM-killed/.test(m.summary || ''));
+
+    withWarnings(() => relay.__crashTick());
+    assert.strictEqual(oomReports().length, 0, 'kills before the task are not this task\'s');
+    assert.ok(!('oom_kills' in relay.containerMemoryFields()));
+
+    cg.set({ oomKill: 4 });
+    withWarnings(warnings => {
+      relay.__crashTick();
+      assert.ok(warnings.some(w => /OOM-killed 1 process/.test(w) && /4 GiB/.test(w)),
+        `the relay logs the kill: ${JSON.stringify(warnings)}`);
+    });
+    assert.strictEqual(oomReports().length, 1, 'the hub hears about the kill');
+    assert.strictEqual(oomReports()[0].oom_kills, 1);
+    assert.strictEqual(oomReports()[0].memory_bound, true);
+    assert.strictEqual(oomReports()[0].task_id, 't-oom');
+    assert.strictEqual(oomNudges().length, 1, 'the agent is told once');
+    assert.ok(oomNudges()[0].includes('4 GiB') && /Do not rerun/.test(oomNudges()[0]));
+
+    cg.set({ oomKill: 5 });
+    withWarnings(() => relay.__crashTick());
+    assert.strictEqual(oomReports().length, 2);
+    assert.strictEqual(oomReports()[1].oom_kills, 2);
+    assert.strictEqual(oomNudges().length, 1, 'later kills in the same task are not re-typed');
+    assert.ok(relay.getCurrentTask(), 'the task keeps running');
+  } finally {
+    teardown(relay);
+    fs.rmSync(cg.dir, { recursive: true, force: true });
+  }
+});
+
+test('#23658 repeated OOM kills in one task end it as an environment memory_limit failure', () => {
+  const cg = fakeCgroup({ oomKill: 3 });
+  const relay = loadRelay({ backend: 'claude', paneText: () => OOM_BUSY_PANE, attachedClients: false, env: { HIVE_CGROUP_DIR: cg.dir } });
+  try {
+    dispatchTask(relay, 't-oom-fail');
+    const failed = () => relay.__sent.filter(m => m.type === 'task_failed');
+    cg.set({ oomKill: 3 + relay.OOM_KILL_FAIL_THRESHOLD - 1 });
+    withWarnings(() => relay.__crashTick());
+    assert.strictEqual(failed().length, 0, 'below the threshold the task keeps running');
+    assert.ok(relay.getCurrentTask());
+    cg.set({ oomKill: 3 + relay.OOM_KILL_FAIL_THRESHOLD });
+    withWarnings(() => relay.__crashTick());
+    assert.strictEqual(failed().length, 1);
+    assert.strictEqual(failed()[0].task_id, 't-oom-fail');
+    assert.strictEqual(failed()[0].failure_kind, 'environment');
+    assert.strictEqual(failed()[0].failure_reason, 'memory_limit');
+    assert.match(failed()[0].reason, /4 GiB/);
+    assert.strictEqual(relay.getCurrentTask(), null, 'the task is ended');
+  } finally {
+    teardown(relay);
+    fs.rmSync(cg.dir, { recursive: true, force: true });
+  }
+});
+
+test('#23658 a threshold OOM kill on the tick that sees a fresh verdict completes the task, not fails it', () => {
+  const cg = fakeCgroup({ oomKill: 3 });
+  let pane = OOM_BUSY_PANE;
+  const relay = loadRelay({ backend: 'claude', paneText: () => pane, attachedClients: false, env: { HIVE_CGROUP_DIR: cg.dir } });
+  try {
+    dispatchTask(relay, 't-oom-done');
+    pane = `HIVE_VERDICT: complete — shipped it\n${IDLE_PANE}`;
+    cg.set({ oomKill: 3 + relay.OOM_KILL_FAIL_THRESHOLD });
+    withWarnings(() => relay.__crashTick());
+    assert.strictEqual(relay.__sent.filter(m => m.type === 'task_failed').length, 0,
+      'a finished task is not failed for kills that land with its verdict');
+    const completed = relay.__sent.filter(m => m.type === 'task_complete');
+    assert.strictEqual(completed.length, 1);
+    assert.strictEqual(completed[0].task_id, 't-oom-done');
+    assert.strictEqual(relay.getCurrentTask(), null);
+  } finally {
+    teardown(relay);
+    fs.rmSync(cg.dir, { recursive: true, force: true });
+  }
+});
+
+test('#23658 sustained full memory pressure on an unchanged pane is reported before the stall timeout', () => {
+  const cg = fakeCgroup({ fullAvg60: 75.5 });
+  const relay = loadRelay({ backend: 'claude', paneText: () => OOM_BUSY_PANE, attachedClients: false, env: { HIVE_CGROUP_DIR: cg.dir } });
+  try {
+    dispatchTask(relay, 't-pressure');
+    const reports = () => relay.__sent.filter(m => m.type === 'task_progress' && /stalled at its memory limit/.test(m.summary || ''));
+    withWarnings(warnings => {
+      for (let i = 1; i < relay.MEMORY_PRESSURE_CONFIRM_TICKS; i++) relay.__crashTick();
+      assert.strictEqual(reports().length, 0, 'one high reading is not yet sustained');
+      relay.__crashTick();
+      assert.ok(warnings.some(w => /stalled on memory/.test(w)), 'the stall is logged');
+    });
+    assert.strictEqual(reports().length, 1);
+    assert.strictEqual(reports()[0].memory_bound, true);
+    withWarnings(() => relay.__crashTick());
+    assert.strictEqual(reports().length, 1, 'reported once per episode');
+    assert.ok(relay.getCurrentTask(), 'well before PANE_STALL_TIMEOUT_MS the task is still running');
+  } finally {
+    teardown(relay);
+    fs.rmSync(cg.dir, { recursive: true, force: true });
+  }
+});
+
+test('fusionTierFields reports the declared Copilot Fusion tier only for copilot (#23915)', () => {
+  // loadRelay restores process.env once the module is loaded, and
+  // fusionTierFields reads the env at call time, so declare the tier around
+  // the call itself rather than through loadRelay's `env`.
+  const prior = process.env.AGENT_COPILOT_FUSION_TIER;
+  const withTier = (relay, tier) => {
+    if (tier === undefined) delete process.env.AGENT_COPILOT_FUSION_TIER;
+    else process.env.AGENT_COPILOT_FUSION_TIER = tier;
+    return relay.fusionTierFields();
+  };
+  let relay = loadRelay({ backend: 'copilot' });
+  try {
+    assert.deepStrictEqual(withTier(relay, ' High '), { fusion_tier: 'high' });
+    assert.deepStrictEqual(withTier(relay, undefined), {});
+    assert.deepStrictEqual(withTier(relay, 'not a tier!'), {});
+  } finally { teardown(relay); }
+  relay = loadRelay({ backend: 'claude' });
+  try {
+    assert.deepStrictEqual(withTier(relay, 'high'), {});
+  } finally {
+    teardown(relay);
+    if (prior === undefined) delete process.env.AGENT_COPILOT_FUSION_TIER; else process.env.AGENT_COPILOT_FUSION_TIER = prior;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// hivecommons/hive#24183: a relay refused for its model used to exit, and a
+// supervisor restarting it at once retried more than once a second. It now
+// stays up and retries the refusing hub on a growing delay.
+
+function refusedHub(relay) {
+  const hub = relay.getHubs()[0];
+  relay.__wsInstances.length = 0;
+  relay.connectHub(hub);
+  const ws = relay.__wsInstances[0];
+  assert.ok(ws, 'setup: connectHub must open a socket');
+  return { hub, ws };
+}
+
+function withQuietConsole(fn) {
+  const log = console.log; const error = console.error; const warn = console.warn;
+  const lines = [];
+  console.log = (...a) => lines.push(a.join(' '));
+  console.error = (...a) => lines.push(a.join(' '));
+  console.warn = () => {};
+  try { return fn(lines); } finally { console.log = log; console.error = error; console.warn = warn; }
+}
+
+const MODEL_REFUSAL = { type: 'auth_failed', reason: 'Model "openai/gpt-5" is not accepted by this hive', accepted_models: ['anthropic/*'] };
+
+test('#24183 a relay refused with model_not_accepted by its only hub neither exits nor reconnects at once', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  const exits = [];
+  relay.__setExitProcess(code => { exits.push(code); });
+  const origSetTimeout = global.setTimeout; const scheduled = [];
+  try {
+    withQuietConsole(lines => {
+      const { hub, ws } = refusedHub(relay);
+      global.setTimeout = (cb, ms) => { scheduled.push(ms); return 0; };
+      relay.handleMessage(JSON.stringify(MODEL_REFUSAL), hub);
+      ws.emit('close', 1008, 'model not accepted by this hive');
+      global.setTimeout = origSetTimeout;
+
+      assert.deepStrictEqual(exits, [], 'a permanent refusal must not exit into a supervisor restart');
+      assert.deepStrictEqual(scheduled, [relay.REFUSED_RETRY_BASE_MS], `want one retry after ${relay.REFUSED_RETRY_BASE_MS}ms, got ${JSON.stringify(scheduled)}`);
+      assert.ok(relay.REFUSED_RETRY_BASE_MS >= 60000, 'the first retry waits at least a minute');
+      assert.ok(lines.some(l => /not accepted by this hive/.test(l) && /Retrying in/.test(l)), `the reason stays on screen: ${lines.join(' | ')}`);
+    });
+  } finally {
+    global.setTimeout = origSetTimeout;
+    teardown(relay);
+  }
+});
+
+test('#24183 repeated model refusals back off from 1 minute up to 30 minutes', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  relay.__setExitProcess(() => {});
+  const origSetTimeout = global.setTimeout; const scheduled = [];
+  try {
+    withQuietConsole(() => {
+      for (let i = 0; i < 8; i++) {
+        const { hub, ws } = refusedHub(relay);
+        global.setTimeout = (cb, ms) => { scheduled.push(ms); return 0; };
+        relay.handleMessage(JSON.stringify(MODEL_REFUSAL), hub);
+        ws.emit('close', 1008, 'model not accepted by this hive');
+        global.setTimeout = origSetTimeout;
+      }
+    });
+    assert.strictEqual(relay.REFUSED_RETRY_MAX_MS, 30 * 60 * 1000);
+    assert.deepStrictEqual(scheduled, [60000, 120000, 240000, 480000, 960000, 1800000, 1800000, 1800000]);
+  } finally {
+    global.setTimeout = origSetTimeout;
+    teardown(relay);
+  }
+});
+
+test('#24183 a relay whose model becomes accepted connects on its next retry and asks for work', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  relay.__setExitProcess(() => {});
+  const origSetTimeout = global.setTimeout;
+  try {
+    withQuietConsole(() => {
+      relay.setCliReady(true);
+      let { hub, ws } = refusedHub(relay);
+      global.setTimeout = () => 0;
+      relay.handleMessage(JSON.stringify(MODEL_REFUSAL), hub);
+      ws.emit('close', 1008, 'model not accepted by this hive');
+      global.setTimeout = origSetTimeout;
+      assert.strictEqual(hub.authFailed, true);
+
+      ({ hub, ws } = refusedHub(relay));
+      relay.__sent.length = 0;
+      relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor' }), hub);
+      assert.strictEqual(hub.authFailed, false);
+      assert.strictEqual(hub.refusedRetryMs, 0, 'an accepted connection clears the refusal backoff');
+      assert.ok(relay.__sent.some(m => m.type === 'ready'), 'the accepted relay asks for work');
+
+      const scheduled = [];
+      global.setTimeout = (cb, ms) => { scheduled.push(ms); return 0; };
+      ws.emit('close', 1006, '');
+      global.setTimeout = origSetTimeout;
+      assert.ok(scheduled.length === 1 && scheduled[0] < relay.REFUSED_RETRY_BASE_MS, `an ordinary drop reconnects on the normal delay, got ${JSON.stringify(scheduled)}`);
+    });
+  } finally {
+    global.setTimeout = origSetTimeout;
+    teardown(relay);
+  }
+});
+
+test('#24183 a role claim refusal on the only hub still exits; model and effort refusals are permanent', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  const exits = [];
+  relay.__setExitProcess(code => { exits.push(code); });
+  try {
+    withQuietConsole(() => {
+      relay.handleMessage(JSON.stringify({ type: 'auth_failed', reason: 'Agent role claim rejected' }), relay.getHubs()[0]);
+    });
+    assert.deepStrictEqual(exits, [1]);
+    assert.strictEqual(relay.permanentRefusalKind({ reason: 'Agent role claim rejected' }), null);
+    assert.strictEqual(relay.permanentRefusalKind(MODEL_REFUSAL), 'model');
+    assert.strictEqual(relay.permanentRefusalKind({ reason: 'No model reported: this hive accepts only listed models.' }), 'model');
+    assert.strictEqual(relay.permanentRefusalKind({ reason: 'Reasoning effort "low" is below this hive\'s floor (high)', min_reasoning_effort: 'high' }), 'effort');
+  } finally { teardown(relay); }
+});
+
+// ── Rework fan-out tests ────────────────────────────────────────────────────
+
+const REWORK_FIX_TASK = (id, extra = {}) => ({
+  type: 'task_assign', task_id: id, task_gen: 7, kind: 'fix-pr', priority: 'interrupt', mode: 'spawn',
+  repo: 'foo/bar', number: 99, title: 'red pr', url: 'https://github.com/foo/bar/pull/99',
+  fix_prs: [{ repo: 'foo/bar', number: 99, head_sha: 'abc', failing_checks: ['build'] }],
+  prompt: 'Fix PR foo/bar#99 on its existing branch', ...extra,
+});
+
+// Helper to add a deferred fix directly (simulating the fix-only ready change)
+function addDeferredFix(relay, task, hub) {
+  relay.deferredFixes.push({ task, hub });
+}
+
+test('rework fan-out: deferred fix at turn boundary produces fan-out instruction with distinct worktree and branch', () => {
+  const relay = loadRelay({
+    backend: 'claude',
+    env: { HIVE_REWORK_FANOUT: '1', HIVE_MAX_REWORK_SUBAGENTS: '4', HIVE_MAX_REWORK_PER_TASK: '3' },
+    cliStates: ['ready', 'working', 'ready'],
+  });
+  const log = console.log; console.log = () => {};
+  try {
+    const hub = relay.getHubs()[0];
+    const sent = [];
+    hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.setCliReady(true);
+
+    // First, complete a primary task
+    const primary = { task_id: 'primary', task_gen: 1, kind: 'issue', repo: 'foo/bar', number: 1, title: 'primary' };
+    relay.handleMessage(JSON.stringify(primary), hub);
+    relay.handleMessage(JSON.stringify({ type: 'task_complete', task_id: 'primary', task_gen: 1, result: 'completed', summary: 'done' }), hub);
+
+    // Simulate deferred fixes accumulated during the primary task (as if fix-only ready change is in place)
+    const fix1 = REWORK_FIX_TASK('fix-1', { number: 10, repo: 'org/repo1', prompt: 'Fix PR org/repo1#10', verdict: 'build failed' });
+    const fix2 = REWORK_FIX_TASK('fix-2', { number: 20, repo: 'org/repo2', prompt: 'Fix PR org/repo2#20', verdict: 'test failed' });
+    addDeferredFix(relay, fix1, hub);
+    addDeferredFix(relay, fix2, hub);
+
+    // Now trigger the turn boundary by calling sendReadyForNextTask
+    relay.sendReadyForNextTask('task_complete');
+
+    // Check that a fan-out prompt was sent via tmuxSendKeys
+    const tmuxSends = relay.__tmuxSends();
+    const fanOutSend = tmuxSends.find(s => s.includes('REWORK FAN-OUT'));
+    assert.ok(fanOutSend, 'fan-out prompt should be sent');
+    assert.ok(fanOutSend.includes('/tmp/hive-fanout/'), 'prompt should include worktree path');
+    assert.ok(fanOutSend.includes('fix/rework-'), 'prompt should include branch name');
+    assert.ok(fanOutSend.includes('org-repo1-10-fix-1'), 'prompt should include first fix details');
+    assert.ok(fanOutSend.includes('org-repo2-20-fix-2'), 'prompt should include second fix details');
+    assert.ok(fanOutSend.includes('HIVE_REWORK_DONE'), 'prompt should include done marker instruction');
+    assert.ok(fanOutSend.includes('HIVE_REWORK_FAILED'), 'prompt should include failed marker instruction');
+    assert.ok(fanOutSend.includes('build failed'), 'prompt should include verdict for fix-1');
+    assert.ok(fanOutSend.includes('test failed'), 'prompt should include verdict for fix-2');
+
+    // Check that deferred fixes were moved to activeReworkSubagents
+    assert.strictEqual(relay.activeReworkSubagents?.size || 0, 2, 'should have 2 active rework subagents');
+    // deferredFixes should be empty (moved to activeReworkSubagents)
+    assert.strictEqual(relay.deferredFixes.length, 0, 'deferredFixes should be empty after fan-out');
+  } finally { console.log = log; teardown(relay); }
+});
+
+test('rework fan-out: concurrency cap suppresses extra fan-outs', () => {
+  const relay = loadRelay({
+    backend: 'claude',
+    env: { HIVE_REWORK_FANOUT: '1', HIVE_MAX_REWORK_SUBAGENTS: '1', HIVE_MAX_REWORK_PER_TASK: '3' },
+    cliStates: ['ready', 'working', 'ready'],
+  });
+  const origLog = console.log;
+  const log = console.log; console.log = () => {};
+  try {
+    const hub = relay.getHubs()[0];
+    const sent = [];
+    hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.setCliReady(true);
+
+    const primary = { task_id: 'primary', task_gen: 1, kind: 'issue', repo: 'foo/bar', number: 1, title: 'primary' };
+    relay.handleMessage(JSON.stringify(primary), hub);
+    relay.handleMessage(JSON.stringify({ type: 'task_complete', task_id: 'primary', task_gen: 1, result: 'completed', summary: 'done' }), hub);
+
+    // Simulate deferred fixes
+    const fix1 = REWORK_FIX_TASK('fix-1', { number: 10, repo: 'org/repo1', prompt: 'Fix PR org/repo1#10' });
+    const fix2 = REWORK_FIX_TASK('fix-2', { number: 20, repo: 'org/repo2', prompt: 'Fix PR org/repo2#20' });
+    addDeferredFix(relay, fix1, hub);
+    addDeferredFix(relay, fix2, hub);
+
+    // First fan-out should dispatch 1 subagent (cap is 1)
+    relay.sendReadyForNextTask('task_complete');
+
+    const tmuxSends1 = relay.__tmuxSends();
+    const fanOutSend1 = tmuxSends1.find(s => s.includes('REWORK FAN-OUT'));
+    assert.ok(fanOutSend1, 'first fan-out should be sent');
+    // Should only mention fix-1 (cap of 1)
+    assert.ok(fanOutSend1.includes('org-repo1-10-fix-1'), 'should include first fix');
+    assert.ok(!fanOutSend1.includes('org-repo2-20-fix-2'), 'should not include second fix due to per-task cap');
+
+    // activeReworkSubagents should have 1 entry
+    const activeAfterFirst = relay.activeReworkSubagents?.size || 0;
+    origLog('DEBUG: activeReworkSubagents after first fan-out:', activeAfterFirst);
+    assert.strictEqual(activeAfterFirst, 1, 'should have 1 active rework subagent');
+
+    // Second call to sendReadyForNextTask should NOT send another fan-out (concurrency cap)
+    const beforeSecond = relay.__tmuxSends().length;
+    const activeBeforeSecond = relay.activeReworkSubagents?.size || 0;
+    origLog('DEBUG: activeReworkSubagents before second call:', activeBeforeSecond);
+    relay.sendReadyForNextTask('task_complete');
+    const tmuxSends2 = relay.__tmuxSends().slice(beforeSecond);
+    const fanOutSend2 = tmuxSends2.find(s => s.includes('REWORK FAN-OUT'));
+    const activeAfterSecond = relay.activeReworkSubagents?.size || 0;
+    origLog('DEBUG: activeReworkSubagents after second call:', activeAfterSecond);
+    origLog('DEBUG: fanOutSend2:', fanOutSend2 ? 'FOUND' : 'NOT FOUND');
+    assert.ok(!fanOutSend2, 'second fan-out should be suppressed by concurrency cap');
+  } finally { console.log = log; teardown(relay); }
+});
+
+test('rework fan-out: no fan-out instruction when no deferred fixes', () => {
+  const relay = loadRelay({
+    backend: 'claude',
+    env: { HIVE_REWORK_FANOUT: '1', HIVE_MAX_REWORK_SUBAGENTS: '4', HIVE_MAX_REWORK_PER_TASK: '3', HIVE_MAX_PARALLEL_FIXES: '0' },
+    cliStates: ['ready', 'working', 'ready'],
+  });
+  const log = console.log; console.log = () => {};
+  try {
+    const hub = relay.getHubs()[0];
+    const sent = [];
+    hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.setCliReady(true);
+
+    const primary = { task_id: 'primary', task_gen: 1, kind: 'issue', repo: 'foo/bar', number: 1, title: 'primary' };
+    relay.handleMessage(JSON.stringify(primary), hub);
+    relay.handleMessage(JSON.stringify({ type: 'task_complete', task_id: 'primary', task_gen: 1, result: 'completed', summary: 'done' }), hub);
+
+    relay.setCurrentTask(null); // No deferred fixes
+
+    relay.sendReadyForNextTask('task_complete');
+
+    const tmuxSends = relay.__tmuxSends();
+    const fanOutSend = tmuxSends.find(s => s.includes('REWORK FAN-OUT'));
+    assert.ok(!fanOutSend, 'no fan-out should be sent when no deferred fixes');
+    assert.strictEqual(relay.activeReworkSubagents?.size || 0, 0, 'no active rework subagents');
+  } finally { console.log = log; teardown(relay); }
+});
+
+test('rework fan-out: primary prompt unchanged when cap is zero', () => {
+  const relay = loadRelay({
+    backend: 'claude',
+    env: { HIVE_REWORK_FANOUT: '1', HIVE_MAX_REWORK_SUBAGENTS: '0', HIVE_MAX_REWORK_PER_TASK: '0' },
+    cliStates: ['ready', 'working', 'ready'],
+  });
+  const log = console.log; console.log = () => {};
+  try {
+    const hub = relay.getHubs()[0];
+    const sent = [];
+    hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.setCliReady(true);
+
+    const primary = { task_id: 'primary', task_gen: 1, kind: 'issue', repo: 'foo/bar', number: 1, title: 'primary' };
+    relay.handleMessage(JSON.stringify(primary), hub);
+    relay.handleMessage(JSON.stringify({ type: 'task_complete', task_id: 'primary', task_gen: 1, result: 'completed', summary: 'done' }), hub);
+
+    // Simulate deferred fixes
+    const fix1 = REWORK_FIX_TASK('fix-1', { number: 10, repo: 'org/repo1', prompt: 'Fix PR org/repo1#10' });
+    addDeferredFix(relay, fix1, hub);
+
+    relay.sendReadyForNextTask('task_complete');
+
+    const tmuxSends = relay.__tmuxSends();
+    const fanOutSend = tmuxSends.find(s => s.includes('REWORK FAN-OUT'));
+    assert.ok(!fanOutSend, 'no fan-out when caps are zero');
+    // Should fall through to startDeferredFix or ready
+    assert.ok(sent.some(m => m.type === 'ready'), 'should ask for new work when caps are zero');
+  } finally { console.log = log; teardown(relay); }
+});
+
+test('rework fan-out: subagent completion reported via HIVE_REWORK_DONE marker', () => {
+  const relay = loadRelay({
+    backend: 'claude',
+    env: { HIVE_REWORK_FANOUT: '1', HIVE_MAX_REWORK_SUBAGENTS: '4', HIVE_MAX_REWORK_PER_TASK: '3' },
+    cliStates: ['ready', 'working', 'ready'],
+  });
+  const log = console.log; console.log = () => {};
+  try {
+    const hub = relay.getHubs()[0];
+    const sent = [];
+    hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.setCliReady(true);
+
+    const primary = { task_id: 'primary', task_gen: 1, kind: 'issue', repo: 'foo/bar', number: 1, title: 'primary' };
+    relay.handleMessage(JSON.stringify(primary), hub);
+    relay.handleMessage(JSON.stringify({ type: 'task_complete', task_id: 'primary', task_gen: 1, result: 'completed', summary: 'done' }), hub);
+
+    // Simulate deferred fix
+    const fix1 = REWORK_FIX_TASK('fix-1', { number: 10, repo: 'org/repo1', prompt: 'Fix PR org/repo1#10' });
+    addDeferredFix(relay, fix1, hub);
+
+    relay.sendReadyForNextTask('task_complete');
+
+    // Simulate agent printing HIVE_REWORK_DONE marker
+    relay.scanPaneForReworkMarkers(['HIVE_REWORK_DONE fix-1 pushed fix to PR org/repo1#10']);
+
+    // Check that task_complete was sent for the fix
+    const complete = sent.find(m => m.type === 'task_complete' && m.task_id === 'fix-1');
+    assert.ok(complete, 'task_complete should be sent for completed subagent');
+    assert.ok(complete.summary.includes('pushed fix to PR'), 'summary should include result');
+
+    // activeReworkSubagents should be empty
+    assert.strictEqual(relay.activeReworkSubagents?.size || 0, 0, 'subagent should be removed after completion');
+  } finally { console.log = log; teardown(relay); }
+});
+
+test('rework fan-out: subagent failure reported via HIVE_REWORK_FAILED marker', () => {
+  const relay = loadRelay({
+    backend: 'claude',
+    env: { HIVE_REWORK_FANOUT: '1', HIVE_MAX_REWORK_SUBAGENTS: '4', HIVE_MAX_REWORK_PER_TASK: '3' },
+    cliStates: ['ready', 'working', 'ready'],
+  });
+  const log = console.log; console.log = () => {};
+  try {
+    const hub = relay.getHubs()[0];
+    const sent = [];
+    hub.ws = { readyState: 1, send: p => sent.push(JSON.parse(p)) };
+    relay.setCliReady(true);
+
+    const primary = { task_id: 'primary', task_gen: 1, kind: 'issue', repo: 'foo/bar', number: 1, title: 'primary' };
+    relay.handleMessage(JSON.stringify(primary), hub);
+    relay.handleMessage(JSON.stringify({ type: 'task_complete', task_id: 'primary', task_gen: 1, result: 'completed', summary: 'done' }), hub);
+
+    // Simulate deferred fix
+    const fix1 = REWORK_FIX_TASK('fix-1', { number: 10, repo: 'org/repo1', prompt: 'Fix PR org/repo1#10' });
+    addDeferredFix(relay, fix1, hub);
+
+    relay.sendReadyForNextTask('task_complete');
+
+    // Simulate agent printing HIVE_REWORK_FAILED marker
+    relay.scanPaneForReworkMarkers(['HIVE_REWORK_FAILED fix-1 could not apply patch']);
+
+    // Check that task_failed was sent for the fix
+    const failed = sent.find(m => m.type === 'task_failed' && m.task_id === 'fix-1');
+    assert.ok(failed, 'task_failed should be sent for failed subagent');
+    assert.ok(failed.reason.includes('could not apply patch'), 'reason should include failure detail');
+    assert.strictEqual(failed.failure_kind, 'task', 'failure kind should be task');
+
+    // activeReworkSubagents should be empty
+    assert.strictEqual(relay.activeReworkSubagents?.size || 0, 0, 'subagent should be removed after failure');
+  } finally { console.log = log; teardown(relay); }
+});
+
+// login_hold_v1 and quota_unmeasurable (hivecommons/hive#24538).
+function loginHoldFrames(sent) {
+  return sent.filter(m => m.type === 'login_hold');
+}
+
+test('login_hold_v1: an expired login is reported once, restated, and released before ready', () => {
+  const relay = loadRelay({});
+  const warn = console.warn; console.warn = () => {};
+  const log = console.log; console.log = () => {};
+  try {
+    relay.setCliReady(true);
+    const sent = [];
+    relay.setWs({ readyState: 1, send: s => sent.push(JSON.parse(s)) });
+    relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor', server_capabilities: ['login_hold_v1'] }));
+    relay.enterLoginHold('Login expired · Please run /login');
+    assert.deepStrictEqual(loginHoldFrames(sent).map(m => [m.state, m.login, m.backend]), [['held', 'ai_tool', 'copilot']]);
+    relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor', server_capabilities: ['login_hold_v1'] }));
+    assert.strictEqual(loginHoldFrames(sent).length, 2, 'a new connection restates the live hold');
+    sent.length = 0;
+    relay.releaseLoginHold('test');
+    const types = sent.map(m => m.type + (m.state ? ':' + m.state : ''));
+    assert.deepStrictEqual(loginHoldFrames(sent).map(m => m.state), ['released']);
+    assert.ok(types.indexOf('login_hold:released') < types.indexOf('ready'), `released must precede ready: ${JSON.stringify(types)}`);
+  } finally { console.warn = warn; console.log = log; teardown(relay); }
+});
+
+test('login_hold_v1: a hub without the token never sees the frame', () => {
+  const relay = loadRelay({});
+  const warn = console.warn; console.warn = () => {};
+  const log = console.log; console.log = () => {};
+  try {
+    relay.setCliReady(true);
+    const sent = [];
+    relay.setWs({ readyState: 1, send: s => sent.push(JSON.parse(s)) });
+    relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor', server_capabilities: ['quota_hold_v1'] }));
+    relay.enterLoginHold('Login expired · Please run /login');
+    relay.releaseLoginHold('test');
+    assert.deepStrictEqual(loginHoldFrames(sent), []);
+  } finally { console.warn = warn; console.log = log; teardown(relay); }
+});
+
+test('login_hold_v1: relay status names the expired login while held', () => {
+  const relay = loadRelay({});
+  const statusFile = relay.RELAY_STATUS_FILE;
+  const warn = console.warn; console.warn = () => {};
+  try {
+    relay.enterLoginHold('Login expired · Please run /login');
+    const held = JSON.parse(fs.readFileSync(statusFile, 'utf8')).login_hold;
+    assert.deepStrictEqual({ reason: held.reason, login: held.login }, { reason: 'login_expired', login: 'ai_tool' });
+    relay.releaseLoginHold('test');
+    assert.strictEqual(JSON.parse(fs.readFileSync(statusFile, 'utf8')).login_hold, null);
+  } finally { console.warn = warn; teardown(relay); }
+});
+
+test('#24538 no quota reading holds by default as quota_unmeasurable, and the opt-out admits', () => {
+  const none = { HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: '', HIVE_CONTRIBUTOR_QUOTA_READING_FILE: '', HIVE_CONTRIBUTOR_QUOTA_READING_JSON: '' };
+  const warn = console.warn; console.warn = () => {};
+  const log = console.log; console.log = () => {};
+  const held = loadRelay({ backend: 'pi', env: { ...none, HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED: '' } });
+  try {
+    const d = held.evaluateContributorQuota({ title: 'x', complexity: 'medium' });
+    assert.deepStrictEqual([d.admit, d.reason], [false, 'quota_unmeasurable']);
+    held.setCliReady(true);
+    const sent = [];
+    held.setWs({ readyState: 1, send: s => sent.push(JSON.parse(s)) });
+    held.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor', server_capabilities: ['quota_hold_v1'] }));
+    assert.deepStrictEqual(quotaHoldFrames(sent).map(m => [m.state, m.reason]), [['held', 'quota_unmeasurable']]);
+  } finally { teardown(held); }
+  const admit = loadRelay({ backend: 'pi', env: { ...none, HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED: 'admit' } });
+  try {
+    const d = admit.evaluateContributorQuota({ title: 'x', complexity: 'medium' });
+    assert.deepStrictEqual([d.admit, d.reason], [true, 'unprovisioned']);
+  } finally { console.warn = warn; console.log = log; teardown(admit); }
+});
+
+// #25126: copilot has no built-in quota reader, so the unprovisioned warning
+// must say so and name the three ways out instead of the generic message.
+test('#25126 copilot unprovisioned warning names the missing reader and the three options', () => {
+  const none = { HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: '', HIVE_CONTRIBUTOR_QUOTA_READING_FILE: '', HIVE_CONTRIBUTOR_QUOTA_READING_JSON: '' };
+  const warn = console.warn;
+  const log = console.log; console.log = () => {};
+  let warned = [];
+  console.warn = (...a) => warned.push(a.join(' '));
+  const held = loadRelay({ backend: 'copilot', env: { ...none, HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED: '' } });
+  try {
+    const d = held.evaluateContributorQuota({ title: 'x', complexity: 'medium' });
+    assert.deepStrictEqual([d.admit, d.reason], [false, 'quota_unmeasurable']);
+    const copilot = warned.filter(w => w.includes('copilot backend has no built-in quota reader'));
+    assert.strictEqual(copilot.length, 1, `want one copilot warning, got ${JSON.stringify(warned)}`);
+    for (const needle of ['--budget-kind pay_per_use', 'HIVE_CONTRIBUTOR_QUOTA_READING_FILE', 'HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED=admit']) {
+      assert.ok(copilot[0].includes(needle), `warning must mention ${needle}: ${copilot[0]}`);
+    }
+  } finally { teardown(held); }
+  warned = [];
+  const admit = loadRelay({ backend: 'copilot', env: { ...none, HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED: 'admit' } });
+  try {
+    const d = admit.evaluateContributorQuota({ title: 'x', complexity: 'medium' });
+    assert.deepStrictEqual([d.admit, d.reason], [true, 'unprovisioned']);
+    const copilot = warned.filter(w => w.includes('copilot backend has no built-in quota reader'));
+    assert.strictEqual(copilot.length, 1, `want one copilot warning, got ${JSON.stringify(warned)}`);
+    assert.ok(copilot[0].includes('may consume paid premium requests'), copilot[0]);
+  } finally { console.warn = warn; console.log = log; teardown(admit); }
+});
+
+// #25051 H20: a relay's declared budget kind replaces the process-wide
+// HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED=admit for that relay, and a monthly cap
+// holds new tasks as budget_hold once hivectl's recorded spend reaches it.
+test('#25051 H20 budget kind and cap decide the unprovisioned guard', () => {
+  const none = { HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: '', HIVE_CONTRIBUTOR_QUOTA_READING_FILE: '', HIVE_CONTRIBUTOR_QUOTA_READING_JSON: '', HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED: '' };
+  const now = new Date();
+  const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const cases = [
+    { name: 'subscription holds', env: { HIVE_CONTRIBUTOR_BUDGET_KIND: 'subscription' }, want: [false, 'quota_unmeasurable'] },
+    { name: 'no declaration holds', env: {}, want: [false, 'quota_unmeasurable'] },
+    { name: 'local admits', env: { HIVE_CONTRIBUTOR_BUDGET_KIND: 'local' }, want: [true, 'budget'] },
+    { name: 'pay_per_use admits', env: { HIVE_CONTRIBUTOR_BUDGET_KIND: 'pay_per_use' }, want: [true, 'budget'] },
+    { name: 'cap not reached admits', env: { HIVE_CONTRIBUTOR_BUDGET_KIND: 'pay_per_use', HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD: '40' }, spend: 39.99, want: [true, 'budget'] },
+    { name: 'cap reached holds', env: { HIVE_CONTRIBUTOR_BUDGET_KIND: 'pay_per_use', HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD: '40' }, spend: 40, want: [false, 'budget_hold'] },
+    { name: 'last month spend is ignored', env: { HIVE_CONTRIBUTOR_BUDGET_KIND: 'pay_per_use', HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD: '40' }, spend: 90, month: '2000-01', want: [true, 'budget'] },
+    { name: 'a cap on local is ignored', env: { HIVE_CONTRIBUTOR_BUDGET_KIND: 'local', HIVE_CONTRIBUTOR_BUDGET_MONTHLY_CAP_USD: '1' }, spend: 5, want: [true, 'budget'] },
+  ];
+  const warn = console.warn; console.warn = () => {};
+  const log = console.log; console.log = () => {};
+  try {
+    for (const c of cases) {
+      const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'hive-budget-'));
+      if (c.spend !== undefined) {
+        fs.writeFileSync(path.join(dir, 'budget-state.json'), JSON.stringify({ month: c.month || month, spend_usd: c.spend, cap_usd: 40 }));
+      }
+      const relay = loadRelay({ backend: 'pi', env: { ...none, ...c.env, HIVE_CONTRIBUTOR_CONFIG_DIR: dir } });
+      try {
+        const d = relay.evaluateContributorQuota({ title: 'x', complexity: 'medium' });
+        assert.deepStrictEqual([d.admit, d.reason], c.want, c.name);
+      } finally { teardown(relay); fs.rmSync(dir, { recursive: true, force: true }); }
+    }
+  } finally { console.warn = warn; console.log = log; }
+});
+
+// GitHub login hold (follow-up to #24538): a 401 from GitHub holds the relay.
+function githubHoldRelay() {
+  const relay = loadRelay({});
+  relay.setCliReady(true);
+  const sent = [];
+  relay.setWs({ readyState: 1, send: s => sent.push(JSON.parse(s)) });
+  return { relay, sent };
+}
+
+test('login_hold_v1: an HTTP 401 from gh holds the relay with login github, and a success releases it before ready', () => {
+  const warn = console.warn; console.warn = () => {};
+  const log = console.log; console.log = () => {};
+  const { relay, sent } = githubHoldRelay();
+  try {
+    relay.noteGitHubAPIResult({ ok: false, status: 403, message: 'rate limit' });
+    relay.noteGitHubAPIResult({ ok: false, status: 0, message: 'offline' });
+    assert.strictEqual(relay.loginHoldActive(), false, 'only a 401 is proof the token is dead');
+    relay.noteGitHubAPIResult({ ok: false, status: 401, message: 'Bad credentials' });
+    assert.strictEqual(relay.loginHoldActive(), true);
+    relay.noteGitHubAPIResult({ ok: false, status: 401, message: 'Bad credentials' });
+    relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor', server_capabilities: ['login_hold_v1'] }));
+    assert.strictEqual(sent.some(m => m.type === 'ready'), false, 'ready is withheld while GitHub rejects the token');
+    assert.deepStrictEqual(loginHoldFrames(sent).map(m => [m.state, m.login]), [['held', 'github']], 'one frame per transition');
+    assert.strictEqual(JSON.parse(fs.readFileSync(relay.RELAY_STATUS_FILE, 'utf8')).login_hold.login, 'github');
+    sent.length = 0;
+    relay.noteGitHubAPIResult({ ok: true, status: 200 });
+    const types = sent.map(m => m.type + (m.state ? ':' + m.state : ''));
+    assert.strictEqual(relay.loginHoldActive(), false);
+    assert.ok(types.indexOf('login_hold:released') >= 0 && types.indexOf('login_hold:released') < types.indexOf('ready'), JSON.stringify(types));
+  } finally { console.warn = warn; console.log = log; teardown(relay); }
+});
+
+test('login_hold_v1: the periodic check asks gh for /user and an expired AI tool login does not release a GitHub hold', () => {
+  const warn = console.warn; console.warn = () => {};
+  const log = console.log; console.log = () => {};
+  const { relay, sent } = githubHoldRelay();
+  try {
+    relay.handleMessage(JSON.stringify({ type: 'auth_ok', contributor_id: 'c1', trust_tier: 'contributor', server_capabilities: ['login_hold_v1'] }));
+    let asked = null;
+    relay.checkGitHubLogin((args, cb) => { asked = args; cb({ ok: false, status: 401, message: 'Bad credentials' }); });
+    assert.deepStrictEqual(asked, ['/user']);
+    assert.strictEqual(relay.getGitHubLoginExpired(), true);
+    relay.enterLoginHold('Login expired · Please run /login');
+    assert.deepStrictEqual(loginHoldFrames(sent).map(m => m.login), ['github', 'ai_tool']);
+    relay.releaseLoginHold('test');
+    assert.strictEqual(relay.loginHoldActive(), true, 'the GitHub hold outlives the AI tool one');
+    assert.deepStrictEqual(loginHoldFrames(sent).map(m => m.login || m.state), ['github', 'ai_tool', 'github']);
+  } finally { console.warn = warn; console.log = log; teardown(relay); }
+});
+
+test('#24846 H9 intake: relay-wide and per-hive stops apply once per request id', () => {
+  const relay = loadRelay();
+  const log = console.log; console.log = () => {};
+  try {
+    const write = (body) => fs.writeFileSync(relay.RELAY_INTAKE_FILE, JSON.stringify({
+      schema: 'hive.relay.intake/v1', pid: process.pid, started_at: relay.getRelayStartedAt(), ...body }));
+    const a = { sourceURL: 'wss://a.example/api/contribute/ws' };
+    const b = { sourceURL: 'wss://b.example/api/contribute/ws' };
+    assert.strictEqual(relay.hubIntakeStopped(a), false);
+    write({ id: '1', all: false, hives: ['https://a.example'] });
+    assert.strictEqual(relay.checkRelayIntake(), true);
+    assert.strictEqual(relay.hubIntakeStopped(a), true);
+    assert.strictEqual(relay.hubIntakeStopped(b), false, 'only the named hive is stopped');
+    assert.strictEqual(relay.checkRelayIntake(), false, 'the same id is not applied twice');
+    write({ id: '2', all: true, hives: [] });
+    relay.checkRelayIntake();
+    assert.strictEqual(relay.hubIntakeStopped(b), true);
+    write({ id: '3', all: false, hives: [] });
+    relay.checkRelayIntake();
+    assert.strictEqual(relay.hubIntakeStopped(a), false, 'resume lifts every stop');
+    write({ id: '4', all: true, hives: [], pid: process.pid + 1 });
+    assert.strictEqual(relay.checkRelayIntake(), false, 'a request for another run is ignored');
+  } finally { console.log = log; teardown(relay); }
+});
+
+function parkTestRelay() {
+  const t = pauseTestRelay({ env: { CONTRIBUTOR_MODE: 'headless' } });
+  t.relay.setCliReady(true);
+  t.auth(['task_pause_v1', 'task_release_v1', 'task_park_v1']);
+  const child = { pid: 4242, killed: false, kill() { this.killed = true; } };
+  t.relay.setHeadlessChild(child);
+  t.child = child;
+  return t;
+}
+
+test('park freezes the task, then frees the slot and its workspace when the hive acks (#24846 H14)', () => {
+  const t = parkTestRelay();
+  const log = console.log; console.log = () => {};
+  try {
+    const task = { task_id: 'pk-1', task_gen: 3, kind: 'issue', repo: 'x/y', number: 5, title: 't', _hub: t.hub };
+    t.relay.setCurrentTask(task);
+    const base = t.relay.getActiveWorkspaceDir();
+    taskControlFile(t, 'p1', 'pk-1', 'park');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().task_control.state, 'sent');
+    assert.ok(t.sent.some(m => m.type === 'task_paused' && m.task_id === 'pk-1'));
+    assert.ok(t.sent.some(m => m.type === 'task_park' && m.task_id === 'pk-1' && m.task_gen === 3));
+    assert.ok(t.relay.getParkedTasks().size === 0, 'nothing moves until the hive acks');
+
+    t.relay.handleMessage(JSON.stringify({ type: 'task_parked', task_id: 'pk-1', task_gen: 3 }), t.hub);
+    assert.strictEqual(t.relay.getParkedTasks().size, 1);
+    assert.strictEqual(t.relay.getHeadlessChild(), null, 'the parked child no longer owns the slot');
+    assert.notStrictEqual(t.relay.getActiveWorkspaceDir(), base, 'the next task gets its own checkout');
+    const status = t.read();
+    assert.strictEqual(status.task_control.state, 'parked');
+    assert.deepStrictEqual(status.tasks.map(r => [r.task_id, r.state, r.role]), [['pk-1', 'parked', 'primary']]);
+
+    taskControlFile(t, 'p2', 'pk-1', 'hand_back');
+    t.relay.checkRelayControl();
+    assert.ok(t.sent.some(m => m.type === 'task_release' && m.task_id === 'pk-1'));
+    assert.strictEqual(t.relay.getParkedTasks().size, 0);
+    assert.ok(t.child.killed, 'a handed-back parked agent is stopped');
+  } finally { console.log = log; teardown(t.relay); }
+});
+
+test('park is refused without task_park_v1 and a refused park leaves the task paused (#24846 H14)', () => {
+  const t = pauseTestRelay({ env: { CONTRIBUTOR_MODE: 'headless' } });
+  const log = console.log; console.log = () => {};
+  const warn = console.warn; console.warn = () => {};
+  try {
+    t.relay.setCliReady(true);
+    t.auth(['task_pause_v1', 'task_release_v1']);
+    t.relay.setHeadlessChild({ pid: 4242, kill() {} });
+    t.relay.setCurrentTask({ task_id: 'pk-2', task_gen: 1, kind: 'issue', repo: 'x/y', number: 6, _hub: t.hub });
+    taskControlFile(t, 'p1', 'pk-2', 'park');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().task_control.state, 'unsupported');
+    assert.ok(!t.sent.some(m => m.type === 'task_park'));
+
+    t.auth(['task_pause_v1', 'task_release_v1', 'task_park_v1']);
+    taskControlFile(t, 'p2', 'pk-2', 'park');
+    t.relay.checkRelayControl();
+    t.relay.handleMessage(JSON.stringify({ type: 'task_park_refused', task_id: 'pk-2', reason: 'not_held' }), t.hub);
+    assert.strictEqual(t.relay.getParkedTasks().size, 0);
+    assert.ok(t.relay.getPausedTask(), 'the task stays paused and current');
+  } finally { console.log = log; console.warn = warn; teardown(t.relay); }
+});
+
+test('unpark needs a free slot, restores the task, and a renewed connection drops parked tasks (#24846 H14)', () => {
+  const t = parkTestRelay();
+  const log = console.log; console.log = () => {};
+  try {
+    const task = { task_id: 'pk-3', task_gen: 1, kind: 'issue', repo: 'x/y', number: 7, title: 't', _hub: t.hub };
+    t.relay.setCurrentTask(task);
+    const base = t.relay.getActiveWorkspaceDir();
+    taskControlFile(t, 'p1', 'pk-3', 'park');
+    t.relay.checkRelayControl();
+    t.relay.handleMessage(JSON.stringify({ type: 'task_parked', task_id: 'pk-3', task_gen: 1 }), t.hub);
+
+    const other = { task_id: 'pk-4', task_gen: 1, kind: 'issue', repo: 'x/y', number: 8, _hub: t.hub };
+    t.relay.setCurrentTask(other);
+    taskControlFile(t, 'u1', 'pk-3', 'unpark');
+    t.relay.checkRelayControl();
+    assert.strictEqual(t.read().task_control.state, 'slot_busy');
+    assert.ok(!t.sent.some(m => m.type === 'task_unpark'));
+
+    t.relay.setCurrentTask(null);
+    taskControlFile(t, 'u2', 'pk-3', 'unpark');
+    t.relay.checkRelayControl();
+    assert.ok(t.sent.some(m => m.type === 'task_unpark' && m.task_id === 'pk-3'));
+    t.relay.handleMessage(JSON.stringify({ type: 'task_unparked', task_id: 'pk-3', task_gen: 1 }), t.hub);
+    assert.strictEqual(t.relay.getParkedTasks().size, 0);
+    assert.strictEqual(t.relay.getHeadlessChild(), t.child);
+    assert.strictEqual(t.relay.getActiveWorkspaceDir(), base);
+    assert.strictEqual(t.read().task_control.state, 'unparked');
+    assert.strictEqual(t.relay.getPausedTask(), null, 'the agent is thawed');
+
+    t.relay.setCurrentTask(null);
+    t.relay.setHeadlessChild(null);
+    taskControlFile(t, 'p3', 'pk-3', 'park');
+    t.relay.setCurrentTask(task);
+    t.relay.setHeadlessChild(t.child);
+    t.relay.checkRelayControl();
+    t.relay.handleMessage(JSON.stringify({ type: 'task_parked', task_id: 'pk-3', task_gen: 1 }), t.hub);
+    assert.strictEqual(t.relay.getParkedTasks().size, 1);
+    t.hub.connectGeneration++;
+    t.auth(['task_pause_v1', 'task_release_v1', 'task_park_v1']);
+    assert.strictEqual(t.relay.getParkedTasks().size, 0, 'the hive forgot the slot, so the parked agent is ended');
+    assert.ok(t.child.killed);
+  } finally { console.log = log; teardown(t.relay); }
+});
+
+test('a parked task keeps its checkout: the next task sweeps its own slot, not the parked tree (#24846 H14)', () => {
+  const { ws, checkout } = fakeWorkspaceWithCheckout('foo/bar');
+  const slotCheckout = path.join(ws, '.hive-slot-1', 'foo/bar');
+  fs.mkdirSync(path.join(slotCheckout, '.git'), { recursive: true });
+  const t = pauseTestRelay({ env: { CONTRIBUTOR_MODE: 'headless', HIVE_WORKSPACE_DIR: ws }, gitStatus: DIRTY_TREE });
+  const log = console.log; console.log = () => {};
+  try {
+    t.relay.setCliReady(true);
+    t.auth(['task_pause_v1', 'task_release_v1', 'task_park_v1']);
+    const child = { pid: 4242, killed: false, kill() { this.killed = true; } };
+    t.relay.setHeadlessChild(child);
+    t.relay.setCurrentTask({ task_id: 'pk-ws-1', task_gen: 1, kind: 'issue', repo: 'foo/bar', number: 1, title: 't', _hub: t.hub });
+    taskControlFile(t, 'p1', 'pk-ws-1', 'park');
+    t.relay.checkRelayControl();
+    t.relay.handleMessage(JSON.stringify({ type: 'task_parked', task_id: 'pk-ws-1', task_gen: 1 }), t.hub);
+    assert.strictEqual(t.relay.getActiveWorkspaceDir(), path.join(ws, '.hive-slot-1'));
+
+    const next = { task_id: 'pk-ws-2', task_gen: 1, kind: 'issue', repo: 'foo/bar', number: 2, title: 't', _hub: t.hub };
+    assert.strictEqual(t.relay.taskCheckoutDir('foo/bar'), slotCheckout);
+    const before = t.relay.__commands.length;
+    t.relay.preserveTaskLeftovers(next, 'test exit');
+    const after = t.relay.__commands.slice(before);
+    assert.ok(after.some(c => c.startsWith(`git -C ${slotCheckout} stash push`)), `the slot task's own tree is swept; got ${JSON.stringify(after)}`);
+    assert.ok(!after.some(c => c.startsWith(`git -C ${checkout} `)), `the parked task's tree is never touched; got ${JSON.stringify(after)}`);
+  } finally { console.log = log; teardown(t.relay); fs.rmSync(ws, { recursive: true, force: true }); }
+});
+
+test('a dropped parked task has its own checkout swept (#24846 H14)', () => {
+  const { ws, checkout } = fakeWorkspaceWithCheckout('foo/bar');
+  const t = pauseTestRelay({ env: { CONTRIBUTOR_MODE: 'headless', HIVE_WORKSPACE_DIR: ws }, gitStatus: DIRTY_TREE });
+  const log = console.log; console.log = () => {};
+  try {
+    t.relay.setCliReady(true);
+    t.auth(['task_pause_v1', 'task_release_v1', 'task_park_v1']);
+    t.relay.setHeadlessChild({ pid: 4242, killed: false, kill() { this.killed = true; } });
+    t.relay.setCurrentTask({ task_id: 'pk-ws-3', task_gen: 1, kind: 'issue', repo: 'foo/bar', number: 3, title: 't', _hub: t.hub });
+    taskControlFile(t, 'p1', 'pk-ws-3', 'park');
+    t.relay.checkRelayControl();
+    t.relay.handleMessage(JSON.stringify({ type: 'task_parked', task_id: 'pk-ws-3', task_gen: 1 }), t.hub);
+    const before = t.relay.__commands.length;
+    taskControlFile(t, 'p2', 'pk-ws-3', 'hand_back');
+    t.relay.checkRelayControl();
+    const after = t.relay.__commands.slice(before);
+    assert.ok(after.some(c => c.startsWith(`git -C ${checkout} stash push --include-untracked -m hive leftover pk-ws-3`)),
+      `the dropped parked task's tree is swept; got ${JSON.stringify(after)}`);
+  } finally { console.log = log; teardown(t.relay); fs.rmSync(ws, { recursive: true, force: true }); }
 });

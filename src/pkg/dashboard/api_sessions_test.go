@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/internal/testutil"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/terminalassert"
@@ -1438,5 +1438,40 @@ func TestTerminalHandoffWithSession(t *testing.T) {
 	e.s.deps.Config.Dashboard.Sessions.Enabled = &off
 	if rec := post(callerRW, map[string]string{"session": id}); rec.Code != http.StatusNotFound {
 		t.Errorf("disabled handoff = %d, want 404", rec.Code)
+	}
+}
+
+// A new session saves the output the person chose and shows it; a record from
+// before the choice, or a request without one, reads as rfc, and an unknown
+// output is refused (hivecommons/hive#23574).
+func TestSessionCreateStoresOutput(t *testing.T) {
+	e := newSessionTestEnv(t, true)
+	for _, tc := range []struct {
+		name   string
+		body   map[string]any
+		want   string
+		status int
+	}{
+		{"feature", map[string]any{"name": "spec", "vendor": "claude", "output": "feature"}, "feature", http.StatusAccepted},
+		{"absent", map[string]any{"name": "spec", "vendor": "claude"}, "rfc", http.StatusAccepted},
+		{"empty", map[string]any{"name": "spec", "vendor": "claude", "output": "  "}, "rfc", http.StatusAccepted},
+		{"invalid", map[string]any{"name": "spec", "vendor": "claude", "output": "proposal"}, "", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := e.do(t, callerRW, "POST", "/api/sessions", tc.body)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d %s, want %d", rec.Code, rec.Body.String(), tc.status)
+			}
+			if tc.status != http.StatusAccepted {
+				return
+			}
+			sess, _ := decodeSessionJSON(t, rec)["session"].(map[string]any)
+			if sess["output"] != tc.want {
+				t.Errorf("output = %v, want %q", sess["output"], tc.want)
+			}
+			id, _ := sess["id"].(string)
+			e.waitSettled(t, id)
+			e.waitStartWorkerDone(t, id)
+		})
 	}
 }

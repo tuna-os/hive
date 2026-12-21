@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 
-	"github.com/hivecommons/hive/crux/agentmode"
-	"github.com/hivecommons/hive/crux/pushbroker"
+	"github.com/hivecommons/crux/agentmode"
+	"github.com/hivecommons/crux/pushbroker"
 	"github.com/hivecommons/hive/pkg/github"
 )
 
@@ -77,6 +77,12 @@ func (b *boot) adoptGitHubClient(newClient *github.Client, newAppAuth *github.Ap
 	}
 	b.ghClient = newClient
 	b.appAuth = newAppAuth
+	if rec := activeRepoReconciler.Load(); rec != nil {
+		rec.SetGHClient(newClient)
+		if b.ctx != nil {
+			go rec.ReconcileAll(b.ctx)
+		}
+	}
 	// Provider consumers (metrics and fleet-stats collectors, the scheduler's
 	// triage commenter) see the new client on their next read.
 	b.publishGitHubClient(newClient)

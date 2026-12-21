@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hivecommons/hive/crux/agentmode"
+	"github.com/hivecommons/crux/agentmode"
 	"github.com/hivecommons/hive/pkg/claims"
 	"github.com/hivecommons/hive/pkg/issueclaim"
 )
@@ -233,6 +233,10 @@ func (c *Client) annotateIssueClaims(ctx context.Context, owner, repo string, is
 		expires := claim.ExpiresAt
 		issue.ClaimedBy = claim.Identity
 		issue.ClaimExpiresAt = &expires
+		if !claim.StartedAt.IsZero() {
+			started := claim.StartedAt
+			issue.ClaimStartedAt = &started
+		}
 		issue.ClaimSource = claim.Source
 		issue.ClaimKind = claim.Kind
 		issue.ClaimPRStarted = claim.PRStarted

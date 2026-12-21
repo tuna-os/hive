@@ -6,7 +6,7 @@
 // second implementation.
 package prosefilter
 
-import cruxprose "github.com/hivecommons/hive/crux/prosefilter"
+import cruxprose "github.com/hivecommons/crux/prosefilter"
 
 const (
 	emDash = cruxprose.EmDash

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hivecommons/hive/crux/logread"
+	"github.com/hivecommons/crux/logread"
 	"github.com/hivecommons/hive/pkg/startrec"
 )
 
@@ -186,7 +186,7 @@ func TestRecordStartUsesOutputDir(t *testing.T) {
 	if err := rec.Close(startrec.VerdictClean); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, startrec.StateFilename)); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, startrec.StateFileName("prod0001"))); err != nil {
 		t.Fatalf("no start record in the output dir: %v", err)
 	}
 	if m, ok := containerMemoryReading(); !ok || m.Limit == "" {

@@ -1,11 +1,12 @@
 package dashboard
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/config"
 )
 
@@ -21,7 +22,7 @@ const (
 // handleGovernorGeneralAdvancedGet returns the general-tab advanced settings
 // (governor eval interval and loop pacing, the hive-wide default explain
 // mode, the attribution-trailer toggle, the plain-text agent footer toggle,
-// issues.write_for_floor_tier and the issue-writing agents) so the Governor dialog's General tab can prefill
+// project.description, issues.write_for_floor_tier and the issue-writing agents) so the Governor dialog's General tab can prefill
 // its controls. OWNER-ONLY, matching the rest of the governor-config surface.
 func (s *Server) handleGovernorGeneralAdvancedGet(w http.ResponseWriter, r *http.Request) {
 	if !requireOwnerRole(w, r) {
@@ -46,10 +47,28 @@ func (s *Server) handleGovernorGeneralAdvancedPut(w http.ResponseWriter, r *http
 		jsonError(w, "config unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	// Held through the save so a chat proposal Apply (#23516) is bound to
+	// the value it was made against and cannot interleave with a save.
+	s.agentConfigMu.Lock()
+	defer s.agentConfigMu.Unlock()
+	var raw json.RawMessage
 	var body generalAdvancedBody
-	if err := decodeBody(r, &body); err != nil {
+	if err := decodeBody(r, &raw); err != nil || json.Unmarshal(raw, &body) != nil {
 		jsonError(w, "invalid body", http.StatusBadRequest)
 		return
+	}
+	// A chat card Apply carries X-Hive-Chat-Proposal and is checked against
+	// its stored proposal (governor.explain_mode only); without the header
+	// this is a normal save.
+	apply, applyOK := s.chatConfigHiveApplyBegin(w, r, "governor", raw)
+	if !applyOK {
+		return
+	}
+	var viaProposal *chatConfigProposal
+	if apply != nil {
+		w = apply.w
+		defer apply.finish()
+		viaProposal = &apply.p
 	}
 
 	// --- validate before mutating anything ---
@@ -70,6 +89,15 @@ func (s *Server) handleGovernorGeneralAdvancedPut(w http.ResponseWriter, r *http
 		if !config.ValidateExplainMode(explainMode) {
 			jsonError(w, fmt.Sprintf("explain_mode must be %s, %s or %s (or empty to inherit %s)",
 				config.ExplainModeOff, config.ExplainModeBrief, config.ExplainModeFull, config.ExplainModeEnvVar), http.StatusBadRequest)
+			return
+		}
+	}
+
+	// project.description is shown on a hub's public listing: refuse markup,
+	// links, extra lines and overlong values with the validator's reason.
+	if body.Description != nil {
+		if err := config.ValidateHiveDescription(*body.Description); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 	}
@@ -96,6 +124,11 @@ func (s *Server) handleGovernorGeneralAdvancedPut(w http.ResponseWriter, r *http
 	if body.PlainTextAgentFooter != nil {
 		cfg.Project.PlainTextAgentFooter = *body.PlainTextAgentFooter
 	}
+	// Served on GET /api/contribute/status, which the hub's listing reads on
+	// the next heartbeat. Empty clears it.
+	if body.Description != nil {
+		cfg.Project.Description = strings.TrimSpace(*body.Description)
+	}
 	// Empty is a real value here — it CLEARS the hive default and hands the
 	// question back to HIVE_EXPLAIN_MODE — so this writes whatever was sent
 	// rather than skipping on "".
@@ -106,7 +139,7 @@ func (s *Server) handleGovernorGeneralAdvancedPut(w http.ResponseWriter, r *http
 	if err := s.saveConfig(); err != nil {
 		s.logger.Error("failed to persist config after general-advanced update", "error", err)
 	}
-	s.auditFromRequest(r, "config_governor_general_advanced", auditDetail("section", "general_advanced"), "")
+	s.auditFromRequest(r, "config_governor_general_advanced", chatConfigViaDetail(auditDetail("section", "general_advanced"), viaProposal, viaProposal != nil, "", ""), "")
 	s.refreshAndPersist()
 	jsonResponse(w, s.generalAdvancedSectionResponse(cfg))
 }
@@ -120,6 +153,8 @@ func (s *Server) generalAdvancedSectionResponse(cfg *config.Config) map[string]i
 		"attribution_trailer": cfg.Governor.AttributionTrailerEnabled(),
 		// project.plain_text_agent_footer: footers without the emoji.
 		"plain_text_agent_footer": cfg.Project.PlainTextAgentFooter,
+		// project.description: the hive's one-line summary on a hub's listing.
+		"description": cfg.Project.Description,
 		// issues.write_for_floor_tier: how the hive's agents write the work
 		// items they file for contributors. It never changes who may take one.
 		"write_for_floor_tier": cfg.Issues.WriteForFloorTierEnabled(),

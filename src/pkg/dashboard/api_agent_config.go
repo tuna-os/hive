@@ -17,8 +17,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	"github.com/hivecommons/hive/crux/taskmcp"
+	"github.com/hivecommons/crux"
+	"github.com/hivecommons/crux/taskmcp"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/policies"
 	"github.com/hivecommons/hive/pkg/resolve"
@@ -678,7 +678,9 @@ func (s *Server) handleAgentConfigGeneral(w http.ResponseWriter, r *http.Request
 	}
 	if v, ok := body["role"]; ok {
 		if s, ok := v.(string); ok {
-			agentCfg.Role = sanitizeString(s)
+			// Persist the canonical form so one spelling means one thing for
+			// lane routing, review admission and the token tier.
+			agentCfg.Role = config.NormalizeRole(sanitizeString(s))
 		}
 	}
 	if v, ok := body["engine"]; ok {

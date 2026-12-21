@@ -34,11 +34,11 @@ const constSrc = name => {
 
 const escapeHtml = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-const SESSION_FNS = ['inboxSessionCanSend', 'inboxKeyRef', 'inboxSessionName', 'inboxSessionLastVendor', 'inboxSessionPickVendor', 'inboxSessionTargets',
+const SESSION_FNS = ['inboxSessionCanSend', 'inboxKeyRef', 'inboxSessionName', 'inboxSessionLastVendor', 'inboxSessionPickVendor', 'inboxSessionTargets', 'inboxSessionDefaultRepo',
   'inboxSessionDialogHtml', 'inboxOpenSessionDialog', 'inboxOpenSessionSelected', 'inboxSessionRequest', 'inboxSessionErrorText', 'inboxConfirmSession', 'inboxOpenSession'];
 
 // harness builds the dialog functions with a fake DOM, fetch and storage.
-const harness = ({ role = 'owner', sessions = [], vendors = [{ id: 'claude', label: 'Claude Code', available: true }, { id: 'codex', label: 'Codex', available: true }], lastVendor = '', items = [], post = { status: 202, body: { ok: true, session: { id: 'abc123', name: 'nate v2', status: 'preparing', vendor: 'claude' } } }, form = {} } = {}) => {
+const harness = ({ role = 'owner', sessions = [], vendors = [{ id: 'claude', label: 'Claude Code', available: true }, { id: 'codex', label: 'Codex', available: true }], lastVendor = '', items = [], workspace, post = { status: 202, body: { ok: true, session: { id: 'abc123', name: 'nate v2', status: 'preparing', vendor: 'claude' } } }, form = {} } = {}) => {
   const calls = { fetches: [], toasts: [], modals: [], closed: 0, focused: [], refreshes: 0, stored: {} };
   const elements = Object.assign({ 'inbox-session-error': { textContent: '' } }, form.fields || {});
   const document = {
@@ -48,7 +48,7 @@ const harness = ({ role = 'owner', sessions = [], vendors = [{ id: 'claude', lab
   const localStorage = { getItem: k => (k === 'hive.sessions.lastVendor' ? lastVendor : null), setItem: (k, v) => { calls.stored[k] = v; } };
   const fetch = async (url, opts) => {
     calls.fetches.push({ url, opts });
-    if (!opts || !opts.method) return { ok: true, status: 200, json: async () => ({ enabled: true, sessions, vendors }) };
+    if (!opts || !opts.method) return { ok: true, status: 200, json: async () => ({ enabled: true, sessions, vendors, workspace }) };
     return { ok: post.status >= 200 && post.status < 300, status: post.status, json: async () => post.body };
   };
   const ctx = { window: { _hiveRole: role }, selected: new Set(items.map(i => i.source + '/' + i.id)) };
@@ -124,6 +124,23 @@ test('request shape: new session carries seed_items, a running one posts to /see
   assert.deepStrictEqual(ex.body, { items: [{ source: 'plaud', id: 'rec-1' }] });
 });
 
+test('repository picker: the items unanimous managed repo is preselected; disagreement or an unmanaged repo keeps the configured default', async () => {
+  const ws = { repo: 'acme/widgets', path: '/data/ws/acme/widgets', repos: ['acme/widgets', 'acme/other'] };
+  const routed = { ...ITEM, routes: { spek_rfc: { status: 'filed', repo: 'ACME/Other' } } };
+  const { api, calls } = harness({ items: [routed], workspace: ws });
+  await api.inboxOpenSessionDialog(['plaud/rec-1']);
+  assert.match(calls.modals[0].body, /id="inbox-session-repo" data-ux-tier="beginner"/);
+  assert.match(calls.modals[0].body, /<option value="acme\/other" selected>acme\/other<\/option>/, 'the items repo is preselected in canonical spelling');
+  assert.strictEqual(api.inboxSessionDefaultRepo([routed, ITEM2], { workspace: ws }), 'acme/other', 'an unrouted item does not block the default');
+  const disagree = { ...ITEM2, routes: { spek_rfc: { status: 'filed', repo: 'acme/widgets' } } };
+  assert.strictEqual(api.inboxSessionDefaultRepo([routed, disagree], { workspace: ws }), 'acme/widgets');
+  const unmanaged = { ...ITEM, routes: { spek_rfc: { status: 'filed', repo: 'evil/widgets' } } };
+  assert.strictEqual(api.inboxSessionDefaultRepo([unmanaged], { workspace: ws }), 'acme/widgets');
+  assert.strictEqual(api.inboxSessionDefaultRepo([ITEM], { workspace: ws }), 'acme/widgets');
+  const nw = api.inboxSessionRequest('new', ['plaud/rec-1'], { name: 'n', group: 'inbox', vendor: 'claude', repo: 'acme/other' });
+  assert.strictEqual(nw.body.repo, 'acme/other');
+});
+
 test('confirm (new): toast, session tab focused, selection cleared, vendor remembered', async () => {
   const fields = { 'inbox-session-name': { value: 'nate v2' }, 'inbox-session-group': { value: 'inbox' }, 'inbox-session-vendor': { value: 'claude' }, 'inbox-session-existing': { value: '' } };
   const { api, calls, ctx } = harness({ items: [ITEM, ITEM2], form: { mode: 'new', fields } });
@@ -169,9 +186,9 @@ test('an item without text keeps the dialog open with the Transcribe hint', asyn
   assert.strictEqual(calls.focused.length, 0);
 });
 
-test('Share → Hive lists spek… second, for owners and read-write; audio-only items transcribe first', () => {
+test('Share → Hive lists spek… second, for owners, merger and read-write; audio-only items transcribe first', () => {
   const ctx = { window: { _hiveRole: 'owner' }, cache: { repos: ['o/r'], settings: {} }, opened: [] };
-  const h = new Function('ctx', 'escapeHtml',
+  const h = new Function('ctx', 'escapeHtml', 'dashboardRoleAtLeast',
     'const window = ctx.window; const _inboxCache = ctx.cache; const _inboxSelected = new Set(["plaud/rec-1", "plaud/rec-2"]);\n' +
     'const inboxOpenRoute = () => {}; const inboxDismiss = () => {}; const inboxUndismiss = () => {}; const inboxDismissSelected = () => {}; const inboxOpenSettings = () => {};\n' +
     'const inboxShareCopy = () => {}; const inboxShareNative = () => {}; const inboxItemKey = it => it.source + "/" + it.id;\n' +
@@ -179,12 +196,16 @@ test('Share → Hive lists spek… second, for owners and read-write; audio-only
     constSrc('inboxShareHiveActions') + '\n' + constSrc('inboxShareLinkActions') + '\n' +
     ['inboxDibsReady', 'inboxCanShare', 'inboxTxBlocked', 'inboxTxUnavailableText', 'inboxShareGate', 'inboxIntentLabel', 'inboxShareMenuGroups', 'inboxBulkMenuGroups', 'inboxBulkMenuRun'].map(fnSrc).join('\n') + '\n' +
     'return { inboxShareHiveActions, inboxShareMenuGroups, inboxBulkMenuGroups, inboxBulkMenuRun };');
-  const api = h(ctx, escapeHtml);
+  const api = h(ctx, escapeHtml,
+    (r, tier) => (({ read: 1, 'read-write': 2, merger: 3, owner: 4 })[r] || 0) >= (({ read: 1, 'read-write': 2, merger: 3, owner: 4 })[tier] || 0)
+  );
   const hive = g => (g.find(x => x.id === 'hive') || { items: [] }).items;
   let items = hive(api.inboxShareMenuGroups(ITEM));
   assert.deepStrictEqual(items.slice(0, 2).map(a => [a.id, a.label]), [['rfc', 'RFC…'], ['spek', 'spek…']]);
   ctx.window._hiveRole = 'read-write';
   assert.ok(hive(api.inboxShareMenuGroups(ITEM)).some(a => a.id === 'spek' && !a.disabled), 'read-write gets spek…');
+  ctx.window._hiveRole = 'merger';
+  assert.ok(hive(api.inboxShareMenuGroups(ITEM)).some(a => a.id === 'spek' && !a.disabled), 'merger gets spek…');
   ctx.window._hiveRole = 'read';
   assert.deepStrictEqual(hive(api.inboxShareMenuGroups(ITEM)), [], 'read role: no Hive group');
   ctx.window._hiveRole = 'owner';

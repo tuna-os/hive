@@ -186,10 +186,13 @@ func stageTrackerStageActorOf(it StageTrackerItem, workers map[string]stageTrack
 		if it.OpenChildren > 0 {
 			return set(StageActorNone, "", stageTrackerTrackingWhy(it.OpenChildren))
 		}
+		if reason := stageTrackerFiledForHelpStuckReason(it); reason != "" {
+			return set(StageActorHuman, "", reason)
+		}
 		if it.FiledForHelp != "" {
 			// The filer-only claim block (#17299): other agents may still
 			// claim it, so the next move stays the hive's.
-			return set(StageActorHive, "", "filed by "+it.FiledForHelp+", which will not be handed it back; other agents may claim it")
+			return set(StageActorHive, "", stageTrackerFiledForHelpWaitWhy(it, now))
 		}
 		return set(StageActorHive, "", "waiting for the scanner to pick it up")
 	case stagelabels.TriageNeeded:
@@ -264,6 +267,10 @@ func stageTrackerHumanReason(it StageTrackerItem, a *StageTrackerActor) string {
 	}
 	stage := stageByNumber(it.Stage)
 	switch stage {
+	case stagelabels.Actionable:
+		if stageTrackerFiledForHelpStuckReason(it) != "" {
+			return stageTrackerClipReason(stageTrackerFiledForHelpHumanReason(it))
+		}
 	case stagelabels.NeedsDecision, stagelabels.IssueNeedsDecision:
 		if step, _ := stageTrackerUnauthorized(it.Reason); step != "" {
 			return stageTrackerClipReason("hive may not " + step)

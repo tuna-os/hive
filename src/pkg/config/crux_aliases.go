@@ -1,6 +1,6 @@
 package config
 
-import cruxconfig "github.com/hivecommons/hive/crux/config"
+import cruxconfig "github.com/hivecommons/crux/config"
 
 type (
 	AgentBobConfig               = cruxconfig.AgentBobConfig
@@ -8,6 +8,7 @@ type (
 	AgentRuntimeConfig           = cruxconfig.AgentRuntimeConfig
 	SessionRecycleConfig         = cruxconfig.SessionRecycleConfig
 	SkillsConfig                 = cruxconfig.SkillsConfig
+	SkillSource                  = cruxconfig.SkillSource
 	CLIMemoryConfig              = cruxconfig.CLIMemoryConfig
 	AgentRuntimeGovernorConfig   = cruxconfig.AgentRuntimeGovernorConfig
 	AgentSandboxConfig           = cruxconfig.AgentSandboxConfig
@@ -249,6 +250,7 @@ const (
 	OriginSourceDashboard     = cruxconfig.OriginSourceDashboard
 	OriginSourceForge         = cruxconfig.OriginSourceForge
 	OriginSourceConvergence   = cruxconfig.OriginSourceConvergence
+	OriginSourceIntake        = cruxconfig.OriginSourceIntake
 )
 
 var (

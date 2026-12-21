@@ -18,7 +18,7 @@ const (
 	// Stage 2): github.com/hivecommons/hive/crux is the runtime surface and
 	// github.com/hivecommons/hive/crux/<x> its packages. Each counts as one
 	// top-level dependency the same way pkg/<x> does.
-	dashboardCruxImportPrefix = "github.com/hivecommons/hive/crux"
+	dashboardCruxImportPrefix = "github.com/hivecommons/crux"
 )
 
 var (

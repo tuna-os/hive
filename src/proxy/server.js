@@ -18,25 +18,37 @@ const PROXY_PORT = parseInt(process.env.HIVE_PROXY_PORT || '3001', 10);
 const GO_API_PORT = parseInt(process.env.HIVE_API_PORT || '3002', 10);
 const GO_API_URL = process.env.HIVE_API_URL || `http://127.0.0.1:${GO_API_PORT}`;
 const TTYD_PORT = parseInt(process.env.HIVE_TTYD_PORT || '7681', 10);
-const TTYD_URL = `http://127.0.0.1:${TTYD_PORT}`;
-// HIVE_TTYD_SOCKET is the unix socket deploy/entrypoint.sh starts ttyd on by
-// default, in a directory only this process's user can enter. ttyd then has no
-// credential, because no other user can connect to it. Without it (an operator
-// set HIVE_TTYD_BIND), ttyd is on TCP as before.
-const TTYD_SOCKET = (process.env.HIVE_TTYD_SOCKET || '').trim();
-const TTYD_TARGET = TTYD_SOCKET
-  ? { socketPath: TTYD_SOCKET, protocol: 'http:', host: 'localhost' }
-  : TTYD_URL;
+// GHSA-4gvf-ww8h-xwq9: by default the entrypoint starts ttyd on a Unix socket
+// in a 0700 directory only this hive's own uid can traverse, with no
+// credential on its argv (the socket replaces both the loopback bind and the
+// -c basic-auth that used to carry the dashboard token world-readably in
+// /proc/<ttyd-pid>/cmdline). HIVE_TTYD_BIND forces the legacy TCP mode with
+// the credential below; HIVE_TTYD_TRANSPORT is the entrypoint's exported
+// decision so this proxy and the Go dashboard pick the same transport.
+const TTYD_SOCKET_MODE = !process.env.HIVE_TTYD_BIND
+  && (process.env.HIVE_TTYD_TRANSPORT === 'socket'
+    || (!process.env.HIVE_TTYD_TRANSPORT && (process.env.HIVE_TTYD_SOCKET || '').trim() !== ''));
+const TTYD_SOCKET = (process.env.HIVE_TTYD_SOCKET || '/var/run/hive/ttyd.sock').trim();
+// In socket mode the target is an OBJECT carrying socketPath: a string target
+// is URL-parsed on its way to the proxy engine, which drops the socket path
+// and dials TCP instead. The object form reaches http.request's options
+// verbatim, for both requests and websocket upgrades.
+const TTYD_TARGET = TTYD_SOCKET_MODE
+  ? { socketPath: TTYD_SOCKET }
+  : `http://127.0.0.1:${TTYD_PORT}`;
 const DASHBOARD_TOKEN = process.env.HIVE_DASHBOARD_TOKEN || '';
 // The basic-auth credential ttyd itself was started with — the same precedence
-// as deploy/entrypoint.sh: none on the unix socket; on TCP an explicit
-// HIVE_TTYD_CREDENTIAL, else hive:<HIVE_DASHBOARD_TOKEN>, else none. The
-// /terminal route presents it to ttyd on every forwarded request (see
-// ttydProxy) so an already-authenticated browser is never re-challenged with
-// ttyd's own user/password dialog. Never logged: on TCP the password half is
-// the dashboard token unless HIVE_TTYD_CREDENTIAL is set.
-const TTYD_CREDENTIAL = TTYD_SOCKET ? '' : (process.env.HIVE_TTYD_CREDENTIAL
-  || (DASHBOARD_TOKEN ? `hive:${DASHBOARD_TOKEN}` : ''));
+// as deploy/entrypoint.sh: explicit HIVE_TTYD_CREDENTIAL, else
+// hive:<HIVE_DASHBOARD_TOKEN>, else none. The /terminal route presents it to
+// ttyd on every forwarded request (see ttydProxy) so an already-authenticated
+// browser is never re-challenged with ttyd's own user/password dialog. Never
+// logged: the password half is the dashboard token on default TCP
+// deployments. Socket mode runs ttyd uncredentialed, so no credential is
+// derived or presented there.
+const TTYD_CREDENTIAL = TTYD_SOCKET_MODE
+  ? ''
+  : (process.env.HIVE_TTYD_CREDENTIAL
+    || (DASHBOARD_TOKEN ? `hive:${DASHBOARD_TOKEN}` : ''));
 const TTYD_AUTHORIZATION = TTYD_CREDENTIAL
   ? 'Basic ' + Buffer.from(TTYD_CREDENTIAL).toString('base64')
   : '';
@@ -1349,6 +1361,14 @@ const publicAssetProxy = createProxyMiddleware({
 for (const assetPath of GO_PUBLIC_ASSET_PATHS) {
   app.get(assetPath, publicAssetProxy);
 }
+// The operator branding stylesheet is served by the Go API from the data
+// volume, so it is not an embedded static asset and cannot live in
+// dashboard_public_assets.json (that list is pinned to embedded files). It
+// still must reach the Go API unauthenticated: the served index links it, and
+// a stylesheet cannot require a session. Without this route the gateway's
+// asset-like fallback answered it with a plain 404 and the browser refused
+// the text/plain body as CSS on every load.
+app.get('/branding/custom.css', publicAssetProxy);
 
 app.use(express.static(STATIC_DIR, { index: false }));
 
@@ -1462,10 +1482,13 @@ server.on('upgrade', (req, socket, head) => {
     ttydProxy.upgrade(req, socket, head);
     return;
   }
-  // No websocket endpoint lives at any other path, so close the socket. Node
-  // hands an upgraded socket over with no 'error' listener. Left alone, it
-  // stays open for as long as the peer likes, and a connection reset on it
-  // is an unhandled 'error' event, which ends this process. The entrypoint
-  // does not restart the proxy.
+  // No websocket endpoint lives at any other path. Node removes its own
+  // 'error' listener from the socket before emitting 'upgrade', so a socket
+  // this handler never passed on has none: a client that resets it triggers
+  // an unhandled 'error' that exits the process, and without the reset the
+  // socket stays open indefinitely (one file descriptor per request). The
+  // entrypoint starts the proxy once with no restart loop, so destroy the
+  // socket: the connection closes and there is nothing left for a reset to
+  // hit.
   socket.destroy();
 });

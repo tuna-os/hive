@@ -9,12 +9,15 @@ import (
 )
 
 type ProjectConfig struct {
-	Org         string   `yaml:"org"`
-	Name        string   `yaml:"name"`
-	Repos       []string `yaml:"repos"`
-	AIAuthor    string   `yaml:"ai_author"`
-	PrimaryRepo string   `yaml:"primary_repo"`
-	OpenPRs     *bool    `yaml:"open_prs,omitempty"`
+	Org   string   `yaml:"org"`
+	Name  string   `yaml:"name"`
+	Repos []string `yaml:"repos"`
+	// InactiveRepos lists repos in Repos that hive stops polling (archived on
+	// GitHub). Maintained by the repo reconciler.
+	InactiveRepos []string `yaml:"inactive_repos,omitempty" json:"inactive_repos,omitempty"`
+	AIAuthor      string   `yaml:"ai_author"`
+	PrimaryRepo   string   `yaml:"primary_repo"`
+	OpenPRs       *bool    `yaml:"open_prs,omitempty"`
 	// PlainTextAgentFooter omits emoji from agent attribution footers.
 	PlainTextAgentFooter bool `yaml:"plain_text_agent_footer,omitempty" json:"plain_text_agent_footer,omitempty"`
 	// Forge selects the source forge for this project: "github" (default) or
@@ -53,6 +56,17 @@ type ProjectConfig struct {
 	// 2048 and values above the 262144 hard ceiling are lowered to it.
 	// repos.<repo>.agents_md_max_bytes overrides this per repo (#18495).
 	AgentsMdMaxBytes int `yaml:"agents_md_max_bytes,omitempty"`
+
+	// AgentsMdPin pins the SHA-256 of the AGENTS.md a hosted spoke accepts from
+	// the forge (GHSA-5vwv-36q6-63ww residual, #24005). When set, a fetch whose
+	// hash differs is not adopted: the last accepted copy keeps serving kicks
+	// and the change is logged and audited so an operator can review it and
+	// move the pin. "sha256:<hex>" and a bare hex digest are both accepted.
+	// Empty (the default) is trust-on-first-use: the first content is accepted
+	// and its hash recorded, and any later change is held and surfaced the same
+	// way rather than silently becoming the next kick's instructions.
+	// repos.<repo>.agents_md_pin overrides this per repo.
+	AgentsMdPin string `yaml:"agents_md_pin,omitempty"`
 
 	// Style is the hive-wide house style: a short list of how-to-change rules
 	// prepended to every kick on every backend. A managed repo's HIVE_STYLE.md
@@ -171,6 +185,13 @@ type ProjectConfig struct {
 	// Empty (the default) keeps Hive from removing any park label it did not
 	// add. Per-repo override: repo_policies[].label_driven_supersede_park_actors.
 	LabelDrivenSupersedeParkActors []string `yaml:"label_driven_supersede_park_actors,omitempty" json:"label_driven_supersede_park_actors,omitempty"`
+	// Description is the owner's one-line, plain-text summary of what this
+	// hive works on (hivecommons/hive#24543): at most 200 characters, no
+	// markup or links. The hive serves it as `description` on
+	// GET /api/contribute/status, and a hub lists it on GET /api/hives once
+	// the hive sends it on register or heartbeat. Empty means none. See
+	// ValidateHiveDescription.
+	Description string `yaml:"description,omitempty" json:"description,omitempty"`
 }
 
 const (

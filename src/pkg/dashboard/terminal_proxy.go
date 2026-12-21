@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -17,6 +18,18 @@ import (
 // via HIVE_TTYD_PORT, mirroring the Node proxy's knob in proxy/server.js.
 const defaultTtydPort = 7681
 
+// ttydTransportEnv names the transport the entrypoint decided on and exported
+// before this server started: "socket" (ttyd listens on a Unix socket in a
+// 0700 directory, no credential — GHSA-4gvf-ww8h-xwq9) or "tcp". Absent (this
+// server started outside the entrypoint, or an image that predates the
+// decision) keeps historical TCP behavior unless HIVE_TTYD_SOCKET is set.
+const ttydTransportEnv = "HIVE_TTYD_TRANSPORT"
+
+// defaultTtydSocket is where the container's ttyd process listens in socket
+// mode. The entrypoint exports HIVE_TTYD_SOCKET when it moves the path; the
+// default matches the entrypoint's own.
+const defaultTtydSocket = "/var/run/hive/ttyd.sock"
+
 // terminalPathPrefix is the public path the dashboard's "▶ terminal" links
 // point at (see terminalUrl() in static/index.html). It is stripped before
 // forwarding because ttyd serves its UI and websocket at the root.
@@ -26,14 +39,14 @@ const terminalPathPrefix = "/terminal"
 // with, mirroring deploy/entrypoint.sh exactly: an explicit
 // HIVE_TTYD_CREDENTIAL wins, else "hive:<HIVE_DASHBOARD_TOKEN>" when a token
 // is set, else none. Returned split on the first ':' (ttyd's -c user:pass
-// form); ok is false when ttyd runs uncredentialed.
+// form); ok is false when ttyd runs uncredentialed. Socket mode is always
+// uncredentialed (the socket's 0700 directory is the gate), so no credential
+// is derived or presented there.
 //
 // Resolved once at proxy construction and never logged: the pass half IS the
-// dashboard token on every default deployment.
+// dashboard token on every default TCP deployment.
 func ttydCredential() (user, pass string, ok bool) {
-	if ttydSocket() != "" {
-		// On the private unix socket ttyd runs without a credential; see
-		// ttydSocket.
+	if ttydSocketMode() {
 		return "", "", false
 	}
 	cred := os.Getenv("HIVE_TTYD_CREDENTIAL")
@@ -49,13 +62,61 @@ func ttydCredential() (user, pass string, ok bool) {
 	return user, pass, true
 }
 
-// ttydSocket is the unix socket deploy/entrypoint.sh starts ttyd on by
-// default (HIVE_TTYD_SOCKET), in a directory only the hive's user can enter.
-// ttyd has no credential there: no other user, agents included, can connect,
-// and a credential on ttyd's command line is readable by every user in the
-// container. Empty when an operator set HIVE_TTYD_BIND and ttyd is on TCP.
-func ttydSocket() string {
-	return strings.TrimSpace(os.Getenv("HIVE_TTYD_SOCKET"))
+// ttydSocketMode reports whether ttyd listens on a Unix socket: the
+// entrypoint's exported decision, with HIVE_TTYD_BIND (the legacy TCP
+// override) always winning. Before the transport variable was introduced, an
+// explicit socket path selected socket mode; retain that behavior when no
+// transport decision was exported.
+func ttydSocketMode() bool {
+	if strings.TrimSpace(os.Getenv("HIVE_TTYD_BIND")) != "" {
+		return false
+	}
+	transport := strings.TrimSpace(os.Getenv(ttydTransportEnv))
+	if transport == "" {
+		return strings.TrimSpace(os.Getenv("HIVE_TTYD_SOCKET")) != ""
+	}
+	return transport == "socket"
+}
+
+// ttydSocketPath is the Unix socket ttyd listens on in socket mode.
+func ttydSocketPath() string {
+	if p := strings.TrimSpace(os.Getenv("HIVE_TTYD_SOCKET")); p != "" {
+		return p
+	}
+	return defaultTtydSocket
+}
+
+// ttydDialTransport returns the RoundTripper that reaches ttyd: a Unix-socket
+// dialer in socket mode, nil (http.DefaultTransport) in TCP mode.
+func ttydDialTransport() http.RoundTripper {
+	if !ttydSocketMode() {
+		return nil
+	}
+	sock := ttydSocketPath()
+	return &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		},
+		DisableKeepAlives: true,
+	}
+}
+
+// terminalProxyUnreachable reports whether err is the proxy failing to reach
+// ttyd at all, rather than failing while talking to it: a refused loopback
+// connection in TCP mode ("dial tcp 127.0.0.1:7681: connect: connection
+// refused") or a missing socket in socket mode ("dial unix
+// /var/run/hive/ttyd.sock: connect: no such file or directory"). Both are a
+// *net.OpError whose Op is "dial".
+//
+// The distinction matters for the fleet report: this server answered the
+// request correctly (502 "Terminal unavailable"), the entrypoint respawns
+// ttyd on its own, and a user retrying a dead terminal is not a defect in
+// this process. Logging it as a generic ERROR folded it into
+// unclassified_error_repeated (hivecommons/hive#24093).
+func terminalProxyUnreachable(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
 
 // ttydPort resolves the local ttyd port, falling back to the default on an
@@ -100,23 +161,16 @@ func ttydPort() int {
 // Authorization the browser sent is dropped rather than forwarded: it
 // authenticated the browser to the dashboard, not to ttyd.
 func (s *Server) registerTerminalProxy() {
+	// In socket mode the target host is a placeholder the Unix-socket
+	// dialer never connects to; it only keeps httputil.ReverseProxy's URL
+	// parsing happy (and sets the Host header, which ttyd does not check).
 	target := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", ttydPort())}
-	var transport http.RoundTripper
-	if sock := ttydSocket(); sock != "" {
-		target.Host = "localhost"
-		var d net.Dialer
-		transport = &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return d.DialContext(ctx, "unix", sock)
-			},
-			// ttyd serves one request per connection (see the Node proxy's
-			// keepAlive:false agent); do not reuse one.
-			DisableKeepAlives: true,
-		}
+	if ttydSocketMode() {
+		target = &url.URL{Scheme: "http", Host: "ttyd"}
 	}
 	ttydUser, ttydPass, ttydCredentialed := ttydCredential()
 	proxy := &httputil.ReverseProxy{
-		Transport: transport,
+		Transport: ttydDialTransport(),
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.Header.Del("Authorization")
@@ -157,7 +211,26 @@ func (s *Server) registerTerminalProxy() {
 		},
 		ModifyResponse: modifyTerminalResponse,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			s.logger.Error("terminal proxy error", "request", redactedRequestURI(r.URL), "error", err)
+			switch {
+			case errors.Is(err, context.Canceled):
+				// The browser navigated away (or closed the terminal tab)
+				// while the forward was in flight: nobody is listening and
+				// the request was not a failure of this server.
+				s.logger.Debug("terminal proxy: client canceled", "request", redactedRequestURI(r.URL))
+			case terminalProxyUnreachable(err):
+				// ttyd answered nothing at all: its loopback port refused the
+				// connection or its Unix socket is missing. That is the
+				// upstream being unavailable on THIS spoke — an operator
+				// condition the entrypoint's respawn loop heals — not a
+				// fault here, and the 502 below is the whole user-visible
+				// contract. It is a named, low-severity log-fed class so a
+				// user retrying a dead terminal is not filed as
+				// unclassified_error_repeated on the fleet
+				// (hivecommons/hive#24093).
+				s.logger.Warn("terminal proxy: ttyd unreachable", "request", redactedRequestURI(r.URL), "error", err)
+			default:
+				s.logger.Error("terminal proxy error", "request", redactedRequestURI(r.URL), "error", err)
+			}
 			// Same body the Node proxy returns when ttyd is down — a clear
 			// signal, not a bare 404.
 			http.Error(w, "Terminal unavailable", http.StatusBadGateway)

@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/crux"
 	"github.com/hivecommons/hive/pkg/atomicfile"
 	"github.com/hivecommons/hive/pkg/beads"
 	"github.com/hivecommons/hive/pkg/classify"
@@ -57,6 +57,22 @@ func getEscalationStore() *escalation.Store {
 		escalationStore = escalation.Load(escalation.DefaultLedgerPath)
 	})
 	return escalationStore
+}
+
+// reviewerPassedHead is the head the reviewer lane's escalation ledger records
+// a pass on for this PR, "" when the lane has never passed on it. The review
+// planner reads the `reviewer-passed` label as an approval only when this is
+// the PR's current head: the label is not bound to a commit, the ledger is.
+func reviewerPassedHead(fullRepo string, number int) string {
+	store := getEscalationStore()
+	if store == nil {
+		return ""
+	}
+	sha, _, ok := store.ReviewerPass(fullRepo, number)
+	if !ok {
+		return ""
+	}
+	return sha
 }
 
 // hivePRObservations projects the enumerated hive-authored PRs into escalation
@@ -263,45 +279,39 @@ type fixKicker interface {
 	Kick(agent, message string) error
 }
 
-// agentAvailability reports, per agent, whether a kick sent right now could
-// reach it: the agent must not be paused by the manager, and at least one
-// governor mode must schedule it with a non-paused cadence. An agent paused in
-// every mode (the v5 L6 pack pauses `strategist` everywhere) can never answer a
-// FIX-BEFORE-NEW kick, so charging its red PRs' re-engagement budget only
-// escalates them to a human having asked nobody (hivecommons/hive#9472).
+// agentAvailability reports whether a kick could reach an agent: it must be
+// present and unpaused in the runtime, and not paused in every governor mode.
+// Busy-agent fallback remains opt-in.
 func agentAvailability(cfg *config.Config, mgr crux.Runtime) func(string) bool {
 	return func(name string) bool {
-		if name == "" {
+		if name == "" || (cfg != nil && !cadenceReachable(cfg, name)) {
 			return false
 		}
-		if mgr != nil && mgr.IsPaused(name) {
-			return false
-		}
-		if cfg != nil && !cadenceReachable(cfg, name) {
-			return false
-		}
-		// Keep the old reachability contract unless fallback routing is opted
-		// into. In particular, a busy primary still receives kick attempts when
-		// the list is unset, even if a threshold was configured on its own.
-		if cfg == nil || cfg.Review.EffectiveFixerFallbackAfterUndeliverable() == 0 {
-			return true
-		}
-		ac, ok := cfg.Agents[name]
-		if !ok || !ac.Enabled || ac.Paused || ac.OnDemand || !ac.UsesGovernorKick() {
+		useFallbacks := cfg != nil && cfg.Review.EffectiveFixerFallbackAfterUndeliverable() != 0
+		if useFallbacks && !configuredFixerAgent(cfg, name) {
 			return false
 		}
 		if mgr == nil {
 			return true
 		}
+		// An audit owner can outlive its runtime entry, e.g. after scale-down.
+		// IsPaused alone returns false for both an unpaused agent and a missing one.
 		st, err := mgr.GetStatusFast(name)
-		if err != nil || st == nil || st.ProviderErrorBackoffUntil.After(time.Now()) {
+		if err != nil || st == nil || st.Paused || st.State == crux.StatePaused {
+			return false
+		}
+		if !useFallbacks {
+			return true
+		}
+		now := time.Now()
+		if st.ProviderErrorBackoffUntil.After(now) {
 			return false
 		}
 		// A fallback already refusing input cannot pick up another repair.
 		if name != redPRFixOwner(cfg.Review.FixerAgent) && slices.Contains(cfg.Review.EffectiveFixerFallbackAgents(), name) && st.KicksUndeliverable > 0 {
 			return false
 		}
-		return !fixerUndeliverable(cfg.Review, st, time.Now())
+		return !fixerUndeliverable(cfg.Review, st, now)
 	}
 }
 
@@ -416,7 +426,7 @@ func resolveRedPRFixerWith(cfg *config.Config, owner string, available func(stri
 	if !blocked {
 		return ""
 	}
-	for _, c := range review.PushCapableFixerFallbacks {
+	for _, c := range append(append([]string(nil), review.PushCapableFixerFallbacks...), extraPushCapableFixerLanes(cfg)...) {
 		if !pushCapableBuilderLane(cfg, c) {
 			continue
 		}
@@ -425,6 +435,133 @@ func resolveRedPRFixerWith(cfg *config.Config, owner string, available func(stri
 		}
 	}
 	return ""
+}
+
+// extraPushCapableFixerLanes lists, sorted, the configured push-capable agents
+// beyond the built-in fallback lanes. When the owner and every configured
+// fixer cannot push, the hive uses one of these rather than stopping, so a
+// hive whose builders have custom names still repairs its red PRs
+// (hivecommons/hive#24923).
+func extraPushCapableFixerLanes(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	var out []string
+	for name := range cfg.Agents {
+		if slices.Contains(review.PushCapableFixerFallbacks, name) || !pushCapableBuilderLane(cfg, name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// fixerCandidatePushCapableReason is the Reason of a candidate that can take a fix.
+const fixerCandidatePushCapableReason = "push-capable"
+
+// fixerCandidateStatus classifies one fixer candidate: its mode and either why
+// the hive would refuse it or fixerCandidatePushCapableReason. The escalation
+// comment and `hive doctor` share it so they cannot drift.
+func fixerCandidateStatus(cfg *config.Config, name string) escalation.FixerCandidate {
+	c := escalation.FixerCandidate{Name: name}
+	switch ac, ok := cfg.Agents[name]; {
+	case !ok:
+		c.Reason = "not configured in this hive"
+	case !ac.Enabled:
+		c.Reason = "disabled"
+	case ac.Paused:
+		c.Reason = "paused"
+	case ac.OnDemand || !ac.UsesGovernorKick():
+		c.Reason = "not kick-driven, so it cannot receive a fix kick"
+	default:
+		c.Mode = cfg.AgentInteractionMode(name).String()
+		if cfg.AgentPushBlocked(name) {
+			c.Reason = "its credential cannot push contents in this mode"
+		} else {
+			c.Reason = fixerCandidatePushCapableReason
+		}
+	}
+	return c
+}
+
+// noPusherDetail explains why no fixer could take a PR owned by owner: the
+// owner and its mode, each candidate and why it was refused, and the agent to
+// name as review.fixer_agent.
+func noPusherDetail(cfg *config.Config, owner string) *escalation.NoPusherDetail {
+	if cfg == nil {
+		return nil
+	}
+	owner = redPRFixOwner(owner)
+	d := &escalation.NoPusherDetail{Owner: owner, OwnerMode: cfg.AgentInteractionMode(owner).String()}
+	names := []string{owner, strings.TrimSpace(cfg.Review.FixerAgent), review.DefaultFixerAgent}
+	names = append(names, cfg.Review.EffectiveFixerFallbackAgents()...)
+	names = append(names, review.PushCapableFixerFallbacks...)
+	seen := map[string]bool{}
+	for _, name := range names {
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		c := fixerCandidateStatus(cfg, name)
+		d.Candidates = append(d.Candidates, c)
+	}
+	// Prefer an agent that already pushes; otherwise raise the mode of the
+	// first configured kick-driven builder.
+	var raise string
+	var agentNames []string
+	for name := range cfg.Agents {
+		agentNames = append(agentNames, name)
+	}
+	sort.Strings(agentNames)
+	for _, name := range agentNames {
+		if !configuredFixerAgent(cfg, name) {
+			continue
+		}
+		if cfg.AgentInteractionMode(name).CanPush() {
+			d.Suggested, d.SuggestedMode = name, ""
+			return d
+		}
+		if raise == "" && cfg.AgentInteractionMode(name).CanCreateIssues() {
+			raise = name
+		}
+	}
+	if raise != "" {
+		d.Suggested, d.SuggestedMode = raise, "ISSUES_AND_PRS"
+	}
+	return d
+}
+
+// fixerConfigWarnings names every enabled agent whose red PRs the hive could
+// not repair: its mode cannot push and no fixer resolves for it. It lets an
+// operator learn at startup, not when a PR is already escalated.
+func fixerConfigWarnings(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	var out []string
+	var names []string
+	for name, ac := range cfg.Agents {
+		if ac.Enabled {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if noPushCapableRedPRFixer(cfg, name) {
+			out = append(out, fmt.Sprintf("red PRs owned by agent %q cannot be repaired: its mode %s cannot push and no push-capable fixer is configured; set review.fixer_agent to an enabled agent in mode ISSUES_AND_PRS or above", name, cfg.AgentInteractionMode(name)))
+		}
+	}
+	return out
+}
+
+// draftFixesFor converts the draft fix branches recorded for a PR.
+func draftFixesFor(repo string, number int) []escalation.DraftFix {
+	var out []escalation.DraftFix
+	for _, d := range github.DraftFixesFor(repo, number) {
+		out = append(out, escalation.DraftFix{Branch: d.Branch})
+	}
+	return out
 }
 
 // configuredFixerAgent reports whether name is an agent of this hive that a
@@ -664,10 +801,10 @@ func deliverReEngagement(
 	if err := kicker.Kick(fixer, kick); err != nil {
 		if logger != nil {
 			level := slog.LevelWarn
-			// Pool contention is expected backpressure: retry on a later sweep.
-			// Keep it below WARN so slogfeed does not file a runtime defect
-			// for a healthy shared pool refusing another session (#15350).
-			if isSharedPoolBusyErr(err) {
+			// Active-turn and pool contention are expected backpressure: retry on
+			// a later sweep. Keep below WARN so slogfeed does not file a runtime
+			// defect for a busy agent or healthy shared pool (#15350, #23575).
+			if isKickBackpressureErr(err) {
 				level = slog.LevelInfo
 			}
 			logger.Log(context.Background(), level, "re-engagement kick undeliverable; budget not charged",
@@ -681,6 +818,80 @@ func deliverReEngagement(
 	}
 	store.RecordReEngagement(o.Repo, o.Number)
 	return true
+}
+
+// deliverDiagnosedFix sends the one extra fix dispatch a PR the hive
+// escalated at the fix-loop cap earns once a hive agent's triage names the
+// fix (escalation.NoteNamesFix), carrying that diagnosis in the kick. The
+// grant is spent only when the kick is delivered, and never again for the
+// same escalation: the PR keeps needs-human, a green head lifts it through
+// the ordinary un-park, and a still red head stays with the person
+// (hivecommons/hive#23854). A diagnosis written against an older head is not
+// delivered: its line numbers may be stale after a push.
+func deliverDiagnosedFix(
+	cfg *config.Config,
+	store *escalation.Store,
+	o escalation.Observation,
+	kicker fixKicker,
+	available func(string) bool,
+	logger *slog.Logger,
+) {
+	note, ok := store.DiagnosedFixDue(o.Repo, o.Number)
+	if !ok || kicker == nil {
+		return
+	}
+	if note.SHA != "" && o.HeadSHA != "" && note.SHA != o.HeadSHA {
+		if logger != nil {
+			logger.Info("diagnosed fix skipped: head moved since the diagnosis",
+				"repo", o.Repo, "pr", o.Number, "diagnosed_sha", note.SHA, "head_sha", o.HeadSHA)
+		}
+		return
+	}
+	fixer := resolveRedPRFixer(cfg, o.Agent, available)
+	if fixer == "" {
+		return
+	}
+	held := shouldHoldAgentPR(redPRFixOwner(o.Agent), o.Repo, cfg.ACMMLevelOrZero(), cfg.AgentOwnsRepo, cfg.IsRedTeamAgent)
+	kick := redPRFixKickFor(o, fixer != redPRFixOwner(o.Agent), cfg.AgentPushBlocked(redPRFixOwner(o.Agent)), held) +
+		diagnosedFixKickSection(note)
+	if err := kicker.Kick(fixer, kick); err != nil {
+		if logger != nil {
+			// Same level policy as deliverReEngagement: backpressure stays at
+			// INFO so slogfeed does not file a defect for a busy agent.
+			level := slog.LevelWarn
+			if isKickBackpressureErr(err) {
+				level = slog.LevelInfo
+			}
+			logger.Log(context.Background(), level, "diagnosed fix kick undeliverable; grant not spent",
+				"repo", o.Repo, "pr", o.Number, "agent", fixer, "error", err)
+		}
+		return
+	}
+	store.RecordDiagnosedFixSent(o.Repo, o.Number)
+	if logger != nil {
+		logger.Info("escalated PR: one diagnosed fix dispatched",
+			"repo", o.Repo, "pr", o.Number, "agent", fixer, "diagnosed_by", note.Agent)
+	}
+}
+
+// diagnosedFixKickSection tells the fixer why an escalated PR is being
+// dispatched and quotes the diagnosis it must apply.
+func diagnosedFixKickSection(n escalation.AgentNote) string {
+	var b strings.Builder
+	who := "a hive agent"
+	if n.Agent != "" {
+		who = "`" + n.Agent + "`"
+	}
+	fmt.Fprintf(&b, "\nThis PR carries `%s`: the fix loop escalated it at its cap. After the escalation %s posted a FIX_DIFF diagnosis naming the fix, so the hive grants this ONE more fix pass. Apply the diagnosis below, push to the same branch, and leave the `%s` label in place: it comes off by itself once CI is green on the head. If the diagnosis does not hold, comment on the PR saying why and push nothing more; no further automated pass follows.\n\n", escalation.NeedsHumanLabel, who, escalation.NeedsHumanLabel)
+	b.WriteString("Diagnosis:\n\n")
+	for _, line := range strings.Split(n.Text, "\n") {
+		if line == "" {
+			b.WriteString(">\n")
+			continue
+		}
+		b.WriteString("> " + line + "\n")
+	}
+	return b.String()
 }
 
 // reapStuckRedPRs is Fix #4: the governor's backstop sweep. For each
@@ -716,7 +927,9 @@ func reapStuckRedPRs(
 		key := escalation.Key(o.Repo, o.Number)
 		if escalatedPRs[key] {
 			// Already handed to a human (needs-human label); kick builders skip
-			// it and we must not re-dispatch automated fixes.
+			// it and we must not re-dispatch automated fixes, except the one
+			// dispatch a fix-naming diagnosis earns (hivecommons/hive#23854).
+			deliverDiagnosedFix(cfg, store, o, kicker, available, logger)
 			continue
 		}
 		if !store.StaleRed(o.Repo, o.Number, o.HeadSHA) {
@@ -765,6 +978,7 @@ func runEscalationSweep(
 
 	type prMeta struct{ checks []string }
 	meta := map[string]prMeta{}
+	prByKey := map[string]*github.PullRequest{}
 	owners := auditPRAgents(cfg.Project.Org, time.Now().Add(-auditPRAttributionWindow), "")
 	all := allEscalationObservations(cfg, actionable, owners)
 	itemCount := len(actionable.PRs.Items)
@@ -790,6 +1004,7 @@ func runEscalationSweep(
 		o.NoPushCapableFixer = o.Red && noPushCapableRedPRFixer(cfg, prFixAgent(*pr, o.Agent))
 		obs = append(obs, o)
 		meta[escalation.Key(o.Repo, o.Number)] = prMeta{checks: o.FailingChecks}
+		prByKey[escalation.Key(o.Repo, o.Number)] = pr
 	}
 	for i := range obs {
 		confirmRequiredGreenLabelProvenance(ctx, writer, &obs[i], logger)
@@ -846,7 +1061,11 @@ func runEscalationSweep(
 			Exhausted:     r.Exhausted,
 			ReEngagements: r.ReEngagements,
 			NoPusher:      r.NoPusher,
+			DraftFixes:    draftFixesFor(o.Repo, o.Number),
 			AgentNote:     agentNoteOn(o),
+		}
+		if r.NoPusher {
+			ev.NoPusherDetail = noPusherDetail(cfg, prFixAgent(*prByKey[key], o.Agent))
 		}
 		body := escalation.CommentBody(ev)
 		afterReviewerPass := false
@@ -2305,6 +2524,14 @@ func applyDuplicatePRGuard(
 		logger.Info("blocked issues reconciled", "items", br.Items, "unblocked", br.Unblocked, "retargeted", br.Retargeted, "help_wanted_stripped", br.Stripped, "soak_triaged", br.SoakTriaged, "errors", br.Errors)
 	}
 	blockedCancel()
+	// hivecommons/hive#23568: a released Spek RFC (approved-direction on a
+	// hive-filed RFC carrying a plan) gets its planned children filed in
+	// dependency order, each with its sub-issue and blocked-by links.
+	releaseCtx, releaseCancel := context.WithTimeout(ctx, issueStageSyncTimeout)
+	if sr := github.ReleaseSpekRFCs(releaseCtx, ghClient, ghSweepView, logger); sr.Filed+sr.Edited+sr.Errors > 0 {
+		logger.Info("spek RFCs released", "checked", sr.Checked, "filed", sr.Filed, "edited", sr.Edited, "errors", sr.Errors)
+	}
+	releaseCancel()
 	// Closing an issue is irreversible: refuse while the snapshot is stale and
 	// re-read an item whose copy is older than DecisionFreshnessBound.
 	runCloseOnMergeSweep(github.WithIrreversibleGuard(ctx, ghClient.SnapshotFreshnessGuard(actionable, time.Now)), cfg, ghClient, ledger, logger)
@@ -3127,6 +3354,13 @@ func reviewCIPending(pr github.PullRequest) bool {
 // tests swap it.
 var reviewPlanChangeRequests = func() review.HumanChangeRequestStore { return review.DefaultHumanChangeRequests() }
 
+// reviewClankerBlocked reports whether the clanker-requested policy is still
+// deciding on a PR in a close repository, so review, approval and merge-queue
+// work must skip it (hivecommons/hive#23935). Boot points it at the GitHub
+// client; tests swap it. The default blocks nothing, so a hive whose client is
+// not wired keeps today's behaviour.
+var reviewClankerBlocked = func(repo string, number int, labels []string) bool { return false }
+
 // anyAnsweredReviewHead reports whether any open or held PR's current head
 // carries a maintainer's answer.
 func anyAnsweredReviewHead(cfg *config.Config, actionable *github.ActionableResult, answered func(fullRepo string, pr github.PullRequest) bool) bool {
@@ -3177,9 +3411,18 @@ func planReviewDispatchWith(ctx context.Context, cfg *config.Config, actionable 
 	}
 	prAgents := auditPRAgents(cfg.Project.Org, time.Now().Add(-auditPRAttributionWindow), "")
 	candidates := make([]github.PullRequest, 0, len(actionable.PRs.Items)+len(actionable.PRs.Held))
+	// heldPRs remembers which candidates came from the hold class, so the
+	// planner never reads a held head's approval label as settled.
+	heldPRs := map[string]bool{}
 	seenPRs := map[string]bool{}
 	labelGated := 0
-	addCandidates := func(items []github.PullRequest) {
+	// Only skip on a readable artifact: an unread one cannot show the swarm
+	// has no blocking verdict on the head.
+	var approvalStandsIn automerge.MergerAuthorizer
+	if err == nil || os.IsNotExist(err) {
+		approvalStandsIn = trustedApprovalSatisfiesMerger(cfg)
+	}
+	addCandidates := func(items []github.PullRequest, held bool) {
 		for _, pr := range items {
 			fullRepo := fullRepoName(pr.Repo, cfg.Project.Org)
 			key := github.ReviewQueueKey(fullRepo, pr.Number)
@@ -3190,17 +3433,35 @@ func planReviewDispatchWith(ctx context.Context, cfg *config.Config, actionable 
 			if answeredOnly && !answered(fullRepo, pr) {
 				continue
 			}
+			// The clanker-requested close policy is still deciding on this
+			// PR: spend no review work on it until it is closed or
+			// released (hivecommons/hive#23935).
+			if reviewClankerBlocked(fullRepo, pr.Number, pr.Labels) {
+				continue
+			}
+			// review.trusted_approval_satisfies: a trusted merger already
+			// approved this head and that approval is its review of
+			// record, so no reviewer is asked about it
+			// (hivecommons/hive#24888). A new push needs a new approval
+			// and brings the head back here. A maintainer's recorded
+			// answer on the head still reaches the planner for its fix kick.
+			if _, ok := trustedApprovalStandsIn(artifact, fullRepo, pr, approvalStandsIn); ok && !answered(fullRepo, pr) {
+				continue
+			}
 			// review.require_labels: an unlabelled PR is never dispatched
 			// to the swarm. The relay refuses it independently.
 			if !cfg.Review.AdmitsPRLabels(pr.Labels) {
 				labelGated++
 				continue
 			}
+			if held {
+				heldPRs[key] = true
+			}
 			candidates = append(candidates, pr)
 		}
 	}
-	addCandidates(actionable.PRs.Items)
-	addCandidates(actionable.PRs.Held)
+	addCandidates(actionable.PRs.Items, false)
+	addCandidates(actionable.PRs.Held, true)
 	if labelGated > 0 && logger != nil {
 		logger.Info("review label gate withheld PRs from review dispatch",
 			"withheld", labelGated, "candidates", len(candidates),
@@ -3227,16 +3488,23 @@ func planReviewDispatchWith(ctx context.Context, cfg *config.Config, actionable 
 		lane := classify.Classify(github.Issue{Title: pr.Title, Labels: pr.Labels}).Lane
 		fullRepo := fullRepoName(pr.Repo, cfg.Project.Org)
 		item := review.PullRequest{
-			Repo:       pr.Repo,
-			Number:     pr.Number,
-			Title:      pr.Title,
-			Author:     pr.Author,
-			Labels:     append([]string(nil), pr.Labels...),
-			HeadSHA:    pr.HeadSHA,
-			UpdatedAt:  pr.UpdatedAt,
-			BodyDigest: pr.BodyDigest,
-			URL:        pr.URL,
-			Lane:       string(lane),
+			Repo: pr.Repo,
+			// A held head is never settled for merge by a label
+			// (review.SettledForMerge).
+			Held:   heldPRs[github.ReviewQueueKey(fullRepo, pr.Number)],
+			Number: pr.Number,
+			Title:  pr.Title,
+			Author: pr.Author,
+			Labels: append([]string(nil), pr.Labels...),
+			// The reviewer lane's pass, bound to a head by the escalation
+			// ledger: the `reviewer-passed` label alone is not an approval
+			// for a commit (review.SettledForMerge).
+			ReviewerPassedHead: reviewerPassedHead(fullRepo, pr.Number),
+			HeadSHA:            pr.HeadSHA,
+			UpdatedAt:          pr.UpdatedAt,
+			BodyDigest:         pr.BodyDigest,
+			URL:                pr.URL,
+			Lane:               string(lane),
 			// Attribution trailer, carried for consumers and the audit trail.
 			// Not a planner input: the fix gate decides on the login author
 			// alone (#8421, #13124).
@@ -3245,6 +3513,11 @@ func planReviewDispatchWith(ctx context.Context, cfg *config.Config, actionable 
 			// exclusions compare against, and stamped into the verdict as
 			// author_model (hivecommons/hive#13243).
 			AuthorModel: pr.HiveModel,
+			// The agy Orchestrator pair behind that id, when the trailer
+			// recorded one (hivecommons/hive#23577): review_models family
+			// exclusions compare against the pair, not the gemini prefix.
+			AuthorOrchestratorPlanner:  pr.HiveOrchestratorPlanner,
+			AuthorOrchestratorExecutor: pr.HiveOrchestratorExecutor,
 			// Grounding anchor for the review prompt. Repo access is the
 			// measured active ingredient in review quality (17%→67% hit rate,
 			// 61% fewer false positives), so the reviewer is told which commit
@@ -3343,7 +3616,7 @@ func planReviewDispatchWith(ctx context.Context, cfg *config.Config, actionable 
 	// switch's since time carries the request to re-check the hive's open
 	// blocking notes (own_threads_fixed_blocking.go).
 	verifyOwnBlockingNotes := fixedBlockingNotes.on(cfg)
-	providerBudgetExceeded, providerHeadroomPct := reviewerAutoscaler.providerGuardInputs()
+	providerBudgetExceeded, providerHeadroomPct := reviewerAutoscaler.providerGuardInputs(laneProvider(cfg, cfg.ReviewerAutoscaleAgent()))
 	// review.spare_ci_pending (#21829) reads the same lowest provider
 	// headroom as the floor: the operator's lever over spare slots on
 	// CI-pending heads above it.
@@ -3355,6 +3628,15 @@ func planReviewDispatchWith(ctx context.Context, cfg *config.Config, actionable 
 		AnsweredHeadsOnly:    answeredOnly,
 		MaxParallelReviews:   cfg.Review.EffectiveMaxParallelReviews(),
 		MaxPerspectivesPerPR: cfg.Review.MaxPerspectivesPerPR,
+		// The label a merger or owner queue action applies. A head that
+		// already carries it is settled for merge and is not review work
+		// (review.SettledForMerge); empty falls back to the default in
+		// review.MergeApprovalLabels.
+		AutoMergeLabel: cfg.Governor.Labels.AutoMerge,
+		// A head carrying a hold label is never settled by an approval, so
+		// the configured spellings ride along with the built-in ones.
+		HoldLabels: append([]string{cfg.Sentinel.LabelOrDefault()},
+			cfg.Project.IssueFilter.HardSuppressLabels.EffectiveNeedsHuman()...),
 		Perspectives:         reviewPerspectiveSet(cfg, logger),
 		CombinedPerspectives: cfg.Review.CombinedPerspectives,
 		ReviewerAgents:       cfg.Review.ReviewerAgents,
@@ -3370,6 +3652,7 @@ func planReviewDispatchWith(ctx context.Context, cfg *config.Config, actionable 
 		WorkflowsLanes:       cfg.WorkflowsCapableLanes,
 		FixerPushBlocked:     cfg.AgentPushBlocked,
 		FixerLanePushCapable: func(name string) bool { return pushCapableBuilderLane(cfg, name) },
+		FixerExtraLanes:      extraPushCapableFixerLanes(cfg),
 		PostComments:         cfg.Review.PostComments,
 		WritingGuideSection:  cfg.Project.WritingGuideSection(),
 		FixHumanPRs:          cfg.Review.FixHumanPRsEnabled(),
@@ -3390,6 +3673,7 @@ func planReviewDispatchWith(ctx context.Context, cfg *config.Config, actionable 
 		Agents:                agents,
 		ReviewBotLogins:       reviewBotLogins,
 		ReviewBotMinPriority:  reviewBots.MinPriority,
+		BlockAt:               cfg.Review.Severity.BlockAt,
 		PerspectiveModels:     cfg.Review.EffectivePerspectiveModels(),
 		BotAuthorRoute:        botRoute,
 		DeltaRereview:         cfg.Review.DeltaRereviewEnabled(),
@@ -3463,6 +3747,12 @@ func planReviewDispatchWith(ctx context.Context, cfg *config.Config, actionable 
 		logger.Log(context.Background(), reviewPromotedWarn.level(key), "review dispatch promoted: head starved of a reviewer walked ahead of the queue", "repo", w.Repo, "pr", w.Number, "head", w.HeadSHA, "reason", w.Reason, "cycles", w.Cycles, "since", w.FirstAt, "limit", review.ReviewWaitStarvationCycles)
 	}
 	reviewPromotedWarn.retain(promotedNow)
+	for _, w := range plan.SettledForMerge {
+		// A settled head costs no reviewer. Logged so the saving is visible
+		// next to the wait and promotion lines rather than only in the
+		// reviewer count.
+		logger.Debug("review dispatch settled: head already carries its merge approval, not queued", "repo", w.Repo, "pr", w.Number, "head", w.HeadSHA, "reason", w.Reason)
+	}
 	for _, w := range plan.Waiting {
 		logger.Info("review dispatch waiting: perspectives still owed, no reviewer this cycle", "repo", w.Repo, "pr", w.Number, "head", w.HeadSHA, "reason", w.Reason)
 	}
@@ -3547,7 +3837,15 @@ func recordReviewDeltaRestamps(plan review.DispatchPlan, logger *slog.Logger) {
 			note = r.Aggregate.Delta.Note
 		}
 		baseSync := r.Aggregate.Delta != nil && r.Aggregate.Delta.BaseSync
-		logger.Info("review delta re-stamped verdict without a session", "repo", r.Repo, "pr", r.Number, "head", r.HeadSHA, "previous_head", r.PreviousHead, "verdict", r.Aggregate.Verdict, "base_sync", baseSync, "note", note)
+		carried := ""
+		if r.Aggregate.Delta != nil && len(r.Aggregate.Delta.CarriedPerspectives) > 0 {
+			names := make([]string, 0, len(r.Aggregate.Delta.CarriedPerspectives))
+			for _, p := range r.Aggregate.Delta.CarriedPerspectives {
+				names = append(names, string(p))
+			}
+			carried = strings.Join(names, ",")
+		}
+		logger.Info("review delta re-stamped verdict without a session", "repo", r.Repo, "pr", r.Number, "head", r.HeadSHA, "previous_head", r.PreviousHead, "verdict", r.Aggregate.Verdict, "base_sync", baseSync, "carried", carried, "note", note)
 	}
 	if _, err := review.RecordDeltaRestamps("", plan.DeltaRestamps, time.Now().UTC()); err != nil {
 		logger.Warn("failed to record review delta re-stamps", "error", err, "count", len(plan.DeltaRestamps))
@@ -3588,6 +3886,9 @@ func refreshReviewVerdictsForPRs(cfg *config.Config, prs []review.PullRequest, l
 		// place, so the fix cycle cap hands such a PR to a person once the
 		// dispatcher stops fixing it.
 		FixAttemptsFor: reviewFixAttemptsFor(cfg, state, prs),
+		// Under block_at P3 a low or info finding blocks, so a change
+		// request made only of them is not downgraded to approve.
+		BlockAt: cfg.Review.Severity.BlockAt,
 	}
 	var artifact review.Artifact
 	var err error
@@ -3877,21 +4178,33 @@ func reviewFixExcludedWarnKey(x review.FixDispatchExclusion) string {
 // fixDispatchStatusReader is the automerge engine's view of the review
 // fixer's standing on a PR head (hivecommons/hive#15744): the persisted
 // dispatch state, re-read per call so a stage pass sees the fixer's latest
-// verdict. No state (fresh hive, unreadable file) reads as unknown.
+// verdict. No state (fresh hive, unreadable file) reads as unknown. An
+// exhausted head that holds the regression grant (review.RegressionGrantFor,
+// hivecommons/hive#23643) reads as fixable, judged against the verdict
+// artifact, so the PR is not parked or re-authored before the dispatcher
+// kicks the granted fix; an unreadable artifact grants nothing.
 func fixDispatchStatusReader() func(repo string, number int, head string) (review.FixDispatchStatus, bool) {
 	var (
-		mu      sync.Mutex
-		state   review.DispatchState
-		modTime time.Time
-		size    int64
-		loaded  bool
+		mu       sync.Mutex
+		state    review.DispatchState
+		modTime  time.Time
+		size     int64
+		loaded   bool
+		artifact cachedVerdictArtifact
 	)
+	status := func(repo string, number int, head string) review.FixDispatchStatus {
+		s := review.FixDispatchStatusFor(state, repo, number, head)
+		if s.Exhausted() {
+			s = s.WithRegressionGrant(state, artifact.load(), repo, number, head)
+		}
+		return s
+	}
 	return func(repo string, number int, head string) (review.FixDispatchStatus, bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		// A stage pass asks once per PR; re-parse only when the file moved.
 		if fi, err := os.Stat(review.ReviewDispatchStatePath); err == nil && loaded && fi.ModTime().Equal(modTime) && fi.Size() == size {
-			return review.FixDispatchStatusFor(state, repo, number, head), true
+			return status(repo, number, head), true
 		} else if err == nil {
 			modTime, size = fi.ModTime(), fi.Size()
 		}
@@ -3901,8 +4214,33 @@ func fixDispatchStatusReader() func(repo string, number int, head string) (revie
 			return review.FixDispatchStatus{}, false
 		}
 		state, loaded = st, true
-		return review.FixDispatchStatusFor(state, repo, number, head), true
+		return status(repo, number, head), true
 	}
+}
+
+// cachedVerdictArtifact is the review verdict artifact re-parsed only when
+// its file moved. Not safe for concurrent use: its owner serializes calls.
+type cachedVerdictArtifact struct {
+	artifact review.Artifact
+	modTime  time.Time
+	size     int64
+	loaded   bool
+}
+
+// load returns the artifact at review.ReviewVerdictsPath; an unreadable one
+// is empty.
+func (c *cachedVerdictArtifact) load() review.Artifact {
+	fi, err := os.Stat(review.ReviewVerdictsPath)
+	if err == nil && c.loaded && fi.ModTime().Equal(c.modTime) && fi.Size() == c.size {
+		return c.artifact
+	}
+	art, lerr := review.LoadArtifact("")
+	if err != nil || lerr != nil {
+		c.artifact, c.loaded = review.Artifact{}, false
+		return c.artifact
+	}
+	c.artifact, c.modTime, c.size, c.loaded = art, fi.ModTime(), fi.Size(), true
+	return c.artifact
 }
 
 // reviewCommentPoster is the GitHub write postReviewAcknowledgements needs.

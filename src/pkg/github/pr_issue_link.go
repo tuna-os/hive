@@ -150,6 +150,11 @@ func (c *Client) EnsureClosingIssueLink(ctx context.Context, repo string, prNumb
 		if node.Number == issueNumber && strings.EqualFold(node.Repository.NameWithOwner, wantRepo) {
 			res.AlreadyLinked = true
 			c.closingLinks.mark(key)
+			// A retract memo taken before this link existed ("not-linked")
+			// must not replay forever now that the pair is linked
+			// (hivecommons/hive#23769): forget it so a later downgrade to
+			// a reference claim re-checks and removes the link.
+			c.closingLinks.forget(c.closingLinks.retractKey(owner, name, issueNumber, prNumber))
 			return res, nil
 		}
 	}
@@ -186,6 +191,7 @@ func (c *Client) EnsureClosingIssueLink(ctx context.Context, repo string, prNumb
 	}
 	res.Linked = true
 	c.closingLinks.mark(key)
+	c.closingLinks.forget(c.closingLinks.retractKey(owner, name, issueNumber, prNumber))
 	return res, nil
 }
 
@@ -321,7 +327,11 @@ func (c *Client) EnsureIssueStagePRLink(ctx context.Context, repo string, issueN
 		res.Skipped = "pr-not-open"
 		return res, nil
 	}
-	if _, ok := FindClosingKeywordReference(pr.Body, owner+"/"+name, owner+"/"+name, issueNumber); ok {
+	// A prose-only closing match ("**Review fix — #838 stays open:**") is
+	// not GitHub closing anything; when the body explicitly leaves the
+	// issue open, fall through to the partial-reference handling below
+	// instead of reporting already-closing (hivecommons/hive#23769).
+	if _, ok := FindClosingKeywordReference(pr.Body, owner+"/"+name, owner+"/"+name, issueNumber); ok && !bodyExplicitlyLeavesIssueOpen(pr.Body, owner+"/"+name, issueNumber) {
 		res.Skipped = "already-closing"
 		return res, nil
 	}
@@ -441,12 +451,16 @@ func rewriteRefsIssueLinkToClosing(body, repo string, issue int) (string, bool) 
 	return out, true
 }
 
+// partialWorkPhrases supplement the explicit "(partial)" marker on a reference
+// line. Keep in sync with partial_work_phrases in bin/gh-wrapper.sh.
+const partialWorkPhrases = `still[ \t]+(?:open|to[ \t]+(?:do|come))|first[ \t]+(?:slice|part|step)|to[ \t]+do[ \t]+next|the[ \t]+rest[ \t]+of`
+
 // refsLineLeaveOpenPattern is leave-open wording that, on the same line as
 // a `Refs #N`, says the referenced issue is meant to stay open: "remain
 // open", "stays open", "left open", "keep it open", "does not close",
 // "partial". The issue number need not be named in it, since the line's
 // own reference supplies it.
-var refsLineLeaveOpenPattern = regexp.MustCompile(`(?i)\b(?:stays?|staying|remains?|remaining|left|leaves?|leaving|keeps?|keeping|kept|still)\s+(?:\w+\s+){0,2}?open\b|(?:\bnot|n't)\s+(?:auto-?)?close\b|\bpartial(?:ly)?\b`)
+var refsLineLeaveOpenPattern = regexp.MustCompile(`(?i)\b(?:stays?|staying|remains?|remaining|left|leaves?|leaving|keeps?|keeping|kept|still)\s+(?:\w+\s+){0,2}?open\b|(?:\bnot|n't)\s+(?:auto-?)?close\b|\b(?:partial(?:ly)?|` + partialWorkPhrases + `)\b`)
 
 // refsLineSaysStaysOpen reports whether line, the body line carrying the
 // `Refs #issue` a repair would rewrite, says the issue stays open.
@@ -532,6 +546,32 @@ func issueStagePRLinkComment(prURL string, prNumber int, explanation string) str
 	return fmt.Sprintf("<!-- hive:issue-stage-pr-link pr=%d -->\nPR #%d covers this issue: %s\n\n%s", prNumber, prNumber, prURL, explanation)
 }
 
+// bodyExplicitlyLeavesIssueOpen reports whether the text says in so many
+// words that repo#issue stays open — or is only partly done on a reference
+// line — while GitHub's own closing-keyword form would not close it
+// (hivecommons/hive#23769). The claim parser's prose gap matches noun
+// phrases like the "fix" in "**Review fix — #838 stays open:** `Refs #838`",
+// which GitHub never acts on; without this check that false closing match
+// outranks the explicit stays-open statement everywhere it is read (claim
+// grading, the stage-link lane, close-on-merge). A genuine `Fixes #N` next
+// to stays-open wording contains the GitHub form, so it stays closing here
+// and remains the ClosingContradictions merge gate's case.
+func bodyExplicitlyLeavesIssueOpen(body, repo string, issue int) bool {
+	if body == "" || issue <= 0 {
+		return false
+	}
+	text := stripClosingFalsePositiveText(body)
+	if !issueStaysOpenPhrase(text, issue) && !referenceLineSaysPartial(text, repo, issue) {
+		return false
+	}
+	for _, n := range GitHubClosingRefs(body, repo) {
+		if n == issue {
+			return false
+		}
+	}
+	return true
+}
+
 func bodySaysIssueStaysOpen(body, repo string, issue int) bool {
 	if body == "" || issue <= 0 {
 		return false
@@ -594,7 +634,7 @@ func GitHubClosingRefs(text, repo string) []int {
 // partialReferenceNotePattern is the wording that turns a reference line
 // ("Refs #N — partial; two items remain") into a statement that #N stays
 // open. A bare "Refs #N (reporter confirmation required)" carries none of it.
-var partialReferenceNotePattern = regexp.MustCompile(`(?i)\b(?:partial(?:ly)?|remain(?:s|ing)?|deferred|follow[- ]?ups?|not (?:yet )?addressed)\b`)
+var partialReferenceNotePattern = regexp.MustCompile(`(?i)\b(?:partial(?:ly)?|remain(?:s|ing)?|deferred|follow[- ]?ups?|not (?:yet )?addressed|` + partialWorkPhrases + `)\b`)
 
 // ClosingContradictions returns each repo issue that body both closes with a
 // GitHub closing keyword and says stays open or is only partly done
@@ -602,7 +642,7 @@ var partialReferenceNotePattern = regexp.MustCompile(`(?i)\b(?:partial(?:ly)?|re
 // is exactly what the rest of the body says must not happen. "Stays open or
 // partial" is a phrase issueStaysOpenPhrase recognises, or a reference line
 // (`Refs`, `References`, `Part of`, …) naming the issue that also says
-// partial, remaining, deferred, follow-up or not (yet) addressed. A bare
+// the work is partial or describes what is still open. A bare
 // `Refs #N` next to `Closes #N` is not a contradiction (#10826). Code spans
 // and fences are ignored. The result is in first-seen order; nil means none.
 func ClosingContradictions(body, repo string) []int {

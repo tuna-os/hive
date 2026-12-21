@@ -178,6 +178,12 @@ One exception to rules 2–3: on a **hive superseding PR** (the App's own PR dec
 
 Out-of-scope findings alone are normalized to an approving perspective for aggregation and confidence. They remain in the structured record, but they never lower the verdict or the 0–5 confidence score for the PR.
 
+A `changes_requested` perspective whose in-scope findings are all `low` or `info` is likewise normalized to `approve` on a PR the hive did not author (`review.NonBlockingChangeRequest`, hivecommons/hive#23644). The findings stay on the report as non-blocking notes. This applies to every perspective, security included: a security finding the reviewer rated `low` does not hold a contributor's or another bot's PR. It never applies to:
+
+- a **Hive-authored PR**: the hive's own fixer acts on the request, so the `changes_requested` stands;
+- a perspective with any in-scope finding rated `medium` or higher, or with a severity outside the five known ones (`required`, empty, a typo);
+- a hive whose `review.severity.block_at` is `P3`: there every finding blocks, `low` and `info` included, so the verdict stands, and the reviewer prompt tells reviewers to hand in `changes_requested` for such findings rather than approve them as notes. The confidence line on the posted review is scored under the same `block_at`. Under `P1`, `P2` or no `block_at`, `low` and `info` are below the line; the rule never reaches past them, so a `medium` finding below a `P1` line still keeps `changes_requested`.
+
 The default human threshold is `high`. Review-triggered fix cycles use the same cap value as the escalation re-engagement circuit breaker (`escalation.MaxReEngagements`) so bot loops remain bounded.
 
 ### Out-of-scope backlog filing
@@ -185,6 +191,8 @@ The default human threshold is `high`. Review-triggered fix cycles use the same 
 When the relay accepts a review verdict, cited out-of-scope findings (`review_scope: "out-of-scope"` with `file` and positive `line`) are filed as follow-up issues labeled `agent/reviewer` (the reviewer lane provenance/routing label — see [labels-and-control-signals.md](labels-and-control-signals/reference.md#label-axes); the retired `from-review`, `origin/review`, and `origin/reviewer` names are accepted in config and migrated on open items). Each issue is titled `[reviewer] Review backlog (<perspective>): <finding>` — like every issue the hive files, the title starts with the filing agent in square brackets (`issueshape.AgentIssueTitle`, the one function every hive issue-creation path runs its title through — `CreateIssue`, the raw advisory/recommendations/upstream-watch creates and the egress proxy — so no filer can forget it; it puts the tag first, never doubles it, and title dedupe ignores it so items filed before the tag still match). Each issue body links back to the reviewed PR and records the perspective, severity, evidence location, and finding summary. The relay deduplicates against open issues through the normal issue-create path and also persists a finding key in `/data/review-backlog-issues.json`, so re-reviewing a new commit does not file the same backlog issue or summary comment again. When an open issue cites a path this finding also cites but is a different finding, the new item gets a "Same file as #N" cross-link naming the path the two share (not necessarily the finding's own evidence file). An `info` finding that says in its own words that no action is needed ("No action needed", "no further action is required") is not filed: it would open an item with nothing to do.
 
 The PR receives one summary comment listing the backlog issues filed from that review. Filing is enabled by default and bounded by `review.max_out_of_scope_backlog_issues` (default `3`) per PR; set `review.out_of_scope_backlog_disabled: true` to opt out.
+
+On a **dependency bot's PR** (`renovate[bot]`, `dependabot[bot]`, `mergeraptor[bot]`, or a `renovate/` head branch), a cited in-scope `low` or `info` finding (`review.NonBlockingNote`, the notes `review.NonBlockingChangeRequest` lets through) is filed the same way (hivecommons/hive#23644). The bot rewrites its branch on each run and the hive never fixes it there, so a "fix it on main" note left on the PR reaches nobody; as a follow-up item the hive can work it. Such a note counts toward the out-of-scope cap, is switched off with `review.out_of_scope_backlog_disabled`, and is never filed under `review.severity.block_at: P3` (there it blocks). A `low` note is filed whatever `review.backlog.min_severity` says, since a Follow-ups comment on the bot's PR has no one to act on it; an `info` note still follows `min_severity`.
 
 Out-of-scope findings follow `review.backlog` (destination, labels, per-PR daily cap) and the fingerprint dedup described under [Backlog routing](#backlog-routing).
 
@@ -214,7 +222,7 @@ Review-loop safety checklist:
 - [ ] The fix-cycle counter is below `loop_cap`, or the PR is already with a human.
 - [ ] No review-bot thread is at its attempt cap without a human reply.
 - [ ] A PR sent to a human carries `needs-human` and exactly one loop-safety comment.
-- [ ] Nobody re-dispatches a fix on a PR that carries `needs-human`.
+- [ ] Nobody re-dispatches a fix on a PR that carries `needs-human`, except the one diagnosed-fix dispatch a hive-raised, fix-loop-escalated PR earns (see the fix-cap exceptions above); a person-applied `needs-human` never gets one.
 
 ### Confidence score
 
@@ -384,6 +392,16 @@ Each governor cycle mirrors the current head's review state onto exactly one of 
 The confidence score also feeds the **PR review queue** (`GET /api/review/queue`), which ranks every open PR - agent- and contributor-authored - by triage class, confidence band, CI state and age, with the reasons for each position. An unreviewed PR ranks as *needs attention*, never *safe*. See [review-queue-triage.md](review-queue-triage.md#pr-review-queue).
 
 When `review.require_approval` is false or omitted, `merge-eligible.json` is produced as before. When true, a PR is included only if `review-verdicts.json` contains an aggregate `approve` for the same repo, PR number, and head SHA.
+
+### A trusted approval in place of a missing verdict
+
+`review.trusted_approval_satisfies` (off by default) is for a hive whose reviewers run short of inference while an owner or maintainer reviews pull requests by hand ([#24888](https://github.com/hivecommons/hive/issues/24888)). With it on, an APPROVED GitHub review on the PR's current head from a trusted merger (a `dashboard.authorized_users` login at merger or owner) satisfies the review gate for that head when `review-verdicts.json` has no aggregate for it, or only an `incomplete` one. It applies in the merge-eligibility classifier (`merge-eligible.json` and the dashboard pill) and in the contributor lane (which otherwise reports `contributor-lane:no-verdict`); the self-merge sweep's review gate already counts such an approval. Every other merge gate still applies.
+
+- The PR author's own approval never counts, whatever their role.
+- A swarm `changes_requested`, `reject` or `requires_human` aggregate on the head still decides; `requires_human` keeps its own release by a person's approval.
+- The approval is bound to the head: a new push needs a new approval. In the classifier, a later change request from any trusted person replaces the approval.
+- The review planner stops dispatching reviewers for a head that carries such an approval, which is the inference this setting saves. A maintainer's recorded `/hive decision` on the head still reaches the planner.
+- The contributor lane names the approver on the stage note, as the `requires_human` release does, so the dashboard card and the stage comment show who stood in for the review.
 
 A `requires_human` or `reject` verdict blocks the App's self-merge sweep (App-authored and trusted-bot PRs) whether or not `review.require_approval` is on, and a fix push does not clear it: the PR stays held until a merge-eligible `approve` aggregate is recorded after the blocking verdict, or a person approves the PR or replies `/hive approve` (hivecommons/hive#12374; see [hive-merge.md](hive-merge.md#trusted-bot-authors)). "After the verdict" means after it was first recorded in `review-verdicts.json` (`first_recorded_at`, falling back to `recorded_at` on older entries): re-collecting the same verdict on each artifact refresh moves `recorded_at`, which only drives retention, so a person's release keeps counting; a new head, body digest, or outcome is a new verdict and needs a new release (hivecommons/hive#12957), except a head drawn only by a clean base-branch merge: a `Merge branch 'main'` update that leaves the PR's own non-merge commits and its patch against the merge-base (compared like a patch-id) unchanged keeps the earlier release, because the hold counts from the first blocking verdict on that content (`github.ReviewHoldSince`); a merge that carries conflict resolution, or whose cleanliness cannot be read, starts a new hold like a new commit or a rebase (hivecommons/hive#13086). The review pipeline shows such a PR in `human_hold` with the reason `review verdict on an earlier head (…) required a human; no approving verdict or person's approval since`.
 
@@ -768,6 +786,8 @@ The PR review queue (`GET /api/review/queue`) shows this state on unreviewed ite
 
 When an aggregate verdict is `changes_requested`, Hive builds a review-fix kick containing the aggregate findings and sends it to `review.fixer_agent`, the classified PR lane, or `scanner`.
 
+Only an agent whose mode can push contents (`ISSUES_AND_PRS` or above) can repair a PR branch. When the PR owner, `review.fixer_agent`, `review.fixer_fallback_agents` and the built-in lanes (`quality`, `ci-maintainer`) all cannot push, Hive falls back to any other enabled, kick-driven agent in a push-capable mode. If there is none, it escalates at once, and the comment names the owner and its mode, lists each fixer considered and why it was refused, shows the YAML to set (for example `review: {fixer_agent: quality}` with `agents.quality.mode: ISSUES_AND_PRS`), and offers any draft fix branch another agent pushed. Hive logs the same gap at startup as `review fixer config`, and `hive doctor` reports it on demand (check `review_fixer`, also in `-json`) with the refusal reason for each configured fixer and the YAML to fix it.
+
 A maintainer's answer on a hive-authored PR's head — a `CHANGES_REQUESTED` review or `/hive decision <instruction>` — supersedes the swarm's verdict on that head and goes to the author agent as a fix kick quoting the instruction, one kick per head. This happens even when `review.require_approval` or `review.fan_out` is off: the planner then plans only the answered heads (no reviews, and every other PR's dispatch state is left as it was), because the decision reply tells the owner the author agent will push a new head ([Danathar/dns-failover#155](https://github.com/Danathar/dns-failover/pull/155) sat at `stage/070-fixing` with no fix kick on a hive without `require_approval`). A bare `/hive decision approve` is not an instruction and kicks nothing.
 
 With review dispatch off the planner does not kick a fix for the swarm's own verdict on a head nobody answered. A hive-authored PR that then stalls at 070 with nothing else in the hive moving it is put on the owner's turn (`hive_pr_fix_stalled`, see the dashboard's ownership table) rather than left reading as the hive's.
@@ -780,14 +800,26 @@ A review fix for a PR that changes a file under `.github/workflows/` goes to an 
 
 PR-branch rework only goes to an agent whose mode can push contents (`ISSUES_AND_PRS` or above). That covers review-fix kicks, stale CI-red re-engagements, review-feedback and fact-check rework, and base repair (hivecommons/hive#20677). An `ISSUES_ONLY` or `ADVISORY` candidate, such as the scanner at ACMM L4, is skipped because its token has no `contents: write` and every push it made would be refused. When a configured candidate was skipped for that reason, the enabled `quality` and `ci-maintainer` lanes whose own mode can push are tried after the configured candidates. A hive where no candidate is push-blocked routes exactly as before. A rerouted kick names the owner and tells the fixer to treat the owner's findings on the PR as advisory input. When no candidate can push, the PR is escalated at once: a CI-red PR gets `needs-human` on its first settled red pass, and a `changes_requested` PR gets a `requires_human` hold. The re-dispatch budget is not spent. If someone removes `needs-human` without giving the hive a push-capable fixer, the next settled red pass escalates the PR again. A conflicted PR that nobody can push is not listed for any agent, and the hive logs it once per head. Push capability is read from the agent's configured `mode:` or its ACMM default. With neither set, routing is unchanged. The scanner's own token scope is not widened.
 
-Fix dispatches are capped by `escalation.MaxReEngagements`; once exhausted, dispatch state records a `requires_human` hold for the PR head so the automated loop stops.
+Fix dispatches are capped by `escalation.MaxReEngagements`; once exhausted, dispatch state records a `requires_human` hold for the PR head so the automated loop stops. There are three exceptions. The first is a person's direction ([#23538](https://github.com/hivecommons/hive/issues/23538)). An answer with a body (not an approval) that stands on the current head and was recorded after the newest fix kicked for the PR earns that head one fix past the cap. This applies to hive-authored and adopted PRs alike. The grant is keyed on time: the fix it allows is kicked after the direction, so once that fix finishes without a new head the PR reads exhausted again. Until the kick lands, the stage engine, the tracker and the overview cards all treat the head as fixable.
+
+The second exception is a diagnosed fix ([#23854](https://github.com/hivecommons/hive/issues/23854)). A PR the hive itself escalated at the fix-loop cap carries `needs-human`, and no lane works it. When a hive agent then posts a triage note with a `FIX_DIFF` verdict and at least one concrete file line, the hive grants ONE more fix dispatch carrying that diagnosis. The grant needs a hive-raised escalation (never a person-applied `needs-human`), no reporter-trust hold and no pending decision. It is spent once per escalation and only when the kick is delivered. It is skipped when the head moved since the diagnosis, because the named lines may be stale. The label stays on: a green head lifts it through the ordinary un-park, and a still red head stays with the person.
+
+The third exception is a regression the last attempt introduced ([#23643](https://github.com/hivecommons/hive/issues/23643)). It applies when the attempt that spent the cap was kicked for another head, and the `changes_requested` review of the head it pushed blocks only on findings that are new. A finding is new when no blocking finding on the earlier head has the same title. Each new finding must also name a concrete fix (`review.ConcreteRemediationText`). The head then earns one more fix (`review.RegressionGrantAttempts`), and its prompt lists only those findings. The grant is refused, and the PR parks as before, in these cases:
+
+- A finding repeats an earlier one.
+- A blocking perspective's summary says an earlier finding is still present or not fixed.
+- The review blocks without a structured finding.
+- A new finding has no concrete fix.
+- The head is the one the extra attempt pushed, because the grant only applies at exactly the cap.
+
+The grant serves the hive's own PRs. An adopted contributor PR's verdict at the cap is already `requires_human` (see below), so it parks for a person as before. Until the kick lands, the stage engine and the tracker treat the head as fixable. They judge it against the verdict artifact. The overview cards read no file, so they show the head as exhausted until the dispatcher kicks the fix.
 
 The verdict refresh reads the same count. For each PR the hive did not open that the stage store records as adopted in place (the live adoption, not the 074 label, which is gone once the PR parks at 085), the aggregate's fix cycle cap (`review.DefaultFixCycleCap`, the same 6) compares against the attempts the dispatch state records for the PR, counted only while no fix is pending on the judged head. At the cap a `changes_requested` head, or a contributor decision question with something left to fix, becomes `requires_human` with "fix cycle cap reached (6/6)", which a trusted maintainer's GitHub **Approve**, `/hive approve` or `/hive decision approve` on that head releases. The hive's own PRs (the App's login or this hive's identity), its superseding copies included, are left out: their verdict stays `changes_requested` and the stage engine's fixer-exhausted route below handles them. The dispatch state keeps a PR's attempts for good, so a PR a person took back from the hive gets no count once it is no longer adopted.
 
 Once that cap is hit the hive is no longer fixing the PR, and the stage must say so ([#15744](https://github.com/hivecommons/hive/issues/15744)):
 
 - The stage engine moves a hive-authored PR the dispatcher refuses with `fix-attempts-exhausted` from `stage/070-fixing` to `stage/085-needs-decision` with reason `fixer-exhausted:<N>`, unless it re-authors the PR first (once per issue). The tracker captions it `fixer gave up after N attempts — <first line of the reviewer's last finding>`. On a hive-authored PR the lead action is **Give direction** (`decide:direction`, the fixer's one more run), and *Close as not planned* sits in the Decide… submenu; no re-author answer is offered, since the hive re-authors on its own. One decision comment per head lists *Give direction*, *Hand it to a person* and *Close as not planned*; it goes through the normal write-back gate.
-- A contributor's PR the hive adopted in place takes the same park from `stage/074-adopted-by-hive` and is never re-authored. At the cap the dispatcher refuses every further fix, a person's direction included, so neither the comment nor the tracker offers *Give direction*: **Approve** leads (the head's verdict is the fix cycle cap's `requires_human`, named in the comment even before the refresh flips it), with *Hand it to a person* and *Close as not planned*. The park keeps its reason past the 074 dwell instead of turning into the generic `adoption-stalled:<lane reason>` escalation.
+- A contributor's PR the hive adopted in place takes the same park from `stage/074-adopted-by-hive` and is never re-authored. Neither the comment nor the tracker offers *Give direction* here, though a direction a person records on the head (for example `/hive decision <direction>`) still earns the one granted fix described above: **Approve** leads (the head's verdict is the fix cycle cap's `requires_human`, named in the comment even before the refresh flips it), with *Hand it to a person* and *Close as not planned*. The park keeps its reason past the 074 dwell instead of turning into the generic `adoption-stalled:<lane reason>` escalation.
 - A `070-fixing` row never claims `Fixing · @bot` when no fix job is dispatched or running. If the dispatcher excludes the head (attempts exhausted, no enabled fixer, budget), the caption reads `Fixing paused — <why>; no fix job is dispatched` (plus `conflicting with the base branch` when the PR is dirty) and the stage actor is *nobody*.
 - A stale answered decision (`decision-answered`) does not clear `stage/stalled` or move the PR back to 070 while the fixer is excluded and the head has not changed; the 085 park is preserved.
 - The `review fix dispatch excluded … reason=fix-attempts-exhausted` WARN is logged once per (PR, head, reason); later cycles log it at debug.
@@ -1052,6 +1084,32 @@ Read it from:
 - **`/metrics`** — `hive_review_outcome_prs{reviewed,outcome}` and `hive_review_outcome_median_hours_to_merge{reviewed}` over the 30-day window.
 
 Read the numbers with care: the cohorts are not randomised. The reviewer reaches PRs in queue order, so early on the reviewed cohort skews towards whatever it got to first. The comparison becomes meaningful once both cohorts have dozens of resolved PRs; until then treat it as directional.
+
+## Reviewer capacity and throttle state (API)
+
+`GET /api/review/capacity` publishes the reviewer headroom and throttle state read-only, and the same object is the `capacity` field of `GET /api/review/queue` ([#24895](https://github.com/hivecommons/hive/issues/24895)). Queue tools such as Buzzsaw read it instead of re-deriving the provider floor from `/api/providers/headroom`, which needs write access. It carries aggregates only: no provider account, token or per-user data, and a request never calls GitHub or a provider.
+
+| Field | Meaning |
+|---|---|
+| `headroom_pct` | Lowest remaining provider quota with a reading; `null` when no provider has one. A failed probe is no reading. |
+| `headroom_floor_pct` | `10` (`autoscale.MinProviderHeadroomPct`). Below it new reviews are held, logged as `provider headroom 7% < 10%`. |
+| `throttled`, `throttle_reason` | True with `provider-headroom` under the floor, or `provider-budget` while the inference budget latch is set. Reason is empty otherwise. |
+| `total_reviewer_slots` | `review.max_parallel_reviews` (default 5). |
+| `free_reviewer_slots`, `in_flight_reviews` | Total minus the PR heads with a review dispatched and not yet settled (never below 0). |
+| `perspectives_per_head` | Perspectives a head needs; 5 by default. |
+| `reviewer_autoscale` | `{min, max, current}` of the reviewer lane (`review.reviewers.autoscale`, default min 1, max 5); absent when the autoscaler is off. |
+
+Each `GET /api/review/queue` item also carries `required_reviews_satisfied` (every required review is recorded for the item's current `head_sha`; a verdict for an older head never counts) and `restack_bound` (the head is in the supersession grace window and about to be replaced, so spending a review on it is wasted).
+
+Items also carry per-head review timing ([#24919](https://github.com/hivecommons/hive/issues/24919)), so a client such as Buzzsaw reports reviewer time from the hive's own record instead of estimating the start of review from review comments:
+
+| Field | Meaning |
+| --- | --- |
+| `review_requested_at` | When the current head's first perspective dispatch went out (RFC3339); absent when the dispatch state knows no dispatch for the head. |
+| `perspectives[]` | `{name, started_at, done_at}` per perspective run on the current head; `done_at` is absent while the perspective is in flight. Recent (collected) runs are kept for `RecentDispatchTTL` (24h), so a settled head eventually reports only what is still recorded. |
+| `throttled_intervals[]` | `{reason, start, end}` intervals during which the planner withheld the head's review for a provider guard (`provider-headroom` or `provider-budget`); `end` is absent while the hold is on. The setting `review.spare_ci_pending` is a deliberate policy, not provider headroom, and is not recorded here. |
+
+Auth follows the dashboard API conventions: a session, or the dashboard token as a bearer for programmatic clients. The endpoint needs no write role.
 
 ## Event-driven dispatch
 

@@ -74,6 +74,12 @@ type Detail struct {
 	DCOUnsignedHive     int
 	DCOUnsignedOther    int
 	DCOSquashUnsafeHive int
+	// DCOSquashUnsafeOther / DCOMismatchedSignoff split the signed commits
+	// the PR author did not certify (hivecommons/hive#24908): self-signed by
+	// another author (a maintainer's fix on someone else's PR — merge-commit
+	// material), or signed by nobody involved (no merge method repairs it).
+	DCOSquashUnsafeOther int
+	DCOMismatchedSignoff int
 	// MergeCommit says the pass elected a merge commit for the head
 	// (mergeCommitElection); MergeCommitRefused names why it could not
 	// when squash-unsafe hive commits are present ("" when it did or the
@@ -263,6 +269,9 @@ type ReviewVerdict struct {
 	// The lane then skips with contributor-lane:review-off instead of
 	// contributor-lane:no-verdict, which reads as a review on its way.
 	ReviewOff bool
+	// ReviewPaused means every configured reviewer is temporarily paused.
+	// Existing head verdicts still stand; an unreviewed head waits.
+	ReviewPaused bool
 	// Verdict is the aggregate verdict for routing, if any.
 	Verdict           string
 	DecisionRequested bool

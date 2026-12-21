@@ -8,6 +8,9 @@ write takes a two-step confirmation.
 
 It is available on the `v6` line only.
 
+To list hives across a hub, or to make a small set of writes on a hosted hive
+from one hub session, use the [Hub MCP](hub-mcp.md).
+
 **On this page:** [Quick start](#quick-start) ·
 [Authentication](#authentication) · [Connect your client](#connect-your-client) ·
 [HTTP endpoint](#http-endpoint) · [Stdio binary](#stdio-binary) ·
@@ -345,12 +348,14 @@ capped at 256 KiB.
 | `version_read`                 | Running build from `/api/version` (see note 2)                                                                                                   |
 | `claude_auth_status`           | Claude auth mode (`long-lived token` or `dashboard sign-in`); no token                                                                           |
 | `autonomy_readiness`           | Autonomy readiness                                                                                                                               |
+| `acmm_evaluation_read`          | Dashboard ACMM criteria by repository, with the evaluation timestamp, pass status and recommend/skip reasons; optional `repo` and `refresh` |
 | `spend_read`                   | Spend and budget; with `hours` or `since`/`until`, tokens and $ per agent over that window (see [Spend by agent](#spend-by-agent-over-a-window)) |
 | `launch_cost_read`             | Cost per issue and PR, as on the Cost card (see [Cost by work item](#cost-by-work-item)); optional `ref`, `offset`                               |
 | `pr_models_read`               | PRs by model, as on the Governor card: outcomes, rework and effectiveness rank per model, or the verdict summary (see note 8); optional `window`, `view`                         |
 | `contributor_model_stats_read` | Contributor run stats by model: runs, verified-PR share, failure rate; optional `days` (0-365, default 7)                                        |
 | `effective_models_read`        | Operations → Most effective models: hive-agent or contributor PRs, coverage (see note 8); optional `window`, `filter`                            |
 | `github_api_usage`             | GitHub API budget and who is spending it (see note 7); optional `limit`                                                                          |
+| `budget_pace_read`             | Budget pace (actual against expected spend, projected exhaustion) and the pace offload recommendation; show-only, `acting` is `false` (see [Budget pace offload](agent-configuration.md#budget-pace-offload)) |
 
 **Agents, runs and plans**
 
@@ -532,8 +537,10 @@ is also available.
 
 - It takes a section name, never a path.
 - Each section is the endpoint that Settings tab reads, so the answer matches
-  the page for the same caller. Most sections need a verified owner, as the tabs
-  do.
+  the page for the same caller. A section that spans several blocks (PR
+  notifications) nests each endpoint's answer under its block name and omits
+  one the caller's role may not read. Most sections need a verified owner, as
+  the tabs do.
 - Secret values are never returned. Settings name the environment variable,
   file or header that supplies a secret, and the answer is scrubbed like every
   other read.
@@ -562,6 +569,12 @@ The sections:
   `until`, `reason`, `saved_count`, `set_by`, `set_at`, and `producers`),
   `upstream_watch`, `linear_agent`,
   `compliance_status`, `classifier_stats`, `watchdog_activity`.
+- **PR notifications:** `pr_notifications` spans the three endpoints the
+  panel reads and nests each answer: `events` (the hive-wide switch and
+  tuning, owner only), `prefs` (your own per-event channels, repo, stage,
+  author and author-kind filters, and the email digest) and `follows` (the PRs
+  you watch). A part your role cannot read is omitted with `<key>_omitted`
+  saying why, as the panel shows only the blocks that role may see.
 - **One agent** (needs `agent`): `agent`, `agent_prompt`, `agent_variables`.
   Prompt history is `prompt_history_read`.
 
@@ -804,7 +817,7 @@ applies to what comes back.
 | ------------- | ------------------------------------------------------------------------------------- |
 | `repo`        | `owner/name` or the bare name; the entry's typed repo or a `repo=` pair in its detail |
 | `number`      | An issue or PR number; the entry's typed target or a `number=` pair in its detail     |
-| `action`      | Action names, comma-separated; a trailing `*` matches a prefix (`pr_*`, `relay_*`)    |
+| `action`      | Action names, comma-separated; a trailing `*` matches a prefix (`pr_*`, `relay_*`, `notify_pr_*`) |
 | `since`       | RFC3339, or a duration back from now (`24h`, `7d`); at most 90 days                   |
 | `contributor` | The entry's user (a login, case-insensitive)                                          |
 | `sensitive`   | `true`: sensitive actions only; without `since`, the last 24 hours                    |
@@ -815,6 +828,12 @@ A filtered answer adds:
 - `scanned`: `files`, or `ring` on a hive without audit files.
 
 The Audit Log section's filter row on the dashboard sends the same parameters.
+
+Operator PR notices are audited as `notify_pr_sent` and `notify_pr_suppressed`,
+so `action: "notify_pr_*"` lists every notice sent or held back with its reason
+(`settle`, `dedupe`, `rate_limit`, `scope`, `channel_disabled`,
+`delivery_unknown` or `send_failed`), plus the operator, channel, PR and
+transition each row names.
 
 ### Item history
 
@@ -946,6 +965,31 @@ shell for.
 | `health_deep_read`      | `GET /api/health/deep`                               | None (public)                                       | The deep health check, whole                                                                                                           |
 | `prompt_history_read`   | `GET /api/prompt-history`                            | Read-write                                          | Delivered prompts, newest first; each prompt cut at 8 KiB (`cut`, `full_bytes`); optional `agent`, `window_hours`                      |
 | `config_effective_read` | `GET /api/diag/config` (as `/api/config/provenance`) | Owner, verified by the hive                         | Every configuration key and environment name, with the layer that set it; optional `offset`                                            |
+| `sessions_list`         | `GET /api/sessions`                                  | Any authenticated role (private: owner or creator)  | The Inception (spek) sessions the caller may see: status, startup state, error, viewers; oldest dropped first                          |
+| `session_log_read`      | `GET /api/sessions/{id}/log`                         | Any authenticated role (private: owner or creator)  | A session's terminal text (scrollback plus screen), same bounds; needs `session`, optional `lines`, `max_bytes`                        |
+
+### Inception (spek) sessions
+
+`sessions_list` and `session_log_read` (#23425) show what an Inception session
+shows on the dashboard, so a stuck, failed or waiting session can be diagnosed
+without opening the card.
+
+- `sessions_list` wraps `GET /api/sessions` as the caller. Under `response.sessions`
+  each session has its `id`, `name`, `vendor`, `creator`, `status` (`preparing`,
+  `running`, `ended`, `failed`, `deleting`), `message`, `error`, `startup` (the
+  screen a running session is stopped at, for example a login prompt), attached
+  viewers, keyboard holder, workspace and input queue. The list is oldest first;
+  when it passes the cap the oldest sessions are dropped and listed in `trimmed`.
+- `session_log_read` takes a `session` id from that list and wraps
+  `GET /api/sessions/{id}/log`: the tmux scrollback plus the visible screen, as
+  text. `lines` sets how much scrollback is captured (default 1000, at most
+  5000); `max_bytes` bounds the returned text like `agent_log_read`. The result
+  also carries `session` and `session_status`.
+- Visibility is the dashboard's: a private session is listed and readable only
+  for its creator and owners, and an unknown or hidden id answers not found.
+- Read-only. The tools never type into a session, change its keyboard holder or
+  resume it. The text is untrusted terminal output, scrubbed of credentials,
+  and the result carries `untrusted_content`.
 
 ### Kick outcomes
 
@@ -1088,6 +1132,7 @@ its start time, and how the previous run ended in `previous.verdict`:
 | `not-closed`          | It stopped without finishing shutdown, for any reason: for example SIGKILL, the out-of-memory killer, a crash or a fatal start-up error. |
 | `self-upgrade-failed` | It exited after a failed self-upgrade.                                                                                                   |
 | `unknown`             | There is no record of a previous run.                                                                                                    |
+| `overlapping`         | It was still running when this start began (its heartbeat was fresh and it had not closed), as during a rolling upgrade (#24215).        |
 
 The line also gives:
 
@@ -1096,9 +1141,15 @@ The line also gives:
   run ended, so the count survives a container restart that resets it;
 - `previous.crash_trace`, set when that run left a crash trace.
 
+An `overlapping` line is `INFO`. The same start writes a second line once that
+run closes (`clean`) or its heartbeat goes stale without a close (`not-closed`);
+that line has `previous.overlapped` set. A rolling upgrade therefore reads
+`overlapping` and then `clean`, and a run killed during the overlap still
+reads `not-closed`.
+
 Lines for `not-closed` and `self-upgrade-failed` are `WARN`, so
 `min_level: warn` lists only the bad ends. A second hive process refused at
-start-up records nothing. The newest 200 starts are kept.
+start-up records nothing. The newest 200 lines are kept.
 
 **Start identifier in the hive log.** Every line of the `hive` source carries
 `"start":"<identifier>"`. Use `include` with the identifier to read one run.
@@ -1216,7 +1267,7 @@ The audit log cannot tell an assistant-mediated write from a dashboard action.
 | Project repositories and upstream watch | `project.repos`, `upstream_watch` |
 | Sentinel                     | `sentinel.settings`                                                                                                                                                                                                                     |
 | Label-driven approval        | `governor.label_driven`                                                                                                                                                                                                                 |
-| Stale contributor PRs        | `governor.stage_labels`, `project.filed_for_help_release`                                                                                                                                                                                                                 |
+| Stage-label debounce and PR timers | `governor.stage_labels`, `project.filed_for_help_release` |
 | Write-back                   | `writeback.kind_policy`                                                                                                                                                                                                                 |
 | Merge settings               | `auto_merge.update`                                                                                                                                                                                                                     |
 | Let hive decide              | `decisions.delegate_settings`                                                                                                                                                                                                           |
@@ -1224,11 +1275,16 @@ The audit log cannot tell an assistant-mediated write from a dashboard action.
 | Review settings              | `review.settings`                                                                                                                                                                                                                       |
 | Scanner settings             | `scanner.settings` |
 | Session publishing           | `sessions.publish` |
+| PR notifications             | `pr_events_set` (owner only), `pr_prefs_set`, `pr_follow_set` (see [Operator PR notifications](#operator-pr-notifications)) |
+| Model effectiveness rank     | `dashboard.effective_models` |
 | Advisor lane                 | `advisor.settings`, `advisor.agent`, `advisor.roles`                                                                                                                                                                                    |
 | Repositories                 | `repository.pause`, `repository.resume`, `repository.auto_merge`, `repository.item_hold`                                                                                                                                                |
+| ACMM gap issues              | `acmm.file_issues` (verified owner only; see [ACMM gap issues](#acmm-gap-issues)) |
+| Clanker-requested policy     | `repository.clanker_requested`, `repository.clanker_requested_backlog` (see [Clanker-requested policy](#clanker-requested-policy)) |
 | Activity monitor row actions | see below                                                                                                                                                                                                                               |
 | Budget                       | `budget.update`, `budget.reset`, `budget.ignore`                                                                                                                                                                                        |
 | Contributor queue            | `contributor_queue.order`, `contributor_queue.hold`, `contributor_queue.hold_clear`                                                                                                                                                     |
+| Contributor admission        | `contribute.admission` (model filter and reasoning effort floor) |
 | Contributors                 | `contributor.trust`, `contributor.agent_role`, `contributor.agent_role_grants`, `contributor.revoke`, `contributor.requeue`, `contributor.delete`                                                                                       |
 | Backup                       | `backup.create` (the archive itself is not returned through MCP)                                                                                                                                                                        |
 | Circuit breaker              | `circuit_breaker.engage`, `circuit_breaker.release`                                                                                                                                                                                     |
@@ -1410,6 +1466,9 @@ other role.
   `hard_suppress_labels` buckets (`needs_human`, `needs_direction`,
   `needs_decision`, `needs_spec`), and `reporter_trust` (`enabled`,
   `trusted_associations`, `trusted_logins`, `untrusted_require_labels`).
+  `reporter_trust` also holds the hive-wide clanker-requested PR policy;
+  see [The clanker-requested PR policy](#the-clanker-requested-pr-policy)
+  below.
 - `sentinel.settings` changes Sentinel's `sensitive_paths`,
   `disabled_behaviors`, `exempt_logins` and `trusted_authors_block`. A
   repository with its own list
@@ -1447,6 +1506,17 @@ The preview says plainly when a change lets more through:
   triage labels added, or a hard-suppress label removed. Turning reporter
   trust on is not widening: it makes issues from untrusted reporters wait for
   a triage label.
+- **More pull requests let through by the clanker-requested policy:** the
+  hive-wide action moved down the order `close`, `park`, then `report`
+  (`close` to `park`, `park` to `report`, `close` to `report`), the
+  `clanker_requested` switch turned off, a tier added to
+  `clanker_requested_approved_tiers`, an account added to
+  `clanker_requested_approved_users`, a trusted association or trusted login
+  added (the policy approves trusted reporters too), or the policy label
+  renamed while the policy is on (pull requests still carrying the old label
+  are no longer held). Moving the action up, turning the switch on, or
+  removing a tier or account only tightens and is not flagged; neither is
+  editing a notice or the addendum.
 - **Fewer pull requests flagged by Sentinel:** sensitive paths removed, a
   behavior disabled, an exempt login added, or `trusted_authors_block` turned
   off. The preview names the pull requests that would no longer be held. For
@@ -1461,6 +1531,72 @@ cannot tell from its side whether the record carries one.
 Neither operation itself adds or removes a label, approves, or merges
 anything. Turning reporter trust on does make later scans mark each held
 issue as waiting for triage, with a label and a one-time comment.
+
+### ACMM gap issues
+
+Use `acmm_evaluation_read` to inspect the dashboard’s evaluation. `repo`
+accepts `owner/name` or the repository name. `refresh: true` requests a new
+evaluation subject to the same debounce and GitHub API budget as the dashboard.
+
+To file the recommended gaps at levels 2 and 3, call `write_preview` with:
+
+```json
+{"operation":"acmm.file_issues","args":{"repo":"owner/name","all_recommended":true,"levels":[2,3]}}
+```
+
+Use `criterion_ids` instead of `all_recommended` to pick specific failing
+criteria. Passed criteria are never filed; `all_recommended` also leaves out
+criteria that Hive does not recommend. The preview lists creates, matching open
+issues to reuse, and skips with reasons. New GitHub gap issues normally carry
+`ai-fix-requested`, so review the preview before confirming: agents may start on
+them immediately.
+
+`write_confirm` uses the dashboard’s configured tracker and audit trail.
+The result gives each issue’s number and URL or a per-criterion error. If a
+criterion fails, preview again to retry; issues that remain open can be reused.
+A created item that could not be given one of its labels (the `acmm` label
+when it cannot be created, or `ai-fix-requested`) names it in `labels_missing`
+rather than reporting a plain create: without `ai-fix-requested` the issue may
+never reach the work queue, so add the label by hand.
+
+### The clanker-requested PR policy
+
+`project.issue_filter` reads and changes every hive-wide setting of the
+clanker-requested PR policy, the same settings as the "Clanker-requested
+PRs" controls on Settings → Labels. They go in the `reporter_trust` object:
+
+| Argument                           | Takes                       | Meaning                                                                                                                                                  |
+| ---------------------------------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `clanker_requested`                | `true` or `false`           | The hive-wide switch. Off, only repositories with their own action apply the policy.                                                                    |
+| `clanker_requested_label`          | a label                     | The label the policy parks pull requests with. It cannot be empty.                                                                                      |
+| `clanker_requested_addendum`       | text, at most 1000 bytes    | Appended to the policy's notices; `""` removes it.                                                                                                       |
+| `clanker_requested_action`         | `park`, `close` or `report` | What the policy does with an unapproved author's pull request in repositories that inherit the hive-wide action. There is no hive-wide `off`: use the switch. |
+| `clanker_requested_approved_tiers` | `{add, remove, clear}`      | Contributor tiers (`newcomer`, `contributor`, `trusted`, `merger`, `advisor`) whose verified members count as approved. Emptied, no tier approves anyone; it does not go back to the default `trusted`, `merger`, `advisor`. |
+| `clanker_requested_approved_users` | `{add, remove, clear}`      | GitHub accounts approved whatever their association or tier, given by login.                                                                           |
+| `clanker_requested_close_message`  | text, at most 4000 bytes    | The close notice; `""` restores the built-in notice.                                                                                                     |
+| `clanker_requested_park_message`   | text, at most 4000 bytes    | The park notice; `""` restores the built-in notice.                                                                                                      |
+
+The preview looks up each login added to `clanker_requested_approved_users`
+for its GitHub account ID, through `POST /api/clanker-requested/accounts/resolve`,
+and sends the ID with the login, so the account stays approved after it is
+renamed. A login GitHub does not know is refused, and nothing is previewed.
+Adding an account that is already in the list under another login changes
+nothing. `remove` names the login the list shows.
+
+For example, to close unapproved pull requests hive-wide and approve one more
+account:
+
+```json
+{"operation": "project.issue_filter",
+ "args": {"reporter_trust": {"clanker_requested": true,
+                             "clanker_requested_action": "close",
+                             "clanker_requested_approved_users": {"add": ["ext-maint"]}}}}
+```
+
+The preview states what the policy does after the change, and the confirm is
+refused if any policy setting changed since the preview, including one the
+change does not name. A repository with its own action or tier set keeps it;
+the per-repository overrides are not changed here.
 
 `governor.label_driven` changes label-driven approval, the settings on
 Settings → Repos, through `PUT /api/config/governor/repos` (owner only):
@@ -1493,10 +1629,12 @@ workflows started by untrusted events. The supersede-park actors list
 (`project.label_driven_supersede_park_actors`) is not offered: it has no
 Settings control either. These keys are not hub-managed.
 
-`governor.stage_labels` changes the stale contributor PR settings on
-Settings → Labels, through `PUT /api/config/governor/labels` (owner only).
-It is the first operation for any `governor.labels.stage.*` key:
+`governor.stage_labels` changes stage-label debounce and PR timers on
+Settings → Labels, through `PUT /api/config/governor/labels` (owner only):
 
+- `debounce` (`governor.labels.stage.debounce`), a Go duration such as
+  `5m`, at most `1h`. A proposed stage must hold for this long before the
+  hive moves an existing PR stage label. `"0"` or `""` turns debounce off.
 - `abandon_after` (`governor.labels.stage.abandon_after`), a Go duration
   such as `168h`; `"0"` or `""` turns the idle clock off.
 - `abandon_after_trusted` (`governor.labels.stage.abandon_after_trusted`), a
@@ -1887,7 +2025,8 @@ turn [API budget pacing](operator-reference/runtime-and-quota.md#api-budget-paci
 on or off, or to turn
 [`issues.write_for_floor_tier`](agent-configuration.md#writing-issues-for-the-weakest-model-contributors-use-issueswrite_for_floor_tier)
 on or off, or to turn `project.plain_text_agent_footer` (agent footers
-without the emoji) on or off.
+without the emoji) on or off, or to set or clear `project.description`, the
+hive's one-line summary on a hub's listing.
 
 - **Pass only what changes.** The fields are `eval_interval_s` (10 to 86400),
   `api_budget_pacing` (`true` or `false`), `eval_interval_max_s`,
@@ -1896,7 +2035,9 @@ without the emoji) on or off.
   `optional_sweep_every_n_cycles`, `provider_budget_probe_interval_s` (for
   these seven, `0` restores the default), `explain_mode` (`off`, `brief`,
   `full`, or empty to clear it), `attribution_trailer`,
-  `write_for_floor_tier` and `plain_text_agent_footer` (`true` or `false`;
+  `description` (plain text, one line, at most 200 characters, no markup or
+  links; empty clears it), `write_for_floor_tier` and
+  `plain_text_agent_footer` (`true` or `false`;
   `settings_read` section `general_advanced` shows their current values, and
   section `project` also reports `plain_text_agent_footer`). An unknown field is refused,
   and the refusal lists the fields that are accepted.
@@ -1943,6 +2084,133 @@ without the emoji) on or off.
 {"operation": "governor.producer_hold", "args": {"action": "hold", "until": "2026-12-12T18:00:00Z"}}
 {"operation": "governor.producer_hold", "args": {"action": "release"}}
 ```
+
+### Clanker-requested policy
+
+The [clanker-requested policy](contributor-relay.md#steering-outside-prs-to-the-relay-clanker_requested)
+acts on PRs from authors the hive has not approved that did not come through
+the contributor relay. Its settings, in brief:
+
+- **Three actions**, hive-wide in
+  `project.issue_filter.reporter_trust.clanker_requested_action`: `park` (the
+  default: label, hold and one park notice), `close` (one close notice, then
+  close) and `report` (no change on GitHub; a `clanker_requested_would_close`
+  audit entry). The `clanker_requested` switch turns the hive-wide action on.
+- **Per-repository overrides** in `project.repo_policies[]`: an action
+  (`off`, `park`, `close` or `report`) that runs even while the hive-wide
+  switch is off, a tier set that replaces the hive-wide one, extra approved
+  accounts that only add, and notice overrides.
+- **Approval sources and defaults.** Any one approves: a trusted association
+  or trusted login, a verified, non-revoked contributor in an approved tier
+  (default `trusted`, `merger`, `advisor`), or an approved account, matched on
+  its account ID.
+- **Exemptions.** The hive's App and identities, GitHub bot accounts and relay
+  PRs are never parked, closed or reported. No repository setting removes
+  them or association approval.
+- **Editable notices.** Close and park notices, hive-wide and per repository,
+  with the `{linked_issues}` and `{relay_setup_url}` placeholders and a
+  4000-byte limit. No PR receives the same kind of notice twice.
+- **Safety limit.** At most 60 automatic closes per repository per hour;
+  beyond that the PR is parked and a `clanker_requested_safety_deferred` entry
+  is written. Backlog closes and re-closes of an author's reopen do not count.
+- **Backlog.** For a repository in `park` or `close`, an owner can close the
+  PRs this policy parked after confirming the listed PRs; a changed list
+  refuses the confirmation.
+
+What the admin MCP can do with it today:
+
+- **Read.** `settings_read` with section `governor` returns the hive-wide
+  values under `reporterTrust` (`clankerRequested`, `clankerRequestedAction`,
+  `clankerRequestedApprovedTiers`, `clankerRequestedApprovedUsers`, the
+  notices and the built-in defaults) and each repository's `effective` and own
+  `value` under `repoClankerRequested`.
+- **Watch it work.** `audit_log` with `action: clanker_requested_*` and a
+  `repo` lists every park, close, re-close, would-close, safety deferral,
+  release and backlog run, with the author's login and account ID, the
+  recorded reasons and the actor. The report-first rollout reads these: set
+  one repository to `report`, read its `clanker_requested_would_close`
+  entries, then switch it to `close`.
+- **Write the hive-wide settings.** `project.issue_filter` changes every
+  hive-wide `clanker_requested*` key in its `reporter_trust` object; see
+  [The clanker-requested PR policy](#the-clanker-requested-pr-policy).
+- **Write one repository's overrides.** `repository.clanker_requested`
+  (below).
+- **Close the parked backlog.** `repository.clanker_requested_backlog`
+  (below).
+
+`repository.clanker_requested` sets or clears one repository's overrides
+through `PUT /api/config/governor/repos`, the save the repository rows on
+**Settings → Repos** use (owner only). `repo` is `owner/repo`, or a bare name
+in this hive's org; a repository outside `project.repos` is refused. Name only
+the fields that change:
+
+- `action` (`clanker_requested_action`): `close`, `park`, `report` or `off`.
+- `approved_tiers` (`clanker_requested_approved_tiers`): the repository's
+  whole tier set, which replaces the hive-wide set there. `[]` approves no
+  tier in the repository, which differs from inheriting.
+- `approved_users` (`clanker_requested_approved_users`): `{add, remove,
+  clear}` of GitHub logins. These accounts add to the hive-wide list. The
+  preview resolves each added login to its account ID, the lookup the
+  dashboard's account editor uses, and refuses a login GitHub does not know.
+  `remove` names one of the repository's own accounts by login.
+- `close_message` and `park_message` (`clanker_requested_close_message`,
+  `clanker_requested_park_message`): the repository's own notice, at most
+  4000 bytes.
+- `null` on `action`, `approved_tiers`, `close_message` or `park_message`
+  removes that override so the hive-wide value applies, and `"clear": true`
+  removes every override of the repository.
+
+For example, to close unapproved PRs on one repository and approve one more
+account there:
+
+```json
+{"operation": "repository.clanker_requested",
+ "args": {"repo": "acme/widget", "action": "close", "approved_users": {"add": ["ext-maint"]}}}
+```
+
+The preview shows each override before and after and the policy in force
+afterwards: the action, the tier set and every approved account. It calls a
+change widening when any author is treated more leniently in the repository,
+and names each way:
+
+- the action moves down the order `close`, `park`, then `report` or `off`;
+- a tier joins the tier set;
+- an account joins the approved accounts;
+- an override is removed and the hive-wide value that then applies is looser.
+  While the hive-wide switch is off, removing the action override turns the
+  policy off in that repository.
+
+Removing a repository's own account, emptying its tier set or moving its
+action up the order only tightens, and the preview says there is no widening.
+If the repository's overrides or the hive-wide values change between the
+preview and the confirm, the confirm is refused and nothing is written. The
+save is audited as `config_governor_repos` with the clanker-requested values
+before and after. The write itself closes, parks and labels nothing, and a
+repository that moves to `close` or `report` acts only on PRs opened from then
+on.
+
+`repository.clanker_requested_backlog` closes the PRs the policy parked in one
+repository, the **Close parked backlog…** dialog on **Settings → Repos**
+(owner only). It takes only `repo`, and is offered only where the
+repository's effective action is `park` or `close`. The preview lists every PR
+it would close, with its author's login and account ID, through
+`POST /api/clanker-requested/backlog/preview`, which changes nothing. The list
+leaves out released PRs, relay and automation PRs, and PRs whose author is now
+approved. At confirm, the op lists the backlog again and refuses the confirm
+if the list changed. It then queues exactly the previewed PRs through
+`POST /api/clanker-requested/backlog/confirm` with the list's fingerprint,
+which the endpoint also refuses on a changed list. The hive closes them at most
+10 per poll after any new PRs, re-checks each PR first, posts the close notice
+on each, and records a `clanker_requested_backlog_run` audit entry that names
+you. Backlog closes do not count toward the hourly safety limit.
+
+```json
+{"operation": "repository.clanker_requested_backlog", "args": {"repo": "acme/widget"}}
+```
+
+On a hive managed by a hub, upgrade the hub first. The hub's configuration
+sync replaces the whole issue filter, and an older hub drops these settings on
+its next re-save.
 
 ### Contributor queue
 
@@ -1997,13 +2265,79 @@ The previews read the stored lists through
 `GET /api/contribute/queue?controls=1`, which answers owner and read-write
 only. A hive too old to answer it says so, and the preview is refused.
 
+`contribute.admission` changes the contributor model filter, model notice,
+and reasoning effort floor (Governor → Hub) through the owner-only
+`PUT /api/config/governor/hub` the dashboard uses.
+
+- Pass only what changes: `allow_models` (the whole new list of model
+  patterns; `[]` clears it), `reject_unknown_models`, `min_reasoning_effort`
+  (a level on the effort ladder, or `""` for no floor), and
+  `reject_unknown_effort`. Only changed fields are sent, as the
+  `hub.contribute_*` keys.
+- Use `accepted_model_names` to replace the readable names shown to
+  contributors. Pass `[]` to return to the allowlist-derived notice. Use
+  `model_request_url` to set an absolute HTTP or HTTPS request link, or
+  pass `""` to restore the default link. Both settings affect the notice
+  only.
+- The preview reads `settings_read` section `governor` and shows each field
+  before and after. It says when a change has no effect: an allowlist with
+  `reject_unknown_models` off rejects nobody. It lists display names that
+  match no allowlist entry and entries that no name covers. It also warns
+  when an enforced regex allowlist needs display names to tell contributors
+  what is accepted.
+- When the model filter changes, the preview lists which models contributor
+  runs reported in the last 30 days would be admitted and which rejected, so
+  a pattern that locks out working relays shows before it is confirmed.
+- The filter applies at each relay's next connection; relays already
+  connected are not disconnected.
+- Clearing the allowlist, turning a reject switch off, adding a pattern or
+  lowering the effort floor is disclosed as widening.
+- `write_confirm` refuses if a named field changed after the preview, then
+  reads the settings back.
+
+### Per-contributor model exceptions
+
+`contributor.model_exception` grants or replaces an exception for one
+contributor. Pass their GitHub login or profile ID as `contributor_id` and
+supply `models`, `min_reasoning_effort`, or both. Model patterns must name a
+model. An effort of `none` waives the hive floor for the contributor. Grants
+expire 14 days after confirmation by default. Set `expires_in_days` to a value
+from 1 to 365, or set `no_expiry: true`. Use `note` to record the reason.
+
+The preview shows the existing exception and the replacement, including its
+expiry. It discloses widening and checks up to 100 of the contributor's
+runs from the last 30 days for models the exception would admit past the
+hive-wide model filter. It explains when model rejection is off or when
+the filter already admits matching models.
+
+`contributor.model_exception_clear` takes only `contributor_id` and restores
+the hive-wide rules for that contributor's next connection. Both operations
+require the owner role and use the same endpoint as the Governor’s Hub
+panel. Confirmation refuses if the stored exception changed and reads back
+the saved state after a successful write.
+
+### Model effectiveness rank
+
+`dashboard.effective_models` changes **Settings → Dashboard → Model effectiveness
+rank** through the owner-only `PUT /api/config/dashboard`. Pass one or more of
+`min_merged_prs` and `min_runs` (0–1000), or `half_life_days` (0–365). Only named
+fields are saved. Zero uses the environment or default for the minimums and
+disables recency weighting for detailed ranking scores.
+
+The preview shows the saved settings and verdict changes on the same data for
+the 7-day, 30-day and all-time windows. A positive effective `min_runs` keeps
+hive-agent-only rows unranked because they have no contributor runs. Changing
+`half_life_days` affects detailed scores, not the Good/Mixed/Poor verdicts.
+`write_confirm` refuses if the ranking settings changed after the preview,
+then reads back the saved values.
+
 ### Activity monitor row actions
 
 The Activity monitor's row actions:
 
 | Operation                               | Button                                                                                                                     |
 | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `repository.rescan`                     | Re-evaluate now                                                                                                            |
+| `repository.rescan`                     | Refresh from GitHub                                                                                                            |
 | `repository.item_accept_triage`         | Accept triage                                                                                                              |
 | `repository.item_needs_human`           | Mark needs-human                                                                                                           |
 | `repository.item_blocker_recheck`       | Re-check permissions                                                                                                       |
@@ -2011,9 +2345,61 @@ The Activity monitor's row actions:
 | `repository.item_blocker_close_partial` | Mark partially-addressed and close                                                                                         |
 | `repository.item_decision`              | Decide: approve, direction, close-superseded, close-wontfix, close-read, close-issue, adopt, adopt-now, re-author, reroute |
 | `repository.item_delegate`              | Let hive decide; read the outcome with `delegated_decision_status`                                                         |
+| `repository.item_claim_release`         | Release claim (owner only): releases the claim someone else holds, with a reason; the preview names holder, kind, since    |
 
 The merge answers are not available, and a delegated decision made here never
 queues an auto-merge.
+
+`repository.item_claim_release` sends the request `hivectl unclaim --force`
+sends, `DELETE /api/claims/{owner}/{repo}/{number}` with `force` and your
+reason. The endpoint refuses it from anyone but a hive owner. The release posts
+the ledger line, removes the `hive/claimed-by-…` label and updates the stage as
+the holder's own release does, and the audit log records `claim_release` with
+you, the previous holder and the reason. `write_confirm` is refused if the
+claim changed after the preview. `claims_list` with `owner`, `repo` and
+`number` reads that one issue's claim.
+
+### Operator PR notifications
+
+The three operations behind Settings → Notifications → PR notifications send the
+same requests the panel sends, so a confirmed change is the change the dashboard
+would make, with the same role gate, validation and durable store
+(`notifications.pr_events` is read with `settings_read` section
+`pr_notifications`, above).
+
+- **`pr_events_set`** changes the hive-wide switch and tuning through the
+  owner-only `PUT /api/notifications/pr-events`: `enabled`,
+  `settle_window_seconds` (0 is the 5m default, -1 sends at once),
+  `burst_threshold` (0 is the default 5, -1 disables coalescing),
+  `burst_period_seconds` (0 is the 2m default) and `allowed_channels` (empty
+  allows every configured channel). The preview reads the current values and
+  shows each before → after; `write_confirm` is refused if they changed after
+  the preview. Saving enabled or disabled also regenerates the managed
+  `dashboard-notify-pr-*` hooks, and the write is audited as `config_pr_events`.
+- **`pr_prefs_set`** changes your own preferences through
+  `PUT /api/notifications/pr-prefs`. `events` maps an event (`merged`,
+  `closed`, `sent_back`, `stalled`, `needs_decision`,
+  `ready_for_human_merge`) to the fields to change: `enabled`, `channels`
+  (`{kind, name}` objects chosen from the hive's allowed channels), `repos`,
+  `stages`, `authors`, `author_kinds` and `digest`. A named list replaces the
+  stored one; an omitted field keeps its value, and every event you did not
+  name keeps its own settings and its filters. The endpoint's store always
+  addresses your own record, so nobody else's preferences can be changed. The
+  preview reads your preferences and shows each event before → after;
+  `write_confirm` is refused if they changed after the preview. Audited as
+  `config_pr_prefs`.
+- **`pr_follow_set`** watches or unwatches one PR for you with `watching` and
+  `repo` + `number`, through the read-write `POST /api/pr-follow` the Activity
+  monitor's Watch / Unwatch action sends. A watched PR notifies you for every
+  event you enabled, through to merge or close, regardless of your filters. The
+  preview reads your watch list and refuses a change already in effect;
+  `write_confirm` is refused if the list changed after the preview. The change
+  is recorded as your own operator action.
+
+Every notice a hive sends or suppresses is audited as `notify_pr_sent` or
+`notify_pr_suppressed` with its reason, so `audit_log` with
+`action: "notify_pr_*"` answers why a notice did or did not arrive. None of
+these operations writes to a pull request.
 
 Anything not listed is refused. The assistant must not approximate it by
 combining other operations.

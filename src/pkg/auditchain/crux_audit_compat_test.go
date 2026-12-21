@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/hivecommons/hive/crux/audit"
+	"github.com/hivecommons/crux/audit"
 )
 
 // cruxOptions are the crux/audit options that read this package's contract

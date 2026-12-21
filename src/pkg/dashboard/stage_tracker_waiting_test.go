@@ -37,23 +37,28 @@ func TestStageTrackerWaitingOnHuman_KindsAndAttribution(t *testing.T) {
 		// …unless the decision timed out: nothing re-runs it, so the row
 		// waits on a person by its real stage (projectbluefin/bluefin-bling#128).
 		{Repo: "o/r", Number: 64, Kind: "pr", Stage: stagelabels.NeedsDecision.Number(), Decided: &StageTrackerDecided{Effect: decidedEffectTimedOut}},
-		// a nested PR is counted once, under its issue.
+		// a nested PR under a waiting issue is counted once, as the issue
+		// (it keeps its own flag); under an issue that is not waiting it
+		// counts itself (hivecommons/hive#24928).
 		{Repo: "o/r", Number: 63, Kind: "pr", Stage: stagelabels.NeedsDecision.Number(), NestedUnder: 20},
+		{Repo: "o/r", Number: 80, Kind: "issue", Stage: 30},
+		{Repo: "o/r", Number: 81, Kind: "pr", Stage: stagelabels.NeedsDecision.Number(), NestedUnder: 80},
 		// an ordinary in-flight PR waits on nobody.
 		{Repo: "o/r", Number: 70, Kind: "pr", Stage: 60},
 	}
 	got := stageTrackerWaitingOnHuman(items)
-	if got.Count != 7 || len(got.Items) != 7 {
-		t.Fatalf("count = %d (%d items), want 7: %+v", got.Count, len(got.Items), got.Items)
+	if got.Count != 8 || len(got.Items) != 8 {
+		t.Fatalf("count = %d (%d items), want 8: %+v", got.Count, len(got.Items), got.Items)
 	}
 	want := map[int][2]string{
+		81:    {waitKindNeedsDecision, waitWhoOperator},
 		15312: {waitKindNeedsDecision, waitWhoOperator},
 		64:    {waitKindNeedsDecision, waitWhoOperator},
 		20:    {waitKindNeedsDecision, waitWhoOperator},
 		15433: {waitKindReadyForHumanMerge, waitWhoOperator},
 		30:    {waitKindApproveNeeded, waitWhoOperator},
 		41:    {waitKindReturnedOffline, "karibhou"},
-		50:    {waitKindOther, waitWhoOperator},
+		50:    {waitKindTriage, waitWhoOperator},
 	}
 	for _, w := range got.Items {
 		exp, ok := want[w.Number]
@@ -73,13 +78,18 @@ func TestStageTrackerWaitingOnHuman_KindsAndAttribution(t *testing.T) {
 		t.Errorf("order = %d, %d; want 20 then 15312", got.Items[0].Number, got.Items[1].Number)
 	}
 	// Per-item flags mirror the block so the SPA filter shares one truth.
+	// #63 is flagged though the block counts it as its issue #20.
+	flags := map[int]string{63: waitKindNeedsDecision}
+	for n, w := range want {
+		flags[n] = w[0]
+	}
 	for _, it := range items {
-		_, flagged := want[it.Number]
+		kind, flagged := flags[it.Number]
 		if it.WaitingOnYou != flagged {
 			t.Errorf("#%d: waiting_on_you = %v, want %v", it.Number, it.WaitingOnYou, flagged)
 		}
-		if flagged && it.WaitKind != want[it.Number][0] {
-			t.Errorf("#%d: wait_kind = %q, want %q", it.Number, it.WaitKind, want[it.Number][0])
+		if flagged && it.WaitKind != kind {
+			t.Errorf("#%d: wait_kind = %q, want %q", it.Number, it.WaitKind, kind)
 		}
 	}
 }
@@ -105,6 +115,35 @@ func TestStageTrackerWaitingOnHuman_ReturnedOfflineSignals(t *testing.T) {
 		kind, who := stageTrackerWaitKind(it)
 		if kind != waitKindReturnedOffline || who != "zed" {
 			t.Errorf("%s: kind/who = %s/%s, want %s/zed", name, kind, who, waitKindReturnedOffline)
+		}
+	}
+}
+
+// A 072 row past the grace whose author is online is not "offline": PR
+// hivecommons/hive#23940 read returned-to-contributor-offline while its
+// presence was online (hivecommons/hive#23945). Offline or unknown
+// presence keeps the offline kind.
+func TestStageTrackerWaitKind_ReturnedOnlineIsNotOffline(t *testing.T) {
+	stage := stagelabels.ReturnedToContributor.Number()
+	cases := map[string]struct {
+		it   StageTrackerItem
+		want string
+	}{
+		"presence-online":  {StageTrackerItem{Kind: "pr", Stage: stage, Author: "dan", Presence: &StageTrackerPresence{Login: "dan", State: presenceStateOnline, Next: presenceNextAdopt}}, waitKindReturned},
+		"adoption-online":  {StageTrackerItem{Kind: "pr", Stage: stage, Author: "dan", Adoption: &StageTrackerAdoption{Author: "dan", Due: true, AuthorOnline: true}}, waitKindReturned},
+		"takeover-online":  {StageTrackerItem{Kind: "pr", Stage: stage, Author: "dan", Takeover: &StageTrackerTakeover{GraceElapsed: true, AuthorOnline: true}}, waitKindReturned},
+		"presence-offline": {StageTrackerItem{Kind: "pr", Stage: stage, Author: "dan", Presence: &StageTrackerPresence{Login: "dan", State: presenceStateOffline, Next: presenceNextAdopt}}, waitKindReturnedOffline},
+		"presence-unknown": {StageTrackerItem{Kind: "pr", Stage: stage, Author: "dan", Presence: &StageTrackerPresence{Login: "dan", State: presenceStateUnknown, Next: presenceNextAdopt}}, waitKindReturnedOffline},
+	}
+	for name, c := range cases {
+		items := []StageTrackerItem{c.it}
+		got := stageTrackerWaitingOnHuman(items)
+		if got.Count != 1 || got.Items[0].Kind != c.want || got.Items[0].Who != "dan" {
+			t.Errorf("%s: items = %+v, want one %s for dan", name, got.Items, c.want)
+			continue
+		}
+		if items[0].WaitKind != c.want {
+			t.Errorf("%s: wait_kind = %q, want %q", name, items[0].WaitKind, c.want)
 		}
 	}
 }
@@ -184,5 +223,20 @@ func TestStageTrackerWaitingOnHuman_AuthorWaitIsNotTheOperators(t *testing.T) {
 		if _, flagged := want[it.Number]; it.WaitingOnYou != flagged {
 			t.Errorf("#%d: waiting_on_you = %v, want %v (wait_kind %q)", it.Number, it.WaitingOnYou, flagged, it.WaitKind)
 		}
+	}
+}
+
+// The inbox's your-turn set (Finisher person) is the Waiting on you set: a
+// bot PR returned for changes at 050 carries no needs-human flag yet counts
+// (hivecommons/hive#23669), while a hold or an advisory still does not.
+func TestStageTrackerWaitingOnHuman_FollowsYourTurnFinisher(t *testing.T) {
+	items := []StageTrackerItem{
+		{Repo: "o/r", Number: 1013, Kind: "pr", Stage: 50, Finisher: finisherPerson, FinisherReason: "bot_pr_review_changes"},
+		{Repo: "o/r", Number: 1014, Kind: "pr", Stage: 50, Finisher: finisherHive},
+		{Repo: "o/r", Number: 1015, Kind: "pr", Stage: 50, Finisher: finisherPerson, Advisory: &StageTrackerAdvisory{}},
+	}
+	got := stageTrackerWaitingOnHuman(items)
+	if got.Count != 1 || got.Items[0].Number != 1013 || !items[0].WaitingOnYou || items[1].WaitingOnYou || items[2].WaitingOnYou {
+		t.Fatalf("waiting = %+v", got)
 	}
 }

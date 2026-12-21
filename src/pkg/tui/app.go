@@ -209,6 +209,14 @@ const (
 // `C` (#23382, the Contributors roster) is not in the strip: with `D inbox`
 // the strip is 117 columns, and even ` C x` would push it past comfortableWidth.
 // The help overlay lists `C`.
+//
+// `Q` (#23377, the review queue) is left out for the same reason: ` Q queue`
+// would make the strip 125 columns, past comfortableWidth, and would push
+// `q quit` past the 100-column clip. The help overlay lists `Q`.
+//
+// `i` (#23376, the agent detail view) and `c` (#23375, the agent controls) are
+// left out for the same reason; the help overlay lists both as Agents pane
+// bindings.
 const footerText = "tab focus z zoom r runs p pause m model K kick a act x reject A acmm H hives F fleet ? help q quit S sessions D inbox"
 
 const hivesOnlyClosedText = "Hives overlay closed — Shift+H reopens, esc/q quit"
@@ -348,6 +356,10 @@ type model struct {
 	// owns every key while visible; unlike help, only y, n and esc act on it.
 	confirm *confirmState
 
+	// gateConfirm is non-nil while a plan gate approval dialog is open. It is
+	// modal in the same way confirm is.
+	gateConfirm *gateConfirmState
+
 	// picker is non-nil while the model picker overlay is open. Like confirm
 	// it owns every key while visible, so no key an operator presses inside it
 	// can reach quit, focus, pause, kick, attach or the ACMM binding.
@@ -409,6 +421,29 @@ type model struct {
 	// dropped. Same pattern as acmmSeq/acmmID.
 	sessionsSeq uint64
 	sessionsID  uint64
+
+	// reviewQueue is non-nil while the read-only review queue overlay is open
+	// (#23377). It owns every key while visible. reviewQueueSeq and
+	// reviewQueueID retire a read for an overlay the operator closed.
+	reviewQueue    *panes.ReviewQueueOverlay
+	reviewQueueSeq uint64
+	reviewQueueID  uint64
+
+	// agentDetail is non-nil while the read-only agent detail view is open
+	// (#23376). It owns every key while visible, like the other overlays.
+	// agentDetailSeq and agentDetailID retire reads belonging to a closed or
+	// reopened view; see agent_detail.go.
+	agentDetail    *panes.AgentDetailOverlay
+	agentDetailSeq uint64
+	agentDetailID  uint64
+
+	// agentControls is non-nil while the agent controls overlay is open
+	// (#23375). It owns every key while visible, like the other overlays.
+	// agentControlsSeq and agentControlsID retire reads and writes belonging
+	// to a closed or reopened one; see agent_controls.go.
+	agentControls    *panes.AgentControlsOverlay
+	agentControlsSeq uint64
+	agentControlsID  uint64
 
 	// hivesEnv is where the contributor's hive profiles live and how a new one
 	// is registered. It is the TUI's one non-dashboard data source; see
@@ -838,6 +873,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKickResult(msg)
 	case runActionMsg:
 		return m.handleRunAction(msg)
+	case planGateActionMsg:
+		return m.handlePlanGateAction(msg)
 	case modelListMsg:
 		return m.handleModelList(msg)
 	case modelSetMsg:
@@ -864,8 +901,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleHivesTreeLoaded(msg)
 	case hivesTreeAppliedMsg:
 		return m.handleHivesTreeApplied(msg)
+	case hivesRelayMsg:
+		return m.handleHivesRelay(msg)
+	case reviewQueueMsg:
+		return m.handleReviewQueue(msg)
 	case sessionsListMsg:
 		return m.handleSessionsList(msg)
+	case agentDetailOutputMsg:
+		return m.handleAgentDetailOutput(msg)
+	case agentDetailHistoryMsg:
+		return m.handleAgentDetailHistory(msg)
+	case agentControlsSnapshotMsg:
+		return m.handleAgentControlsSnapshot(msg)
+	case agentControlsActionMsg:
+		return m.handleAgentControlsAction(msg)
 	case sessionAttachReadyMsg:
 		return m.handleSessionAttachReady(msg)
 	case sessionAttachDoneMsg:
@@ -899,6 +948,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		if m.confirm != nil {
 			return m.updateConfirm(msg)
+		}
+		if m.gateConfirm != nil {
+			return m.updateGateConfirm(msg)
 		}
 		// The model picker is modal for the same reason and is checked in the
 		// same place: every key it does not act on is SWALLOWED, so no key
@@ -934,6 +986,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.sessions != nil {
 			return m.updateSessions(msg)
+		}
+		if m.reviewQueue != nil {
+			return m.updateReviewQueue(msg)
+		}
+		if m.agentDetail != nil {
+			return m.updateAgentDetail(msg)
+		}
+		if m.agentControls != nil {
+			return m.updateAgentControls(msg)
 		}
 		// The help overlay is modal and dismisses on ANY key, so it is handled
 		// before the global bindings rather than as one of them. Order is the
@@ -1050,10 +1111,28 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// its lowercase twin would be one missed shift away from a list
 			// whose keys include a removal.
 			return m.openHives()
+		case "Q":
+			// GLOBAL and shifted, like S and D: the review queue is the hive's,
+			// not a row of any pane. Read-only (#23377).
+			return m.openReviewQueue()
 		case "S":
 			// GLOBAL and shifted, like A and H: Inception sessions are the
 			// hive's, not a row of any pane, and `s` stays free.
 			return m.openSessions()
+		case "i":
+			// Read-only, but addressed at the selected row like p/m/K, so it
+			// needs the Agents pane focused.
+			if m.focus != paneAgentsIndex {
+				return m, nil
+			}
+			return m.openAgentDetail()
+		case "c":
+			// Addressed at the selected row like p/m/K, so it needs the
+			// Agents pane focused. Every write behind it is confirmed first.
+			if m.focus != paneAgentsIndex {
+				return m, nil
+			}
+			return m.openAgentControls()
 		case "K":
 			if m.focus != paneAgentsIndex || m.kickPending != "" {
 				return m, nil
@@ -1071,6 +1150,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.kickAgent(name)
 		case "a":
 			if m.focus == paneRunsIndex {
+				if gate, ok := m.selectedPlanGate(); ok {
+					return m.openPlanGateConfirm(gate)
+				}
 				return m.approveSelectedRun()
 			}
 			if m.focus != paneAgentsIndex || m.attachPending {
@@ -1089,6 +1171,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, prepareAttach(name, m.api)
 		case "x":
 			if m.focus != paneRunsIndex {
+				return m, nil
+			}
+			if gate, ok := m.selectedPlanGate(); ok {
+				m.footerStatus = fmt.Sprintf("No reject for a plan %s gate; a approves it", planGateLabel(gate.Kind))
 				return m, nil
 			}
 			return m.rejectSelectedRun()
@@ -1121,6 +1207,8 @@ func (m model) updateHivesOnly(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleHivesTreeLoaded(msg)
 	case hivesTreeAppliedMsg:
 		return m.handleHivesTreeApplied(msg)
+	case hivesRelayMsg:
+		return m.handleHivesRelay(msg)
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "ctrl+c":
@@ -1329,6 +1417,9 @@ func (m model) View() string {
 	if m.confirm != nil {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.confirmView())
 	}
+	if m.gateConfirm != nil {
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.gateConfirmView())
+	}
 	if m.picker != nil {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.picker.View(m.width))
 	}
@@ -1347,8 +1438,17 @@ func (m model) View() string {
 	if m.contributorsVisible {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.contributors.View(m.width, m.height))
 	}
+	if m.reviewQueue != nil {
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.reviewQueue.View(m.width))
+	}
 	if m.sessions != nil {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.sessions.View(m.width))
+	}
+	if m.agentDetail != nil {
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.agentDetailView())
+	}
+	if m.agentControls != nil {
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.agentControls.View(m.width, m.height))
 	}
 	if m.helpVisible {
 		// Place, not Join: the overlay sits ON the frame rather than taking

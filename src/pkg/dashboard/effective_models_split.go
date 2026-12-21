@@ -143,6 +143,7 @@ func effectiveModelsSplitRows(prs []ghpkg.PullRequest, runs []TaskRunRecord, win
 		st.row.failureAttribution = attribution
 		st.row.setRunStats(rs)
 	}
+	var all []contributeEffectiveModelRow
 	for _, st := range rows {
 		rw := st.rework.finish()
 		row := st.row
@@ -153,11 +154,19 @@ func effectiveModelsSplitRows(prs []ghpkg.PullRequest, runs []TaskRunRecord, win
 		row.Backends, row.Backend = joinedBackends(st.backends)
 		row.ModelSpellings = sortedModelSpellings(st.spellings)
 		row.Runtime = runConfigRuntime(st.rc)
-		row.Unattributed = row.Model == modelfamily.Unknown
+		row.Unattributed = unattributedStatsModel(row.Model)
 		row.failureAttribution = attribution
 		row.rankBy = opts.RankBy
 		row.Score = effectiveModelScore(row)
-		ranks := sample.ranks(row)
+		all = append(all, row)
+	}
+	rowPtrs := make([]*contributeEffectiveModelRow, len(all))
+	for i := range all {
+		rowPtrs[i] = &all[i]
+	}
+	probableDuplicates := annotateProbableDuplicates(rowPtrs)
+	for i, row := range all {
+		ranks := sample.ranks(row) && !probableDuplicates[&all[i]]
 		if opts.RankBy == effectiveModelsRankByCost && row.TokensPerMergedPR == nil {
 			ranks = false
 		}
