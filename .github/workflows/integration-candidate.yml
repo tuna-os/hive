@@ -531,6 +531,9 @@ jobs:
     - name: Podman Quadlet update and rollback (#4378)
       working-directory: .
       run: bash bin/test_hive_podman_update.sh
+    - name: Cloudflare Workers AI token refresh helper
+      working-directory: .
+      run: bash bin/test_cloudflare_workers_ai_token_refresh.sh
     - name: gh-wrapper author-gate tests (#3072,
       working-directory: .
       run: bash bin/gh-wrapper.test.sh
