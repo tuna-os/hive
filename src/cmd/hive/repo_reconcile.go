@@ -238,12 +238,13 @@ func (r *repoReconciler) ReconcileRepos(ctx context.Context, repos []string) {
 	results := make([]checkPair, 0, len(repos))
 	for _, repo := range repos {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		results = append(results, checkPair{
-			repo: repo,
-			res:  ghClient.CheckRepo(ctx, repo),
-		})
+		res := ghClient.CheckRepo(ctx, repo)
+		if ctx.Err() != nil {
+			break
+		}
+		results = append(results, checkPair{repo: repo, res: res})
 	}
 
 	var toAdd []repoAlert

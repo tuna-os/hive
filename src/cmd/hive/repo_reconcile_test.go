@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -13,12 +14,75 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/governor"
 )
+
+func TestRepoReconciler_TimeoutAppliesCompletedResults(t *testing.T) {
+	secondCheckStarted := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/tuna-os/first":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"full_name": "tuna-os/first",
+				"name":      "first",
+				"archived":  true,
+			})
+		case "/repos/tuna-os/late":
+			close(secondCheckStarted)
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		Project: config.ProjectConfig{
+			Org:   "tuna-os",
+			Repos: []string{"first", "late"},
+		},
+	}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	ghClient := github.NewClientForTest(srv.URL, "tuna-os", cfg.Project.Repos, logger)
+	rec := newRepoReconciler(cfg, ghClient, logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		rec.ReconcileRepos(ctx, cfg.Project.Repos)
+		close(done)
+	}()
+
+	select {
+	case <-secondCheckStarted:
+		cancel()
+	case <-time.After(5 * time.Second):
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+		t.Fatal("second repository check did not start")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconciliation did not finish after cancellation")
+	}
+
+	if !reflect.DeepEqual(cfg.Project.InactiveRepos, []string{"first"}) {
+		t.Fatalf("InactiveRepos = %v, want [first]", cfg.Project.InactiveRepos)
+	}
+	if strings.Contains(logs.String(), "repository health check failed transiently; keeping current state") {
+		t.Fatalf("late check result was applied after cancellation:\n%s", logs.String())
+	}
+}
 
 func TestRepoReconciler_RenameArchiveAnd404(t *testing.T) {
 	var paperWMPolls atomic.Int32

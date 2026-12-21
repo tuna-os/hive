@@ -1,0 +1,1 @@
+- Startup repository reconciliation now applies completed GitHub checks even when the boot deadline expires, so renames and archive changes are not deferred until the next daily pass ([#424](https://github.com/hivecommons/hive/issues/424)).
