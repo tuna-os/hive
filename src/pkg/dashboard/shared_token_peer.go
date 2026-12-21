@@ -4,8 +4,8 @@ import (
 	"net"
 	"strconv"
 
+	cruxproxy "github.com/hivecommons/crux/proxy"
 	"github.com/hivecommons/hive/crux/agent"
-	cruxproxy "github.com/hivecommons/hive/crux/proxy"
 )
 
 // Agents run in the hive's container under their own UIDs and can reach this
