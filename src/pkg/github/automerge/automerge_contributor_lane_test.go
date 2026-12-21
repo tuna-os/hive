@@ -2248,6 +2248,20 @@ func TestContributorLanePolicyHelpers(t *testing.T) {
 	}
 }
 
+func TestE2EProofLabelsAreNotContributorAdmissionExcludes(t *testing.T) {
+	client := hgithub.NewClient("token", "acme", []string{"widget"}, nil, "")
+	engine := New(client, Options{
+		ContributorLanePolicy: func() ContributorLanePolicy {
+			return ContributorLanePolicy{Enabled: true}
+		},
+	})
+	for _, label := range []string{"needs-e2e", "e2e-proof-required"} {
+		if engine.currentContributorLanePolicy().ExcludeLabels[label] {
+			t.Errorf("contributor-lane fallback excludes %s before the proof gate", label)
+		}
+	}
+}
+
 func TestPrefilterContributorLanePR(t *testing.T) {
 	client := hgithub.NewClient("token", "acme", []string{"widget"}, nil, "")
 	client.SetAppBotLogin(testHiveAppBotLogin)
