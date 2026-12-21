@@ -265,8 +265,8 @@ func TestMergeHoldMarkerReason(t *testing.T) {
 		want string
 	}{
 		{name: "plain", pr: pr("fix: thing", "bug"), want: ""},
-		{name: "needs-e2e label", pr: pr("fix: thing", "Needs-E2E"), want: "merge-hold:label:needs-e2e"},
-		{name: "e2e-proof-required label", pr: pr("fix: thing", "E2E-Proof-Required"), want: "merge-hold:label:e2e-proof-required"},
+		{name: "needs-e2e label waits on proof gate", pr: pr("fix: thing", "Needs-E2E"), want: ""},
+		{name: "e2e-proof-required label waits on proof gate", pr: pr("fix: thing", "E2E-Proof-Required"), want: ""},
 		{name: "DO NOT MERGE title", pr: pr("feat: installer [DO NOT MERGE]"), want: "merge-hold:title:do not merge"},
 		{name: "do-not-merge title", pr: pr("do-not-merge: wip"), want: "merge-hold:title:do-not-merge"},
 		{name: "substring that is not the marker", pr: pr("docs: how to merge"), want: ""},
@@ -643,6 +643,26 @@ func TestCIAwarenessHoldMarkersAtTheMergeStep(t *testing.T) {
 			t.Fatalf("reason=%q err=%v merged=%v, want merge-hold:label:needs-e2e and no merge", reason, err, merged)
 		}
 	})
+	for _, label := range []string{"needs-e2e", "e2e-proof-required"} {
+		t.Run(label+" label is released by a passing proof check", func(t *testing.T) {
+			var merged []int
+			inner := newSelfAuthoredAutoMergeAPI(t, []selfAuthoredPR{{
+				number: 11, author: testHiveAppBotLogin, mergeableState: "clean", extraLabels: []string{label},
+				statusState: "success", checkStatus: "completed", checkConclusion: "success",
+				extraChecks: []map[string]string{{
+					"id": "2", "name": "e2e-proof-gate", "status": "completed", "conclusion": "success",
+				}},
+			}}, &merged)
+			defer inner.Close()
+			api := (&ciRunsFake{}).wrap(t, inner)
+			e := newAutoMergeSweepClient(api.URL)
+			enableCIAwareness(e, testCIAwarenessPolicy())
+			_, reason, err := e.trySweepSelfAuthoredPR(context.Background(), "widget", "acme", "widget", 11, true)
+			if reason != "" || err != nil || len(merged) != 1 {
+				t.Fatalf("reason=%q err=%v merged=%v, want the still-labelled PR to merge after the proof check passes", reason, err, merged)
+			}
+		})
+	}
 	t.Run("DO NOT MERGE title on the trusted-author lane", func(t *testing.T) {
 		fx := &trustedSweepFixture{title: "feat: new installer [DO NOT MERGE]"}
 		inner := newTrustedSweepAPI(t, fx)

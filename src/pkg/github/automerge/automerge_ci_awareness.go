@@ -16,8 +16,9 @@ package automerge
 // relay and the Prow self-satisfy pass) and holds the merge when:
 //
 //   - a maintainer put a hold on the pull request itself: a hold label
-//     (default `needs-e2e`/`e2e-proof-required`) or a title marker (default "do not merge",
-//     case-insensitive) — reason `merge-hold:label:<l>` / `merge-hold:title:<m>`;
+//     (default `needs-e2e`/`e2e-proof-required`, held until e2e-proof-gate
+//     succeeds) or a title marker (default "do not merge", case-insensitive)
+//     — reason `merge-hold:label:<l>` / `merge-hold:title:<m>`;
 //   - any workflow run on the head SHA, or on the head branch since the head
 //     was pushed, is queued, waiting or in progress, whatever its event
 //     (pull_request, push, workflow_dispatch, schedule, …) — `ci-in-flight:<names>`;
@@ -53,6 +54,8 @@ import (
 	hgithub "github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/stageengine/prstage"
 )
+
+const e2eProofGateCheckName = "e2e-proof-gate"
 
 const (
 	// ciHeadRunsTTL bounds how long one head's run listing is reused. A
@@ -227,6 +230,11 @@ func (c *Engine) ciAwarenessGate(ctx context.Context, owner, repo string, pr *gh
 		return ciAwarenessVerdict{}, nil
 	}
 	if pr != nil {
+		if reason, err := c.e2eProofGateHoldReason(ctx, owner, repo, pr, head, policy); err != nil {
+			return ciAwarenessVerdict{Reason: prstage.CIAwarenessReasonUnreadable}, err
+		} else if reason != "" {
+			return ciAwarenessVerdict{Reason: reason}, nil
+		}
 		if reason := mergeHoldMarkerReason(pr, policy); reason != "" {
 			return ciAwarenessVerdict{Reason: reason}, nil
 		}
@@ -241,12 +249,53 @@ func (c *Engine) ciAwarenessGate(ctx context.Context, owner, repo string, pr *gh
 	return ciAwarenessVerdict{Reason: ciRunsReason(runs, policy)}, nil
 }
 
+// e2eProofGateHoldReason holds a labelled PR until its latest proof-gate check
+// on this head has completed successfully.
+func (c *Engine) e2eProofGateHoldReason(ctx context.Context, owner, repo string, pr *gh.PullRequest, head string, policy CIAwarenessPolicy) (string, error) {
+	var heldLabel string
+	for _, l := range pr.Labels {
+		name := strings.ToLower(strings.TrimSpace(l.GetName()))
+		if name != "needs-e2e" && name != "e2e-proof-required" {
+			continue
+		}
+		heldByPolicy := false
+		for _, hold := range policy.HoldLabels {
+			if strings.EqualFold(name, strings.TrimSpace(hold)) {
+				heldByPolicy = true
+				break
+			}
+		}
+		if !heldByPolicy {
+			continue
+		}
+		if heldLabel == "" {
+			heldLabel = name
+		}
+	}
+	if heldLabel == "" {
+		return "", nil
+	}
+	checks, err := c.latestCheckRunsOnHead(ctx, owner, repo, head, []string{e2eProofGateCheckName})
+	if err != nil {
+		return "", err
+	}
+	check := checks[e2eProofGateCheckName]
+	if check == nil || check.GetStatus() != "completed" || check.GetConclusion() != "success" {
+		return prstage.MergeHoldReasonPrefix + "label:" + heldLabel, nil
+	}
+	return "", nil
+}
+
 // mergeHoldMarkerReason is the hold a maintainer put on the pull request:
-// a hold label, then a title marker.
+// a non-e2e hold label, then a title marker. E2E labels are handled by the
+// proof-gate check in e2eProofGateHoldReason.
 func mergeHoldMarkerReason(pr *gh.PullRequest, policy CIAwarenessPolicy) string {
 	if len(policy.HoldLabels) > 0 {
 		for _, l := range pr.Labels {
 			name := strings.ToLower(strings.TrimSpace(l.GetName()))
+			if name == "needs-e2e" || name == "e2e-proof-required" {
+				continue
+			}
 			for _, hold := range policy.HoldLabels {
 				if name == hold {
 					return prstage.MergeHoldReasonPrefix + "label:" + name

@@ -9,8 +9,9 @@ import (
 )
 
 // An unset auto_merge.ci_awareness is the safe default: on, failed runs
-// block, needs-e2e and "do not merge" hold, and the adaptive soak reads the
-// last 50 runs at p90 with a 10-minute margin, capped at 6 hours.
+// block, e2e proof labels wait for their check and "do not merge" holds, and
+// the adaptive soak reads the last 50 runs at p90 with a 10-minute margin,
+// capped at 6 hours.
 func TestCIAwarenessDefaultsAreSafe(t *testing.T) {
 	var c CIAwarenessConfig
 	if !c.IsEnabled() || !c.BlocksOnFailedRuns() {
@@ -29,9 +30,9 @@ func TestCIAwarenessDefaultsAreSafe(t *testing.T) {
 		t.Fatal("no workflow is ignored by default")
 	}
 	for name, set := range map[string][]string{"contributor_lane": DefaultContributorLaneExcludeLabels, "trusted_authors": DefaultTrustedAuthorExcludeLabels} {
-		for _, want := range []string{"needs-e2e", "e2e-proof-required"} {
-			if !slices.Contains(set, want) {
-				t.Errorf("%s default exclude labels %v lack %s", name, set, want)
+		for _, label := range []string{"needs-e2e", "e2e-proof-required"} {
+			if slices.Contains(set, label) {
+				t.Errorf("%s default exclude labels %v contain %s, which must be released by e2e-proof-gate", name, set, label)
 			}
 		}
 	}

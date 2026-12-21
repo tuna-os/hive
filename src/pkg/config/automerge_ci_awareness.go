@@ -78,9 +78,8 @@ const (
 
 // DefaultCIAwarenessHoldLabels are the labels that hold a pull request at the
 // merge step when auto_merge.ci_awareness.hold_labels is unset. `needs-e2e`
-// is the label a maintainer puts on a change whose proof is an end-to-end run
-// no required check covers. `e2e-proof-required`
-// is escape-hatch's proof label (tuna-os/hive#404).
+// and `e2e-proof-required` wait for the successful e2e-proof-gate check
+// (tuna-os/hive#404).
 var DefaultCIAwarenessHoldLabels = []string{"needs-e2e", "e2e-proof-required"}
 
 // DefaultCIAwarenessHoldTitleMarkers are the title phrases that hold a pull
