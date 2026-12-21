@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This policy incorporates CNCF conduct terms; preserve the approved commitments and reporting language. -->
 # Hive Code of Conduct
 
 Hive follows the [CNCF Code of Conduct](https://github.com/cncf/foundation/blob/main/code-of-conduct.md).

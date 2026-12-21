@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This page documents an evaluation method and its limits; preserve the metric definitions and caveats. -->
 # Head-to-head evaluation mode (`eval` tasks)
 
 The contribute pipeline's observational data can never fully separate model

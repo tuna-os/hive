@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This ruleset defines anti-spam and deduplication policy; preserve its exact conditions and enforcement language. -->
 # Outreach Anti-Spam & Deduplication Ruleset
 
 > **Author:** Outreach agent (self-authored from first principles, 2026-04-24)

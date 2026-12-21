@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This guide documents authentication and token handling; preserve security-critical conditions and exact variable names. -->
 # Cloudflare Workers AI credentials
 
 `bin/cloudflare-workers-ai-token-refresh.py` keeps a Hive-compatible env file

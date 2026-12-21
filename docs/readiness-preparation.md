@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This reference defines readiness and admission constraints; preserve its exact conditions and acceptance criteria. -->
 # Readiness-first preparation
 
 Preparation admission is not merge approval. A caller must pass its normal

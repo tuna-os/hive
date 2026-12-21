@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This page is a legacy v1 launchd record; preserve the historical system behavior for reference. -->
 # macOS Support (launchd)
 
 > **Legacy v1/launchd documentation.** This page maps the original

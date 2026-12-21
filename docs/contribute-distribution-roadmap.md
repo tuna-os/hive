@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This roadmap records a proposed, hold-gated distribution plan; preserve its scope and status statements for review. -->
 # Contribute-App Distribution Roadmap — apptainer/homebrew one-command install
 
 Status: planning (hold-gated) · Owner: strategist · Refs: #6635, #6641

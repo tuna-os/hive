@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This page presents approved project positioning and sourced metrics; preserve that reviewed wording and context. -->
 <p align="center">
   <img src="docs/hive-bee.png" width="120" height="120" alt="">
 </p>

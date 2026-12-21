@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records technical proposals and implementation status; preserve its design alternatives and decision language for review. -->
 # RFC #21408: Betty's audio and turn-taking, with parts borrowed from Meetily and Pipecat
 
 Status: accepted with changes on [#21408](https://github.com/hivecommons/hive/issues/21408) (decisions 2026-12-04, direction update and correction 2026-12-05). Spike A and the Discord noise suppression have shipped; the smart-turn sidecar (C1) is merged as tooling but not wired in, because its first scorecard was negative. Spike B has a first scorecard (2026-12-08): Parakeet beats `base.en` in noise and through laptop speakers, as an opt-in server that needs no quorum change. See [Status by spike](#status-by-spike).

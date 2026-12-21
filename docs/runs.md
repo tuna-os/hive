@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This reference defines run lifecycle states and transitions; preserve exact state names and semantics. -->
 # Runs
 
 ## Lifecycle

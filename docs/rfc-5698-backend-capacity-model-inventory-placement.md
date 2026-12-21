@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a technical design and its implementation status; preserve its capacity terms and decision language. -->
 # RFC #5698: Backend capacity, model inventory, pacing, and placement
 
 Status: accepted design for v5 phase-1 delivery  

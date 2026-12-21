@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a phased technical roadmap and its status; preserve its decision language for review. -->
 # RFC #4002 Phased Delivery Roadmap — Re-entrant Conversation-as-State Turn Model
 
 Status: v5 phase 2/3 opt-in rollout in progress

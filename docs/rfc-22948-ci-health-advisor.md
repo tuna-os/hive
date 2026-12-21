@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a technical proposal; preserve its design alternatives and decision language for maintainer review. -->
 # RFC #22948: CI health advisor
 
 Status: proposed. The decisions belong on

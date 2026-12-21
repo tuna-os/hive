@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a technical proposal; preserve its design alternatives and decision language for maintainer review. -->
 # RFC #22085: A forge-neutral agent execution path
 
 Status: proposed. The decision this page records (one shim, not per-forge

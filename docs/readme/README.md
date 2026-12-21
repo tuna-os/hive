@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This page records benchmark-chart sources and regeneration constraints; preserve the historical source notes. -->
 # README graphics
 
 The root README is hand-written. Its three charts use the October 2026

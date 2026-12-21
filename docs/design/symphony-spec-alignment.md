@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This review aligns Hive behavior with an external specification; preserve its source terms and quoted requirements. -->
 # OpenAI Symphony specification alignment review
 
 ## Scope and verdict

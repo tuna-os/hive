@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a proposed operator workflow; preserve its alternatives and decision language for review. -->
 # RFC #24265: Reduce human involvement in the merge and decision loop
 
 Status: proposed. [#24265](https://github.com/hivecommons/hive/issues/24265)

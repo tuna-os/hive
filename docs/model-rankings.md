@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This page records time-bound model scores and source evaluations; preserve the source-derived results and their context. -->
 # How model rankings work
 
 Two dashboard views rank the models that wrote pull requests for a hive:

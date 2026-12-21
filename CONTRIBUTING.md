@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This guide states contributor policy, command syntax, and DCO requirements; preserve exact obligations and command names. -->
 # Contributing to Hive
 
 Thank you for helping improve Hive. This guide is for contributing code and documentation to this repository. If you want to donate compute to a running hive, see [Contribute to a Hive](src/docs/what-is-hive.md#contribute-to-a-hive) instead.

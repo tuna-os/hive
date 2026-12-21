@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records technical proposals and implementation status; preserve its design alternatives and decision language for review. -->
 # RFC #19788: Hive Chat config assist (model-proposed, owner-confirmed config changes)
 
 Status: accepted ([#19835](https://github.com/hivecommons/hive/pull/19835)). Phase 1 ([#19979](https://github.com/hivecommons/hive/issues/19979)), phase 2 ([#19977](https://github.com/hivecommons/hive/issues/19977)), phase 3a ([#19978](https://github.com/hivecommons/hive/issues/19978), proposals with "Open in agent config"), phase 3b ([#19985](https://github.com/hivecommons/hive/issues/19985), direct Apply and Undo) and the phase 1 follow-up ([#20092](https://github.com/hivecommons/hive/issues/20092), `config_assist.model` and the owner-only Settings panel) are implemented.

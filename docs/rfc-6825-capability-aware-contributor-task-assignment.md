@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a technical proposal; preserve its design alternatives and decision language for maintainer review. -->
 # RFC #6825: Capability-aware contributor task assignment
 
 Status: proposal — open for maintainer discussion, not accepted  

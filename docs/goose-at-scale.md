@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This guide describes an external CLI and its current behavior; preserve upstream terms and exact commands. -->
 # Running Goose unattended at scale with Hive
 
 [Goose](https://github.com/aaif-goose/goose) executes agent tasks;

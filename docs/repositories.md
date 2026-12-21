@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This catalog records repository names, ownership, and current relationships; preserve exact identifiers and status. -->
 # Hive Commons repositories
 
 Hive is developed alongside a small set of sibling repositories in the

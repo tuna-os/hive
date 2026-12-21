@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a technical design and its implementation status; preserve its state-model terms and decision language. -->
 # RFC #4002: Re-entrant conversation-as-state turn model
 
 Status: accepted design; v5 opt-in production rollout started

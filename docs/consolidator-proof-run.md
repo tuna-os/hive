@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This dated proof artifact records a completed run; preserve the evidence text for audit. -->
 # Consolidator proof run
 
 No code depends on this file.

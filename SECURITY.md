@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This policy sets security-reporting scope and response commitments; preserve the approved disclosure wording. -->
 # Security Policy
 
 Last reviewed: 2026-10-23

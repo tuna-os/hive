@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This document records a speculative federation design; preserve its protocol terms and design alternatives. -->
 # Hive Federation: Multi-Project Agent Swarm Network
 
 ## Overview

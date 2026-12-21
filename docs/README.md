@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This directory index describes a mixed set of design records and legacy references; preserve the source summaries. -->
 # docs/
 
 This directory holds contributor guides, design records and some older pages.

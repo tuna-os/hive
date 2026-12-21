@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records technical proposals and implementation status; preserve its design alternatives and decision language for review. -->
 # RFC #23833: More contributor CLI backends (headless-first)
 
 Status: slices 1 (qwen, crush; #23836) and 2 (droid, codewhale, kiro, grok, hermes; #23841) are merged on v6, and slice 3 (openclaw; #24794) registers OpenClaw as a T3 headless-only backend (see Slice 3). All three maintainer decisions are resolved (see Decisions). Amp and OpenClaw were re-verified on 2026-12-17; Amp remains deferred (see Remaining candidates). A third Amp pass found that neither of its gates holds yet: the only validated posture route uses permission rules that Amp itself announces as removed, and the relay startup deadline does not bound its bad-credential hang (#24795). Nothing here changes assignment, trust, or tier enforcement beyond the new backends' own entries.

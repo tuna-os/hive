@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This is a historical v1 architecture record; preserve the original behavior descriptions for reference. -->
 # Architecture
 
 > **Legacy v1/systemd documentation.** This root `docs/` page describes the

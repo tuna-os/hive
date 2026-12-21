@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a technical design and its implementation status; preserve its architecture terms and decision language. -->
 # RFC #5691: Constellation hubs and coordinated spokes
 
 Status: accepted design for v5 phase-1 delivery  

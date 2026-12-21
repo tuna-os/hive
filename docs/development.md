@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This guide documents a branch-specific development workflow; preserve its command names, code paths, and verification criteria. -->
 # Local development
 
 This guide describes the local workflow for contributing to the Hive Go codebase on the `v5` branch.

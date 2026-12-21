@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a technical proposal; preserve its model and budget terms and decision language for review. -->
 # RFC #24999: Local model server and budget declaration for relays
 
 Status: proposed. Decisions are listed at the end and are for clubanderson. Nothing here is implemented. Forager items H19 and H20 of #24846.

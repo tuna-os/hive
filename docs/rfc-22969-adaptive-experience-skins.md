@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a technical design and its implementation status; preserve its requirements and decision language. -->
 # RFC #22969: Adaptive Experience System part 1 — Hive Skins, experience layers and the skin marketplace
 
 Status: accepted as scoped. The owner approved the direction for the `v6` line

@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This file preserves proposed text for an upstream issue; retain the exact proposal wording for submission. -->
 # Proposed upstream issue: Goose-at-scale guide
 
 This is the ready-to-paste text for the issue a maintainer files by hand in

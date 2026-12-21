@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This runbook records recovery steps and operational commands; do not rewrite it without re-validating the procedure. -->
 # Hive Hub — Backup & Disaster Recovery
 
 How to back up the Hive hub and its spoke fleet, and how to rebuild everything

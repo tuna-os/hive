@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a technical proposal; preserve its design alternatives and decision language for maintainer review. -->
 # RFC #17054: LLM-ranked knowledge advisor (phase 2)
 
 Status: proposal, for discussion on #17054  

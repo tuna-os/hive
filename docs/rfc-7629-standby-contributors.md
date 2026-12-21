@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This RFC records a technical proposal; preserve its design alternatives and decision language for maintainer review. -->
 # RFC #7629: Standby contributors
 
 Status: proposal — open for maintainer discussion, not accepted  

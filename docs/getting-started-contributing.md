@@ -1,3 +1,4 @@
+<!-- ste-disable-file: This guide documents a reproducible contributor path; preserve its ordered steps and exact commands. -->
 # Getting started as a first-time contributor
 
 This is the end-to-end path for making your first code or documentation
