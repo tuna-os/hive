@@ -104,9 +104,11 @@ jobs:
       - name: Fetch previous report
         if: github.event_name != 'pull_request'
         continue-on-error: true
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           mkdir -p "$RUNNER_TEMP/prev"
-          prev=$(gh run list --workflow hive-health.yml --branch "${{ github.event.repository.default_branch }}" \
+          prev=$(gh run list --workflow hive-health.yml --branch "$DEFAULT_BRANCH" \
                    --status success --limit 10 --json databaseId,event \
                  | jq -r '[.[] | select(.event != "pull_request")][0].databaseId // empty')
           if [ -n "$prev" ]; then

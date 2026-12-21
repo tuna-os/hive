@@ -1,9 +1,9 @@
 # Tuna OS deployment roles
 
 This page tells an operator or contributor what each Tuna OS host does. It
-also says which facts this repository records and which it does not. It gives
-more detail than the [deployment table](../README.md#tuna-os-deployment) in the
-README.
+also says which facts this repository records and which it does not. See the
+[fleet deployment record](../FORK.md#where-the-fleet-runs) for live hosts and
+health checks.
 
 Anything marked **Not recorded here** lives on the host or with the owner. Ask
 the owner. Do not guess it.

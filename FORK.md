@@ -108,8 +108,8 @@ to rebase. Read them as upstream's, and scope them with this page:
 
 ## Where the fleet runs
 
-The README's [Tuna OS deployment](README.md#tuna-os-deployment) section lists
-the live hosts and the health check that shows each one is up. Since
+The [fleet deployment record](#where-the-fleet-runs) lists the live hosts and
+health checks. Since
 2026-10-25 hub, school and reef run as Docker Compose services under
 `/srv/hives` on the Spindle VPS, not on Kubernetes.
 

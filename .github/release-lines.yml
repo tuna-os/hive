@@ -100,6 +100,10 @@ pinned:
   # forked from v6 and carries the same in-repo action, so it is excluded too.
   hive-action-smoke-tests.yml: [ -v6, -v7]
   go-security-analysis.yml: []
+  # These fork-only workflows still run on the frozen v4 line. Keep that
+  # branch explicit without treating it as a current release line.
+  hive-health.yml: [v4, -v5, -v6, -v7]
+  ste.yml: [v4, -v5, -v6, -v7]
   # Unit gate for the reusable hive action's app-handle helper (#9707). The
   # action and its smoke wiring live only on the v6 line, so the push filter
   # watches v6 alone; v4 is feature-frozen and v5 never carried the action,
